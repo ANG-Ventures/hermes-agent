@@ -262,15 +262,24 @@ def _session_store_refusal(path: Path, roots: tuple[Path, ...], real_dirs: tuple
     """``path`` is a Hermes session index, session store or transcript of the root home or a profile home:
     ``<root>[/profiles/<p>]/sessions/...`` or ``<root>[/profiles/<p>]/state.db*``, or the resolved target of one of
     those (``real_dirs`` / ``real_files``) (t_3184a297: a body that only mentioned the session index attached a
-    2.5 MB store). By path, so nothing is read; the reason is fixed text."""
+    2.5 MB store). A resolved ``state.db*`` target also covers its SQLite sidecars (``<target>-wal``, ``-shm``,
+    ``-journal``: any name it prefixes, Prism e8d2a1d089dc). Compared case-folded, so a case alias on a
+    case-insensitive volume matches (Prism 93c18694b60c). By path, so nothing is read; the reason is fixed text."""
     reason = "Hermes session index, store or transcript (private session data)"
-    if path in real_files or any(path == d or d in path.parents for d in real_dirs):
-        return reason
+    fp = tuple(s.casefold() for s in path.parts)
+    for d in real_dirs:
+        fd = tuple(s.casefold() for s in d.parts)
+        if fp[:len(fd)] == fd:
+            return reason
+    for f in real_files:
+        ff = tuple(s.casefold() for s in f.parts)
+        if len(fp) == len(ff) and fp[:-1] == ff[:-1] and fp[-1].startswith(ff[-1]):
+            return reason
     for root in roots:
-        try:
-            parts = [p.lower() for p in path.relative_to(root).parts]
-        except ValueError:
+        fr = tuple(s.casefold() for s in root.parts)
+        if fp[:len(fr)] != fr:
             continue
+        parts = list(fp[len(fr):])
         if len(parts) > 2 and parts[0] == "profiles":
             parts = parts[2:]
         if parts and (parts[0] == "sessions" or (len(parts) == 1 and fnmatch.fnmatch(parts[0], "state.db*"))):

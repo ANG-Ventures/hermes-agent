@@ -478,3 +478,32 @@ def test_relocated_session_store_is_refused_by_its_real_path(tmp_path, monkeypat
     assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
     assert items[str(ext / "ok.md")]["status"] == "bundled" and len(blobs) == 1
     assert _PRIVATE_MARK not in json.dumps(manifest)
+
+
+def test_relocated_store_sidecars_and_case_aliases_are_refused(tmp_path, monkeypatch):
+    """SQLite sidecars created beside a relocated ``state.db`` target (Prism e8d2a1d089dc), and a case-variant
+    spelling of a relocated store as a case-insensitive volume resolves it (Prism 93c18694b60c), are refused before
+    any read. A sibling the store name does not prefix still bundles."""
+    home = tmp_path / "home"
+    vh = home / ".hermes"
+    vh.mkdir(parents=True)
+    ext = home / "data"
+    alias = home / "DATA"  # on APFS the same dir as ``data``; on a case-sensitive fs a stand-in with the same names
+    for base, rel in ((ext, "db/main.sqlite"), (ext, "db/main.sqlite-wal"), (ext, "db/main.sqlite-shm"),
+                      (ext, "sessions/sessions.json"), (ext, "db/ok.md"),
+                      (alias, "sessions/sessions.json"), (alias, "db/main.sqlite-wal")):
+        (base / rel).parent.mkdir(parents=True, exist_ok=True)
+        if not (base / rel).exists():
+            (base / rel).write_text(f"{_PRIVATE_MARK}\n", encoding="utf-8")
+    (vh / "sessions").symlink_to(ext / "sessions")
+    (vh / "state.db").symlink_to(ext / "db" / "main.sqlite")
+    names = [str(ext / "db/main.sqlite-wal"), str(ext / "db/main.sqlite-shm"),
+             str(alias / "sessions/sessions.json"), str(alias / "db/main.sqlite-wal")]
+    reads = _no_private_reads(monkeypatch)
+    manifest, blobs = eb.build_bundle(" and ".join(names + [str(ext / "db/ok.md")]), session_id=None, home=home,
+                                      hermes_root=vh)
+    items = {i["path"]: i for i in manifest["items"]}
+    assert reads == []
+    assert {n: items[n]["status"] for n in names} == {n: "refused" for n in names}
+    assert items[str(ext / "db/ok.md")]["status"] == "bundled" and len(blobs) == 1
+    assert _PRIVATE_MARK not in json.dumps(manifest)
