@@ -1013,6 +1013,12 @@ class GatewayModelCommandsMixin:
             source = replace_source(source, user_id=str(user_id))  # keeps the pinned transport identity
         for text in commands:
             denied = self._check_slash_access(source, text.split()[0].lstrip("/"))
+            if not denied and text.startswith("/model"):
+                # A pick carrying --reasoning also needs /reasoning access (t_d61d063b).
+                from hermes_cli.model_switch import parse_model_switch_args
+                _req = parse_model_switch_args(text.partition(" ")[2])
+                if _req.reasoning_effort and not _req.is_once:
+                    denied = self._check_slash_access(source, "reasoning")
             if denied:
                 return denied
         adapter = None

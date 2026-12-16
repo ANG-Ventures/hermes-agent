@@ -3338,6 +3338,12 @@ class GatewaySlashCommandsMixin(
         if request.errors:
             # Gateway decoration: "❌ " prefix over the canonical error copy.
             return f"❌ {request.error_messages()[0]}"
+        if request.reasoning_effort and not one_turn:
+            # The effort rides through the /reasoning applier, so it needs /reasoning access too;
+            # refuse before either change (t_d61d063b, Prism e5e726459fb5).
+            _effort_denied = self._check_slash_access(source, "reasoning")
+            if _effort_denied:
+                return _effort_denied
         persist_global = resolve_persist_behavior(
             is_global_flag,
             is_session,
