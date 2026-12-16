@@ -6,6 +6,7 @@ Linear's reply shapes as literals). Synthetic text, file-backed boards under ``t
 from __future__ import annotations
 
 import argparse
+import os
 import contextlib
 import json
 import uuid
@@ -597,3 +598,130 @@ def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatc
         kb.edit_task(conn, bad, title="charlie card")
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post, token_source=lambda: "token-synthetic") == 0
     assert len(fake.issues) == 2
+
+
+# --- the gate's transport: kanban_linear_out.linear_gate -> build -> bind on the flush connection -------------------
+
+def test_gate_flushes_through_the_real_transport_bound_to_the_flush_connection(tmp_path, monkeypatch,
+                                                                               all_assignees_spawnable):
+    """The seam between the backend switch and this module: with no injected fake transport, a card on a linear
+    board is created in Linear and confirmed by the gate's own bounded flush."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    lo.enroll(conn, NS)
+    card = kb.create_task(conn, title="alpha card", body="")
+    gate = lo.linear_gate(conn, build=lambda e: lt.build(e, post=fake.post, token_source=lambda: "token-synthetic"))
+    assert isinstance(gate.transport, lt.Unbound) and fake.requests == []   # building sends nothing
+    assert lo._flush_bounded(lo.board_path(conn), gate, [card]) == []
+    assert len(fake.issues) == 1 and lo.card_state(conn, card) == lo.CONFIRMED
+    fake.requests.clear()
+    assert lo._flush_bounded(lo.board_path(conn), gate, []) == [] and fake.requests == []   # no work: no request
+    conn.close()
+
+
+def test_gate_without_credentials_leaves_the_card_pending_and_sends_nothing(tmp_path, monkeypatch,
+                                                                            all_assignees_spawnable):
+    from hermes_cli import kanban_mirror_sender as kms
+    conn = _cli_board(tmp_path, monkeypatch)
+    for var in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET):
+        monkeypatch.delenv(var, raising=False)
+    lo.enroll(conn, NS)
+    card = kb.create_task(conn, title="alpha card", body="")
+    gate = lo.linear_gate(conn)   # the real build: no credentials in the environment
+    assert not isinstance(gate.transport, lt.Unbound)
+    (held,) = lo._flush_bounded(lo.board_path(conn), gate, [card])
+    assert held[0] == lo.PENDING and lo.card_state(conn, card) == lo.PENDING
+    conn.close()
+
+
+# --- W3 round 1, property 3: an enrolled file syncs as its stored board; credentials by the caller's scope ----------
+
+def test_linear_sync_through_an_alias_syncs_the_enrolled_file_as_its_stored_board(tmp_path, monkeypatch, capsys,
+                                                                                   all_assignees_spawnable):
+    """7c79c11eb4bf: the alias's own entry (absent, or a copy of the source's) is never consulted for an enrolled
+    file; the owner row names the board, and its settings drive the sync."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 0     # first enrolment, as default
+    card = kb.create_task(conn, title="alpha card", body="")
+    source = Path(lo.board_path(conn))
+    conn.close()
+    kb.create_board("alias")
+    alias = kb.board_dir("alias") / "kanban.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{alias}{suffix}").unlink(missing_ok=True)
+    alias.symlink_to(source)
+    kb._INITIALIZED_PATHS.clear()
+    cfg = kb.kanban_home() / "config.yaml"
+    for configured in (False, True):
+        if configured:   # the alias named with the source's settings: still the stored board that syncs
+            cfg.write_text(cfg.read_text(encoding="utf-8").replace("      default: linear\n",
+                                                                   "      default: linear\n      alias: linear\n")
+                           + f"      alias:\n        namespace: {NS}\n        team_id: {TEAM}\n"
+                             f"        workspace_id: {ORG}\n", encoding="utf-8")
+            with contextlib.closing(kb.connect()) as c:
+                kb.edit_task(c, card, title="alpha two")
+        with kb.scoped_current_board("alias"):
+            rc = kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                       token_source=lambda: "token-synthetic")
+        assert rc == 0, (configured, capsys.readouterr())
+        with contextlib.closing(kb.connect()) as c:
+            assert lo.card_state(c, card) == lo.CONFIRMED
+            assert c.execute("SELECT board FROM kanban_linear_out_meta").fetchone()[0] == "default"
+
+
+
+def test_linear_sync_through_a_hard_link_alias_is_refused_as_repair(tmp_path, monkeypatch, capsys,
+                                                                     all_assignees_spawnable):
+    """7c79c11eb4bf: a hard link is the same inode under another name, with its own WAL, SHM and sync lock; it is
+    not the stored board's own file, so sync and the gate on it are refused as needing repair, never run."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 0
+    source = Path(lo.board_path(conn))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    kb.create_board("alias")
+    alias = kb.board_dir("alias") / "kanban.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{alias}{suffix}").unlink(missing_ok=True)
+    os.link(source, alias)
+    kb._INITIALIZED_PATHS.clear()
+    calls = len(fake.requests)
+    with kb.scoped_current_board("alias"):
+        rc = kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                   token_source=lambda: "token-synthetic")
+        err = capsys.readouterr().err
+        assert rc == 2 and lo.REFUSE_REPAIR in err, err
+        with contextlib.closing(kb.connect()) as c:
+            with pytest.raises(lo.LinearOutRefused) as exc:
+                lo.linear_gate(c)
+            assert exc.value.code == lo.REFUSE_REPAIR
+    assert len(fake.requests) == calls                                     # nothing reached the fake Linear
+
+
+def test_build_reads_credentials_through_the_callers_secret_scope(monkeypatch):
+    """2fdd805fd54e: a bound profile scope wins over the launch process's environment."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from hermes_cli import kanban_mirror_sender as kms
+    from hermes_cli import linear_client as lc
+    minted = []
+    monkeypatch.setattr(lc, "mint_token", lambda url, cid, secret: minted.append((cid, secret)) or "token")
+    monkeypatch.setenv(kms.ENV_CLIENT_ID, "launch-id")
+    monkeypatch.setenv(kms.ENV_CLIENT_SECRET, "launch-secret")
+    settings = {"team_id": TEAM, "workspace_id": ORG, "namespace": NS}
+    token = set_secret_scope({kms.ENV_CLIENT_ID: "scoped-id", kms.ENV_CLIENT_SECRET: "scoped-secret"})
+    try:
+        unbound = lt.build(settings)
+    finally:
+        reset_secret_scope(token)
+    unbound.token_source()
+    assert minted == [("scoped-id", "scoped-secret")]
+    monkeypatch.delenv(kms.ENV_CLIENT_ID)
+    with pytest.raises(lt.TransportRefused):
+        lt.build(settings)

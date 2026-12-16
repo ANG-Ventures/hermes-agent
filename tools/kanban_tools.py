@@ -2212,13 +2212,10 @@ def _with_mutation_actor(handler):
     return wrapped
 
 
-_LINEAR_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_comment", "kanban_create",
-                           "kanban_unblock", "kanban_link"})
-
-
 def _with_linear(handler):
-    """When a linear board is configured: after the verb commits, flush what it wrote (kanban_linear_out.after_verb,
-    bounded) and put the receipt in the result object as ``"linear": {"status", "reason"}``. Otherwise the handler."""
+    """Every kanban tool runs through this (no tool list). When a linear board is configured: after the verb commits,
+    flush what it wrote (kanban_linear_out.after_verb, bounded) and put the receipt in the result object as
+    ``"linear": {"status", "reason"}``. Otherwise the handler (``linear_backend_configured`` is the only cost)."""
 
     @functools.wraps(handler)
     def wrapped(args: dict, **kw) -> str:
@@ -2226,21 +2223,37 @@ def _with_linear(handler):
         if not kb.linear_backend_configured():
             return handler(args, **kw)
         from hermes_cli.kanban_linear_out import after_verb, verb_marks
-        marks = verb_marks()
+        marks = verb_marks(_target_file(args))
         out = handler(args, **kw)
         if not marks:
+            return out
+        receipt = after_verb(marks)   # only what the call wrote: a returned or named card id is never flushed
+        if receipt is None:
             return out
         try:
             obj = json.loads(out)
         except (TypeError, ValueError):
             obj = None
-        returned = (obj.get("task_id"),) if isinstance(obj, dict) and isinstance(obj.get("task_id"), str) else ()
-        receipt = after_verb(marks, returned)
-        if receipt is None:
-            return out
         return json.dumps({**obj, "linear": receipt} if isinstance(obj, dict) else {"result": out, "linear": receipt})
 
+    wrapped._linear_wrapped = True
     return wrapped
+
+
+def _target_file(args: Any) -> Optional[str]:
+    """The file of the board the tool call targets (the same resolution as :func:`_board`), or None. Marked only, so a
+    write to an enrolled file named nowhere in the config (an imported copy) still reports repair; never a flush."""
+    try:
+        from hermes_cli import kanban_board_select as kbsel
+        from hermes_cli import kanban_db as kb
+        board = (args or {}).get("board")
+        ids = [str(c) for c in ((args or {}).get("task_id"),) if c]
+        if not (isinstance(board, str) or ids or kb.raw_db_pin() or kbsel.bare_verb_policy() == kbsel.BARE_VERB_DEFAULT):
+            return None   # nothing names a board (a parent-routed create): the configured boards are marked
+        slug = kbsel.resolve_slug(board if isinstance(board, str) else None, verb="linear-receipt", card_ids=ids)
+        return str(kb.kanban_db_path(None if slug == kb.PINNED_SLUG else slug))
+    except Exception:
+        return None
 
 
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
@@ -2268,6 +2281,6 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
-    _handler = _with_linear(_handler) if _name in _LINEAR_TOOLS else _handler
+    _handler = _with_linear(_handler)
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate)

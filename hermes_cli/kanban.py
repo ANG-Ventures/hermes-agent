@@ -365,11 +365,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
     if action == "locate":
-        return _cmd_locate(args)
+        return _dispatch_verb(action, args)
 
     # Marker file only: a containment pause/resume must work while the board DB is broken.
     if action in ("dispatch-pause", "dispatch-resume"):
-        return _HANDLERS[action](args)
+        return _dispatch_verb(action, args)
 
     from hermes_cli import kanban_board_select as kbsel
 
@@ -490,7 +490,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             with kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
-                rc = _run_linear_verb(action, args, handler)
+                rc = _dispatch_verb(action, args)
                 # An old home acting with --operator: where the card is now (t_5b6e3fc2).
                 for line in kb.home_pointers():
                     print(f"note: {line}")
@@ -509,23 +509,29 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
 
-_LINEAR_VERBS = frozenset({"create", "edit", "update", "comment", "assign", "block", "unblock", "complete",
-                           "archive", "link", "unlink", "priority"})
+def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
+    """THE one place a ``_HANDLERS`` subcommand runs: every one goes through :func:`_run_linear_verb` (no verb list)."""
+    return _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
-    receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged."""
-    if action not in _LINEAR_VERBS or not kb.linear_backend_configured():
+    receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
+    With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
+    if not kb.linear_backend_configured():
         return int(handler(args) or 0)
     from hermes_cli.kanban_linear_out import after_verb, verb_marks
-    marks = verb_marks()
+    try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
+        target = str(kb.kanban_db_path())
+    except Exception:
+        target = None
+    marks = verb_marks(target)
     if not marks:
         return int(handler(args) or 0)
     want_json, buf = getattr(args, "json", False), io.StringIO()
     with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
         rc = int(handler(args) or 0)
-    receipt = after_verb(marks, (getattr(args, "linear_returned", None),))
+    receipt = after_verb(marks)
     text = buf.getvalue()
     if want_json and receipt:
         try:
@@ -1217,7 +1223,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 time_gate_guard=True,
                 i_mean_blocks=bool(getattr(args, "i_mean_blocks", False)),
             )
-            args.linear_returned = task_id   # an idempotent hit is flushed too (kanban_linear_out.after_verb)
             # Only a card THIS call created holds the overridden body: an idempotent hit returns an older
             # card whose body never had these words (Prism c460b998ad15).
             if unknown and unknown_ok and conn.execute(
@@ -5652,35 +5657,48 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
 
 
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) -> int:
-    """One inbound poll (``--rebuild``: from cursor zero), then a flush of every card with unconfirmed revisions;
-    the poll and each flush hold the board sync lock. Exit 0 = nothing pending, 3 = a card is pending or in conflict
-    (or the poll failed). ``post`` / ``token_source``: the tests' recorded GraphQL fake and token (no network)."""
+    """One inbound poll (``--rebuild``: from cursor zero), then a flush of every :func:`kanban_linear_out.sendable`
+    card; the poll and each flush hold the board sync lock. An enrolled file syncs as its STORED board, with that
+    board's settings (the gate's own check); the selected slug's entry is used only to enrol a file the first time.
+    Exit 0 = nothing pending, 3 = a card is pending or in conflict (or the poll failed). ``post`` / ``token_source``:
+    the tests' recorded GraphQL fake and token (no network)."""
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
-    slug = kb.get_current_board()
-    section = kbs._board_owner_kanban_section()
-    status, requested = kbs._entry(section, slug)
-    if requested != "linear" or status not in (kbs.SET, kbs.UNKNOWN):  # a named entry for THIS board, never a default
-        return _err(f"kanban: refused: board {slug!r} is not kanban.backend.boards.{slug}: linear", 2)
-    enr = ((section.get("linear") or {}).get("boards") or {}).get(slug)
-    keys = ("namespace", "team_id", "workspace_id")
-    if not isinstance(enr, dict) or sorted(enr) != list(keys) or not all(isinstance(enr[k], str) for k in keys):
-        return _err(f"kanban: refused: kanban.linear.boards.{slug} must be exactly {', '.join(keys)} (strings)", 2)
-    cid, secret = (os.environ.get(k, "") for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
-    if token_source is None and not (cid and secret):
-        return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     with kbc.connect_closing() as conn:
+        try:   # the gate's own check of the FILE (owner row -> stored board, enrollment, file identity)
+            found = lo.linear_settings(conn)
+        except lo.LinearOutRefused as exc:
+            return _err(f"kanban: {exc}", 2)
+        if found is not None:
+            board, enr, _capture = found
+        else:   # first enrolment: the selected board's own named entry, never a default
+            board = kb.get_current_board()
+            section = kbs._board_owner_kanban_section()
+            status, requested = kbs._entry(section, board)
+            if requested != "linear" or status not in (kbs.SET, kbs.UNKNOWN):
+                return _err(f"kanban: refused: board {board!r} is not kanban.backend.boards.{board}: linear", 2)
+            enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
+            keys = ("namespace", "team_id", "workspace_id")
+            if not isinstance(enr, dict) or sorted(enr) != list(keys) or not all(isinstance(enr[k], str) for k in keys):
+                return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
+                            "(strings)", 2)
+        try:   # the gate's construction path; credentials through the caller's secret scope
+            unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
+        except klt.TransportRefused:
+            return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
         try:  # one viewer query, before anything is created: a token of another workspace is refused
-            tr = klt.LinearTransport(conn, enr["team_id"], enr["namespace"], token_source or (
-                lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)), enr["workspace_id"],
-                post=post or lc.http_post)
+            tr = unbound.bind(conn)
         except klt.TransportRefused as exc:
             return _err(f"kanban: refused: {exc.code}", 2)
         except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
             print(f"viewer: failed: {type(exc).__name__}: {exc}")
             return 3
-        capture = lo.enroll(conn, enr["namespace"])  # idempotent for the same namespace
+        try:
+            lo.enroll(conn, enr["namespace"], board=board)  # idempotent for the same namespace and board
+            _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
+        except lo.LinearOutRefused as exc:
+            return _err(f"kanban: {exc}", 2)
         inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                                   kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
         held = 0
@@ -5697,9 +5715,14 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
         cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
         cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
         for card in sorted(cards):
-            if lo.card_state(conn, card) == lo.CONFIRMED:
+            hold = lo.conflict_hold(conn, card)
+            if hold:   # the local decision: nothing is sent for a held card
+                held += 1
+                print(f"{lo.CONFLICT} {card}: {hold}")
                 continue
-            out = lo.flush(conn, card, tr)
+            if not lo.sendable(conn, card):
+                continue
+            out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
             if out.status != lo.CONFIRMED:
                 held += 1
                 sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
