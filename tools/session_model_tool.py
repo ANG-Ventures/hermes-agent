@@ -115,6 +115,32 @@ def _current_user_text(runner, session_key: str) -> str:
     return text[:cut]
 
 
+def _turn_texts(runner, session_key: str) -> list:
+    """The opener's text, then the raw typed text of each mid-turn steer from the SAME sender
+    delivered into this turn (gateway.run_busy.turn_steer_texts). Any error: the opener alone."""
+    opener = _current_user_text(runner, session_key)
+    try:
+        from gateway.run_busy import turn_steer_texts
+        from gateway.session_context import get_session_env
+        agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+        return [opener, *turn_steer_texts(agent, get_session_env("HERMES_SESSION_USER_ID", ""))]
+    except Exception:
+        return [opener]
+
+
+def _deciding_text(words: str, texts: list) -> str:
+    """The latest of ``texts`` that mentions ``words`` at all, negated or not: a later message about
+    the same setting overrides an earlier one (and a later decline refuses). The opener when none does."""
+    for text in reversed(texts):
+        if re.search(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", re.sub(r"\s+", " ", text or ""), re.I):
+            return text
+    return texts[0]
+
+
+_ALL_EFFORT_WORDS = "|".join(_EFFORT_WORDS.values())
+_ALL_SPEED_WORDS = "|".join(_SPEED_WORDS.values())
+
+
 # gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
 # outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
 _REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
@@ -312,6 +338,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     if not model and not effort and not speed:
         return tool_error("set needs a model, an effort, a speed, or any of them.")
     model_result = None
+    texts = _turn_texts(runner, session_key)
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -319,10 +346,10 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
+        if not user_asked_for(_model_words(model), _deciding_text(_model_words(model), texts)):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
-        model, dropped = _drop_unasked_reasoning(model, _current_user_text(runner, session_key))
+        model, dropped = _drop_unasked_reasoning(model, _deciding_text(_ALL_EFFORT_WORDS, texts))
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -334,13 +361,13 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if dropped:
             out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
     if effort:
-        level, error = normalize_effort(effort, _current_user_text(runner, session_key))
+        level, error = normalize_effort(effort, _deciding_text(_ALL_EFFORT_WORDS, texts))
         if error is not None:
             return tool_error(error)
         commands.append(f"/reasoning {level}")
         out["effort"] = {"requested": effort, "level": level}
     if speed:
-        tier, error = normalize_speed(speed, _current_user_text(runner, session_key))
+        tier, error = normalize_speed(speed, _deciding_text(_ALL_SPEED_WORDS, texts))
         if error is not None:
             return tool_error(error)
         try:  # the route the tier will run on: the queued model's when one is, else the session's

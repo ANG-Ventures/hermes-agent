@@ -1,0 +1,120 @@
+"""session_model consent counts a mid-turn steer from the opener's sender (t_bd8162f6).
+
+The steer goes through the gateway's real steer path (``_try_agent_verb`` -> ``steer_with_provenance``)
+into a real ``InterruptControlMixin`` buffer and is drained by the agent's (gateway-wrapped) drain,
+as the pre-API inject does; the tool is then dispatched from a worker thread as the agent loop does.
+"""
+
+import asyncio
+
+import pytest
+
+from gateway.platforms.event import MessageEvent, MessageType
+from agent.interrupt_control import InterruptControlMixin
+from tests.tools.test_session_model_speed import _Rig, _source, _not_a_kanban_worker  # noqa: F401
+
+
+class _Agent(InterruptControlMixin):
+    def __init__(self, opener):
+        self._persist_user_message_override = opener
+        self._turn_user_row = {"role": "user", "content": opener}
+        self._interrupt_requested = False
+        self._execution_thread_id = None
+
+
+def _turn(rig, opener):
+    running = rig.start_turn(opener)
+    agent = _Agent(opener)
+    rig.runner._running_agents[rig.ka] = agent
+    return running, agent
+
+
+_NOT_ASKED = "is set only when the user asks for it"
+
+
+def _refused(out):
+    return _NOT_ASKED in out.get("error", "")
+
+
+def _steer(rig, agent, text, *, user="ace", **kw):
+    event = MessageEvent(text=text, message_type=kw.pop("message_type", MessageType.TEXT),
+                         source=_source("901", user_id=user), message_id="m1", **kw)
+    assert rig.runner._try_agent_verb(agent, "steer", text, rig.ka, event=event)
+    assert agent._drain_pending_steer()   # delivered into the turn (pre-API inject)
+
+
+@pytest.mark.asyncio
+async def test_same_sender_steer_counts(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    out = await rig.call(action="set", speed="fast")
+    assert out.get("status") == "queued", out
+
+
+@pytest.mark.asyncio
+async def test_another_senders_steer_does_not_count(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed", user="someone-else")
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+    _steer(rig, agent, "switch to priority speed")   # control: the opener's sender
+    assert (await rig.call(action="set", speed="fast")).get("status") == "queued"
+
+
+@pytest.mark.asyncio
+async def test_later_steer_declining_wins(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    _steer(rig, agent, "no, keep it normal")
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+    _steer(rig, agent, "actually yes, priority")      # the latest message decides either way
+    assert (await rig.call(action="set", speed="fast")).get("status") == "queued"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,extra", [
+    (MessageType.VOICE, {"media_urls": ["/tmp/v.ogg"], "media_types": ["audio/ogg"]}),
+    (MessageType.DOCUMENT, {"media_text_inlined": True}),
+])
+async def test_transcript_or_attachment_text_does_not_count(tmp_path, monkeypatch, kind, extra):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed", message_type=kind, **extra)
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+    _steer(rig, agent, "switch to priority speed")   # control: the same words typed
+    assert (await rig.call(action="set", speed="fast")).get("status") == "queued"
+
+
+@pytest.mark.asyncio
+async def test_steer_does_not_count_in_the_next_turn(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    assert (await rig.call(action="set", speed="fast")).get("status") == "queued"   # this turn: yes
+    agent._persist_user_message_override = "what time is it"   # the next turn on the same agent
+    agent._turn_user_row = {"role": "user", "content": "what time is it"}
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out), out
+
+
+@pytest.mark.asyncio
+async def test_steer_reader_raising_is_mains_behaviour(tmp_path, monkeypatch):
+    import gateway.run_busy as run_busy
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(run_busy, "turn_steer_texts", _boom)
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    _steer(rig, agent, "switch to priority speed")
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+    agent._persist_user_message_override = "priority speed please"   # the opener alone still counts
+    out = await rig.call(action="set", speed="fast")
+    assert out.get("status") == "queued", out
