@@ -3402,10 +3402,14 @@ class Mem0MemoryProvider(MemoryProvider):
         try:
             allm = self._read_scope(client)
         except self.ScopeTruncated as e:
-            return tool_error(
-                f"refused: the in-scope store read was truncated at {e.rows} rows, so a "
-                "by-filter match and the mass-guard total would be wrong. Find the "
-                f"memory with mem0_search and call mem0_{op} with its memory_id.")
+            msg = (f"refused: the in-scope store read was truncated at {e.rows} rows, so a "
+                   "by-filter match and the mass-guard total would be wrong. Find the "
+                   f"memory with mem0_search and call mem0_{op} with its memory_id.")
+            if op == "delete":
+                msg += (" mem0_search hides forgotten memories: take an already-forgotten "
+                        "memory's id from the forget ledger (mem0-destructive-ledger.jsonl) "
+                        "or an operator lookup, then call mem0_delete with that memory_id.")
+            return tool_error(msg)
         matches = self._resolve_filter(client, args.get("filter", ""), allm)
         ids = [self._mem_id(m) for m in matches if self._mem_id(m)]
         total = len(allm)

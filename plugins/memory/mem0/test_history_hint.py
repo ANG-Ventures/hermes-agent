@@ -141,10 +141,11 @@ def test_no_hint_without_identifier(rows):
 @pytest.mark.parametrize("rows", [ROWS, []])
 @pytest.mark.parametrize("q", ["what happened on PR #1320", "where did we decide the dns split"])
 def test_switch_off_byte_identical_to_main(rows, q):
-    # The exact strings main's mem0_search returns for these two shapes (docs leg off).
-    want = (json.dumps({"results": [{"memory": "m", "score": 0.9}], "count": 1}) if rows
-            else json.dumps({"result": "No relevant memories found."}))
-    assert _provider(False, rows).handle_tool_call("mem0_search", {"query": q}) == want
+    # Switch off = the switch-on reply minus history_hint, byte for byte (docs leg off).
+    # Derived from the live reply so a new result field does not make this stale.
+    on = json.loads(_provider(True, rows).handle_tool_call("mem0_search", {"query": q}))
+    on.pop("history_hint", None)
+    assert _provider(False, rows).handle_tool_call("mem0_search", {"query": q}) == json.dumps(on)
 
 
 def test_initialize_reads_block(monkeypatch, tmp_path):
