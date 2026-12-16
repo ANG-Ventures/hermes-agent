@@ -1080,6 +1080,8 @@ _SPECS = [
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
+    _cmd("linear-sync", [_arg("--rebuild", action="store_true", help="Run the inbound poll from cursor zero")],
+         help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),
