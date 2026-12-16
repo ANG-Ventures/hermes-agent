@@ -1,3 +1,5 @@
+import errno
+import socket
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -17,6 +19,46 @@ from agent.usage_pricing import (
     resolve_billing_route,
 )
 from agent.usage_pricing import _infer_vendor_from_model
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch):
+    """No test in this file opens an IP socket. Pricing falls back to an endpoint's /models when
+    nothing bundled matches, and on a pool host a loopback provider port (18813, the Gemini Bridge)
+    is a lane door to the production service (t_152f0500). Refuse every AF_INET/AF_INET6 connect and
+    fail the test with the destination named: the callers swallow the error, so the refusal alone
+    would go unnoticed. Stub the fetch (e.g. ``agent.usage_pricing.fetch_endpoint_model_metadata``)."""
+    attempts = []
+    real_connect, real_connect_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def _refused(sock, address):
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            attempts.append(address)
+            return True
+        return False
+
+    def connect(self, address):
+        if _refused(self, address):
+            raise ConnectionRefusedError(errno.ECONNREFUSED, f"test_usage_pricing: real connect to {address!r} refused")
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        return errno.ECONNREFUSED if _refused(self, address) else real_connect_ex(self, address)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    yield attempts
+    if attempts:
+        pytest.fail(f"test opened {len(attempts)} real socket(s): {sorted(set(map(repr, attempts)))}; "
+                    "stub the network fetch instead", pytrace=False)
+
+
+def test_no_network_guard_refuses_and_names_destination(_no_network):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        with pytest.raises(ConnectionRefusedError, match="127.0.0.1', 18813"):
+            s.connect(("127.0.0.1", 18813))
+    assert _no_network == [("127.0.0.1", 18813)]
+    _no_network.clear()  # the guard itself is under test here; do not fail this test at teardown
 
 
 # Representative notional-Anthropic provider keys: the exact base members PLUS a
@@ -1819,6 +1861,11 @@ def _argon_turn(tmp_path, monkeypatch, model, requested):
     from run_agent import AIAgent
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # base_url is the bridge's real loopback port: stub every probe init and pricing would send there
+    # (the /models fetch stays stubbed for the rest of the test, incl. compute_turn_cost).
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
+    monkeypatch.setattr("agent.agent_init.query_ollama_num_ctx", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *_a, **_k: 256_000)
     resp = construct_type(type_=ChatCompletion, value={
         "id": "c", "object": "chat.completion", "created": 1, "model": model,
         "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "x"}}],
