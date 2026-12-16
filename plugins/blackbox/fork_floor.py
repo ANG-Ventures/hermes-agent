@@ -1,6 +1,6 @@
 """Fork route record + first-call cache floor (t_81c46ea5). Two WARNING tokens a daily job counts:
 ``blackbox.fork_route_mismatch`` (requested fork, got not fork: impossible since t_cbd87e59) and
-``blackbox.fork_first_call_cold`` (one line per fork child whose first call missed a floor or had no usage)."""
+``blackbox.fork_first_call_cold`` (one line per fork child whose first SERVED call missed a floor or had unknown cache usage)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 ROUTE_MISMATCH_TOKEN = "blackbox.fork_route_mismatch"
 COLD_TOKEN = "blackbox.fork_first_call_cold"
+UNSERVED_TOKEN = "blackbox.fork_call_unserved"   # INFO: an attempt that served no prompt tokens (refused, 503)
 # Studio turns.db, all 372 measured forks (2026-12-09): correct forks leave 1,147 tokens uncached at
 # p50, 2,317 at most (the parent's last answer + frame + brief); the 7 misses left 31,274 to 611,447.
 # Not keyed on the parent's last call: a fork from a mid-turn parent is cut at its last COMPLETE turn.
@@ -67,8 +68,9 @@ def parent_facts(parent: Any, *, cut: bool, now: float) -> dict:
 def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any, usage: Any,
                  api_mode: Any = None) -> None:
     """Every main-lane call: keep it as the agent's latest call, and the previous turn's last call as its
-    last FINISHED call (a later fork's parent facts); on a fork child's first call, write the cold line
-    when a floor is missed, or ``test=unmeasured`` when its usage is unknown. Never raises."""
+    last FINISHED call (a later fork's parent facts); on a fork child's first SERVED call (prompt > 0), write
+    the cold line when a floor is missed, or ``test=unmeasured`` when its cache usage is unknown. An attempt
+    that served no prompt (a refusal, a 503) is logged as ``fork_call_unserved`` and graded never. Never raises."""
     try:
         from agent.usage_pricing import CanonicalUsage, normalize_usage
         if not isinstance(usage, CanonicalUsage):
@@ -93,9 +95,12 @@ def observe_call(agent: Any, *, ts: float, provider: Any, seat: Any, model: Any,
             agent._blackbox_turn_first_call = agent._blackbox_last_call
         if getattr(agent, "_inherit_route", None) != "fork" or getattr(agent, "_fork_first_call_seen", False):
             return
+        if not prompt:   # a refused/failed attempt served no tokens: not the first call (t_90438b0f)
+            logger.info("%s child=%s seat=%s", UNSERVED_TOKEN, getattr(agent, "session_id", None) or "-", seat or "-")
+            return
         agent._fork_first_call_seen = True
         parent = getattr(agent, "_fork_parent", None) or {}
-        test = first_call_fault(read, prompt) if known and prompt else "unmeasured"
+        test = first_call_fault(read, prompt) if known else "unmeasured"
         if test is not None:
             logger.warning(
                 "%s child=%s parent_session=%s parent_seat=%s child_seat=%s read=%d prompt=%d share=%s "

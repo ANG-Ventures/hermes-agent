@@ -143,14 +143,72 @@ def test_written_once_on_a_multi_call_child_and_never_for_a_fresh_child(caplog):
     assert len(_lines(caplog, _COLD)) == 1
 
 
-def test_a_first_call_with_unknown_usage_is_counted_unmeasured_never_skipped(caplog):
+def test_a_served_first_call_with_unknown_cache_usage_is_counted_unmeasured(caplog):
     caplog.set_level(logging.WARNING)
     child = _child(_WARM)
-    _obs(child, usage=CanonicalUsage(cache_read_tokens_unknown=True))
+    _obs(child, usage=CanonicalUsage(input_tokens=20_000, cache_read_tokens_unknown=True))
     _obs(child, usage=_usage(0, 20_000))   # a cold second call is not the first call
     (line,) = _lines(caplog, _COLD)
     assert line.getMessage() == (f"{_COLD} child=child-1 parent_session=parent-1 parent_seat=sub-a child_seat=sub-a "
-                                 "read=0 prompt=0 share=- test=unmeasured cause=unexplained")
+                                 "read=0 prompt=20000 share=0.000 test=unmeasured cause=unexplained")
+
+
+# t_90438b0f: a refused attempt (relay 503 pin_refused, no usage) served no tokens; it is not the first call.
+_REFUSED = [None, CanonicalUsage(), CanonicalUsage(cache_read_tokens_unknown=True)]
+
+
+@pytest.mark.parametrize("refused", _REFUSED)
+def test_a_refused_attempt_then_a_warm_served_retry_writes_no_cold_line(caplog, refused):
+    caplog.set_level(logging.INFO)
+    child = _child(_WARM)
+    _obs(child, seat=None, usage=refused)
+    _obs(child, usage=_usage(17_800, 20_000))   # measured retry: read 0.89 of the prefix
+    assert _lines(caplog, _COLD) == []
+    assert len(_lines(caplog, ff.UNSERVED_TOKEN)) == 1
+    _obs(child, usage=_usage(0, 20_000))        # graded once already: a later cold call is not the first
+    assert _lines(caplog, _COLD) == []
+
+
+@pytest.mark.parametrize("refused", _REFUSED)
+def test_a_fork_refused_on_every_attempt_logs_its_refusals_not_a_cold_call(caplog, refused):
+    caplog.set_level(logging.INFO)
+    child = _child(_WARM)
+    for _ in range(3):
+        _obs(child, seat=None, usage=refused)
+    assert _lines(caplog, _COLD) == []
+    unserved = _lines(caplog, ff.UNSERVED_TOKEN)
+    assert [r.levelno for r in unserved] == [logging.INFO] * 3
+    assert unserved[0].getMessage() == f"{ff.UNSERVED_TOKEN} child=child-1 seat=-"
+
+
+def test_a_refused_attempt_then_a_cold_served_retry_still_warns_on_the_served_call(caplog):
+    caplog.set_level(logging.WARNING)
+    child = _child(_WARM)
+    _obs(child, seat=None, usage=None)
+    _obs(child, seat="sub-b", usage=_usage(1_000, 20_000))
+    (line,) = _lines(caplog, _COLD)
+    assert line.getMessage() == (f"{_COLD} child=child-1 parent_session=parent-1 parent_seat=sub-a child_seat=sub-b "
+                                 "read=1000 prompt=20000 share=0.050 test=uncached_bound cause=seat_differs")
+
+
+def test_the_failed_call_record_site_does_not_spend_the_first_call(monkeypatch, caplog):
+    """The real refusal path: ``_record_failed_api_call`` (a 503 with no usage) then a served call."""
+    import plugins.blackbox as blackbox
+    from agent.chat_completion_helpers import _emit_api_call_record, _record_failed_api_call
+
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(blackbox, "record_api_call", lambda **kw: None)
+    child = _child({**_WARM, "ts": time.time() - 60})
+    child.__dict__.update(provider="claude-alr", model="m1", base_url="", api_mode="anthropic_messages",
+                          _current_turn_id="turn-c")
+    err = RuntimeError("pin_refused:quota_model")
+    err.status_code = 503
+    _record_failed_api_call(child, err)
+    assert _lines(caplog, _COLD) == []
+    _emit_api_call_record(child, usage={"input_tokens": 9_000, "cache_read_input_tokens": 1_000,
+                                        "cache_creation_input_tokens": 0}, headers={})
+    (line,) = _lines(caplog, _COLD)
+    assert "read=1000 prompt=10000" in line.getMessage() and "test=uncached_bound" in line.getMessage()
 
 
 def test_the_transport_record_site_feeds_the_floor(monkeypatch, caplog):
