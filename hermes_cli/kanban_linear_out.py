@@ -279,6 +279,12 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         return CONFLICT, "person_edit", 0
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
+            found = _texts(remote)
+            if found is not None and conn.execute(
+                    "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND hash IS NOT NULL", (rev.key,)).fetchone():
+                # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
+                # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
+                _set_texts(conn, rev.key, found, "hash")
             _set_texts(conn, rev.key, _texts(rev.payload), "sent_hash")
     before, reason = remote, "readback_absent"
     try:

@@ -415,6 +415,24 @@ def test_p4_our_own_unconfirmed_send_is_not_a_person_edit(held):
     assert out.status == lo.CONFIRMED and t.store[rid]["state"]["body"] == "agent body two" and not fake.rows
 
 
+def test_p4_recognised_remote_pair_survives_a_later_send_that_never_writes(held):
+    """62d776836aa1: an earlier send landed unconfirmed; a newer send times out without writing. The pair still
+    in Linear is our own earlier write, so the next flush sends again instead of holding as a person edit."""
+    conn, t, coord, fake, a, rid = held
+    kb.edit_task(conn, a, body="agent body one")
+    t.read_faults = ["ok", "fail"]  # send one lands; its readback fails
+    assert lo.flush(conn, a, t, comments=coord).status == lo.PENDING
+    kb.edit_task(conn, a, body="agent body two")
+    t.faults = ["timeout"]          # send two never writes
+    assert lo.flush(conn, a, t, comments=coord).status == lo.PENDING
+    assert t.store[rid]["state"]["body"] == "agent body one"
+    out = lo.flush(conn, a, t, comments=coord)
+    assert out.status == lo.CONFIRMED and t.store[rid]["state"]["body"] == "agent body two" and not fake.rows
+    t.store[rid]["state"]["body"] = "a person's text"   # and a real person edit is still held afterwards
+    kb.edit_task(conn, a, body="agent body three")
+    assert lo.flush(conn, a, t, comments=coord).status == lo.CONFLICT and len(fake.rows) == 1
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="fcntl")
 def test_s3_overlapping_flushes_are_serialized_and_send_only_the_newest_snapshot(board):
     """A flush paused before its send cannot be overtaken: the second flush waits on the board sync lock."""
