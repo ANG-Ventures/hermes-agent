@@ -193,8 +193,11 @@ def _drop_unasked_reasoning(model: str, user_text: str) -> tuple[str, str]:
         value = tokens[i + 1]
         raw = value.lower()
         parsed = {"enabled": False} if raw == "off" else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
-        # A known level is matched by its guarded words only ("extra high" is not high, "turn off
-        # fast" is not reasoning off); the raw value is the pattern only for an unknown level.
+        # Not a level: /model refuses it, so it is forwarded as typed; a level needs its guarded words.
+        if parsed is None:
+            kept += [tok, value]
+            i += 2
+            continue
         if parsed is not None and parsed.get("enabled") is False:
             # false/disabled count only next to reasoning ("fast mode is disabled" is not reasoning off).
             words = (_EFFORT_WORDS["minimal"] + r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*(?:false|disabled)"

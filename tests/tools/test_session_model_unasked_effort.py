@@ -114,6 +114,20 @@ def test_disabled_next_to_reasoning_keeps_the_flag(monkeypatch, said):
     assert runner.queued == [["/model opus --reasoning disabled --session"]]
 
 
+@pytest.mark.parametrize("said,model", [
+    ("switch to opus", "opus --reasoning extra high"),
+    ("switch to opus", "opus --reasoning x high"),
+    ("switch to opus", "opus --reasoning banana split"),
+    ("switch to opus", "opus --reasoning banana"),
+    ("switch to opus", "opus --reasoning to"),
+    ("switch to opus, banana", "opus --reasoning banana"),
+])
+def test_a_value_that_is_not_a_level_is_forwarded_untouched(monkeypatch, said, model):
+    runner, out = _set(monkeypatch, said, model)
+    assert runner.queued == [[f"/model {model} --session"]]
+    assert "dropped" not in out["model"]
+
+
 def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
     runner, out = _set(monkeypatch, "switch to opus", "opus \u2014reasoning high")
     assert runner.queued == [["/model opus --session"]]
