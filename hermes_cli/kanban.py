@@ -5730,6 +5730,86 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     return 3 if held else 0
 
 
+def _linear_bound(conn, verb: str, post=None, token_source=None):
+    """An ENROLLED board's stored settings and its transport, built the gate's way (``build(...).bind(conn)``).
+    ``(rc, None)`` on a refusal already printed, else ``(None, (board, settings, capture, transport))``."""
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as klt
+    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+    try:
+        found = lo.linear_settings(conn)
+    except lo.LinearOutRefused as exc:
+        return _err(f"kanban: {exc}", 2), None
+    if found is None:
+        return _err(f"kanban: {verb}: refused: this board file is not enrolled for Linear; nothing changed", 2), None
+    board, settings, capture = found
+    try:
+        unbound = klt.build(settings, post=post or lc.http_post, token_source=token_source)
+        tr = unbound.bind(conn)
+    except klt.TransportRefused as exc:
+        why = exc.code if exc.code != "credentials_missing" else f"missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}"
+        return _err(f"kanban: {verb}: refused: {why}; nothing changed", 2), None
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+        print(f"viewer: failed: {type(exc).__name__}: {exc}; nothing changed")
+        return 3, None
+    return None, (board, settings, capture, tr)
+
+
+def _cmd_linear_unenrol(args: argparse.Namespace, *, post=None, token_source=None) -> int:
+    """One inbound poll through ``linear-sync``'s transport path, then :func:`kanban_linear_rebuild.unenrol`, both
+    under one hold of the board sync lock. Exit 2: refused (held cards printed), nothing changed; 3: the viewer or
+    the poll failed, nothing changed. ``post`` / ``token_source``: the tests' recorded fake (no network)."""
+    from hermes_cli import kanban_linear_in as li, kanban_linear_intake as kli, kanban_linear_rebuild as klr
+    from hermes_cli import kanban_linear_transport as klt, linear_client as lc
+    with kbc.connect_closing() as conn:
+        rc, bound = _linear_bound(conn, "linear-unenrol", post, token_source)
+        if bound is None:
+            return rc
+        board, settings, capture, tr = bound
+        inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
+                                  kli.Enrollment(capture.enrollment_id, settings["workspace_id"], settings["team_id"]))
+
+        def poll() -> None:   # unenrol already holds the sync lock: li.poll would take it again and wait on itself
+            rep = li._run(conn, inbound, tr, rebuild=False)
+            print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
+                  f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+        try:
+            archived = klr.unenrol(conn, named=args.name or (), poll=poll)
+        except klr.SyncError as exc:
+            return _err(f"kanban: {exc}", 2)
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+            print(f"poll: failed: {type(exc).__name__}: {exc}; nothing unenrolled")
+            return 3
+    for name in archived:
+        print(f"archived: {name}")
+    print(f"unenrolled: board {board} now runs on SQLite only; remove kanban.backend.boards.{board} from the "
+          "owner config, or the next linear-sync enrols it again")
+    return 0
+
+
+def _cmd_linear_release(args: argparse.Namespace, *, post=None, token_source=None) -> int:
+    """:func:`kanban_linear_out.clear_conflict` with the gate's transport; after ``--stands person`` one flush of
+    the card and its receipt. Exit 2: refused with the code (``linear_no_conflict``, ``linear_conflict_unstable``)."""
+    from hermes_cli import kanban_linear_out as lo
+    card = args.task_id
+    with kbc.connect_closing() as conn:
+        rc, bound = _linear_bound(conn, "linear-release", post, token_source)
+        if bound is None:
+            return rc
+        _board, _settings, capture, tr = bound
+        try:
+            lo.clear_conflict(conn, card, tr, stands=args.stands)
+        except lo.LinearOutRefused as exc:
+            return _err(f"kanban: linear-release: {exc.code}: {exc}", 2)
+        if args.stands == "agent":
+            print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
+            return 0
+        print(f"released {card}: the person's text in Linear stands and is now the card's")
+        out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
+        print(f"flush: {out.status} sent={out.sent} confirmed={out.confirmed}"
+              + (f" ({out.reason})" if out.reason else ""))
+    return 0 if out.status == lo.CONFIRMED else 3
+
+
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
@@ -5762,6 +5842,7 @@ _HANDLERS = {
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
+    "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
 }
 
 

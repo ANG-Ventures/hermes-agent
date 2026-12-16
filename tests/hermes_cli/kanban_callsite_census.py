@@ -167,6 +167,11 @@ _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
 _cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")
+# linear-unenrol / linear-release (t_87c7b92b): the drained unenrol with its poll run under the same sync lock hold,
+# and the explicit conflict release; both board-level Linear backend operations on the verb's own handle
+_cls("admin", "hermes_cli.kanban_linear_in.", "_run")
+_cls("admin", "hermes_cli.kanban_linear_out.", "clear_conflict")
+_cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 
 
 def classify(callee: str) -> str:

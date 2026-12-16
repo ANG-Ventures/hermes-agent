@@ -291,11 +291,15 @@ class LinearTransport:
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
-        else:
-            if self._meta(issue) is None and not (_same(issue.get("title"), title)
-                                                  and _same(issue.get("description"), body)):
+        elif self._meta(issue) is None:
+            if not (_same(issue.get("title"), title) and _same(issue.get("description"), body)):
                 # our create landed without its record and the text has changed since: never update over it
                 raise TransportRefused("unconfirmed_create_differs")
+            if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
+                    fields["priority"], str(st["status"]).capitalize()):
+                self._mutate("IssueUpdate", {"id": iid, "input": fields})
+            # else: the create landed whole (a process lost before its record went): only the record is sent
+        else:
             self._mutate("IssueUpdate", {"id": iid, "input": fields})
         self.owned.add(iid)
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}

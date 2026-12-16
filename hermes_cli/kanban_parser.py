@@ -1082,6 +1082,16 @@ _SPECS = [
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
     _cmd("linear-sync", [_arg("--rebuild", action="store_true", help="Run the inbound poll from cursor zero")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
+    _cmd("linear-unenrol", [
+        _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
+             help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),
+    ], help="Linear backend: one inbound poll, then roll the board back to SQLite only (exit 2: refused, held cards "
+            "printed)"),
+    _cmd("linear-release", [
+        _arg("task_id", metavar="CARD"),
+        _arg("--stands", required=True, choices=("agent", "person"),
+             help="Whose text stands: agent (sent over Linear's on the next flush) or person (Linear's applied here)"),
+    ], help="Linear backend: clear a card's recorded conflict once its Linear text reads stable (exit 2: refused)"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

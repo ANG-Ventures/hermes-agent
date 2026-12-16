@@ -703,7 +703,8 @@ def after_verb(marks: list[VerbMark]) -> Optional[dict]:
     for mark in marks:
         try:
             with contextlib.closing(kbc.connect(Path(mark.path))) as conn:
-                if int(conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]) == mark.revision:
+                enr = cap.enrollment(conn)   # None: the verb unenrolled this board (linear-unenrol), nothing to send
+                if enr is None or enr.revision == mark.revision:
                     continue
                 cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
         except Exception as exc:
