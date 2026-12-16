@@ -64,6 +64,9 @@ class ConversationState:
     # Mid-turn /model X, /reasoning X, /fast X in typed order (nothing replaced): each runs as the command
     # at the session's next idle moment (run_busy.take_deferred_setting); a field so clear() drops it.
     deferred_settings: List[Any] = field(default_factory=list)
+    # A person's mid-reply plain-text model/effort/speed request (gateway.settings_followup, cap 4): each
+    # runs as its own turn at the turn-end drain, first in first out; /stop, /new and reset drop it.
+    settings_followups: List[Any] = field(default_factory=list)
     # Follow-up the drain popped that no turn has claimed yet (queue_mgmt.mark_inflight).
     inflight_followup: Any = None
     # A person steer was accepted since the last drain and its place is marked on the items ahead

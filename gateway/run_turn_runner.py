@@ -2221,7 +2221,8 @@ class TurnRunner:
                     resume_reason, ctx.message, interactive=interactive,
                 )
         elif agent_history and agent_history[-1].get("role") == "tool" and interruption_is_fresh:
-            persist_override = ctx.message
+            if not (ctx.persist_user_display_metadata or {}).get("settings_followup"):
+                persist_override = ctx.message   # a settings follow-up keeps its raw words (t_7ee57106)
             ctx.message = (
                 "[System note: A new message has arrived. The conversation "
                 "history contains pending tool outputs from an interrupted turn. "

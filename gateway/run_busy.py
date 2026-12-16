@@ -2121,6 +2121,12 @@ class GatewayBusySessionMixin:
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
             return False  # let default path handle it
+        from gateway import settings_followup
+        _admitted, _ack = settings_followup.admit(self, event, session_key)   # before any queue/steer/interrupt
+        if _admitted:
+            if _ack:
+                await self._send_busy_ack_reply(event, adapter, _ack)
+            return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so
         # queue them through the FIFO (security metadata kept apart).

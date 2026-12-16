@@ -34,6 +34,7 @@ from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_m
 from gateway import inbound_record
 from gateway import inbox_log
 from gateway.wake_kind import STEER, wake_display_metadata
+from gateway.settings_followup import ATTR as SETTINGS_FOLLOWUP, metadata as settings_followup_metadata
 from gateway.session import (
     SessionSource, _session_key_namespace, build_channel_continuity_note,
     build_session_context,
@@ -1785,6 +1786,8 @@ class GatewayTurnMixin:
                 persist_user_message = strip_discord_triggering_note(event, persist_user_message)
         except Exception as _ts_err:
             logger.debug("Message timestamp injection failed (non-fatal): %s", _ts_err)
+        if getattr(event, SETTINGS_FOLLOWUP, False) is True:   # put back past the depth cap (t_7ee57106)
+            persist_user_message = event.text
         return message_text, persist_user_message, persist_user_timestamp
 
     async def _hmwa_stop_typing_for_turn(self, event, source):
@@ -2747,7 +2750,8 @@ class GatewayTurnMixin:
                 persist_user_display_metadata={
                     "gateway_input_owner": prepared.persistence_owner,
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event),
-                    **wake_display_metadata(event), **inbound_record.display_metadata(event)},
+                    **wake_display_metadata(event), **inbound_record.display_metadata(event),
+                    **settings_followup_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
             )
@@ -4470,12 +4474,23 @@ class GatewayTurnMixin:
                                                             generation))
         queue_mgmt.clear_steer_place(self, session_key, adapter)   # the recorded place lives one drain
         if result and adapter and session_key:
-            pending_event = self._select_and_dequeue(session_key, adapter)
-            queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
-                                     generation=generation)
+            # A mid-reply settings request runs first, as its own turn from its own event (t_7ee57106).
+            # Not after an interrupted turn: main's next turn runs (it may be the event-less interrupt text,
+            # which a follow-up here would displace); this one runs when that turn ends, or at the adapter's
+            # idle exit (platforms.base._take_deferred_setting) when nothing follows.
+            from gateway import settings_followup
+            _followup = None if result.get("interrupted") else settings_followup.take(self, session_key)
+            if _followup is not None and not queue_mgmt.mark_inflight(self, session_key, _followup,
+                                                                      generation=generation):
+                self._session_state(session_key).conversation.settings_followups.insert(0, _followup)
+                _followup = None
+            pending_event = _followup if _followup is not None else self._select_and_dequeue(session_key, adapter)
+            if _followup is None:
+                queue_mgmt.mark_inflight(self, session_key, pending_event,   # popped: in no store now
+                                         generation=generation)
             from gateway.kanban_wake_freshness import drop_stale
             # A person item (an absorbed wake included) is kept even when judged stale: its text runs.
-            while (pending_event is not None and await drop_stale(pending_event)
+            while (_followup is None and pending_event is not None and await drop_stale(pending_event)
                    and not queue_mgmt.is_person_item(self, pending_event)):
                 if generation is not None and not self._is_session_run_current(session_key, generation):
                     pending_event = None   # superseded during the await: the stale wake is dropped, nothing popped
@@ -4789,6 +4804,10 @@ class GatewayTurnMixin:
                     next_persist_message = strip_discord_triggering_note(pending_event, _clean)
         except Exception as _ts_err:
             logger.debug("Follow-up timestamp composition failed (non-fatal): %s", _ts_err)
+        if pending_event is not None and getattr(pending_event, SETTINGS_FOLLOWUP, False) is True:
+            # A mid-reply settings request: the persisted text, which session_model's consent check
+            # reads, is the sender's raw words (no name prefix, routing note or expansion; t_7ee57106).
+            next_persist_message = pending_event.text
 
         # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed.
         # See #60671.
@@ -4856,6 +4875,7 @@ class GatewayTurnMixin:
                 persist_user_display_metadata={
                     **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                     **wake_display_metadata(pending_event), **inbound_record.display_metadata(pending_event),
+                    **settings_followup_metadata(pending_event),
                     **(_leftover_steer_meta(result, pending) if pending_event is None else {})} or None,
             )
         except asyncio.CancelledError:

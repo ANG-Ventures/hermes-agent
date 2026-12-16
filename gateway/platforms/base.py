@@ -5107,7 +5107,11 @@ class BasePlatformAdapter(ABC):
         runner = self.gateway_runner
         if getattr(runner, "_draining", False) is not False or not hasattr(runner, "take_deferred_setting"):
             return None
-        return runner.take_deferred_setting(session_key)
+        # A mid-reply settings request admitted after the turn's in-band drain (during final delivery)
+        # or behind a turn that failed: it runs first, as its own turn (gateway.settings_followup).
+        from gateway import settings_followup
+        followup = settings_followup.take(runner, session_key)
+        return followup if followup is not None else runner.take_deferred_setting(session_key)
 
     async def _dispatch_active_session_command(self, event: MessageEvent, session_key: str, cmd: str) -> None:
         """Dispatch a reset-like bypass command (/stop, /new, /reset): keep a guard installed while

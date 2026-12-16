@@ -523,8 +523,13 @@ class GatewayAgentCacheMixin:
             from gateway.queue_mgmt import AUTO_RESET_REASONS
             # An automatic reset keeps mid-turn settings (no reply target); a person's reset drops them.
             _carry_settings = state.conversation.deferred_settings if reason in AUTO_RESET_REASONS else []
+            _carry_followups = state.conversation.settings_followups if reason in AUTO_RESET_REASONS else []
+            if reason not in AUTO_RESET_REASONS:
+                from gateway import settings_followup
+                settings_followup.drop(self, session_key, f"reset:{reason}")
             state.conversation.clear()
             state.conversation.deferred_settings.extend(_carry_settings)
+            state.conversation.settings_followups.extend(_carry_followups)
             if _carry_held:
                 state.conversation.held_queue.extend(_carry_held)
         # Legacy plain-dict stores still in _CONVERSATION_SCOPED_STATE (not yet folded into
@@ -748,6 +753,9 @@ class GatewayAgentCacheMixin:
                 # Synchronous, right after the bump: the slot stays held through the awaits below, and
                 # a command sent in that window waits for the release instead of being rejected.
                 state.turn.stopping = True
+            if _reason.startswith("stop_command") or _reason == "new_command":
+                from gateway import settings_followup   # dropped and logged, never run (t_7ee57106)
+                settings_followup.drop(self, session_key, _reason)
             if _reason.startswith("stop_command"):
                 self._session_state(session_key).conversation.automatic_turns_paused = True
             if _reason.startswith("stop_command") or _reason == "queue_run":

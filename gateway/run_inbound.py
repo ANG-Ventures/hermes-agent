@@ -982,6 +982,10 @@ class GatewayInboundMixin:
         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway import settings_followup
+        _admitted, _ack = settings_followup.admit(self, event, _quick_key)   # FIRST (t_7ee57106)
+        if _admitted:
+            return _ack
         _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)
         if _handled:
             return _result
