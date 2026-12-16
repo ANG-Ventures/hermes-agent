@@ -260,7 +260,7 @@ class WSTransport:
 def _log_final_author_boot() -> None:
     """Once per process: final_author switch, managed-execution and latch state (card t_e0499ad8)."""
     from tui_gateway.final_author import log_boot_once
-    log_boot_once(server._load_cfg())
+    log_boot_once(server._load_cfg)
 
 
 def _ws_peer_label(ws: Any) -> str:

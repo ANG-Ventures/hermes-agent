@@ -724,8 +724,8 @@ class PluginDispatchMixin:
     def invoke_middleware(self, kind: str, **kwargs: Any) -> List[Any]:
         """Call middleware callbacks for *kind* (each isolated); return non-``None`` results."""
         results: List[Any] = []
-        callbacks = list(self._middleware.get(kind, []))
-        if callbacks:  # final_author latch: before the first callback of a non-empty snapshot runs
+        callbacks = self._middleware.get(kind, [])  # the live list, traversed as on base (no copy)
+        if callbacks:  # final_author latch: before the first callback runs
             note_answer_mutator("middleware", kind, site="invoke_middleware")
         for cb in callbacks:
             try:

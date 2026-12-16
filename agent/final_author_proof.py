@@ -21,6 +21,7 @@ import contextvars
 import logging
 import threading
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -68,17 +69,22 @@ def answer_reaching(surface: str, name: Any) -> bool:
 
 def note_answer_mutator(surface: str, name: Any, site: str = "") -> None:
     """Set the latch when ``name`` is answer-reaching. Called BEFORE a registration publishes and
-    BEFORE a non-empty dispatch snapshot runs its first callback. There is no clear."""
+    BEFORE a non-empty dispatch snapshot runs its first callback. There is no clear. Never raises: any
+    failure inside sets the latch (fail closed) and the caller's dispatch proceeds as on base."""
     global _latch_reason
-    if not answer_reaching(surface, name):
-        return
-    with _latch_reason_lock:
-        first = not MUTATOR_LATCH.is_set()
-        MUTATOR_LATCH.set()
+    try:
+        if not answer_reaching(surface, name):
+            return
+        with _latch_reason_lock:
+            first = not MUTATOR_LATCH.is_set()
+            MUTATOR_LATCH.set()
+            if first:
+                _latch_reason = f"surface={surface} name={name} site={site}"
         if first:
-            _latch_reason = f"surface={surface} name={name} site={site}"
-    if first:
-        logger.warning("final_author_latch_set surface=%s name=%s site=%s", surface, name, site)
+            logger.warning("final_author_latch_set surface=%s name=%s site=%s", surface, name, site)
+    except Exception:
+        with suppress(Exception):
+            MUTATOR_LATCH.set()
 
 
 def latch_status() -> dict:
@@ -92,8 +98,11 @@ def latch_status() -> dict:
 class WireFacts:
     """Immutable copy of one assembler's state at ``result()`` (strings copied at feed time)."""
 
-    items: tuple  # ((type, role, phase, ((part_type, part_text), ...)), ...) per done item, in feed order
+    items: tuple  # ((type, role, phase, ((part_type, part_text), ...), item_id), ...) per done item, in feed order
     text_deltas: tuple
+    delta_bindings: tuple  # ((item_id, delta), ...) for every response.output_text.delta, in feed order
+    foreign_event: Any  # first event/item that is neither a message nor reasoning (None when there was none)
+    facts_broken: bool  # a fact read failed: the facts are incomplete, never sealable
     refusal_seen: bool
     has_tool_calls: bool
     pending_tool_calls: bool
@@ -207,7 +216,9 @@ _NARRATION_PHASES = ("commentary", "analysis")
 
 def sealed_final_text(facts: Any) -> Optional[str]:
     """The final text when the assembler facts meet §3.3, else None."""
-    if type(facts) is not WireFacts or facts.refusal_seen or facts.has_tool_calls or facts.pending_tool_calls:
+    if type(facts) is not WireFacts or facts.facts_broken or facts.foreign_event is not None:
+        return None
+    if facts.refusal_seen or facts.has_tool_calls or facts.pending_tool_calls:
         return None
     if not (facts.exited_on_completed and facts.completed_frame_present):
         return None
@@ -215,22 +226,36 @@ def sealed_final_text(facts: Any) -> Optional[str]:
         return None
     if not (isinstance(facts.response_id, str) and facts.response_id):
         return None
-    final_text = None
-    for item_type, role, phase, parts in facts.items:
+    final_text = final_id = None
+    narration_ids = set()
+    for item_type, role, phase, parts, item_id in facts.items:
         if item_type == "reasoning":
             continue
         if item_type != "message":
             return None
         if phase in _NARRATION_PHASES:
+            narration_ids.add(item_id)
             continue
         if phase not in _FINAL_PHASES or role != "assistant" or final_text is not None:
             return None
         if len(parts) != 1 or parts[0][0] != "output_text" or type(parts[0][1]) is not str:
             return None
-        final_text = parts[0][1]
+        final_text, final_id = parts[0][1], item_id
     if final_text is None or not final_text.strip():
         return None
     if "".join(facts.text_deltas) != final_text:
+        return None
+    # Every text delta is bound to its item: the final item's own deltas equal its text, and a delta naming
+    # any other item must belong to a settled narration item.
+    if not (isinstance(final_id, str) and final_id) or final_id in narration_ids:
+        return None
+    final_deltas = []
+    for item_id, delta in facts.delta_bindings:
+        if item_id == final_id:
+            final_deltas.append(delta)
+        elif item_id not in narration_ids or item_id is None:
+            return None
+    if not all(type(d) is str for d in final_deltas) or "".join(final_deltas) != final_text:
         return None
     return final_text
 
@@ -249,7 +274,7 @@ def build_wire_seal(final: Any, *, agent: Any, event_stream: Any, base_url: Any,
         return None
     if managed_relay_active() or not (request_current and writer_current):
         return None
-    if getattr(agent, "_interrupt_requested", True):
+    if getattr(agent, "_interrupt_requested", True) or fallback_active(agent):
         return None
     try:
         backend = getattr(agent, "_is_codex_backend", None)
@@ -266,16 +291,26 @@ def build_wire_seal(final: Any, *, agent: Any, event_stream: Any, base_url: Any,
                     response_id=facts.response_id, final_text=text)
 
 
-def new_wire_attempt_id() -> str:
-    return uuid.uuid4().hex
+def fallback_active(agent: Any) -> bool:
+    """True when the agent is on a fallback rung (even one that lands on the verified route); fails closed."""
+    try:
+        return getattr(agent, "_fallback_activated", True) is not False or bool(
+            getattr(agent, "_provider_fallback_active", False))
+    except Exception:
+        return True
+
+
+def new_wire_attempt_id() -> Optional[str]:
+    try:
+        return uuid.uuid4().hex
+    except Exception:
+        return None
 
 
 def strip_seal(obj: Any) -> Any:
     """Drop a seal from a response that went through a managed Relay execute."""
-    try:
+    with suppress(Exception):
         vars(obj).pop("_hermes_wire_seal", None)
-    except TypeError:
-        pass
     return obj
 
 
@@ -300,26 +335,26 @@ def mint_if_proven(agent: Any, *, response: Any, finish_reason: Any, content: An
                    failed: Any) -> Optional[str]:
     """Called once, at the normal accepted break of ``finish_text_response``. Returns the first
     unmet condition (diagnostic only) or None when a proof was minted. Never raises."""
-    holder = current_holder()
-    if holder is None:
-        return "no_holder"
     try:
+        holder = current_holder()
+        if holder is None:
+            return "no_holder"
         reason = _mint_reason(agent, holder, response=response, finish_reason=finish_reason, content=content,
                               final_response=final_response, promoted=promoted,
                               placeholder_route=placeholder_route, stitched=stitched,
                               transformed=transformed, failed=failed)
+        if reason is None:
+            seal = getattr(response, "_hermes_wire_seal")
+            proof = FinalProof(run_token=holder.run_token, turn_id=str(getattr(agent, "_current_turn_id", "") or ""),
+                               api_request_id=seal.api_request_id, wire_attempt_id=seal.wire_attempt_id,
+                               response_id=seal.response_id, text=final_response)
+            if not holder.mint(proof):
+                reason = "second_mint"
     except Exception:
-        logger.debug("final_author mint check raised", exc_info=True)
         reason = "mint_error"
-    if reason is None:
-        seal = getattr(response, "_hermes_wire_seal")
-        proof = FinalProof(run_token=holder.run_token, turn_id=str(getattr(agent, "_current_turn_id", "") or ""),
-                           api_request_id=seal.api_request_id, wire_attempt_id=seal.wire_attempt_id,
-                           response_id=seal.response_id, text=final_response)
-        if not holder.mint(proof):
-            reason = "second_mint"
     if reason is not None:
-        logger.info("final_author_runtime_reason=%s", reason)
+        with suppress(Exception):
+            logger.info("final_author_runtime_reason=%s", reason)
     return reason
 
 
@@ -359,6 +394,8 @@ def _mint_reason(agent: Any, holder: AuthorshipHolder, *, response: Any, finish_
         return reg
     if managed_relay_active():
         return "managed_relay"
+    if fallback_active(agent):
+        return "fallback"
     if getattr(agent, "_interrupt_requested", True) or failed:
         return "interrupted_or_failed"
     return None
@@ -366,7 +403,8 @@ def _mint_reason(agent: Any, holder: AuthorshipHolder, *, response: Any, finish_
 
 # ── gateway decision (§6) ────────────────────────────────────────────────────────────────────
 def decide_label(holder: Any, result: Any, raw: Any, status: Any, payload: Any) -> tuple[str, str]:
-    """``(label, reason)`` for one successful completion emit. Rechecks the latch at delivery."""
+    """``(label, reason)`` for one successful completion emit. Rechecks the latch and the managed-execution
+    consumer set at delivery."""
     try:
         if not isinstance(holder, AuthorshipHolder):
             return RUNTIME, "no_holder"
@@ -377,6 +415,8 @@ def decide_label(holder: Any, result: Any, raw: Any, status: Any, payload: Any) 
             return RUNTIME, "token"
         if MUTATOR_LATCH.is_set():
             return RUNTIME, "mutator_latch"
+        if managed_relay_active():
+            return RUNTIME, "managed_relay"
         if status != "complete" or not isinstance(result, dict) or result.get("completed") is not True:
             return RUNTIME, "status"
         for key in ("failed", "partial", "interrupted", "error", "response_transformed"):
@@ -395,7 +435,7 @@ def decide_label(holder: Any, result: Any, raw: Any, status: Any, payload: Any) 
 __all__ = [
     "ANSWER_REACHING_HOOKS", "ANSWER_REACHING_MIDDLEWARE", "ANSWER_SAFE_HOOKS", "ANSWER_SAFE_MIDDLEWARE",
     "AuthorshipHolder", "FinalProof", "MODEL", "MUTATOR_LATCH", "RUNTIME", "VERIFIED_ROUTES", "WireSeal",
-    "bind_holder", "build_wire_seal", "current_holder", "decide_label", "latch_status", "live_route_ok",
+    "bind_holder", "build_wire_seal", "current_holder", "decide_label", "fallback_active", "latch_status", "live_route_ok",
     "mint_if_proven", "new_wire_attempt_id", "note_answer_mutator", "reset_holder", "route_key",
     "sealed_final_text", "strip_seal",
 ]

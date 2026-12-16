@@ -709,8 +709,9 @@ def _event_frame(event: str, sid: str, payload: dict | None = None) -> dict:
     params: dict = {"type": event, "session_id": sid, **({"payload": payload} if payload is not None else {})}
     frame = {"jsonrpc": "2.0", "method": "event", "params": params}
     if event == "message.complete":
-        from tui_gateway.final_author import note_frame
-        note_frame(frame)  # final_author reads the seq write_json stamps onto this exact frame
+        with contextlib.suppress(Exception):  # final_author reads the seq write_json stamps onto this exact frame
+            from tui_gateway.final_author import note_frame
+            note_frame(frame)
     return frame
 
 

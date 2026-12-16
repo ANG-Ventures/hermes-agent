@@ -2570,7 +2570,11 @@ def _(rid, params: dict) -> dict:
 def _(rid, params: dict) -> dict:
     """final_author of one delivered ``message.complete`` frame, keyed by the frame's boot id (the
     ``gateway.ready`` / replay ``epoch`` it arrived under), the runtime session id and its ``seq``.
-    ``model`` only when this live process recorded that exact frame as the model's reply; else ``runtime``."""
+    ``model`` only when this live process recorded that exact frame as the model's reply; else ``runtime``.
+    With ``final_author.enabled`` not true this answers exactly as an unknown method (dispatch gates it too)."""
+    switch_on = _final_author_switch_on()
+    if not switch_on:
+        return _unknown_method_err(rid, "message.authorship")
     sid, boot_id, seq = params.get("session_id"), params.get("boot_id"), params.get("seq")
     if type(sid) is not str or not sid:
         return _err(rid, 4006, "session_id required")
@@ -2580,7 +2584,7 @@ def _(rid, params: dict) -> dict:
     if err:
         return err
     from tui_gateway import final_author as _final_author
-    return _ok(rid, _final_author.lookup(session, sid, boot_id, seq))
+    return _ok(rid, _final_author.lookup(session, sid, boot_id, seq, switch_on=switch_on))
 
 
 @method("session.events.stats")

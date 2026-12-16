@@ -5,7 +5,9 @@ interpreter: ``python -m tests.agent.final_author_driver <scenario> [<scenario> 
 line per scenario. Each scenario drives a REAL ``AIAgent`` turn: provider I/O is a list of raw Responses
 SSE event objects fed to the real ``run_codex_stream`` (assembler, Relay stream wrapper, normalizer, loop,
 ``finish_text_response``), then the real gateway decision, the real ``message.complete`` emit through
-``server._emit`` (``write_json`` stamps the seq) and the real ``message.authorship`` RPC handler.
+``server._emit`` (``write_json`` stamps the seq) and ``message.authorship`` through the real JSON-RPC dispatch
+(``server.handle_request``: switch gate, contract validation, handler). The switch is read per turn through the
+real config loader (``server._load_cfg``) from ``$HERMES_HOME/config.yaml``; the test writes it there.
 """
 
 from __future__ import annotations
@@ -49,14 +51,15 @@ def completed(rid="resp_1", status="completed", **extra):
 
 
 def answer_events(text=ANSWER, *, rid="resp_1", deltas=None, terminal=True, prefix=(), refusal_delta=None,
-                  parts=None, status="completed"):
+                  parts=None, status="completed", delta_item_id="msg_1", extra=()):
     events = [ev("response.created", response=SimpleNamespace(id=rid, status="in_progress")), *prefix,
               ev("response.output_item.added", output_index=len(prefix),
                  item=SimpleNamespace(type="message", id="msg_1", role="assistant", phase="final_answer", content=[]))]
     for delta in (deltas if deltas is not None else [text]):
-        events.append(ev("response.output_text.delta", delta=delta, item_id="msg_1", output_index=len(prefix)))
+        events.append(ev("response.output_text.delta", delta=delta, item_id=delta_item_id, output_index=len(prefix)))
     if refusal_delta is not None:
         events.append(ev("response.refusal.delta", delta=refusal_delta, item_id="msg_1"))
+    events.extend(extra)
     events.append(ev("response.output_item.done", output_index=len(prefix), item=message_item(text, parts=parts)))
     if terminal:
         events.append(completed(rid, status=status))
@@ -153,15 +156,15 @@ class Gateway:
             return True
         server.write_json = _write_json
 
-    def run_turn(self, agent, prompt="Turn on the lamp.", *, enabled=True):
-        from agent import final_author_proof as fap
-        holder = fap.AuthorshipHolder(agent) if enabled else None
-        st = SimpleNamespace(authorship=holder, result=None)
-        token = fap.bind_holder(holder)
+    def run_turn(self, agent, prompt="Turn on the lamp."):
+        """The production bind (``prompt_turn._bind_final_author_holder``): switch read through the real loader."""
+        st = SimpleNamespace(authorship=None, result=None)
+        reset = self.server._bind_final_author_holder(st, agent)
         try:
             st.result = agent.run_conversation(prompt)
         finally:
-            fap.reset_holder(token)
+            if reset is not None:
+                reset()
         return st
 
     def complete(self, st, *, raw=None, status=None, payload_extra=None):
@@ -174,10 +177,24 @@ class Gateway:
         return frame["params"]["seq"], payload
 
     def authorship(self, seq, boot_id=None, sid=None):
+        """``message.authorship`` through the real JSON-RPC dispatch."""
         from tui_gateway.event_replay import replay_epoch
         params = {"session_id": sid or self.sid, "boot_id": replay_epoch() if boot_id is None else boot_id,
                   "seq": seq}
-        return self.server._methods["message.authorship"]("rid", params)
+        return self.server.handle_request({"jsonrpc": "2.0", "id": "rid", "method": "message.authorship",
+                                           "params": params})
+
+
+def set_switch(on):
+    """Rewrite ``final_author.enabled`` in the process's config.yaml (the real loader re-reads on change)."""
+    import pathlib
+    import time
+    path = pathlib.Path(os.environ["HERMES_HOME"]) / "config.yaml"
+    lines = [ln for ln in (path.read_text().splitlines() if path.exists() else [])
+             if ln not in ("final_author:", "  enabled: true", "  enabled: false")]
+    lines += ["final_author:", f"  enabled: {'true' if on else 'false'}"]
+    time.sleep(0.01)  # a distinct mtime for the loader's signature check
+    path.write_text("\n".join(lines) + "\n")
 
 
 def _mint_reason_capture():
@@ -195,16 +212,17 @@ def _mint_reason_capture():
     return reasons
 
 
-def turn(scripts, *, gateway=None, agent=None, prompt="Turn on the lamp.", enabled=True, **agent_kw):
+def turn(scripts, *, gateway=None, agent=None, prompt="Turn on the lamp.", **agent_kw):
     agent = agent or build_agent(**agent_kw)
     script_client(agent, scripts, base_url=agent_kw.get("base_url", CODEX_URL))
     gateway = gateway or Gateway()
-    st = gateway.run_turn(agent, prompt, enabled=enabled)
+    st = gateway.run_turn(agent, prompt)
     seq, payload = gateway.complete(st)
     rpc = gateway.authorship(seq)
     return {"final_response": st.result.get("final_response"), "completed": st.result.get("completed"),
             "proof": st.authorship is not None and st.authorship.proof is not None,
-            "label": (rpc.get("result") or {}).get("final_author"), "rpc": rpc, "seq": seq}
+            "label": (rpc.get("result") or {}).get("final_author"), "rpc": rpc, "seq": seq,
+            "error_code": (rpc.get("error") or {}).get("code")}
 
 
 # ── scenarios ────────────────────────────────────────────────────────────────────────────────
@@ -223,7 +241,91 @@ def clean_sol():
 
 @scenario
 def clean_sol_switch_off():
-    return turn([answer_events()], enabled=False)
+    """Switch off: the completion emit is the base ``_emit`` call (one call, same args), nothing is captured
+    or recorded on the session, and message.authorship answers exactly as an unknown method."""
+    set_switch(False)
+    try:
+        gw = Gateway()
+        calls, original = [], gw.server._emit
+
+        def _spy(event, sid, payload=None):
+            calls.append((event, sid, payload))
+            return original(event, sid, payload)
+        gw.server._emit = _spy
+        try:
+            out = turn([answer_events()], gateway=gw)
+        finally:
+            gw.server._emit = original
+        unknown = gw.server.handle_request({"jsonrpc": "2.0", "id": "rid", "method": "message.no_such_method",
+                                            "params": {}})
+        direct = gw.server._methods["message.authorship"]("rid", {"session_id": gw.sid, "boot_id": "x", "seq": 1})
+        out.update(
+            holder_bound=out["proof"], emit_calls=[[e, s, p is not None and p.get("text")] for e, s, p in calls],
+            session_keys=sorted(k for k in gw.session if k.startswith("_authorship")),
+            error_message=(out["rpc"].get("error") or {}).get("message"),
+            unknown_message=(unknown.get("error") or {}).get("message"),
+            direct_code=(direct.get("error") or {}).get("code"))
+        return out
+    finally:
+        set_switch(True)
+
+
+@scenario
+def switch_flipped_off_after_record():
+    """Recorded as model with the switch on; switched off at lookup time: unknown method, lookup runtime."""
+    from tui_gateway import final_author as fa
+    from tui_gateway.event_replay import replay_epoch
+    gw = Gateway()
+    out = turn([answer_events()], gateway=gw)
+    set_switch(False)
+    try:
+        off = gw.authorship(out["seq"])
+        direct = fa.lookup(gw.session, gw.sid, replay_epoch(), out["seq"], switch_on=False)["final_author"]
+    finally:
+        set_switch(True)
+    back_on = gw.authorship(out["seq"])["result"]["final_author"]
+    return {"on": out["label"], "off_code": (off.get("error") or {}).get("code"), "off_lookup": direct,
+            "back_on": back_on}
+
+
+@scenario
+def refusal_done_without_delta():
+    return turn([answer_events(extra=[ev("response.refusal.done", refusal="I can't", item_id="msg_1")])])
+
+
+@scenario
+def web_search_call_announced_never_settled():
+    call = SimpleNamespace(type="web_search_call", id="ws_1", status="in_progress")
+    prefix = (ev("response.output_item.added", output_index=0, item=call),
+              ev("response.web_search_call.in_progress", item_id="ws_1", output_index=0))
+    return turn([answer_events(prefix=prefix)])
+
+
+@scenario
+def web_search_call_in_progress_event_only():
+    return turn([answer_events(prefix=(ev("response.web_search_call.searching", item_id="ws_1", output_index=0),))])
+
+
+@scenario
+def other_tool_kind_event():
+    return turn([answer_events(prefix=(ev("response.file_search_call.in_progress", item_id="fs_1", output_index=0),))])
+
+
+@scenario
+def delta_names_another_item():
+    return turn([answer_events(delta_item_id="msg_other")])
+
+
+@scenario
+def fallback_lands_on_verified_route():
+    """The agent is on a fallback rung whose tuple is the verified Sol route: never seals, never mints."""
+    agent = build_agent()
+
+    def _on_fallback_rung():  # the rung is active for this attempt (set after the turn's primary restore)
+        agent._fallback_activated = True
+        agent._provider_fallback_active = True
+        return answer_events()
+    return turn([_on_fallback_rung], agent=agent)
 
 
 @scenario
@@ -426,12 +528,43 @@ def metrics_on_managed_execution():
 
 
 @scenario
+def managed_on_after_record():
+    """A managed-execution consumer appears after a clean model record: lookup re-reads it -> runtime."""
+    from agent import relay_runtime
+    gw = Gateway()
+    out = turn([answer_events()], gateway=gw)
+    runtime = relay_runtime.get_runtime(create=True)
+    runtime.retain_managed_execution("hermes.nemo_relay.shared_metrics.test")
+    return {"before": out["label"], "managed": runtime.managed_execution_enabled(),
+            "after": gw.authorship(out["seq"])["result"]["final_author"]}
+
+
+@scenario
+def latch_set_during_frame_write():
+    """The latch is set while the completion frame is being written: the stored record is runtime."""
+    from hermes_cli import plugins as p
+    gw = Gateway()
+    inner = gw.server.write_json
+
+    def _write_json(obj):
+        if (obj.get("params") or {}).get("type") == "message.complete":
+            ctx = p.PluginContext(SimpleNamespace(name="W", key="W", source="user", path="", version="0"),
+                                  p.get_plugin_manager())
+            ctx.register_hook("post_api_request", lambda **kw: None)
+        return inner(obj)
+    gw.server.write_json = _write_json
+    out = turn([answer_events()], gateway=gw)
+    from tui_gateway.final_author import _RECORD_KEY
+    return {"proof": out["proof"], "record_label": gw.session[_RECORD_KEY].label, "label": out["label"]}
+
+
+@scenario
 def metrics_on_real_subscriber():
     """The real shared-metrics subscriber, enabled by config: retains managed execution -> runtime."""
     import pathlib
     import tempfile
     home = pathlib.Path(tempfile.mkdtemp(prefix="fa-metrics-"))
-    (home / "config.yaml").write_text("telemetry:\n  shared_metrics:\n    enabled: true\n")
+    (home / "config.yaml").write_text("telemetry:\n  shared_metrics:\n    enabled: true\nfinal_author:\n  enabled: true\n")
     os.environ["HERMES_HOME"] = str(home)
     from agent import relay_runtime
     from hermes_cli.observability import relay_shared_metrics as m
@@ -448,16 +581,20 @@ def clanker_config_no_metrics():
     import pathlib
     import tempfile
     home = pathlib.Path(tempfile.mkdtemp(prefix="fa-clanker-"))
-    (home / "config.yaml").write_text("model:\n  default: gpt-6.2-sol\n  provider: openai-codex\n")
+    (home / "config.yaml").write_text(
+        "model:\n  default: gpt-6.2-sol\n  provider: openai-codex\nfinal_author:\n  enabled: true\n")
     os.environ["HERMES_HOME"] = str(home)
     from agent import final_author_proof as fap
     from agent import relay_runtime
     from hermes_cli import lifecycle
     from hermes_cli.observability import relay_shared_metrics as m
     relay_runtime.get_runtime(create=True)
+    gw = Gateway()
     out = {"metrics_enabled": m.enabled(), "managed": fap.managed_relay_active(),
-           "lifecycle_post_api_request": lifecycle.has_hook("post_api_request")}
-    out.update(turn([answer_events()]))
+           "lifecycle_post_api_request": lifecycle.has_hook("post_api_request"),
+           "switch_from_loader": gw.server._load_cfg().get("final_author"),
+           "config_path": str(gw.server._active_config_path())}
+    out.update(turn([answer_events()], gateway=gw))
     out["latch"] = fap.latch_status()
     return out
 
@@ -484,7 +621,10 @@ def strict_seq_typing():
     for name, seq in (("bool", True), ("str", str(out["seq"])), ("float", float(out["seq"]))):
         r = m("rid", {"session_id": gw.sid, "boot_id": replay_epoch(), "seq": seq})
         res[name] = (r.get("error") or {}).get("code")
-    res["int"] = m("rid", {"session_id": gw.sid, "boot_id": replay_epoch(), "seq": out["seq"]})["result"]
+        d = gw.server.handle_request({"jsonrpc": "2.0", "id": "rid", "method": "message.authorship",
+                                      "params": {"session_id": gw.sid, "boot_id": replay_epoch(), "seq": seq}})
+        res[f"dispatch_{name}"] = sorted(d)
+    res["int"] = gw.authorship(out["seq"])["result"]
     return res
 
 
@@ -537,7 +677,7 @@ def forked_child_refuses():
         try:
             from tui_gateway import final_author as fa
             from tui_gateway.event_replay import replay_epoch
-            ans = fa.lookup(gw.session, gw.sid, replay_epoch(), out["seq"])["final_author"]
+            ans = fa.lookup(gw.session, gw.sid, replay_epoch(), out["seq"], switch_on=True)["final_author"]
             os.write(w, ans.encode())
         finally:
             os._exit(0)

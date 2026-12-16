@@ -857,17 +857,16 @@ def _invoke_agent(
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
         "session.title", sid, {"session_id": _k, "title": t})
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
-    # final_author: a fresh holder per run, bound only around run_conversation (the mint runs on this thread).
-    from agent import final_author_proof as _fap
-    from tui_gateway import final_author as _final_author
-    st.authorship = _fap.AuthorshipHolder(agent) if _final_author.enabled(_load_cfg()) else None
-    _holder_token = _fap.bind_holder(st.authorship)
+    _holder_reset = None
     try:
+        _holder_reset = _bind_final_author_holder(st, agent)
         from agent.notification_presentation import notification_turn, event_presentation_muted
         with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
             st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
-        _fap.reset_holder(_holder_token)
+        if _holder_reset is not None:
+            with contextlib.suppress(Exception):
+                _holder_reset()
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()
@@ -1062,15 +1061,35 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     return payload, raw, status
 
 
+def _bind_final_author_holder(st: _TurnRun, agent: Any):
+    """final_author: with the switch on, bind a fresh holder for this run (the mint runs on this thread) and
+    return its reset; with the switch off, or on any failure, bind nothing and return None. Never raises."""
+    try:
+        from tui_gateway import final_author as _final_author
+        st.authorship = _final_author.holder_for_turn(agent, _load_cfg)
+        if st.authorship is None:
+            return None
+        from agent import final_author_proof as _fap
+        token = _fap.bind_holder(st.authorship)
+        return lambda: _fap.reset_holder(token)
+    except Exception:
+        logger.debug("final_author holder bind failed", exc_info=True)
+        st.authorship = None
+        return None
+
+
 def _emit_message_complete(sid: str, session: dict, st: Any, payload: dict, raw: Any, status: Any) -> bool:
-    """The successful ``message.complete`` emit: payload unchanged, final_author label recorded by seq (§§6-7)."""
-    from agent.final_author_proof import decide_label
-    from tui_gateway import final_author as _final_author
+    """The successful ``message.complete`` emit. Switch off (no holder this run): the base ``_emit`` call.
+    Switch on: the same emit first, then the final_author label recorded by its seq (§§6-7)."""
     holder = getattr(st, "authorship", None)
-    label, reason = decide_label(holder, getattr(st, "result", None), raw, status, payload)
-    if holder is not None:
-        logger.info("final_author_decision label=%s reason=%s session=%s", label, reason, sid)
-    return _final_author.emit_message_complete(sid, session, payload, label, emit=_emit)
+    if holder is None:
+        return _emit("message.complete", sid, payload)
+    try:
+        from tui_gateway.final_author import emit_message_complete
+    except Exception:
+        return _emit("message.complete", sid, payload)
+    return emit_message_complete(sid, session, payload, holder, getattr(st, "result", None), raw, status,
+                                 emit=_emit)
 
 
 def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseException) -> None:

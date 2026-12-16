@@ -944,9 +944,10 @@ class _CodexResponseAssembler:
     terminal_service_tier = None  # the tier the backend SERVED (may differ from the one requested)
     # terminal_status defaults to "completed", so settlement needs an explicitly observed response.completed frame.
     saw_response_completed = False
-    # final_author wire facts (agent/final_author_proof.py): read from the frames themselves, never the defaults above.
-    refusal_seen = exited_on_completed = completed_frame_present = False
-    frame_status = frame_error = frame_incomplete = None
+    # final_author wire facts (agent/final_author_proof.py): read from the frames themselves, never the defaults
+    # above, by ``_observe_wire`` only. A failed read sets ``facts_broken`` (no seal); the stream is unaffected.
+    refusal_seen = completed_frame_present = facts_broken = False
+    frame_status = frame_error = frame_incomplete = foreign_event = None
     last_fed_type = ""
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
@@ -961,8 +962,10 @@ class _CodexResponseAssembler:
         # first-observed (sequence, output_index) per announced item id so a later .done keeps its announced position.
         self.pending_function_calls: Dict[str, Dict[str, Any]] = {}
         self.announced_output_order: Dict[str, tuple] = {}
-        # Immutable (type, role, phase, ((part_type, part_text), ...)) per done item, copied at feed time.
+        # Immutable (type, role, phase, ((part_type, part_text), ...), item_id) per done item, copied at feed time;
+        # (item_id, delta) per output_text delta.
         self.item_snapshots: List[tuple] = []
+        self.delta_bindings: List[tuple] = []
 
     def _safe(self, cb: Callable | None, label: str, *args: Any) -> None:
         _call_guarded(cb, f"Codex stream {label} raised", args=args)
@@ -1015,7 +1018,6 @@ class _CodexResponseAssembler:
         # channel instead of output_text. It is answer text — a refusal-only stream must not end
         # with zero content and "did not emit a terminal response". The done item's ``refusal``
         # part is read by the normalizer; the deltas cover backends that omit the done item.
-        self.refusal_seen = True
         refusal_text = _event_field(event, "delta", "")
         if isinstance(refusal_text, str) and refusal_text:
             self.text_deltas.append(refusal_text)
@@ -1049,7 +1051,6 @@ class _CodexResponseAssembler:
         if done_item is None:
             return
         self.output_items.append(done_item)
-        self.item_snapshots.append(_item_snapshot(done_item))
         # Reuse the announced position when known (fresh tail sequence for unannounced items); the .done
         # event's own output_index wins over the announced one.
         done_id = str(_event_field(done_item, "id", ""))
@@ -1079,11 +1080,6 @@ class _CodexResponseAssembler:
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
             elif event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
-            if event_type == "response.completed":
-                self.completed_frame_present = True
-                self.frame_status = _event_field(resp_obj, "status")
-                self.frame_error = _event_field(resp_obj, "error")
-                self.frame_incomplete = _event_field(resp_obj, "incomplete_details")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
         self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
         return True
@@ -1105,7 +1101,7 @@ class _CodexResponseAssembler:
         """Process one event; True when the stream hit a terminal frame."""
         event_type = _event_field(event, "type", "")
         event_type = event_type if isinstance(event_type, str) else ""
-        self.last_fed_type = event_type
+        self._observe_wire(event, event_type)
         handler = self._EXACT_HANDLERS.get(event_type) or next((h for m, h in self._FUZZY_HANDLERS if m(event_type)), None)
         return bool(handler(self, event, event_type)) if handler is not None else False
 
@@ -1147,17 +1143,69 @@ class _CodexResponseAssembler:
             id=self.terminal_response_id, model=self.model, incomplete_details=self.terminal_incomplete_details,
             error=self.terminal_error, service_tier=self.terminal_service_tier)
         # Private (``_``-prefixed names are skipped by every response dump); run_codex_stream pops it.
-        final._hermes_wire_facts = self.wire_facts()
+        if (facts := self.wire_facts()) is not None:
+            final._hermes_wire_facts = facts
         return final
 
+    def _observe_wire(self, event: Any, event_type: str) -> None:
+        """final_author: copy the wire facts one event carries. Never raises (a failure only drops the seal)."""
+        try:
+            self.last_fed_type = event_type
+            family = event_type[len("response."):].split(".", 1)[0] if event_type.startswith("response.") else ""
+            if "refusal" in event_type:
+                self.refusal_seen = True
+            if family not in _WIRE_FAMILIES and self.foreign_event is None:
+                self.foreign_event = event_type or "<untyped>"
+            if family == "output_item":
+                item = _event_field(event, "item")
+                item_type = _event_field(item, "type", None)
+                if item_type not in _WIRE_ITEM_TYPES and self.foreign_event is None:
+                    self.foreign_event = f"{event_type}:{item_type}"
+                if event_type == "response.output_item.done" and item is not None:
+                    self.item_snapshots.append(_item_snapshot(item))
+            elif event_type == "response.output_text.delta":
+                delta = _event_field(event, "delta", "")
+                if delta:
+                    item_id = _event_field(event, "item_id", None)
+                    self.delta_bindings.append((item_id if type(item_id) is str else None,
+                                                delta if type(delta) is str else None))
+            elif event_type == "response.completed":
+                resp_obj = _event_field(event, "response")
+                if resp_obj is not None:
+                    self.completed_frame_present = True
+                    self.frame_status = _event_field(resp_obj, "status")
+                    self.frame_error = _event_field(resp_obj, "error")
+                    self.frame_incomplete = _event_field(resp_obj, "incomplete_details")
+        except Exception:
+            self.facts_broken = True
+
     def wire_facts(self) -> Any:
-        from agent.final_author_proof import WireFacts
-        return WireFacts(
-            items=tuple(self.item_snapshots), text_deltas=tuple(self.text_deltas), refusal_seen=self.refusal_seen,
-            has_tool_calls=bool(self.has_tool_calls), pending_tool_calls=bool(self.pending_function_calls),
-            exited_on_completed=self.exited_on_completed, completed_frame_present=self.completed_frame_present,
-            frame_status=self.frame_status, frame_error=self.frame_error, frame_incomplete=self.frame_incomplete,
-            response_id=self.terminal_response_id if self.completed_frame_present else None)
+        """Immutable WireFacts for the seal, or None when they cannot be built (never raises)."""
+        try:
+            from agent.final_author_proof import WireFacts
+            return WireFacts(
+                items=tuple(self.item_snapshots), text_deltas=tuple(self.text_deltas),
+                delta_bindings=tuple(self.delta_bindings), foreign_event=self.foreign_event,
+                facts_broken=bool(self.facts_broken), refusal_seen=self.refusal_seen,
+                has_tool_calls=bool(self.has_tool_calls), pending_tool_calls=bool(self.pending_function_calls),
+                # The consume loop stops on the first terminal frame it feeds; an interrupt stops BEFORE feeding.
+                exited_on_completed=self.last_fed_type == "response.completed",
+                completed_frame_present=self.completed_frame_present, frame_status=self.frame_status,
+                frame_error=self.frame_error, frame_incomplete=self.frame_incomplete,
+                response_id=self.terminal_response_id if self.completed_frame_present else None)
+        except Exception:
+            logger.debug("final_author wire facts unavailable", exc_info=True)
+            return None
+
+
+# final_author: event families and item types a sealable stream may carry; anything else (web_search_call,
+# every other tool kind, unknown events) is foreign activity and vetoes the seal.
+_WIRE_FAMILIES = frozenset({
+    "created", "queued", "in_progress", "completed", "incomplete", "failed", "output_item", "content_part",
+    "output_text", "reasoning", "reasoning_text", "reasoning_summary", "reasoning_summary_part",
+    "reasoning_summary_text",
+})
+_WIRE_ITEM_TYPES = frozenset({"message", "reasoning"})
 
 
 def _item_snapshot(item: Any) -> tuple:
@@ -1171,7 +1219,8 @@ def _item_snapshot(item: Any) -> tuple:
     )
     raw_phase = _event_field(item, "phase", None)
     phase = None if raw_phase is None else _message_phase(item) or "<invalid>"
-    return (_str(_event_field(item, "type", None)), _str(_event_field(item, "role", None)), phase, parts)
+    return (_str(_event_field(item, "type", None)), _str(_event_field(item, "role", None)), phase, parts,
+            _str(_event_field(item, "id", None)))
 
 
 def _consume_codex_event_stream(
@@ -1198,10 +1247,7 @@ def _consume_codex_event_stream(
                 raise  # watchdog / cancellation control flow must propagate
             except Exception:
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
-        if interrupt_check is not None and interrupt_check():
-            break
-        if assembler.feed(event):
-            assembler.exited_on_completed = assembler.last_fed_type == "response.completed"
+        if (interrupt_check is not None and interrupt_check()) or assembler.feed(event):
             break
     return assembler.result()
 
@@ -1239,11 +1285,10 @@ def _attach_wire_seal(final: Any, *, agent: Any, event_stream: Any, active_clien
             final, agent=agent, event_stream=event_stream, base_url=str(getattr(active_client, "base_url", "") or ""),
             model=model, api_request_id=api_request_id, wire_attempt_id=wire_attempt_id,
             request_current=request_current(), writer_current=writer_current())
+        if seal is not None:
+            final._hermes_wire_seal = seal
     except Exception:
         logger.debug("final_author wire seal check raised", exc_info=True)
-        seal = None
-    if seal is not None:
-        final._hermes_wire_seal = seal
 
 
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):

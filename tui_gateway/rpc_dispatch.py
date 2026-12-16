@@ -5,6 +5,24 @@ from __future__ import annotations
 from .method_ctx import bind_module
 
 
+# Methods that exist only while their switch is on; off, they answer exactly as an unknown method.
+_SWITCHED_METHODS = frozenset({"message.authorship"})
+
+
+def _unknown_method_err(rid, method) -> dict:
+    return _err(rid, -32601, f"unknown method: {method} — the client and the Hermes backend are out of sync "
+                "(different versions); run `hermes update` and restart both")
+
+
+def _final_author_switch_on() -> bool:
+    """``final_author.enabled`` read now from the effective config; any failure reads as off."""
+    try:
+        from tui_gateway.final_author import enabled
+        return enabled(_load_cfg())
+    except Exception:
+        return False
+
+
 def handle_request(req: dict) -> dict | None:
     from hermes_cli.backend_retirement import retirement
 
@@ -19,9 +37,8 @@ def _handle_admitted_request(req: dict) -> dict | None:
     if isinstance(normalized, dict):
         return normalized
     rid, method, params = normalized
-    if not (fn := _methods.get(method)):
-        return _err(rid, -32601, f"unknown method: {method} — the client and the Hermes backend are out of sync "
-                    "(different versions); run `hermes update` and restart both")
+    if not (fn := _methods.get(method)) or (method in _SWITCHED_METHODS and not _final_author_switch_on()):
+        return _unknown_method_err(rid, method)
     # Test doubles register straight into ``_methods`` without a contract; every production
     # handler comes through ``register_method`` and therefore has one.
     contract = _contracts.METHODS.get(method)
