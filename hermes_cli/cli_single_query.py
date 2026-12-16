@@ -533,13 +533,17 @@ def _install_single_query_signal_handlers(cli):
             _agent._turn_terminal_error = (
                 getattr(_agent, "_current_turn_id", None), f"signal_{int(signum)}",
             )
-        # Record BEFORE the grace below: a caller's SIGKILL can land inside it. Kanban workers
-        # write their real row in _finalize_signaled_kanban_worker below.
+        # Record BEFORE the grace below: a caller's SIGKILL can land inside it. Kanban workers too:
+        # _finalize_signaled_kanban_worker flushes state.db before its real row, and a worker that
+        # dies in that flush (write-lock wait, then SIGKILL or the SIGALRM deadman) left its calls
+        # with no turns row (t_904d7349). The real row written below still supersedes this one.
         _recorder = None
-        if signum != _signal.SIGINT and not os.environ.get("HERMES_KANBAN_TASK"):
+        if signum != _signal.SIGINT:
             _recorder = _start_abandoned_turn_record(_agent, signum, _abandon_fired)
         _interrupt_agent_for_signal(_agent, signum)
-        if _recorder is not None:
+        if _recorder is not None and not os.environ.get("HERMES_KANBAN_TASK"):
+            # Kanban: no join here. The record runs during the grace above, so the exit receipt and
+            # the state.db flush start no later than before; it is joined after the flush below.
             _recorder.join(timeout=_record_wait)
         # Kanban: a non-daemon worker blocked in _wait_for_process survives KeyboardInterrupt
         # and the dispatcher sees 'running' forever, so os._exit(0) (SIGALRM deadman guards
@@ -577,6 +581,10 @@ def _install_single_query_signal_handlers(cli):
             # usage deltas) never become durable (#88583 / #50881 class). Best-effort under the SIGALRM
             # deadman above.
             _finalize_signaled_kanban_worker(cli, signum)
+            if _recorder is not None:
+                # The real emit stands down after 2 s while the record holds the session-end lock
+                # (waiting on turns.db): let the record finish, under the SIGALRM deadman.
+                _recorder.join(timeout=_record_wait)
             _flush_logging_and_stdio()
             _kill_foreground_and_exit()
         raise KeyboardInterrupt()
