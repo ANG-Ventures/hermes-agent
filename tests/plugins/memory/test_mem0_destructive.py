@@ -576,6 +576,30 @@ class TestByFilterPagination:
         prov = _provider(monkeypatch, tmp_path, client)
         assert prov._in_scope_total(client) == 20  # page-limited, but functional
 
+    def test_legacy_short_page_is_outside_completeness_but_fails_safe(self, monkeypatch, tmp_path):
+        """Chosen behaviour (README "Tools"): a backend that ignores `limit` and
+        returns a short page is read as the whole store; it is outside the
+        completeness guarantee. That under-read can only shrink a match (no
+        token for a row past the page) and shrink the mass-ratio denominator
+        (stricter refusal); it never writes outside the previewed ids."""
+        class _LegacyClient(_PagingClient):
+            def get_all(self, filters=None, **kwargs):
+                return super().get_all(filters=filters, limit=None)
+
+            def update(self, memory_id, **kwargs):  # pragma: no cover - must not run
+                raise AssertionError("no write expected")
+
+            def delete(self, memory_id):  # pragma: no cover - must not run
+                raise AssertionError("no write expected")
+
+        client = _LegacyClient(n=500)
+        prov = _provider(monkeypatch, tmp_path, client)
+        for tool in ("mem0_forget", "mem0_delete"):
+            out = json.loads(prov.handle_tool_call(tool, {"filter": "needle-499"}))
+            assert out["count"] == 0 and out["total_in_scope"] == 20
+            assert "confirm_token" not in out
+        assert prov._load_mint_store() == {}
+
 
 # ---------------------------------------------------------------------------
 # C9 — recall-hiding single choke point (source guard)

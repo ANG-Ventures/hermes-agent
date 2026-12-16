@@ -113,6 +113,8 @@ class TestTruncatedScopeRefuses:
             assert "truncated at 10 rows" in body["error"]
             assert "mem0_search" in body["error"] and "memory_id" in body["error"]
             assert "confirm_token" not in body
+            # search hides forgotten rows: only delete points at the ledger.
+            assert ("forget ledger" in body["error"]) == (tool == "mem0_delete")
         assert p._load_mint_store() == {}
         assert c.deleted == [] and c.updated == []
         assert len(c._store) == 25
