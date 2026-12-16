@@ -489,7 +489,13 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             with kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
+                mark = _linear_verb_mark(action)
                 rc = int(handler(args) or 0)
+                if mark is not None:  # B3: flush what the verb touched; exit code and JSON unchanged
+                    from hermes_cli.kanban_linear_out import after_verb
+                    line = after_verb(mark)
+                    if line:
+                        print(line, file=sys.stderr if getattr(args, "json", False) else sys.stdout)
                 # An old home acting with --operator: where the card is now (t_5b6e3fc2).
                 for line in kb.home_pointers():
                     print(f"note: {line}")
@@ -504,6 +510,39 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_survivor import render_override_hint
 
             return _err(f"kanban: {render_override_hint(exc)}")
+
+
+# --- Linear backend (kanban.backend.boards.<slug>: linear) ---
+
+_LINEAR_VERBS = frozenset({"create", "edit", "update", "comment", "assign", "block", "unblock", "complete",
+                           "archive", "link", "unlink", "priority"})
+
+
+def _linear_board(board: str) -> bool:
+    """Config pre-check, no import and no DB open: the board owner's file writes ``board`` as ``linear``.
+    Every other board skips the Linear path entirely; ``kanban_linear_out.linear_gate`` decides the rest."""
+    try:
+        section = kb._board_home_config_raw(kb.kanban_home() / "config.yaml").get("kanban")
+        return section["backend"]["boards"][board] == "linear"
+    except Exception:
+        return False
+
+
+def _linear_out(conn) -> Any:
+    """The claim/delete gate for the scoped board (None: not a linear board)."""
+    board = kb.get_current_board()
+    if not _linear_board(board):
+        return None
+    from hermes_cli.kanban_linear_out import linear_gate
+    return linear_gate(conn, board)
+
+
+def _linear_verb_mark(action: str) -> Any:
+    board = kb.get_current_board()
+    if action not in _LINEAR_VERBS or not _linear_board(board):
+        return None
+    from hermes_cli.kanban_linear_out import verb_mark
+    return verb_mark(board)
 
 
 # --- Handlers ---
@@ -3237,7 +3276,7 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
                 session_ref=session_ref, operator_claim=True,
             )
         else:
-            task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl)
+            task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl, linear_out=_linear_out(conn))
         if task is None:
             existing = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if existing is None:
@@ -4664,6 +4703,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
+            gate = _linear_out(conn)
+            if gate is not None:  # B4: cards on a linear board are never hard-deleted
+                gate.refuse_hard_delete(purge_ids[0])
             return _bulk_apply(purge_ids, lambda tid: kb.SqliteRecordStore(conn).delete_archived_task(tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 

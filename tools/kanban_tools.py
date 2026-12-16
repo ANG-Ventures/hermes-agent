@@ -2212,6 +2212,49 @@ def _with_mutation_actor(handler):
     return wrapped
 
 
+_LINEAR_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_comment", "kanban_create",
+                           "kanban_unblock", "kanban_link"})
+
+
+def _linear_boards() -> frozenset:
+    """Config pre-check, no import and no DB open: boards the board owner's file writes as ``linear``."""
+    try:
+        from hermes_cli import kanban_db as kb
+        boards = kb._board_home_config_raw(kb.kanban_home() / "config.yaml")["kanban"]["backend"]["boards"]
+        return frozenset(b for b, v in boards.items() if v == "linear")
+    except Exception:
+        return frozenset()
+
+
+def _with_linear(handler):
+    """B3 on a linear board: after the verb commits, flush the cards it touched (bounded) and append one
+    ``linear: pending|conflict (<reason>)`` line when not confirmed. Every other board: the handler as is."""
+
+    @functools.wraps(handler)
+    def wrapped(args: dict, **kw) -> str:
+        linear, mark = _linear_boards(), None
+        if linear:
+            from hermes_cli import kanban_board_select as kbsel
+            from hermes_cli.kanban_linear_out import verb_mark
+            a = args or {}
+            cards = (a.get("task_id") or os.environ.get("HERMES_KANBAN_TASK"), a.get("parent_id"), a.get("child_id"))
+            try:
+                slug = kbsel.resolve_slug(a.get("board") if isinstance(a.get("board"), str) else None,
+                                          verb="linear", card_ids=[str(c) for c in cards if c])
+            except Exception:
+                slug = None
+            mark = verb_mark(slug) if slug in linear else None
+        out = handler(args, **kw)
+        if mark is not None:
+            from hermes_cli.kanban_linear_out import after_verb
+            line = after_verb(mark)
+            if line:
+                out = f"{out}\n{line}"
+        return out
+
+    return wrapped
+
+
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
@@ -2237,5 +2280,6 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    _handler = _with_linear(_handler) if _name in _LINEAR_TOOLS else _handler
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate)

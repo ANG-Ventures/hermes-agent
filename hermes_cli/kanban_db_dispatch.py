@@ -5040,7 +5040,8 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
     if _local_wait is not None:
         raise SpawnNowPaused(f"{task_id}: pause hold: {_local_wait}", _local_wait)
     try:
-        claimed = _kb.claim_task(conn, task_id)
+        from hermes_cli.kanban_linear_out import linear_gate
+        claimed = _kb.claim_task(conn, task_id, linear_out=linear_gate(conn, board))
     except _kph.PauseHeld as exc:
         raise SpawnNowPaused(f"{task_id}: pause hold: {exc.reason}", str(exc.reason)) from exc
     if claimed is None:
@@ -8597,6 +8598,8 @@ def _dispatch_once_locked(
     # rows are excluded (they never take a local slot, §3.4).
     _portable_room: set = set()
     _lw.mark("route")
+    from hermes_cli.kanban_linear_out import linear_gate
+    _linear_out = linear_gate(conn, board or _kb.get_current_board()) if ready_rows else None
     for row_index, row in enumerate(ready_rows):
         _hold_lock()        # every decision below runs under the board lock (t_f60f502f)
         route, route_arg = row_route.get(row["id"], ("local", None))
@@ -8995,7 +8998,7 @@ def _dispatch_once_locked(
                 )
             continue
         try:
-            claimed = _kb.claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
+            claimed = _kb.claim_task(conn, row["id"], ttl_seconds=ttl_seconds, linear_out=_linear_out)
         except _kph.PauseHeld as exc:
             _pause_held_at_claim(conn, result, exc)
             claimed = None

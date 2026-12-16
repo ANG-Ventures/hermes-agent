@@ -392,3 +392,104 @@ class Gate:
         """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
         raise LinearOutRefused(REFUSE_HARD_DELETE, f"refused: {task_id} is on a board enrolled in Linear, where cards "
                                "are never hard-deleted; archive it instead")
+
+
+FLUSH_BUDGET_SECONDS = 15.0  # B3: the total a verb waits for its flush; the local change stands either way
+
+
+class _Unavailable:
+    """The transport when it cannot be built: every read raises, so a flush leaves the card pending."""
+
+    def __init__(self, why: str) -> None:
+        self.why = why
+
+    def send(self, revision: Revision) -> Any:
+        raise RuntimeError(self.why)
+
+    def read(self, kind: str, remote_id: str) -> Optional[dict]:
+        raise RuntimeError(self.why)
+
+
+def linear_gate(conn: sqlite3.Connection, board: Optional[str], *, build: Any = None) -> Optional[Gate]:
+    """The one place that decides whether ``board`` runs on the Linear backend: ``kanban.backend.boards.<slug>:
+    linear`` with a complete ``kanban.linear.boards.<slug>`` in the board owner's config, AND ``conn``'s file
+    capture-enrolled under that namespace with the OUT tables. Anything else: None (the verbs run as on an unset
+    board). ``build`` replaces ``kanban_linear_transport.build`` (tests)."""
+    from hermes_cli.kanban_backend_setting import linear_enrollment
+    enrollment = linear_enrollment(board)
+    if enrollment is None:
+        return None
+    try:
+        enr = cap.enrollment(conn)
+    except sqlite3.Error:
+        return None
+    if enr is None or enr.namespace != enrollment["namespace"] or conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_conflict'").fetchone() is None:
+        return None
+    try:
+        if build is None:
+            from hermes_cli.kanban_linear_transport import build
+        transport = build(enrollment)
+    except Exception as exc:
+        transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
+    return Gate(transport)
+
+
+@dataclass(frozen=True)
+class VerbMark:
+    path: str
+    gate: Gate
+    revision: int
+
+
+def verb_mark(board: Optional[str], *, build: Any = None) -> Optional[VerbMark]:
+    """Before a record-changing verb on a linear board: the board file, its Gate and the capture revision.
+    None on any other board, or when the board cannot be read (the verb's own error is the one shown)."""
+    import contextlib
+    from hermes_cli import kanban_db_connect as kbc
+    try:
+        with contextlib.closing(kbc.connect(board=board)) as conn:
+            gate = linear_gate(conn, board, build=build)
+            if gate is None:
+                return None
+            rev = conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]
+            return VerbMark(board_path(conn), gate, int(rev))
+    except Exception:
+        return None
+
+
+def after_verb(mark: VerbMark, *, budget: Optional[float] = None) -> Optional[str]:
+    """After the verb committed: flush every card it touched (a capture generation newer than ``mark``), on its own
+    connection, for at most ``budget`` seconds in total. The one line to append when not all are confirmed:
+    ``linear: pending (<reason>)`` / ``linear: conflict (<reason>)``; None when confirmed."""
+    import threading
+    from pathlib import Path
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
+    found: list[tuple[str, str]] = []
+
+    def run() -> None:
+        try:
+            conn = kbc.connect(Path(mark.path))
+        except Exception as exc:
+            found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
+            return
+        try:
+            for card in sorted({c for cards in dirty(conn, since=mark.revision).values() for c in cards}):
+                out = flush(conn, card, mark.gate.transport)
+                if out.status != CONFIRMED:
+                    found.append((out.status, f"{card}: {out.reason or 'newer_write'}"))
+        except Exception as exc:
+            found.append((PENDING, f"flush_failed: {type(exc).__name__}"))
+        finally:
+            conn.close()
+
+    worker = threading.Thread(target=run, name="kanban-linear-flush", daemon=True)
+    worker.start()
+    worker.join(FLUSH_BUDGET_SECONDS if budget is None else budget)
+    if worker.is_alive():
+        return "linear: pending (timeout)"
+    if not found:
+        return None
+    status, reason = next((f for f in found if f[0] == CONFLICT), found[0])
+    return f"linear: {status} ({reason})"

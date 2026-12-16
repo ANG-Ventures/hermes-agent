@@ -72,6 +72,7 @@
    "hermes_cli.kanban_db.resolve_signature",
    "hermes_cli.kanban_handback_new_head.bounce_receipt",
    "hermes_cli.kanban_handback_new_head.bounced_note",
+   "hermes_cli.kanban_linear_out.linear_gate",
    "hermes_cli.kanban_live_comments.handback_refusal",
    "hermes_cli.kanban_live_comments.poster_receipt",
    "hermes_cli.kanban_live_comments.record_context",
@@ -140,6 +141,7 @@
    "hermes_cli.kanban._goal_gate_error",
    "hermes_cli.kanban._goal_mode_handoff_rejection",
    "hermes_cli.kanban._last_event_id",
+   "hermes_cli.kanban._linear_out",
    "hermes_cli.kanban._maybe_cli_auto_subscribe",
    "hermes_cli.kanban._operator_review_run_id",
    "hermes_cli.kanban._rows_by_task",
@@ -168,6 +170,7 @@
   "hermes_cli.kanban._goal_gate_error": "surface_helper",
   "hermes_cli.kanban._goal_mode_handoff_rejection": "surface_helper",
   "hermes_cli.kanban._last_event_id": "surface_helper",
+  "hermes_cli.kanban._linear_out": "surface_helper",
   "hermes_cli.kanban._maybe_cli_auto_subscribe": "surface_helper",
   "hermes_cli.kanban._operator_review_run_id": "surface_helper",
   "hermes_cli.kanban._rows_by_task": "surface_helper",
@@ -272,6 +275,7 @@
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
+  "hermes_cli.kanban_linear_out.linear_gate": "local_policy",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
   "hermes_cli.kanban_live_comments.record_context": "local_policy",
@@ -321,6 +325,12 @@
  "surfaces": {
   "hermes_cli/kanban.py": {
    "_cmd_archive": [
+    {
+     "callee": "hermes_cli.kanban._linear_out",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 2,
@@ -492,6 +502,12 @@
     }
    ],
    "_cmd_claim_unheld": [
+    {
+     "callee": "hermes_cli.kanban._linear_out",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
@@ -1900,6 +1916,14 @@
      "callee": "conn.execute:SELECT",
      "count": 1,
      "kind": "raw_sql"
+    }
+   ],
+   "_linear_out": [
+    {
+     "callee": "hermes_cli.kanban_linear_out.linear_gate",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
     }
    ],
    "_maybe_cli_auto_subscribe": [
