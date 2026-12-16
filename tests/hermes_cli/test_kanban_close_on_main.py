@@ -131,3 +131,20 @@ def test_the_five_bodies_are_refused_by_the_real_checker(fleet, card):
     fixed = "\n".join(ln for ln in BODIES[card].splitlines()
                       if not ln.startswith("Done") and "closes on" not in ln) + "\n" + CLEAN.splitlines()[1]
     assert kb.create_task(conn, title=card + " fixed", body=fixed, assignee="human", require_home=False)
+
+
+def test_cli_edit_refused_body_changes_no_other_field(fleet):
+    """Prism 7d7839735a85: --priority with a refused --body must not commit the priority."""
+    import argparse
+
+    from hermes_cli import kanban as kc
+    conn, checker, _guard, _mp = fleet
+    _install(checker, STUB)
+    tid = kb.create_task(conn, title="scratch", body=CLEAN, assignee="human", require_home=False, priority=0)
+    body = kb.get_task(conn, tid).body
+    root = argparse.ArgumentParser(prog="hermes")
+    kc.build_parser(root.add_subparsers())
+    args = root.parse_args(["kanban", "edit", tid, "--priority", "999", "--body", WAITS])
+    assert kc._cmd_edit(args) == 2
+    task = kb.get_task(conn, tid)
+    assert (task.priority, task.body) == (0, body)
