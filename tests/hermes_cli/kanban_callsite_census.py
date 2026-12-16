@@ -107,7 +107,7 @@ _cls("record", _KB,
 _cls("record", "hermes_cli.kanban_priority.", "set_asap")
 
 _cls("claim_liveness", _KB,
-     "claim_task", "claim_review_task", "reclaim_task", "release_unbound_review_claim", "heartbeat_claim")
+     "claim_task", "claim_review_task", "gated_claim", "reclaim_task", "release_unbound_review_claim", "heartbeat_claim")
 _cls("claim_liveness", "hermes_cli.kanban_db_dispatch.", "heartbeat_worker", "adopt_worker_pid")
 # the auto-heartbeat bridge loops ``fn(conn, ...)`` over (kb.heartbeat_claim, kbd.heartbeat_worker)
 _cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")

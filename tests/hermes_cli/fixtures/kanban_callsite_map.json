@@ -10,8 +10,7 @@
    "hermes_cli.kanban_swarm.create_swarm"
   ],
   "claim_liveness": [
-   "hermes_cli.kanban_db.claim_review_task",
-   "hermes_cli.kanban_db.claim_task",
+   "hermes_cli.kanban_db.gated_claim",
    "hermes_cli.kanban_db.heartbeat_claim",
    "hermes_cli.kanban_db.reclaim_task",
    "hermes_cli.kanban_db.release_unbound_review_claim",
@@ -195,8 +194,6 @@
   "hermes_cli.kanban_db.build_worker_context": "record",
   "hermes_cli.kanban_db.child_ids": "record",
   "hermes_cli.kanban_db.child_links": "record",
-  "hermes_cli.kanban_db.claim_review_task": "claim_liveness",
-  "hermes_cli.kanban_db.claim_task": "claim_liveness",
   "hermes_cli.kanban_db.clear_all_lane_model_overrides": "local_only",
   "hermes_cli.kanban_db.clear_lane_model_override": "local_only",
   "hermes_cli.kanban_db.clear_pin_flagship_reason": "local_only",
@@ -211,6 +208,7 @@
   "hermes_cli.kanban_db.explain_complete_refusal": "record",
   "hermes_cli.kanban_db.find_homeless_open_tasks": "local_only",
   "hermes_cli.kanban_db.find_stranded_by_triage": "local_only",
+  "hermes_cli.kanban_db.gated_claim": "claim_liveness",
   "hermes_cli.kanban_db.get_attachment": "record",
   "hermes_cli.kanban_db.get_lane_model_override": "local_only",
   "hermes_cli.kanban_db.get_task": "record",
@@ -503,25 +501,13 @@
    ],
    "_cmd_claim_unheld": [
     {
-     "callee": "hermes_cli.kanban._linear_out",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
     {
-     "callee": "hermes_cli.kanban_db.claim_review_task",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_db.claim_task",
+     "callee": "hermes_cli.kanban_db.gated_claim",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
