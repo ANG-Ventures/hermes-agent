@@ -181,9 +181,12 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
     fs_path = os.fspath(path)
     if not isinstance(fs_path, str):
         raise TypeError("linear stage read: path must be a str or os.PathLike[str]")
-    fs_path = os.path.realpath(fs_path)   # resolve symlinks before '..', as the filesystem does
-    if not os.path.isfile(fs_path):
+    if not os.path.isfile(fs_path):       # the kernel resolves the name the caller gave; dangling links fail here
         raise FileNotFoundError(f"linear stage read: no stage file at {fs_path}")
+    try:
+        fs_path = os.path.realpath(fs_path, strict=True)   # symlinks before '..'; every component must exist
+    except OSError as exc:
+        raise FileNotFoundError(f"linear stage read: no stage file at {fs_path}") from exc
     uri = "file:" + urllib.parse.quote(fs_path) + "?mode=ro"
 
     try:

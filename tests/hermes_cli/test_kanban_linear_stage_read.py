@@ -293,6 +293,16 @@ def test_dotdot_after_symlink_opens_the_file_the_filesystem_names(tmp_path):
     assert read_stage_show(named, ENR, T1)["child_links"] != []
 
 
+def test_dangling_symlink_through_missing_dir_is_not_found(tmp_path):
+    # link -> sub/../stage.db with no sub: the filesystem cannot open link, but a non-strict realpath collapses
+    # the '..' and lands on the valid stage.db next to it.
+    make_stage(tmp_path / "stage.db")
+    os.symlink(os.path.join("sub", "..", "stage.db"), tmp_path / "link")
+    assert not os.path.exists(tmp_path / "link")
+    with pytest.raises(FileNotFoundError):
+        read_stage_show(tmp_path / "link", ENR, T1)
+
+
 @pytest.mark.parametrize("bad", [None, 3, b"t_08624ac8"])
 def test_task_id_must_be_str(stage, bad):
     with pytest.raises(TypeError):
