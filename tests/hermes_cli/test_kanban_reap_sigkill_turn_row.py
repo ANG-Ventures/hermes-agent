@@ -20,7 +20,6 @@ import sqlite3
 import subprocess
 import sys
 import textwrap
-import threading
 import time
 from pathlib import Path
 
@@ -33,7 +32,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 REPO = Path(__file__).resolve().parents[2]
 TID = "20261216_045501_d4ed4a:t_reaped00:5157a11c"
 
-posix_only = pytest.mark.skipif(not hasattr(signal, "SIGKILL") or os.name != "posix", reason="POSIX signals")
+posix_only = pytest.mark.platforms("posix")
 
 _WORKER = textwrap.dedent(
     """
@@ -180,21 +179,76 @@ def test_worker_reaped_with_sigkill_behind_state_db_lock_leaves_one_interrupted_
         assert orphans.orphan_turns(bb, since=0, settle_before=1e12) == []
 
 
-def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(conn):
-    """SIGKILL is asynchronous: the pid can still look alive right after it. That branch
-    returned with no event and the next tick cleared the row silently."""
+@posix_only
+def test_sigterm_worker_waits_for_a_provisional_record_blocked_on_turns_db(conn, tmp_path):
+    """SIGTERM alone, fast state.db, turns.db write-locked until TERM+5.8 s. The provisional record
+    holds the session-end lock while it waits on turns.db, so the real emit stands down after 2 s
+    (the handler at 6bd08eb4 then exited at TERM+5.5 s with no row); the worker must wait for the
+    record, up to its SIGALRM deadman at TERM+6.5 s (Prism 5b1038170548)."""
+    from plugins.blackbox import orphans
+
+    home = Path(os.environ["HERMES_HOME"])
+    state_db = tmp_path / "state.db"
+    ready = tmp_path / "worker.ready"
+    env = {**os.environ, "PYTHONPATH": str(REPO), "HERMES_KANBAN_TASK": "t_reaped00"}
+    for key in ("PYTEST_CURRENT_TEST", "HERMES_KANBAN_EXIT_FILE"):
+        env.pop(key, None)
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+        [sys.executable, "-c", _WORKER, TID, str(state_db), str(ready)],
+        cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    holder = None
+    try:
+        deadline = time.monotonic() + 60
+        while not ready.exists():
+            assert proc.poll() is None, proc.stderr.read().decode()[-2000:]
+            assert time.monotonic() < deadline, "worker never installed its handlers"
+            time.sleep(0.1)
+        holder = sqlite3.connect(home / "blackbox" / "turns.db", isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        os.kill(proc.pid, signal.SIGTERM)
+        time.sleep(5.8)
+        assert proc.poll() is None, "worker exited while its turn record was still pending"
+        holder.rollback()
+        proc.wait(timeout=30)
+    finally:
+        if holder is not None:
+            holder.close()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    with sqlite3.connect(home / "blackbox" / "turns.db") as bb:
+        assert bb.execute("SELECT interrupted FROM turns WHERE turn_id = ?", (TID,)).fetchall() == [(1,)]
+        assert orphans.orphan_turns(bb, since=0, settle_before=1e12) == []
+
+
+def _term_ignoring_child(tmp_path):
+    ready = tmp_path / "child.ready"
+    proc = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         "open(sys.argv[1], 'w').close(); time.sleep(120)", str(ready)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    time.sleep(0.3)
+    deadline = time.monotonic() + 30
+    while not ready.exists():  # handshake: SIGTERM is ignored before the reaper sends it
+        assert proc.poll() is None and time.monotonic() < deadline, "child never ignored SIGTERM"
+        time.sleep(0.05)
+    return proc
+
+
+@posix_only
+def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(conn, tmp_path):
+    """SIGKILL is asynchronous: the pid can still look alive right after it. That branch
+    returned with no event and the next tick cleared the row silently. A worker still
+    visible at the next tick (uninterruptible I/O) is signalled again, but not re-recorded."""
+    proc = _term_ignoring_child(tmp_path)
     sent = []
 
     def signal_fn(pid, sig):
         sent.append(sig)
-        if sig == signal.SIGKILL:  # delivered a moment after the reaper's liveness probe
-            threading.Timer(0.5, os.kill, (pid, sig)).start()
-        else:
+        if sig != signal.SIGKILL:  # SIGKILL is held back: the worker stays visible across ticks
             os.kill(pid, sig)
 
     try:
@@ -205,6 +259,12 @@ def test_sigkill_reap_whose_death_is_not_yet_visible_still_records_the_event(con
         events = _reap_events(conn, tid)
         assert len(events) == 1 and events[0]["sigkill"] is True and events[0]["terminated"] is False, events
 
+        # Next tick, worker still there: signalled again, no second event.
+        assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == []
+        assert sent.count(signal.SIGKILL) == 2
+        assert len(_reap_events(conn, tid)) == 1
+
+        os.kill(proc.pid, signal.SIGKILL)
         proc.wait(timeout=10)
         assert kbd.reap_terminal_workers(conn, signal_fn=signal_fn) == []
         assert len(_reap_events(conn, tid)) == 1

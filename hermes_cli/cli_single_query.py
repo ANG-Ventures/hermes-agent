@@ -462,11 +462,6 @@ def _collect_kanban_task_images(single_query_images):
     return single_query_image_urls
 
 
-# How long a signalled kanban worker waits for its provisional turn record before the exit receipt
-# and state.db flush; the terminal-worker reaper sends SIGKILL 5 s after SIGTERM.
-_KANBAN_RECORD_JOIN_SECS = 2.0
-
-
 def _start_abandoned_turn_record(agent, signum, fired):
     """Write the provisional interrupted ``turns`` row for ``agent``'s in-flight turn on a helper thread.
 
@@ -546,11 +541,10 @@ def _install_single_query_signal_handlers(cli):
         if signum != _signal.SIGINT:
             _recorder = _start_abandoned_turn_record(_agent, signum, _abandon_fired)
         _interrupt_agent_for_signal(_agent, signum)
-        if _recorder is not None:
-            # Kanban: a short join keeps the exit receipt and flush inside the reaper's 5 s window;
-            # an unfinished record keeps running on its thread beside the flush.
-            _recorder.join(timeout=min(_record_wait, _KANBAN_RECORD_JOIN_SECS)
-                           if os.environ.get("HERMES_KANBAN_TASK") else _record_wait)
+        if _recorder is not None and not os.environ.get("HERMES_KANBAN_TASK"):
+            # Kanban: no join here. The record runs during the grace above, so the exit receipt and
+            # the state.db flush start no later than before; it is joined after the flush below.
+            _recorder.join(timeout=_record_wait)
         # Kanban: a non-daemon worker blocked in _wait_for_process survives KeyboardInterrupt
         # and the dispatcher sees 'running' forever, so os._exit(0) (SIGALRM deadman guards
         # a blocking flush). That skips atexit + the token-drain hook, hence the explicit flush.
@@ -587,6 +581,10 @@ def _install_single_query_signal_handlers(cli):
             # usage deltas) never become durable (#88583 / #50881 class). Best-effort under the SIGALRM
             # deadman above.
             _finalize_signaled_kanban_worker(cli, signum)
+            if _recorder is not None:
+                # The real emit stands down after 2 s while the record holds the session-end lock
+                # (waiting on turns.db): let the record finish, under the SIGALRM deadman.
+                _recorder.join(timeout=_record_wait)
             _flush_logging_and_stdio()
             _kill_foreground_and_exit()
         raise KeyboardInterrupt()
