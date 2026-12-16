@@ -1,0 +1,340 @@
+"""Linear IN, prototype slice of design v0.4: a person's Linear text, comments and new issues reach the local board.
+
+OFFLINE, opt-in: nothing imports this on a runtime path and no config key turns it on. The caller passes an explicit
+:class:`InEnrollment` and a transport (in tests, a fake); the transport is the only I/O. :func:`poll` reads pages from
+the stored cursor; :func:`rebuild` is the same applier from cursor zero (operator S2). Both hold the one EXCLUSIVE
+per-board sync lock (:func:`board_sync_lock`, S3). Every delivered issue is checked against the enrollment's workspace
+and team BEFORE any lookup or write; an out-of-scope one is skipped and reported (``out_of_scope``). Then, through
+merged code paths only:
+
+* text (title, description, priority) of a mirrored card: ``kanban_db.edit_task`` as ``linear:<user id>``. Per issue
+  and field, ``linear_in_watermarks`` keeps the Linear ``updatedAt`` last applied; an older-or-equal delivery and a
+  field left out (``None``) are untouched. A temp ``BEFORE UPDATE`` trigger inside ``edit_task``'s own transaction
+  re-checks pending (aborts) and writes the watermarks; the edit's own capture revision is then acked by CAS.
+* no local card (native, or a mirrored card missing locally): ``kanban_linear_intake.intake_issue`` only (staged
+  block, unassigned, deterministic id).
+* comments: ``add_comment`` as ``linear:<user id>`` (no run, session or grant) only when ``(card id, Linear comment
+  id)`` is absent from ``linear_in_comments``; that row (``external = 1``) is written by a temp trigger in the
+  insert's own transaction, and a permanent trigger deletes a card's rows in the transaction that deletes the card.
+  The archive close-decision scan skips ``external`` rows; the review-coverage scan reads only rows of its own run,
+  and an imported row has no run. Local comment rows are never updated.
+* a local rule's refusal (``ValueError``, as every kanban verb raises) of one card is reported in ``rejected``,
+  consumed, and never aborts the others. Any other error consumes nothing: it is reported and holds the cursor.
+
+NOT read from Linear (operator cut, 2026-12-16 07:14): status and relations. A status drag or a relation edit made in
+Linear has no local effect here and is overwritten by the next outbound send.
+
+A PENDING card (a ``card`` row in ``kanban_capture_dirty``) is skipped and reported, watermarks unchanged, and the
+stored cursor stops before its page so the next poll re-reads it.
+
+Limits: every verb opens its own ``write_txn`` and refuses an outer one, so a verb call, not a card or page, is the
+transaction unit (a crash replays the page; watermarks and the comment map make that a no-op). Priority on the local
+scale and the issue -> card mapping (``task_id``) are the transport's job. Rebuild writes the text and comment verbs'
+own events (``edited``, ``reprioritized``, ``commented``) on an existing card, never its execution state.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+from dataclasses import dataclass, field
+from typing import Optional, Protocol
+
+from hermes_cli.kanban_linear_rebuild import board_sync_lock   # the one per-board sync lock (S3)
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_linear_intake as intake
+
+_DDL = (
+    "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
+    " enrollment_id TEXT NOT NULL, cursor TEXT)",
+    "CREATE TABLE IF NOT EXISTS linear_in_watermarks (issue_id TEXT NOT NULL, field TEXT NOT NULL,"
+    " updated_at TEXT NOT NULL, PRIMARY KEY (issue_id, field))",
+    "CREATE TABLE IF NOT EXISTS linear_in_comments (task_id TEXT NOT NULL, comment_id TEXT NOT NULL,"
+    " local_id INTEGER NOT NULL, external INTEGER NOT NULL DEFAULT 1 CHECK (external IN (0, 1)),"
+    " PRIMARY KEY (task_id, comment_id))",
+    # the comment map goes in the same transaction as its card (Prism 48a312a12376)
+    "CREATE TRIGGER IF NOT EXISTS linear_in_comments_gc AFTER DELETE ON tasks BEGIN"
+    " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
+)
+_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+
+
+class LinearInError(RuntimeError):
+    """The board is not set up for this enrollment (capture missing or foreign): nothing is read or written."""
+
+
+class _Pending(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class InEnrollment:
+    """Operator-provided, in-process. Never built from Linear data."""
+    capture_namespace: str
+    capture_enrollment_id: str
+    intake: intake.Enrollment   # its workspace_id and team_id are the scope every delivery is checked against
+
+
+@dataclass(frozen=True)
+class RemoteComment:
+    comment_id: str            # Linear's comment id: the only identity
+    author: str                # Linear user id
+    body: str
+
+
+@dataclass(frozen=True)
+class RemoteIssue:
+    issue_id: str
+    workspace_id: str
+    team_id: str
+    updated_at: str            # Linear updatedAt (ISO 8601, one format): orders deliveries of one issue
+    actor: str                 # Linear user id of the person who made the change
+    task_id: Optional[str] = None   # local card this issue mirrors; None = a native Linear issue
+    title: Optional[str] = None     # None = not in this delivery: untouched
+    description: Optional[str] = None
+    priority: Optional[int] = None
+    comments: tuple = ()            # RemoteComment, oldest first
+
+
+@dataclass(frozen=True)
+class Page:
+    issues: tuple
+    next_cursor: Optional[str]
+    has_more: bool = False
+
+
+class Transport(Protocol):
+    def list_issues(self, cursor: Optional[str]) -> Page: ...
+
+
+@dataclass
+class PollReport:
+    pages: int = 0
+    cursor: Optional[str] = None
+    applied: list = field(default_factory=list)          # (task_id, [fields])
+    skipped_pending: list = field(default_factory=list)  # task ids, watermarks unchanged
+    intake: list = field(default_factory=list)           # (issue_id, outcome, task_id, reason)
+    rejected: list = field(default_factory=list)         # (task_id or issue_id, reason)
+    out_of_scope: list = field(default_factory=list)     # (task_id or issue_id, workspace_id, team_id): untouched
+    comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
+
+
+def board_path(conn) -> str:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main" and row[2]:
+            return str(row[2])
+    raise LinearInError("linear in: the board connection has no named main file")
+
+
+def _setup(conn, enrollment: InEnrollment) -> None:
+    """Fail closed unless the board is capture-enrolled under this enrollment; create the IN tables."""
+    try:
+        cap._verify(conn, enrollment.capture_namespace, enrollment.capture_enrollment_id)
+    except cap.CaptureUnsupported as exc:
+        raise LinearInError(f"linear in: {exc}") from None
+    for sql in _DDL:
+        conn.execute(sql)
+    row = conn.execute("SELECT enrollment_id FROM linear_in_state WHERE singleton = 1").fetchone()
+    if row is None:
+        conn.execute("INSERT INTO linear_in_state (singleton, enrollment_id, cursor) VALUES (1, ?, NULL)",
+                     (enrollment.intake.enrollment_id,))
+    elif row[0] != enrollment.intake.enrollment_id:
+        raise LinearInError(f"linear in: board belongs to enrollment {row[0]}, not {enrollment.intake.enrollment_id}")
+
+
+def _pending(conn, task_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'card' AND key = ?",
+                        (task_id,)).fetchone() is not None
+
+
+def _watermark(conn, iid: str, fld: str) -> str:
+    row = conn.execute("SELECT updated_at FROM linear_in_watermarks WHERE issue_id = ? AND field = ?",
+                       (iid, fld)).fetchone()
+    return row[0] if row else ""
+
+
+def _mark_sql(iid: str, fields, at: str) -> str:
+    return "".join(f"INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES ('{iid}', '{f}', '{at}')"
+                   " ON CONFLICT (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at; " for f in fields)
+
+
+def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
+    """Run ``verb`` with a pending re-check + watermark advance inside the verb's own transaction.
+
+    Returns ``(verb result, capture revision before the first card write or None if the card was not written)``.
+    Raises :class:`_Pending` when the card turned pending, with nothing written."""
+    for v in (task_id, iid, at):
+        if not _ID_RE.match(v):
+            raise ValueError(f"linear in: unsafe identifier {v!r}")
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS linear_in_guard (revision INTEGER)")
+    conn.execute("DELETE FROM temp.linear_in_guard")
+    conn.execute(
+        f"CREATE TEMP TRIGGER linear_in_guard_t BEFORE UPDATE ON main.tasks WHEN OLD.id = '{task_id}' AND NOT EXISTS"
+        " (SELECT 1 FROM linear_in_guard) BEGIN SELECT RAISE(ABORT, 'linear_in_pending') WHERE EXISTS (SELECT 1 FROM"
+        " kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id); INSERT INTO linear_in_guard SELECT revision"
+        f" FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
+    try:
+        try:
+            ok = verb()
+        except Exception as exc:
+            if "linear_in_pending" in str(exc):
+                raise _Pending() from None
+            raise
+        row = conn.execute("SELECT revision FROM temp.linear_in_guard").fetchone()
+        return ok, (int(row[0]) if row else None)
+    finally:
+        conn.execute("DROP TRIGGER IF EXISTS temp.linear_in_guard_t")
+        conn.execute("DELETE FROM temp.linear_in_guard")
+
+
+def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
+    """Advance watermarks with no card write, in one transaction that re-checks pending. False = pending."""
+    with kb.write_txn(conn):
+        if _pending(conn, task_id):
+            return False
+        for f in fields:
+            conn.execute("INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES (?, ?, ?) ON CONFLICT"
+                         " (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at", (iid, f, at))
+    return True
+
+
+def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+    given = {k: v for k, v in (("title", it.title), ("body", it.description), ("priority", it.priority))
+             if v is not None and it.updated_at > _watermark(conn, iid, k)}
+    if not given:
+        return
+    changes = {k: v for k, v in given.items() if getattr(task, k) != v}
+    if not changes:
+        if not _advance(conn, task.id, iid, given, it.updated_at):
+            raise _Pending()
+        return
+    try:
+        with kb.event_actor(f"linear:{it.actor}"):
+            ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
+                               lambda: kb.edit_task(conn, task.id, **changes))
+    except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
+        report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
+        _advance(conn, task.id, iid, given, it.updated_at)
+        return
+    if not ok or rev is None:
+        report.rejected.append((task.id, "edit_refused"))
+        _advance(conn, task.id, iid, given, it.updated_at)
+        return
+    # edit_task writes the card once: its capture revision is exactly rev + 1. CAS: a newer local change stays dirty.
+    cap.ack(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
+            enrollment_id=enr.capture_enrollment_id)
+    report.applied.append((task.id, sorted(changes)))
+
+
+def _ack_current(conn, enr: InEnrollment, kind: str, key: str) -> None:
+    row = conn.execute("SELECT generation FROM kanban_capture_dirty WHERE kind = ? AND key = ?", (kind, key)).fetchone()
+    if row:   # the row came from Linear: OUT must not send it back
+        cap.ack(conn, [(kind, key, int(row[0]))], namespace=enr.capture_namespace,
+                enrollment_id=enr.capture_enrollment_id)
+
+
+def _add_comment(conn, enr: InEnrollment, tid: str, c: RemoteComment) -> int:
+    for v in (tid, c.comment_id):
+        if not _ID_RE.match(v):
+            raise ValueError(f"linear in: unsafe identifier {v!r}")
+    conn.execute(f"CREATE TEMP TRIGGER linear_in_comment_t AFTER INSERT ON main.task_comments WHEN NEW.task_id ="
+                 f" '{tid}' BEGIN INSERT INTO linear_in_comments (task_id, comment_id, local_id, external)"
+                 f" VALUES (NEW.task_id, '{c.comment_id}', NEW.id, 1); END")
+    try:
+        local = kb.add_comment(conn, tid, f"linear:{c.author}", c.body)
+    finally:
+        conn.execute("DROP TRIGGER IF EXISTS temp.linear_in_comment_t")
+    _ack_current(conn, enr, "comment", str(local))
+    return local
+
+
+def _apply_comments(conn, enr: InEnrollment, it: RemoteIssue, tid: str, report: PollReport) -> None:
+    """Comments whose ``(card, Linear id)`` is absent from the map."""
+    for c in it.comments:
+        if conn.execute("SELECT 1 FROM linear_in_comments WHERE task_id = ? AND comment_id = ?",
+                        (tid, c.comment_id)).fetchone():
+            continue
+        try:
+            report.comments.append((tid, c.comment_id, _add_comment(conn, enr, tid, c)))
+        except ValueError as exc:
+            report.rejected.append((tid, f"comment_refused:{type(exc).__name__}"))
+
+
+def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollReport) -> None:
+    res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
+        workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title or "",
+        description=it.description or ""))
+    report.intake.append((iid, res.outcome, res.task_id, res.reason))
+    if res.task_id and kb.get_task(conn, res.task_id) is not None:
+        _apply_comments(conn, enr, it, res.task_id, report)
+
+
+def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
+    """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
+    if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
+        # Prism 6a521e0306a0: scope first, before any lookup or write; a mapped card stays untouched
+        report.out_of_scope.append((it.task_id or it.issue_id, it.workspace_id, it.team_id))
+        return False
+    iid = it.issue_id.strip().lower()
+    task = kb.get_task(conn, it.task_id) if it.task_id is not None else None
+    if task is None:
+        _intake(conn, enr, it, iid, report)
+        return False
+    try:
+        if _pending(conn, task.id):
+            raise _Pending()
+        _apply_text(conn, enr, it, iid, task, report)
+        _apply_comments(conn, enr, it, task.id, report)
+    except _Pending:
+        if task.id not in report.skipped_pending:
+            report.skipped_pending.append(task.id)
+        return True
+    return False
+
+
+def _run(conn, enrollment: InEnrollment, transport: Transport, rebuild: bool) -> PollReport:
+    report = PollReport()
+    with kb.write_txn(conn):
+        _setup(conn, enrollment)
+        if rebuild:
+            conn.execute("UPDATE linear_in_state SET cursor = NULL WHERE singleton = 1")
+        cursor = conn.execute("SELECT cursor FROM linear_in_state WHERE singleton = 1").fetchone()[0]
+    report.cursor, held = cursor, False
+    while True:
+        page = transport.list_issues(cursor)
+        for it in page.issues:
+            try:
+                held = _apply_issue(conn, enrollment, it, report) or held
+            except sqlite3.Error:
+                raise          # the board itself failed: stop, the page replays
+            except ValueError as exc:   # a local rule refused this card: report it, keep going
+                report.rejected.append((it.task_id or it.issue_id, f"refused:{type(exc).__name__}"))
+            except Exception as exc:    # unexpected: nothing consumed for this card, hold the cursor, retry later
+                report.rejected.append((it.task_id or it.issue_id, f"error:{type(exc).__name__}"))
+                held = True
+        report.pages += 1
+        cursor = page.next_cursor
+        if not held:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
+                             (cursor, cursor))
+            report.cursor = cursor
+        if not page.has_more:
+            break
+    return report
+
+
+def poll(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
+    """Under the board sync lock, read pages from the stored cursor; apply each issue; advance the cursor per page.
+
+    Once a page had a pending card, the stored cursor stays before that page, so a later poll re-reads it."""
+    with board_sync_lock(board_path(conn)):
+        return _run(conn, enrollment, transport, rebuild=False)
+
+
+def rebuild(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
+    """The inbound poll from cursor zero under the board sync lock, through the same applier and watermarks.
+
+    Never moves the status of a card; a missing card comes back through intake only (staged, never ready)."""
+    with board_sync_lock(board_path(conn)):
+        return _run(conn, enrollment, transport, rebuild=True)

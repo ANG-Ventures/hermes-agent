@@ -17917,7 +17917,12 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
     if not urls:
         return
     texts: list = [task.result] + [run.summary for run in runs]
-    comments = [c.body for c in list_comments(conn, task_id)]
+    # A comment imported from Linear (``linear_in_comments.external``) is discussion, never close evidence.
+    external = set()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_comments'").fetchone():
+        external = {r[0] for r in conn.execute(
+            "SELECT local_id FROM linear_in_comments WHERE task_id = ? AND external = 1", (task_id,))}
+    comments = [c.body for c in list_comments(conn, task_id) if c.id not in external]
     # Prism a3069816b211: archive accepted a SHA superseder on ancestry alone. The same content gate as
     # complete_task runs over every SHA token the closed-unmerged gate below would accept.
     _enforce_superseded_content(conn, task_id, None, metadata=None, survivor_pr=None, texts=texts)

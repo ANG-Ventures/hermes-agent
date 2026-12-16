@@ -306,6 +306,7 @@
   "hermes_cli/kanban_lifecycle_repair.py::main": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "escape:repair": 1}},
   "hermes_cli/kanban_lifecycle_repair.py::plan": {"approved": "legacy-baseline", "findings": {"read:task_events": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_lifecycle_repair.py::repair": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "write:task_events": 4, "write:tasks": 3}},
+  "hermes_cli/kanban_linear_in.py::_DDL": {"approved": "t_f16818da: opt-in AFTER DELETE ON tasks trigger that only deletes the card's linear_in_comments map rows in the deleting transaction (Prism 48a312a12376, operator send-back 07:14); same shape as kanban_linear_intake::_SCRUB_TRIGGER; held for apollo/operator review on #1067", "findings": {"write:tasks": 1}},
   "hermes_cli/kanban_linear_intake.py::_SCRUB_TRIGGER": {"approved": "t_581c5b62: opt-in receipt-local AFTER DELETE ON tasks scrub trigger (operator send-back 46ec0a9f49a1); held for apollo/operator review on #1031", "findings": {"write:tasks": 1}},
   "hermes_cli/kanban_linear_intake.py::intake_issue": {"approved": "t_581c5b62: opt-in receipt-local AFTER DELETE ON tasks scrub trigger (operator send-back 46ec0a9f49a1); held for apollo/operator review on #1031", "findings": {"write:tasks": 1}},
   "hermes_cli/kanban_linear_rebuild.py::unconfirmed": {"approved": "t_d2b62ef7: Linear unenrol of an explicitly enrolled board names a dirty comment's card (read only; shipped off); held for apollo/operator review", "findings": {"read:task_comments": 1}},
