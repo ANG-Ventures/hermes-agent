@@ -1203,6 +1203,27 @@ Rollback: use the existing boomerang-wake emergency stop file to restore direct
 wake handling; alternatively revert the change through normal review/deployment.
 Do not delete claims or retry state during rollback (that can replay events).
 
+Routine completion turns are coalesced per home session. When a boomerang
+child returns `complete` for a worker's `completed` event, the turn it owes the
+card's live home waits until the oldest such turn owed to that same home
+(session and route) is 90 s old, or until 10 are waiting. They then go out as one
+turn that names every card and carries each card's own text. A turn with a
+single card reads the same as before. The reconcile tick flushes the turns, so a
+lone turn still leaves after the window with no later arrival. Each delegation
+keeps its own pending row and its own `boomerang_handback_delivered` receipt.
+Pending rows survive a restart, and the next tick flushes them. Once the home
+admits a coalesced turn, every card in it is recorded as owing only its receipt
+(`turn_receipt_owed`) before any receipt is written. A restart or a failed board
+write in between leaves that work for the next drain, which writes the missing
+receipts and never sends the turn again. A completion that arrives while a turn
+is being sent waits for the next batch. When the
+coalesced turn is refused, each row records the attempt and retries alone under
+the normal handback backoff. Every other handback goes out at once, as before:
+surfaces, failures, blocked/review/human rows, `operator:` homes, and any row
+that has already failed once. Turns for different sessions are never combined.
+Off switch: create `<HERMES_HOME>/state/boomerang-coalesce.disabled` and every
+completion gets its own immediate turn again.
+
 | Key | Default | Description |
 | --- | --- | --- |
 | `wake_defer_ceiling_s` | `1200` | A wake the contention gate (`wake_load_gate`) downgrades for a HUMAN-owned card (a `human:*` assignee or reviewer; kinds `review_requested`, `blocked`, `block_loop_detected`) is DEFERRED, never dropped: the passive line posts as usual and a pending-wake row (`<HERMES_HOME>/gateway/kanban_pending_wakes.json`, survives restart) is re-evaluated every notifier poll. The wake fires with its original handoff text plus `(deferred Nm under <reason>)` when the gate clears or after this many seconds, whichever comes first; a row whose owner acted on the card meanwhile, or whose card went done/archived, is dropped with a `kanban wake deferred dropped` log line. For a human-owned wake the HOST half of the gate is the dispatcher LoadGate's `proc_paused` state, not load1 alone; the lane-headroom probe still applies. |

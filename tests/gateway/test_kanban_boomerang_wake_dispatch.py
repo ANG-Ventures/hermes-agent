@@ -111,6 +111,8 @@ def env(tmp_path, monkeypatch):
     # Delivery-content tests: a reconcile retries a failed handback at once. The t_827d5940 pacing
     # (10 s doubling) is exercised in test_kanban_boomerang_wake_backoff.py.
     monkeypatch.setattr(ah, "BACKOFF_BASE_S", 0.0, raising=False)
+    # One turn per completion, at once (t_0a4c1ea7 coalescing is exercised in test_kanban_boomerang_wake_coalesce.py).
+    monkeypatch.setattr(ah, "COALESCE_WINDOW_S", 0.0, raising=False)
     _config(True)
     return {"group": group, "adapter": adapter, "runner": runner, "health": health,
             "monkeypatch": monkeypatch, "dispatched": dispatched, "alive": alive}
