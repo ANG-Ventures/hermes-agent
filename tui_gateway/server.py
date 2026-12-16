@@ -707,7 +707,11 @@ def write_json(obj: dict) -> bool:
 def _event_frame(event: str, sid: str, payload: dict | None = None) -> dict:
     _contracts.check_payload(event, payload)
     params: dict = {"type": event, "session_id": sid, **({"payload": payload} if payload is not None else {})}
-    return {"jsonrpc": "2.0", "method": "event", "params": params}
+    frame = {"jsonrpc": "2.0", "method": "event", "params": params}
+    if event == "message.complete":
+        from tui_gateway.final_author import note_frame
+        note_frame(frame)  # final_author reads the seq write_json stamps onto this exact frame
+    return frame
 
 
 def _emit(event: str, sid: str, payload: dict | None = None) -> bool:
@@ -5258,7 +5262,7 @@ def _run_prompt_submit(
                 committed_ids = _completed_turn_committed_ids(session.get("history") or [])
             if committed_ids:
                 payload["message_ids"] = committed_ids  # durable row ids the client reconciles /undo against
-            _emit("message.complete", sid, payload)
+            _emit_message_complete(sid, session, st, payload, raw, status)
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)

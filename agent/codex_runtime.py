@@ -15,6 +15,7 @@ from contextlib import suppress
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional
 
+from agent.final_author_proof import build_wire_seal, new_wire_attempt_id
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from agent.sdk_transform_bypass import bypass_sdk_request_transform
@@ -943,6 +944,10 @@ class _CodexResponseAssembler:
     terminal_service_tier = None  # the tier the backend SERVED (may differ from the one requested)
     # terminal_status defaults to "completed", so settlement needs an explicitly observed response.completed frame.
     saw_response_completed = False
+    # final_author wire facts (agent/final_author_proof.py): read from the frames themselves, never the defaults above.
+    refusal_seen = exited_on_completed = completed_frame_present = False
+    frame_status = frame_error = frame_incomplete = None
+    last_fed_type = ""
 
     def __init__(self, *, model, on_text_delta, on_reasoning_delta, on_commentary_message, on_first_delta):
         self.model, self.on_text_delta, self.on_reasoning_delta = model, on_text_delta, on_reasoning_delta
@@ -956,6 +961,8 @@ class _CodexResponseAssembler:
         # first-observed (sequence, output_index) per announced item id so a later .done keeps its announced position.
         self.pending_function_calls: Dict[str, Dict[str, Any]] = {}
         self.announced_output_order: Dict[str, tuple] = {}
+        # Immutable (type, role, phase, ((part_type, part_text), ...)) per done item, copied at feed time.
+        self.item_snapshots: List[tuple] = []
 
     def _safe(self, cb: Callable | None, label: str, *args: Any) -> None:
         _call_guarded(cb, f"Codex stream {label} raised", args=args)
@@ -1008,6 +1015,7 @@ class _CodexResponseAssembler:
         # channel instead of output_text. It is answer text — a refusal-only stream must not end
         # with zero content and "did not emit a terminal response". The done item's ``refusal``
         # part is read by the normalizer; the deltas cover backends that omit the done item.
+        self.refusal_seen = True
         refusal_text = _event_field(event, "delta", "")
         if isinstance(refusal_text, str) and refusal_text:
             self.text_deltas.append(refusal_text)
@@ -1041,6 +1049,7 @@ class _CodexResponseAssembler:
         if done_item is None:
             return
         self.output_items.append(done_item)
+        self.item_snapshots.append(_item_snapshot(done_item))
         # Reuse the announced position when known (fresh tail sequence for unannounced items); the .done
         # event's own output_index wins over the announced one.
         done_id = str(_event_field(done_item, "id", ""))
@@ -1070,6 +1079,11 @@ class _CodexResponseAssembler:
                 self.terminal_incomplete_details = _event_field(resp_obj, "incomplete_details")
             elif event_type == "response.failed":
                 self.terminal_error = _event_field(resp_obj, "error")
+            if event_type == "response.completed":
+                self.completed_frame_present = True
+                self.frame_status = _event_field(resp_obj, "status")
+                self.frame_error = _event_field(resp_obj, "error")
+                self.frame_incomplete = _event_field(resp_obj, "incomplete_details")
         self.saw_response_completed = self.saw_response_completed or event_type == "response.completed"
         self.terminal_status = self.terminal_status or event_type.removeprefix("response.")
         return True
@@ -1091,6 +1105,7 @@ class _CodexResponseAssembler:
         """Process one event; True when the stream hit a terminal frame."""
         event_type = _event_field(event, "type", "")
         event_type = event_type if isinstance(event_type, str) else ""
+        self.last_fed_type = event_type
         handler = self._EXACT_HANDLERS.get(event_type) or next((h for m, h in self._FUZZY_HANDLERS if m(event_type)), None)
         return bool(handler(self, event, event_type)) if handler is not None else False
 
@@ -1127,10 +1142,36 @@ class _CodexResponseAssembler:
         # No terminal frame AND no usable content = truncated / rejected stream.
         if not self.saw_terminal and not output:
             raise RuntimeError("Codex Responses stream did not emit a terminal response")
-        return SimpleNamespace(
+        final = SimpleNamespace(
             output=output, output_text="".join(self.text_deltas), usage=self.terminal_usage, status=self.terminal_status,
             id=self.terminal_response_id, model=self.model, incomplete_details=self.terminal_incomplete_details,
             error=self.terminal_error, service_tier=self.terminal_service_tier)
+        # Private (``_``-prefixed names are skipped by every response dump); run_codex_stream pops it.
+        final._hermes_wire_facts = self.wire_facts()
+        return final
+
+    def wire_facts(self) -> Any:
+        from agent.final_author_proof import WireFacts
+        return WireFacts(
+            items=tuple(self.item_snapshots), text_deltas=tuple(self.text_deltas), refusal_seen=self.refusal_seen,
+            has_tool_calls=bool(self.has_tool_calls), pending_tool_calls=bool(self.pending_function_calls),
+            exited_on_completed=self.exited_on_completed, completed_frame_present=self.completed_frame_present,
+            frame_status=self.frame_status, frame_error=self.frame_error, frame_incomplete=self.frame_incomplete,
+            response_id=self.terminal_response_id if self.completed_frame_present else None)
+
+
+def _item_snapshot(item: Any) -> tuple:
+    """Copy a done item's type/role/phase and content parts into str-only tuples (non-str values -> None)."""
+    def _str(value: Any) -> Any:
+        return str(value) if type(value) is str else None
+    content = _event_field(item, "content", None)
+    parts = tuple(
+        (_str(_event_field(part, "type", None)), _str(_event_field(part, "text", None)))
+        for part in (content if isinstance(content, list) else ())
+    )
+    raw_phase = _event_field(item, "phase", None)
+    phase = None if raw_phase is None else _message_phase(item) or "<invalid>"
+    return (_str(_event_field(item, "type", None)), _str(_event_field(item, "role", None)), phase, parts)
 
 
 def _consume_codex_event_stream(
@@ -1157,7 +1198,10 @@ def _consume_codex_event_stream(
                 raise  # watchdog / cancellation control flow must propagate
             except Exception:
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
-        if (interrupt_check is not None and interrupt_check()) or assembler.feed(event):
+        if interrupt_check is not None and interrupt_check():
+            break
+        if assembler.feed(event):
+            assembler.exited_on_completed = assembler.last_fed_type == "response.completed"
             break
     return assembler.result()
 
@@ -1186,6 +1230,22 @@ def _sanitize_consumer_codex_request(agent: Any, request: dict[str, Any]) -> dic
     return sanitized
 
 
+def _attach_wire_seal(final: Any, *, agent: Any, event_stream: Any, active_client: Any, model: Any,
+                      api_request_id: Any, wire_attempt_id: Any, request_current: Callable[[], bool],
+                      writer_current: Callable[[], bool]) -> None:
+    """final_author: seal ``final`` when this physical attempt meets every §3.3 condition; never raises."""
+    try:
+        seal = build_wire_seal(
+            final, agent=agent, event_stream=event_stream, base_url=str(getattr(active_client, "base_url", "") or ""),
+            model=model, api_request_id=api_request_id, wire_attempt_id=wire_attempt_id,
+            request_current=request_current(), writer_current=writer_current())
+    except Exception:
+        logger.debug("final_author wire seal check raised", exc_info=True)
+        seal = None
+    if seal is not None:
+        final._hermes_wire_seal = seal
+
+
 def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta=None):
     """One streaming Responses API request over raw ``responses.create(stream=True)`` events."""
     import httpx as _httpx
@@ -1208,7 +1268,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # Delta-sink claim for the CURRENT physical attempt (None until the stream opens). A newer attempt that
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
-    writer_token = {"value": None, "raw_stream": None, "superseded_logged": False}
+    writer_token = {"value": None, "raw_stream": None, "superseded_logged": False, "wire_attempt_id": None}
 
     def _request_is_current() -> bool:
         return request_token is None or getattr(agent, "_active_codex_stream_request_token", None) is request_token
@@ -1300,6 +1360,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # Claim the delta sink for THIS attempt; a newer attempt supersedes this token.
         writer_token["value"] = claim_stream_writer(agent)
         writer_token["raw_stream"] = _raw_stream
+        writer_token["wire_attempt_id"] = new_wire_attempt_id()
         logger.debug("Codex stream opened (attempt=%s/%s, model=%s)",
             attempt + 1, max_stream_retries + 1, model)
 
@@ -1372,8 +1433,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
                     watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
         intercepted_events: list = []
-        writer_token["value"] = writer_token["raw_stream"] = event_stream = None
+        writer_token["value"] = writer_token["raw_stream"] = writer_token["wire_attempt_id"] = event_stream = None
         writer_token["superseded_logged"] = False
+        stream_api_request_id = getattr(agent, "_current_api_request_id", None)
         try:
             try:
                 event_stream = relay_llm.stream(
@@ -1385,7 +1447,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     chunk_adapter=lambda chunk: chunk,
                     completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
                     metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
-                              "api_request_id": getattr(agent, "_current_api_request_id", None)},
+                              "api_request_id": stream_api_request_id},
                     defer_logical_completion=True,
                 )
                 final = _consume_codex_event_stream(
@@ -1432,6 +1494,9 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                                "(incomplete_details=%s, error=%s, streamed_chars=%d). %s",
                                final.status, final.incomplete_details, final.error,
                                sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
+            _attach_wire_seal(final, agent=agent, event_stream=event_stream, active_client=active_client, model=model,
+                              api_request_id=stream_api_request_id, wire_attempt_id=writer_token["wire_attempt_id"],
+                              request_current=_request_is_current, writer_current=_writer_is_current)
             return final
         finally:
             _close_event_stream(event_stream)

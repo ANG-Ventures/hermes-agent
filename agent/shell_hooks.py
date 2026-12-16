@@ -179,6 +179,8 @@ def register_from_config(cfg: Optional[Dict[str, Any]], *, accept_hooks: bool = 
         with _registered_lock:
             if key in _registered:
                 continue
+            from agent.final_author_proof import note_answer_mutator
+            note_answer_mutator("hook", spec.event, site="shell_hooks")  # before publish (final_author latch)
             manager._hooks.setdefault(spec.event, []).append(_make_callback(spec))
             _registered.add(key)
             registered.append(spec)

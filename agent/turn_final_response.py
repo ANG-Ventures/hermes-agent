@@ -100,6 +100,8 @@ def finish_text_response(
     # empty with the text in its reasoning fields and carries the promoted text as the
     # ``api_content`` sidecar, so the next turn still replays it byte-identically.
     _content = assistant_message.content
+    # final_author: a length-continuation join never mints (captured before the stitch clears the buffer).
+    _stitched_at_entry = bool(truncated_response_parts)
     _promoted = None
     if (
         finish_reason == "stop"
@@ -448,4 +450,12 @@ def finish_text_response(
     _turn_exit_reason = f"text_response(finish_reason={finish_reason})"
     if not agent.quiet_mode:
         agent._safe_print(f"🎉 Conversation completed after {api_call_count} OpenAI-compatible API call(s)")
+    # final_author (agent/final_author_proof.py): the ONE place a proof can be minted. Reads only this
+    # call's locals and the response's wire seal; inert unless the gateway bound a holder for the turn.
+    from agent.final_author_proof import mint_if_proven
+    mint_if_proven(
+        agent, response=response, finish_reason=finish_reason, content=_content, final_response=final_response,
+        promoted=_promoted, placeholder_route=_placeholder_route, stitched=_stitched_at_entry,
+        transformed=_transformed, failed=failed,
+    )
     return _verdict("break")

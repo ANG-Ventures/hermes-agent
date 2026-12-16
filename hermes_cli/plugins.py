@@ -1003,6 +1003,8 @@ class PluginContext:
         if key not in valid:
             logger.warning("Plugin '%s' registered unknown %s '%s' (valid: %s)", self.manifest.name, kind,
                            key, ", ".join(sorted(valid)))
+        from agent.final_author_proof import note_answer_mutator
+        note_answer_mutator(kind, key, site="PluginContext._track_callback")  # before publish (final_author latch)
         mapping.setdefault(key, []).append(callback)
         handle = self._track(kind, key, lambda: self._manager._remove_callback(mapping, key, callback))
         logger.debug("Plugin %s registered %s: %s", self.manifest.name, kind, key)

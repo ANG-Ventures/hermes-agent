@@ -1879,6 +1879,24 @@
       }
     },
     {
+      "name": "message.authorship",
+      "summary": "Who wrote one delivered message.complete frame: model only when provably the model's reply.",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/MessageAuthorshipParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/MessageAuthorshipResult"
+        }
+      }
+    },
+    {
       "name": "message.react",
       "summary": "Set/clear one author's emoji reaction on a message; returns the row's full reaction list.",
       "params": [
@@ -13837,6 +13855,14 @@
         "title": "FileAttachResult",
         "type": "object"
       },
+      "FinalAuthor": {
+        "enum": [
+          "model",
+          "runtime"
+        ],
+        "title": "FinalAuthor",
+        "type": "string"
+      },
       "ForeignSessionRow": {
         "additionalProperties": false,
         "description": "``hermes_cli/foreign_sessions_browser.py::list_foreign_sessions`` \u2014 ``id`` is an opaque\nhandle, never a path.",
@@ -18362,6 +18388,65 @@
           "oauth_needed"
         ],
         "title": "McpServersTestResult",
+        "type": "object"
+      },
+      "MessageAuthorshipParams": {
+        "additionalProperties": false,
+        "properties": {
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "boot_id": {
+            "title": "Boot Id",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "boot_id",
+          "seq"
+        ],
+        "title": "MessageAuthorshipParams",
+        "type": "object"
+      },
+      "MessageAuthorshipResult": {
+        "additionalProperties": false,
+        "properties": {
+          "final_author": {
+            "$ref": "#/components/schemas/FinalAuthor"
+          },
+          "boot_id": {
+            "title": "Boot Id",
+            "type": "string"
+          },
+          "seq": {
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "final_author",
+          "boot_id",
+          "seq"
+        ],
+        "title": "MessageAuthorshipResult",
         "type": "object"
       },
       "MessageCompletePayload": {

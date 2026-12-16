@@ -559,6 +559,8 @@ def register(ctx):
                 logger.debug("LCM post_llm_call ingest error: %s", exc)
 
         setattr(_on_post_llm_call, "_lcm_ingest_hook", True)
+        from agent.final_author_proof import note_answer_mutator
+        note_answer_mutator("hook", "post_llm_call", site="lcm")  # safe name: no-op; the rule has no exceptions
         hooks = _mgr._hooks.setdefault("post_llm_call", [])
         hooks[:] = [h for h in hooks if not getattr(h, "_lcm_ingest_hook", False)] + [_on_post_llm_call]
         logger.debug("LCM registered post_llm_call hook for per-turn ingest")

@@ -127,7 +127,7 @@ class TestFooterIsMetadataNotText:
         # prompt.submit worker in server.py receives it and attaches the footer there.
         start = src.find('payload, raw, status = _complete_turn_payload(')
         assert start != -1, "prompt.submit completion payload construction not found"
-        end = src.find('_emit("message.complete"', start)
+        end = src.find('_emit_message_complete(sid', start)  # the message.complete emit (final_author records its seq)
         assert end != -1, "message.complete emit not found after payload construction"
         block = src[start:end]
         assert 'payload["footer"] = footer' in block

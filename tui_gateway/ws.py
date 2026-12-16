@@ -257,6 +257,12 @@ class WSTransport:
             _log.debug("ws close after %s failed peer=%s error=%s", reason, self._peer, exc)
 
 
+def _log_final_author_boot() -> None:
+    """Once per process: final_author switch, managed-execution and latch state (card t_e0499ad8)."""
+    from tui_gateway.final_author import log_boot_once
+    log_boot_once(server._load_cfg())
+
+
 def _ws_peer_label(ws: Any) -> str:
     """``host:port`` when available, else a stable placeholder."""
     client = getattr(ws, "client", None)
@@ -380,6 +386,7 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         for start, what in (
             (server._start_backend_heartbeat_refresher, "backend heartbeat refresher start"),
             (server._schedule_startup_orphan_sweep, "startup orphan sweep scheduling"),
+            (_log_final_author_boot, "final_author boot log"),
         ):
             try:
                 start()

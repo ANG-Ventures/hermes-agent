@@ -2566,6 +2566,23 @@ def _(rid, params: dict) -> dict:
                      "count": len(frames), "epoch": er.replay_epoch(), "open_requests": _open_requests(sid)})
 
 
+@method("message.authorship")
+def _(rid, params: dict) -> dict:
+    """final_author of one delivered ``message.complete`` frame, keyed by the frame's boot id (the
+    ``gateway.ready`` / replay ``epoch`` it arrived under), the runtime session id and its ``seq``.
+    ``model`` only when this live process recorded that exact frame as the model's reply; else ``runtime``."""
+    sid, boot_id, seq = params.get("session_id"), params.get("boot_id"), params.get("seq")
+    if type(sid) is not str or not sid:
+        return _err(rid, 4006, "session_id required")
+    if type(boot_id) is not str or type(seq) is not int:
+        return _err(rid, -32602, "invalid params: boot_id must be a string and seq an integer")
+    session, err = _sess_nowait(params, rid)
+    if err:
+        return err
+    from tui_gateway import final_author as _final_author
+    return _ok(rid, _final_author.lookup(session, sid, boot_id, seq))
+
+
 @method("session.events.stats")
 def _(rid, params: dict) -> dict:
     """Replay-buffer telemetry (ops/debug)."""

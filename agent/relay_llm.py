@@ -188,13 +188,17 @@ def execute(
     attempt = _ManagedAttempt.resolve(session_id, request, metadata, name=name, model_name=model_name)
     if attempt is None:
         return callback(request)
+    from agent.final_author_proof import strip_seal
+
+    # final_author: a response admitted through a managed attempt never keeps a wire seal, whatever the
+    # managed-consumer set reads later (bound to this attempt, not to a global sampled at seal time).
     try:
         managed = _run_awaitable(attempt.run_managed(
             attempt.runtime.relay.llm.execute, partial(attempt.invoke, callback)
         ))
     except BaseException as exc:
-        return attempt.resolve_failure(exc, defer_logical_completion)
-    return attempt.result(managed, defer_logical_completion)
+        return strip_seal(attempt.resolve_failure(exc, defer_logical_completion))
+    return strip_seal(attempt.result(managed, defer_logical_completion))
 
 
 async def execute_async(
@@ -295,6 +299,8 @@ class ManagedLlmStream(Iterator[Any]):
 
     final_response: Any = None
     output_modified = _closed = _provider_completed = _delivered_unmatched = False
+    # True once a managed Relay attempt drives this stream (final_author: a managed stream never seals).
+    managed = False
     _loop: asyncio.AbstractEventLoop | None = None
     _stream = _raw_stream_resource = None
     _runtime_lease: relay_runtime.RelayOperationLease | None = None
@@ -323,6 +329,7 @@ class ManagedLlmStream(Iterator[Any]):
         if attempt is None:
             self._start_unmanaged(request)
             return
+        self.managed = True
         self._logical = attempt.logical
         self._start_managed(attempt)
 

@@ -3522,6 +3522,18 @@ export interface SessionEventsSinceResult {
   epoch: string
   open_requests: OpenRequestEntry[]
 }
+export interface MessageAuthorshipParams {
+  session_id: string
+  profile?: string | null
+  boot_id: string
+  seq: number
+}
+export interface MessageAuthorshipResult {
+  final_author: FinalAuthor
+  boot_id: string
+  seq: number
+}
+export type FinalAuthor = 'model' | 'runtime'
 export interface SessionEventsStatsParams {
   profile?: string | null
 }
@@ -5099,6 +5111,8 @@ export interface RpcMethods {
   'mcp.servers.status': { params: ProfileParams; result: McpServersStatusResult }
   /** Connect, list tools, disconnect — an OAuth server with no token on disk is reported as not ok. */
   'mcp.servers.test': { params: McpServerNameParams; result: McpServersTestResult }
+  /** Who wrote one delivered message.complete frame: model only when provably the model's reply. */
+  'message.authorship': { params: MessageAuthorshipParams; result: MessageAuthorshipResult }
   /** Set/clear one author's emoji reaction on a message; returns the row's full reaction list. */
   'message.react': { params: MessageReactParams; result: MessageReactResult }
   /** Remove every credential (env keys and OAuth state) for a provider. */
@@ -5502,6 +5516,7 @@ export const RPC_METHODS = [
   'mcp.servers.set_api_key',
   'mcp.servers.status',
   'mcp.servers.test',
+  'message.authorship',
   'message.react',
   'model.disconnect',
   'model.options',

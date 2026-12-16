@@ -502,6 +502,7 @@ class _TurnRun:
     prompt_text: str = ""
     marker_key: str = ""
     receipt_attempted: bool = False
+    authorship: Any = None  # final_author AuthorshipHolder for this run (None: switch off / no run yet)
 
 
 def _adopt_out_of_band_turns(session: dict) -> None:
@@ -856,11 +857,17 @@ def _invoke_agent(
     agent._on_session_title = lambda t, _src, _k=_title_key: _emit(
         "session.title", sid, {"session_id": _k, "title": t})
     _usage_stop, _usage_thread = _start_usage_ticker(sid, agent)
+    # final_author: a fresh holder per run, bound only around run_conversation (the mint runs on this thread).
+    from agent import final_author_proof as _fap
+    from tui_gateway import final_author as _final_author
+    st.authorship = _fap.AuthorshipHolder(agent) if _final_author.enabled(_load_cfg()) else None
+    _holder_token = _fap.bind_holder(st.authorship)
     try:
         from agent.notification_presentation import notification_turn, event_presentation_muted
         with notification_turn(agent, muted=event_presentation_muted("message.delta", sid), session_id=sid):
             st.result = agent.run_conversation(run_message, **st.run_kwargs)
     finally:
+        _fap.reset_holder(_holder_token)
         # Stop AND join before anything emits: a tick surviving past message.complete would
         # roll the client's usage back to a stale snapshot (unbounded join: same worst case).
         _usage_stop.set()
@@ -1055,6 +1062,17 @@ def _complete_turn_payload(session: dict, st: _TurnRun, status_note: str | None,
     return payload, raw, status
 
 
+def _emit_message_complete(sid: str, session: dict, st: Any, payload: dict, raw: Any, status: Any) -> bool:
+    """The successful ``message.complete`` emit: payload unchanged, final_author label recorded by seq (§§6-7)."""
+    from agent.final_author_proof import decide_label
+    from tui_gateway import final_author as _final_author
+    holder = getattr(st, "authorship", None)
+    label, reason = decide_label(holder, getattr(st, "result", None), raw, status, payload)
+    if holder is not None:
+        logger.info("final_author_decision label=%s reason=%s session=%s", label, reason, sid)
+    return _final_author.emit_message_complete(sid, session, payload, label, emit=_emit)
+
+
 def _recover_turn_exception(sid: str, session: dict, st: _TurnRun, e: BaseException) -> None:
     """Except-path of the turn: crash log, history restore, terminal error frame."""
     import traceback
@@ -1232,7 +1250,7 @@ def _run_prompt_submit(
             status_note = _absorb_turn_result(
                 sid, session, st, text, display_kind, display_metadata)
             payload, raw, status = _complete_turn_payload(session, st, status_note, cols)
-            _emit("message.complete", sid, payload)
+            _emit_message_complete(sid, session, st, payload, raw, status)
             goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)

@@ -5,7 +5,7 @@ listing/browsing stored rows, spawn-tree snapshots, event replay and the statele
 
 from __future__ import annotations
 
-from pydantic import Field
+from pydantic import Field, StrictInt, StrictStr
 
 from .base import JsonValue, Params, Result, WireEnum
 from .common import (OpenModel, PendingApproval, ProfileParams, SessionLiveInfo, SessionParams, TranscriptMessage,
@@ -744,6 +744,26 @@ class SessionEventsSinceResult(Result):
 
 method("session.events.since", params=SessionEventsSinceParams, result=SessionEventsSinceResult,
        doc="Replay events after a seq watermark on WS reconnect; truncated means refetch state.")
+
+
+class MessageAuthorshipParams(SessionParams):
+    boot_id: StrictStr  # the gateway.ready / replay epoch the frame was delivered under
+    seq: StrictInt  # params.seq of the delivered message.complete frame
+
+
+class FinalAuthor(WireEnum):
+    model = "model"
+    runtime = "runtime"
+
+
+class MessageAuthorshipResult(Result):
+    final_author: FinalAuthor
+    boot_id: str  # this live process's epoch
+    seq: int
+
+
+method("message.authorship", params=MessageAuthorshipParams, result=MessageAuthorshipResult,
+       doc="Who wrote one delivered message.complete frame: model only when provably the model's reply.")
 
 
 class SessionEventsStatsParams(ProfileParams):

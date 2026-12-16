@@ -166,6 +166,8 @@ def _run_execution_chain(kind: str, terminal_call: Callable[[Any], Any], **kwarg
     callbacks = list(manager._middleware.get(kind, []))
     if not callbacks:
         return terminal_call(kwargs[payload_key])
+    from agent.final_author_proof import note_answer_mutator
+    note_answer_mutator("middleware", kind, site="_run_execution_chain")  # final_author latch, before any callback
 
     def call_at(index: int, payload: Any) -> Any:
         if index >= len(callbacks):

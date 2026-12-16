@@ -19,6 +19,7 @@ import types
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
+from agent.final_author_proof import note_answer_mutator
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION
 
 logger = logging.getLogger("hermes_cli.plugins")
@@ -297,6 +298,8 @@ class PluginDispatchMixin:
         timeout = _resolve_hook_callback_timeout()
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         callbacks = list(self._hooks.get(hook_name, []))
+        if callbacks:  # final_author latch: before the first callback of a non-empty snapshot runs
+            note_answer_mutator("hook", hook_name, site="invoke_hook")
         invocation = HookInvocation(
             hook_name, [cb for cb in callbacks if not use_timeout or self._hook_callback_runnable(hook_name, cb)])
         invocation_token = current_hook_invocation.set(invocation)
@@ -611,6 +614,8 @@ class PluginDispatchMixin:
         timeout = _resolve_hook_callback_timeout()
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         callbacks = list(self._hooks.get(hook_name, []))
+        if callbacks:  # final_author latch: before the first callback of a non-empty snapshot runs
+            note_answer_mutator("hook", hook_name, site="ainvoke_hook")
         invocation_token = current_hook_invocation.set(HookInvocation(hook_name, callbacks))
         try:
             return await self._ainvoke_hook_callbacks(hook_name, callbacks, kwargs, results, timeout, use_timeout)
@@ -645,7 +650,10 @@ class PluginDispatchMixin:
 
     def iter_hook_callbacks(self, hook_name: str) -> tuple[Callable, ...]:
         """Return a stable snapshot of callbacks registered for a hook."""
-        return tuple(self._hooks.get(hook_name, ()))
+        callbacks = tuple(self._hooks.get(hook_name, ()))
+        if callbacks:  # final_author latch: the caller runs this snapshot next
+            note_answer_mutator("hook", hook_name, site="iter_hook_callbacks")
+        return callbacks
 
     def render_system_prompt_sections(
         self, session_info: Mapping[str, Any]
@@ -716,7 +724,10 @@ class PluginDispatchMixin:
     def invoke_middleware(self, kind: str, **kwargs: Any) -> List[Any]:
         """Call middleware callbacks for *kind* (each isolated); return non-``None`` results."""
         results: List[Any] = []
-        for cb in self._middleware.get(kind, []):
+        callbacks = list(self._middleware.get(kind, []))
+        if callbacks:  # final_author latch: before the first callback of a non-empty snapshot runs
+            note_answer_mutator("middleware", kind, site="invoke_middleware")
+        for cb in callbacks:
             try:
                 ret = cb(**kwargs)
                 if ret is not None:

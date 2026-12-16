@@ -115,6 +115,8 @@ def register_from_config(cfg: Optional[Dict[str, Any]]) -> List[WebhookTarget]:
                 key = (home_key, event, target.url)
                 if key in _registered:
                     continue
+                from agent.final_author_proof import note_answer_mutator
+                note_answer_mutator("hook", event, site="outbound_webhooks")  # before publish (final_author latch)
                 manager._hooks.setdefault(event, []).append(_make_callback(event, target))
                 _registered.add(key)
                 wired_any = True

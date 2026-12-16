@@ -15,6 +15,7 @@ reconnecting client refetches instead of trusting a replay with holes.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from collections import OrderedDict, deque
@@ -23,6 +24,10 @@ from collections import OrderedDict, deque
 # watermarks — events_since(sid, 97) would return [] with truncated=False forever. The
 # epoch lets clients detect the restart and reset their watermarks.
 _REPLAY_EPOCH = uuid.uuid4().hex
+# The pid that minted the epoch. A raw fork after import copies the epoch AND the seq counters, so two
+# forked children could stamp the same (epoch, sid, seq) on different frames; final_author refuses to
+# record or answer in such a child (``replay_epoch_owned``).
+_REPLAY_EPOCH_PID = os.getpid()
 
 # A long turn emits ~hundreds of token events; 512 covers minutes of streaming plus
 # all control events. Desktop users rarely exceed a dozen live chats.
@@ -46,6 +51,11 @@ _replay_next_seq: dict[str, int] = {}
 def replay_epoch() -> str:
     """Opaque token identifying this server process's seq numbering."""
     return _REPLAY_EPOCH
+
+
+def replay_epoch_owned() -> bool:
+    """True in the process that minted the epoch (False in a raw-forked child that inherited it)."""
+    return os.getpid() == _REPLAY_EPOCH_PID
 
 
 def _stamp_event(obj: dict) -> None:
