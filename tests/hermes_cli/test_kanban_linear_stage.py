@@ -403,3 +403,39 @@ def test_generator_inputs_read_once(tmp_path):
     conn.close()
     got = raw(tmp_path / "stage.db")
     assert (got["cards"], got["edges"]) == (EXPECTED_CARDS, EXPECTED_EDGES)
+
+
+@pytest.mark.parametrize("target", [":memory:", ""])
+def test_non_file_database_refused(target):
+    # `:memory:` and "" (a private temp file) both report an empty main filename: a success there leaves no
+    # recoverable file once the connection closes.
+    conn = sqlite3.connect(target, factory=RecordingConn)
+    with pytest.raises(StageStateError, match="file"):
+        stage(conn)
+    assert not any(s.startswith(("CREATE", "INSERT")) for s in conn.sql)
+    assert conn.in_transaction is False
+    conn.close()
+
+
+def test_journal_mode_off_refused_and_file_unchanged(tmp_path):
+    # With journal_mode=OFF, ROLLBACK cannot undo pages already spilled to the file, so atomicity is not guaranteed.
+    path = tmp_path / "stage.db"
+    conn = sqlite3.connect(path, factory=RecordingConn)
+    assert conn.execute("PRAGMA main.journal_mode=OFF").fetchone()[0] == "off"
+    conn.sql.clear()
+    with pytest.raises(StageStateError, match="journal_mode"):
+        stage(conn)
+    assert not any(s.startswith(("CREATE", "INSERT")) for s in conn.sql)
+    assert conn.in_transaction is False
+    conn.close()
+    assert raw(path) == {"objects": []}
+
+
+def test_wal_journal_mode_still_stages(tmp_path):
+    path = tmp_path / "stage.db"
+    conn = sqlite3.connect(path)
+    assert conn.execute("PRAGMA main.journal_mode=WAL").fetchone()[0] == "wal"
+    stage(conn)
+    conn.close()
+    got = raw(path)
+    assert (got["cards"], got["edges"]) == (EXPECTED_CARDS, EXPECTED_EDGES)

@@ -21,7 +21,8 @@ Every input check (both helpers plus the text checks) runs BEFORE any SQL. Then 
 rolls the whole transaction back, schema included.
 
 Refused (:class:`StageStateError`, nothing written): an object that is not a ``sqlite3.Connection``, a connection
-already inside a transaction (including ``autocommit=False``), an attached database, a nonempty ``temp`` schema
+already inside a transaction (including ``autocommit=False``), an attached database, a ``main`` that is not a
+named file (``:memory:`` or ``""``), ``journal_mode=OFF`` (no reliable ROLLBACK), a nonempty ``temp`` schema
 (a temp table would shadow the staging writes), an operational board DB
 (``tasks`` present), a populated stage, or any other existing schema object. The emptiness check runs under the
 write lock, so of two racing stagers exactly one wins; the other is refused (populated, or busy).
@@ -115,9 +116,13 @@ def _check_texts(texts: Any, planned: Iterable[str]) -> Dict[str, Tuple[str, Opt
 
 def _check_target(conn: sqlite3.Connection) -> None:
     """Runs inside the write transaction, so the verdict holds until COMMIT."""
-    dbs = [row[1] for row in conn.execute("PRAGMA database_list")]
+    dbs = {row[1]: row[2] for row in conn.execute("PRAGMA database_list")}
     if any(name not in ("main", "temp") for name in dbs):
         raise StageStateError("linear stage: connection has an attached database; refused")
+    if not dbs.get("main"):   # :memory: or "" (private temp file): nothing recoverable survives the close
+        raise StageStateError("linear stage: main is not a named database file; refused")
+    if conn.execute("PRAGMA main.journal_mode").fetchone()[0].lower() == "off":   # ROLLBACK cannot undo spilled pages
+        raise StageStateError("linear stage: journal_mode=OFF cannot roll back atomically; refused")
     temp = [n for (n,) in conn.execute("SELECT name FROM temp.sqlite_master") if not n.startswith("sqlite_")]
     if temp:   # a temp table named like a staging table would absorb the writes and fake a success
         raise StageStateError(f"linear stage: connection has a nonempty temp schema ({len(temp)} objects); refused")
