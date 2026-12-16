@@ -304,9 +304,19 @@ class SessionGatewayMixin:
         namespaces the index per sessions_dir so two stores never share routing state."""
         if not session_key or not entry_json:
             return
+        # Prework outside the writer (t_5351bc6b): the authoritative check on a reader snapshot. Each
+        # attempt below reuses it only after proving the durable rows still equal that snapshot.
+        prework_started = time.monotonic() if timings is not None else None
+        snapshot = self._prevalidate_gateway_route({session_key: entry_json}, scope)
+        if timings is not None:
+            timings["route_precheck_s"] = time.monotonic() - prework_started
         def _do(conn):
             started = time.monotonic() if timings is not None else None
-            self._assert_unique_gateway_routes(conn, {session_key: entry_json}, scope)
+            snapshot_current = self._gateway_route_snapshot_current(conn, scope, snapshot)
+            if timings is not None:
+                timings["route_check_mode"] = "snapshot" if snapshot_current else "full"
+            if not snapshot_current:
+                self._assert_unique_gateway_routes(conn, {session_key: entry_json}, scope)
             if timings is not None:
                 checked = time.monotonic()
                 timings["route_check_s"] = checked - started

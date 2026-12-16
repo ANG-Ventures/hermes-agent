@@ -2436,13 +2436,80 @@ class SessionDB(
                 logger.warning("effective_last_active drift: %s", drift)
             return drift
 
-    @staticmethod
-    def _assert_unique_gateway_routes(conn, entries, scope, *, retired_keys=()):
-        from gateway.routing_identity import assert_unique_routing_entries
+    # Snapshot for the single-route save (t_5351bc6b). The scope's rows are read as ONE aggregate value,
+    # both for the authoritative check outside the writer and for the exact recheck inside it. One
+    # sqlite3_step matters: a per-row fetch releases and re-takes the GIL each row, and with one
+    # runnable Python thread a 929-row fetchall took ~4.5 s (held under BEGIN IMMEDIATE before this).
+    # Each value is framed by its exact UTF-8 byte length (CAST AS BLOB counts every byte; length() of
+    # text stops at a NUL), so the string is a lossless encoding of the ordered pairs. Non-text values
+    # (NULL, BLOB, number) are counted, never framed: their framing could equal a text twin's.
+    _GATEWAY_ROUTE_SNAPSHOT_SQL = (
+        "SELECT count(*), total(typeof(session_key) <> 'text' OR typeof(entry_json) <> 'text'), "
+        "group_concat(length(CAST(session_key AS BLOB)) || ':' || session_key"
+        " || length(CAST(entry_json AS BLOB)) || ':' || entry_json, '') "
+        "FROM (SELECT session_key, entry_json FROM gateway_routing WHERE scope = ? ORDER BY session_key)")
 
+    @staticmethod
+    def _gateway_route_snapshot_pairs(row):
+        """Decode one _GATEWAY_ROUTE_SNAPSHOT_SQL row into its ordered (key, entry_json) pairs; None
+        when the scope holds a non-text value or the framing does not parse exactly."""
+        count, unsupported, encoded = row
+        if unsupported != 0:
+            return None
+        data, pairs, pos = (encoded or "").encode("utf-8"), [], 0
+        try:
+            while pos < len(data):
+                fields = []
+                for _ in range(2):
+                    colon = data.index(b":", pos)
+                    end = colon + 1 + int(data[pos:colon])
+                    if end > len(data):
+                        return None
+                    fields.append(data[colon + 1:end].decode("utf-8"))
+                    pos = end
+                pairs.append(tuple(fields))
+        except ValueError:
+            return None
+        return pairs if len(pairs) == count else None
+
+    def _prevalidate_gateway_route(self, entries, scope):
+        """Run the authoritative check on a pooled-reader snapshot, outside the writer.
+
+        Returns the snapshot row only when the check PASSED; None on a conflict, a read failure or an
+        unsupported row. A negative result is never reused: the caller runs the full in-transaction
+        check, which raises the original error in the original order."""
+        try:
+            rows = self._read_all(self._GATEWAY_ROUTE_SNAPSHOT_SQL, (scope,))
+            snapshot = tuple(rows[0])
+            pairs = self._gateway_route_snapshot_pairs(snapshot)
+            if pairs is None:
+                return None
+            self._assert_unique_gateway_route_rows(entries, dict(pairs))
+        except Exception:
+            return None
+        return snapshot
+
+    @classmethod
+    def _gateway_route_snapshot_current(cls, conn, scope, snapshot) -> bool:
+        """Inside the write transaction: are the scope's durable rows exactly the validated snapshot?"""
+        if snapshot is None:
+            return False
+        try:
+            return tuple(conn.execute(cls._GATEWAY_ROUTE_SNAPSHOT_SQL, (scope,)).fetchone()) == snapshot
+        except Exception:
+            return False
+
+    @classmethod
+    def _assert_unique_gateway_routes(cls, conn, entries, scope, *, retired_keys=()):
         durable = dict(conn.execute(
             "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (scope,)
         ).fetchall())
+        cls._assert_unique_gateway_route_rows(entries, durable, retired_keys=retired_keys)
+
+    @staticmethod
+    def _assert_unique_gateway_route_rows(entries, durable, *, retired_keys=()):
+        """The authoritative decode + routing-identity uniqueness check over raw rows."""
+        from gateway.routing_identity import assert_unique_routing_entries
 
         def decode(rows):
             decoded = {}
