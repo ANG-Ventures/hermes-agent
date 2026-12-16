@@ -1376,6 +1376,16 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             conn=conn, task_id=row["task_id"], run_id=row["id"],
         )
         if not termination["terminated"]:
+            if termination.get("sigkill"):
+                # SIGKILL sent, death not yet observable: record the reap now. The next tick sees
+                # the pid gone and clears the evidence without an event, so a SIGKILL reap used to
+                # leave no event at all (t_904d7349).
+                with _kb.write_txn(conn):
+                    _kb._append_event(
+                        conn, row["task_id"], "terminal_worker_reaped",
+                        {"pid": pid, "worker_started_at": fingerprint, **termination}, run_id=row["id"],
+                    )
+                reaped.append(row["task_id"])
             return  # still alive: try again next tick
     with _kb.write_txn(conn):
         conn.execute(

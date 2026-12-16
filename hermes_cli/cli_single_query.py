@@ -462,6 +462,11 @@ def _collect_kanban_task_images(single_query_images):
     return single_query_image_urls
 
 
+# How long a signalled kanban worker waits for its provisional turn record before the exit receipt
+# and state.db flush; the terminal-worker reaper sends SIGKILL 5 s after SIGTERM.
+_KANBAN_RECORD_JOIN_SECS = 2.0
+
+
 def _start_abandoned_turn_record(agent, signum, fired):
     """Write the provisional interrupted ``turns`` row for ``agent``'s in-flight turn on a helper thread.
 
@@ -533,14 +538,19 @@ def _install_single_query_signal_handlers(cli):
             _agent._turn_terminal_error = (
                 getattr(_agent, "_current_turn_id", None), f"signal_{int(signum)}",
             )
-        # Record BEFORE the grace below: a caller's SIGKILL can land inside it. Kanban workers
-        # write their real row in _finalize_signaled_kanban_worker below.
+        # Record BEFORE the grace below: a caller's SIGKILL can land inside it. Kanban workers too:
+        # _finalize_signaled_kanban_worker flushes state.db before its real row, and a worker that
+        # dies in that flush (write-lock wait, then SIGKILL or the SIGALRM deadman) left its calls
+        # with no turns row (t_904d7349). The real row written below still supersedes this one.
         _recorder = None
-        if signum != _signal.SIGINT and not os.environ.get("HERMES_KANBAN_TASK"):
+        if signum != _signal.SIGINT:
             _recorder = _start_abandoned_turn_record(_agent, signum, _abandon_fired)
         _interrupt_agent_for_signal(_agent, signum)
         if _recorder is not None:
-            _recorder.join(timeout=_record_wait)
+            # Kanban: a short join keeps the exit receipt and flush inside the reaper's 5 s window;
+            # an unfinished record keeps running on its thread beside the flush.
+            _recorder.join(timeout=min(_record_wait, _KANBAN_RECORD_JOIN_SECS)
+                           if os.environ.get("HERMES_KANBAN_TASK") else _record_wait)
         # Kanban: a non-daemon worker blocked in _wait_for_process survives KeyboardInterrupt
         # and the dispatcher sees 'running' forever, so os._exit(0) (SIGALRM deadman guards
         # a blocking flush). That skips atexit + the token-drain hook, hence the explicit flush.
