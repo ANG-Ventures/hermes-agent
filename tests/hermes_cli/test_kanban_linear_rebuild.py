@@ -53,6 +53,18 @@ def confirm_all(conn, enrollment):
     cap.ack(conn, items, namespace=NS, enrollment_id=enrollment.enrollment_id)
 
 
+def conflict(path: Path, card: str) -> None:
+    """Record ``card`` in conflict the way kanban_linear_out does: a row in its own conflict table."""
+    from hermes_cli import kanban_linear_out as lo
+    with raw(path) as r:
+        for sql in lo._SCHEMA:
+            r.execute(sql)
+        r.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id) "
+                  "SELECT 1, enrollment_id FROM kanban_capture_meta")
+        r.execute("INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
+                  "VALUES ('card', ?, 1, 'synthetic')", (card,))
+
+
 # --- R4: one exclusive board sync lock, real processes ------------------------------------------------------------
 
 _HOLD = """
@@ -166,13 +178,14 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     polls = []
     with pytest.raises(rb.SyncError, match=a):
         rb.unenrol(conn, poll=lambda: polls.append(1))
+    conflict(path, b)
     with pytest.raises(rb.SyncError, match=f"conflict:{b}"):
-        rb.unenrol(conn, named=[a], conflicted=[b])                       # a conflict must be named too
+        rb.unenrol(conn, named=[a])                                       # a conflict must be named too
     # an unconfirmed row whose card and comment rows are gone still holds (no join through live rows)
     with raw(path) as r:
         r.execute("INSERT INTO kanban_capture_dirty (kind, key, generation) VALUES ('comment', '9999', 99)")
     with pytest.raises(rb.SyncError, match="comment:9999"):
-        rb.unenrol(conn, named=[a, b], conflicted=[b])
+        rb.unenrol(conn, named=[a, b])
     assert cap.enrollment(conn) is not None and polls == [1]
 
     # it takes the lock: it waits for a holder in flight
@@ -181,7 +194,7 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     before = dump(path)
     done = []
     worker = threading.Thread(target=lambda: done.append(rb.unenrol(
-        kb.connect(path), named=[a, b, "comment:9999"], conflicted=[b], poll=lambda: polls.append(2))))
+        kb.connect(path), named=[a, b, "comment:9999"], poll=lambda: polls.append(2))))
     worker.start()
     time.sleep(1.5)
     assert not done and polls == [1]
@@ -191,10 +204,14 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     archived = done[0]
     after = dump(path)
     assert polls == [1, 2] and cap.enrollment(conn) is None
-    for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained"), archived):
-        assert after[new] == before[table]                                # nothing deleted: archived as is
-    assert {k: v for k, v in after.items() if k != "<schema>" and not k.startswith("kanban_capture")} == \
-        {k: v for k, v in before.items() if k != "<schema>" and not k.startswith("kanban_capture")}
+    from hermes_cli.kanban_linear_out import OUT_TABLES
+    out = [t for t in OUT_TABLES if t in before]                          # the OUT tables go with their enrollment
+    assert out and len(archived) == 3 + len(out)
+    for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained", *out), archived):
+        assert after[new] == before[table] and table not in after         # nothing deleted: archived as is
+    mine = ("<schema>", "kanban_capture", "kanban_linear_out")
+    assert {k: v for k, v in after.items() if not k.startswith(mine)} == \
+        {k: v for k, v in before.items() if not k.startswith(mine)}
     conn.close()
 
     # differential: the public lifecycle oracle on an unenrolled board vs a never-enrolled board
@@ -231,10 +248,9 @@ def test_r5_unenrol_reads_conflicts_after_its_poll(tmp_path):
     conn = kb.connect(path)
     a = kb.create_task(conn, title="a", assignee="lane-a")
     confirm_all(conn, rb.enrol(conn, NS))
-    conflicts: set = set()
     with pytest.raises(rb.SyncError, match=f"conflict:{a}"):
-        rb.unenrol(conn, conflicted=conflicts, poll=lambda: conflicts.add(a))
+        rb.unenrol(conn, poll=lambda: conflict(path, a))
     assert cap.enrollment(conn) is not None
-    rb.unenrol(conn, named=[a], conflicted=conflicts, poll=lambda: conflicts.add(a))
+    rb.unenrol(conn, named=[a], poll=lambda: conflict(path, a))
     assert cap.enrollment(conn) is None
     conn.close()

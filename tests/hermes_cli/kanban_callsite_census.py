@@ -107,7 +107,7 @@ _cls("record", _KB,
 _cls("record", "hermes_cli.kanban_priority.", "set_asap")
 
 _cls("claim_liveness", _KB,
-     "claim_task", "claim_review_task", "reclaim_task", "release_unbound_review_claim", "heartbeat_claim")
+     "claim_task", "claim_review_task", "gated_claim", "reclaim_task", "release_unbound_review_claim", "heartbeat_claim")
 _cls("claim_liveness", "hermes_cli.kanban_db_dispatch.", "heartbeat_worker", "adopt_worker_pid")
 # the auto-heartbeat bridge loops ``fn(conn, ...)`` over (kb.heartbeat_claim, kbd.heartbeat_worker)
 _cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")
@@ -144,6 +144,7 @@ _cls("local_policy", "hermes_cli.kanban_verb_input.", "build_coverage", "why_rep
 _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note")
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
 _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
+_cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_gate")  # Linear backend claim/delete gate (t_5d679c8f)
 # operator comments posted during a live run, held into the handback (t_b2884e4e)
 _cls("local_policy", "hermes_cli.kanban_live_comments.", "handback_refusal", "poster_receipt", "record_context")
 

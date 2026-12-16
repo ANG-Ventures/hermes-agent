@@ -4994,6 +4994,11 @@ class SpawnNowPaused(SpawnNowError):
         self.reason = reason
 
 
+class SpawnNowLinearHeld(SpawnNowPaused):
+    """:func:`spawn_now` refused by the Linear claim door (``reason`` = ``linear_pending`` | ``linear_conflict`` | the
+    parent forms): a hold, not a launch failure, so the launcher reports it and never runs the unit another way."""
+
+
 _SPAWN_NOW_LOCK_WAIT_SECONDS = 30.0
 
 
@@ -5040,9 +5045,13 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
     if _local_wait is not None:
         raise SpawnNowPaused(f"{task_id}: pause hold: {_local_wait}", _local_wait)
     try:
-        claimed = _kb.claim_task(conn, task_id)
+        claimed = _kb.gated_claim(conn, task_id, _kb.claim_task)
     except _kph.PauseHeld as exc:
         raise SpawnNowPaused(f"{task_id}: pause hold: {exc.reason}", str(exc.reason)) from exc
+    except RuntimeError as exc:
+        if str(getattr(exc, "code", "")).startswith("linear_"):   # kanban_linear_out.LinearOutRefused
+            raise SpawnNowLinearHeld(f"{task_id}: {exc}", str(exc.code)) from exc
+        raise
     if claimed is None:
         raise SpawnNowError(f"{task_id}: not claimable (not ready, or already claimed)")
     from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable
@@ -8995,9 +9004,13 @@ def _dispatch_once_locked(
                 )
             continue
         try:
-            claimed = _kb.claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
+            claimed = _kb.gated_claim(conn, row["id"], _kb.claim_task, ttl_seconds=ttl_seconds)
         except _kph.PauseHeld as exc:
             _pause_held_at_claim(conn, result, exc)
+            claimed = None
+        except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
+            if not str(getattr(exc, "code", "")).startswith("linear_"):
+                raise
             claimed = None
         if claimed is None:
             if placed_host is not None:
@@ -9591,12 +9604,16 @@ def _dispatch_once_locked(
                 )
             continue
         try:
-            claimed = _kb.claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
+            claimed = _kb.gated_claim(conn, row["id"], _kb.claim_review_task, ttl_seconds=ttl_seconds)
         except _kph.PauseHeld as exc:
             _pause_held_at_claim(conn, result, exc)
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)
             continue
+        except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
+            if not str(getattr(exc, "code", "")).startswith("linear_"):
+                raise
+            claimed = None
         if claimed is None:
             if _review_origin_host is not None:
                 spillover.release(_review_origin_host, _review_rid)  # nothing launched: refund

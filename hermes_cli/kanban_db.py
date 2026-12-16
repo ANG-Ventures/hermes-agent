@@ -11058,6 +11058,34 @@ def _snapshot_claimed_card_pin(task: Optional[Task]) -> Optional[Task]:
     return task
 
 
+def linear_backend_boards() -> list[str]:
+    """Slugs the board owner's EFFECTIVE config (managed overlay applied, as ``kanban_backend_setting`` reads it) writes
+    as ``linear``; string keys only (a YAML int key is no board slug). No DB read; never raises."""
+    try:
+        cfg = _board_home_config_raw(kanban_home() / "config.yaml")
+        from hermes_cli import managed_scope
+        boards = managed_scope.apply_managed_overlay(cfg if isinstance(cfg, dict) else {})["kanban"]["backend"]["boards"]
+        return sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear")
+    except Exception:
+        return []
+
+
+def linear_backend_configured() -> bool:
+    """Cheap pre-check, no DB read: some board is written ``linear`` (:func:`linear_backend_boards`). Only then does a
+    claim or verb load ``kanban_linear_out``, whose ``linear_gate`` decides from the opened board file."""
+    return bool(linear_backend_boards())
+
+
+def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Optional[Task]], **kw) -> Optional[Task]:
+    """Every claim path calls this with ``claim_task`` or ``claim_review_task``. With no linear board configured it is
+    ``claim`` itself; otherwise ``kanban_linear_out.gated_claim`` (the one claim door) decides and may raise
+    ``LinearOutRefused`` with the typed reason."""
+    if not linear_backend_configured():
+        return claim(conn, task_id, **kw)
+    from hermes_cli.kanban_linear_out import gated_claim as door
+    return door(conn, task_id, claim, **kw)
+
+
 @_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
@@ -11202,8 +11230,9 @@ def claim_review_task(
     claimer: Optional[str] = None,
     session_ref: Optional[str] = None,
     operator_claim: bool = False,
+    linear_out=None,
 ) -> Optional[Task]:
-    """Atomically transition ``review -> running``.
+    """Atomically transition ``review -> running``. ``linear_out``: as in :func:`claim_task`.
 
     ``session_ref`` binds the review run to the operator session that made the
     claim (``hermes kanban claim <id> --review``). It must be derived from
@@ -11229,6 +11258,9 @@ def claim_review_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
+            _append_event(conn, task_id, "claim_rejected", {"reason": refusal, "source_status": "review"})
+            return None
         if not _parents_satisfied(conn, task_id):
             demoted = conn.execute(
                 "UPDATE tasks SET status = 'todo' "

@@ -2212,6 +2212,37 @@ def _with_mutation_actor(handler):
     return wrapped
 
 
+_LINEAR_TOOLS = frozenset({"kanban_complete", "kanban_block", "kanban_comment", "kanban_create",
+                           "kanban_unblock", "kanban_link"})
+
+
+def _with_linear(handler):
+    """When a linear board is configured: after the verb commits, flush what it wrote (kanban_linear_out.after_verb,
+    bounded) and put the receipt in the result object as ``"linear": {"status", "reason"}``. Otherwise the handler."""
+
+    @functools.wraps(handler)
+    def wrapped(args: dict, **kw) -> str:
+        from hermes_cli import kanban_db as kb
+        if not kb.linear_backend_configured():
+            return handler(args, **kw)
+        from hermes_cli.kanban_linear_out import after_verb, verb_marks
+        marks = verb_marks()
+        out = handler(args, **kw)
+        if not marks:
+            return out
+        try:
+            obj = json.loads(out)
+        except (TypeError, ValueError):
+            obj = None
+        returned = (obj.get("task_id"),) if isinstance(obj, dict) and isinstance(obj.get("task_id"), str) else ()
+        receipt = after_verb(marks, returned)
+        if receipt is None:
+            return out
+        return json.dumps({**obj, "linear": receipt} if isinstance(obj, dict) else {"result": out, "linear": receipt})
+
+    return wrapped
+
+
 # --- Registration (order preserved: it is the order tools appear in the schema) ---
 
 # kanban_list / kanban_unblock route the board and are hidden from task workers.
@@ -2237,5 +2268,6 @@ _TOOLS = (
 
 for _name, _sch, _handler, _emoji in _TOOLS:
     _gate = _check_kanban_orchestrator_mode if _name in _ORCHESTRATOR_TOOLS else _check_kanban_mode
+    _handler = _with_linear(_handler) if _name in _LINEAR_TOOLS else _handler
     registry.register(name=_name, toolset="kanban", schema=_sch, handler=_handler, emoji=_emoji,
                       check_fn=_gate)

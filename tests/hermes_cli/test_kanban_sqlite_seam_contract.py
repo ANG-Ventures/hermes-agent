@@ -70,7 +70,9 @@ SETTING_CASES = (
      "unknown", "${KANBAN_SEAM_TEST_BACKEND}"),
     ("unbuilt_mirror", {"backend": {"boards": {"alpha": "linear-mirror"}}}, None, "alpha", "unknown",
      "linear-mirror"),
-    ("unbuilt_store", {"backend": {"boards": {"alpha": "linear"}}}, None, "alpha", "unknown", "linear"),
+    # linear is built (t_5d679c8f) but resolves to hermes without kanban.linear.boards.<slug>
+    ("linear_unconfigured", {"backend": {"boards": {"alpha": "linear"}}}, None, "alpha", "linear_unconfigured",
+     "linear"),
     ("default_wide_scalar", {"backend": "hermes"}, None, "alpha", "disallowed_default", "hermes"),
     ("default_wide_scalar_unbuilt", {"backend": "linear-mirror"}, None, "alpha", "disallowed_default",
      "linear-mirror"),
@@ -136,8 +138,8 @@ def _check_setting_matrix(tmp_path: Path, monkeypatch) -> None:
             case, sorted(new_modules))
     assert {c[4] for c in SETTING_CASES} == {
         "set", "missing", "malformed", "wrong_type", "unknown", "disallowed_default", "profile_only",
-        "unreadable", "invalid_board"}
-    assert kbs.BUILT_BACKENDS == ("hermes",)
+        "unreadable", "invalid_board", "linear_unconfigured"}
+    assert kbs.BUILT_BACKENDS == ("hermes", "linear")
 
     # The root profile's config.yaml IS the board owner's file: its entry is honoured, not "profile only".
     root = tmp_path / "setting" / "root_profile" / ".hermes"

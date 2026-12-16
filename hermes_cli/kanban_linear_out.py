@@ -45,6 +45,7 @@ CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
 REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear_parent_conflict"
 REFUSE_HARD_DELETE = "linear_no_hard_delete"
+REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 COMMENT_WORKER = "kanban-linear-out"
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
@@ -64,7 +65,13 @@ _SCHEMA = (
     # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_text ("
     " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT, sent_hash TEXT, PRIMARY KEY (card, field))",
+    # The capture enrollment and the board these tables belong to; unenrol archives them with it, and linear_gate
+    # refuses them on any other board (a board exported and imported as a new one carries them along).
+    "CREATE TABLE IF NOT EXISTS kanban_linear_out_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
+    " enrollment_id TEXT NOT NULL, board TEXT NOT NULL DEFAULT '')",
 )
+OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
+              "kanban_linear_out_text", "kanban_linear_out_meta")
 
 
 class LinearOutRefused(RuntimeError):
@@ -129,15 +136,35 @@ def board_sync_lock(conn: sqlite3.Connection):
     return lock(board_path(conn))
 
 
+def _out_owner(conn: sqlite3.Connection) -> Optional[str]:
+    """None: no OUT tables. Else the enrollment id they belong to ("" when they predate the ownership row)."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN "
+                                        "('kanban_linear_out_sent', 'kanban_linear_out_meta')")}
+    if not names:
+        return None
+    row = conn.execute("SELECT enrollment_id FROM kanban_linear_out_meta").fetchone() \
+        if "kanban_linear_out_meta" in names else None
+    return str(row[0]) if row else ""
+
+
 def enroll(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending)."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     with board_sync_lock(conn):
+        owner = _out_owner(conn)
+        current = cap.enrollment(conn)
+        if owner is not None and (current is None or owner != current.enrollment_id):
+            raise LinearOutRefused(REFUSE_REPAIR, "refused: this board holds outbound Linear state no live enrollment "
+                                   "owns (an older enrollment's); archive it before enrolling")
         with _txn(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)
-        return cap.enroll(conn, namespace)
+        enr = cap.enroll(conn, namespace)
+        with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
+            conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
+                         "VALUES (1, ?, ?)", (enr.enrollment_id, _board_of(conn) or ""))
+        return enr
 
 
 _CARD_KEYS = (
@@ -311,14 +338,18 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
             conn.execute("COMMIT")
 
 
-def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None) -> Outcome:
+def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None,
+          enrollment_id: Optional[str] = None) -> Outcome:
     """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
-    confirmed. ``comments``: the append coordinator that carries the one hold comment (None: hold, no comment)."""
-    enr = cap.enrollment(conn)
-    if enr is None:
-        raise cap.CaptureUnsupported("board is not enrolled for capture")
+    confirmed. ``comments``: the append coordinator that carries the one hold comment (None: hold, no comment).
+    ``enrollment_id``: the enrollment ``transport`` was built for; any other one under the lock sends nothing."""
     sent = done = 0
     with board_sync_lock(conn):
+        enr = cap.enrollment(conn)
+        if enr is None:
+            raise cap.CaptureUnsupported("board is not enrolled for capture")
+        if enrollment_id is not None and enr.enrollment_id != enrollment_id:
+            return Outcome(PENDING, "enrollment_changed")
         if _conflicted(conn, card):
             return Outcome(CONFLICT, "conflict_recorded")
         for kind, key, _ in unconfirmed(conn, card):
@@ -360,11 +391,20 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
     return found
 
 
+def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    from hermes_cli.kanban_db import DEFAULT_LINK_KIND, GATING_LINK_KINDS
+    marks = ", ".join("?" for _ in GATING_LINK_KINDS)
+    return [str(r[0]) for r in conn.execute(
+        f"SELECT parent_id FROM task_links WHERE child_id = ? AND COALESCE(kind, ?) IN ({marks}) "
+        "ORDER BY parent_id", (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS)).fetchall()]
+
+
 @dataclass(frozen=True)
 class Gate:
     """An enrolled board for this process: pass it to a kanban verb as ``linear_out=``."""
 
     transport: Transport
+    enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
@@ -378,12 +418,7 @@ class Gate:
         state = card_state(conn, task_id)
         if state != CONFIRMED:
             return REFUSE_CONFLICT if state == CONFLICT else REFUSE_PENDING
-        from hermes_cli.kanban_db import DEFAULT_LINK_KIND, GATING_LINK_KINDS
-        marks = ", ".join("?" for _ in GATING_LINK_KINDS)
-        parents = [str(r[0]) for r in conn.execute(
-            f"SELECT parent_id FROM task_links WHERE child_id = ? AND COALESCE(kind, ?) IN ({marks}) "
-            "ORDER BY parent_id", (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS)).fetchall()]
-        states = [card_state(conn, p) for p in parents]
+        states = [card_state(conn, p) for p in _gating_parents(conn, task_id)]
         if CONFLICT in states:
             return REFUSE_PARENT_CONFLICT
         return REFUSE_PARENT_PENDING if PENDING in states else None
@@ -392,3 +427,169 @@ class Gate:
         """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
         raise LinearOutRefused(REFUSE_HARD_DELETE, f"refused: {task_id} is on a board enrolled in Linear, where cards "
                                "are never hard-deleted; archive it instead")
+
+
+FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
+
+
+class _Unavailable:
+    """The transport when it cannot be built: every read raises, so a flush leaves the card pending."""
+
+    def __init__(self, why: str) -> None:
+        self.why = why
+
+    def send(self, revision: Revision) -> Any:
+        raise RuntimeError(self.why)
+
+    def read(self, kind: str, remote_id: str) -> Optional[dict]:
+        raise RuntimeError(self.why)
+
+
+def _board_of(conn: sqlite3.Connection) -> Optional[str]:
+    """The board that owns ``conn``'s file, by file identity (aliases and symlinks followed), or None."""
+    from hermes_cli.kanban_db_board_registry import board_for_conn
+    return board_for_conn(conn)
+
+
+def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate]:
+    """The one place that decides whether the OPENED board runs on the Linear backend: the board owning ``conn``'s file
+    has ``kanban.backend.boards.<slug>: linear`` and a complete ``kanban.linear.boards.<slug>`` in the board owner's
+    config, the file is capture-enrolled under that namespace, and its OUT tables belong to that enrollment (OUT tables
+    of no live enrollment raise :data:`REFUSE_REPAIR`). Anything else: None (the verbs run as on an unset board). ``build`` replaces ``kanban_linear_transport.build`` (tests)."""
+    from hermes_cli.kanban_backend_setting import linear_enrollment
+    board = _board_of(conn)
+    enrollment = linear_enrollment(board) if board else None
+    if enrollment is None:
+        return None
+    try:
+        enr = cap.enrollment(conn)
+        owner = _out_owner(conn) if enr is not None and enr.namespace == enrollment["namespace"] else None
+    except sqlite3.Error:
+        return None
+    if owner is None:   # not enrolled under this namespace, or enrolled without the OUT tables: as an unset board
+        return None
+    if owner != enr.enrollment_id or conn.execute("SELECT board FROM kanban_linear_out_meta").fetchone()[0] != board:
+        # fail closed and say so: never run such a board (another enrollment's, or another board's copy) as unset
+        raise LinearOutRefused(REFUSE_REPAIR, f"refused ({REFUSE_REPAIR}): {board} is enrolled for Linear but its outbound state "
+                               "belongs to no live enrollment of this board; it needs repair (unenrol, then enroll)")
+    try:
+        if build is None:
+            from hermes_cli.kanban_linear_transport import build
+        transport = build(enrollment)
+    except Exception as exc:
+        transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
+    return Gate(transport, enr.enrollment_id)
+
+
+def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
+    """Flush ``cards`` on a connection of its own, for ``gate``'s enrollment only, for at most
+    :data:`FLUSH_BUDGET_SECONDS` in total. Returns
+    ``(status, reason)`` for every card not confirmed (``(PENDING, "timeout")`` when the budget ran out)."""
+    import contextvars
+    import threading
+    from pathlib import Path
+    from hermes_cli import kanban_db_connect as kbc
+    found: list[tuple[str, str]] = []
+
+    def run() -> None:
+        try:
+            conn = kbc.connect(Path(path))
+        except Exception as exc:
+            found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
+            return
+        try:
+            for card in sorted(cards):
+                out = flush(conn, card, gate.transport, enrollment_id=gate.enrollment_id)
+                if out.status != CONFIRMED:
+                    found.append((out.status, f"{card}: {out.reason or 'newer_write'}"))
+        except Exception as exc:
+            found.append((PENDING, f"flush_failed: {type(exc).__name__}"))
+        finally:
+            conn.close()
+
+    ctx = contextvars.copy_context()   # the caller's delegated-child fence follows the flush onto its thread
+    worker = threading.Thread(target=ctx.run, args=(run,), name="kanban-linear-flush", daemon=True)
+    worker.start()
+    worker.join(FLUSH_BUDGET_SECONDS)
+    return [(PENDING, "timeout")] if worker.is_alive() else found
+
+
+def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:
+    """The one claim door on a linear board (reached through ``kanban_db.gated_claim``). In order: a recorded conflict
+    on the card or a gating parent refuses; unconfirmed revisions (the card's, a gating parent's) are flushed once,
+    bounded, so a revision the caller itself just wrote is confirmed before the claim is judged; then ``claim`` runs
+    with the gate. A refusal raises :class:`LinearOutRefused` with its typed reason; any other None passes through."""
+    gate = linear_gate(conn, build=build)
+    if gate is None:
+        return claim(conn, task_id, **kw)
+    if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
+        from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
+        _assert_not_delegated_child_mutation(board_path(conn))   # a fenced caller's claim fails: no pre-claim I/O
+        cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
+        _flush_bounded(board_path(conn), gate, cards)
+    task = claim(conn, task_id, linear_out=gate, **kw)
+    refusal = None if task is not None else gate.claim_refusal(conn, task_id)
+    if refusal:
+        raise LinearOutRefused(refusal, f"cannot claim {task_id}: {refusal}")
+    return task
+
+
+@dataclass(frozen=True)
+class VerbMark:
+    path: str
+    gate: Optional[Gate]
+    revision: int
+    error: str = ""   # the board cannot be flushed (REFUSE_REPAIR): reported as pending, never skipped
+
+
+def verb_marks() -> list[VerbMark]:
+    """Before a record-changing verb: for every board the owner's config writes ``linear``, opened by slug (aliases
+    followed) and confirmed by :func:`linear_gate` from the opened file, its file, Gate and capture revision. The
+    verb may write any of them (a parent-routed create); the cards to flush come from capture, not from arguments."""
+    import contextlib
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    marks: dict[str, VerbMark] = {}
+    for slug in kb.linear_backend_boards():
+        try:
+            if not kb.board_exists(slug):
+                continue
+            with contextlib.closing(kbc.connect(board=slug)) as conn:
+                path = board_path(conn)
+                try:
+                    gate, error = linear_gate(conn), ""
+                except LinearOutRefused as exc:
+                    gate, error = None, exc.code
+                if gate is not None or error:   # a repair mark keeps its revision: reported only if the verb wrote there
+                    rev = conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]
+                    marks.setdefault(path, VerbMark(path, gate, int(rev), error))
+        except Exception:
+            continue    # the verb's own error is the one shown
+    return list(marks.values())
+
+
+def after_verb(marks: list[VerbMark], returned: Any = ()) -> Optional[dict]:
+    """After the verb committed: on each marked board flush every card whose captured generation is newer than the
+    mark, plus the card ids the verb returned (an idempotent create that changed nothing may still be unconfirmed).
+    The receipt ``{"status": "pending"|"conflict", "reason": ...}``, or None when all are confirmed."""
+    import contextlib
+    from pathlib import Path
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
+    found: list[tuple[str, str]] = []
+    for mark in marks:
+        try:
+            with contextlib.closing(kbc.connect(Path(mark.path))) as conn:
+                cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
+                cards |= {r[0] for t in returned if t for r in conn.execute("SELECT id FROM tasks WHERE id = ?", (t,))}
+        except Exception as exc:
+            found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
+            continue
+        if mark.gate is None:   # needs repair: pending, but only for a verb that wrote or returned a card there
+            found += [(PENDING, mark.error)] if cards else []
+            continue
+        found += _flush_bounded(mark.path, mark.gate, cards)
+    if not found:
+        return None
+    status, reason = next((f for f in found if f[0] == CONFLICT), found[0])
+    return {"status": status, "reason": reason}

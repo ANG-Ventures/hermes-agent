@@ -9,15 +9,18 @@ profile's own config, a default-wide entry or an env var. Shape::
         boards:
           <slug>: hermes
 
-Only built backends are values; in this slice that is ``hermes`` (today's SQLite board), so the
-effective backend of every board is ``hermes`` whatever is written. Anything else -- a missing
+Only built backends are values: ``hermes`` (today's SQLite board) and ``linear``. ``linear`` is
+effective only when the same file also has ``kanban.linear.boards.<slug>`` with a non-empty
+``team_id``, ``workspace_id`` and ``namespace`` (:func:`linear_enrollment`); without it the board
+resolves to ``hermes`` with status ``linear_unconfigured``. Whether the board FILE is
+capture-enrolled is decided by ``kanban_linear_out.linear_gate``, the one place a verb asks. Anything else -- a missing
 entry, a malformed or wrong-typed section, an unknown or unbuilt value, a default-wide entry
 (``backend: <value>`` or ``backend.default``), a profile-only entry or an unreadable file --
 resolves to ``hermes`` and is reported in ``BackendSetting.status``; nothing is raised, logged,
 written or sent.
 
-Nothing on a kanban verb path imports this module or calls :func:`resolve_backend`: the verbs run
-on SQLite with no resolver work. It is for operator diagnostics and the later slices.
+A verb path imports this module only after its own config pre-check saw a board written
+``linear``; on every other board the verbs run with no resolver work.
 """
 from __future__ import annotations
 
@@ -25,7 +28,9 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 DEFAULT_BACKEND = "hermes"
-BUILT_BACKENDS: tuple[str, ...] = (DEFAULT_BACKEND,)
+LINEAR = "linear"
+BUILT_BACKENDS: tuple[str, ...] = (DEFAULT_BACKEND, LINEAR)
+LINEAR_KEYS = ("team_id", "workspace_id", "namespace")
 
 # status values
 SET = "set"                                # named entry with a built value
@@ -37,6 +42,7 @@ WRONG_TYPE = "wrong_type"                  # boards is not a mapping, or the boa
 UNKNOWN = "unknown"                        # a string that is not a built backend (incl. case variants)
 INVALID_BOARD = "invalid_board"            # the board slug itself does not normalise
 UNREADABLE = "unreadable"                  # the board owner's config.yaml cannot be parsed
+LINEAR_UNCONFIGURED = "linear_unconfigured"  # linear, but no complete kanban.linear.boards.<slug>
 
 _ALLOWED_KEYS = frozenset({"boards"})
 _DEFAULT_WIDE_KEYS = frozenset({"default"})
@@ -48,6 +54,7 @@ class BackendSetting:
     backend: str               # effective backend: always one of BUILT_BACKENDS
     status: str
     requested: Any = None      # the value as written for this board, when there is one
+    linear: Optional[dict] = None  # kanban.linear.boards.<slug> (LINEAR_KEYS) when backend == linear
 
 
 def _entry(section: Any, board: str) -> tuple[str, Any]:
@@ -112,6 +119,28 @@ def _board_owner_kanban_section() -> dict:
     return section if isinstance(section, dict) else {}
 
 
+def _linear_entry(section: dict, board: str) -> Optional[dict]:
+    linear = section.get("linear")
+    boards = linear.get("boards") if isinstance(linear, dict) else None
+    entry = boards.get(board) if isinstance(boards, dict) else None
+    if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
+        return None
+    return {k: entry[k] for k in LINEAR_KEYS}
+
+
+def linear_enrollment(board: Optional[str]) -> Optional[dict]:
+    """``kanban.linear.boards.<board>`` when the board's effective backend is ``linear``, else None. Never raises;
+    skips :func:`resolve_backend`'s profile-file diagnosis (a verb or tick calls this)."""
+    from hermes_cli import kanban_db as kb
+
+    try:
+        slug = kb._normalize_board_slug(board) or kb.DEFAULT_BOARD
+        section = _board_owner_kanban_section()
+    except Exception:
+        return None
+    return _linear_entry(section, slug) if _entry(section, slug) == (SET, LINEAR) else None
+
+
 def resolve_backend(board: Optional[str]) -> BackendSetting:
     """Resolve ``kanban.backend.boards.<board>`` from the board owner's config; never raises."""
     from hermes_cli import kanban_db as kb
@@ -127,5 +156,8 @@ def resolve_backend(board: Optional[str]) -> BackendSetting:
     status, requested = _entry(section, slug)
     if status == MISSING and _profile_writes_backend():
         status = PROFILE_ONLY
+    linear = _linear_entry(section, slug) if status == SET and requested == LINEAR else None
+    if status == SET and requested == LINEAR and linear is None:
+        status = LINEAR_UNCONFIGURED
     backend = requested if status == SET else DEFAULT_BACKEND
-    return BackendSetting(slug, backend, status, requested)
+    return BackendSetting(slug, backend, status, requested, linear)

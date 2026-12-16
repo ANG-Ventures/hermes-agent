@@ -13,8 +13,9 @@ a row) or any card is in conflict, unless the caller names each one. A dirty row
 (a card key, either end of a link key, the card of a comment) or by its raw ``<kind>:<key>``; a comment row whose
 card cannot be resolved can only be named raw. Then it drops the capture triggers and renames the three capture
 tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a never-enrolled board, nothing is
-deleted. Pending is written here because the outbound module (t_dfee554a) is not on main; conflict state is not on
-main either, so conflicts come from the caller (``conflicted``, read after the poll so conflicts it finds count). A re-enrol after an unenrol starts a fresh snapshot.
+deleted. Open conflicts are read from ``kanban_linear_out``'s conflict table after the poll (so conflicts it finds
+count), only when its OUT tables belong to this enrollment; those tables are renamed to
+``kanban_linear_out_unenrolled_<enrollment id>_*`` in the same transaction. A re-enrol after an unenrol starts a fresh snapshot.
 """
 from __future__ import annotations
 
@@ -53,10 +54,12 @@ def board_sync_lock(path: str) -> Iterator[None]:
         os.close(fd)   # releases the flock
 
 
-def unconfirmed(conn: sqlite3.Connection) -> Dict[str, FrozenSet[str]]:
-    """Every captured revision not yet confirmed: ``<kind>:<key>`` -> the card ids it touches (may be empty)."""
+def unconfirmed(conn: sqlite3.Connection, *, since: int = 0) -> Dict[str, FrozenSet[str]]:
+    """Every captured revision not yet confirmed (generation > ``since``): ``<kind>:<key>`` -> the card ids it
+    touches (may be empty)."""
     out: Dict[str, FrozenSet[str]] = {}
-    for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty ORDER BY kind, key").fetchall():
+    for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
+                                  "ORDER BY kind, key", (since,)).fetchall():
         if kind == "card":
             cards = {key}
         elif kind == "link":
@@ -85,7 +88,7 @@ def enrol(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
         return cap.enroll(conn, namespace)
 
 
-def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: Iterable[str] = (),
+def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
             poll: Optional[Callable[[], Any]] = None) -> List[str]:
     """Roll the board back to never-enrolled behaviour; see the module docstring. Returns the archived table names."""
     named = frozenset(named)
@@ -98,7 +101,14 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: 
         conn.execute("BEGIN IMMEDIATE")
         try:
             meta = _require_enrolled(conn)
-            open_conflicts = frozenset(conflicted)   # read after the poll, under the lock: it may add conflicts
+            from hermes_cli.kanban_linear_out import OUT_TABLES
+            out_tables = [t for t in OUT_TABLES if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (t,)).fetchone()]
+            # read after the poll, under the lock: it may add conflicts. Only this enrollment's (its OUT meta matches)
+            mine = "kanban_linear_out_meta" in out_tables and conn.execute(
+                "SELECT 1 FROM kanban_linear_out_meta WHERE enrollment_id = ?", (meta.enrollment_id,)).fetchone()
+            open_conflicts = frozenset(r[0] for r in conn.execute(
+                "SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")) if mine else frozenset()
             held = sorted([raw for raw, cards in unconfirmed(conn).items() if raw not in named and not cards & named]
                           + [f"conflict:{c}" for c in open_conflicts - named])
             if held:
@@ -108,6 +118,10 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (), conflicted: 
             archived = []
             for table in _CAPTURE_TABLES:
                 new = f"kanban_capture_unenrolled_{meta.enrollment_id}_{table[len('kanban_capture_'):]}"
+                conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
+                archived.append(new)
+            for table in out_tables:   # outbound state belongs to this enrollment: a fresh one starts with none
+                new = f"kanban_linear_out_unenrolled_{meta.enrollment_id}_{table[len('kanban_linear_out_'):]}"
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
                 archived.append(new)
             conn.execute("COMMIT")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import io
 import contextvars
 import difflib
 import json
@@ -489,7 +490,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             with kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
-                rc = int(handler(args) or 0)
+                rc = _run_linear_verb(action, args, handler)
                 # An old home acting with --operator: where the card is now (t_5b6e3fc2).
                 for line in kb.home_pointers():
                     print(f"note: {line}")
@@ -504,6 +505,49 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_survivor import render_override_hint
 
             return _err(f"kanban: {render_override_hint(exc)}")
+
+
+# --- Linear backend (kanban.backend.boards.<slug>: linear) ---
+
+_LINEAR_VERBS = frozenset({"create", "edit", "update", "comment", "assign", "block", "unblock", "complete",
+                           "archive", "link", "unlink", "priority"})
+
+
+def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
+    """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
+    receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged."""
+    if action not in _LINEAR_VERBS or not kb.linear_backend_configured():
+        return int(handler(args) or 0)
+    from hermes_cli.kanban_linear_out import after_verb, verb_marks
+    marks = verb_marks()
+    if not marks:
+        return int(handler(args) or 0)
+    want_json, buf = getattr(args, "json", False), io.StringIO()
+    with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
+        rc = int(handler(args) or 0)
+    receipt = after_verb(marks, (getattr(args, "linear_returned", None),))
+    text = buf.getvalue()
+    if want_json and receipt:
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict):
+            text = json.dumps({**obj, "linear": receipt}, indent=2 if text.lstrip().startswith("{\n") else None,
+                              ensure_ascii=False) + "\n"
+            receipt = None
+    sys.stdout.write(text)
+    if receipt:
+        print(f"linear: {receipt['status']} ({receipt['reason']})", file=sys.stderr if want_json else sys.stdout)
+    return rc
+
+
+def _linear_out(conn) -> Any:
+    """The gate of the opened board (None: not a linear board); decided from the file, never the selector."""
+    if not kb.linear_backend_configured():
+        return None
+    from hermes_cli.kanban_linear_out import linear_gate
+    return linear_gate(conn)
 
 
 # --- Handlers ---
@@ -1173,6 +1217,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 time_gate_guard=True,
                 i_mean_blocks=bool(getattr(args, "i_mean_blocks", False)),
             )
+            args.linear_returned = task_id   # an idempotent hit is flushed too (kanban_linear_out.after_verb)
             # Only a card THIS call created holds the overridden body: an idempotent hit returns an older
             # card whose body never had these words (Prism c460b998ad15).
             if unknown and unknown_ok and conn.execute(
@@ -3232,12 +3277,15 @@ def _cmd_claim_unheld(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            task = kb.claim_review_task(
-                conn, args.task_id, ttl_seconds=args.ttl,
-                session_ref=session_ref, operator_claim=True,
-            )
+            claim, kw = kb.claim_review_task, {"session_ref": session_ref, "operator_claim": True}
         else:
-            task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl)
+            claim, kw = kb.claim_task, {}
+        try:
+            task = kb.gated_claim(conn, args.task_id, claim, ttl_seconds=args.ttl, **kw)
+        except RuntimeError as exc:
+            if str(getattr(exc, "code", "")).startswith("linear_"):   # kanban_linear_out.LinearOutRefused
+                return _err(str(exc))
+            raise
         if task is None:
             existing = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if existing is None:
@@ -4664,6 +4712,9 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
+            gate = _linear_out(conn)
+            if gate is not None:  # B4: cards on a linear board are never hard-deleted
+                gate.refuse_hard_delete(purge_ids[0])
             return _bulk_apply(purge_ids, lambda tid: kb.SqliteRecordStore(conn).delete_archived_task(tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 
