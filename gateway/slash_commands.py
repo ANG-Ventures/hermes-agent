@@ -3842,6 +3842,14 @@ class GatewaySlashCommandsMixin(
                     step, result, session_key=session_key, source=source, event_source=event.source,
                     config_path=config_path, persist_global=persist_global,
                     one_turn=one_turn, override=_new_override)
+                if _effort_reply is not None:
+                    # A first-message pick ran the applier before the row existed, so it set memory
+                    # only; write the effort onto the row the save just made (Prism e5e726459fb5).
+                    _st = self._peek_session_state(session_key)
+                    if _st is not None and _st.conversation.reasoning_override is not None:
+                        await step("record_durable", "reasoning_override", asyncio.to_thread(
+                            self._set_session_reasoning_override, session_key,
+                            _st.conversation.reasoning_override))
             owner["save"] = save
 
             # Build confirmation message with full metadata

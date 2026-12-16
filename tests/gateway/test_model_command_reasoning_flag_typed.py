@@ -168,3 +168,60 @@ async def test_agent_queued_pick_refused_without_reasoning_access(tmp_path, monk
     assert queued["refusal"] and "/reasoning" in queued["refusal"]
     assert h.key() not in h.runner._session_model_overrides
     assert _effort(h) is None
+
+
+@pytest.mark.asyncio
+async def test_first_message_pick_effort_survives_restart(tmp_path, monkeypatch):
+    # Prism e5e726459fb5 (round 2): the pick is the chat's first message, so no session row exists
+    # when the applier runs; the effort must still be on the row the save creates.
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    h = _harness(tmp_path, monkeypatch)
+    assert h.runner.session_store.entry_for(h.key()) is None
+    await _run(h, "/model gpt-5.5 --session --reasoning high", _switched("gpt-5.5"))
+    reloaded = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
+    reloaded._ensure_loaded()
+    entry = reloaded.entry_for(h.key())
+    assert entry is not None and (entry.reasoning_override or {}).get("effort") == "high"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("said,effort", [
+    ("Switch to gpt-5.5; leave reasoning alone", "low"),  # Prism e091fa4cd5b1: no consent, no change
+    ("switch to gpt-5.5 with high effort", "high"),
+])
+async def test_session_model_tool_effort_needs_the_users_words(tmp_path, monkeypatch, said, effort):
+    # The tool (with #1040's filter) and the live handler together: model-only consent switches the
+    # model and keeps the effort; a named effort changes both.
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from tools import session_model_tool  # noqa: F401  (registers the tool)
+    from tools.registry import registry
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    h = _harness(tmp_path, monkeypatch)
+    runner, out = h.runner, {}
+    runner._set_session_reasoning_override(h.key(), {"enabled": True, "effort": "low"})
+
+    async def handler(event):
+        if event.get_command() in ("model", "m"):
+            return await runner._handle_model_command(event)
+        await runner.async_session_store.get_or_create_session(event.source)
+        runner._running_agents[h.key()] = SimpleNamespace(_turn_user_row={"content": event.text})
+        tokens = set_session_vars(session_key=h.key(), cron_session="")
+        try:
+            with patch("gateway.run._gateway_runner_ref", return_value=runner):
+                out.update(json.loads(registry.dispatch(
+                    "session_model", {"action": "set", "model": "gpt-5.5 --reasoning high"})))
+        finally:
+            clear_session_vars(tokens)
+            runner._running_agents.pop(h.key(), None)
+        return "turn reply"
+
+    h.adapter.set_message_handler(handler)
+    await _run(h, said, _switched("gpt-5.5"))
+    assert out.get("status") == "queued", out
+    assert h.runner._session_model_overrides[h.key()]["model"] == "gpt-5.5"
+    assert _effort(h) == effort
