@@ -433,6 +433,17 @@ def test_p4_recognised_remote_pair_survives_a_later_send_that_never_writes(held)
     assert lo.flush(conn, a, t, comments=coord).status == lo.CONFLICT and len(fake.rows) == 1
 
 
+def test_p4_clear_conflict_without_a_recorded_conflict_is_refused_and_changes_nothing(held):
+    """76d72a91a458: with no conflict row, stands='person' must not copy Linear's text over an unsynced local edit."""
+    conn, t, coord, fake, a, rid = held
+    kb.edit_task(conn, a, body="unsynced agent edit")
+    with pytest.raises(lo.LinearOutRefused):
+        lo.clear_conflict(conn, a, t, stands="person")
+    assert kb.get_task(conn, a).body == "unsynced agent edit"
+    out = lo.flush(conn, a, t, comments=coord)
+    assert out.status == lo.CONFIRMED and t.store[rid]["state"]["body"] == "unsynced agent edit"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="fcntl")
 def test_s3_overlapping_flushes_are_serialized_and_send_only_the_newest_snapshot(board):
     """A flush paused before its send cannot be overtaken: the second flush waits on the board sync lock."""

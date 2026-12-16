@@ -353,6 +353,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
     if stands not in ("agent", "person"):
         raise ValueError("stands must be 'agent' or 'person'")
     with board_sync_lock(conn):
+        if not conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
+                            (card,)).fetchone():
+            raise LinearOutRefused("linear_no_conflict", f"refused: {card} has no recorded conflict; nothing changed")
         row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                            (card,)).fetchone()
         first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
