@@ -100,12 +100,30 @@ def test_generic_endpoint_keeps_explicit_api_mode():
     assert host_mandated_api_mode("https://api.openai.com/v1") == "codex_responses"
     assert host_mandated_api_mode("https://api.anthropic.com") == "anthropic_messages"
 
-def test_stale_chat_overridden_on_meta_direct():
+# The models.dev "meta" provider row (trimmed from the live catalog, 2026-12-16). With it,
+# ``--provider meta`` resolves to the catalogued provider id "meta"; without it the lookup falls
+# through to the meta-ai plugin profile. Tests never fetch models.dev (tests/conftest.py guard).
+_MODELS_DEV_META = {
+    "meta": {
+        "id": "meta", "name": "Meta", "env": ["META_MODEL_API_KEY"], "npm": "@ai-sdk/openai",
+        "api": "https://api.meta.ai/v1", "doc": "https://dev.meta.ai/docs",
+        "models": {"muse-spark-1.2": {
+            "id": "muse-spark-1.2", "name": "Muse Spark 1.2", "family": "muse-spark", "attachment": True,
+            "reasoning": True, "tool_call": True,
+            "modalities": {"input": ["text", "image"], "output": ["text"]},
+            "limit": {"context": 1048576, "output": 131072},
+        }},
+    },
+}
+
+
+def test_stale_chat_overridden_on_meta_direct(monkeypatch):
     """Stale chat_completions on api.meta.ai → codex_responses (like openai direct).
 
     Switching from openrouter/chat_completions to muse-spark on meta's
     endpoint must flip to Responses API for caching (0% vs 93-99%).
     """
+    monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: _MODELS_DEV_META)
     result = _run_openai_switch(
         raw_input="muse-spark-1.2",
         current_provider="openrouter",
