@@ -127,6 +127,7 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
+_cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)
 _cls("local_only", "hermes_cli.kanban_db_workspace.", "set_workspace_path")
 _cls("local_only", "hermes_cli.kanban_pause_hold.", "clear_card", "holds", "record_refusal")
 _cls("local_only", "hermes_cli.kanban_requires_words.", "record_override")

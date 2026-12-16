@@ -4567,9 +4567,11 @@ def mutation_actor(
     )
     token = _MUTATION_ACTOR.set(actor)
     ev_token = _EVENT_ACTOR.set(actor)
+    ptr_token = _HOME_POINTERS.set([])
     try:
         yield actor
     finally:
+        _HOME_POINTERS.reset(ptr_token)
         _EVENT_ACTOR.reset(ev_token)
         _MUTATION_ACTOR.reset(token)
 
@@ -5609,6 +5611,7 @@ def record_foreign_action(
                 },
             )
         _announce_foreign_change(conn, task_id, action, actor, prev_home)
+        _note_old_home_pointer(conn, task_id, actor)
         return None
     new_home = _takeover_new_home(action, actor)
     payload = {
@@ -5624,7 +5627,11 @@ def record_foreign_action(
         # to BEFORE this takeover, and whether the home moved.
         "previous_session": prev_home,
         "previous_home": _home_conversation(conn, task_id),
-        "home_transfer": bool(new_home),
+        # ``update --session`` re-stamps the home itself; the subscription
+        # moves with it (rehome_apply, t_5b6e3fc2).
+        "home_transfer": bool(new_home) or (
+            action == "update --session" and _read_home_session(conn, task_id) != prev_home
+        ),
     }
     if new_home:
         payload["prev_session_id"] = prev_home
@@ -5660,6 +5667,31 @@ def record_foreign_action(
     if new_home and subscribe:
         _subscribe_new_home(conn, task_id)
     return new_home
+
+
+# Pointer lines for the caller's output (t_5b6e3fc2): an old home acting with
+# ``--operator`` is told where the card is handled now. Collected per call by
+# :func:`mutation_actor`, read by the CLI / tool wrapper via :func:`home_pointers`.
+_HOME_POINTERS: ContextVar[Optional[list]] = ContextVar("kanban_home_pointers", default=None)
+
+
+def _note_old_home_pointer(conn: sqlite3.Connection, task_id: str, actor: MutationActor) -> None:
+    notes = _HOME_POINTERS.get()
+    if notes is None:
+        return
+    try:
+        from hermes_cli.kanban_home_move import old_home_pointer
+
+        line = old_home_pointer(conn, task_id, actor.session_ids)
+    except Exception:  # pragma: no cover - a pointer never fails the mutation
+        return
+    if line and line not in notes:
+        notes.append(line)
+
+
+def home_pointers() -> list[str]:
+    """Pointer lines collected inside the current :func:`mutation_actor` scope."""
+    return list(_HOME_POINTERS.get() or ())
 
 
 def _subscribe_new_home(conn: sqlite3.Connection, task_id: str) -> None:
