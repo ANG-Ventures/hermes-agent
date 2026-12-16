@@ -43,6 +43,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import shutil
@@ -106,7 +107,8 @@ LEARNED_MARKER = "learned"     # <root>/<owner>__<repo>/learned: the repo is eli
 # now skips it until <rdir>/LEARNED_COOLDOWN's ``until``: 15 min after the first failure, doubling, never more
 # than an hour after the last failure nor past the time the repo stops being learned. A skipped repo prints a
 # ``cooldown`` row and keeps rc 1 (never a silent success). Configured repos and ``refresh --repo`` are never
-# skipped. The file is ignored after a clock rollback or a newer create-log row, and removed on a build/refresh.
+# skipped. The file is ignored after a clock rollback or a newer create-log row that is not a failed clone (a
+# failed fallback clone of the same unreachable repo is not new learning), and removed on a build/refresh.
 LEARNED_COOLDOWN = "refresh-cooldown.json"
 LEARNED_COOLDOWN_BASE_S = 900.0
 LEARNED_COOLDOWN_MAX_S = 3600.0
@@ -1327,10 +1329,12 @@ def _read_cooldown(rdir: Path) -> Optional[dict]:
     try:
         if not stat.S_ISREG(os.lstat(p).st_mode):
             return None
-        row = json.loads(p.read_text(encoding="utf-8"))
-        float(row["failed_at"]), float(row["until"]), int(row["failures"])
-    except (OSError, ValueError, TypeError, KeyError):
+        row = json.loads(p.read_text(encoding="utf-8-sig"))
+        failed_at, until, failures = float(row["failed_at"]), float(row["until"]), int(row["failures"])
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return None
+    if not (math.isfinite(failed_at) and math.isfinite(until) and failed_at <= until and failures >= 1):
+        return None                 # malformed: retry now, and the next hold starts the count again
     return row
 
 
@@ -1339,13 +1343,14 @@ def _clear_cooldown(rdir: Path) -> None:
         (rdir / LEARNED_COOLDOWN).unlink()
 
 
-def _cooldown_until(row: Optional[dict], last_seen: float, now: float) -> Optional[float]:
+def _cooldown_until(row: Optional[dict], last_seen: float, now: float, last_ok: float) -> Optional[float]:
     """When a held learned repo is due again, or None when it is due now: no row, the clock went back past the
-    failure, a create-log row newer than the failure (new learning), or the capped ``until`` has passed."""
+    failure, a create-log row newer than the failure that is not a failed clone (*last_ok*: new learning), or the
+    capped ``until`` has passed. *last_seen* (any row) bounds the hold at learning expiry."""
     if row is None:
         return None
     failed_at = float(row["failed_at"])
-    if now < failed_at or last_seen > failed_at:
+    if now < failed_at or last_ok > failed_at:
         return None
     until = min(float(row["until"]), failed_at + LEARNED_COOLDOWN_MAX_S, last_seen + LEARN_WINDOW_S)
     return until if now < until else None
@@ -1381,7 +1386,8 @@ def cmd_refresh(args) -> int:
     slugs = list(s.repos) if args.all else [args.repo]
     learned = set()
     now = _clock()
-    last_seen: dict = {}
+    last_seen: dict = {}                    # newest create-log row: when learning expires
+    last_ok: dict = {}                      # newest row that is not a failed clone: new learning
     if args.all:                            # t_d153df52: plus the repos cloned here this week
         for slug in learned_repos(s, now=now):
             if slug not in slugs:
@@ -1391,6 +1397,8 @@ def cmd_refresh(args) -> int:
             slug, ts = row.get("repo"), float(row.get("ts") or 0)
             if slug in learned and ts > last_seen.get(slug, 0.0):
                 last_seen[slug] = ts
+            if slug in learned and row.get("rc") in (None, 0) and ts > last_ok.get(slug, 0.0):
+                last_ok[slug] = ts
     rc = 0
     for root in templates_roots():          # one template per root: each volume its checkouts land on
         for slug in slugs:
@@ -1398,7 +1406,7 @@ def cmd_refresh(args) -> int:
             held = _read_cooldown(rdir) if slug in learned else None
             if slug in s.repos:             # configured (or promoted): never held, a stale cooldown is dropped
                 _clear_cooldown(rdir)
-            until = _cooldown_until(held, last_seen.get(slug, 0.0), now)
+            until = _cooldown_until(held, last_seen.get(slug, 0.0), now, last_ok.get(slug, 0.0))
             if until is not None:           # t_22f84468: skipped, said so, and still not a success
                 print(json.dumps({"repo": slug, "root": str(root), "status": "cooldown", "learned": True,
                                   "until": until, "failures": int(held["failures"]),

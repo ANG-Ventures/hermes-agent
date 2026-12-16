@@ -48,8 +48,15 @@ def scratch(tmp_path, monkeypatch):
         wc.ENV_INBOX_STATE: root / "state" / "worktree-cache-inbox",
         "GIT_CONFIG_GLOBAL": root / "home" / ".gitconfig",
     }
+    # Git reads no inherited state: no GIT_DIR/GIT_WORK_TREE from a calling hook, no GIT_CONFIG_PARAMETERS or
+    # GIT_CONFIG_COUNT rewrite from the parent, no user/system config, and no transport but file://.
+    for key in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(key)
+    paths["XDG_CONFIG_HOME"] = root / "home" / ".config"
     for key, p in paths.items():
         monkeypatch.setenv(key, str(p))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
     for d in ("HOME", "HERMES_HOME", "TMPDIR"):
         paths[d].mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -67,6 +74,7 @@ def scratch(tmp_path, monkeypatch):
                 wc.repo_dir(SLUG)]
     for p in resolved:
         assert Path(p).resolve().is_relative_to(root), f"writable target outside scratch: {p}"
+    assert not {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_PARAMETERS"} & set(os.environ)
     assert wc._inbox_argv() is None
 
     src = root / "src"
@@ -109,13 +117,13 @@ def _reach(ctx, up: bool):
     mp.setenv("GIT_CONFIG_VALUE_1", "git@github.com:")
 
 
-def _learn(ctx, ts):
+def _learn(ctx, ts, **extra):
     """One create-log row for SLUG at *ts* (synthetic time): the repo is learned."""
     p = Path(os.environ[wc.ENV_LOG])
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as f:
         f.write(json.dumps({"ts": ts, "caller": "kanban_clone", "repo": SLUG, "mode": "clone", "cow": False,
-                            "reason": "no_template"}) + "\n")
+                            "reason": "no_template", **extra}) + "\n")
 
 
 def _run(ctx, capsys, *argv):
@@ -198,7 +206,13 @@ def test_a_tampered_until_is_still_capped(scratch, capsys):
     assert calls and rows[0]["status"] == "error"
 
 
-@pytest.mark.parametrize("content", ["not json", "[]", '{"failed_at": "x", "until": 1}'])
+@pytest.mark.parametrize("content", [
+    "not json", "[]", '{"failed_at": "x", "until": 1}',
+    # numerically malformed rows must not hold (or shorten the next hold): a negative count, NaN, until < failed_at
+    json.dumps({"failed_at": T0 - 1, "until": T0 + 900, "failures": -40}),
+    '{"failed_at": NaN, "until": 1e30, "failures": 1}',
+    json.dumps({"failed_at": T0 - 1, "until": T0 - 2, "failures": 1}),
+])
 def test_an_unreadable_cooldown_file_means_retry(scratch, capsys, content):
     _learn(scratch, T0 - 60)
     _reach(scratch, False)
@@ -253,6 +267,21 @@ def test_new_learning_invalidates(scratch, capsys):
     _run(scratch, capsys, "--all")
     scratch["clock"]["now"] = T0 + 60
     _learn(scratch, T0 + 30)                                # cloned again after the failure
+    _, rows, calls = _run(scratch, capsys, "--all")
+    assert calls and rows[0]["status"] == "error"
+
+
+def test_a_failed_fallback_clone_is_not_new_learning(scratch, capsys):
+    """A worker's plain clone of the same unreachable repo after the failure logs a row with rc != 0. That is
+    not new learning: before, every such clone voided the hold and the next pass retried both transports."""
+    _learn(scratch, T0 - 60)
+    _reach(scratch, False)
+    _run(scratch, capsys, "--all")
+    scratch["clock"]["now"] = T0 + 60
+    _learn(scratch, T0 + 30, rc=128)                        # a fallback clone that failed too
+    rc, rows, calls = _run(scratch, capsys, "--all")
+    assert calls == [] and rc == 1 and [r["status"] for r in rows] == ["cooldown"], (calls, rows)
+    _learn(scratch, T0 + 40, rc=0)                          # a clone that worked: new learning, retry now
     _, rows, calls = _run(scratch, capsys, "--all")
     assert calls and rows[0]["status"] == "error"
 
