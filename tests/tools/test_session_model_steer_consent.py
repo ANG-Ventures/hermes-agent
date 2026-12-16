@@ -7,6 +7,7 @@ it applies. If recording or reading a steer fails, every queued change of the tu
 Only the gateway's own steer path (``steer_with_provenance``) records steers, from the platform event.
 """
 
+import asyncio
 import threading
 from types import SimpleNamespace
 
@@ -496,16 +497,143 @@ def test_only_an_accepted_human_steer_with_a_sender_is_recorded(case):
 
 # ------------------------------------------------ a model change forwards only the named model
 
+def _queued(rig):
+    return (rig.runner.__dict__.get("_agent_route_requests") or {}).get(rig.ka, {}).get("commands")
+
+
 @pytest.mark.asyncio
-async def test_a_model_change_forwards_only_the_named_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("said,model,command", [
+    # an effort flag the opener did not ask for is dropped; the model still switches
+    ("switch to opus", "opus --reasoning high", "/model opus --session"),
+    ("switch to opus", "opus \u2014reasoning high", "/model opus --session"),
+    # base parity: what the opener typed is forwarded as base did
+    ("switch to opus --reasoning high", "opus --reasoning high", "/model opus --reasoning high --session"),
+    ("opus with high reasoning", "opus --reasoning high", "/model opus --reasoning high --session"),
+    ("switch to opus", "opus --provider anthropic", "/model opus --provider anthropic --session"),
+    ("switch to opus", "opus --provider=anthropic", "/model opus --provider=anthropic --session"),
+])
+async def test_a_model_change_forwards_only_what_the_opener_asked_for(tmp_path, monkeypatch, said, model, command):
     rig = _Rig(tmp_path, monkeypatch)
     _opus_preview(rig)
-    rig.start_turn("switch to opus")
-    _agent(rig, "switch to opus")
-    for model in ("opus --reasoning high", "opus high", "opus --provider", "opus --provider --reasoning=high",
-                  "--reasoning=high --provider anthropic"):
-        out = await rig.call(action="set", model=model)
-        assert "one model name" in out.get("error", ""), out
-        assert rig.nothing_queued(), rig.runner.__dict__.get("_agent_route_requests")
-    out = await rig.call(action="set", model="opus --provider anthropic")   # a route qualifier is fine
+    rig.start_turn(said)
+    _agent(rig, said)
+    out = await rig.call(action="set", model=model)
     assert out["status"] == "queued", out
+    assert _queued(rig) == [command]
+
+
+# ------------------------------------------------ review-1028d (Apollo 19:33)
+
+@pytest.mark.asyncio
+async def test_a_classifier_fault_at_apply_cancels_the_whole_bundle(tmp_path, monkeypatch):
+    """Item 1: an effort-classification error at apply skipped effort but still sent /fast."""
+    rig = _Rig(tmp_path, monkeypatch)
+    ran = []
+
+    async def _reasoning(event):
+        ran.append(event.text)
+        return "Reasoning set"
+    rig.runner._handle_reasoning_command = _reasoning
+    running = rig.start_turn("use high effort and priority speed")
+    agent = _agent(rig, "use high effort and priority speed")
+    out = await rig.call(action="set", effort="high", speed="fast")
+    assert out["status"] == "queued", out
+    _gateway_steer(agent, _person("thanks"))
+    touches = smt._touches
+
+    def _broken(setting, value, text):
+        if setting == "effort":
+            raise OSError("classifier down")
+        return touches(setting, value, text)
+    monkeypatch.setattr(smt, "_touches", _broken)
+    await rig.deliver(running)
+    assert ran == [] and rig.next_turn_overrides(rig.ka)[0] != "priority"
+    said = _last_followup(rig)
+    assert said.startswith("⏸ Not applied: /reasoning, /fast") and "OSError" in said, said
+
+
+@pytest.mark.asyncio
+async def test_a_provider_lookup_fault_at_apply_cancels_the_model(tmp_path, monkeypatch):
+    """Item 1: the provider helper swallowed the fault, lost the short name, and the mentioned
+    model went through."""
+    import hermes_cli.model_switch as ms
+    rig = _Rig(tmp_path, monkeypatch)
+    ran = []
+
+    async def _model(event):
+        ran.append(event.text)
+        return "Switched"
+    _opus_preview(rig)
+    rig.runner._handle_model_command = _model
+    monkeypatch.setattr(ms, "resolve_provider_full", lambda name: SimpleNamespace(id=name))
+    monkeypatch.setattr(ms, "_inline_provider_matches_exact_id", lambda left, pid: left == "reviewprovider")
+    running = rig.start_turn("use reviewmodel")
+    agent = _agent(rig, "use reviewmodel")
+    out = await rig.call(action="set", model="reviewprovider:reviewmodel")
+    assert out["status"] == "queued", out
+    _gateway_steer(agent, _person("Use reviewmodel"))
+
+    def _down(name):
+        raise OSError("provider registry down")
+    monkeypatch.setattr(ms, "resolve_provider_full", _down)
+    await rig.deliver(running)
+    assert ran == []
+    said = _last_followup(rig)
+    assert said.startswith("⏸ Not applied: /model") and "OSError" in said, said
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args,said", [
+    ({"speed": "fast"}, "Please leave speed_tier alone"),
+    ({"speed": "fast"}, "leave the speed tier as it is"),
+    ({"effort": "high"}, "Please leave reasoning_effort alone"),
+    ({"effort": "high"}, "the reasoning effort is fine"),
+])
+async def test_a_setting_identifier_mention_cancels(tmp_path, monkeypatch, args, said):
+    """Item 2: speed_tier / reasoning_effort missed the word-boundary matcher."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.runner._handle_reasoning_command = lambda event: _noop()
+    running = rig.start_turn("use high effort and priority speed")
+    agent = _agent(rig, "use high effort and priority speed")
+    out = await rig.call(action="set", **args)
+    assert out["status"] == "queued", out
+    _gateway_steer(agent, _person(said))
+    await rig.deliver(running)
+    assert _last_followup(rig).startswith("⏸ Not applied: /"), _last_followup(rig)
+
+
+async def _noop():
+    return "Reasoning set"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mention", "turn"])
+async def test_a_cancel_while_the_model_switch_waits_on_its_lock_still_cancels(tmp_path, monkeypatch, case):
+    """Item 4: the recheck ran before handler entry, not after the per-session switch-lock wait."""
+    rig = _Rig(tmp_path, monkeypatch)
+    ran = []
+
+    async def _locked(event):
+        ran.append(event.text)
+        return "Switched"
+    _opus_preview(rig)
+    rig.runner._handle_model_command_locked = _locked
+    running = rig.start_turn("switch to opus")
+    agent = _agent(rig, "switch to opus")
+    out = await rig.call(action="set", model="opus")
+    assert out["status"] == "queued", out
+    locks, key = rig.runner._model_switch_locks(), rig.runner._model_switch_lock_key(rig.a)
+    lock = await locks.acquire(key)                       # another /model holds the switch lock
+    delivery = asyncio.create_task(rig.deliver(running))
+    for _ in range(200):
+        if lock._waiters:
+            break
+        await asyncio.sleep(0)
+    assert lock._waiters, "the model handler never reached the lock"
+    if case == "mention":
+        _gateway_steer(agent, _person("Please leave the model alone"))
+    else:
+        agent._current_turn_id = "turn-2"
+    locks.release(key, lock)
+    await delivery
+    assert ran == [], ran

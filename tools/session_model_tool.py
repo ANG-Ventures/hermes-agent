@@ -158,8 +158,13 @@ def _steer_cancel(agent, turn, user_id: str, settings: dict) -> str | None:
 
 
 def _touches(setting: str, value: str, text: str) -> bool:
+    # Also read with "_" as a space: an identifier (speed_tier, reasoning_effort) names its setting.
+    return any(_touches_text(setting, value, t) for t in dict.fromkeys((text, text.replace("_", " "))))
+
+
+def _touches_text(setting: str, value: str, text: str) -> bool:
     if setting == "model":
-        return _mentions_a_model(_model_words(value), text)
+        return _mentions_a_model(_model_words(value, strict=True), text)
     words = _EFFORT_WORDS if setting == "effort" else _SPEED_WORDS
     return (any(_mentions(w, text) for w in words.values())
             or re.search(rf"\b(?:{_SETTING_NOUN[setting]})\b", text, re.I) is not None)
@@ -209,18 +214,21 @@ def user_asked_for(words: str, user_text: str, *, denial_after: bool = False) ->
     return False
 
 
-def _is_provider_prefix(left: str) -> bool:
+def _is_provider_prefix(left: str, strict: bool = False) -> bool:
     """True when ``left`` is an explicit provider id, by the same test /model's inline
-    ``provider:model`` parser uses (hermes_cli.model_switch._parse_inline_provider_model)."""
+    ``provider:model`` parser uses (hermes_cli.model_switch._parse_inline_provider_model).
+    ``strict``: a lookup fault raises (the cancel check then cancels) instead of reading False."""
     try:
         from hermes_cli.model_switch import _inline_provider_matches_exact_id, resolve_provider_full
         pdef = resolve_provider_full(left)
         return pdef is not None and _inline_provider_matches_exact_id(left, pdef.id)
     except Exception:
+        if strict:
+            raise
         return False
 
 
-def _model_words(model: str) -> str:
+def _model_words(model: str, strict: bool = False) -> str:
     """The names in a /model argument that say WHICH model: the target as written and its model
     part with only the qualifiers stripped (a ``provider:`` prefix that is a real provider id, a
     ``vendor/`` namespace). A variant suffix stays on the model (``glm-5.2:free``, never ``free``),
@@ -233,7 +241,7 @@ def _model_words(model: str) -> str:
     for name in targets[:1]:
         parts.add(name)
         left, colon, right = name.partition(":")
-        if colon and right and "/" not in left and _is_provider_prefix(left):
+        if colon and right and "/" not in left and _is_provider_prefix(left, strict):
             name = right
             parts.add(name)
         base, colon, variant = name.partition(":")
@@ -349,23 +357,20 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     def _cancelled(command: str = "") -> str | None:
         """Why the change no longer stands (the turn that asked for it ended, or the opener wrote
         about the setting since), or None. Asked before queueing, and before each queued command
-        (*command*: only its setting) applies. Any fault cancels."""
+        (*command*: only its setting) applies. A fault raises: nothing more of the bundle applies."""
         def _ended() -> bool:
             current = (getattr(runner, "_running_agents", None) or {}).get(session_key)
             return getattr(agent, "_current_turn_id", None) != bound or (current is not None and current is not agent)
         ended = "the turn that asked for this change has ended; ask the user again."
-        try:
-            settings = {"model": model, "effort": effort, "speed": speed}
-            if command:
-                setting = ("model" if command.startswith("/model") else "speed" if command.startswith("/fast")
-                           else "effort")
-                settings = {setting: settings[setting]}
-            if _ended():
-                return ended
-            refusal = _steer_cancel(agent, turn, user_id, settings)
-            return ended if _ended() else refusal  # the turn may change while the steers are read
-        except Exception as exc:
-            return f"the user's later messages could not be checked ({type(exc).__name__}); ask the user again."
+        settings = {"model": model, "effort": effort, "speed": speed}
+        if command:
+            setting = ("model" if command.startswith("/model") else "speed" if command.startswith("/fast")
+                       else "effort")
+            settings = {setting: settings[setting]}
+        if _ended():
+            return ended
+        refusal = _steer_cancel(agent, turn, user_id, settings)
+        return ended if _ended() else refusal  # the turn may change while the steers are read
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -373,11 +378,17 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        if not (len(tokens) == 1 or (len(tokens) == 3 and tokens[1] == "--provider"
-                                     and re.fullmatch(r"[A-Za-z0-9][\w.-]*", tokens[2]))) or tokens[0].startswith("-"):
-            # Only the model the user named: another flag (--reasoning high, ...) is a change they did not ask for.
-            return tool_error("model takes one model name, optionally with --provider <slug>; set effort and "
-                              "speed with their own fields, only when the user asked for them.")
+        # A --reasoning level the opener did not ask for is a change they did not ask for: drop it
+        # (the model still switches). One they asked for rides along, as on base.
+        kept, it = [], iter(tokens)
+        for tok in it:
+            if re.fullmatch(r"(?:--|[\u2012\u2013\u2014\u2015])reasoning", tok):
+                level = next(it, None)
+                if level is not None and normalize_effort(level, _current_user_text(runner, session_key))[1] is None:
+                    kept += ["--reasoning", level]
+                continue
+            kept.append(tok)
+        model = " ".join(kept)
         if not user_asked_for(_model_words(model), _current_user_text(runner, session_key)):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")

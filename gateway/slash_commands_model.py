@@ -889,6 +889,11 @@ class GatewayModelCommandsMixin:
                       else "inline_bypass" if isinstance(after_reply, list) else "direct")
         try:
             async def operation():
+                # An agent-requested switch: asked again now that the lock is held, since a cancel
+                # (or the next turn) may have arrived while it waited. A fault raises: nothing applies.
+                recheck = getattr(event, "_agent_route_recheck", None)
+                if callable(recheck) and (cancelled := recheck(event.text)):
+                    return f"⏸ Not applied: /model ({cancelled})"
                 _mct.phase("config")
                 return await self._handle_model_command_locked(event)
             return await self._owned_model_selection(
@@ -1060,6 +1065,7 @@ class GatewayModelCommandsMixin:
                             return
                         continue
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
+                event._agent_route_recheck = recheck  # type: ignore[attr-defined]  # /model: again under its lock
                 before = self._session_model_overrides.get(session_key)
                 handler = (self._handle_model_command if text.startswith("/model")
                            else self._handle_fast_command if text.startswith("/fast")
