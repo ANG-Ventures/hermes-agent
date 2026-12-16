@@ -164,8 +164,34 @@ auxiliary:
 # ---------------------------------------------------------------------------
 
 
+# models.dev rows these tests read capability from (trimmed from the live catalog, 2026-12-16).
+# Tests never fetch models.dev (tests/conftest.py guard), so the catalog comes from here.
+_MODELS_DEV_VISION_ROWS = {
+    "deepseek": {
+        "id": "deepseek", "name": "DeepSeek", "env": ["DEEPSEEK_API_KEY"], "api": "https://api.deepseek.com",
+        "models": {"deepseek-v4-pro": {
+            "id": "deepseek-v4-pro", "attachment": False, "tool_call": True,
+            "modalities": {"input": ["text"], "output": ["text"]},
+            "limit": {"context": 1048576, "output": 393216},
+        }},
+    },
+    "anthropic": {
+        "id": "anthropic", "name": "Anthropic", "env": ["ANTHROPIC_API_KEY"],
+        "models": {"claude-sonnet-4-6": {
+            "id": "claude-sonnet-4-6", "attachment": True, "tool_call": True,
+            "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]},
+            "limit": {"context": 1000000, "output": 128000},
+        }},
+    },
+}
+
+
 class TestTextOnlyMainSkippedForVision:
     """Vision auto-detect must not return a text-only main-provider client."""
+
+    @pytest.fixture(autouse=True)
+    def _catalog(self, monkeypatch):
+        monkeypatch.setattr("agent.models_dev.fetch_models_dev", lambda *a, **k: _MODELS_DEV_VISION_ROWS)
 
     def test_text_only_main_skipped_when_no_aggregator(self, isolated_home, monkeypatch):
         """DeepSeek main + no aggregator credentials → no client built.
