@@ -421,9 +421,11 @@ def slack_native_slashes() -> list[tuple[str, str, str]]:
     standalone slash, deduped and clamped to the 50-command cap; Slack built-ins and
     _SLACK_VIA_HERMES_ONLY are skipped. ``/hermes`` is always first for anything dropped."""
     available = _gateway_available_commands()
-    wanted = [(cmd.name, cmd.describe(), cmd.args_hint or "") for cmd in available]
+    def _hint(cmd) -> str:
+        return (cmd.args_hint if cmd.gateway_args_hint is None else cmd.gateway_args_hint) or ""
+    wanted = [(cmd.name, cmd.describe(), _hint(cmd)) for cmd in available]
     wanted += [(alias, t("slash.shared.slack_alias_for", name=cmd.name, description=cmd.describe()),
-                cmd.args_hint or "") for cmd in available for alias in cmd.aliases]
+                _hint(cmd)) for cmd in available for alias in cmd.aliases]
     wanted += [(name, desc, hint or "") for name, desc, hint in _iter_plugin_command_entries()]
 
     entries: list[tuple[str, str, str]] = [

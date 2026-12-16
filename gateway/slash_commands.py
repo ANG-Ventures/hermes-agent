@@ -3338,6 +3338,10 @@ class GatewaySlashCommandsMixin(
         if request.errors:
             # Gateway decoration: "❌ " prefix over the canonical error copy.
             return f"❌ {request.error_messages()[0]}"
+        if request.reasoning_effort:
+            # Chat surfaces never carry an effort with a model switch (t_d61d063b): refuse before any change.
+            return ("❌ The model was not switched: `--reasoning` does not ride with `/model` in chat. "
+                    f"Send the model switch and `/reasoning {request.reasoning_effort}` as two commands.")
         persist_global = resolve_persist_behavior(
             is_global_flag,
             is_session,
