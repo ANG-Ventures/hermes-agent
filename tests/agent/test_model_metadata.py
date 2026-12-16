@@ -1821,6 +1821,7 @@ class TestFetchModelMetadata:
         import agent.model_metadata as mm
         mm._model_metadata_cache = {}
         mm._model_metadata_cache_time = 0
+        mm._model_metadata_fetch_failed_at = None
 
     def _isolate_disk_cache(self, monkeypatch, tmp_path):
         import agent.model_metadata as mm
@@ -1877,6 +1878,32 @@ class TestFetchModelMetadata:
         result2 = fetch_model_metadata()
         assert "test/model" in result2
         assert mock_get.call_count == 1  # cached
+
+    def test_failed_fetch_is_not_retried_until_the_failure_ttl_passes(self, tmp_path, monkeypatch):
+        """A stalled OpenRouter costs one (5, 10) s timeout, not one per call (main CI 49803790519: 7 per turn)."""
+        import agent.model_metadata as mm
+        self._reset_cache()
+        cache_path = self._isolate_disk_cache(monkeypatch, tmp_path)
+        ok = MagicMock()
+        ok.json.return_value = {"data": [{"id": "back/model", "context_length": 4242, "name": "Back"}]}
+        with patch("agent.model_metadata.model_metadata_http.get", side_effect=Exception("timed out")) as failing:
+            assert fetch_model_metadata() == {}
+            assert fetch_model_metadata() == {}
+            assert fetch_model_metadata() == {}
+        assert failing.call_count == 1
+        with patch("agent.model_metadata.model_metadata_http.get", return_value=ok) as forced:
+            assert "back/model" in fetch_model_metadata(force_refresh=True)  # an explicit refresh still goes out
+        assert forced.call_count == 1
+        assert mm._model_metadata_fetch_failed_at is None  # a success clears the memo
+
+        self._reset_cache()
+        cache_path.unlink()  # the success above wrote it; a fresh disk cache would answer without a fetch
+        with patch("agent.model_metadata.model_metadata_http.get", side_effect=Exception("timed out")):
+            fetch_model_metadata()
+        mm._model_metadata_fetch_failed_at -= mm._MODEL_FETCH_FAILURE_TTL + 1
+        with patch("agent.model_metadata.model_metadata_http.get", return_value=ok) as retried:
+            assert "back/model" in fetch_model_metadata()
+        assert retried.call_count == 1
 
 
     @patch("agent.model_metadata.model_metadata_http.get")

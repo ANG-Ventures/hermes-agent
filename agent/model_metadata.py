@@ -113,6 +113,9 @@ def _strip_provider_prefix(model: str) -> str:
 _model_metadata_cache: Dict[str, Dict[str, Any]] = {}
 _model_metadata_cache_time: float = 0
 _MODEL_CACHE_TTL = 259200  # 3 days — model pricing/context rarely change; long cache keeps notional cost cheap & resilient to OpenRouter blips
+# A failed OpenRouter catalog fetch is not retried for this long (monotonic ts; None = no recent failure).
+_MODEL_FETCH_FAILURE_TTL = 60.0
+_model_metadata_fetch_failed_at: Optional[float] = None
 # In-memory memo keyed by (base_url, api-key fingerprint): per-key gateways return a per-key catalog, and
 # in a multiplexed process two profiles may share a URL with different keys. The disk memo stays per URL.
 _endpoint_model_metadata_cache: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
@@ -1235,9 +1238,28 @@ def _add_model_aliases(cache: Dict[str, Dict[str, Any]], model_id: str, entry: D
         cache.setdefault(model_id.split("/", 1)[1], entry)
 
 
-def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
-    """Fetch model metadata from OpenRouter (cached for _MODEL_CACHE_TTL seconds)."""
+def _model_metadata_offline_fallback() -> Dict[str, Dict[str, Any]]:
+    """The memory cache, else the disk cache of any age (marked stale), else ``{}``."""
     global _model_metadata_cache, _model_metadata_cache_time
+    if _model_metadata_cache:
+        return _model_metadata_cache
+    disk_cache = _load_model_metadata_disk_cache()
+    if disk_cache:
+        _model_metadata_cache = disk_cache
+        disk_age = _model_metadata_disk_cache_age_seconds()
+        stale_by = min(disk_age, _MODEL_CACHE_TTL) if disk_age is not None else _MODEL_CACHE_TTL - 1
+        _model_metadata_cache_time = time.time() - stale_by
+        return _model_metadata_cache
+    return {}
+
+
+def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Fetch model metadata from OpenRouter (cached for _MODEL_CACHE_TTL seconds).
+
+    A failed fetch is remembered for _MODEL_FETCH_FAILURE_TTL seconds: until then a non-forced call returns the
+    offline fallback at once instead of waiting out the (5, 10) s timeout again against a stalled upstream.
+    """
+    global _model_metadata_cache, _model_metadata_cache_time, _model_metadata_fetch_failed_at
     if not force_refresh:
         if _model_metadata_cache and (time.time() - _model_metadata_cache_time) < _MODEL_CACHE_TTL:
             return _model_metadata_cache
@@ -1248,6 +1270,9 @@ def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any
                 _model_metadata_cache = disk_cache
                 _model_metadata_cache_time = time.time() - disk_age
                 return _model_metadata_cache
+        failed_at = _model_metadata_fetch_failed_at
+        if failed_at is not None and (time.monotonic() - failed_at) < _MODEL_FETCH_FAILURE_TTL:
+            return _model_metadata_offline_fallback()
     try:
         # (connect, read) tuple: a flat timeout lets urllib3 block per retry stage through proxies that 403 CONNECT.
         # See #46620.
@@ -1266,21 +1291,15 @@ def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any
                 _add_model_aliases(cache, alias, entry)
         _model_metadata_cache = cache
         _model_metadata_cache_time = time.time()
+        _model_metadata_fetch_failed_at = None
         _save_model_metadata_disk_cache(cache)
         logger.debug("Fetched metadata for %s models from OpenRouter", len(cache))
         return cache
     except Exception as e:
-        logger.warning("Failed to fetch model metadata from OpenRouter: %s", e)
-        if _model_metadata_cache:
-            return _model_metadata_cache
-        disk_cache = _load_model_metadata_disk_cache()
-        if disk_cache:
-            _model_metadata_cache = disk_cache
-            disk_age = _model_metadata_disk_cache_age_seconds()
-            stale_by = min(disk_age, _MODEL_CACHE_TTL) if disk_age is not None else _MODEL_CACHE_TTL - 1
-            _model_metadata_cache_time = time.time() - stale_by
-            return _model_metadata_cache
-        return {}
+        _model_metadata_fetch_failed_at = time.monotonic()
+        logger.warning("Failed to fetch model metadata from OpenRouter (not retried for %.0fs): %s",
+                       _MODEL_FETCH_FAILURE_TTL, e)
+        return _model_metadata_offline_fallback()
 
 
 def _endpoint_model_entry(model: Dict[str, Any], model_id: str, context_length: Optional[int]) -> Dict[str, Any]:
