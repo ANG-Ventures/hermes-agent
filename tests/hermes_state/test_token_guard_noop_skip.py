@@ -248,15 +248,21 @@ def test_existing_row_token_update_wal_frames(tmp_path, monkeypatch):
         db.create_session("S", "discord", model="m1")
         db.update_token_counts("S", source="discord", **KW)
         calls = _write_txns(monkeypatch)
-        f0 = _wal_frames(tmp_path / "state.db")
+        # Hermes deliberately uses DELETE on SQLite builds affected by WAL reset.
+        assert db._conn is not None
+        mode = db._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert mode in ("wal", "delete")
+        f0 = _wal_frames(tmp_path / "state.db") if mode == "wal" else None
         for _ in range(20):
             db.update_token_counts("S", source="discord", **KW)
-        frames = _wal_frames(tmp_path / "state.db") - f0
+        frames = _wal_frames(tmp_path / "state.db") - f0 if f0 is not None else None
     finally:
         db.close()
-    print(f"20 token updates: write_txns={len(calls)} wal_frames={frames}")
+    print(f"20 token updates: write_txns={len(calls)} journal={mode} wal_frames={frames}")
     assert len(calls) == 20
-    assert frames <= 20 * 4, frames  # the token UPDATE alone; the guard upsert added ~14 per call
+    if mode == "wal":
+        assert frames is not None
+        assert 0 < frames <= 20 * 4, frames  # the guard upsert added ~14 per call
 
 
 def test_delete_before_token_update_recreates_row(tmp_path):
