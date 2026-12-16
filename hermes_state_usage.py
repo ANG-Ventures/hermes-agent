@@ -421,7 +421,9 @@ class SessionUsageMixin:
             _apply(conn)
             return True
 
-        if self._execute_write(_apply_if_guard_noop):
+        # This is the call's first lock acquisition, which the guard upsert used to make with
+        # transcript patience: keep that budget, or a queued delta is dropped after 20s of contention.
+        if self._execute_write(_apply_if_guard_noop, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S):
             return
         # Ensure the row exists: under concurrent load create_session() may have failed on
         # locking, and the UPDATE would silently affect 0 rows. When this guard is the first

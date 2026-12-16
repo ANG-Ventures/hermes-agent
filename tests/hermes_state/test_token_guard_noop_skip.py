@@ -276,43 +276,86 @@ def test_delete_before_token_update_recreates_row(tmp_path):
 
 
 def test_check_and_token_write_are_one_transaction(tmp_path, monkeypatch):
-    """A delete from another connection cannot land between the skip check and the token UPDATE:
-    it waits for the token transaction and then removes the updated row."""
+    """No other connection can write between the skip check and the token UPDATE: while the check
+    runs, a second connection's BEGIN IMMEDIATE (and a DELETE) is refused as busy."""
     a = SessionDB(db_path=tmp_path / "state.db")
-    b = SessionDB(db_path=tmp_path / "state.db")
-    order = []
+    probes = []
     try:
         a.create_session("S", "discord", model="m1")
         a.update_token_counts("S", source="discord", **KW)
-        checked = threading.Event()
         orig = SessionDB._token_guard_is_noop
 
-        def slow_check(self, conn, *args):
+        def probing_check(self, conn, *args):
             result = orig(self, conn, *args)
-            if self is a:
-                order.append(("check", result))
-                checked.set()
-                time.sleep(0.5)  # the deleter is now blocked on BEGIN IMMEDIATE
+            other = sqlite3.connect(str(tmp_path / "state.db"), timeout=0, isolation_level=None)
+            try:
+                for stmt in ("BEGIN IMMEDIATE", "DELETE FROM sessions WHERE id = 'S'"):
+                    try:
+                        other.execute(stmt)
+                        probes.append((stmt, "ran"))
+                        if stmt == "BEGIN IMMEDIATE":
+                            other.execute("ROLLBACK")
+                    except sqlite3.OperationalError as exc:
+                        probes.append((stmt, str(exc)))
+            finally:
+                other.close()
             return result
 
-        monkeypatch.setattr(SessionDB, "_token_guard_is_noop", slow_check)
-
-        def deleter():
-            checked.wait(5)
-            b.delete_session("S")
-            order.append(("deleted",))
-
-        t = threading.Thread(target=deleter)
-        t.start()
+        monkeypatch.setattr(SessionDB, "_token_guard_is_noop", probing_check)
         a.update_token_counts("S", source="discord", **KW)
-        order.append(("updated",))
-        t.join(10)
-        rows = _state(tmp_path / "state.db")["sessions"]
+        row = _state(tmp_path / "state.db")["sessions"][0]
     finally:
-        b.close()
         a.close()
-    assert order == [("check", True), ("updated",), ("deleted",)], order
-    assert rows == []
+    assert probes == [("BEGIN IMMEDIATE", "database is locked"),
+                      ("DELETE FROM sessions WHERE id = 'S'", "database is locked")], probes
+    assert row["input_tokens"] == 200 and row["api_call_count"] == 2
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["complete_row", "missing_row"])
+def test_queued_delta_survives_contention_past_default_patience(tmp_path, monkeypatch, existing):
+    """The call's first lock acquisition keeps the guard upsert's transcript patience. Another
+    connection holds the write lock well past the (shortened) default patience but inside the
+    (shortened) transcript patience; the queued delta and its model_usage must still land."""
+    default_s, transcript_s, hold_s = 0.3, 30.0, 3.0
+    monkeypatch.setattr(SessionDB, "_WRITE_PATIENCE_S", default_s)
+    monkeypatch.setattr(SessionDB, "_TRANSCRIPT_WRITE_PATIENCE_S", transcript_s)
+    db = SessionDB(db_path=tmp_path / "state.db")
+    attempted = threading.Event()
+    orig = SessionDB._execute_write
+
+    def spy(self, fn, *a, **k):
+        if threading.current_thread().name == "session-db-token-writer":
+            attempted.set()
+        return orig(self, fn, *a, **k)
+
+    monkeypatch.setattr(SessionDB, "_execute_write", spy)
+    holder = sqlite3.connect(str(tmp_path / "state.db"), timeout=0, isolation_level=None)
+    try:
+        if existing:
+            db.create_session("S", "discord", model="m1")
+            db.update_token_counts("S", source="discord", **KW)
+        holder.execute("BEGIN IMMEDIATE")
+        db.queue_token_counts("S", source="discord", **KW)
+        assert attempted.wait(10), "token writer never attempted the write"
+        release_at = time.monotonic() + hold_s
+        while time.monotonic() < release_at:
+            time.sleep(0.05)
+        # Still waiting on the lock after 10x the default patience, not given up.
+        assert db._token_writer_busy, "the queued delta was abandoned under contention"
+        holder.execute("COMMIT")
+        assert db.flush_token_counts(timeout=transcript_s)
+    finally:
+        holder.close()
+        db.close()
+    state = _state(tmp_path / "state.db")
+    row = {r["id"]: r for r in state["sessions"]}["S"]
+    n = 2 if existing else 1
+    assert (row["input_tokens"], row["output_tokens"], row["cache_read_tokens"], row["api_call_count"]) == (
+        100 * n, 20 * n, 7 * n, n)
+    assert row["source"] == "discord" and row["model"] == "m1"
+    usage = [u for u in state["usage"] if u["session_id"] == "S"]
+    assert sum(u["input_tokens"] for u in usage) == 100 * n
+    assert sum(u["api_call_count"] for u in usage) == n
 
 
 def test_concurrent_token_deltas_exact_parity(tmp_path):
