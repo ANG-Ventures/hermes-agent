@@ -68,3 +68,40 @@ def test_a_named_flag_is_forwarded_as_typed(monkeypatch, said, model, queued):
 def test_a_negated_effort_is_not_named(monkeypatch):
     runner, out = _set(monkeypatch, "switch to opus, not high effort", "opus --reasoning high")
     assert runner.queued == [["/model opus --session"]]
+
+
+@pytest.mark.parametrize("said,model", [
+    ("switch to opus, extra high effort", "opus --reasoning high"),
+    ("switch to opus, x high effort", "opus --reasoning high"),
+    ("switch to opus, ultra fast", "opus --reasoning ultra"),
+])
+def test_a_known_level_matches_only_its_guarded_words(monkeypatch, said, model):
+    runner, out = _set(monkeypatch, said, model)
+    assert runner.queued == [["/model opus --session"]]
+    assert "dropped" in out["model"]
+
+
+@pytest.mark.parametrize("model", ["opus --reasoning --provider anthropic", "opus \u2014reasoning --provider anthropic"])
+def test_a_valueless_reasoning_flag_is_forwarded_with_the_next_token(monkeypatch, model):
+    runner, out = _set(monkeypatch, "switch to opus", model)
+    assert runner.queued == [[f"/model {model} --session"]]
+    assert "dropped" not in out["model"]
+
+
+@pytest.mark.parametrize("value", ["off", "false"])
+def test_turn_off_fast_is_not_reasoning_off(monkeypatch, value):
+    runner, out = _set(monkeypatch, "switch to opus and turn off fast", f"opus --reasoning {value}")
+    assert runner.queued == [["/model opus --session"]]
+    assert out["model"]["dropped"].startswith(f"--reasoning {value}")
+
+
+@pytest.mark.parametrize("value", ["off", "false"])
+def test_reasoning_off_and_false_are_kept_alike(monkeypatch, value):
+    runner, out = _set(monkeypatch, "opus, reasoning off", f"opus --reasoning {value}")
+    assert runner.queued == [[f"/model opus --reasoning {value} --session"]]
+
+
+def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
+    runner, out = _set(monkeypatch, "switch to opus", "opus \u2014reasoning high")
+    assert runner.queued == [["/model opus --session"]]
+    assert out["model"]["dropped"].startswith("\u2014reasoning high")

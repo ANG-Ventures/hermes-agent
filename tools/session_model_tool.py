@@ -184,19 +184,27 @@ def _drop_unasked_reasoning(model: str, user_text: str) -> tuple[str, str]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if re.sub(r"^[\u2012-\u2015]", "--", tok) != "--reasoning" or i + 1 >= len(tokens):
+        # A --reasoning with no value (last, or followed by another flag) is forwarded as base does.
+        if (re.sub(r"^[\u2012-\u2015]", "--", tok) != "--reasoning" or i + 1 >= len(tokens)
+                or re.match(r"[-\u2012-\u2015]", tokens[i + 1])):
             kept.append(tok)
             i += 1
             continue
         value = tokens[i + 1]
         raw = value.lower()
-        parsed = parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
-        level = None if parsed is None else "minimal" if parsed.get("enabled") is False else parsed.get("effort")
-        words = re.escape(value) + (f"|{_EFFORT_WORDS[level]}" if level in _EFFORT_WORDS else "")
+        parsed = {"enabled": False} if raw == "off" else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
+        # A known level is matched by its guarded words only ("extra high" is not high, "turn off
+        # fast" is not reasoning off); the raw value is the pattern only for an unknown level.
+        if parsed is not None and parsed.get("enabled") is False:
+            words = _EFFORT_WORDS["minimal"] + r"|false|disabled"
+        elif parsed is not None and parsed.get("effort") in _EFFORT_WORDS:
+            words = _EFFORT_WORDS[parsed["effort"]]
+        else:
+            words = re.escape(value)
         if user_asked_for(words, user_text):
             kept += [tok, value]
         else:
-            dropped.append(f"--reasoning {value}")
+            dropped.append(f"{tok} {value}")
         i += 2
     return (" ".join(kept), ", ".join(dropped)) if dropped else (model, "")
 
