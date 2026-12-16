@@ -2442,9 +2442,11 @@ class SessionDB(
     # runnable Python thread a 929-row fetchall took ~4.5 s (held under BEGIN IMMEDIATE before this).
     # Each value is framed by its exact UTF-8 byte length (CAST AS BLOB counts every byte; length() of
     # text stops at a NUL), so the string is a lossless encoding of the ordered pairs. Non-text values
-    # (NULL, BLOB, number) are counted, never framed: their framing could equal a text twin's.
+    # (NULL, BLOB, number) are counted, never framed: their framing could equal a text twin's. The
+    # byte counts are in the DATABASE encoding, so a non-UTF-8 database never takes this path.
     _GATEWAY_ROUTE_SNAPSHOT_SQL = (
-        "SELECT count(*), total(typeof(session_key) <> 'text' OR typeof(entry_json) <> 'text'), "
+        "SELECT (SELECT encoding FROM pragma_encoding), count(*), "
+        "total(typeof(session_key) <> 'text' OR typeof(entry_json) <> 'text'), "
         "group_concat(length(CAST(session_key AS BLOB)) || ':' || session_key"
         " || length(CAST(entry_json AS BLOB)) || ':' || entry_json, '') "
         "FROM (SELECT session_key, entry_json FROM gateway_routing WHERE scope = ? ORDER BY session_key)")
@@ -2453,8 +2455,8 @@ class SessionDB(
     def _gateway_route_snapshot_pairs(row):
         """Decode one _GATEWAY_ROUTE_SNAPSHOT_SQL row into its ordered (key, entry_json) pairs; None
         when the scope holds a non-text value or the framing does not parse exactly."""
-        count, unsupported, encoded = row
-        if unsupported != 0:
+        encoding, count, unsupported, encoded = row
+        if encoding != "UTF-8" or unsupported != 0:
             return None
         data, pairs, pos = (encoded or "").encode("utf-8"), [], 0
         try:
@@ -2497,6 +2499,10 @@ class SessionDB(
         try:
             return tuple(conn.execute(cls._GATEWAY_ROUTE_SNAPSHOT_SQL, (scope,)).fetchone()) == snapshot
         except Exception:
+            # SQLite may have rolled the write transaction back (e.g. SQLITE_NOMEM): the full check would
+            # then run in autocommit, unlocked. Fall back only while the transaction is still ours.
+            if not conn.in_transaction:
+                raise
             return False
 
     @classmethod

@@ -243,6 +243,82 @@ def test_rolled_back_attempt_retries_cleanly_on_the_snapshot(db, monkeypatch):
     assert _key("6000") in _rows(db)
 
 
+class _RollingBackConn:
+    """Writer-connection proxy: the in-transaction snapshot aggregate makes SQLite roll the write
+    transaction back and raise (what SQLITE_NOMEM mid-statement does). Records every statement with
+    whether a transaction was open when it ran."""
+
+    def __init__(self, real):
+        self._real = real
+        self.statements = []
+
+    def execute(self, sql, *args):
+        self.statements.append((sql, self._real.in_transaction))
+        if sql == SessionDB._GATEWAY_ROUTE_SNAPSHOT_SQL:
+            self._real.rollback()
+            raise sqlite3.OperationalError("out of memory")
+        return self._real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def test_rolled_back_snapshot_recheck_propagates_and_writes_nothing_unlocked(db, monkeypatch):
+    """Prism 050adca40866: if the locked aggregate read rolls the transaction back, the save must
+    raise, not run the full check and the UPSERT in autocommit outside the writer lock."""
+    _seed(db, 10)
+    original_write = db._execute_write
+    proxies = []
+
+    def rolling_back_write(fn, *args, **kwargs):
+        def wrapped(conn):
+            proxy = _RollingBackConn(conn)
+            proxies.append(proxy)
+            return fn(proxy)
+        return original_write(wrapped, *args, **kwargs)
+
+    monkeypatch.setattr(db, "_execute_write", rolling_back_write)
+    with pytest.raises(sqlite3.OperationalError, match="out of memory"):
+        db.save_gateway_routing_entry(*_route("6100"), scope="s")
+    statements = [st for proxy in proxies for st in proxy.statements]
+    assert statements, "the write callback never ran"
+    assert all(in_txn for _, in_txn in statements), \
+        [sql.split()[0] for sql, in_txn in statements if not in_txn]
+    assert not any("INSERT" in sql for sql, _ in statements)
+    assert _key("6100") not in _rows(db)
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+def test_utf16_database_never_takes_the_snapshot_path(tmp_path, encoding):
+    """Prism 4aff19322f0c: CAST AS BLOB counts bytes in the DATABASE encoding. A UTF-16 database
+    must fall back to the full check, and the pad crafted to mis-frame under UTF-8 slicing must
+    not let a second alias of the same routing owner through."""
+    path = tmp_path / "state.db"
+    raw = sqlite3.connect(str(path))
+    raw.execute(f"PRAGMA encoding = '{encoding}'")
+    raw.execute("CREATE TABLE _enc (x)")
+    raw.commit()
+    raw.close()
+    database = SessionDB(db_path=path)
+    try:
+        assert database._read_all("PRAGMA encoding")[0][0] == encoding
+        pad = '{"pad":"' + "x" * 20 + "55:" + "x" * 53 + '"}'
+        timings = {}
+        database.save_gateway_routing_entry(_key("42", kind="channel"), pad, scope="s", timings=timings)
+        assert timings["route_check_mode"] == "full"
+        timings = {}
+        with pytest.raises(SessionKeyConflict):
+            database.save_gateway_routing_entry(_key("42"), "{}", scope="s", timings=timings)
+        assert timings["route_check_mode"] == "full"
+        assert set(_rows(database)) == {_key("42", kind="channel")}
+        # Ordinary routes keep exact identity too: both spellings of one owner still conflict.
+        database.save_gateway_routing_entry(*_route("43"), scope="s")
+        with pytest.raises(SessionKeyConflict):
+            database.save_gateway_routing_entry(*_alias("43"), scope="s")
+    finally:
+        database.close()
+
+
 def test_negative_precheck_is_never_reused(db, monkeypatch):
     """A conflict seen on the snapshot is not trusted either way: the writer runs the full check."""
     alias_key, alias_value = _alias("7000")
@@ -313,7 +389,14 @@ def test_snapshot_round_trips_awkward_text_exactly(db):
 @pytest.mark.parametrize("encoded", ["3:abc", "3:abc1:", "x:abc1:d", "9:abc1:d", "3:abc1:d2:ef"])
 def test_snapshot_pairs_refuse_malformed_framing(encoded):
     count = 1
-    assert SessionDB._gateway_route_snapshot_pairs((count, 0.0, encoded)) is None
+    assert SessionDB._gateway_route_snapshot_pairs(("UTF-8", count, 0.0, encoded)) is None
+
+
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be", None])
+def test_snapshot_pairs_refuse_non_utf8_databases(encoding):
+    """Well-formed framing is still refused unless the database encoding is UTF-8."""
+    assert SessionDB._gateway_route_snapshot_pairs(("UTF-8", 1, 0.0, "1:a1:b")) == [("a", "b")]
+    assert SessionDB._gateway_route_snapshot_pairs((encoding, 1, 0.0, "1:a1:b")) is None
 
 
 # --- parity with the original full in-transaction check -----------------------------------------
