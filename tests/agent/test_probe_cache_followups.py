@@ -1,7 +1,7 @@
 """Tests for probe-cache follow-ups on the #29988/#37595/#50572 salvage.
 
 Covers:
-- _query_ollama_api_show TTL caching (positive-only, namespaced key)
+- _query_ollama_api_show TTL caching (failures held briefly, namespaced key)
 - persistent context-cache key normalization (trailing-slash dedup)
 """
 
@@ -45,18 +45,26 @@ def _client_mock(resp):
 
 class TestOllamaApiShowCaching:
 
-    def test_failure_never_memoized(self):
-        """A down server must be re-probed on the next call (startup race)."""
+    def test_failure_held_then_reprobed(self):
+        """A failure is held for _LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS (no repeat inside it), and a
+        server that comes up later is re-probed once the hold ends (startup race)."""
+        from agent import model_metadata
         from agent.model_metadata import _query_ollama_api_show
 
         bad = MagicMock()
         bad.status_code = 404
         client = _client_mock(bad)
-        with patch("httpx.Client", return_value=client):
-            assert _query_ollama_api_show("llama3", "http://127.0.0.1:11434") is None
+        hold = model_metadata._LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS
+        with patch("httpx.Client", return_value=client), \
+             patch("agent.model_metadata.time.monotonic") as clock:
+            for t in (500.0, 500.0 + hold - 0.5):
+                clock.return_value = t
+                assert _query_ollama_api_show("llama3", "http://127.0.0.1:11434") is None
+            assert client.post.call_count == 1  # held inside the window
+            clock.return_value = 500.0 + hold + 0.1
             assert _query_ollama_api_show("llama3", "http://127.0.0.1:11434") is None
 
-        assert client.post.call_count == 2  # None was NOT cached
+        assert client.post.call_count == 2  # re-probed after the hold
 
 
 
