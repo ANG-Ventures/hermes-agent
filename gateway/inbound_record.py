@@ -49,6 +49,10 @@ def telegram_record(message: Any) -> dict:
 def mark_merged(target: Any) -> None:
     """``target`` absorbed another message (text or media batching): its record no longer names one message.
     Rebinds a fresh ``metadata`` dict, so a shallow copy's source event keeps its own record."""
+    try:  # every merge site calls this, also on Discord (no record): session_model consent reads it (t_bd8162f6)
+        target.inbound_merged = True
+    except Exception:
+        pass
     meta = getattr(target, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):

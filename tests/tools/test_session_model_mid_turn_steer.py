@@ -118,3 +118,27 @@ async def test_steer_reader_raising_is_mains_behaviour(tmp_path, monkeypatch):
     agent._persist_user_message_override = "priority speed please"   # the opener alone still counts
     out = await rig.call(action="set", speed="fast")
     assert out.get("status") == "queued", out
+
+
+@pytest.mark.asyncio
+async def test_batch_merging_another_senders_message_does_not_count(tmp_path, monkeypatch):
+    """Prism 66d97f393eca: the adapter's text batch keeps the first message's source, so a merged
+    steer (A's follow-up + B's request) gives no consent; A's lone steer still does."""
+    rig = _Rig(tmp_path, monkeypatch)
+    _r, agent = _turn(rig, "check the tablets")
+    first = MessageEvent(text="check again", message_type=MessageType.TEXT,
+                         source=_source("901", user_id="ace"), message_id="m1")
+    second = MessageEvent(text="switch to priority speed", message_type=MessageType.TEXT,
+                          source=_source("901", user_id="someone-else"), message_id="m2")
+    rig.adapter._enqueue_text_event(first)
+    rig.adapter._enqueue_text_event(second)   # the real batcher merges B into A's event
+    key = rig.adapter._text_batch_key(first)
+    batched = rig.adapter._pending_text_batches.pop(key)
+    rig.adapter._pending_text_batch_tasks.pop(key).cancel()
+    assert batched is first and "priority" in batched.text and batched.source.user_id == "ace"
+    assert rig.runner._try_agent_verb(agent, "steer", batched.text, rig.ka, event=batched)
+    assert agent._drain_pending_steer()
+    out = await rig.call(action="set", speed="fast")
+    assert _refused(out) and rig.nothing_queued(), out
+    _steer(rig, agent, "switch to priority speed")   # control: A's own lone steer
+    assert (await rig.call(action="set", speed="fast")).get("status") == "queued"
