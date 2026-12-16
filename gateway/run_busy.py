@@ -375,28 +375,30 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             accepted = bool(verb(text))
         finally:
             _RECORDING.active = False
-        if accepted and lock is not None:
-            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
         if accepted and not internal:
+            # First, before the display ledger below can raise: a person's steer may cancel a queued
+            # self-change, and that must stand whatever happens after it.
             try:  # a recording fault never turns an accepted steer into a failed one ...
                 _record_person_steer(agent, event, turn)
             except Exception:
-                logger.warning("could not record a person's steer as consent", exc_info=True)
-                _void_turn_consent(agent)  # ... but it voids the turn's consent (fail closed)
+                logger.warning("could not record a person's steer", exc_info=True)
+                _void_turn_consent(agent, turn)  # ... but it cancels the turn's queued changes (fail closed)
+        if accepted and lock is not None:
+            _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
     return accepted
 
 
-# A person's messages steered into the running turn: ``{"turn": turn id, "steers": {sender id: [(text,
-# plain), ...]}, "evicted": {sender id, ...}, "void": bool}``. ``plain`` is False for a message with media
-# (its text may be a caption or transcript, never a grant). ``void``: a steer this turn could not be
-# recorded or attributed (a fault, or a text batch of several senders), so no consent stands this turn. Read by ``tools.session_model_tool`` as consent given in this turn
-# (t_8a0c19d5), only when the sender is the turn's opener (the user the queued slash commands run as).
-# Only this gateway path writes it, so a bypassing producer (kanban comment-inject, a delegate result) or
-# text that imitates the steer marker never counts. Tied to ``agent._current_turn_id`` (new every turn;
-# the agent also clears it when a turn starts). Capped per sender, so one participant's flood cannot
-# evict another's withdrawal; a sender whose own entries were evicted is marked, and the reader then no
-# longer trusts that sender's older words (an evicted entry may have withdrawn them).
+# A person's messages steered into the running turn: ``{"turn": turn id, "steers": {sender id: [text,
+# ...]}, "evicted": {sender id, ...}, "void": bool}``. Read by ``tools.session_model_tool``: a steer can
+# only CANCEL a self-change the agent queued this turn (one that mentions the setting), never grant one;
+# consent comes only from the message that opened the turn (t_8a0c19d5). Only this gateway path writes
+# it, so a bypassing producer (kanban comment-inject, a delegate result) or text that imitates the steer
+# marker never counts. Tied to ``agent._current_turn_id`` (new every turn; the agent also clears it when
+# a turn starts). Capped per sender; a sender whose entries were evicted is marked (the reader cancels).
+# ``void``: a steer this turn could not be recorded or attributed, so every queued change is cancelled.
 PERSON_STEERS_ATTR = "_gateway_person_steers"
+# Turns voided where the agent's own record could not be written either (newest last, bounded).
+_VOID_TURNS: dict = {}
 
 
 def _record_person_steer(agent: Any, event: Any, turn: Any) -> None:
@@ -408,17 +410,21 @@ def _record_person_steer(agent: Any, event: Any, turn: Any) -> None:
         return
     if getattr(event, "_mixed_senders", False):
         # Several people's messages under the first sender's id: it may hold the opener's withdrawal.
-        _void_turn_consent(agent)
+        _void_turn_consent(agent, turn)
         return
     text = getattr(event, "text", None)
+    if text is None:
+        text = ""
+    if not isinstance(text, str):
+        _void_turn_consent(agent, turn)  # an accepted steer that cannot be read
+        return
     sender = str(getattr(source, "user_id", "") or "")
-    if (not isinstance(text, str) or not text.strip() or not sender or not turn
+    if (not text.strip() or not sender or not turn
             or getattr(agent, "_turn_user_row", None) is None or getattr(agent, "_current_turn_id", None) != turn):
         return  # no words, no sender, or the turn ended or changed while the verb ran
     state = _turn_steers(agent, turn)
-    plain = getattr(event, "message_type", None) == MessageType.TEXT and not getattr(event, "media_urls", None)
     texts = state["steers"].setdefault(sender, [])
-    texts.append((text, plain))
+    texts.append(text)
     if len(texts) > _STEER_ENTRIES_MAX:
         del texts[:-_STEER_ENTRIES_MAX]
         state["evicted"].add(sender)
@@ -432,15 +438,24 @@ def _turn_steers(agent: Any, turn: Any) -> dict:
     return state
 
 
-def _void_turn_consent(agent: Any) -> None:
-    """No consent stands in the running turn (the one current now; a queued change from an earlier
-    turn is dropped anyway, since it applies only in the turn that granted it)."""
+def _void_turn_consent(agent: Any, turn: Any = None) -> None:
+    """Cancel every self-change queued in *turn* (default: the running one). Written to a module
+    table first, which cannot fail on the agent, then to the agent's own record."""
     try:
-        current = getattr(agent, "_current_turn_id", None) if agent is not None else None
-        if current:
-            _turn_steers(agent, current)["void"] = True
+        if not turn:
+            turn = getattr(agent, "_current_turn_id", None) if agent is not None else None
+        if not turn:
+            return
+        _VOID_TURNS[turn] = True
+        while len(_VOID_TURNS) > 256:
+            _VOID_TURNS.pop(next(iter(_VOID_TURNS)))
+        _turn_steers(agent, turn)["void"] = True
     except Exception:
-        logger.warning("could not void this turn's steer consent", exc_info=True)
+        logger.warning("could not record this turn's steer as void", exc_info=True)
+
+
+def turn_consent_voided(turn: Any) -> bool:
+    return bool(turn) and turn in _VOID_TURNS
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:

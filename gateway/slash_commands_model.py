@@ -994,7 +994,7 @@ class GatewayModelCommandsMixin:
         return self._fast_selection_refusal(tier, False, ctx)
 
     def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "",
-                                   recheck: Optional[Callable[[], Optional[str]]] = None) -> Optional[str]:
+                                   recheck: Optional[Callable[[str], Optional[str]]] = None) -> Optional[str]:
         """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``, ``/fast <tier>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
         after the running turn's reply is sent and before the next message is taken. The running
@@ -1004,9 +1004,9 @@ class GatewayModelCommandsMixin:
         the same slash-command access policy as if they had typed them.
 
         One pending request per session: a later call in the same turn replaces the commands.
-        ``recheck`` runs before each command applies; a refusal line from it (the user withdrew the
-        request after it was queued, or the turn changed) cancels that command and the rest, and so
-        does an exception (fail closed)."""
+        ``recheck(command)`` runs before each command applies; a refusal line from it (the user wrote
+        about that setting after it was queued, or the turn changed) cancels that command (a cancelled
+        ``/model`` also the rest); an exception cancels everything left (fail closed)."""
         from gateway.platforms.event import MessageEvent, MessageType
 
         source = self._agent_route_source(session_key)
@@ -1045,15 +1045,20 @@ class GatewayModelCommandsMixin:
             commands = list(request["commands"])
             recheck = request.get("recheck")
             for i, text in enumerate(commands):
-                if callable(recheck):  # before EACH handler: a withdrawal during an earlier one stops the rest
+                if callable(recheck):  # before EACH handler: a cancel during an earlier one still counts
                     try:
-                        withdrawn = recheck()
-                    except Exception as exc:
-                        withdrawn = f"the consent check failed: {type(exc).__name__}"
-                    if withdrawn:
+                        cancelled, stop = recheck(text), False
+                    except Exception as exc:  # fail closed: nothing more of this request applies
+                        cancelled, stop = f"the cancel check failed: {type(exc).__name__}", True
+                    if cancelled:
+                        # A cancelled /model stops the rest too: they were checked against its route.
+                        stop = stop or text.startswith("/model")
+                        skipped = commands[i:] if stop else [text]
                         await self._send_model_switch_followup(source, (
-                            f"⏸ Not applied: {', '.join(c.split()[0] for c in commands[i:])} ({withdrawn})"))
-                        return
+                            f"⏸ Not applied: {', '.join(c.split()[0] for c in skipped)} ({cancelled})"))
+                        if stop:
+                            return
+                        continue
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
                 before = self._session_model_overrides.get(session_key)
                 handler = (self._handle_model_command if text.startswith("/model")
