@@ -1,8 +1,8 @@
 """kanban_headroom probe adapters forward scorer v2 inputs (t_f8a3b6c3; Prism fd116a11e14a on hermes-agent#2104).
 
 ``sample_fields()`` + ``sample_from_detail()`` build the Sample the dispatcher's in-process path scores. They must
-carry d_threads, runnable_ewma, procs_running and psi_cpu_some60, or a v2 scorer gates on uncorrected load and
-never applies the PSI avg60 closure.
+carry d_threads, runnable_ewma, procs_running and psi_cpu_some60, or a v2 scorer gates on uncorrected load (PSI avg60
+is carried for reporting; since hermes-home t_0b67f5cd it closes nothing).
 """
 
 from __future__ import annotations
@@ -36,13 +36,15 @@ def test_probe_without_the_fields_is_unmeasured_not_zero():
     assert s.occupancy == (30.0, "load")
 
 
-def test_v2_scorer_closes_on_psi_avg60_from_the_probe():
+def test_v2_scorer_carries_psi_avg60_but_never_closes_on_it():
+    """hermes-home t_0b67f5cd (#16814, re-vendored t_40afccc6): PSI cpu is reported, never a refusal."""
     spec = placement.HostSpec(name="h", cores=16, threads=32, mem_total_gb=121, mem_reserve_gb=0, cores_reserve=0,
                               ceilings={"kanban": 4}, aliases=(), scorer="v2", mt_yield=1.3)
     fp = placement.Footprint(ram_gb=3, threads=2)
     hot = kh.sample_from_detail(_detail(procs_running=5, psi_cpu_some60=30.0))
+    assert hot.psi_cpu_some60 == 30.0
     h = placement.headroom(spec, hot, fp, consumer="kanban", closed_when={"psi_cpu_some10": 40.0})
-    assert not h.eligible and h.reason == "closed:psi_cpu_some60 30 >= 25"
+    assert h.eligible and "psi" not in h.reason
     ok = kh.sample_from_detail(_detail(procs_running=5, d_threads=25))
     h = placement.headroom(spec, ok, fp, consumer="kanban", closed_when={"psi_cpu_some10": 40.0})
     assert h.eligible and h.occupancy == 4.0      # procs_running - 1, not the raw load 30
