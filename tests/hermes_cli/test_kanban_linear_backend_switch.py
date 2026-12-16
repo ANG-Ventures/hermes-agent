@@ -543,3 +543,86 @@ def test_spawn_now_hold_is_reported_not_run_another_way(tmp_path, monkeypatch, f
     assert out["ok"] is False and out["paused"] == lo.REFUSE_PENDING and spawned == [], out
     assert out["error"].startswith("SpawnNowLinearHeld"), out
     assert issubclass(kbd.SpawnNowLinearHeld, kbd.SpawnNowPaused)     # the launcher's no-fallback class
+
+
+# --- Prism round 3 (1bdcf087) ----------------------------------------------------------------------------------------
+
+def test_a_repair_needed_board_is_not_reported_by_a_verb_on_another_board(tmp_path, monkeypatch, fake,
+                                                                          all_assignees_spawnable):
+    home = _home(tmp_path, monkeypatch, "repair-other", linear=True, board="work")
+    tid = _created(cli("create", "on work", "--assignee", "lane-a", board="work"))
+    with kb.connect_closing(board="work") as conn:                     # the legacy OUT schema: work needs repair
+        conn.execute("DROP TABLE kanban_linear_out_meta")
+        conn.commit()
+    other = cli("create", "local only", "--assignee", "lane-a", "--json")       # the unset default board
+    assert other["exit"] == 0 and "linear" not in json.loads(other["stdout"]), other
+    assert "linear:" not in other["stderr"], other
+    edit = cli("edit", tid, "--title", "edited", board="work")                # the repair board itself still says so
+    assert edit["exit"] == 0 and edit["stdout"].splitlines()[-1] == f"linear: pending ({lo.REFUSE_REPAIR})", edit
+    assert home.is_dir()
+
+
+def test_a_numeric_board_key_does_not_break_writes(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    home = _home(tmp_path, monkeypatch, "numeric", linear=True)
+    cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    cfg["kanban"]["backend"]["boards"][123] = "linear"
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    step = cli("create", "card", "--assignee", "lane-a")
+    assert step["exit"] == 0 and "linear:" not in step["stdout"], step
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, _created(step)) == lo.CONFIRMED and kb.linear_backend_boards() == ["default"]
+
+
+def test_a_managed_overlay_backend_gates_claim_and_hard_delete(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    home = _home(tmp_path, monkeypatch, "managed", linear=True, enrol=False)
+    managed = tmp_path / "managed-scope"
+    managed.mkdir()
+    (managed / "config.yaml").write_text((home / "config.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")         # the owner YAML says nothing
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    with kb.connect_closing() as conn:
+        lo.enroll(conn, NS)
+    tid = _created(cli("create", "kept", "--assignee", "lane-a"))
+    assert sorted(fake.store) and cli("archive", tid)["exit"] == 0
+    step = cli("archive", "--rm", tid)
+    assert step["exit"] == 1 and "never hard-deleted" in step["stderr"], step
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, tid) is not None
+
+
+def test_a_board_imported_as_a_copy_does_not_reuse_the_source_enrollment(tmp_path, monkeypatch, fake,
+                                                                         all_assignees_spawnable):
+    import shutil
+
+    home = _home(tmp_path, monkeypatch, "clone", linear=True)
+    tid = _created(cli("create", "source card", "--assignee", "lane-a"))
+    kb.create_board("copy")
+    with kb.connect_closing() as conn, kb.connect_closing(board="copy") as dst:
+        src_path, dst_path = lo.board_path(conn), lo.board_path(dst)
+    shutil.copyfile(src_path, dst_path)                                 # what export + import as a new board does
+    cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+    cfg["kanban"]["backend"]["boards"]["copy"] = "linear"
+    cfg["kanban"]["linear"]["boards"]["copy"] = LINEAR_CFG              # the source's destination and namespace
+    (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    kb._INITIALIZED_PATHS.clear()
+    sends = len(fake.sends)
+    edit = cli("edit", tid, "--title", "clone title", board="copy")
+    assert edit["exit"] == 0 and edit["stdout"].splitlines()[-1] == f"linear: pending ({lo.REFUSE_REPAIR})", edit
+    assert len(fake.sends) == sends                                     # nothing sent under the source's issue ids
+    assert cli("archive", tid, board="copy")["exit"] == 0
+    assert cli("archive", "--rm", tid, board="copy")["exit"] == 1
+
+
+def test_a_fenced_caller_claim_does_no_pre_claim_flush(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from agent.delegation_context import delegated_child_context
+
+    _home(tmp_path, monkeypatch, "fence", linear=True)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="pending", assignee="lane-a")   # behind the verbs: never flushed
+    sends = len(fake.sends)
+    with delegated_child_context():
+        with kb.connect_closing() as conn, pytest.raises(PermissionError):
+            kb.gated_claim(conn, tid, kb.claim_task)
+    assert len(fake.sends) == sends
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, tid) == lo.PENDING and kb.get_task(conn, tid).status == "ready"

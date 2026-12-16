@@ -65,9 +65,10 @@ _SCHEMA = (
     # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_text ("
     " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT, sent_hash TEXT, PRIMARY KEY (card, field))",
-    # The capture enrollment these tables belong to; unenrol archives them with it (linear_gate checks it).
+    # The capture enrollment and the board these tables belong to; unenrol archives them with it, and linear_gate
+    # refuses them on any other board (a board exported and imported as a new one carries them along).
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
-    " enrollment_id TEXT NOT NULL)",
+    " enrollment_id TEXT NOT NULL, board TEXT NOT NULL DEFAULT '')",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta")
@@ -161,8 +162,8 @@ def enroll(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
                 conn.execute(sql)
         enr = cap.enroll(conn, namespace)
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
-            conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id) VALUES (1, ?)",
-                         (enr.enrollment_id,))
+            conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
+                         "VALUES (1, ?, ?)", (enr.enrollment_id, _board_of(conn) or ""))
         return enr
 
 
@@ -467,9 +468,10 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         return None
     if owner is None:   # not enrolled under this namespace, or enrolled without the OUT tables: as an unset board
         return None
-    if owner != enr.enrollment_id:   # fail closed and say so: never run such a board as if it were unset
+    if owner != enr.enrollment_id or conn.execute("SELECT board FROM kanban_linear_out_meta").fetchone()[0] != board:
+        # fail closed and say so: never run such a board (another enrollment's, or another board's copy) as unset
         raise LinearOutRefused(REFUSE_REPAIR, f"refused ({REFUSE_REPAIR}): {board} is enrolled for Linear but its outbound state "
-                               "belongs to no live enrollment; it needs repair (unenrol, then enroll)")
+                               "belongs to no live enrollment of this board; it needs repair (unenrol, then enroll)")
     try:
         if build is None:
             from hermes_cli.kanban_linear_transport import build
@@ -483,6 +485,7 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
     """Flush ``cards`` on a connection of its own, for ``gate``'s enrollment only, for at most
     :data:`FLUSH_BUDGET_SECONDS` in total. Returns
     ``(status, reason)`` for every card not confirmed (``(PENDING, "timeout")`` when the budget ran out)."""
+    import contextvars
     import threading
     from pathlib import Path
     from hermes_cli import kanban_db_connect as kbc
@@ -504,7 +507,8 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
         finally:
             conn.close()
 
-    worker = threading.Thread(target=run, name="kanban-linear-flush", daemon=True)
+    ctx = contextvars.copy_context()   # the caller's delegated-child fence follows the flush onto its thread
+    worker = threading.Thread(target=ctx.run, args=(run,), name="kanban-linear-flush", daemon=True)
     worker.start()
     worker.join(FLUSH_BUDGET_SECONDS)
     return [(PENDING, "timeout")] if worker.is_alive() else found
@@ -519,6 +523,8 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     if gate is None:
         return claim(conn, task_id, **kw)
     if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
+        from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
+        _assert_not_delegated_child_mutation(board_path(conn))   # a fenced caller's claim fails: no pre-claim I/O
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         _flush_bounded(board_path(conn), gate, cards)
     task = claim(conn, task_id, linear_out=gate, **kw)
@@ -544,24 +550,19 @@ def verb_marks() -> list[VerbMark]:
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
     marks: dict[str, VerbMark] = {}
-    try:
-        boards = kb._board_home_config_raw(kb.kanban_home() / "config.yaml")["kanban"]["backend"]["boards"]
-    except Exception:
-        return []
-    for slug in sorted(b for b, v in boards.items() if v == "linear"):
+    for slug in kb.linear_backend_boards():
         try:
             if not kb.board_exists(slug):
                 continue
             with contextlib.closing(kbc.connect(board=slug)) as conn:
                 path = board_path(conn)
                 try:
-                    gate = linear_gate(conn)
+                    gate, error = linear_gate(conn), ""
                 except LinearOutRefused as exc:
-                    marks.setdefault(path, VerbMark(path, None, 0, exc.code))
-                    continue
-                if gate is not None:
+                    gate, error = None, exc.code
+                if gate is not None or error:   # a repair mark keeps its revision: reported only if the verb wrote there
                     rev = conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]
-                    marks.setdefault(path, VerbMark(path, gate, int(rev)))
+                    marks.setdefault(path, VerbMark(path, gate, int(rev), error))
         except Exception:
             continue    # the verb's own error is the one shown
     return list(marks.values())
@@ -577,15 +578,15 @@ def after_verb(marks: list[VerbMark], returned: Any = ()) -> Optional[dict]:
     from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
     found: list[tuple[str, str]] = []
     for mark in marks:
-        if mark.gate is None:
-            found.append((PENDING, mark.error))
-            continue
         try:
             with contextlib.closing(kbc.connect(Path(mark.path))) as conn:
                 cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
                 cards |= {r[0] for t in returned if t for r in conn.execute("SELECT id FROM tasks WHERE id = ?", (t,))}
         except Exception as exc:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
+            continue
+        if mark.gate is None:   # needs repair: pending, but only for a verb that wrote or returned a card there
+            found += [(PENDING, mark.error)] if cards else []
             continue
         found += _flush_bounded(mark.path, mark.gate, cards)
     if not found:

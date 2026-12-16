@@ -11058,14 +11058,22 @@ def _snapshot_claimed_card_pin(task: Optional[Task]) -> Optional[Task]:
     return task
 
 
-def linear_backend_configured() -> bool:
-    """Cheap pre-check, no import and no DB read: the board owner's config writes some board as ``linear``. Only then
-    does a claim or verb load ``kanban_linear_out``, whose ``linear_gate`` decides from the opened board file."""
+def linear_backend_boards() -> list[str]:
+    """Slugs the board owner's EFFECTIVE config (managed overlay applied, as ``kanban_backend_setting`` reads it) writes
+    as ``linear``; string keys only (a YAML int key is no board slug). No DB read; never raises."""
     try:
-        boards = _board_home_config_raw(kanban_home() / "config.yaml")["kanban"]["backend"]["boards"]
-        return any(v == "linear" for v in boards.values())
+        cfg = _board_home_config_raw(kanban_home() / "config.yaml")
+        from hermes_cli import managed_scope
+        boards = managed_scope.apply_managed_overlay(cfg if isinstance(cfg, dict) else {})["kanban"]["backend"]["boards"]
+        return sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear")
     except Exception:
-        return False
+        return []
+
+
+def linear_backend_configured() -> bool:
+    """Cheap pre-check, no DB read: some board is written ``linear`` (:func:`linear_backend_boards`). Only then does a
+    claim or verb load ``kanban_linear_out``, whose ``linear_gate`` decides from the opened board file."""
+    return bool(linear_backend_boards())
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Optional[Task]], **kw) -> Optional[Task]:
