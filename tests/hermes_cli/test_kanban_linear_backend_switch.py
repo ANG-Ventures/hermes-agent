@@ -41,6 +41,7 @@ class FakeLinear:
         self.faults: list[str] = []
         self.read_faults: list[str] = []
         self.release = threading.Event()
+        self.down = False                                             # every read raises while set
 
     def send(self, rev: lo.Revision):
         self.sends.append(rev)
@@ -55,24 +56,29 @@ class FakeLinear:
             raise ConnectionError("synthetic lost reply")
 
     def read(self, kind: str, remote_id: str):
-        if (self.read_faults.pop(0) if self.read_faults else "ok") == "fail":
+        if (self.read_faults.pop(0) if self.read_faults else "ok") == "fail" or self.down:
             raise OSError("synthetic read outage")
         return self.store.get(remote_id)
 
 
-def _home(tmp_path: Path, monkeypatch, name: str, *, linear: bool, enrol: bool = True, cfg: dict | None = None):
+def _home(tmp_path: Path, monkeypatch, name: str, *, linear: bool, enrol: bool = True, cfg: dict | None = None,
+          board: str = "default"):
     root = tmp_path / name
     home = root / ".hermes"
     home.mkdir(parents=True)
-    section = {"backend": {"boards": {"default": "linear"}}, "linear": {"boards": {"default": cfg or LINEAR_CFG}}}
+    section = {"backend": {"boards": {board: "linear"}}, "linear": {"boards": {board: cfg or LINEAR_CFG}}}
     if linear:
         (home / "config.yaml").write_text(yaml.safe_dump({"kanban": section}), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
     monkeypatch.setattr(Path, "home", lambda: root)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
+    if board != "default":
+        kb.create_board(board)
     if linear and enrol:
-        with kb.connect_closing() as conn:
+        with kb.connect_closing(board=board) as conn:
             lo.enroll(conn, NS)
     return home
 
@@ -87,13 +93,13 @@ def fake(monkeypatch):
     transport.release.set()
 
 
-def cli(*argv: str) -> dict:
+def cli(*argv: str, board: str = "default") -> dict:
     wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
     parser = kc.build_parser(wrap.add_subparsers(dest="_top"))
     out, err = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
-            rc = kc.kanban_command(parser.parse_args(["--board", "default", *argv]))
+            rc = kc.kanban_command(parser.parse_args(["--board", board, *argv]))
         except SystemExit as exc:
             rc = exc.code if isinstance(exc.code, int) else 2
     return {"exit": rc, "stdout": out.getvalue(), "stderr": err.getvalue()}
@@ -180,11 +186,12 @@ def test_differential_unset_vs_linear_with_a_perfect_transport(tmp_path, monkeyp
 
 # --- fault cases: the verb's exit code is unchanged, the card is not claimable ---------------------------------------
 
-def _assert_held(tid: str, step: dict, expect: str, reason: str) -> None:
+def _assert_held(fake: FakeLinear, tid: str, step: dict, expect: str, reason: str) -> None:
     assert step["exit"] == 0, step
     assert step["stdout"].rstrip("\n").splitlines()[-1] == expect, step
+    fake.down = True                                                  # still unreachable at claim time
     claim = cli("claim", tid)
-    assert claim["exit"] == 1, claim
+    assert claim["exit"] == 1 and reason in claim["stderr"], claim
     assert _claim_rejections(tid)[-1] == reason
 
 
@@ -193,7 +200,7 @@ def test_lost_reply_leaves_the_card_pending(tmp_path, monkeypatch, fake, all_ass
     fake.faults, fake.read_faults = ["lost_reply"], ["ok", "fail"]   # written, reply lost, readback outage
     step = cli("create", "lost reply", "--assignee", "lane-a")
     tid = _created(step)
-    _assert_held(tid, step, f"linear: pending ({tid}: read_failed)", lo.REFUSE_PENDING)
+    _assert_held(fake, tid, step, f"linear: pending ({tid}: read_failed)", lo.REFUSE_PENDING)
 
 
 def test_timeout_is_bounded_and_leaves_the_card_pending(tmp_path, monkeypatch, fake, all_assignees_spawnable):
@@ -202,7 +209,7 @@ def test_timeout_is_bounded_and_leaves_the_card_pending(tmp_path, monkeypatch, f
     fake.faults = ["hang"]
     step = cli("create", "timeout", "--assignee", "lane-a")
     tid = _created(step)
-    _assert_held(tid, step, "linear: pending (timeout)", lo.REFUSE_PENDING)
+    _assert_held(fake, tid, step, "linear: pending (timeout)", lo.REFUSE_PENDING)
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, tid).title == "timeout"             # the local change stands
     fake.release.set()
@@ -214,7 +221,7 @@ def test_person_edit_before_send_is_held(tmp_path, monkeypatch, fake, all_assign
     (rid, remote), = fake.store.items()
     remote["state"]["title"] = "a person's title"                     # edited in Linear by a person
     step = cli("edit", tid, "--title", "agent title two")
-    _assert_held(tid, step, f"linear: conflict ({tid}: person_edit)", lo.REFUSE_CONFLICT)
+    _assert_held(fake, tid, step, f"linear: conflict ({tid}: person_edit)", lo.REFUSE_CONFLICT)
     assert fake.store[rid]["state"]["title"] == "a person's title"   # nothing sent over it
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, tid).title == "agent title two"
@@ -225,15 +232,7 @@ def test_mismatch_after_send_is_held(tmp_path, monkeypatch, fake, all_assignees_
     fake.faults = ["rewrite"]
     step = cli("create", "agent text", "--assignee", "lane-a")
     tid = _created(step)
-    _assert_held(tid, step, f"linear: conflict ({tid}: readback_mismatch)", lo.REFUSE_CONFLICT)
-
-
-def test_json_output_keeps_its_shape(tmp_path, monkeypatch, fake, all_assignees_spawnable):
-    _home(tmp_path, monkeypatch, "json", linear=True)
-    fake.read_faults = ["fail"]
-    step = cli("create", "json", "--assignee", "lane-a", "--json")
-    payload = json.loads(step["stdout"])                              # stdout is still one JSON document
-    assert step["stderr"].splitlines()[-1] == f"linear: pending ({payload['id']}: read_failed)"
+    _assert_held(fake, tid, step, f"linear: conflict ({tid}: readback_mismatch)", lo.REFUSE_CONFLICT)
 
 
 def test_parent_pending_blocks_the_child_claim(tmp_path, monkeypatch, fake, all_assignees_spawnable):
@@ -244,8 +243,75 @@ def test_parent_pending_blocks_the_child_claim(tmp_path, monkeypatch, fake, all_
     with kb.connect_closing() as conn:                                # a parent change nobody flushed
         kb.edit_task(conn, parent, title="edited behind the verbs")
         assert lo.card_state(conn, child) == lo.CONFIRMED
+    fake.down = True
     assert cli("claim", child)["exit"] == 1
     assert _claim_rejections(child)[-1] == lo.REFUSE_PARENT_PENDING
+
+
+# --- PROPERTY 3c: the receipt is a field of the JSON object (CLI --json and tool results) ----------------------------
+
+def test_json_output_carries_the_receipt_as_a_field(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "json", linear=True)
+    fake.down = True
+    step = cli("create", "json", "--assignee", "lane-a", "--json")
+    payload = json.loads(step["stdout"])                              # stdout is still one JSON document
+    assert payload["linear"] == {"status": "pending", "reason": f"{payload['id']}: read_failed"}
+    assert "linear:" not in step["stderr"]
+
+
+def test_tool_result_carries_the_receipt_as_a_field(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401  (registers the kanban tools)
+
+    _home(tmp_path, monkeypatch, "tool", linear=True)
+    tid = _created(cli("create", "tool card", "--assignee", "lane-a"))
+    fake.down = True
+    out = json.loads(registry.dispatch("kanban_comment", {"task_id": tid, "body": "tool note", "board": "default"}))
+    assert out["ok"] is True and out["linear"] == {"status": "pending", "reason": f"{tid}: read_failed"}, out
+
+
+# --- PROPERTY 3b: the cards to flush come from capture, not from argument names --------------------------------------
+
+def test_parent_routed_tool_create_is_flushed(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401
+
+    _home(tmp_path, monkeypatch, "routed", linear=True)
+    parent = _created(cli("create", "routed parent", "--assignee", "lane-a"))
+    sends = len(fake.sends)
+    out = json.loads(registry.dispatch("kanban_create", {"title": "routed child", "assignee": "lane-a",
+                                                         "parents": [parent], "unhomed": True}))
+    assert out.get("ok"), out
+    assert "linear" not in out and len(fake.sends) > sends            # the child was sent and confirmed
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, out["task_id"]) == lo.CONFIRMED
+
+
+def test_idempotent_create_retry_flushes_the_existing_card(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "idem", linear=True)
+    argv = ("create", "retry-me", "--assignee", "lane-a", "--idempotency-key", "synthetic-demo")
+    fake.down = True
+    first = cli(*argv)
+    tid = _created(first)
+    assert first["stdout"].splitlines()[-1] == f"linear: pending ({tid}: read_failed)"
+    fake.down = False                                                 # the transport recovered
+    again = cli(*argv)
+    assert _created(again) == tid and "linear:" not in again["stdout"], again
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, tid) == lo.CONFIRMED
+
+
+# --- PROPERTY 3a: decided from the opened board (aliases followed), not from the selector string ---------------------
+
+def test_retired_alias_cannot_hard_delete_on_the_linear_board(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "alias", linear=True, board="fresh")
+    kb.board_aliases_path().write_text(json.dumps({"retired": "fresh"}), encoding="utf-8")
+    tid = _created(cli("create", "kept", "--assignee", "lane-a", board="fresh"))
+    assert cli("archive", tid, board="retired")["exit"] == 0
+    step = cli("archive", "--rm", tid, board="retired")
+    assert step["exit"] == 1 and "never hard-deleted" in step["stderr"], step
+    with kb.connect_closing(board="fresh") as conn:
+        assert kb.get_task(conn, tid) is not None
 
 
 # --- B4: no hard delete on a linear board ----------------------------------------------------------------------------
@@ -279,7 +345,7 @@ def test_linear_gate_decides(tmp_path, monkeypatch, case):
         (home / "config.yaml").write_text(yaml.safe_dump({"kanban": {"backend": {"boards": {"default": "linear"}}}}),
                                           encoding="utf-8")
     with kb.connect_closing() as conn:
-        gate = lo.linear_gate(conn, "default", build=lambda enrollment: transport)
+        gate = lo.linear_gate(conn, build=lambda enrollment: transport)
         tid = kb.create_task(conn, title="t", assignee="lane-a")
         claimed = kb.claim_task(conn, tid, linear_out=gate)
     if case == "linear":
@@ -296,10 +362,76 @@ def test_linear_gate_without_a_transport_module_stays_pending(tmp_path, monkeypa
     assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == f"linear: pending ({tid}: read_failed)"
 
 
-# --- B2: the dispatcher's claim takes the gate ----------------------------------------------------------------------
+# --- PROPERTY 2: outbound state belongs to one enrollment ------------------------------------------------------------
 
-def test_dispatcher_does_not_claim_a_pending_card(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+def test_old_confirmations_do_not_mask_a_new_enrollment(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_rebuild as rb
+
+    _home(tmp_path, monkeypatch, "reenrol", linear=True)
+    tid = _created(cli("create", "first", "--assignee", "lane-a"))
+    for n in range(4):                                                # confirmed generations climb
+        assert cli("edit", tid, "--title", f"first {n}")["exit"] == 0
+    with kb.connect_closing() as conn:
+        rb.unenrol(conn, named=[tid])
+        assert lo.linear_gate(conn) is None                            # unenrolled: no gate
+        lo.enroll(conn, NS)
+    fake.down = True
+    step = cli("edit", tid, "--title", "after re-enrol")
+    assert step["stdout"].splitlines()[-1].startswith("linear: pending ("), step
+    assert cli("claim", tid)["exit"] == 1 and _claim_rejections(tid)[-1] == lo.REFUSE_PENDING
+    fake.down = False
+    assert cli("edit", tid, "--title", "after re-enrol 2")["exit"] == 0
+    assert [r.payload["state"]["title"] for r in fake.sends][-1] == "after re-enrol 2"
+
+
+def test_stale_outbound_tables_refuse_the_gate(tmp_path, monkeypatch, fake):
+    _home(tmp_path, monkeypatch, "stale", linear=True)
+    with kb.connect_closing() as conn:
+        assert lo.linear_gate(conn) is not None
+        conn.execute("UPDATE kanban_linear_out_meta SET enrollment_id = 'an-older-enrollment'")
+        conn.commit()
+        assert lo.linear_gate(conn) is None
+
+
+def test_conflicts_of_a_previous_enrollment_do_not_hold_unenrol(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_rebuild as rb
+
+    _home(tmp_path, monkeypatch, "oldconflict", linear=True)
+    fake.faults = ["rewrite"]
+    tid = _created(cli("create", "conflicted", "--assignee", "lane-a"))
+    from hermes_cli import kanban_db_capture as cap
+
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, tid) == lo.CONFLICT
+        rb.unenrol(conn, named=[tid])
+        enr = lo.enroll(conn, NS)
+        assert lo.card_state(conn, tid) == lo.PENDING                 # a fresh snapshot, no conflict carried over
+        _rev, items = cap.read_batch(conn, namespace=NS, enrollment_id=enr.enrollment_id, limit=100000)
+        cap.ack(conn, items, namespace=NS, enrollment_id=enr.enrollment_id)
+        rb.unenrol(conn)                                                # nothing held: the old conflict went with it
+
+
+# --- PROPERTY 1: one claim door on every path ------------------------------------------------------------------------
+
+def test_operator_review_claim_goes_through_the_door(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "review", linear=True)
+    tid = _created(cli("create", "to review", "--assignee", "lane-a"))
+    with kb.connect_closing() as conn:                                 # in review, behind the verbs: never flushed
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
+        conn.commit()
+    monkeypatch.setattr(kc, "_operator_review_session_ref", lambda: "synthetic-session")
+    fake.down = True
+    step = cli("claim", tid, "--review")
+    assert step["exit"] == 1 and lo.REFUSE_PENDING in step["stderr"], step
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == "review"
+    fake.down = False                                                  # reachable: the door flushes, then claims
+    assert cli("claim", tid, "--review")["exit"] == 0
+
+
+def test_dispatcher_does_not_claim_a_card_it_cannot_confirm(tmp_path, monkeypatch, fake, all_assignees_spawnable):
     _home(tmp_path, monkeypatch, "dispatch", linear=True)
+    fake.down = True
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="pending", assignee="lane-a")   # created behind the verbs: never flushed
         spawned = []
@@ -309,20 +441,36 @@ def test_dispatcher_does_not_claim_a_pending_card(tmp_path, monkeypatch, fake, a
     assert lo.REFUSE_PENDING in _claim_rejections(tid)
 
 
-# --- B3 on the worker tools ------------------------------------------------------------------------------------------
+def test_dispatcher_confirms_its_own_wake_and_default_assignment(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    import time as _time
 
-def test_worker_tool_appends_the_line(tmp_path, monkeypatch, fake, all_assignees_spawnable):
-    from tools import kanban_tools as kt
+    _home(tmp_path, monkeypatch, "wake", linear=True)
+    woken = _created(cli("create", "timed", "--assignee", "lane-a"))
+    assert cli("block", woken, "synthetic wait", "--kind", "deferred", "--until", "+1h")["exit"] == 0
+    with kb.connect_closing() as conn:
+        unassigned = kb.create_task(conn, title="no assignee", assignee=None)
+        assert lo.flush(conn, unassigned, fake).status == lo.CONFIRMED
+        assert {lo.card_state(conn, t) for t in (woken, unassigned)} == {lo.CONFIRMED}
+    real = _time.time
+    monkeypatch.setattr(_time, "time", lambda: real() + 2 * 3600)    # past the wake deadline
+    spawned = []
+    with kb.connect_closing() as conn:
+        kb.dispatch_once(conn, spawn_fn=lambda task, ws, board=None: spawned.append(task.id) or None,
+                         board="default", default_assignee="lane-a")
+    assert sorted(spawned) == sorted([woken, unassigned]), (_claim_rejections(woken), _claim_rejections(unassigned))
 
-    _home(tmp_path, monkeypatch, "tool", linear=True)
-    tid = _created(cli("create", "tool card", "--assignee", "lane-a"))
-    fake.read_faults = ["fail"]
 
-    def handler(args, **kw):
-        with kb.connect_closing() as conn:
-            kb.add_comment(conn, args["task_id"], "lane-a", "tool note")
-        return json.dumps({"ok": True})
+def test_spawn_now_hold_is_reported_not_run_another_way(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    from tools import async_delegation_kanban as akb
+    from hermes_cli import kanban_db_dispatch as kbd
 
-    out = kt._with_linear(handler)({"task_id": tid, "board": "default"})
-    first, line = out.split("\n")
-    assert json.loads(first) == {"ok": True} and line.startswith("linear: pending (")
+    _home(tmp_path, monkeypatch, "spawnnow", linear=True, board="delegations")
+    monkeypatch.setattr(akb._store, "set_kanban_block", lambda *a, **k: True)
+    spawned = []
+    fake.down = True
+    out = akb.launch_unit(delegation_id="d-synthetic", attempt_id="a-synthetic", profile_home=tmp_path / "ph",
+                          profile="lane-a", goal="synthetic goal", cwd=str(tmp_path), session_id=None,
+                          spawn_fn=lambda *a, **k: spawned.append(a) or None)
+    assert out["ok"] is False and out["paused"] == lo.REFUSE_PENDING and spawned == [], out
+    assert out["error"].startswith("SpawnNowLinearHeld"), out
+    assert issubclass(kbd.SpawnNowLinearHeld, kbd.SpawnNowPaused)     # the launcher's no-fallback class

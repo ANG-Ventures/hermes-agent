@@ -11058,7 +11058,6 @@ def _snapshot_claimed_card_pin(task: Optional[Task]) -> Optional[Task]:
     return task
 
 
-@_home_session_guarded("claim")
 def linear_backend_configured() -> bool:
     """Cheap pre-check, no import and no DB read: the board owner's config writes some board as ``linear``. Only then
     does a claim or verb load ``kanban_linear_out``, whose ``linear_gate`` decides from the opened board file."""
@@ -11079,6 +11078,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Opt
     return door(conn, task_id, claim, **kw)
 
 
+@_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, linear_out=None,

@@ -59,6 +59,8 @@ def conflict(path: Path, card: str) -> None:
     with raw(path) as r:
         for sql in lo._SCHEMA:
             r.execute(sql)
+        r.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id) "
+                  "SELECT 1, enrollment_id FROM kanban_capture_meta")
         r.execute("INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
                   "VALUES ('card', ?, 1, 'synthetic')", (card,))
 
@@ -202,10 +204,14 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     archived = done[0]
     after = dump(path)
     assert polls == [1, 2] and cap.enrollment(conn) is None
-    for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained"), archived):
-        assert after[new] == before[table]                                # nothing deleted: archived as is
-    assert {k: v for k, v in after.items() if k != "<schema>" and not k.startswith("kanban_capture")} == \
-        {k: v for k, v in before.items() if k != "<schema>" and not k.startswith("kanban_capture")}
+    from hermes_cli.kanban_linear_out import OUT_TABLES
+    out = [t for t in OUT_TABLES if t in before]                          # the OUT tables go with their enrollment
+    assert out and len(archived) == 3 + len(out)
+    for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained", *out), archived):
+        assert after[new] == before[table] and table not in after         # nothing deleted: archived as is
+    mine = ("<schema>", "kanban_capture", "kanban_linear_out")
+    assert {k: v for k, v in after.items() if not k.startswith(mine)} == \
+        {k: v for k, v in before.items() if not k.startswith(mine)}
     conn.close()
 
     # differential: the public lifecycle oracle on an unenrolled board vs a never-enrolled board
