@@ -483,7 +483,11 @@ def kanban_command(args: argparse.Namespace) -> int:
             with kb.operator_flag_gate_scope(
                 _lifecycle_target_ids(args), action, flags=gated_flags,
             ), actor_scope, event_actor_scope:
-                return int(handler(args) or 0)
+                rc = int(handler(args) or 0)
+                # An old home acting with --operator: where the card is now (t_5b6e3fc2).
+                for line in kb.home_pointers():
+                    print(f"note: {line}")
+                return rc
         except kbc.sqlite3.Error as exc:
             return _err(f"kanban: could not read database: {exc}" if read_only else f"kanban: database error: {exc}")
         except (ValueError, RuntimeError, PermissionError) as exc:
@@ -3950,9 +3954,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             print(f"{args.task_id}: skills: {', '.join(skills) or '(none)'}")
         if do_session:
             sid = None if new_session.strip().lower() in ("", "none") else new_session.strip()
-            if not kb.set_task_session(conn, args.task_id, sid):
+            # A home change moves the chat subscription with it (t_5b6e3fc2):
+            # a home with a routable chat goes through rehome_apply.
+            row, target = _routable_home(sid)
+            if target is not None:
+                if not rehome_apply(conn, args.task_id, sid, row, target):
+                    return _err(f"cannot restamp {args.task_id} (unknown id)")
+            elif not kb.set_task_session(conn, args.task_id, sid):
                 return _err(f"cannot restamp {args.task_id} (unknown id)")
-            print(f"Home session of {args.task_id}: {sid or 'unstamped'}")
+            print(f"Home session of {args.task_id}: {sid or 'unstamped'}"
+                  + (f" (subscription moved to {target.platform}:{target.chat_id})"
+                     if target is not None else ""))
         if do_model:
             # --clear-model writes NULL; --model X writes X literally. The
             # None sentinel ("--model omitted") never reaches here.
@@ -4923,10 +4935,32 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
-def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target) -> bool:
-    """Stamp ``sid`` as the card's home and subscribe its chat (``target``, a
-    ``HomeTarget``). Shared by ``rehome`` and the gateway's orphan-menu reply
-    (t_6281f908). False = unknown id."""
+def _routable_home(sid: Optional[str]) -> tuple[Optional[dict], Any]:
+    """``(session row, HomeTarget)`` for a home with a chat, else ``(row, None)``.
+    An unreadable state.db or an operator pseudo-home is ``(None, None)``: the
+    restamp then leaves the subscription alone, as before."""
+    if not sid or kb.is_operator_home(sid):
+        return None, None
+    from gateway.kanban_home_route import SessionLookupError, home_from_row, read_session_row
+
+    try:
+        row = read_session_row(sid)
+    except SessionLookupError as exc:
+        print(f"note: home {sid} unreadable ({exc}); subscription not moved", file=sys.stderr)
+        return None, None
+    return row, home_from_row(sid, row).target
+
+
+def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target, *,
+                 send=None) -> bool:
+    """Stamp ``sid`` as the card's home and MOVE its subscription to the home's
+    chat (``target``, a ``HomeTarget``): every chat the card leaves is dropped and
+    gets one pointer line (t_5b6e3fc2). Shared by ``rehome``, ``edit --session``
+    and the gateway's orphan-menu reply (t_6281f908). False = unknown id."""
+    from hermes_cli import kanban_home_move as khm
+
+    before = kbn.list_notify_subs(conn, task_id)
+    prev = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if not kb.set_task_session(conn, task_id, sid):
         return False
     try:
@@ -4959,6 +4993,8 @@ def rehome_apply(conn, task_id: str, sid: str, row: Optional[dict], target) -> b
         notifier_profile=origin.get("profile") or _profile_identity(),
         delivery_mode=carried,
     )
+    khm.finish_move(conn, task_id, prev_session=prev[0] if prev else None, sid=sid,
+                    target=target, row=row, before=before, send=send)
     return True
 
 
