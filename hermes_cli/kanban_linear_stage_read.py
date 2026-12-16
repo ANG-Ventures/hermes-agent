@@ -1,0 +1,227 @@
+"""Linear cold recovery: offline read projection of one staged card for ``show`` (t_03a1a8ec).
+
+OFFLINE. Nothing calls it yet; it is the shared projection a future CLI ``show`` and worker ``kanban_show`` read
+from. :func:`read_stage_show` opens ONE named, existing stage file written by
+:func:`~hermes_cli.kanban_linear_stage.stage_batch`, read-only (SQLite URI ``mode=ro``, path percent-escaped), in
+ONE read transaction, and returns a JSON-compatible dict for one task. It never reads any other file: no operational
+board, no sibling store, no fallback. It has no side effects and is a display projection only, NOT an
+authorization, ownership or freshness check.
+
+The whole stage is verified before any task lookup, so a damaged stage is never reported as a missing task:
+
+* UTF-8 encoding; exactly the three ``linear_stage_*`` tables with the stage module's own DDL and their implicit
+  indexes, nothing else (no extra table, view, trigger or index; an operational ``tasks`` table fails this);
+* one batch row, ``id = 1``, ``schema_version == SCHEMA_VERSION``, well-formed scope equal to ``enrollment``,
+  ``card_count`` / ``edge_count`` equal to the stored rows, at least one card;
+* every card: well-formed ``task_id`` and lowercase issue UUID, unique, ``origin`` native|migrated, ``blocked``,
+  unassigned (NULL, not ``''``), ``execution_permitted = 0``, ``title`` text, ``description`` text or NULL;
+* every edge: both ends staged cards, not a self edge, a known link kind, integer ``revision >= 1``, integer
+  ``present`` 0|1;
+* every value has its declared storage type (``typeof``), and every text decodes as strict UTF-8 (no invalid
+  bytes, no encoded surrogates). Text is returned byte-exact; NULL stays ``None`` and ``''`` stays ``''``.
+
+Errors: :class:`StageInvalidError` (malformed, damaged or mismatched stage), :class:`StageReadError` (its base: the
+file could not be read, e.g. busy), :class:`StageTaskNotFound` (valid stage, no such task; NOT a
+``StageReadError``), ``FileNotFoundError`` (no regular file at ``path``), ``TypeError`` (bad argument types).
+
+Result schema (``"schema": "linear-stage-show/1"``)::
+
+    {"schema": str,
+     "task": {"id": str, "title": str, "body": str | None, "status": "blocked", "assignee": None},
+     "stage": {"issue_id": str, "origin": "native" | "migrated",
+               "enrollment": {"enrollment_id": str, "workspace_id": str, "team_id": str}},
+     "parents": [task id, ...],                  # sorted, unique, active edges only
+     "children": [task id, ...],                 # sorted, unique, active edges only
+     "parent_links": [{"id": str, "kind": str}, ...],   # one per active (id, kind), sorted; removed edges excluded
+     "child_links": [{"id": str, "kind": str}, ...],
+     "unavailable": [field, ...]}                # UNAVAILABLE: operational fields a stage does not hold
+
+Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
+diagnostics, worker context, notifications, approval, home or boomerang state).
+
+Limits: a stage in WAL mode without its ``-shm`` cannot be opened read-only and is reported as a read error; native
+task ids are not re-derived from the issue UUID; edge revision history is not re-verified beyond the stored latest
+row.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import urllib.parse
+from typing import Any, Dict, List, Tuple
+
+from hermes_cli.kanban_db import VALID_LINK_KINDS
+from hermes_cli.kanban_linear_edges import _TASK_ID_RE
+from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
+from hermes_cli.kanban_linear_stage import _DDL, SCHEMA_VERSION, STAGED_STATUS
+
+RESULT_SCHEMA = "linear-stage-show/1"
+UNAVAILABLE = tuple(sorted((
+    "approval", "attachments", "comments", "diagnostics", "events", "home", "latest_review", "notifications",
+    "placement", "runs", "unsatisfied_parents", "worker_context",
+    "task.artifact_pointer", "task.boomerang_wake", "task.completed_at", "task.completion_contract",
+    "task.created_at", "task.created_by", "task.current_run_id", "task.last_failure_error", "task.model_override",
+    "task.priority", "task.provider_override", "task.reasoning_effort", "task.result", "task.started_at",
+    "task.tenant", "task.workspace_kind", "task.workspace_path",
+)))
+
+_EXPECTED_MASTER = frozenset(
+    [("table", ddl.split()[2][len("main."):], ddl.split()[2][len("main."):], ddl.replace("main.", "", 1))
+     for ddl in _DDL]
+    + [("index", "sqlite_autoindex_linear_stage_cards_1", "linear_stage_cards", None),
+       ("index", "sqlite_autoindex_linear_stage_cards_2", "linear_stage_cards", None),
+       ("index", "sqlite_autoindex_linear_stage_edges_1", "linear_stage_edges", None)])
+
+# (column, allowed typeof() results)
+_BATCH_COLS = (("id", "integer"), ("schema_version", "integer"), ("enrollment_id", "text"),
+               ("workspace_id", "text"), ("team_id", "text"), ("card_count", "integer"), ("edge_count", "integer"))
+_CARD_COLS = (("task_id", "text"), ("issue_id", "text"), ("origin", "text"), ("title", "text"),
+              ("description", "text null"), ("status", "text"), ("assignee", "null"),
+              ("execution_permitted", "integer"))
+_EDGE_COLS = (("parent_task_id", "text"), ("child_task_id", "text"), ("kind", "text"), ("revision", "integer"),
+              ("present", "integer"))
+
+
+class StageReadError(RuntimeError):
+    """The stage file could not be read as a stage."""
+
+
+class StageInvalidError(StageReadError):
+    """The stage is malformed, damaged, or does not belong to the given enrollment."""
+
+
+class StageTaskNotFound(LookupError):
+    """The stage is valid and does not hold the requested task."""
+
+
+def _text(value: Any, what: str) -> str:
+    try:
+        return value.decode("utf-8", "strict")   # rejects invalid bytes and encoded surrogates
+    except UnicodeDecodeError as exc:
+        raise StageInvalidError(f"linear stage read: {what} is not strict UTF-8") from exc
+
+
+def _rows(conn: sqlite3.Connection, table: str, cols: Tuple[Tuple[str, str], ...]) -> List[Tuple[Any, ...]]:
+    select = ", ".join(f"typeof({c}), {c}" for c, _ in cols)
+    out = []
+    for raw in conn.execute(f"SELECT {select} FROM main.{table}"):
+        row = []
+        for i, (col, allowed) in enumerate(cols):
+            kind, value = raw[2 * i].decode("ascii"), raw[2 * i + 1]
+            if kind not in allowed.split():
+                raise StageInvalidError(f"linear stage read: {table}.{col} has storage type {kind}")
+            row.append(_text(value, f"{table}.{col}") if kind == "text" else value)
+        out.append(tuple(row))
+    return out
+
+
+def _read(conn: sqlite3.Connection) -> Tuple[list, list, list]:
+    if [r[1] for r in conn.execute("PRAGMA database_list")] != [b"main"]:
+        raise StageReadError("linear stage read: connection sees more than the one stage file")
+    if conn.execute("PRAGMA main.encoding").fetchone()[0] != b"UTF-8":
+        raise StageInvalidError("linear stage read: stage encoding is not UTF-8")
+    if [r[0] for r in conn.execute("PRAGMA main.quick_check")] != [b"ok"]:
+        raise StageInvalidError("linear stage read: stage file fails quick_check")
+    master = set()
+    for row in conn.execute("SELECT type, name, tbl_name, sql FROM main.sqlite_master"):
+        master.add(tuple(None if v is None else _text(v, "schema") for v in row))
+    if master != _EXPECTED_MASTER:
+        raise StageInvalidError("linear stage read: schema is not exactly the expected stage tables")
+    return (_rows(conn, "linear_stage_batch", _BATCH_COLS), _rows(conn, "linear_stage_cards", _CARD_COLS),
+            _rows(conn, "linear_stage_edges", _EDGE_COLS))
+
+
+def _verify(enrollment: Enrollment, batch: list, cards: list, edges: list) -> None:
+    if len(batch) != 1:
+        raise StageInvalidError(f"linear stage read: expected one batch row, found {len(batch)}")
+    bid, version, enr_id, ws_id, team_id, card_count, edge_count = batch[0]
+    if bid != 1 or version != SCHEMA_VERSION:
+        raise StageInvalidError(f"linear stage read: unsupported batch id/schema_version {bid}/{version}")
+    for value in (enr_id, ws_id, team_id):
+        if not _SCOPE_RE.fullmatch(value):
+            raise StageInvalidError("linear stage read: batch scope field is malformed")
+    if (enr_id, ws_id, team_id) != (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id):
+        raise StageInvalidError("linear stage read: stage enrollment does not match the requested enrollment")
+    if card_count != len(cards) or edge_count != len(edges) or not cards:
+        raise StageInvalidError(f"linear stage read: declared counts {card_count}/{edge_count} do not match "
+                                f"stored {len(cards)}/{len(edges)} (or empty)")
+    ids, issues = set(), set()
+    for task_id, issue_id, origin, _title, _desc, status, assignee, execution in cards:
+        if not _TASK_ID_RE.fullmatch(task_id) or not _UUID_RE.fullmatch(issue_id):
+            raise StageInvalidError("linear stage read: card task id or issue id is malformed")
+        if task_id in ids or issue_id in issues:
+            raise StageInvalidError("linear stage read: duplicate card task id or issue id")
+        ids.add(task_id)
+        issues.add(issue_id)
+        if origin not in ("native", "migrated"):
+            raise StageInvalidError(f"linear stage read: card {task_id} has unknown origin")
+        if status != STAGED_STATUS or assignee is not None or execution != 0:
+            raise StageInvalidError(f"linear stage read: card {task_id} is not blocked, unassigned, non-executable")
+    seen = set()
+    for parent, child, kind, revision, present in edges:
+        if parent not in ids or child not in ids:
+            raise StageInvalidError("linear stage read: edge endpoint is not a staged card")
+        if parent == child:
+            raise StageInvalidError("linear stage read: self edge")
+        if kind not in VALID_LINK_KINDS:
+            raise StageInvalidError(f"linear stage read: unknown link kind {kind!r}")
+        if revision < 1 or present not in (0, 1):
+            raise StageInvalidError("linear stage read: edge revision or present flag out of range")
+        if (parent, child, kind) in seen:
+            raise StageInvalidError("linear stage read: duplicate edge")
+        seen.add((parent, child, kind))
+
+
+def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str, Any]:
+    """Return the show projection of ``task_id`` from the stage file at ``path``; see the module docstring."""
+    if not isinstance(enrollment, Enrollment):
+        raise TypeError("linear stage read: enrollment must be an Enrollment")
+    if type(task_id) is not str:
+        raise TypeError("linear stage read: task_id must be a str")
+    fs_path = os.fspath(path)
+    if not isinstance(fs_path, str):
+        raise TypeError("linear stage read: path must be a str or os.PathLike[str]")
+    fs_path = os.path.abspath(fs_path)
+    if not os.path.isfile(fs_path):
+        raise FileNotFoundError(f"linear stage read: no stage file at {fs_path}")
+    uri = "file:" + urllib.parse.quote(fs_path) + "?mode=ro"
+
+    try:
+        conn = sqlite3.connect(uri, uri=True, isolation_level=None)
+    except sqlite3.Error as exc:
+        raise StageReadError(f"linear stage read: could not open stage read-only ({exc})") from exc
+    try:
+        conn.text_factory = bytes
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        try:
+            batch, cards, edges = _read(conn)   # one read snapshot
+        finally:
+            conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        if getattr(exc, "sqlite_errorname", "") in ("SQLITE_NOTADB", "SQLITE_CORRUPT"):
+            raise StageInvalidError(f"linear stage read: not a valid stage file ({exc})") from exc
+        raise StageReadError(f"linear stage read: could not read stage ({exc})") from exc
+    finally:
+        conn.close()
+
+    _verify(enrollment, batch, cards, edges)
+    card = next((c for c in cards if c[0] == task_id), None)
+    if card is None:
+        raise StageTaskNotFound(f"linear stage read: task {task_id!r} is not in this stage")
+    _, issue_id, origin, title, description, status, _assignee, _execution = card
+    active = [(p, c, k) for p, c, k, _rev, present in edges if present == 1]
+    parent_links = sorted((p, k) for p, c, k in active if c == task_id)
+    child_links = sorted((c, k) for p, c, k in active if p == task_id)
+    return {
+        "schema": RESULT_SCHEMA,
+        "task": {"id": task_id, "title": title, "body": description, "status": status, "assignee": None},
+        "stage": {"issue_id": issue_id, "origin": origin,
+                  "enrollment": {"enrollment_id": batch[0][2], "workspace_id": batch[0][3],
+                                 "team_id": batch[0][4]}},
+        "parents": sorted({p for p, _ in parent_links}),
+        "children": sorted({c for c, _ in child_links}),
+        "parent_links": [{"id": p, "kind": k} for p, k in parent_links],
+        "child_links": [{"id": c, "kind": k} for c, k in child_links],
+        "unavailable": list(UNAVAILABLE),
+    }

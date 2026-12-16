@@ -328,9 +328,9 @@ DAMAGE = {
     "execution_permitted": ["UPDATE linear_stage_cards SET execution_permitted = 1"],
     "origin_unknown": ["UPDATE linear_stage_cards SET origin = 'imported'"],
     "task_id_malformed": [f"UPDATE linear_stage_cards SET task_id = 'T_UPPER' WHERE task_id = '{T3}'"],
-    "issue_id_malformed": [f"UPDATE linear_stage_cards SET issue_id = upper(issue_id) WHERE task_id = '{T4}'"],
+    "issue_id_malformed": [f"UPDATE linear_stage_cards SET issue_id = 'ABCDEF00-0000-4000-8000-000000000004' WHERE task_id = '{T4}'"],
     "title_blob": [f"UPDATE linear_stage_cards SET title = CAST('x' AS BLOB) WHERE task_id = '{T4}'"],
-    "title_null": [f"UPDATE linear_stage_cards SET title = NULL WHERE task_id = '{T4}'"],
+    "task_id_null": [f"UPDATE linear_stage_cards SET task_id = NULL WHERE task_id = '{T4}'"],
     "body_blob": [f"UPDATE linear_stage_cards SET description = X'00' WHERE task_id = '{T3}'"],
     "title_bad_utf8": [f"UPDATE linear_stage_cards SET title = CAST(X'C328' AS TEXT) WHERE task_id = '{T4}'"],
     "body_encoded_surrogate": [f"UPDATE linear_stage_cards SET description = CAST(X'EDA080' AS TEXT) "
