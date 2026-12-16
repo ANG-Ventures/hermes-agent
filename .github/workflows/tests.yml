@@ -362,8 +362,12 @@ jobs:
             echo "::error::expected 5 slice-1 commits in the test file, read: '${shas[*]}'"
           else
             git config remote.origin.promisor true
-            git fetch --no-tags --filter=blob:none --depth=2 origin "${shas[@]}" \
-              || echo "::error::fetch of kanban slice-1 commits failed; the frozen differential will fail"
+            # Bounded: this step runs outside the test runner's timeouts, so a stalled fetch
+            # would otherwise hold the slice to the job ceiling. Timeout takes the error path.
+            # On failure drop promisor too, or the test's commit checks lazy-fetch from the same remote.
+            timeout -k 10s 120s git fetch --no-tags --filter=blob:none --depth=2 origin "${shas[@]}" \
+              || { echo "::error::fetch of kanban slice-1 commits failed (rc $?); the frozen differential will fail"
+                   git config --unset remote.origin.promisor || true; }
             # Leave later fetches (the slice verdict's base fetch) unfiltered.
             git config --unset remote.origin.partialclonefilter || true
           fi
