@@ -113,3 +113,43 @@ def test_effort_and_speed_read_the_newest_message_that_names_them():
     assert smt.normalize_effort("high", texts)[0] is None
     assert smt.normalize_speed("fast", texts) == ("fast", None)     # the steer says nothing on speed
     assert smt.normalize_effort("high", ["hi", "high effort please"]) == ("high", None)
+
+
+@pytest.mark.asyncio
+async def test_another_participants_steer_is_not_the_openers_consent(tmp_path, monkeypatch):
+    """Prism b87b98d43064: the queued change runs under the opener's slash access, so only the
+    opener's own steer is consent; a second participant in a shared thread cannot supply it."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("can you look at the router logs?")
+    agent = _agent(rig, "can you look at the router logs?")
+    other = MessageEvent(text="use high effort and priority speed", message_type=MessageType.TEXT,
+                         source=_source("901", user_id="bob"))
+    _gateway_steer(agent, other)
+    for args in ({"effort": "high"}, {"speed": "fast"}):
+        out = await rig.call(action="set", **args)
+        assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+
+
+def test_a_steer_naming_a_replacement_withdraws_the_earlier_choice():
+    """Prism 334545d1d058: "actually, use low effort" / "use sonnet instead" decide over the
+    opening message even though they do not name the earlier choice."""
+    assert smt.normalize_effort("high", ["use high effort", "actually, use low effort"])[0] is None
+    assert smt.normalize_effort("low", ["use high effort", "actually, use low effort"]) == ("low", None)
+    words = smt._model_words("opus")
+    texts = ["switch to opus", "actually use sonnet instead"]
+    said = smt._newest_say(texts, lambda t: smt._mentions_a_model(words, t))
+    assert not smt.user_asked_for(words, said)
+    said = smt._newest_say(["switch to opus", "also check the next step"],
+                           lambda t: smt._mentions_a_model(words, t))
+    assert smt.user_asked_for(words, said)                    # a steer naming no model keeps it
+    assert smt._mentions_a_model(smt._model_words("opus"), "try gpt-5.5")
+
+
+@pytest.mark.asyncio
+async def test_a_model_replacement_steer_refuses_the_older_model(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("switch to opus")
+    agent = _agent(rig, "switch to opus")
+    _gateway_steer(agent, _person("actually, use sonnet"))
+    out = await rig.call(action="set", model="opus")
+    assert "not named in the user's message" in out["error"] and rig.nothing_queued(), out

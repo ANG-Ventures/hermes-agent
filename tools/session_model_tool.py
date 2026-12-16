@@ -117,11 +117,13 @@ _INTERNAL_TURN_KIND = "internal_notification"
 _PERSON_STEERS_ATTR = "_gateway_person_steers"
 
 
-def _turn_user_texts(runner, session_key: str) -> list:
+def _turn_user_texts(runner, session_key: str, user_id: str = "") -> list:
     """Every person's message of the running turn, oldest first: the one that opened it, then each
     one the gateway steered in mid-turn (the out-of-band user messages). Only the gateway's steer
     path records the latter, from the platform event, so tool output or a page that imitates the
-    steer marker never counts (t_8a0c19d5)."""
+    steer marker never counts (t_8a0c19d5). A steer counts only when ``user_id`` (the opener, whose
+    slash-command access the queued change runs under) sent it: in a shared thread another
+    participant's steer is not that user's consent."""
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
     row = getattr(agent, "_turn_user_row", None)
     try:
@@ -129,7 +131,8 @@ def _turn_user_texts(runner, session_key: str) -> list:
     except AttributeError:
         steers = []
     texts = [_current_user_text(runner, session_key)]
-    texts += [_senders_words(text) for turn_row, text in steers if turn_row is row]
+    texts += [_senders_words(text) for turn_row, text, sender in steers
+              if turn_row is row and user_id and sender == str(user_id)]
     return [t for t in texts if t.strip()]
 
 
@@ -146,6 +149,15 @@ def _newest_say(texts, mentions) -> str:
 
 def _mentions(words: str, text: str) -> bool:
     return re.search(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", text or "", re.I) is not None
+
+
+def _mentions_a_model(words: str, text: str) -> bool:
+    """*text* names the requested model (*words*), a model family (opus, gpt-5.5, ...) or says
+    "model": a message that picks a replacement model decides over an earlier request."""
+    from hermes_cli.model_switch import MODEL_ALIASES
+    families = "|".join(re.escape(k) for k in MODEL_ALIASES if k != "step")  # "next step" names no model
+    return _mentions(words, text) or re.search(rf"\b(?:{families})(?=[\d.-]|\b)|\bmodels?\b",
+                                               text or "", re.I) is not None
 
 
 def _senders_words(content: str) -> str:
@@ -237,7 +249,9 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
         return None, t("gateway.reasoning.unknown_arg", arg=effort)
     level = parsed["effort"]
     words = _EFFORT_WORDS.get(level, re.escape(level))
-    if not user_asked_for(words, _newest_say(user_text, lambda text: _mentions(words, text))):
+    # The newest message naming ANY level decides: "actually, low" withdraws an earlier "high".
+    if not user_asked_for(words, _newest_say(
+            user_text, lambda text: any(_mentions(w, text) for w in _EFFORT_WORDS.values()))):
         return None, (f"effort '{level}' is set only when the user asks for it in this message; "
                       "ask the user.")
     return level, None
@@ -325,7 +339,8 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     if not model and not effort and not speed:
         return tool_error("set needs a model, an effort, a speed, or any of them.")
     model_result = None
-    texts = _turn_user_texts(runner, session_key)  # the person's words this turn, oldest first
+    user_id = get_session_env("HERMES_SESSION_USER_ID", "")
+    texts = _turn_user_texts(runner, session_key, user_id)  # the opener's words this turn, oldest first
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -334,7 +349,7 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
         words = _model_words(model)
-        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions(words, text))):
+        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions_a_model(words, text))):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
         result, error = runner._preview_agent_model_switch(session_key, model)
@@ -365,7 +380,6 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
     try:
-        user_id = get_session_env("HERMES_SESSION_USER_ID", "")
         refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
     except Exception as exc:
         return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
