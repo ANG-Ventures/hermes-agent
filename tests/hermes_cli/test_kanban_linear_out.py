@@ -97,7 +97,7 @@ def test_p1_pending_is_exactly_unconfirmed_captured_revisions(board):
     _confirm_all(conn, gate.transport)
     assert lo.card_state(conn, a) == lo.CONFIRMED
     kb.edit_task(conn, a, priority=3)  # a captured field: pending again, no flag set by anyone
-    assert lo.unconfirmed(conn, a) and lo.is_pending(conn, a)
+    assert lo.unconfirmed(conn, a) and lo.card_state(conn, a) == lo.PENDING
     assert lo.flush(conn, a, gate.transport).status == lo.CONFIRMED
     kb.add_comment(conn, a, "tester", "synthetic comment")  # a comment is the card's revision too
     assert lo.card_state(conn, a) == lo.PENDING
@@ -165,7 +165,7 @@ def test_p2_faults_leave_card_pending_with_typed_outcome(board, fault, read_faul
     t.read_faults = ["ok", read_fault]
     out = lo.flush(conn, a, t)
     assert (out.status, out.reason) == (status, reason)
-    assert lo.card_state(conn, a) == status and lo.is_pending(conn, a)
+    assert lo.card_state(conn, a) == status != lo.CONFIRMED
 
 
 def test_p2_uncertain_create_is_never_resent_under_a_new_id(board):
@@ -394,32 +394,84 @@ def test_p4_conflict_clears_only_explicitly_after_a_stable_read(held):
     t.store[rid]["state"]["body"] = "person body"
     kb.edit_task(conn, a, priority=9)
     assert lo.flush(conn, a, t, comments=coord).reason == "person_edit"
+    n = len(t.sends)
     assert lo.clear_conflict(conn, a, t, stands="person")["body"] == "person body"
-    assert lo.card_state(conn, a) == lo.CONFIRMED and t.store[rid]["state"]["body"] == "person body"
+    # the person's text is applied locally in the clearing transaction; the gate stays closed until Linear confirms
+    assert conn.execute("SELECT body FROM tasks WHERE id = ?", (a,)).fetchone()[0] == "person body"
+    assert lo.card_state(conn, a) == lo.PENDING and kb.claim_task(conn, a, linear_out=lo.Gate(t)) is None
+    out = lo.flush(conn, a, t, comments=coord)
+    assert out.status == lo.CONFIRMED and t.store[rid]["state"]["body"] == "person body"
+    assert len(t.sends) == n + 1 and t.sends[-1].payload["state"]["priority"] == 9  # the agent's priority rides
 
 
-# --- P5: tombstone before removal ----------------------------------------------------------------
+def test_p4_our_own_unconfirmed_send_is_not_a_person_edit(held):
+    """sent_hash: a send that landed but whose readback failed is recognised on the next pre-read."""
+    conn, t, coord, fake, a, rid = held
+    kb.edit_task(conn, a, body="agent body one")
+    t.read_faults = ["ok", "fail"]  # the send lands; its readback fails
+    assert lo.flush(conn, a, t, comments=coord).status == lo.PENDING
+    kb.edit_task(conn, a, body="agent body two")
+    out = lo.flush(conn, a, t, comments=coord)
+    assert out.status == lo.CONFIRMED and t.store[rid]["state"]["body"] == "agent body two" and not fake.rows
 
-@pytest.mark.parametrize("verb", ["archive", "delete"])
-def test_p5_tombstone_confirmed_before_row_changes_else_refused(board, verb):
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl")
+def test_s3_overlapping_flushes_are_serialized_and_send_only_the_newest_snapshot(board):
+    """A flush paused before its send cannot be overtaken: the second flush waits on the board sync lock."""
+    path, conn = board
+    gate = _enrolled(conn)
+    a = kb.create_task(conn, title="alpha", assignee="lane-a")
+    t = gate.transport
+    assert lo.flush(conn, a, t).status == lo.CONFIRMED
+    entered, release = threading.Event(), threading.Event()
+    real_send = t.send
+
+    def paused_send(rev):
+        if rev.payload.get("state", {}).get("title") == "A":
+            entered.set()
+            release.wait(30)
+        return real_send(rev)
+
+    t.send = paused_send
+    kb.edit_task(conn, a, title="A")
+    results = {}
+    first = threading.Thread(target=lambda: results.setdefault("first", lo.flush(kb.connect(path), a, t)))
+    first.start()
+    assert entered.wait(30)
+    kb.edit_task(conn, a, title="B")
+    second = threading.Thread(target=lambda: results.setdefault("second", lo.flush(kb.connect(path), a, t)))
+    second.start()
+    second.join(1.0)
+    assert second.is_alive()  # blocked on the lock while the first flush is mid-send
+    release.set()
+    first.join(30)
+    second.join(30)
+    assert t.store[t.sends[-1].remote_id]["state"]["title"] == "B"
+    assert [r.payload["state"]["title"] for r in t.sends[-2:]] == ["A", "B"]
+    assert lo.card_state(conn, a) == lo.CONFIRMED
+
+
+# --- S1: no hard delete on an enrolled board; archive is a status like any other ---------------------
+
+@pytest.mark.parametrize("verb", ["delete", "delete_archived"])
+def test_s1_hard_delete_refused_and_row_stays(board, verb):
     _, conn = board
     gate = _enrolled(conn)
-    t = gate.transport
     a = kb.create_task(conn, title="alpha", assignee="lane-a")
-    run = (lambda: kb.archive_task(conn, a, linear_out=gate)) if verb == "archive" else (
-        lambda: kb.delete_task(conn, a, linear_out=gate))
-    for fault, reads in (("timeout", ["ok", "ok"]), ("mangle", ["ok", "ok"]), ("ok", ["ok", "fail"])):
-        t.faults, t.read_faults = [fault], reads
-        before = conn.execute("SELECT status FROM tasks WHERE id = ?", (a,)).fetchone()[0]
-        with pytest.raises(lo.TombstoneUnconfirmed):
-            run()
-        assert conn.execute("SELECT status FROM tasks WHERE id = ?", (a,)).fetchone()[0] == before
-        conn.execute("DELETE FROM kanban_linear_out_conflict")  # operator clears the synthetic conflict
-        for rid in [r.remote_id for r in t.sends if r.kind == "tombstone"]:
-            t.store.pop(rid, None)
-    t.faults, t.read_faults = [], []
-    assert run()
-    tomb = [r for r in t.sends if r.kind == "tombstone"][-1]
-    assert t.store[tomb.remote_id] == {"kind": "tombstone", "key": a, "tombstone": True}
-    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (a,)).fetchone()
-    assert (row is None) if verb == "delete" else (row[0] == "archived")
+    if verb == "delete_archived":
+        assert kb.archive_task(conn, a)
+    with pytest.raises(lo.LinearOutRefused) as exc:
+        (kb.delete_task if verb == "delete" else kb.delete_archived_task)(conn, a, linear_out=gate)
+    assert exc.value.code == lo.REFUSE_HARD_DELETE and "archive" in str(exc.value)
+    assert conn.execute("SELECT count(*) FROM tasks WHERE id = ?", (a,)).fetchone()[0] == 1
+    assert gate.transport.sends == []
+
+
+def test_s1_archive_is_sent_as_a_status(board):
+    _, conn = board
+    gate = _enrolled(conn)
+    a = kb.create_task(conn, title="alpha", assignee="lane-a")
+    _confirm_all(conn, gate.transport)
+    assert kb.archive_task(conn, a) and lo.card_state(conn, a) == lo.PENDING
+    assert lo.flush(conn, a, gate.transport).status == lo.CONFIRMED
+    assert gate.transport.sends[-1].payload["state"]["status"] == "archived"

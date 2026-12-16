@@ -17938,18 +17938,15 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
 
 
 @_home_session_guarded("archive")
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, linear_out=None) -> bool:
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
     """Archive ``task_id``. Raises :class:`kanban_open_pr.ClosedUnmergedPrError` (no state change) when
     the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189).
 
     A *running* task's host-local worker is terminated after commit (#76196):
     the kill is contingent on THIS caller winning the archive transition, and
     ``archived`` is terminal so no dispatcher can spawn a duplicate off the
-    released claim. ``signal_fn`` is the test seam for the termination signal.
-    ``linear_out`` (enrolled board): the tombstone is confirmed in Linear first, or nothing changes."""
+    released claim. ``signal_fn`` is the test seam for the termination signal."""
     _archive_closed_pr_gate(conn, task_id)
-    if linear_out is not None:
-        linear_out.tombstone(conn, task_id)
     # Capture the live worker BEFORE the UPDATE nulls worker_pid (t_89dfa2c9).
     # Archive used to drop the pid, end the run and rmtree the workspace while
     # the worker process kept running: t_cfbbf9a9's worker ran 12 more minutes
@@ -18032,9 +18029,10 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
 
 def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions."""
-    if linear_out is not None and _task_status(conn, task_id) == "archived":
-        linear_out.tombstone(conn, task_id)
+    archived first so data loss takes two deliberate actions. ``linear_out``
+    (enrolled board): refused, cards there are never hard-deleted."""
+    if linear_out is not None:
+        linear_out.refuse_hard_delete(task_id)
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
@@ -18108,11 +18106,11 @@ def delete_task(
 
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found. Raises :class:`TaskRunningError` when the
-    live-claim guard trips. ``linear_out`` (enrolled board): the tombstone is
-    confirmed in Linear first, or nothing changes.
+    live-claim guard trips. ``linear_out`` (enrolled board): refused, cards
+    there are never hard-deleted.
     """
     if linear_out is not None:
-        linear_out.tombstone(conn, task_id)
+        linear_out.refuse_hard_delete(task_id)
     with write_txn(conn):
         if not force:
             row = conn.execute(

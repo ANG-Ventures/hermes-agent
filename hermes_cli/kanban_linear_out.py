@@ -1,63 +1,62 @@
 """Linear backend, OUT half (prototype, shipped OFF): pending from captured revisions, confirmed flush, claim gate.
 
-Design v0.4 (t_dfee554a), with owner ruling Q3 = option B. Nothing in the runtime constructs a :class:`Gate` or
-calls :func:`enroll`, and no config key does: a board is "enrolled" for this slice only when a caller passes a
-:class:`Gate` to a kanban verb (``claim_task``, ``archive_task``, ``delete_task``, ``delete_archived_task``). With
-no gate those verbs run exactly as before. No network, no credentials: the transports are injected.
+Design v0.4 (t_dfee554a), owner ruling Q3 = option B, operator cuts S1/S3 of 2026-12-16. Nothing in the runtime
+constructs a :class:`Gate` or calls :func:`enroll`, and no config key does: a board is "enrolled" for this slice only
+when a caller passes a :class:`Gate` to a kanban verb (``claim_task``, ``delete_task``, ``delete_archived_task``).
+With no gate those verbs run exactly as before. No network, no credentials: the transports are injected.
 
 * **Pending is derived (P1).** The capture triggers (:mod:`hermes_cli.kanban_db_capture`) stamp every changed
   card, comment and link with a generation inside the writer's own transaction. A card is pending exactly when one
   of its keys (the card, its comments, a link with the card at either end) has a captured generation newer than the
   generation this module confirmed for it. There is no pending flag to set or forget: a process killed between the
-  verb's commit and the send leaves the card pending. The capture's own ``ack`` is never called here, so the
-  mirror sender's dirty hint is untouched.
-* **Flush confirms only on a matching readback (P2).** :func:`flush` sends the card's unconfirmed revisions oldest
-  generation first through ``transport.send``, reads each back with ``transport.read`` and confirms the generation
-  only when the read equals what was sent (title and description compared after :func:`normalize`, every other
-  field exactly). A raised send, a raised or empty read leaves the card :data:`PENDING`; a read that differs is a
-  :data:`CONFLICT` (sticky, never resent). The remote id of a key is derived once (uuid5 of the enrollment id,
-  kind and key) and stored before the first send, so an uncertain create is only ever repeated under the SAME id,
-  and every delivery reads first: a write that already landed is confirmed with no second send.
+  verb's commit and the send leaves the card pending. The capture's own ``ack`` is never called here.
+* **Flush confirms only on a matching readback (P2).** :func:`flush` holds the board sync lock (S3: one exclusive
+  lock file per board, ``<board>.linear-sync.lock``) for the whole read, send, read-back and confirm, so two flushes
+  never overlap. Under it, each unconfirmed key's generation and state are re-read together and only that newest
+  snapshot is sent, oldest key first. A raised send, a raised or empty read leaves the card :data:`PENDING`; a read
+  that differs is a :data:`CONFLICT` (sticky, never resent). A key's remote id is derived once (uuid5) and stored
+  before the first send, so an uncertain create is only ever repeated under the SAME id; every delivery reads first.
 * **The claim is the one gate (P3).** :meth:`Gate.claim_refusal` names why an enrolled card may not be claimed:
   ``linear_conflict`` / ``linear_pending`` for the card, ``linear_parent_conflict`` / ``linear_parent_pending``
-  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default),
-  whatever that parent's status. ``claim_task`` checks it inside its write transaction.
-* **Agent text edits are written directly, with detect-and-hold (P4, Q3 option B).** Per card and field (title,
-  description) the store keeps the hash of the normalized text last confirmed equal on both sides. Before a card
-  send, a field whose remote hash differs from that stored hash was changed by a person: nothing is sent, the card
-  is held in conflict and ONE comment carrying the agent's intended text and the text found is appended through
-  the merged :class:`~hermes_cli.kanban_linear_append.AppendCoordinator`. A readback after the send that differs
-  holds the card the same way; the write is never retried on its own. :func:`clear_conflict` is the only way out:
-  explicit, after two equal reads, naming which text stands. The exact source bytes travel in the revision payload.
-* **Tombstone before removal (P5).** :meth:`Gate.tombstone` sends a ``tombstone`` record for the card and reads it
-  back before archive or delete touch the row; anything short of an exact readback raises
-  :class:`TombstoneUnconfirmed` and the verb changes nothing.
+  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default).
+* **Agent text edits are written directly, with detect-and-hold (P4, Q3 option B).** Per card and field the store
+  keeps ``hash`` (normalized text last confirmed equal on both sides) and ``sent_hash`` (text about to be sent,
+  stored before the send). A pre-send read equal to neither was changed by a person: nothing is sent, the card is
+  held in conflict and ONE comment with the intended and the found text goes through the merged
+  :class:`~hermes_cli.kanban_linear_append.AppendCoordinator`. A differing readback holds the same way; never
+  retried on its own. :func:`clear_conflict` is the only way out.
+* **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused; archive is
+  a status the flush sends like any other.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import uuid
 from dataclasses import dataclass
-from typing import Any, Optional, Protocol
+from typing import Any, Iterator, Optional, Protocol
 
 from hermes_cli import kanban_db_capture as cap
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
 REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear_parent_conflict"
+REFUSE_HARD_DELETE = "linear_no_hard_delete"
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 COMMENT_WORKER = "kanban-linear-out"
+LOCK_SUFFIX = ".linear-sync.lock"  # same file as the rebuild/unenrol lock (t_d2b62ef7): one lock per board
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 
 _SCHEMA = (
-    # The remote id of a key, written before its first send and never changed (generation: the first one sent).
+    # The remote id of a key, written before its first send and never changed.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_sent ("
-    " kind TEXT NOT NULL, key TEXT NOT NULL, remote_id TEXT NOT NULL, generation INTEGER NOT NULL,"
-    " PRIMARY KEY (kind, key))",
+    " kind TEXT NOT NULL, key TEXT NOT NULL, remote_id TEXT NOT NULL, PRIMARY KEY (kind, key))",
     # The newest generation of a key Linear was read back to hold.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_confirmed ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (kind, key))",
@@ -65,9 +64,9 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_conflict ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, reason TEXT NOT NULL,"
     " comment_handle TEXT, PRIMARY KEY (kind, key))",
-    # Hash of the normalized text last confirmed equal on both sides, per card and text field.
+    # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_text ("
-    " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (card, field))",
+    " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT, sent_hash TEXT, PRIMARY KEY (card, field))",
 )
 
 
@@ -79,13 +78,9 @@ class LinearOutRefused(RuntimeError):
         self.code = code
 
 
-class TombstoneUnconfirmed(LinearOutRefused):
-    """Archive/delete refused: the tombstone was not read back from Linear."""
-
-
 @dataclass(frozen=True)
 class Revision:
-    kind: str  # card | comment | link | tombstone
+    kind: str  # card | comment | link
     key: str
     generation: int
     remote_id: str
@@ -119,13 +114,38 @@ def text_hash(text: Optional[str]) -> str:
     return hashlib.sha256(normalize(text).encode("utf-8")).hexdigest()
 
 
+def _txn(conn: sqlite3.Connection):
+    from hermes_cli.kanban_db import write_txn
+    return write_txn(conn)
+
+
+def board_path(conn: sqlite3.Connection) -> str:
+    for row in conn.execute("PRAGMA database_list"):
+        if row[1] == "main" and row[2]:
+            return str(row[2])
+    raise LinearOutRefused("linear_no_board_file", "the board connection has no named main file to lock")
+
+
+@contextlib.contextmanager
+def board_sync_lock(conn: sqlite3.Connection) -> Iterator[None]:
+    """S3: the one exclusive per-board lock; every send, poll, rebuild and unenrol holds it. Blocks until granted."""
+    fd = os.open(board_path(conn) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # releases the flock
+
+
 def enroll(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending)."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
-    for sql in _SCHEMA:
-        _write(conn, sql, ())
-    return cap.enroll(conn, namespace)
+    with board_sync_lock(conn):
+        with _txn(conn):
+            for sql in _SCHEMA:
+                conn.execute(sql)
+        return cap.enroll(conn, namespace)
 
 
 _CARD_KEYS = (
@@ -133,8 +153,7 @@ _CARD_KEYS = (
     "LEFT JOIN kanban_linear_out_confirmed c ON c.kind = d.kind AND c.key = d.key "
     "WHERE (c.generation IS NULL OR c.generation < d.generation) AND ("
     " (d.kind = 'card' AND d.key = :id)"
-    " OR (d.kind = 'comment' AND d.key IN (SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id"
-    "  UNION SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = :id))"
+    " OR (d.kind = 'comment' AND d.key IN (SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id))"
     " OR (d.kind = 'link' AND (substr(d.key, 1, length(:id) + 1) = :id || '>'"
     "  OR substr(d.key, -length(:id) - 1) = '>' || :id))) "
     "ORDER BY d.generation, d.kind, d.key"
@@ -147,7 +166,7 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
-    keys = [(k, key) for k, key, _ in unconfirmed(conn, card)] + [("card", card), ("tombstone", card)]
+    keys = [(k, key) for k, key, _ in unconfirmed(conn, card)] + [("card", card)]
     return any(conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = ? AND key = ?", kk).fetchone()
                for kk in keys)
 
@@ -159,37 +178,20 @@ def card_state(conn: sqlite3.Connection, card: str) -> str:
     return PENDING if unconfirmed(conn, card) else CONFIRMED
 
 
-def is_pending(conn: sqlite3.Connection, card: str) -> bool:
-    return card_state(conn, card) != CONFIRMED
-
-
 def _payload(kind: str, key: str, state: Optional[dict]) -> dict:
     if state is None:
-        return {"kind": kind, "key": key, "deleted": True}
+        return {"kind": kind, "key": key, "deleted": True}  # an unlinked link; cards/comments are never deleted
     return {"kind": kind, "key": key, "state": json.loads(json.dumps(state, sort_keys=True))}
 
 
-def _write(conn: sqlite3.Connection, sql: str, params: tuple) -> None:
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute(sql, params)
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-
-
-def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str, generation: int) -> str:
-    """The key's remote id: stored before its first send, reused for every later send of any generation."""
-    row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?",
-                       (kind, key)).fetchone()
-    if row is not None:
-        return str(row[0])
+def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str) -> str:
+    """The key's remote id: stored before its first send, reused for every later send."""
     rid = str(uuid.uuid5(_ID_NS, f"{enrollment_id}:{kind}:{key}"))
-    _write(conn, "INSERT INTO kanban_linear_out_sent (kind, key, remote_id, generation) VALUES (?, ?, ?, ?)",
-           (kind, key, rid, generation))
-    return rid
+    with _txn(conn):
+        conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES (?, ?, ?)",
+                     (kind, key, rid))
+        return str(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?",
+                                (kind, key)).fetchone()[0])
 
 
 def _texts(payload: Optional[dict]) -> Optional[dict]:
@@ -206,34 +208,38 @@ def _matches(remote: Optional[dict], sent: dict) -> bool:
         normalize(_texts(remote)[f]) == normalize(_texts(sent)[f]) for f in TEXT_FIELDS)
 
 
+def _set_texts(conn: sqlite3.Connection, card: str, texts: dict, column: str) -> None:
+    """Upsert ``column`` (hash | sent_hash) per text field; confirming a hash clears the sent one."""
+    clear = ", sent_hash = NULL" if column == "hash" else ""
+    for field, text in texts.items():
+        conn.execute(f"INSERT INTO kanban_linear_out_text (card, field, {column}) VALUES (?, ?, ?) "
+                     f"ON CONFLICT (card, field) DO UPDATE SET {column} = excluded.{column}{clear}",
+                     (card, field, text_hash(text)))
+
+
 def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute("INSERT INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?) "
-                     "ON CONFLICT (kind, key) DO UPDATE SET generation = max(generation, excluded.generation)",
+    with _txn(conn):
+        conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
-        for field, text in (_texts(rev.payload) or {}).items():
-            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash) VALUES (?, ?, ?)",
-                         (rev.key, field, text_hash(text)))
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
+        _set_texts(conn, rev.key, _texts(rev.payload) or {}, "hash")
 
 
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
+    """A found field equal to neither the confirmed hash nor the hash of our own last send (fields with a
+    confirmed hash only)."""
     found = _texts(remote)
     if found is None:
         return False
-    stored = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?", (card,)).fetchall())
-    return any(f in stored and stored[f] != text_hash(found[f]) for f in TEXT_FIELDS)
+    rows = conn.execute("SELECT field, hash, sent_hash FROM kanban_linear_out_text WHERE card = ?", (card,))
+    known = {f: (h, s) for f, h, s in rows.fetchall() if h is not None}
+    return any(f in known and text_hash(found[f]) not in known[f] for f in TEXT_FIELDS)
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
     """Record the conflict, then append ONE comment with the intended and the found text (card revisions)."""
-    _write(conn, "INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
-           "VALUES (?, ?, ?, ?)", (rev.kind, rev.key, rev.generation, reason))
+    with _txn(conn):
+        conn.execute("INSERT OR REPLACE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
+                     "VALUES (?, ?, ?, ?)", (rev.kind, rev.key, rev.generation, reason))
     intended, found = _texts(rev.payload), _texts(remote)
     if comments is None or intended is None:
         return
@@ -243,17 +249,16 @@ def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reaso
         parts += [f"--- {label}, intended by the agent:", intended[f] or "",
                   f"--- {label}, found in Linear:", (found or {}).get(f) or ""]
     try:
-        out = comments.begin(rev.remote_id, "\n".join(parts), worker_id=COMMENT_WORKER)
-        handle = getattr(out, "handle", None)
+        handle = getattr(comments.begin(rev.remote_id, "\n".join(parts), worker_id=COMMENT_WORKER), "handle", None)
     except Exception:
         handle = None  # never re-begun automatically: a second begin is a second comment
     if handle:
-        _write(conn, "UPDATE kanban_linear_out_conflict SET comment_handle = ? WHERE kind = ? AND key = ?",
-               (handle, rev.kind, rev.key))
+        with _txn(conn):
+            conn.execute("UPDATE kanban_linear_out_conflict SET comment_handle = ? WHERE kind = ? AND key = ?",
+                         (handle, rev.kind, rev.key))
 
 
-def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comments: Any = None
-             ) -> tuple[str, str, int]:
+def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comments: Any) -> tuple[str, str, int]:
     """Read first, check for a person edit, send once under the stored id, read back. ``(status, reason, sends)``."""
     try:
         remote = transport.read(rev.kind, rev.remote_id)
@@ -265,6 +270,9 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     if rev.kind == "card" and _person_edited(conn, rev.key, remote):
         _hold(conn, rev, remote, "person_edit", comments)
         return CONFLICT, "person_edit", 0
+    if _texts(rev.payload) is not None:
+        with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
+            _set_texts(conn, rev.key, _texts(rev.payload), "sent_hash")
     before, reason = remote, "readback_absent"
     try:
         transport.send(rev)
@@ -283,62 +291,64 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     return CONFLICT, "readback_mismatch", 1
 
 
-def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None) -> Outcome:
-    """Send ``card``'s unconfirmed revisions in generation order; stop at the first one not confirmed.
-    ``comments``: the append coordinator that carries the one hold comment (None: hold without a comment)."""
-    enr = cap.enrollment(conn)
-    if enr is None:
-        raise cap.CaptureUnsupported("board is not enrolled for capture")
-    if _conflicted(conn, card):
-        return Outcome(CONFLICT, "conflict_recorded")
-    conn.execute("BEGIN")  # one read transaction: keys and the states they carry agree
+def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict]]:
+    """The key's newest captured generation and the state it carries, read together; None once confirmed."""
+    conn.execute("BEGIN")
     try:
         cap._verify(conn, enr.namespace, enr.enrollment_id)
-        todo = [(k, key, g, cap._state(conn, k, key)) for k, key, g in unconfirmed(conn, card)]
+        row = conn.execute(
+            "SELECT d.generation FROM kanban_capture_dirty d LEFT JOIN kanban_linear_out_confirmed c "
+            "ON c.kind = d.kind AND c.key = d.key WHERE d.kind = ? AND d.key = ? "
+            "AND (c.generation IS NULL OR c.generation < d.generation)", (kind, key)).fetchone()
+        return None if row is None else (int(row[0]), _payload(kind, key, cap._state(conn, kind, key)))
     finally:
         if conn.in_transaction:
             conn.execute("COMMIT")
+
+
+def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None) -> Outcome:
+    """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
+    confirmed. ``comments``: the append coordinator that carries the one hold comment (None: hold, no comment)."""
+    enr = cap.enrollment(conn)
+    if enr is None:
+        raise cap.CaptureUnsupported("board is not enrolled for capture")
     sent = done = 0
-    for kind, key, gen, state in todo:
-        rev = Revision(kind, key, gen, _remote_id(conn, enr.enrollment_id, kind, key, gen), _payload(kind, key, state))
-        status, reason, sends = _deliver(conn, transport, rev, comments)
-        sent += sends
-        if status != CONFIRMED:
-            return Outcome(status, reason, sent, done)
-        done += 1
-    # A write committed after the read above leaves a newer generation: still pending.
-    return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
+    with board_sync_lock(conn):
+        if _conflicted(conn, card):
+            return Outcome(CONFLICT, "conflict_recorded")
+        for kind, key, _ in unconfirmed(conn, card):
+            snap = _snapshot(conn, enr, kind, key)
+            if snap is None:
+                continue
+            rid = _remote_id(conn, enr.enrollment_id, kind, key)
+            status, reason, sends = _deliver(conn, transport, Revision(kind, key, snap[0], rid, snap[1]), comments)
+            sent += sends
+            if status != CONFIRMED:
+                return Outcome(status, reason, sent, done)
+            done += 1
+        # A write committed after a snapshot leaves a newer generation: still pending.
+        return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
 
 
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:
     """Explicitly clear ``card``'s conflict once two reads of its Linear text agree; ``stands`` records which text
-    stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the agent's revision
-    is superseded (confirmed as is) and the caller applies the returned found text through the normal verb."""
+    stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the found text is
+    applied to the local card and the conflict cleared in ONE local transaction; the card is then pending until a
+    flush reads Linear back equal to it."""
     if stands not in ("agent", "person"):
         raise ValueError("stands must be 'agent' or 'person'")
-    row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
-                       (card,)).fetchone()
-    first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
-    found = _texts(first)
-    if found is None or first != second:
-        raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        for f in TEXT_FIELDS:
-            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash) VALUES (?, ?, ?)",
-                         (card, f, text_hash(found[f])))
-        held = conn.execute("SELECT generation FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
-                            (card,)).fetchone()
-        if stands == "person" and held is not None:
-            conn.execute("INSERT INTO kanban_linear_out_confirmed (kind, key, generation) VALUES ('card', ?, ?) "
-                         "ON CONFLICT (kind, key) DO UPDATE SET generation = max(generation, excluded.generation)",
-                         (card, int(held[0])))
-        conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
+    with board_sync_lock(conn):
+        row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
+                           (card,)).fetchone()
+        first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
+        found = _texts(first)
+        if found is None or first != second:
+            raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
+        with _txn(conn):
+            _set_texts(conn, card, found, "hash")
+            if stands == "person":
+                conn.execute("UPDATE tasks SET title = ?, body = ? WHERE id = ?", (found["title"], found["body"], card))
+            conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 
 
@@ -370,17 +380,7 @@ class Gate:
             return REFUSE_PARENT_CONFLICT
         return REFUSE_PARENT_PENDING if PENDING in states else None
 
-    def tombstone(self, conn: sqlite3.Connection, task_id: str) -> None:
-        """Write and read back the card's tombstone; raise :class:`TombstoneUnconfirmed` unless it is confirmed."""
-        enr = self._enrollment(conn)
-        if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
-            return  # nothing to remove: the verb reports not-found itself
-        gen = enr.revision
-        rev = Revision("tombstone", task_id, gen, _remote_id(conn, enr.enrollment_id, "tombstone", task_id, gen),
-                       {"kind": "tombstone", "key": task_id, "tombstone": True})
-        status, reason, _ = _deliver(conn, self.transport, rev)
-        if status != CONFIRMED:
-            raise TombstoneUnconfirmed(
-                f"linear_tombstone_{status}",
-                f"refused: the tombstone for {task_id} was not confirmed in Linear ({reason}); the card is unchanged",
-            )
+    def refuse_hard_delete(self, task_id: str) -> None:
+        """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
+        raise LinearOutRefused(REFUSE_HARD_DELETE, f"refused: {task_id} is on a board enrolled in Linear, where cards "
+                               "are never hard-deleted; archive it instead")
