@@ -348,9 +348,13 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
 def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None,
           enrollment_id: Optional[str] = None) -> Outcome:
     """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
-    confirmed. ``comments``: the append coordinator that carries the one hold comment (None: hold, no comment).
+    confirmed. Checked at send time, per revision: when ``card`` or a gating parent holds a recorded conflict, nothing
+    more is sent (CONFLICT with that hold); a link whose child (the issue it writes to) is held that way is skipped,
+    stays pending, and the card's other revisions still go (PENDING ``link_held`` at the end). ``comments``: the
+    append coordinator that carries the one hold comment (None: hold, no comment).
     ``enrollment_id``: the enrollment ``transport`` was built for; any other one under the lock sends nothing."""
     sent = done = 0
+    skipped = ""
     with board_sync_lock(conn):
         enr = cap.enrollment(conn)
         if enr is None:
@@ -360,6 +364,17 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
         if _conflicted(conn, card):
             return Outcome(CONFLICT, "conflict_recorded")
         for kind, key, _ in unconfirmed(conn, card):
+            # THE send decision, at send time under the lock: the card this revision writes to (a link lives in the
+            # child's issue record) and its gating parents hold no conflict, as of now (an earlier send in the same
+            # batch may have recorded one). :func:`sendable` is only the pre-filter that avoids binding a transport.
+            held = conflict_hold(conn, card)
+            if held:
+                return Outcome(CONFLICT, held, sent, done)
+            dest = key.partition(">")[2] if kind == "link" else card
+            dest_held = conflict_hold(conn, dest) if dest != card else None
+            if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
+                skipped = skipped or f"link_held ({dest}: {dest_held})"
+                continue
             snap = _snapshot(conn, enr, kind, key)
             if snap is None:
                 continue
@@ -369,6 +384,8 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             if status != CONFIRMED:
                 return Outcome(status, reason, sent, done)
             done += 1
+        if skipped:
+            return Outcome(PENDING, skipped, sent, done)
         # A write committed after a snapshot leaves a newer generation: still pending.
         return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
 
@@ -415,9 +432,10 @@ def conflict_hold(conn: sqlite3.Connection, card: str) -> Optional[str]:
 
 
 def sendable(conn: sqlite3.Connection, card: str) -> bool:
-    """THE one send decision, local and made before any network call: ``card`` has an unconfirmed revision and
-    neither it nor a gating parent holds a recorded conflict. The claim door, :func:`after_verb` and ``linear-sync``
-    filter their cards through it; a transport is bound only when a card passes."""
+    """The local pre-filter, before any network call: ``card`` has an unconfirmed revision and neither it nor a
+    gating parent holds a recorded conflict. :func:`after_verb`, the claim door's flush and ``linear-sync`` filter
+    their cards through it so a transport is bound only when a card passes. It does not stop a send: :func:`flush`
+    decides that per revision, under the sync lock, for the card the revision writes to."""
     return conflict_hold(conn, card) is None and bool(unconfirmed(conn, card))
 
 
@@ -487,13 +505,21 @@ def _board_file(board: str) -> Optional[str]:
 
 
 def _same_file(conn: sqlite3.Connection, path: Optional[str]) -> bool:
-    """``conn``'s OPEN file (its recorded identity; else the identity of its path now) is the file at ``path``."""
+    """``conn``'s OPEN file (its recorded identity; else the identity of its path now) is the file at ``path``, under
+    the same name: a hard link is the same inode with its own WAL, SHM and sync lock, so a file with more than one
+    link must also resolve to the same path (a symlink does; case and firmlink aliases need a single link)."""
+    import os
     from pathlib import Path
     from hermes_cli import kanban_db as kb
     if not path:
         return False
     here = getattr(conn, "_hermes_open_identity", None) or kb._path_identity(Path(board_path(conn)))
-    return here is not None and here == kb._path_identity(Path(path))
+    if here is None or here != kb._path_identity(Path(path)):
+        return False
+    try:
+        return os.path.realpath(board_path(conn)) == os.path.realpath(path) or os.stat(path).st_nlink == 1
+    except OSError:
+        return False
 
 
 def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.Enrollment]]:
@@ -647,10 +673,11 @@ def verb_marks(target: Optional[str] = None) -> list[VerbMark]:
 
 def after_verb(marks: list[VerbMark]) -> Optional[dict]:
     """After the verb committed: on each marked board whose capture revision moved since the mark (the verb wrote
-    there), flush the cards whose captured generation is newer than the mark, and nothing else (a returned card id
-    is not a reason to flush: an idempotent create that changed nothing sends nothing; the claim door and
-    ``linear-sync`` confirm that card). The receipt ``{"status": "pending"|"conflict", "reason": ...}``, or None when
-    all are confirmed."""
+    there), flush the cards whose captured generation is newer than the mark, and nothing else. A returned card id
+    is not a reason to flush: an idempotent retry that changes nothing (a create replayed by its idempotency key)
+    sends nothing and returns no receipt, even when that card is still pending; the claim door confirms such a card
+    before any claim of it, and ``linear-sync`` confirms it on demand. The receipt
+    ``{"status": "pending"|"conflict", "reason": ...}``, or None when all are confirmed."""
     import contextlib
     from pathlib import Path
     from hermes_cli import kanban_db_connect as kbc

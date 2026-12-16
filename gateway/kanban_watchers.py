@@ -4431,6 +4431,22 @@ class GatewayKanbanWatchersMixin:
                     except Exception:
                         pass
 
+        def _tick_once_scoped() -> "list[tuple[str, Optional[object]]]":
+            """:func:`_tick_once` under the launch profile's frozen secret scope (its ``.env`` and sources over the
+            launch environment, ``launch_secret_scope``): the tick runs in a fresh context, and a claim on a Linear
+            board reads that profile's Linear credentials, service-injected ones included (Prism 2fdd805fd54e,
+            682a80ca3cc0). No-op unless multiplexing; each spawn still binds its assignee's own scope inside."""
+            from agent.secret_scope import is_multiplex_active, reset_secret_scope, set_secret_scope
+            from tui_gateway.launch_profile_policy import launch_secret_scope
+            from hermes_constants import get_process_hermes_home
+            if not is_multiplex_active():
+                return _tick_once()
+            token = set_secret_scope(launch_secret_scope(get_process_hermes_home()))
+            try:
+                return _tick_once()
+            finally:
+                reset_secret_scope(token)
+
         def _tick_once() -> "list[tuple[str, Optional[object]]]":
             """Run one dispatch_once per board. Returns (slug, result) pairs.
 
@@ -4795,7 +4811,7 @@ class GatewayKanbanWatchersMixin:
                     _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
                     if _ad_enabled:
                         await service(_auto_decompose_tick, _ad_per_tick)
-                    results = await service(_tick_once)
+                    results = await service(_tick_once_scoped)
                     # Notification is off-loop. One page per (card, reason)
                     # per refusal episode, latched on the card; a failed
                     # delivery releases the claim so the next tick retries.

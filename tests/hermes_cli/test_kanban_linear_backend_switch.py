@@ -950,3 +950,74 @@ def test_a_held_card_is_never_sent_and_binds_no_transport(tmp_path, monkeypatch,
     assert not [r for r in fake.sends[sends:] if child in r.key.split(">")]   # ...and nothing of the child
     with kb.connect_closing() as conn:
         assert lo.card_state(conn, child) == lo.PENDING
+
+
+# --- W3 round 2, property 4: the hold is decided at send time, for the card the revision writes to -------------------
+
+def _sequential_ids(monkeypatch) -> None:
+    """Card ids in creation order (``t_00000001``...): a flush batch runs in id order, so the parent goes first."""
+    ids = iter(range(1, 1000))
+    monkeypatch.setattr(kb, "_new_task_id", lambda: f"t_{next(ids):08x}")
+
+
+def _remote_card(fake: FakeLinear, tid: str) -> dict:
+    with kb.connect_closing() as conn:
+        rid = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
+                           (tid,)).fetchone()[0]
+    return fake.store[rid]
+
+
+def test_a_conflict_found_earlier_in_the_batch_stops_the_childs_send(tmp_path, monkeypatch, fake,
+                                                                    all_assignees_spawnable):
+    """22c055f941a2: ``complete`` promotes the child; the same batch records the parent's person edit first, and
+    the child's newer revision is not sent."""
+    _home(tmp_path, monkeypatch, "batch", linear=True)
+    _sequential_ids(monkeypatch)
+    parent = _created(cli("create", "parent", "--assignee", "lane-a"))
+    child = _created(cli("create", "child", "--assignee", "lane-a", "--parent", parent))
+    assert cli("claim", parent)["exit"] == 0
+    with kb.connect_closing() as conn:
+        assert (lo.card_state(conn, parent), lo.card_state(conn, child)) == (lo.CONFIRMED, lo.CONFIRMED)
+        assert kb.get_task(conn, child).status == "todo"
+    _remote_card(fake, parent)["state"]["title"] = "a person's title"     # edited in Linear by a person
+    child_before = json.loads(json.dumps(_remote_card(fake, child)))
+    sends = len(fake.sends)
+    step = cli("complete", parent, "--summary", "done")
+    assert step["exit"] == 0, step
+    assert step["stdout"].splitlines()[-1].startswith("linear: conflict"), step
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, child).status == "ready"                 # promoted locally
+        assert (lo.card_state(conn, parent), lo.card_state(conn, child)) == (lo.CONFLICT, lo.PENDING)
+    assert not [r for r in fake.sends[sends:] if child in r.key.split(">")]  # nothing of the child was sent
+    assert _remote_card(fake, child) == child_before
+
+
+def test_a_healthy_parents_link_cannot_publish_a_held_child(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    """a3ce2d5af7fa: create a child of a conflicted parent P and a healthy parent Q; Q's link writes the child's
+    issue record, so it is not sent and the child's issue is never created."""
+    _home(tmp_path, monkeypatch, "linkdest", linear=True)
+    _sequential_ids(monkeypatch)
+    held = _created(cli("create", "held parent", "--assignee", "lane-a"))
+    healthy = _created(cli("create", "healthy parent", "--assignee", "lane-a"))
+    _remote_card(fake, held)["state"]["title"] = "a person's title"
+    assert cli("edit", held, "--title", "agent two")["stdout"].splitlines()[-1].startswith("linear: conflict")
+    with kb.connect_closing() as conn:
+        assert (lo.card_state(conn, held), lo.card_state(conn, healthy)) == (lo.CONFLICT, lo.CONFIRMED)
+    sends, store = len(fake.sends), set(fake.store)
+    step = cli("create", "Child card", "--assignee", "lane-a", "--parent", held, "--parent", healthy)
+    assert step["exit"] == 0, step
+    child = re.findall(r"t_[0-9a-f]{8}", step["stdout"])[0]
+    assert child not in (held, healthy)
+    assert step["stdout"].splitlines()[-1].startswith("linear: conflict"), step
+    assert not [r for r in fake.sends[sends:] if child in r.key.split(">")]  # no card, no link of the child
+    assert set(fake.store) == store                                       # no issue was created in Linear
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, child) == lo.PENDING
+        assert lo.conflict_hold(conn, child) == lo.REFUSE_PARENT_CONFLICT
+    # ba6cd59ea457: the held link waits alone; the healthy parent's own later revisions still reach Linear
+    step = cli("edit", healthy, "--title", "healthy two")
+    assert step["exit"] == 0, step
+    assert _remote_card(fake, healthy)["state"]["title"] == "healthy two"
+    want = f"linear: pending ({healthy}: link_held ({child}: {lo.REFUSE_PARENT_CONFLICT}))"
+    assert step["stdout"].splitlines()[-1] == want, step
+    assert set(fake.store) == store                                       # still no issue for the child

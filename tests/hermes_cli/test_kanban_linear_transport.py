@@ -6,6 +6,7 @@ Linear's reply shapes as literals). Synthetic text, file-backed boards under ``t
 from __future__ import annotations
 
 import argparse
+import os
 import contextlib
 import json
 import uuid
@@ -670,6 +671,38 @@ def test_linear_sync_through_an_alias_syncs_the_enrolled_file_as_its_stored_boar
         with contextlib.closing(kb.connect()) as c:
             assert lo.card_state(c, card) == lo.CONFIRMED
             assert c.execute("SELECT board FROM kanban_linear_out_meta").fetchone()[0] == "default"
+
+
+
+def test_linear_sync_through_a_hard_link_alias_is_refused_as_repair(tmp_path, monkeypatch, capsys,
+                                                                     all_assignees_spawnable):
+    """7c79c11eb4bf: a hard link is the same inode under another name, with its own WAL, SHM and sync lock; it is
+    not the stored board's own file, so sync and the gate on it are refused as needing repair, never run."""
+    conn = _cli_board(tmp_path, monkeypatch)
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 0
+    source = Path(lo.board_path(conn))
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    conn.close()
+    kb.create_board("alias")
+    alias = kb.board_dir("alias") / "kanban.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{alias}{suffix}").unlink(missing_ok=True)
+    os.link(source, alias)
+    kb._INITIALIZED_PATHS.clear()
+    calls = len(fake.requests)
+    with kb.scoped_current_board("alias"):
+        rc = kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                   token_source=lambda: "token-synthetic")
+        err = capsys.readouterr().err
+        assert rc == 2 and lo.REFUSE_REPAIR in err, err
+        with contextlib.closing(kb.connect()) as c:
+            with pytest.raises(lo.LinearOutRefused) as exc:
+                lo.linear_gate(c)
+            assert exc.value.code == lo.REFUSE_REPAIR
+    assert len(fake.requests) == calls                                     # nothing reached the fake Linear
 
 
 def test_build_reads_credentials_through_the_callers_secret_scope(monkeypatch):
