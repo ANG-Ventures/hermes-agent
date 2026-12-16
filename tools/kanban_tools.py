@@ -892,11 +892,17 @@ def _bounded_show(out: dict[str, Any], spans: Optional[dict] = None) -> dict[str
 
 
 @_kanban_handler("kanban_show")
-def _handle_show(args: dict, **kw) -> str:
+def _handle_show(args: dict, *, stage_reader=None, **kw) -> str:
     """Task state, bounded: newest review first, then the row, links, the newest comments, events
-    and runs (newest first), and the worker context. Full history via ``hermes kanban show``."""
+    and runs (newest first), and the worker context. Full history via ``hermes kanban show``.
+    ``stage_reader`` (in-process callers only, never a tool argument) serves the card from a Linear
+    stage and returns before any board, archive or run-context access: ``kanban_linear_show``."""
     from hermes_cli.kanban_artifact_pointer import read as _read_pointer
     tid = _require_task_id(args)
+    if stage_reader is not None:
+        from hermes_cli import kanban_linear_show as kls
+
+        return kls.worker_show(args, tid, stage_reader)
     with _board(args.get("board"), verb="show", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
         task = _existing_task(kb, conn, tid)
