@@ -477,26 +477,6 @@ def test_staged_intake_is_not_reached_by_decompose_recompute_or_dispatch(default
     assert ready_control in spawned  # the spawn spy is live
 
 
-def test_validate_for_promotion_passes_only_the_untouched_staged_card(board):
-    conn = kb.connect(board)
-    r = li.intake_issue(conn, ENR, _ev(title="T", desc="d1\nd2"))
-    assert li.validate_for_promotion(conn, ENR, ISSUE_A) == r.task_id
-    with pytest.raises(li.IntakeRepresentationError):
-        li.validate_for_promotion(conn, ENR, ISSUE_B)  # no receipt
-    title, body = _stored(board, r.task_id)
-    _rewrite(board, r.task_id, title, body.replace('"d2"', '"d3"'))
-    with pytest.raises(li.IntakeRepresentationError):
-        li.validate_for_promotion(conn, ENR, ISSUE_A)  # text no longer the verified text
-    _rewrite(board, r.task_id, title, body)
-    assert li.validate_for_promotion(conn, ENR, ISSUE_A) == r.task_id
-    c = sqlite3.connect(str(board))
-    with c:
-        c.execute("UPDATE tasks SET status='triage' WHERE id=?", (r.task_id,))
-    c.close()
-    with pytest.raises(li.IntakeRepresentationError):
-        li.validate_for_promotion(conn, ENR, ISSUE_A)  # no longer staged
-
-
 def _dump(db: Path) -> str:
     c = sqlite3.connect(str(db))
     try:
@@ -527,8 +507,6 @@ def test_permanent_delete_scrubs_receipt_text_and_replay_is_held(board, path):
     assert again == li.IntakeResult(li.HELD, r.task_id, "mapped_card_missing")
     assert _tasks(board) == 0 and _receipts(board) == 1
     assert secret not in _dump(board)  # a held replay writes nothing back
-    with pytest.raises(li.IntakeRepresentationError):
-        li.validate_for_promotion(conn, ENR, ISSUE_A)
 
 
 def test_rolled_back_delete_keeps_card_and_receipt_text(board, monkeypatch):
@@ -584,20 +562,87 @@ def test_delivery_id_with_lone_surrogate_refused_on_first_intake_and_on_replay(b
         li.intake_issue(conn, ENR, _ev(delivery="d-\udfff"))
 
 
-def test_original_text_missing_table_is_none_but_a_lock_propagates(board):
-    """Prism e12ac288c1c7: every OperationalError read as "no receipt"."""
+def test_original_text_is_none_when_the_board_never_ran_intake(board):
+    """Prism e12ac288c1c7 (1/3): a missing receipt table is "no receipt", not an error."""
+    reader = sqlite3.connect(str(board))
+    try:
+        assert li.original_text(reader, ENR, ISSUE_A) is None
+    finally:
+        reader.close()
+
+
+class _LockedReceiptRead:
+    """Real connection; the receipt read (and only it) raises a real ``database is locked``.
+
+    Deterministic stand-in for a held writer lock: a WAL board lets readers through a writer's lock, so a second
+    connection cannot reliably provoke this on every runner (it did not on CI at 983f798a)."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.receipt_reads = 0
+
+    def execute(self, sql, *args):
+        if "FROM linear_intake_receipts" in sql:
+            self.receipt_reads += 1
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, *args)
+
+
+def test_original_text_propagates_a_lock_on_the_receipt_read(board):
+    """Prism e12ac288c1c7 (2/3): every OperationalError read as "no receipt"."""
+    li.intake_issue(kb.connect(board), ENR, _ev())
+    real = sqlite3.connect(str(board))
+    try:
+        locked = _LockedReceiptRead(real)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            li.original_text(locked, ENR, ISSUE_A)
+        assert locked.receipt_reads == 1  # the fault hit the receipt read, past the table-exists check
+    finally:
+        real.close()
+
+
+def test_original_text_propagates_a_real_rollback_journal_lock(board):
+    """Prism e12ac288c1c7 (2b/3): a real held lock, verified held before the assertion.
+
+    The board is switched to a rollback journal with every setup handle closed, because under WAL a writer's
+    EXCLUSIVE lock does not block readers (the CI failure at 983f798a)."""
+    setup = kb.connect(board)
+    li.intake_issue(setup, ENR, _ev())
+    setup.close()
+    c = sqlite3.connect(str(board))
+    try:
+        # Start from WAL whatever this runner's default is (CI boards are WAL, some pool hosts are not) ...
+        assert c.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        # ... then leave it, which needs every other handle closed.
+        assert c.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    finally:
+        c.close()
+    locker = sqlite3.connect(str(board), timeout=0, isolation_level=None)
     reader = sqlite3.connect(str(board), timeout=0)
     try:
-        assert li.original_text(reader, ENR, ISSUE_A) is None  # board never ran the intake
-        li.intake_issue(kb.connect(board), ENR, _ev())
-        locker = sqlite3.connect(str(board), timeout=0, isolation_level=None)
         locker.execute("BEGIN EXCLUSIVE")
+        probe = sqlite3.connect(str(board), timeout=0)
         try:
             with pytest.raises(sqlite3.OperationalError, match="locked"):
-                li.original_text(reader, ENR, ISSUE_A)
+                probe.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()  # the lock is real and held
         finally:
+            probe.close()
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            li.original_text(reader, ENR, ISSUE_A)
+        locker.execute("ROLLBACK")
+        assert li.original_text(reader, ENR, ISSUE_A) == ("Fix the thing", "")
+    finally:
+        if locker.in_transaction:
             locker.execute("ROLLBACK")
-            locker.close()
+        locker.close()
+        reader.close()
+
+
+def test_original_text_reads_the_receipt_once_present(board):
+    """Prism e12ac288c1c7 (3/3): the same reader returns the text when nothing is in the way."""
+    li.intake_issue(kb.connect(board), ENR, _ev())
+    reader = sqlite3.connect(str(board))
+    try:
         assert li.original_text(reader, ENR, ISSUE_A) == ("Fix the thing", "")
     finally:
         reader.close()

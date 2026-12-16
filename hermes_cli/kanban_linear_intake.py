@@ -23,8 +23,8 @@ parent or block kind, so nothing promotes it on its own. The auto-decomposer onl
 text never reaches a model and no child is minted from it; the dispatcher never spawns a ``blocked`` card. It is
 also unassigned, ``boomerang_wake=False``, and an explicit scratch card with no project (a project-scoped board named
 by the environment cannot claim it). ``created_by`` is a fixed local minter name, so mint policy (moratorium,
-ruling-citation checks) still applies to it. A later automated promotion must first pass
-:func:`validate_for_promotion`, a local check that the staged card is still the untouched intake card.
+ruling-citation checks) still applies to it. This module has no promotion path: moving a staged card out of the
+hold is out of scope here and needs its own atomic check-and-transition.
 
 Remote text is stored WHOLE and reversibly, never truncated: the title as ``Linear intake: <JSON string>`` and each
 description line as ``> <JSON string>`` under a header that states the line count. Every non-printable character
@@ -186,7 +186,8 @@ def _body(enrollment: Enrollment, event: IssueCreated, issue_id: str) -> str:
 def decode_card(title: str, body: str) -> Tuple[str, str]:
     """``(title, description)`` exactly as the provider sent them, read back from a stored intake card.
 
-    Raises :class:`IntakeRepresentationError` when the stored text is not a complete intake encoding."""
+    Raises :class:`IntakeRepresentationError` when the stored text is not a complete intake encoding. A lossless
+    text reader only: it authorizes nothing."""
     try:
         if not title.startswith(TITLE_PREFIX):
             raise ValueError("title prefix missing")
@@ -241,25 +242,6 @@ def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: st
     if row is None or row[3] is not None or row[1] is None or row[2] is None:
         return None
     return row[1], row[2]
-
-
-def validate_for_promotion(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str) -> str:
-    """The staged card's id when it may be promoted, else :class:`IntakeRepresentationError`. Read only.
-
-    The local check a later automated promotion runs first: the receipt is live (not a tombstone), the card exists,
-    is still :data:`STAGED_STATUS`, unassigned, minted by :data:`MINTER`, and its stored text decodes to exactly the
-    text verified at intake."""
-    row = _receipt_row(conn, enrollment, issue_id)
-    if row is None or row[3] is not None or row[1] is None or row[2] is None:
-        raise IntakeRepresentationError("linear intake: no live receipt for this issue; not promotable")
-    task = kb.get_task(conn, row[0])
-    if task is None:
-        raise IntakeRepresentationError("linear intake: the mapped card is missing; not promotable")
-    if task.status != STAGED_STATUS or task.assignee is not None or task.created_by != MINTER:
-        raise IntakeRepresentationError("linear intake: the card is no longer the staged intake card; not promotable")
-    if decode_card(task.title or "", task.body or "") != (row[1], row[2]):
-        raise IntakeRepresentationError("linear intake: the card text no longer matches the receipt; not promotable")
-    return task.id
 
 
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated) -> IntakeResult:
