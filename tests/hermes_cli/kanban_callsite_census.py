@@ -145,6 +145,8 @@ _cls("local_policy", "hermes_cli.kanban_requires_inherit.", "not_inherited_note"
 _cls("local_policy", "hermes_cli.kanban_handback_new_head.", "bounce_receipt", "bounced_note")
 _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
 _cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_gate")  # Linear backend claim/delete gate (t_5d679c8f)
+# the gate's one check of the board FILE (owner row, stored board, file identity); linear-sync calls it too (t_c373b737)
+_cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_settings")
 # operator comments posted during a live run, held into the handback (t_b2884e4e)
 _cls("local_policy", "hermes_cli.kanban_live_comments.", "handback_refusal", "poster_receipt", "record_context")
 
@@ -161,7 +163,8 @@ _cls("admin", "hermes_cli.kanban_create_placement.", "preview_line")
 _cls("admin", "hermes_cli.kanban_linear_in.", "ack_from_linear", "poll", "rebuild")
 _cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
-_cls("admin", "hermes_cli.kanban_linear_transport.", "LinearTransport")
+# linear-sync builds its transport the gate's way: kanban_linear_transport.build(...).bind(conn) (t_c373b737)
+_cls("admin", "hermes_cli.kanban.", "<dynamic:unbound.bind>")
 
 
 def classify(callee: str) -> str:

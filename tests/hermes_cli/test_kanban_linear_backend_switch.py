@@ -13,6 +13,7 @@ import json
 import re
 import sys
 import threading
+import time
 import types
 from pathlib import Path
 
@@ -364,6 +365,12 @@ def test_linear_gate_decides(tmp_path, monkeypatch, case):
         (home / "config.yaml").write_text(yaml.safe_dump({"kanban": {"backend": {"boards": {"default": "linear"}}}}),
                                           encoding="utf-8")
     with kb.connect_closing() as conn:
+        if case in ("no_linear_section", "incomplete_linear", "other_namespace"):
+            # the FILE carries an owner row: a config that no longer describes it is repair, never an unset board
+            with pytest.raises(lo.LinearOutRefused) as exc:
+                lo.linear_gate(conn, build=lambda enrollment: transport)
+            assert exc.value.code == lo.REFUSE_REPAIR
+            return
         gate = lo.linear_gate(conn, build=lambda enrollment: transport)
         tid = kb.create_task(conn, title="t", assignee="lane-a")
         claimed = kb.claim_task(conn, tid, linear_out=gate)
@@ -626,3 +633,255 @@ def test_a_fenced_caller_claim_does_no_pre_claim_flush(tmp_path, monkeypatch, fa
     assert len(fake.sends) == sends
     with kb.connect_closing() as conn:
         assert lo.card_state(conn, tid) == lo.PENDING and kb.get_task(conn, tid).status == "ready"
+
+
+# --- W3 cut 1 (t_c373b737): the board FILE says it is a Linear board ------------------------------------------------
+
+def _second_path(name: str, to: str) -> None:
+    """Board ``name`` (sorts before ``to``) whose kanban.db is a symlink to ``to``'s file: a second path, one file."""
+    kb.create_board(name)
+    alias = kb.board_dir(name) / "kanban.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{alias}{suffix}").unlink(missing_ok=True)
+    alias.symlink_to(kb.board_dir(to) / "kanban.db")
+    kb._INITIALIZED_PATHS.clear()
+
+
+def test_a_second_path_to_an_enrolled_file_runs_as_the_linear_board(tmp_path, monkeypatch, fake,
+                                                                     all_assignees_spawnable):
+    _home(tmp_path, monkeypatch, "second", linear=True, board="work")
+    _second_path("aaa", "work")                                         # first match by file identity: aaa, no config
+    kept = _created(cli("create", "kept", "--assignee", "lane-a", board="work"))
+    assert cli("archive", kept, board="aaa")["exit"] == 0
+    step = cli("archive", "--rm", kept, board="aaa")
+    assert step["exit"] == 1 and "never hard-deleted" in step["stderr"], step
+    fake.down = True
+    held = _created(cli("create", "held", "--assignee", "lane-a", board="work"))
+    claim = cli("claim", held, board="aaa")
+    assert claim["exit"] == 1 and lo.REFUSE_PENDING in claim["stderr"], claim
+    with kb.connect_closing(board="work") as conn:
+        assert kb.get_task(conn, kept) is not None and kb.get_task(conn, held).status == "ready"
+
+
+def _copy_board(home: Path, src: str = "default", dst: str = "copy", *, configure: bool = True) -> None:
+    """Export + import as a new board: the file copied byte for byte, configured with the same namespace/team/ws
+    (``configure=False``: the copy is named nowhere in the config)."""
+    import shutil
+
+    kb.create_board(dst)
+    with kb.connect_closing(board=src) as conn, kb.connect_closing(board=dst) as other:
+        src_path, dst_path = lo.board_path(conn), lo.board_path(other)
+    shutil.copyfile(src_path, dst_path)
+    if configure:
+        cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+        cfg["kanban"]["backend"]["boards"][dst] = "linear"
+        cfg["kanban"]["linear"]["boards"][dst] = LINEAR_CFG
+        (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    kb._INITIALIZED_PATHS.clear()
+
+
+def test_an_imported_copy_needs_repair_and_the_source_keeps_working(tmp_path, monkeypatch, fake,
+                                                                     all_assignees_spawnable):
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401
+
+    home = _home(tmp_path, monkeypatch, "copy-all", linear=True)
+    tid = _created(cli("create", "source card", "--assignee", "lane-a"))
+    other = _created(cli("create", "source other", "--assignee", "lane-a"))
+    _copy_board(home)
+    sends = len(fake.sends)
+    repair = f"linear: pending ({lo.REFUSE_REPAIR})"
+    for argv in (("edit", tid, "--title", "copy title"), ("comment", tid, "copy note"), ("priority", tid, "7"),
+                 ("assign", tid, "lane-b"), ("link", tid, other), ("unlink", tid, other),
+                 ("schedule", tid, "copy wait", "--at", "{at}"), ("unblock", tid), ("block", tid, "copy block", "--kind", "deferred", "--until", "+6h"),
+                 ("archive", other)):
+        step = cli(*(a.format(at=int(time.time()) + 3600) for a in argv), board="copy")
+        assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == repair, (argv, step)
+    claim = cli("claim", tid, board="copy")
+    assert claim["exit"] == 1 and lo.REFUSE_REPAIR in claim["stderr"], claim
+    assert cli("archive", "--rm", other, board="copy")["exit"] == 1
+    tool = json.loads(registry.dispatch("kanban_comment", {"task_id": tid, "body": "copy tool", "board": "copy"}))
+    assert tool["linear"] == {"status": "pending", "reason": lo.REFUSE_REPAIR}, tool
+    requests = []
+    with kb.scoped_current_board("copy"):
+        rc = kc._cmd_linear_sync(argparse.Namespace(rebuild=False), post=lambda *a, **k: requests.append(a) or {},
+                                 token_source=lambda: "token-synthetic")
+    assert rc == 2 and requests == []
+    assert len(fake.sends) == sends                                     # nothing sent for the copy
+    # the source: works, and none of its receipts mention the copy (the copy holds the same card ids)
+    for argv in (("edit", tid, "--title", "source two"), ("comment", tid, "source note"), ("priority", tid, "3")):
+        step = cli(*argv)
+        assert step["exit"] == 0 and "linear:" not in step["stdout"] + step["stderr"], (argv, step)
+    out = json.loads(registry.dispatch("kanban_comment", {"task_id": tid, "body": "source tool", "board": "default"}))
+    assert out["ok"] is True and "linear" not in out, out
+    assert cli("claim", tid)["exit"] == 0
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, tid) == lo.CONFIRMED
+
+
+def test_an_unconfigured_copy_still_reports_repair(tmp_path, monkeypatch, fake, all_assignees_spawnable):
+    """The copy is named nowhere in the config: its FILE still carries the owner row, so the verb's target mark
+    reports it, the claim is refused and nothing is sent."""
+    home = _home(tmp_path, monkeypatch, "copy-bare", linear=True)
+    tid = _created(cli("create", "source card", "--assignee", "lane-a"))
+    _copy_board(home, configure=False)
+    sends = len(fake.sends)
+    step = cli("edit", tid, "--title", "copy title", board="copy")
+    assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == f"linear: pending ({lo.REFUSE_REPAIR})", step
+    claim = cli("claim", tid, board="copy")
+    assert claim["exit"] == 1 and lo.REFUSE_REPAIR in claim["stderr"], claim
+    assert len(fake.sends) == sends
+
+
+def test_enroll_refuses_a_file_whose_owner_row_names_another_board(tmp_path, monkeypatch, fake):
+    home = _home(tmp_path, monkeypatch, "enrol-other", linear=True)
+    _copy_board(home)
+    with kb.connect_closing(board="copy") as conn:
+        with pytest.raises(lo.LinearOutRefused) as exc:
+            lo.enroll(conn, NS, board="copy")
+    assert exc.value.code == lo.REFUSE_REPAIR and "'default', not 'copy'" in str(exc.value)
+
+
+# --- W3 cut 2: every verb and every tool goes through the wrapper ----------------------------------------------------
+
+def test_schedule_reopen_request_review_and_the_review_tools_flush(tmp_path, monkeypatch, fake,
+                                                                   all_assignees_spawnable):
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401
+
+    from hermes_cli import kanban_identity
+    from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES
+
+    _home(tmp_path, monkeypatch, "verbs", linear=True)
+    monkeypatch.setenv("HERMES_PROFILE", "apollo")                    # the operator, in a chat session
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261216_120000_chat")
+    monkeypatch.setattr(kanban_identity, "_runs_under_operator_gateway", lambda name: True)
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+        monkeypatch.delenv(var, raising=False)
+    a = _created(cli("create", "scheduled", "--assignee", "lane-a"))
+    b = _created(cli("create", "reviewed", "--assignee", "lane-a"))
+    c = _created(cli("create", "tool reviewed", "--assignee", "lane-a"))
+    for card in (b, c):
+        assert cli("claim", card)["exit"] == 0
+    fake.down = True
+
+    def pending(card: str) -> str:
+        return f"linear: pending ({card}: read_failed)"
+
+    step = cli("schedule", a, "synthetic wait", "--at", str(int(time.time()) + 3600))
+    assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == pending(a), step
+    step = cli("request-review", b, "--summary", "synthetic review")
+    assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == pending(b), step
+    assert cli("unblock", a)["exit"] == 0 and cli("complete", a, "--summary", "synthetic done")["exit"] == 0
+    step = cli("reopen", a, "synthetic false completion")
+    assert step["exit"] == 0 and step["stdout"].splitlines()[-1] == pending(a), step
+    out = json.loads(registry.dispatch("kanban_request_review", {"task_id": c, "summary": "tool review",
+                                                                 "reviewer": "human", "board": "default"}))
+    assert out.get("linear", {}).get("status") == "pending", out
+    with kb.connect_closing() as conn:
+        status = kb.get_task(conn, c).status
+    assert status == "review", status
+    coverage = {"lenses": dict.fromkeys(REQUIRED_REVIEW_LENSES, "done"), "findings": 1, "items": ["F1 synthetic"],
+                "review_minutes": 5, "batch_id": "synthetic-r1", "head_sha": "0" * 40}
+    out = json.loads(registry.dispatch("kanban_request_changes", {"task_id": c, "reason": "synthetic changes",
+                                                                  "coverage": coverage, "board": "default"}))
+    assert out.get("ok") and out.get("linear", {}).get("status") == "pending", out
+    fake.down = False
+    assert cli("edit", a, "--title", "recovered")["exit"] == 0
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, a) == lo.CONFIRMED
+
+
+def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
+    return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+
+
+def _minimal_argv(parser: argparse.ArgumentParser) -> list[str]:
+    """The fewest arguments ``parser`` accepts: one value per required positional/option (a choice when it has
+    choices), and the first sub-verb of a nested sub-parser, filled the same way."""
+    argv: list[str] = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            name, sub = next(iter(action.choices.items()))
+            return argv + [name, *_minimal_argv(sub)]
+        if action.option_strings:
+            if action.required:
+                argv += [action.option_strings[0], str(next(iter(action.choices)) if action.choices else "x")]
+            continue
+        if action.nargs in ("?", "*", argparse.REMAINDER) or action.dest == "help":
+            continue
+        argv.append(str(next(iter(action.choices))) if action.choices else "1" if action.type is int else "t_00000000")
+    return argv
+
+
+def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypatch):
+    """No verb list: each subcommand the parser knows reaches its handler only through the wrapper (a new verb is
+    wrapped the day it is added). The handlers are recorders; the wrapper's mark is a spy."""
+    _home(tmp_path, monkeypatch, "enumerate", linear=False)
+    wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
+    parser = kc.build_parser(wrap.add_subparsers(dest="_top"))
+    actions = sorted(_subparsers(parser).choices)
+    ran: list[str] = []
+    marked: list[str] = []
+    monkeypatch.setattr(kc, "_HANDLERS", {a: (lambda args, a=a: ran.append(a) or 0) for a in kc._HANDLERS})
+    monkeypatch.setattr(kb, "linear_backend_configured", lambda: True)
+    monkeypatch.setattr(lo, "verb_marks", lambda *target: marked.append(list(ran)) or [])
+    # filesystem/git-only verbs with no board record (the documented dispatch before any board is opened)
+    unrecorded = {"boards", "repair", "clone", "base-check"}
+    missed = []
+    for action in actions:
+        ran.clear(), marked.clear()
+        argv = ["--board", "default", action, *_minimal_argv(_subparsers(parser).choices[action])]
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                kc.kanban_command(parser.parse_args(argv))
+        except SystemExit:
+            pass
+        if action in unrecorded:
+            assert action not in kc._HANDLERS and ran == [], action
+        elif not (ran == [action] and marked == [[]]):                 # marked once, before the handler ran
+            missed.append((action, argv, list(ran), list(marked), err.getvalue()[-300:]))
+    assert missed == []
+    assert set(kc._HANDLERS) <= set(actions) | {"ls", "update", "diag"}
+
+
+def test_every_kanban_tool_goes_through_the_linear_wrapper():
+    from tools.registry import registry
+    import tools.kanban_tools  # noqa: F401
+
+    names = registry.get_tool_names_for_toolset("kanban")
+    assert {"kanban_request_review", "kanban_request_changes", "kanban_show", "kanban_heartbeat"} <= set(names)
+    for name in names:
+        assert getattr(registry.get_entry(name).handler, "_linear_wrapped", False), name
+
+
+# --- W3 cut 3: conflicts first ---------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("door", ["cli", "dispatcher"])
+def test_a_pending_child_under_a_conflicted_parent_sends_nothing(tmp_path, monkeypatch, fake, all_assignees_spawnable,
+                                                                 door):
+    _home(tmp_path, monkeypatch, f"conflict-{door}", linear=True)
+    parent = _created(cli("create", "parent", "--assignee", "lane-a"))
+    child = _created(cli("create", "child", "--assignee", "lane-a"))
+    assert cli("link", parent, child)["exit"] == 0
+    assert cli("claim", parent)["exit"] == 0 and cli("complete", parent, "--summary", "done")["exit"] == 0
+    fake.faults = ["rewrite"]                                           # the parent's readback differs: conflict
+    assert cli("edit", parent, "--title", "parent two")["stdout"].splitlines()[-1].startswith("linear: conflict")
+    with kb.connect_closing() as conn:
+        kb.edit_task(conn, child, title="child edited behind the verbs")     # the child is pending
+        assert (lo.card_state(conn, parent), lo.card_state(conn, child)) == (lo.CONFLICT, lo.PENDING)
+    sends = len(fake.sends)
+    if door == "cli":
+        step = cli("claim", child)
+        assert step["exit"] == 1 and lo.REFUSE_PARENT_CONFLICT in step["stderr"], step
+    else:
+        spawned = []
+        with kb.connect_closing() as conn:
+            kb.dispatch_once(conn, spawn_fn=lambda task, ws, board=None: spawned.append(task.id) or None,
+                             board="default")
+        assert child not in spawned
+    assert len(fake.sends) == sends                                      # no flush was started for the child
+    assert _claim_rejections(child)[-1] == lo.REFUSE_PARENT_CONFLICT
+    with kb.connect_closing() as conn:
+        assert lo.card_state(conn, child) == lo.PENDING and kb.get_task(conn, child).status == "ready"
