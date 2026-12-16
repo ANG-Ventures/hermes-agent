@@ -28,7 +28,7 @@ def _agent(rig, said, *, display_kind=None):
     if display_kind:
         row["display_kind"] = display_kind
     steered = []
-    agent = SimpleNamespace(_persist_user_message_override=said, _turn_user_row=row,
+    agent = SimpleNamespace(_persist_user_message_override=said, _turn_user_row=row, _current_turn_id="turn-1",
                             steer=lambda text: steered.append(text) or True)
     rig.runner._running_agents[rig.ka] = agent
     return agent
@@ -91,6 +91,7 @@ async def test_a_steer_from_an_earlier_turn_does_not_carry_over(tmp_path, monkey
     agent = _agent(rig, "first turn")
     _gateway_steer(agent, _person("switch to priority speed"))
     agent._turn_user_row = {"role": "user", "content": "thanks"}   # the next turn opens
+    agent._current_turn_id = "turn-2"
     agent._persist_user_message_override = "thanks"
     out = await rig.call(action="set", speed="fast")
     assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
@@ -190,3 +191,127 @@ async def test_a_text_batch_of_two_senders_is_no_ones_consent(tmp_path, monkeypa
     _gateway_steer(agent, batch)
     out = await rig.call(action="set", effort="high")
     assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_steers_never_revives_a_withdrawn_request(tmp_path, monkeypatch):
+    """Outside read O1: unrelated steers must not evict the opener's "keep it normal" and revive
+    the earlier "go fast". Another participant's flood leaves the opener's steers alone; the
+    opener's own flood fails closed (an evicted steer may have been the withdrawal)."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("go fast")
+    agent = _agent(rig, "go fast")
+    _gateway_steer(agent, _person("no, keep it normal"))
+    for i in range(100):
+        _gateway_steer(agent, MessageEvent(text=f"note {i}", message_type=MessageType.TEXT,
+                                           source=_source("901", user_id="bob")))
+    out = await rig.call(action="set", speed="fast")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+    for i in range(100):
+        _gateway_steer(agent, _person(f"also check log {i}"))
+    assert len(agent._gateway_person_steers["steers"]["ace"]) == 64      # bounded per sender
+    out = await rig.call(action="set", speed="fast")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+
+
+@pytest.mark.asyncio
+async def test_a_reused_turn_row_does_not_carry_consent_into_the_next_turn(tmp_path, monkeypatch):
+    """Outside read O2: steers belong to the turn id, not the row object, which can be reused."""
+    rig = _Rig(tmp_path, monkeypatch)
+    rig.start_turn("x")
+    agent = _agent(rig, "first turn")
+    _gateway_steer(agent, _person("go fast"))
+    agent._current_turn_id = "turn-2"          # same row object, the next turn
+    agent._persist_user_message_override = "thanks"
+    out = await rig.call(action="set", speed="fast")
+    assert "only when the user asks" in out["error"] and rig.nothing_queued(), out
+    _gateway_steer(agent, _person("ok, go fast now"))   # this turn's own steer still counts
+    out = await rig.call(action="set", speed="fast")
+    assert out["status"] == "queued", out
+
+
+def test_a_steer_accepted_as_the_turn_changes_is_not_recorded():
+    """Outside read O2: the turn is read before the verb runs; a steer whose verb saw the turn
+    change is no consent in either turn."""
+    agent = SimpleNamespace(_turn_user_row={}, _current_turn_id="turn-1")
+
+    def _verb(text):
+        agent._current_turn_id = "turn-2"
+        return True
+    assert steer_with_provenance(agent, _verb, "go fast", internal=False, event=_person("go fast"))
+    assert smt._person_texts(agent, "turn-2", "", "ace") == []
+    assert smt._person_texts(agent, "turn-1", "", "ace") == []
+
+
+def test_a_recording_fault_never_fails_an_accepted_steer(monkeypatch):
+    """Outside read O3: the steer was delivered; recording it as consent is best-effort."""
+    import gateway.response_filters as rf
+    monkeypatch.setattr(rf, "display_kind_for_event", lambda event: 1 / 0)
+    agent = SimpleNamespace(_turn_user_row={}, _current_turn_id="turn-1")
+    assert steer_with_provenance(agent, lambda text: True, "go fast", internal=False, event=_person("go fast"))
+    assert smt._person_texts(agent, "turn-1", "", "ace") == []
+
+
+@pytest.mark.asyncio
+async def test_a_withdrawal_after_the_change_is_queued_stops_it(tmp_path, monkeypatch):
+    """Outside read O4: consent is asked again when the queued change applies."""
+    rig = _Rig(tmp_path, monkeypatch)
+    running = rig.start_turn("go fast")
+    agent = _agent(rig, "go fast")
+    out = await rig.call(action="set", speed="fast")
+    assert out["status"] == "queued", out
+    _gateway_steer(agent, _person("no, keep it normal"))
+    await rig.deliver(running)
+    assert rig.next_turn_overrides(rig.ka)[0] != "priority"
+    said = rig.runner._send_model_switch_followup.await_args.args[1]
+    assert said.startswith("⏸ Not applied: /fast") and "only when the user asks" in said, said
+
+
+@pytest.mark.parametrize("case", ["rejected", "classified_internal", "internal_flag", "bot", "no_sender"])
+def test_only_an_accepted_human_steer_with_a_sender_is_recorded(case):
+    """Outside read O5: each exclusion on its own."""
+    agent = SimpleNamespace(_turn_user_row={}, _current_turn_id="turn-1")
+    event, internal, accepted = _person("go fast"), False, True
+    if case == "rejected":
+        accepted = False
+    elif case == "classified_internal":
+        event._heartbeat_session_id = "hb"          # display classification only; internal=False
+    elif case == "internal_flag":
+        internal = True                              # the wrapper's flag only; the event looks human
+    elif case == "bot":
+        event.source.is_bot = True
+    elif case == "no_sender":
+        event.source.user_id = ""
+    steer_with_provenance(agent, lambda text: accepted, "go fast", internal=internal, event=event)
+    assert "_gateway_person_steers" not in vars(agent)
+    assert smt._person_texts(agent, "turn-1", "", "ace") == []
+    assert smt._person_texts(agent, "turn-1", "", "") == []
+
+
+def test_an_unknown_opener_takes_no_steer():
+    """Outside read O5: with no opener id, no steer counts, even one recorded with no sender."""
+    agent = SimpleNamespace(_gateway_person_steers={"turn": "t", "steers": {"": ["go fast"]}, "evicted": set()})
+    assert smt._person_texts(agent, "t", "hello", "") == ["hello"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_consent_recheck_applies_nothing(tmp_path, monkeypatch):
+    """Outside read O4: the apply-time check fails closed."""
+    rig = _Rig(tmp_path, monkeypatch)
+    running = rig.start_turn("go fast")
+    assert rig.runner._queue_agent_route_request(rig.ka, ["/fast fast"], recheck=lambda: 1 / 0) is None
+    await rig.deliver(running)
+    assert rig.next_turn_overrides(rig.ka)[0] != "priority"
+    said = rig.runner._send_model_switch_followup.await_args.args[1]
+    assert said.startswith("⏸ Not applied: /fast") and "ZeroDivisionError" in said, said
+
+
+def test_a_new_turn_clears_the_last_turns_steers():
+    """Outside read O2: the agent drops the steer record when a turn starts."""
+    from agent.turn_context import _bind_turn_identity
+    from run_agent import AIAgent
+    agent = AIAgent(api_key="test", base_url="http://127.0.0.1:9/v1", provider="openai-compat", model="test",
+                    enabled_toolsets=[], quiet_mode=True, skip_context_files=True, skip_memory=True)
+    agent._gateway_person_steers = {"turn": "old", "steers": {"ace": ["go fast"]}, "evicted": set()}
+    _bind_turn_identity(agent, None, None, None, None, None)
+    assert "_gateway_person_steers" not in vars(agent)

@@ -117,23 +117,42 @@ _INTERNAL_TURN_KIND = "internal_notification"
 _PERSON_STEERS_ATTR = "_gateway_person_steers"
 
 
-def _turn_user_texts(runner, session_key: str, user_id: str = "") -> list:
-    """Every person's message of the running turn, oldest first: the one that opened it, then each
-    one the gateway steered in mid-turn (the out-of-band user messages). Only the gateway's steer
-    path records the latter, from the platform event, so tool output or a page that imitates the
-    steer marker never counts (t_8a0c19d5). A steer counts only when ``user_id`` (the opener, whose
-    slash-command access the queued change runs under) sent it: in a shared thread another
-    participant's steer is not that user's consent."""
-    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    row = getattr(agent, "_turn_user_row", None)
+def _person_texts(agent, turn, opener: str, user_id: str) -> list:
+    """Every person's message of the running turn, oldest first: *opener* (the one that opened it),
+    then each one the gateway steered in mid-turn (the out-of-band user messages). Only the gateway's
+    steer path records the latter, from the platform event, so tool output or a page that imitates
+    the steer marker never counts (t_8a0c19d5). A steer counts only when ``user_id`` (the opener,
+    whose slash-command access the queued change runs under) sent it during *turn* (the turn id,
+    never the row object): another participant's steer is not that user's consent. When the cap
+    evicted some of that sender's steers, the opener no longer counts: an evicted steer may have
+    withdrawn it, so consent must come from a steer still kept (fail closed)."""
     try:
-        steers = list(agent.__dict__.get(_PERSON_STEERS_ATTR) or ()) if row is not None else []
-    except AttributeError:
-        steers = []
-    texts = [_current_user_text(runner, session_key)]
-    texts += [_senders_words(text) for turn_row, text, sender in steers
-              if turn_row is row and user_id and sender == str(user_id)]
+        state = vars(agent).get(_PERSON_STEERS_ATTR)
+    except TypeError:
+        state = None
+    steers, evicted = [], False
+    if turn and user_id and isinstance(state, dict) and state.get("turn") == turn:
+        steers = list((state.get("steers") or {}).get(str(user_id)) or ())
+        evicted = str(user_id) in (state.get("evicted") or ())
+    texts = ([] if evicted else [opener]) + [_senders_words(text) for text in steers]
     return [t for t in texts if t.strip()]
+
+
+def _consent_refusal(model: str, effort: str, speed: str, texts: list) -> str | None:
+    """The refusal when *texts* (the opener's words this turn, oldest first) do not ask for every
+    setting requested; None when they do. Run when the tool is called and again when the queued
+    change applies, so a withdrawal steered in between stops it."""
+    if model:
+        words = _model_words(model)
+        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions_a_model(words, text))):
+            return (f"'{model}' is not named in the user's message this turn; switch only "
+                    "to a model the user asked for, or ask the user.")
+    for value, normalize in ((effort, normalize_effort), (speed, normalize_speed)):
+        if value:
+            error = normalize(value, texts)[1]
+            if error is not None:
+                return error
+    return None
 
 
 def _newest_say(texts, mentions) -> str:
@@ -350,7 +369,10 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         return tool_error("set needs a model, an effort, a speed, or any of them.")
     model_result = None
     user_id = get_session_env("HERMES_SESSION_USER_ID", "")
-    texts = _turn_user_texts(runner, session_key, user_id)  # the opener's words this turn, oldest first
+    agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
+    turn = getattr(agent, "_current_turn_id", None) if getattr(agent, "_turn_user_row", None) is not None else None
+    opener = _current_user_text(runner, session_key)
+    texts = _person_texts(agent, turn, opener, user_id)  # the opener's words this turn, oldest first
 
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
@@ -358,10 +380,9 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        words = _model_words(model)
-        if not user_asked_for(words, _newest_say(texts, lambda text: _mentions_a_model(words, text))):
-            return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
-                              "to a model the user asked for, or ask the user.")
+        refused = _consent_refusal(model, "", "", texts)
+        if refused:
+            return tool_error(refused)
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -390,7 +411,9 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
         commands.append(f"/fast {tier}")  # after /model: the handler gates on the new route
         out["speed"] = {"requested": speed, "tier": tier}
     try:
-        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(session_key, commands, user_id=user_id))
+        refused = _call_on_loop(runner, lambda: runner._queue_agent_route_request(
+            session_key, commands, user_id=user_id,  # re-asked when it applies: a later "no" withdraws it
+            recheck=lambda: _consent_refusal(model, effort, speed, _person_texts(agent, turn, opener, user_id))))
     except Exception as exc:
         return tool_error(f"could not queue the switch: {type(exc).__name__}: {exc}")
     if refused:

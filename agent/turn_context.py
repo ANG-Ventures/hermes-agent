@@ -645,6 +645,8 @@ def _bind_turn_identity(
     agent._stream_callback = stream_callback  # picked up by _interruptible_api_call
     agent._persist_user_message_idx = None
     agent._turn_user_row = None
+    # gateway.run_busy.PERSON_STEERS_ATTR: last turn's steered messages are no consent in this one.
+    vars(agent).pop("_gateway_person_steers", None)
     agent._persist_user_message_override = persist_user_message
     agent._persist_user_message_timestamp = persist_user_timestamp
     agent._turn_user_at = None

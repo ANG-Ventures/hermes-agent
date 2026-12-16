@@ -369,6 +369,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     lock = _provenance_lock(agent) if agent is not None else None
     with lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
+        turn = getattr(agent, "_current_turn_id", None)  # the turn the steer is offered to, before the verb
         _RECORDING.active = True
         try:
             accepted = bool(verb(text))
@@ -377,35 +378,46 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
         if accepted and lock is not None:
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record)
         if accepted and not internal:
-            _record_person_steer(agent, event)
+            try:  # best-effort: a recording fault never turns an accepted steer into a failed one
+                _record_person_steer(agent, event, turn)
+            except Exception:
+                logger.warning("could not record a person's steer as consent", exc_info=True)
     return accepted
 
 
-# A person's message steered into the running turn: ``(turn user row, the sender's own text, sender user id)``.
-# Read by ``tools.session_model_tool`` as consent given in this turn (t_8a0c19d5), only when the sender is
-# the turn's opener (the user the queued slash commands run as). Only this gateway path writes it,
-# so a bypassing producer (kanban comment-inject, a delegate result) or text that imitates the steer marker
-# never counts. Entries are tied to the turn by the row's identity and dropped when another turn records.
+# A person's messages steered into the running turn: ``{"turn": turn id, "steers": {sender id: [text, ...]},
+# "evicted": {sender id, ...}}``. Read by ``tools.session_model_tool`` as consent given in this turn
+# (t_8a0c19d5), only when the sender is the turn's opener (the user the queued slash commands run as).
+# Only this gateway path writes it, so a bypassing producer (kanban comment-inject, a delegate result) or
+# text that imitates the steer marker never counts. Tied to ``agent._current_turn_id`` (new every turn;
+# the agent also clears it when a turn starts). Capped per sender, so one participant's flood cannot
+# evict another's withdrawal; a sender whose own entries were evicted is marked, and the reader then no
+# longer trusts that sender's older words (an evicted entry may have withdrawn them).
 PERSON_STEERS_ATTR = "_gateway_person_steers"
 
 
-def _record_person_steer(agent: Any, event: Any) -> None:
+def _record_person_steer(agent: Any, event: Any, turn: Any) -> None:
     from gateway.response_filters import display_kind_for_event
     if agent is None or event is None or display_kind_for_event(event) is not None:
         return  # no platform message, or a self-injected one (goal, loop, heartbeat, wake)
-    if getattr(getattr(event, "source", None), "is_bot", False) or getattr(event, "_mixed_senders", False):
+    source = getattr(event, "source", None)
+    if getattr(source, "is_bot", False) or getattr(event, "_mixed_senders", False):
         return  # a bot, or a text batch of several people's messages under the first sender's id
     text = getattr(event, "text", None)
-    row = getattr(agent, "_turn_user_row", None)
-    if not isinstance(text, str) or not text.strip() or row is None:
-        return
-    try:
-        attrs = agent.__dict__
-    except AttributeError:
-        return
-    kept = [e for e in attrs.get(PERSON_STEERS_ATTR) or () if e[0] is row][-(_STEER_ENTRIES_MAX - 1):]
-    sender = str(getattr(getattr(event, "source", None), "user_id", "") or "")
-    attrs[PERSON_STEERS_ATTR] = kept + [(row, text, sender)]
+    sender = str(getattr(source, "user_id", "") or "")
+    if (not isinstance(text, str) or not text.strip() or not sender or not turn
+            or getattr(agent, "_turn_user_row", None) is None or getattr(agent, "_current_turn_id", None) != turn):
+        return  # no words, no sender, or the turn ended or changed while the verb ran
+    attrs = agent.__dict__
+    state = attrs.get(PERSON_STEERS_ATTR)
+    if not isinstance(state, dict) or state.get("turn") != turn:
+        state = {"turn": turn, "steers": {}, "evicted": set()}
+    texts = state["steers"].setdefault(sender, [])
+    texts.append(text)
+    if len(texts) > _STEER_ENTRIES_MAX:
+        del texts[:-_STEER_ENTRIES_MAX]
+        state["evicted"].add(sender)
+    attrs[PERSON_STEERS_ATTR] = state
 
 
 def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:

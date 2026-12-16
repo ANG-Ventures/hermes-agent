@@ -380,7 +380,7 @@ class _FakeRunner:
         return SimpleNamespace(target_provider="gemini-bridge", new_model="gemini-3.5-pro",
                                warning_message=None), None
 
-    def _queue_agent_route_request(self, key, commands, user_id=""):
+    def _queue_agent_route_request(self, key, commands, user_id="", recheck=None):
         self.queued.append((key, commands))
         return None
 

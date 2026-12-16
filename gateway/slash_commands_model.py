@@ -14,7 +14,7 @@ import contextvars
 import dataclasses
 import logging
 import os
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from agent.i18n import t
 from gateway import model_cmd_timing as _mct
@@ -993,7 +993,8 @@ class GatewayModelCommandsMixin:
             return t("gateway.fast.preference_unavailable", route="<unreadable>")
         return self._fast_selection_refusal(tier, False, ctx)
 
-    def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "") -> Optional[str]:
+    def _queue_agent_route_request(self, session_key: str, commands: list, *, user_id: str = "",
+                                   recheck: Optional[Callable[[], Optional[str]]] = None) -> Optional[str]:
         """Run ``commands`` (``/model ... --session``, ``/reasoning <level>``, ``/fast <tier>``) through the typed
         handlers at this session's next turn boundary: as the adapter's post-delivery callback,
         after the running turn's reply is sent and before the next message is taken. The running
@@ -1002,7 +1003,9 @@ class GatewayModelCommandsMixin:
         ``user_id`` is the user whose message opened this turn: the commands run as that user, under
         the same slash-command access policy as if they had typed them.
 
-        One pending request per session: a later call in the same turn replaces the commands."""
+        One pending request per session: a later call in the same turn replaces the commands.
+        ``recheck`` runs when the commands apply; a refusal line from it (the user withdrew the
+        request after it was queued) cancels them, and so does an exception (fail closed)."""
         from gateway.platforms.event import MessageEvent, MessageType
 
         source = self._agent_route_source(session_key)
@@ -1029,7 +1032,7 @@ class GatewayModelCommandsMixin:
         generation = getattr(active, "_hermes_run_generation", None)
         pending = self.__dict__.setdefault("_agent_route_requests", {})
         prior = pending.get(session_key)
-        pending[session_key] = {"commands": list(commands), "generation": generation}
+        pending[session_key] = {"commands": list(commands), "generation": generation, "recheck": recheck}
         if prior is not None and prior.get("generation") == generation:
             return None  # the callback registered earlier this turn reads the new commands
         ctx = contextvars.copy_context()
@@ -1039,6 +1042,16 @@ class GatewayModelCommandsMixin:
             if not request:
                 return
             commands = list(request["commands"])
+            recheck = request.get("recheck")
+            if callable(recheck):
+                try:
+                    withdrawn = recheck()
+                except Exception as exc:
+                    withdrawn = f"the consent check failed: {type(exc).__name__}"
+                if withdrawn:
+                    await self._send_model_switch_followup(source, (
+                        f"⏸ Not applied: {', '.join(c.split()[0] for c in commands)} ({withdrawn})"))
+                    return
             for i, text in enumerate(commands):
                 event = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source)
                 before = self._session_model_overrides.get(session_key)
