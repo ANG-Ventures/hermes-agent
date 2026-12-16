@@ -1105,6 +1105,14 @@ def _site_triggers():
         m.setattr(kb, "claim_task", held)
         return "studio", "twin", "pause_hold \\(studio:m-1 stage=claim\\)"
 
+    def claim_linear(m, ctx):
+        from hermes_cli import kanban_linear_out as lo
+
+        def held(conn, task_id, **k):
+            raise lo.LinearOutRefused(lo.REFUSE_PENDING, f"cannot claim {task_id}: {lo.REFUSE_PENDING}")
+        m.setattr(kb, "claim_task", held)
+        return "studio", "twin", "did not spawn"
+
     def lane_route(m, ctx):
         import time as _time
         with kb.connect_closing() as conn:
@@ -1288,7 +1296,8 @@ def _site_triggers():
         "continue: _held is not None": foreign_scratch_kept,
         "route: _pinned_route": worktree_pinned,
         "continue: claimed is None": claim,
-        "fail: except _kph.PauseHeld (try: _kb.claim_task)": claim_pause,
+        "fail: except _kph.PauseHeld (try: _kb.gated_claim)": claim_pause,
+        "fail: except RuntimeError (try: _kb.gated_claim)": claim_linear,
         "continue: except Exception (try: _kb.apply_lane_model_override)": lane_route,
         "continue: except WorkspaceUnavailable (try: _kb._validate_workspace_admission)": workspace_unavailable,
         "continue: except Exception (try: _kb._validate_workspace_admission)": workspace_error,
