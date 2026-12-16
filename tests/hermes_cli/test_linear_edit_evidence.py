@@ -23,6 +23,8 @@ from hermes_cli.linear_edit_evidence import (
 
 S = Scope("ws-1", "issue-1", "description")
 ME = "agent"
+ATT = "attempt-2"
+OLD_ATT = "attempt-1"
 OTHER = "person"
 A, B, C, D = "text-A", "text-B", "text-C", "text-D"
 APPLIED, NOT_APPLIED, UNKNOWN = (
@@ -33,16 +35,22 @@ APPLIED, NOT_APPLIED, UNKNOWN = (
 
 
 def edit(base=A, proposed=B, scope=S):
-    return LocalEdit(scope, base, proposed, ME)
+    return LocalEdit(scope, base, proposed, ME, ATT)
 
 
 def obs(v, scope=S):
     return Observation(scope, v)
 
 
-def dv(did, actor, prior, current, scope=S, has_prior=True):
+_LINKED = object()
+
+
+def dv(did, actor, prior, current, scope=S, has_prior=True, attempt=_LINKED):
+    """Deliveries by ME default to this attempt; pass attempt= to override."""
+    if attempt is _LINKED:
+        attempt = ATT if actor == ME else None
     return Delivery(
-        scope, did, actor, has_prior, prior if has_prior else ABSENT, current
+        scope, did, actor, has_prior, prior if has_prior else ABSENT, current, attempt
     )
 
 
@@ -192,6 +200,30 @@ def test_proven_conflict_survives_ambiguous_actor():
     assert isinstance(r, Conflict) and r.also_unresolved == ("ambiguous_actor",)
 
 
+# --- attempt attribution: an earlier attempt's late delivery is not ours
+
+
+def test_earlier_attempt_delivery_does_not_stand_in_for_this_one():
+    # Attempt 1 wrote A->B; the field went back to A. Attempt 2 (A->B) crosses
+    # foreign A->C and replaces C. Only attempt 1's delivery has arrived.
+    old = dv("d-old", ME, A, B, attempt=OLD_ATT)
+    r = decide(edit(), obs(B), [old], APPLIED)
+    assert r == Hold(("local_transition_missing",), (B,))
+    unlinked = dv("d-old", ME, A, B, attempt=None)
+    r = decide(edit(), obs(B), [unlinked], APPLIED)
+    assert isinstance(r, Hold) and r.reasons == ("local_attempt_unlinked",)
+    # Once attempt 2's own delivery arrives, the loss is proven.
+    r = decide(edit(), obs(B), [old, dv("d-2", ME, C, B)], APPLIED)
+    assert isinstance(r, Conflict) and r.remote == (C,)
+
+
+def test_unlinked_local_delivery_never_clears():
+    for o in (A, B):
+        for outcome in (APPLIED, UNKNOWN, NOT_APPLIED):
+            r = decide(edit(), obs(o), [dv("d-1", ME, A, B, attempt=None)], outcome)
+            assert isinstance(r, Hold) and "local_attempt_unlinked" in r.reasons
+
+
 # --- not applied: stale base
 
 
@@ -223,8 +255,10 @@ def test_null_is_a_value_and_differs_from_empty_and_absent():
 
 
 def test_absent_base_or_observation_holds():
+    # Our delivery shows we replaced A, but A may have been the real base: hold,
+    # keep A, never claim an overwrite.
     r = decide(edit(base=ABSENT), obs(B), [dv("d-1", ME, A, B)], APPLIED)
-    assert isinstance(r, Conflict) and "base_unknown" in r.also_unresolved
+    assert r == Hold(("base_unknown",), (A, B))
     assert decide(edit(base=ABSENT), obs(B), [], APPLIED).reasons == ("base_unknown",)
     assert decide(edit(), obs(ABSENT), [dv("d-1", ME, A, B)], APPLIED).reasons == (
         "observed_unknown",
@@ -263,6 +297,8 @@ def test_mismatched_duplicate_rejected_identical_replay_accepted():
         Delivery(S, "", ME, True, A, B),  # no id
         Delivery(S, "d-1", "", True, A, B),  # empty actor
         Delivery(S, "d-1", ME, True, 7, B),  # not text/null
+        Delivery(S, "d-1", OTHER, True, A, B, ATT),  # foreign actor with our attempt
+        Delivery(S, "d-1", ME, True, A, B, ""),  # empty attempt
     ],
 )
 def test_invalid_delivery_rejected(bad):
@@ -276,7 +312,10 @@ def test_invalid_edits_rejected():
     assert "invalid_edit" in decide(edit(proposed=ABSENT), obs(A), [], APPLIED).reasons
     assert (
         "invalid_local_actor"
-        in decide(LocalEdit(S, A, B, ""), obs(A), [], APPLIED).reasons
+        in decide(LocalEdit(S, A, B, "", ATT), obs(A), [], APPLIED).reasons
+    )
+    assert (
+        "invalid_attempt" in decide(LocalEdit(S, A, B, ME), obs(A), [], APPLIED).reasons
     )
 
 
@@ -309,28 +348,41 @@ def test_diagnostics_carry_no_payload():
 # --- bounded exhaustive model check over small histories
 
 
-def _histories():
-    """Histories from base A: up to 2 foreign writes and at most one local write of B.
+# Optional prefix: an earlier local attempt wrote B and someone restored A, so
+# the edit's base is A again. Its delivery is linked to the old attempt, or
+# carries no attempt link at all.
+_PREFIXES = (
+    (),
+    ((ME, B, OLD_ATT), (OTHER, A, None)),
+    ((ME, B, None), (OTHER, A, None)),
+)
 
-    Yields (writes, local_applied). Each write is (actor, new). A write that does
-    not change the value emits no delivery (Linear sends changed fields only).
+
+def _histories():
+    """Histories ending at base A, then up to 2 foreign writes and at most one
+    write of B by this attempt.
+
+    Yields (writes, local_applied). Each write is (actor, new, attempt). A write
+    that does not change the value emits no delivery (Linear sends changed
+    fields only).
     """
     values = (A, B, C, D)
-    for nf in range(3):
-        for fvals in itertools.product(values, repeat=nf):
-            fw = [(OTHER, v) for v in fvals]
-            yield fw, False
-            for pos in range(nf + 1):
-                yield fw[:pos] + [(ME, B)] + fw[pos:], True
+    for prefix in _PREFIXES:
+        for nf in range(3):
+            for fvals in itertools.product(values, repeat=nf):
+                fw = [(OTHER, v, None) for v in fvals]
+                yield list(prefix) + fw, False
+                for pos in range(nf + 1):
+                    yield list(prefix) + fw[:pos] + [(ME, B, ATT)] + fw[pos:], True
 
 
 def _replay(writes):
     cur, ds, local_prior = A, [], None
-    for i, (actor, new) in enumerate(writes):
-        if actor == ME:
+    for i, (actor, new, attempt) in enumerate(writes):
+        if attempt == ATT:
             local_prior = cur
         if new != cur:
-            ds.append(dv(f"w{i}", actor, cur, new))
+            ds.append(dv(f"w{i}", actor, cur, new, attempt=attempt))
         cur = new
     return cur, ds, local_prior
 
@@ -358,7 +410,7 @@ def test_model_check_soundness_and_order_independence():
                     assert lost and local_prior in r.remote
                 if isinstance(r, Conflict) and r.reason == "stale_base":
                     assert final not in (A, B) and final in r.remote
-                if lost and any(d.actor == ME for d in got):
+                if lost and any(d.attempt == ATT for d in got):
                     assert isinstance(r, Conflict)
                 seen_vals = {final} | {v for d in got for v in (d.prior, d.current)}
                 if lost and isinstance(r, Hold) and local_prior in seen_vals:

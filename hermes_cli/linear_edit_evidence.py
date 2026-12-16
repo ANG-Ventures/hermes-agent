@@ -9,7 +9,8 @@ what a clean A -> B looks like.
 This module decides, for ONE field of ONE issue and ONE outstanding local edit,
 from evidence the caller has already authenticated and normalized:
 
-* the edit: exact base value and proposed value, plus the local actor id;
+* the edit: exact base value and proposed value, the local actor id, and an
+  id for this write attempt;
 * a durable, fresh observation of the field's current value;
 * webhook deliveries for the field (Linear "update" events: ``updatedFrom``
   carries the previous value of each changed field, ``data`` the current one,
@@ -34,6 +35,12 @@ Rules the code keeps (each has a test):
   value; the prior is never inferred from the current text.
 * Delivery ids are identities only, never a sequence. No timestamps are taken.
 * Silence is not completeness: a missing delivery holds, it never clears.
+* Only a delivery the caller has linked to THIS attempt speaks for our write.
+  An earlier attempt by the same actor can write the same text, and its late
+  delivery would otherwise stand in for ours. An unlinked delivery by the local
+  actor holds.
+* An unknown base holds: a delivery shows what our write replaced, not whether
+  that differed from a base nobody recorded.
 * The decision is a function of the delivery SET, so order, replay and late
   arrival cannot change it; proven conflict evidence is never dropped.
 * Diagnostics are fixed reason codes; no result repr contains field text.
@@ -114,6 +121,7 @@ class LocalEdit:
     base: Value = field(repr=False)
     proposed: Value = field(repr=False)
     local_actor: str = ""
+    attempt: str = ""
 
 
 @dataclass(frozen=True)
@@ -131,7 +139,9 @@ class Delivery:
     ``has_prior`` is whether ``updatedFrom`` carried the field. When it did,
     ``prior`` is that previous value (may be null); when it did not, ``prior``
     must be ABSENT. ``current`` is the value in ``data``. ``actor`` is the
-    attributable actor id, or None when it cannot be attributed.
+    attributable actor id, or None when it cannot be attributed. ``attempt``
+    is the local write attempt the caller has verifiably tied this delivery to,
+    or None when it has no such link (always None for foreign actors).
     """
 
     scope: Scope
@@ -140,6 +150,7 @@ class Delivery:
     has_prior: bool
     prior: Value = field(repr=False)
     current: Value = field(repr=False)
+    attempt: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -198,6 +209,8 @@ def _validate(
         errs.append("edit_changes_nothing")
     if not isinstance(edit.local_actor, str) or not edit.local_actor:
         errs.append("invalid_local_actor")
+    if not isinstance(edit.attempt, str) or not edit.attempt:
+        errs.append("invalid_attempt")
     if not isinstance(observed, Observation) or not _is_value(observed.value):
         errs.append("invalid_observation")
     elif observed.scope != edit.scope:
@@ -218,6 +231,13 @@ def _validate(
             errs.append("cross_scope_delivery")
             continue
         if d.actor is not None and (not isinstance(d.actor, str) or not d.actor):
+            errs.append("invalid_delivery")
+            continue
+        if d.attempt is not None and (
+            not isinstance(d.attempt, str)
+            or not d.attempt
+            or d.actor != edit.local_actor
+        ):
             errs.append("invalid_delivery")
             continue
         if not (_is_value(d.prior) and _is_value(d.current)) or d.current is ABSENT:
@@ -258,9 +278,19 @@ def decide(
     obs = observed.value
     full = [d for d in ds if d.has_prior]
     partial = [d for d in ds if not d.has_prior]
-    local = [d for d in full if d.actor == me]
-    foreign = [d for d in full if d.actor is not None and d.actor != me]
+
+    def this_attempt(d: Delivery) -> bool:
+        return d.actor == me and d.attempt == edit.attempt
+
     ambiguous = [d for d in ds if d.actor is None]
+    unlinked = [d for d in ds if d.actor == me and d.attempt is None]
+    local = [d for d in full if this_attempt(d)]
+    # Attributable transitions by anyone else, including our own earlier attempts.
+    foreign = [
+        d
+        for d in full
+        if d.actor is not None and not this_attempt(d) and d not in unlinked
+    ]
 
     # Every value known to have existed, for preservation.
     known = [obs, proposed]
@@ -274,16 +304,17 @@ def decide(
     # any other ambiguity and is never dropped by later evidence.
     ours = [d for d in local if d.current == proposed]
     if outcome is WriteOutcome.NOT_APPLIED and (
-        ours or any(d.actor == me and d.current == proposed for d in partial)
+        ours or any(this_attempt(d) and d.current == proposed for d in partial)
     ):
         return Rejected(("outcome_contradicts_delivery",))
-    overwritten = [d for d in ours if d.prior != base]
+    # With the base unknown, a prior other than our text is not proof of loss.
+    overwritten = [d for d in ours if d.prior != base and base is not ABSENT]
     if overwritten:
         holds = []
         if ambiguous:
             holds.append("ambiguous_actor")
-        if base is ABSENT:
-            holds.append("base_unknown")
+        if unlinked:
+            holds.append("local_attempt_unlinked")
         return Conflict(
             "local_write_overwrote_foreign_text",
             proposed,
@@ -298,6 +329,8 @@ def decide(
         holds.append("observed_unknown")
     if ambiguous:
         holds.append("ambiguous_actor")
+    if unlinked:
+        holds.append("local_attempt_unlinked")
     if any(d.current not in (base, proposed) for d in local):
         holds.append("unexplained_local_transition")
     if holds:
@@ -311,7 +344,7 @@ def decide(
 
     # APPLIED or UNKNOWN: only our own attributable delivery can say what we replaced.
     if not ours:
-        if any(d.actor == me and d.current == proposed for d in partial):
+        if any(this_attempt(d) and d.current == proposed for d in partial):
             return Hold(("local_prior_absent",), candidates)
         if outcome is WriteOutcome.UNKNOWN:
             return Hold(("write_outcome_unknown",), candidates)
