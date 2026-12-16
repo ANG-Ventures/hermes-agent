@@ -397,6 +397,44 @@ def test_untrusted_key_is_not_echoed():
     assert report.startswith("1 record discrepancies") and SENTINEL not in report, report
 
 
+TOKEN = "ghp_SENTINEL7f3aTokenShaped0123456789"  # id-like charset, not a minted id
+
+
+@pytest.mark.parametrize("cls,key", [
+    ("cards", TOKEN), ("cards", "t_SENTINEL"), ("comments", TOKEN), ("comments", "0123"),
+    ("links", TOKEN + "->" + TOKEN), ("links", "t_00000001->" + TOKEN), ("attachments", TOKEN),
+])
+def test_token_shaped_key_is_not_echoed(cls, key):
+    empty = {"schema": rs.SNAPSHOT_SCHEMA, "cards": {}, "comments": {}, "links": {}, "attachments": {}}
+    other = {**empty, cls: {key: {}}}
+    report = rs.format_report(rs.compare(empty, other))
+    assert report.startswith("1 record discrepancies"), report
+    assert key not in report and "SENTINEL" not in report and "key sha256=" in report, report
+
+
+def test_token_shaped_field_is_not_echoed():
+    snap = {"schema": rs.SNAPSHOT_SCHEMA, "cards": {"t_00000001": {"title": "x"}},
+            "comments": {}, "links": {}, "attachments": {}}
+    other = {**snap, "cards": {"t_00000001": {"title": "x", TOKEN: 1}}}
+    report = rs.format_report(rs.compare(snap, other))
+    assert TOKEN not in report and "field sha256=" in report, report
+    other = {**snap, "cards": {"t_00000001": {"title": "x", TOKEN: [1]}}}
+    with pytest.raises(ValueError) as exc:
+        rs.compare(snap, other)
+    assert TOKEN not in str(exc.value)
+
+
+def test_minted_ids_and_record_fields_stay_readable(boards):
+    conn_a, conn_b, ids = boards
+    for name in ("cards/changed-title-truncated-254", "comments/changed-author"):
+        _mutations(ids)[name][0](conn_b)
+    _sql(conn_b, "DELETE FROM task_links WHERE parent_id = ?", ids["p"])
+    got = _exactly(conn_a, conn_b)
+    report = rs.format_report(got)
+    assert "key sha256=" not in report and "field sha256=" not in report, report
+    assert ".title:" in report and ".author:" in report and "missing links[t_" in report, report
+
+
 @pytest.mark.parametrize("direction", ["absent-in-actual", "absent-in-expected"])
 def test_missing_field_is_not_equal_to_null(boards, direction):
     conn_a, conn_b, ids = boards

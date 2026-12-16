@@ -28,7 +28,8 @@ decision instead of silently dropping out of the comparison.
 
 Discrepancy output names the record class, key and field, never a stored string:
 text is reported by length and a sha256 prefix, an enum value only when it is in
-the schema's own vocabulary, and a key only when it has the shape of an id.
+the schema's own vocabulary, a key only when it has the shape kanban_db mints for
+that class, and a field name only when it is a record column.
 
 Text is read as raw bytes and decoded strictly, whatever ``text_factory`` the
 connection carries: a normal ``kanban_db`` connection decodes invalid UTF-8 to
@@ -94,7 +95,16 @@ ENUM_VALUES: dict[tuple[str, str], frozenset[str]] = {
     ("cards", "status"): frozenset(_kb.VALID_STATUSES),
     ("links", "kind"): frozenset(_kb.VALID_LINK_KINDS),
 }
-_SAFE_KEY = re.compile(r"[A-Za-z0-9_]{1,64}(->[A-Za-z0-9_]{1,64})?")
+# Key shapes shown verbatim in a report: the shape kanban_db itself mints for that
+# class (card ids ``t_`` + 8 hex, integer row ids). Any other key, however id-like,
+# is hashed: a key is stored data too.
+_CARD_ID = r"t_[0-9a-f]{8}"
+_KEY_SHAPES: dict[str, re.Pattern[str]] = {
+    "cards": re.compile(_CARD_ID),
+    "comments": re.compile(r"[1-9][0-9]{0,18}"),
+    "links": re.compile(_CARD_ID + "->" + _CARD_ID),
+    "attachments": re.compile(r"[1-9][0-9]{0,18}"),
+}
 _VALUE_TYPES = (type(None), int, float, str)
 _ABSENT = object()  # a field one record has and the other lacks; never equal to null
 
@@ -161,7 +171,7 @@ def _read_class(conn: sqlite3.Connection, cls: str, table: str,
         rec = _strict_row(table, cols, tuple(row))
         key = _record_key(rec, key_cols)
         if key in records:
-            raise ValueError(f"duplicate {cls} key {_safe_key(key)}")
+            raise ValueError(f"duplicate {cls} key {_safe_key(cls, key)}")
         records[key] = {c: rec[c] for c in cols if c not in key_cols}
     return dict(sorted(records.items()))
 
@@ -184,8 +194,15 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:12]
 
 
-def _safe_key(key: str) -> str:
-    return key if _SAFE_KEY.fullmatch(key) else f"key sha256={_digest(key)}"
+def _safe_key(cls: str, key: str) -> str:
+    shape = _KEY_SHAPES.get(cls)
+    return key if shape and shape.fullmatch(key) else f"key sha256={_digest(key)}"
+
+
+def _safe_field(cls: str, field: str) -> str:
+    table = RECORD_TABLES[cls][0] if cls in RECORD_TABLES else None
+    known = COLUMN_CLASSES[table]["record"] if table else ()
+    return field if field in known else f"field sha256={_digest(field)}"
 
 
 def _shape(cls: str, field: str, value: Any) -> str:
@@ -204,7 +221,7 @@ def _check_types(cls: str, record: dict[str, Any]) -> None:
     for field, value in record.items():
         if isinstance(value, bool) or not isinstance(value, _VALUE_TYPES):
             raise ValueError(f"unexpected {type(value).__name__} in {cls} field "
-                             f"{_safe_key(str(field))}")
+                             f"{_safe_field(cls, str(field))}")
 
 
 def compare(expected: dict[str, Any], actual: dict[str, Any]) -> list[Discrepancy]:
@@ -237,6 +254,7 @@ def format_report(discrepancies: list[Discrepancy]) -> str:
         return "records identical"
     lines = [f"{len(discrepancies)} record discrepancies"]
     for d in discrepancies:
-        where = f"{d.record_class}[{_safe_key(d.key)}]" + (f".{_safe_key(d.field)}" if d.field else "")
+        where = (f"{d.record_class}[{_safe_key(d.record_class, d.key)}]"
+                 + (f".{_safe_field(d.record_class, d.field)}" if d.field else ""))
         lines.append(f"{d.verdict} {where}" + (f": {d.detail}" if d.detail else ""))
     return "\n".join(lines)
