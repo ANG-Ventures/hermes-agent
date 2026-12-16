@@ -746,6 +746,11 @@ class GatewayInboundMixin:
         adapter = self._delivery_adapter_for(source)
         if adapter:
             _head = adapter._pending_messages.get(_quick_key)
+            if self._is_route_setting_turn(_head) or self._is_route_setting_turn(event):
+                # A settings request is its own turn (t_8a0c19d5): the FIFO never
+                # merges it; at the queue cap it refuses instead.
+                self._queue_or_replace_pending_event(_quick_key, event)
+                return
             if getattr(_head, "_leftover_steer", False) is True:
                 # A person's unread steer at the head: the merge would REPLACE it when it cannot merge
                 # (a photo whose download failed), where main's slot holds the next item. Queue behind

@@ -111,8 +111,23 @@ def _current_user_text(runner, session_key: str) -> str:
     marker = text.rfind(_BACKFILL_MARKER)
     if marker >= 0:
         text = text[marker + len(_BACKFILL_MARKER):]
+    text = _strip_sender_prefix(text)
     cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
     return text[:cut]
+
+
+def _strip_sender_prefix(text: str) -> str:
+    """The text without the '[<display name>] ' that gateway/run_inbound.py
+    _prefix_inbound_sender_context puts before a shared-chat message: a display name is not the
+    sender's words, so it never grants (t_8a0c19d5, Prism c21fc09d5ade)."""
+    from gateway.session import neutralize_untrusted_inline_text
+    from gateway.session_context import get_session_env
+    name = get_session_env("HERMES_SESSION_USER_NAME", "")
+    if not name:
+        return text
+    m = re.match(rf"\s*\[{re.escape(neutralize_untrusted_inline_text(name))}"
+                 r"(?: \| Slack user <@[^>\n]*>)?\] ", text)
+    return text[m.end():] if m else text
 
 
 # gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',

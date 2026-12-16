@@ -1001,9 +1001,8 @@ class GatewayBusySessionMixin:
         leftover_head = bool(getattr(existing, "_leftover_steer", False)) and budget_depth < budget_cap
         same_security_context = existing is not None and not leftover_head and (
             getattr(existing, "internal", False) == getattr(event, "internal", False)
-            # One sender per turn: a merged photo's caption would run under the head's sender.
-            and getattr(getattr(existing, "source", None), "user_id", None)
-            == getattr(getattr(event, "source", None), "user_id", None)
+            # A settings request is its own turn: never merged into, never merged (t_8a0c19d5).
+            and not self._is_route_setting_turn(existing) and not self._is_route_setting_turn(event)
             and getattr(existing, "allow_gateway_control", True)
             == getattr(event, "allow_gateway_control", True)
             and all(
@@ -1492,20 +1491,24 @@ class GatewayBusySessionMixin:
     # the message wait for the current turn to end; it never changes whether a switch is allowed.
     _ROUTE_SETTING_TURN_ATTR = "_gateway_route_setting_turn"
 
+    @classmethod
+    def _is_route_setting_turn(cls, event: Any) -> bool:
+        return getattr(event, cls._ROUTE_SETTING_TURN_ATTR, False) is True
+
     def _route_setting_own_turn(self, event: MessageEvent, session_key: str) -> bool:
-        """True (and *event* marked) when *event* is a person's text or voice message whose own words
-        (the text, and a voice note's successful transcripts) mention a model/effort/speed setting.
-        A message with an image keeps today's steer: its next turn would carry a generated image
-        description that session_model's opener check could read as the person's words. Bots and
-        internal events keep today's path too."""
+        """True (and *event* marked) when *event* is a person's plain text message (no attachment,
+        photo, voice note or other media) whose text mentions a model/effort/speed setting. Anything
+        with media keeps today's path: its turn would carry generated text (an image description, a
+        transcript) that session_model's opener check could read as the person's words. Bots and
+        internal events keep today's path too. A marked event is never merged with any other
+        pending input (``_queue_or_replace_pending_event``, ``_hm_merge_pending_for_source``)."""
         if getattr(event, "internal", False) or getattr(getattr(event, "source", None), "is_bot", False):
             return False
-        if self._busy_steer_image_paths(event) != []:   # an image, or media a steer cannot carry
+        if (getattr(event, "message_type", None) != MessageType.TEXT
+                or getattr(event, "media_urls", None) or getattr(event, "media_types", None)):
             return False
         from gateway.route_setting_mention import mentions_route_setting
-        transcripts = getattr(event, "_gateway_pending_stt_transcripts", None) or []
-        words = "\n".join([event.text or "", *(t for t in transcripts if isinstance(t, str))])
-        if not mentions_route_setting(words):
+        if not mentions_route_setting(event.text or ""):
             return False
         with contextlib.suppress(Exception):
             setattr(event, self._ROUTE_SETTING_TURN_ATTR, True)
@@ -2182,7 +2185,15 @@ class GatewayBusySessionMixin:
             _steer_later = effective_mode == "queue" and _steer_asked
             if _steer_later:
                 self._mark_steer_when_live(event)   # no live turn could take it yet (t_309612f7)
+            _setting_head = self._is_route_setting_turn(getattr(adapter, "_pending_messages", {}).get(session_key))
             self._queue_or_replace_pending_event(session_key, event)
+            if ((_setting_head or self._is_route_setting_turn(event))
+                    and getattr(event, "_gateway_accepted", False) is not True):
+                # Refused at the queue cap rather than merged into a settings request (t_8a0c19d5):
+                # say so instead of acknowledging a message that will never run.
+                _depth, _cap = self._queue_budget(session_key, adapter, event)
+                await self._send_busy_ack_reply(event, adapter, t("gateway.queue.cap_reached", cap=_cap))
+                return True
             if _steer_later:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
         # Store the message so it's processed as the next turn after the current run finishes (or is
