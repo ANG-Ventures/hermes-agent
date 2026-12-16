@@ -523,6 +523,26 @@ def test_merged_pr_surface_delivered_while_card_open_on_a_human(env, arm, delive
         assert _claims()[entry["key"]]["outcome"] == "stale"
 
 
+def test_completed_wake_with_merged_pr_reaches_the_owner_once(env):
+    """t_ec09a955 (t_e7f28660, 2026-12-16 00:34:59 PT): the merge pass closed the card naming hermes-home#17941,
+    merged 00:14 and LIVE 00:18; the fork child surfaced it and the read was refused as "summarized PR merged", so
+    the owner never heard the card closed (Ace asked "eta?" at 02:24). A `completed` wake IS the close; its merged
+    PR is the news, not a stale handback. RED without the fix: one stale-read comment, no turn."""
+    tid = _card(env)
+    _handback(tid, 71)
+    _worker_close(tid, summary=f"Apollo merge pass: {REPO}#71 landed on main; LIVE")
+    with kb.connect_closing() as conn, kb.write_txn(conn):   # closed by the merge pass on a human review
+        conn.execute("UPDATE tasks SET assignee = 'human:apollo' WHERE id = ?", (tid,))
+    entry = _claimed_entry(env, tid, row="completed", kind="completed", pr=f"{REPO}#71")
+    env["health"][(REPO, 71)] = {"state": "merged"}
+    assert ah.stale_surface_reason(entry, surfaced=True) is None
+    _run(env, entry, "completed", _verdict(entry, "surface", summary="#71 merged and LIVE; live receipt proof owed"))
+    turns = [str(getattr(e, "text", "")) for e in env["adapter"].handled]
+    assert len(turns) == 1, turns
+    assert _stale_read_comments(tid) == []
+    assert _claims()[entry["key"]]["outcome"] == "surfaced"
+
+
 def test_acknowledge_on_a_merged_pr_card_open_on_a_human_keeps_todays_behaviour(env):
     """t_2db728c5: only a `surface` verdict is delivered on a merged PR; an acknowledge on a card in review on a human
     is the receipt + one comment it always was, never a "the PR has merged" turn."""
@@ -2329,8 +2349,8 @@ def test_superseded_surfaced_finding_failed_turn_is_queued_and_delivered_once(en
 def test_dead_fork_original_wake_bypasses_only_the_newer_owner_comment_rule(env, case):
     """t_525de3f0 item 2 (gateway.log 2026-11-09 18:29:58, t_3ec99a93): a fork that died on
     context_length_exceeded owes its ORIGINAL wake; a newer owner comment does not refuse that one
-    re-delivery. The merged-PR rule still applies to it (Prism 48e96b19e34f), and an ordinary
-    surface handback under the same comment is still refused."""
+    re-delivery. An ordinary surface handback under the same comment is still refused. t_ec09a955: the wake is
+    on a `completed` event, so the merged-PR rule no longer refuses it (was Prism 48e96b19e34f): the close is owed."""
     tid = _card(env)
     _worker_close(tid, summary=f"PR {REPO}#72 ready")
     entry = _claimed_entry(env, tid)
@@ -2352,7 +2372,7 @@ def test_dead_fork_original_wake_bypasses_only_the_newer_owner_comment_rule(env,
         env["health"][(REPO, 72)] = {"state": "merged"}
     asyncio.run(ah.reconcile(env["runner"]))
     assert state.handbacks() == {}
-    if case == "fork_died":
+    if case.startswith("fork_died"):
         assert [t.text for t in env["adapter"].handled] == [entry["wake_text"]]
         assert state.get_claim(entry["key"])["resurface_delivered"] is True
     else:
