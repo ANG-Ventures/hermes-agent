@@ -156,7 +156,7 @@ GATEWAY_WAKE_META = "hermes_gateway_wake"
 
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
                        notification_category: str = "result", profile: Optional[str] = None,
-                       metadata: Optional[dict] = None, wake_kind: Optional[str] = None) -> None:
+                       metadata: Optional[dict] = None, wake_kind: Optional[str] = None) -> bool:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
@@ -164,7 +164,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
     delivered in-process under the caller's profile scope (see ``_self_post_chat_completion``).
     ``wake_kind`` (``gateway.wake_kind``) names the wake for its progress header; detail rides
     ``metadata`` (``wake_sub`` / ``wake_name`` / ``card_id``). Raises on failure so the caller can
-    rewind/retry."""
+    rewind/retry. Returns True only when the adapter accepted THIS event as a dead-home diversion
+    (recorded and inboxed, no turn: ``gateway/dead_home_wake.py``); False otherwise (t_f428d1c8)."""
     if adapter_supports_push(adapter):
         if source is None:
             raise ValueError("deliver_wake: push-capable adapter requires a SessionSource")
@@ -177,7 +178,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
                                              "notification_category": notification_category,
                                              GATEWAY_WAKE_META: True})
         await admit_internal_event(adapter, synth_event)
-        return
+        return getattr(synth_event, "_dead_home_diverted", False) is True
     if not session_id:
         raise ValueError("deliver_wake: non-push adapter (supports_async_delivery=False) "
                          "requires the raw session id to self-post the wake turn")
@@ -187,6 +188,7 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
     if notification_category == "diagnostic":
         extra["notification_category"] = notification_category
     await _self_post_chat_completion(adapter, text=text, session_id=session_id, **extra)
+    return False
 
 
 def _delegation_display_metadata(evt: dict) -> dict:

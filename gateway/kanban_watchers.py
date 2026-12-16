@@ -1889,8 +1889,8 @@ class GatewayKanbanWatchersMixin:
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
             from gateway.wake_kind import control_wake_identity
             _wake_kind, _wake_detail = control_wake_identity(params, text)
-            await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
-                               metadata={**(wake_metadata or {}), **_wake_detail})
+            diverted = await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
+                                          metadata={**(wake_metadata or {}), **_wake_detail})
         except Exception as exc:
             logger.warning(
                 "control wake failed on %s/%s: %s", platform_str, chat_id, exc,
@@ -1902,12 +1902,17 @@ class GatewayKanbanWatchersMixin:
             platform_str, chat_id, sub["thread_id"] or "-",
             profile or "default", identity.participant or "-",
         )
-        return {
+        result = {
             "delivered": True,
             "error": "",
             "chat_type": source.chat_type,
             "user_id": source.user_id or "",
         }
+        if diverted is True:
+            # This request's own event was diverted (no turn). ``delivered`` stays true for old
+            # clients; only this additive key says no turn ran (t_f428d1c8).
+            result["diverted"] = True
+        return result
 
     def _owns_kanban_dispatcher_lock(self) -> bool:
         """Return whether this gateway currently owns the singleton lock."""
