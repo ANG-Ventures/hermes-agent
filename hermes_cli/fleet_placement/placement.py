@@ -124,21 +124,24 @@ DEFERRED_REEMIT_S = 900.0    # a job still deferred for the same reason is re-lo
 FOOTPRINT_KEYS = ("ram_gb", "threads", "scratch_gb", "gpu_mb")
 # A host whose sample trips any of these is CLOSED for the tick (the signals that predicted 10-12 07:20:
 # %system 6 -> 33 with CPU 45 % idle; psi mem is the collapse itself).
-DEFAULT_CLOSED_WHEN = {"psi_mem_some10": 10.0, "psi_cpu_some10": 40.0, "system_pct": 25.0}
+# PSI cpu is no refusal in either admission mode (t_0b67f5cd / t_30bb4828, Ace 2026-12-08 23:59 "drop it"): the
+# readings stay on the sample and the decision line, but no closed_when / require_axes entry for them is read, a
+# table override or a caller's included.
+DEFAULT_CLOSED_WHEN = {"psi_mem_some10": 10.0, "system_pct": 25.0}
+PSI_CPU_AXES = ("psi_cpu_some10", "psi_cpu_some60")
 # Axes a sample MUST carry to be eligible (an unmeasured safety axis is CLOSED, never "ok"). The sampler row
 # (fleet-pressure.json) carries all of them; a direct probe that cannot read PSI passes a narrower set explicitly.
-REQUIRED_AXES = ("mem_available_gb", "load1", "load5", "psi_cpu_some10", "psi_mem_some10", "system_pct")
+REQUIRED_AXES = ("mem_available_gb", "load1", "load5", "psi_mem_some10", "system_pct")
 # ── scorer v2 (FWA R2c, t_f8a3b6c3; spec plans/2026-10-18_test-gate-onto-allocation-router-spec.md R2c) ──────────
 # The kill switch is the table's top-level ``scorer: v1|v2`` (env PLACEMENT_SCORER beats it, for drills and the
 # replay). v1 = the cpu axis as it was (physical cores - load - reserved threads, ``scorer_v1.cpu_saturable`` hosts
 # penalised instead of refused). v2 = capacity cores x mt_yield, occupancy = runnable work, CLOSED on CPU stall (PSI),
-# and speed enters the CHOICE (score = headroom_fraction x st_speed^alpha), never the gate.
+# and speed enters the CHOICE (score = headroom_fraction x st_speed^alpha), never the gate. (PSI cpu no longer
+# closes a host: t_30bb4828.)
 SCORERS = ("v1", "v2")
 DEFAULT_SCORER = "v1"
 SPEED_REL = Path("var") / "placement" / "host-speed.json"     # written by R2b (host-speed-derive); read-only here
 SEED_MT_YIELD_SMT2 = 1.3     # Ace 10-18 09:48: ci-box 166 = 128 x 1.3 until measured; SMT2 hosts only, else 1.0
-# CLOSED on PSI cpu some avg10 >= 40 is closed_when (DEFAULT_CLOSED_WHEN, both scorers); v2 adds avg60 >= 25
-V2_PSI_CPU_SOME60 = 25.0
 # t_aeb2c1f8: the table's top-level ``ramp_by_sample_age`` (true|false, absent = false) prices a ramp-listed lease at
 # its ramp for settle_s + the sample's age instead of settle_s of its own age (admission.Limits.ramp_by_sample_age).
 RAMP_BY_SAMPLE_AGE_KEY = "ramp_by_sample_age"
@@ -219,7 +222,11 @@ def _tree_root() -> Path:
 
 
 def _num(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    # an int too large for a float (10**400) is not a number here: float(v) would raise OverflowError later (F68 #3)
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _now(now) -> float:
@@ -321,6 +328,10 @@ class HostSpec:
     # t_31911eb0: ((axis, N | "P%"), ...) from hosts.<id>.fleet_cap, the host's ONE cap on fleet work
     # (admission.Limits.fleet_cap); () = no cap
     fleet_cap: tuple = ()
+    # t_19259706: hosts.<id>.settle_s (admission.Limits.settle_s), the host sampler's cpu_busy window: a lease older
+    # than it is in the sample. Absent / malformed = admission.DEFAULT_SETTLE_S (the rule before; deleting the key is
+    # the kill switch)
+    settle_s: float = admission.DEFAULT_SETTLE_S
     # t_6eb55df0: a managed-only row (_admitted_to_no_work) kept only because another row takes pressure from it: a
     # pressure source, never a placement target (policy_refusal ``closed:managed-only``, Prism 96cc3be46241)
     managed_only: bool = False
@@ -442,6 +453,27 @@ def _ramp_by_sample_age_errors(doc) -> List[str]:
     """The top-level ``ramp_by_sample_age`` switch (t_aeb2c1f8): absent, or exactly true|false."""
     v = doc.get(RAMP_BY_SAMPLE_AGE_KEY, False)
     return [] if isinstance(v, bool) else [f"{RAMP_BY_SAMPLE_AGE_KEY} must be true|false, not {v!r}"]
+
+
+def _settle_s_ok(v) -> bool:
+    """A positive finite number of seconds. An int too large for a float is malformed, never an OverflowError."""
+    try:
+        return _num(v) and v > 0
+    except OverflowError:
+        return False
+
+
+def _settle_s_of(h) -> float:
+    """hosts.<id>.settle_s at runtime: its value, or admission.DEFAULT_SETTLE_S when absent or malformed (t_30bb4828)."""
+    v = h.get("settle_s")
+    return float(v) if _settle_s_ok(v) else admission.DEFAULT_SETTLE_S
+
+
+def _settle_s_errors(doc) -> List[str]:
+    """hosts.<id>.settle_s (t_19259706): absent, or a positive number of seconds."""
+    hosts = doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {}
+    return [f"hosts.{hid}.settle_s must be a positive number of seconds, not {h['settle_s']!r}"
+            for hid, h in hosts.items() if isinstance(h, dict) and "settle_s" in h and not _settle_s_ok(h["settle_s"])]
 
 
 def validate(doc) -> List[str]:
@@ -574,6 +606,7 @@ def validate(doc) -> List[str]:
             elif h["cpu_saturable"] and _num(h.get("cores_reserve")) and h["cores_reserve"] > 0:
                 errs.append(f"hosts.{hid}: cpu_saturable with cores_reserve {h['cores_reserve']} > 0 (a saturable cpu axis keeps no cores back)")
     errs.extend(_ramp_by_sample_age_errors(doc))
+    errs.extend(_settle_s_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
         errs.append(f"scorer must be one of {list(SCORERS)}, not {sc!r}")
@@ -600,7 +633,8 @@ def validate(doc) -> List[str]:
         errs.append("closed_when must map axis -> number >= 0")
     elif isinstance(cw, dict):
         # an axis the Sample never carries would be a threshold nothing enforces (Prism 8479b28f): refuse it
-        bad = [k for k in cw if not k.startswith("_") and k not in REQUIRED_AXES]
+        # a psi_cpu key still validates (a rolling table keeps loading) and is never read (PSI_CPU_AXES)
+        bad = [k for k in cw if not k.startswith("_") and k not in REQUIRED_AXES and k not in PSI_CPU_AXES]
         if bad:
             errs.append(f"closed_when names unsupported axis(es) {bad}; supported: {list(REQUIRED_AXES)}")
     return errs
@@ -758,6 +792,24 @@ def _admitted_to_no_work(h: Mapping) -> bool:
     return not any(isinstance(v, dict) and v.get("eligible") is True for v in (h.get("consumers") or {}).values())
 
 
+def load_errors(doc) -> List[str]:
+    """The validate() errors that make load_hosts() refuse the table: all of them but a malformed hosts.<id>.settle_s,
+    which reads as admission.DEFAULT_SETTLE_S on that host (HostSpec.settle_s) and is printed once; validate() stays
+    strict for the lint (t_30bb4828, F63). The table readers (scripts/lib/table_readers.py) ask this, not validate().
+    By construction: it validates a copy of the document without each malformed settle_s, so a nested value that also
+    trips another rule (a rank key inside it) never refuses the table (F68 #1)."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("hosts"), dict):
+        return validate(doc)
+    settle = _settle_s_errors(doc)
+    for e in settle:
+        _print_once(("settle_s", e), f"placement: {e}; read as {admission.DEFAULT_SETTLE_S:g} s")
+    bad = {hid for hid, h in doc["hosts"].items()
+           if isinstance(h, dict) and "settle_s" in h and not _settle_s_ok(h["settle_s"])}
+    hosts = {hid: ({k: v for k, v in h.items() if k != "settle_s"} if hid in bad else h)
+             for hid, h in doc["hosts"].items()}
+    return validate({**doc, "hosts": hosts})
+
+
 def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[str] = None, root: Optional[Path] = None) -> HostTable:
     """The host table. Each host's cores / threads / clock come from ``inventory`` ({host: discovered row}; default
     read_inventory(inventory_path(table))) first, the table second (FWA R2a). A host with neither, or whose discovered
@@ -771,7 +823,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
         raise PlacementError(f"{p}: missing") from exc
     except (OSError, ValueError) as exc:
         raise PlacementError(f"{p}: unreadable: {type(exc).__name__}: {exc}") from exc
-    errs = validate(doc)
+    errs = load_errors(doc)
     if errs:
         raise PlacementError(f"{p}: {len(errs)} error(s): " + "; ".join(errs))
     if scorer is not None and scorer not in SCORERS:
@@ -859,6 +911,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
+            settle_s=_settle_s_of(h),
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True)
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
@@ -1401,12 +1454,15 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
         h.psi_cpu_some10, h.psi_cpu_some60 = sample.psi_cpu_some10, sample.psi_cpu_some60
         h.occupancy, h.occupancy_src = sample.occupancy
         h.capacity = spec.cpu_capacity
+    require_axes = tuple(a for a in require_axes if a not in PSI_CPU_AXES)
     missing = [a for a in require_axes if a not in spec.unmeasurable_axes and not _num(getattr(sample, a, None))]
     if missing:
         h.reason = "closed:unmeasured " + ",".join(missing)
         return h
     required = set(require_axes) - set(spec.unmeasurable_axes)
     for axis, thr in closed_when.items():
+        if axis in PSI_CPU_AXES:
+            continue
         v = getattr(sample, axis, None)
         if not _num(v):
             if axis in required:
@@ -1448,15 +1504,11 @@ def _headroom_v2(h: Headroom, spec: HostSpec, sample: Sample, fp: Footprint,
                  reserved: Optional[Footprint]) -> Headroom:
     """Scorer v2 cpu axis (R2c). Capacity = cores x mt_yield - cores_reserve; occupancy = runnable work
     (Sample.occupancy: EWMA of procs_running - 1, net of D-state by construction; else load net of D-state);
-    CLOSED on CPU stall: PSI cpu some avg10 >= 40 (closed_when) or avg60 >= 25 (load itself never closes a host). A negative
+    PSI cpu closes nothing (t_30bb4828), and load itself never closes a host. A negative
     cpu headroom REFUSES (headroom is the hard gate, 10-12 17:08): with SMT capacity and runnable-only occupancy the
     axis no longer reads a 59 %-busy 256-thread box as 'over', which is what cpu_saturable papered over. The score
     is the binding fraction; choose() multiplies it by st_speed^alpha among the eligible."""
     occ = h.occupancy
-    p60 = sample.psi_cpu_some60       # avg10 >= 40 already closed the host above (closed_when)
-    if _num(p60) and float(p60) >= V2_PSI_CPU_SOME60:
-        h.reason = f"closed:psi_cpu_some60 {p60:g} >= {V2_PSI_CPU_SOME60:g}"
-        return h
     if occ is None:
         h.reason = "closed:unmeasured occupancy"
         return h
@@ -1510,7 +1562,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
                             ramp_cpus=spec.ramp_cpus,
                             ramp_by_sample_age=spec.ramp_by_sample_age,
-                            fleet_cap=spec.fleet_cap)
+                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s)
 
 
 def need_of(fp: Footprint) -> "admission.Estimate":
@@ -1733,7 +1785,7 @@ def _headroom_utilization(h: Headroom, spec: HostSpec, sample: Sample, fp: Footp
         h.mem_gb, h.cores = v.free["mem_gb"], v.free["cpu"] * float(sample.ncpu)    # cores = CPUs of room left
     # the leases admit() counted, at admit()'s price (Prism 8e3aa5ad12d5; ramp t_7566ba56)
     held = admission.live_leases(leases, spec.name, row.get("at"), ramp=dict(lim.ramp_cpus), now=now,
-                                 by_sample_age=lim.ramp_by_sample_age)
+                                 by_sample_age=lim.ramp_by_sample_age, cpu_settle_s=lim.settle_s)
     h.reserved_gb, h.reserved_threads = held.ram_gb, held.cpus
     if fp.scratch_gb > 0 and _num(sample.scratch_free_gb):
         h.scratch_gb = float(sample.scratch_free_gb) - (reserved.scratch_gb if reserved else 0.0) - fp.scratch_gb
@@ -1937,11 +1989,11 @@ def _band_pressure(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, c
             ctx = ctx.for_host(table, spec.name)
         return _band_utilization(spec, sample, fp, consumer=consumer, closed_when=closed_when, ctx=ctx,
                                  reserved=reserved, now=_now(now), root=root, table=table)
-    req = tuple(a for a in require_axes if a not in spec.unmeasurable_axes)
+    req = tuple(a for a in require_axes if a not in spec.unmeasurable_axes and a not in PSI_CPU_AXES)
     measured = tuple(a for a in req if _num(getattr(sample, a, None)))
     missing = [f"{a} unmeasured" for a in req if a not in measured]
     tripped = [f"{a} {float(getattr(sample, a)):g} >= {thr:g}" for a, thr in closed_when.items()
-               if _num(getattr(sample, a, None)) and float(getattr(sample, a)) >= thr]
+               if a not in PSI_CPU_AXES and _num(getattr(sample, a, None)) and float(getattr(sample, a)) >= thr]
     if sample.load is None or sample.mem_available_gb is None:
         # a measured refusal stays hot even with load/memory missing (Prism b30ecb4466e4)
         return ("hot", tripped + missing) if tripped else (None, missing or ["load/memory unmeasured"])
