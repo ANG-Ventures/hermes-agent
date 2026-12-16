@@ -177,3 +177,28 @@ def test_rehome_resolves_the_fallback_profile_only_when_the_home_names_none(
         subs = [s["notifier_profile"] for s in kbn.list_notify_subs(conn, tid)]
     assert calls == ([] if has_profile else [1])
     assert subs == (["default"] if has_profile else ["fallback"])
+
+
+def test_rehome_leaves_the_card_untouched_when_the_profile_resolver_raises(board, monkeypatch):
+    """Prism 511ff17f6669 (#1042): a raising resolver must not leave a split home
+    (session_id moved, subscription and home_moved event not)."""
+    def boom():
+        raise PermissionError("board unreadable")
+    monkeypatch.setattr(kc, "_profile_identity", boom)
+    origin = json.loads(SESSIONS[S_BOOK]["origin_json"])
+    origin.pop("profile")
+    row = {"origin_json": json.dumps(origin)}
+    tid = _card_homed_in_vcna()
+
+    def snapshot():
+        with kb.connect_closing() as conn:
+            return (kb.get_task(conn, tid).session_id,
+                    [dict(s) for s in kbn.list_notify_subs(conn, tid)],
+                    [(e.kind, e.payload) for e in kb.list_events(conn, tid)])
+
+    before = snapshot()
+    with kb.connect_closing() as conn, pytest.raises(PermissionError):
+        kc.rehome_apply(conn, tid, S_BOOK, row, hr.home_from_row(S_BOOK, row).target)
+    assert snapshot() == before
+    assert before[0] == S_VCNA
+    assert board == [], "no pointer line for a move that did not happen"
