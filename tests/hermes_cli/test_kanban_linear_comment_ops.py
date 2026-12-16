@@ -242,6 +242,98 @@ def test_storage_errors_fail_visibly_without_echoing_content(tmp_path):
         ops.list_pending(junk)
 
 
+@pytest.mark.parametrize("path", ["", ":memory:", "file::memory:?cache=shared", "file:example.db?mode=memory"])
+def test_transient_or_uri_store_refused(tmp_path, monkeypatch, path):
+    # 33bb896bfa4a: an in-memory/temp database would hand back a comment id that dies with the process.
+    monkeypatch.chdir(tmp_path)
+    before = sorted(tmp_path.iterdir())
+    with pytest.raises(ops.CommentOpStorageError) as exc:
+        ops.reserve(path, INV, ENR, ISSUE, ACTOR, BODY)
+    assert "Build finished" not in str(exc.value)
+    for call in (lambda: ops.lookup(path, INV), lambda: ops.list_pending(path),
+                 lambda: ops.confirm(path, INV, ops.CommentReadback(INV, "ws-example", "team-example", ISSUE,
+                                                                     ACTOR, BODY))):
+        with pytest.raises(ops.CommentOpStorageError):
+            call()
+    assert sorted(tmp_path.iterdir()) == before    # nothing created under a URI-looking name
+
+
+class _SyncSpy:
+    """Wraps a real connection; records the applied ``synchronous`` level, or forces a fake readback."""
+
+    def __init__(self, conn, seen, forced=None):
+        self._conn, self._seen, self._forced = conn, seen, forced
+
+    def execute(self, sql, *args):
+        cur = self._conn.execute(sql, *args)
+        if sql.strip().upper() == "PRAGMA SYNCHRONOUS":
+            value = cur.fetchone()[0] if self._forced is None else self._forced
+            self._seen.append(value)
+            return _OneRow(value)
+        return cur
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class _OneRow:
+    def __init__(self, value):
+        self._value = value
+
+    def fetchone(self):
+        return (self._value,)
+
+
+def _spy_connect(monkeypatch, seen, forced=None):
+    real = ops.connect_tracked
+    monkeypatch.setattr(ops, "connect_tracked", lambda *a, **k: _SyncSpy(real(*a, **k), seen, forced))
+
+
+def test_reservation_commits_with_synchronous_extra_applied(store, monkeypatch):
+    # 76ff3853e300: the store asks for synchronous=EXTRA (3) and reads it back before writing.
+    seen = []
+    _spy_connect(monkeypatch, seen)
+    ops.reserve(store, INV, ENR, ISSUE, ACTOR, BODY)
+    assert seen and all(v == 3 for v in seen)
+
+
+def test_synchronous_not_applied_fails_visibly_before_write(store, monkeypatch):
+    seen = []
+    _spy_connect(monkeypatch, seen, forced=2)      # FULL, not EXTRA: the setting did not take
+    with pytest.raises(ops.CommentOpStorageError) as exc:
+        ops.reserve(store, INV, ENR, ISSUE, ACTOR, BODY)
+    assert "synchronous" in str(exc.value) and "Build finished" not in str(exc.value)
+    monkeypatch.undo()
+    assert ops.lookup(store, INV) is None
+
+
+def test_list_pending_is_insertion_order_not_clock_or_id(store, monkeypatch):
+    # 2699857fc4be: same-second reservations, a clock that steps backwards, and ids that sort the other way.
+    clock = iter([2_000_000_000, 2_000_000_000, 1_000_000_000])
+    monkeypatch.setattr(ops.time, "time", lambda: next(clock, 1_500_000_000))
+    order = [INV_B, INV, "00000000-0000-4000-8000-000000000001"]
+    for inv in order:
+        ops.reserve(store, inv, ENR, ISSUE, ACTOR, BODY)
+    assert [p.invocation_id for p in ops.list_pending(store)] == order
+    c = sqlite3.connect(str(store))
+    c.execute("VACUUM")
+    c.close()
+    assert [p.invocation_id for p in ops.list_pending(store)] == order
+    ops.confirm(store, INV_B, _readback(ops.lookup(store, INV_B)))
+    assert [p.invocation_id for p in ops.list_pending(store)] == order[1:]
+
+
+@pytest.mark.parametrize("field", ["enrollment_id", "workspace_id", "team_id"])
+@pytest.mark.parametrize("form", [INV.upper(), INV.replace("-", ""), INV.replace("-", "").upper()])
+def test_invocation_equal_to_scope_id_refused_canonically(store, field, form):
+    # 15aadf321742: an uppercase or unhyphenated spelling of the invocation UUID is still the same id.
+    vals = dict(enrollment_id="enr-example", workspace_id="ws-example", team_id="team-example")
+    vals[field] = form
+    with pytest.raises(ops.CommentOpInputError):
+        ops.reserve(store, INV, Enrollment(**vals), ISSUE, ACTOR, BODY)
+    assert not store.exists() or ops.list_pending(store) == []
+
+
 def test_module_is_offline():
     src = Path(ops.__file__).read_text(encoding="utf-8")
     for mod in ("urllib", "http.client", "requests", "httpx", "socket", "linear_client"):

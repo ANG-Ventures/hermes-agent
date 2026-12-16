@@ -39,6 +39,7 @@ from os import PathLike
 from typing import List, Optional, Union
 
 from hermes_cli.kanban_linear_intake import Enrollment
+from hermes_cli.sqlite_safe_read import connect_tracked
 
 DB_FILENAME = "linear-comment-ops.db"
 PENDING = "pending"
@@ -47,10 +48,13 @@ CONFIRMED = "confirmed"
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SCOPE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
+_SYNC_EXTRA = 3  # PRAGMA synchronous = EXTRA: the rollback journal's directory is synced on every commit too
 
+# ``seq`` is the explicit INTEGER PRIMARY KEY so insertion order survives VACUUM (implicit rowids may not).
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_comment_ops ("
-    " invocation_id TEXT PRIMARY KEY,"
+    " seq INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " invocation_id TEXT NOT NULL UNIQUE,"
     " comment_id TEXT NOT NULL UNIQUE,"
     " enrollment_id TEXT NOT NULL,"
     " workspace_id TEXT NOT NULL,"
@@ -139,18 +143,37 @@ def _scope(value: object, name: str) -> str:
     return value
 
 
+def _canon_id(value: str) -> str:
+    """Canonical lowercase hyphenated form of a UUID-shaped id; any other id unchanged."""
+    try:
+        return str(uuid.UUID(value))
+    except ValueError:
+        return value
+
+
 def _connect(path: StorePath) -> sqlite3.Connection:
     # isolation_level=None: every transaction below is an explicit BEGIN IMMEDIATE ... COMMIT.
     try:
-        conn = sqlite3.connect(str(path), timeout=30.0, isolation_level=None)
+        conn = connect_tracked(str(path), timeout=30.0, isolation_level=None)
     except sqlite3.Error as exc:
         raise CommentOpStorageError(f"linear comment op: cannot open store ({type(exc).__name__})") from None
     try:
-        conn.execute("PRAGMA synchronous = FULL")
+        # An in-memory or temp database (":memory:", "", a mode=memory URI) has no file behind "main" and
+        # would hand out a comment id that dies with the process: refuse it before any write.
+        main = [r for r in conn.execute("PRAGMA database_list").fetchall() if r[1] == "main"]
+        if not main or not main[0][2]:
+            raise CommentOpStorageError("linear comment op: store is not a durable file")
+        conn.execute(f"PRAGMA synchronous = {_SYNC_EXTRA}")
+        applied = conn.execute("PRAGMA synchronous").fetchone()
+        if not applied or applied[0] != _SYNC_EXTRA:
+            raise CommentOpStorageError("linear comment op: synchronous=EXTRA not applied; refused")
         conn.execute(_DDL)
     except sqlite3.Error as exc:
         conn.close()
         raise CommentOpStorageError(f"linear comment op: store unusable ({type(exc).__name__}: {exc})") from None
+    except CommentOpStorageError:
+        conn.close()
+        raise
     return conn
 
 
@@ -173,7 +196,7 @@ def reserve(path: StorePath, invocation_id: str, enrollment: Enrollment, issue_i
                 for n in ("enrollment_id", "workspace_id", "team_id"))
     act = _scope(actor, "actor")
     digest = body_sha256(body)
-    if inv == issue or inv in enr:
+    if inv == issue or inv in {_canon_id(x) for x in enr}:
         raise CommentOpInputError("linear comment op: invocation_id must be its own identifier; refused")
     want = (*enr, issue, act, digest)
     conn = _connect(path)
@@ -216,11 +239,11 @@ def lookup(path: StorePath, invocation_id: str) -> Optional[CommentOp]:
 
 
 def list_pending(path: StorePath) -> List[CommentOp]:
-    """Every reservation not yet confirmed by a readback, oldest first: the reconciliation worklist."""
+    """Every reservation not yet confirmed by a readback, in reservation (insertion) order: the worklist."""
     conn = _connect(path)
     try:
         rows = conn.execute(f"SELECT {_COLS} FROM linear_comment_ops WHERE status = ? "
-                            "ORDER BY reserved_at, invocation_id", (PENDING,)).fetchall()
+                            "ORDER BY seq", (PENDING,)).fetchall()
         return [CommentOp(*r) for r in rows]
     except sqlite3.Error as exc:
         raise _storage(exc) from None
