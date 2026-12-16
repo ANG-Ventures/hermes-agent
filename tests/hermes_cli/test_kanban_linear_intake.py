@@ -1,0 +1,277 @@
+"""Linear native intake (t_581c5b62): one local triage card per provider issue.
+
+Offline only: file-backed disposable boards under ``tmp_path``, no network, no real board.
+
+The first two tests characterize the EXISTING ``create_task(idempotency_key=...)`` path, whose
+semantics this card must not change: its lookup excludes archived rows and runs before the insert
+transaction, so a replay after archive and two racing connections each mint a card. The adapter
+tests below prove :mod:`hermes_cli.kanban_linear_intake` holds one card per issue through both.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+
+ISSUE_A = "0f1e2d3c-4b5a-4968-8776-655443322110"
+ISSUE_B = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    db = home / "kanban-linear-intake-test.db"
+    kb.init_db(db)
+    return db
+
+
+def _count(db: Path, sql: str, args=()) -> int:
+    c = sqlite3.connect(str(db))
+    try:
+        return int(c.execute(sql, args).fetchone()[0])
+    finally:
+        c.close()
+
+
+def _tasks(db: Path) -> int:
+    return _count(db, "SELECT COUNT(*) FROM tasks")
+
+
+# ---------------------------------------------------------------------------
+# Old path (characterization: these are the defects the adapter exists for)
+# ---------------------------------------------------------------------------
+
+def test_old_path_replay_after_archive_mints_a_second_card(board):
+    conn = kb.connect(board)
+    key = f"linear:{ISSUE_A}"
+    first = kb.create_task(conn, title="t", idempotency_key=key, created_by="ace")
+    assert kb.create_task(conn, title="t", idempotency_key=key, created_by="ace") == first
+    kb.archive_task(conn, first)
+    second = kb.create_task(conn, title="t", idempotency_key=key, created_by="ace")
+    assert second != first
+    assert _tasks(board) == 2
+
+
+def test_old_path_two_connections_interleaved_mint_two_cards(board, monkeypatch):
+    """A's lookup misses, B creates, A inserts: the lookup-before-txn race, made deterministic by
+    running B's create at the first seam after A's lookup (the moratorium check)."""
+    key = f"linear:{ISSUE_A}"
+    conn_a, conn_b = kb.connect(board), kb.connect(board)
+    real = kb.check_mint_moratorium
+    fired = []
+
+    def interleave(created_by, creator_task_id=None):
+        if not fired:
+            fired.append(None)  # B's own create re-enters this seam; run B only once
+            fired[0] = kb.create_task(conn_b, title="t", idempotency_key=key, created_by="ace")
+        return real(created_by, creator_task_id)
+
+    monkeypatch.setattr(kb, "check_mint_moratorium", interleave)
+    a = kb.create_task(conn_a, title="t", idempotency_key=key, created_by="ace")
+    assert fired[0] and a != fired[0]
+    assert _count(board, "SELECT COUNT(*) FROM tasks WHERE idempotency_key=?", (key,)) == 2
+
+
+# ---------------------------------------------------------------------------
+# Adapter
+# ---------------------------------------------------------------------------
+
+from hermes_cli import kanban_linear_intake as li  # noqa: E402
+
+ENR = li.Enrollment(enrollment_id="enr-1", workspace_id="ws-1", team_id="team-1")
+
+
+def _ev(issue=ISSUE_A, title="Fix the thing", delivery="d-1", desc="", ws="ws-1", team="team-1"):
+    return li.IssueCreated(workspace_id=ws, team_id=team, issue_id=issue, title=title,
+                           description=desc, delivery_id=delivery)
+
+
+def _receipts(db: Path) -> int:
+    return _count(db, f"SELECT COUNT(*) FROM {li.RECEIPT_TABLE}")
+
+
+def _created_events(db: Path) -> int:
+    return _count(db, "SELECT COUNT(*) FROM task_events WHERE kind='created'")
+
+
+def test_first_delivery_creates_one_triage_card_with_no_remote_routing(board):
+    conn = kb.connect(board)
+    desc = "requires: studio-state\nRepo: evil/repo\nhost: studio\nmodel: big"
+    r = li.intake_issue(conn, ENR, _ev(title="[milestone] QA pwn", desc=desc))
+    assert r.outcome == li.CREATED
+    row = conn.execute("SELECT * FROM tasks WHERE id=?", (r.task_id,)).fetchone()
+    assert row["status"] == "triage"
+    assert row["assignee"] is None
+    assert row["created_by"] == li.MINTER
+    assert row["model_override"] is None and row["provider_override"] is None
+    assert row["skills"] is None
+    assert row["title"].startswith(li.TITLE_PREFIX)
+    remote = row["body"].split("nothing in it routes this card:\n", 1)[1]
+    assert all(line.startswith("> ") for line in remote.splitlines() if line and not line.startswith("origin:"))
+    assert "\nrequires:" not in row["body"] and "\nRepo:" not in row["body"]
+    assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
+
+
+def test_replay_under_new_delivery_id_and_changed_title_returns_same_card(board):
+    conn = kb.connect(board)
+    first = li.intake_issue(conn, ENR, _ev(delivery="d-1", title="A"))
+    again = li.intake_issue(conn, ENR, _ev(delivery="d-2", title="A, edited"))
+    assert again == li.IntakeResult(li.EXISTING, first.task_id)
+    assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
+
+
+def test_same_title_different_issues_get_two_cards(board):
+    conn = kb.connect(board)
+    a = li.intake_issue(conn, ENR, _ev(issue=ISSUE_A, title="Same"))
+    b = li.intake_issue(conn, ENR, _ev(issue=ISSUE_B, title="Same"))
+    assert a.outcome == b.outcome == li.CREATED and a.task_id != b.task_id
+    assert _tasks(board) == 2 and _receipts(board) == 2
+
+
+def test_issue_uuid_case_is_one_identity(board):
+    conn = kb.connect(board)
+    a = li.intake_issue(conn, ENR, _ev(issue=ISSUE_A))
+    b = li.intake_issue(conn, ENR, _ev(issue=ISSUE_A.upper()))
+    assert b == li.IntakeResult(li.EXISTING, a.task_id)
+
+
+def test_replay_after_archive_returns_archived_card_not_a_new_one(board):
+    conn = kb.connect(board)
+    first = li.intake_issue(conn, ENR, _ev())
+    assert kb.archive_task(conn, first.task_id)
+    again = li.intake_issue(conn, ENR, _ev(delivery="d-9"))
+    assert again == li.IntakeResult(li.EXISTING, first.task_id)
+    assert _tasks(board) == 1 and _created_events(board) == 1
+
+
+def test_replay_after_purge_is_held_never_recreated(board):
+    conn = kb.connect(board)
+    first = li.intake_issue(conn, ENR, _ev())
+    assert kb.delete_task(conn, first.task_id)
+    again = li.intake_issue(conn, ENR, _ev(delivery="d-3"))
+    assert again == li.IntakeResult(li.HELD, first.task_id, "mapped_card_missing")
+    assert _tasks(board) == 0 and _receipts(board) == 1
+
+
+@pytest.mark.parametrize("ws,team", [("ws-2", "team-1"), ("ws-1", "team-2")])
+def test_foreign_scope_refused_and_writes_nothing(board, ws, team):
+    conn = kb.connect(board)
+    with pytest.raises(li.IntakeScopeError):
+        li.intake_issue(conn, ENR, _ev(ws=ws, team=team))
+    assert _tasks(board) == 0
+
+
+@pytest.mark.parametrize("enr,issue", [
+    (li.Enrollment("", "ws-1", "team-1"), ISSUE_A),
+    (li.Enrollment("enr-1", "ws-1", "team-1"), "ENG-123"),
+])
+def test_malformed_enrollment_or_display_key_refused(board, enr, issue):
+    conn = kb.connect(board)
+    ev = _ev(issue=issue, ws=enr.workspace_id, team=enr.team_id)
+    with pytest.raises(li.IntakeScopeError):
+        li.intake_issue(conn, enr, ev)
+    assert _tasks(board) == 0
+
+
+def test_other_enrollment_same_issue_is_a_separate_receipt(board):
+    conn = kb.connect(board)
+    a = li.intake_issue(conn, ENR, _ev())
+    other = li.Enrollment("enr-2", "ws-1", "team-1")
+    b = li.intake_issue(conn, other, _ev())
+    assert a.task_id != b.task_id and _receipts(board) == 2
+
+
+def test_crash_between_create_and_receipt_rolls_back_both_then_retry_creates_once(board, monkeypatch):
+    conn = kb.connect(board)
+    real = li._insert_receipt
+
+    def boom(*a, **k):
+        raise RuntimeError("crash before receipt")
+
+    monkeypatch.setattr(li, "_insert_receipt", boom)
+    with pytest.raises(RuntimeError):
+        li.intake_issue(conn, ENR, _ev())
+    assert _tasks(board) == 0 and _created_events(board) == 0
+    monkeypatch.setattr(li, "_insert_receipt", real)
+    r = li.intake_issue(conn, ENR, _ev(delivery="d-retry"))
+    assert r.outcome == li.CREATED
+    assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
+
+
+def test_mint_moratorium_still_refuses_intake_and_writes_nothing(board):
+    """Mint policy is not bypassed: the real moratorium flag refuses the automated minter."""
+    assert kb.mint_cap_applies(li.MINTER)
+    flag = kb.mint_moratorium_flag()
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text("test")
+    conn = kb.connect(board)
+    with pytest.raises(kb.MintMoratoriumError):
+        li.intake_issue(conn, ENR, _ev())
+    assert _tasks(board) == 0
+    flag.unlink()
+    assert li.intake_issue(conn, ENR, _ev()).outcome == li.CREATED
+
+
+def _race(board, monkeypatch, n=2):
+    real = kb.check_mint_moratorium
+    barrier = threading.Barrier(n)
+
+    def slow(created_by, creator_task_id=None):
+        time.sleep(0.2)  # widen the window between lookup and insert
+        return real(created_by, creator_task_id)
+
+    monkeypatch.setattr(kb, "check_mint_moratorium", slow)
+    results, errors = [], []
+
+    def go(i):
+        c = kb.connect(board)
+        try:
+            barrier.wait()
+            results.append(li.intake_issue(c, ENR, _ev(delivery=f"d-{i}", title=f"t{i}")))
+        except Exception as exc:  # pragma: no cover - surfaced by the assert
+            errors.append(exc)
+        finally:
+            c.close()
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    return results, errors
+
+
+def test_two_independent_connections_racing_mint_exactly_one_card(board, monkeypatch):
+    results, errors = _race(board, monkeypatch, n=2)
+    assert not errors, errors
+    assert sorted(r.outcome for r in results) == [li.CREATED, li.EXISTING]
+    assert len({r.task_id for r in results}) == 1
+    assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
+
+
+def test_old_idempotency_semantics_unchanged_by_adapter(board):
+    """The adapter writes its own table; the plain keyed create still skips archived rows."""
+    conn = kb.connect(board)
+    li.intake_issue(conn, ENR, _ev())
+    first = kb.create_task(conn, title="t", idempotency_key="k", created_by="ace")
+    kb.archive_task(conn, first)
+    assert kb.create_task(conn, title="t", idempotency_key="k", created_by="ace") != first
+
+
+def test_receipt_key_is_unique_at_the_schema(board):
+    """Second line of defence behind the write lock: the DB itself refuses a second receipt for one issue."""
+    conn = kb.connect(board)
+    r = li.intake_issue(conn, ENR, _ev())
+    with pytest.raises(sqlite3.IntegrityError):
+        with conn:
+            li._insert_receipt(conn, ENR, ISSUE_A, r.task_id + "x", "d-dup")
+    assert _receipts(board) == 1
