@@ -571,11 +571,12 @@ def clear_cache() -> None:
         _disk_loaded.clear()
 
 
-def _matches(query: str, *, wait: bool = True) -> Tuple[Optional["_Index"], List[Tuple[float, int, int, bool]]]:
+def _matches(query: str, *, wait: bool = True, max_wait: Optional[float] = None
+             ) -> Tuple[Optional["_Index"], List[Tuple[float, int, int, bool]]]:
     terms = _query_terms(query or "")
     if not terms:
         return None, []
-    index = _get_index(wait=wait)
+    index = _get_index(wait=wait, max_wait=max_wait)
     if index is None:
         if not wait:
             _bump(hint_index_unready=1)
@@ -667,12 +668,12 @@ def previously_hinted(texts: Iterable[Any]) -> set:
     return names
 
 
-def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int = MAX_HINTS
-                      ) -> Tuple[str, List[str]]:
+def build_skill_hints(query: str, *, exclude: Iterable[str] = (), max_hints: int = MAX_HINTS,
+                      max_wait: Optional[float] = None) -> Tuple[str, List[str]]:
     """``(hint_block, names)`` for at most ``max_hints`` clearly relevant skills not in
     ``exclude``; ``("", [])`` when nothing clears the bar or no current index is ready within
-    ``HINT_INDEX_WAIT_SECONDS``. Never loads a skill."""
-    index, rows = _matches(query, wait=False)  # waits <= HINT_INDEX_WAIT_SECONDS when cold
+    ``max_wait`` (default ``HINT_INDEX_WAIT_SECONDS``). Never loads a skill."""
+    index, rows = _matches(query, wait=False, max_wait=max_wait)  # bounded wait when cold
     # Exclusion is by canonical identity: a skill hinted under an alias is not hinted again
     # under its current name, nor the other way round.
     excluded = {index.canon[index.by_name[n]] for n in exclude if n in index.by_name} if index else set()
