@@ -384,20 +384,26 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
             _RECORDING.active = False
         if accepted and lock is not None:
             _record_steer_entry(agent, text, internal=internal, fresh=fresh, record=record,
-                                consent=_steer_consent(event, internal))
+                                consent=_steer_consent(event, internal, record))
     return accepted
 
 
-def _steer_consent(event: Any, internal: bool) -> Optional[tuple]:
+def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[tuple]:
     """``(sender id, raw typed text)`` of a person's plain text message, else None: no attachment,
     voice, image or inlined file text counts as the sender's words for session_model. A batch that merged
-    several messages is refused: its text need not all be the sender's (the batch keeps the first source)."""
+    several messages is refused: its text need not all be the sender's (the batch keeps the first source).
+    Where the adapter kept an inbound record (Telegram), a forwarded message is refused and the text is the
+    record's raw message text, not the event text the adapter expanded (hidden link targets)."""
     try:
         if (internal or event is None or getattr(event, "internal", False)
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
                 or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
             return None
         sender, text = getattr(event.source, "user_id", None), event.text
+        if isinstance(record, dict):
+            if record.get("forwarded") or record.get("merged"):
+                return None
+            text = record.get("text")
         return (str(sender), text) if sender and isinstance(text, str) and text.strip() else None
     except Exception:
         return None
