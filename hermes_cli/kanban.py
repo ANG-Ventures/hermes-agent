@@ -5619,8 +5619,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     if token_source is None and not (cid and secret):
         return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     with kbc.connect_closing() as conn:
-        capture = lo.enroll(conn, enr["namespace"])  # idempotent for the same namespace
-        try:  # one viewer query: a token of another workspace is refused before any write
+        try:  # one viewer query, before anything is created: a token of another workspace is refused
             tr = klt.LinearTransport(conn, enr["team_id"], enr["namespace"], token_source or (
                 lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)), enr["workspace_id"],
                 post=post or lc.http_post)
@@ -5629,6 +5628,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
         except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
             print(f"viewer: failed: {type(exc).__name__}: {exc}")
             return 3
+        capture = lo.enroll(conn, enr["namespace"])  # idempotent for the same namespace
         inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                                   kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
         held = 0
@@ -5639,6 +5639,16 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
         except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
             held += 1
             print(f"poll: failed: {type(exc).__name__}: {exc}")
+            rep = li.PollReport()
+        for iid, outcome, task, _ in rep.intake:  # a native issue's card is not outbound work: map it, send no text
+            if task and outcome in (kli.CREATED, kli.EXISTING):
+                if outcome == kli.CREATED:
+                    li.ack_from_linear(conn, inbound, task)
+                try:
+                    tr.map_native(iid, task)
+                except (klt.TransportRefused, klt.LinearError, lc.TeamPinViolation) as exc:
+                    held += 1
+                    print(f"pending {task}: map: {exc}")
         cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
         cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
         for card in sorted(cards):

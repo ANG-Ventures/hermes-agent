@@ -104,7 +104,9 @@ class FakeLinear:
         return {"comment": {"id": c["id"], "body": c["body"], "issue": self._node(self.issues[c["issue"]])}}, None
 
     def _Comments(self, v):
-        return {"issue": {"comments": self._comment_page(v["id"], v["after"])}}, None
+        i = self.issues[v["id"]]
+        return {"issue": {"id": i["id"], "team": {"id": i["team"]},
+                          "comments": self._comment_page(v["id"], v["after"])}}, None
 
     def _Issues(self, v):
         rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]),
@@ -247,7 +249,7 @@ def test_lost_create_reply_is_retried_under_the_same_id_without_a_second_issue(b
     assert {v["input"]["id"] for op, v in fake.requests if op == "IssueCreate"} == {_rid(board, "card", a)}
 
 
-def test_create_answered_duplicate_reads_the_issue_and_updates_it(board):
+def test_create_answered_duplicate_is_read_and_compared_never_updated_over(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
     a = kb.create_task(board, title="alpha card", body="")
@@ -255,9 +257,24 @@ def test_create_answered_duplicate_reads_the_issue_and_updates_it(board):
     lo.flush(board, a, tr)
     iid = _rid(board, "card", a)
     fake.issues[iid]["attachments"].clear()
+    fake.person_edit(iid, title="person bravo card")  # a person edited the issue the lost create made
     fake.hide[iid] = len(lt.READ_DELAYS) + 1  # the pre-read (retried: a send is unconfirmed) and the send miss it
+    assert lo.flush(board, a, tr).status != lo.CONFIRMED
+    assert fake.ops().count("IssueCreate") == 2 and "IssueUpdate" not in fake.ops() and len(fake.issues) == 1
+    assert fake.issues[iid]["title"] == "person bravo card"
+
+
+def test_create_answered_duplicate_with_the_same_text_confirms(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    fake.lose.add("IssueCreate")
+    lo.flush(board, a, tr)
+    iid = _rid(board, "card", a)
+    fake.issues[iid]["attachments"].clear()
+    fake.hide[iid] = len(lt.READ_DELAYS) + 1
     assert lo.flush(board, a, tr).status == lo.CONFIRMED
-    assert fake.ops().count("IssueCreate") == 2 and "IssueUpdate" in fake.ops() and len(fake.issues) == 1
+    assert "IssueUpdate" not in fake.ops() and len(fake.issues) == 1
 
 
 def test_stale_read_after_an_update_is_retried_not_held_as_a_conflict(board):
@@ -335,6 +352,22 @@ def test_link_does_not_wait_forever_on_a_reserved_but_never_created_child(board)
     assert _rid(board, "card", c) in fake.issues and len(fake.issues) == 2
 
 
+def test_link_kind_outside_the_egress_allowlist_is_refused_before_a_send(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    p = kb.create_task(board, title="alpha card", body="")
+    c = kb.create_task(board, title="bravo card", body="")
+    for t in (p, c):
+        assert lo.flush(board, t, tr).status == lo.CONFIRMED
+    kb.link_tasks(board, p, c, kind="blocks")
+    with board:
+        board.execute("UPDATE task_links SET kind = 'Customer invoice 4411 overdue' WHERE parent_id = ?", (p,))
+    before = len(fake.requests)
+    assert lo.flush(board, p, tr).status == lo.PENDING
+    assert "invoice" not in json.dumps(fake.requests[before:]) and "AttachmentCreate" not in fake.ops()[before:]
+    assert tr.last_refusal == f"link {p}>{c}: egress:link_kind_unapproved"
+
+
 def test_card_readback_takes_status_and_priority_from_the_live_issue(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
@@ -363,6 +396,18 @@ def test_workspace_mismatch_is_refused_before_any_write(board, tmp_path, monkeyp
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
                                  token_source=lambda: "token-synthetic") == 2
     assert fake.ops() == ["Viewer"] and "workspace_mismatch" in capsys.readouterr().err
+    from hermes_cli import kanban_db_capture as cap
+    with contextlib.closing(kb.connect()) as conn:
+        assert cap.enrollment(conn) is None  # refused before anything was created
+
+
+@pytest.mark.parametrize("viewer_org, configured", [(None, None), (None, ORG), (ORG, ""), ("", "")])
+def test_workspace_check_refuses_when_either_id_is_missing(board, viewer_org, configured):
+    fake = FakeLinear()
+    fake.org = viewer_org
+    with pytest.raises(lt.TransportRefused, match="workspace_mismatch"):
+        lt.LinearTransport(board, TEAM, NS, lambda: "token-synthetic", configured, post=fake.post)
+    assert fake.ops() == ["Viewer"]
 
 
 # --- list_issues ------------------------------------------------------------------------------------------------------
@@ -416,6 +461,65 @@ def test_list_issues_pages_every_comment_of_an_issue(board):
     (it,) = tr.list_issues(None).issues
     assert [c.body for c in it.comments] == [f"person comment {n}" for n in range(5)]
     assert fake.ops().count("Comments") == 2
+
+
+def test_comment_continuation_of_an_issue_moved_out_of_the_team_is_skipped(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    ia = _rid(board, "card", a)
+    for n in range(3):
+        fake.person_comment(ia, str(uuid.UUID(int=n + 1, version=4)), f"person comment {n}")
+    fake.comment_page = 2
+    real = fake._Comments
+
+    def moved(v):  # the issue moves to another team between the first page and its continuation
+        fake.issues[ia]["team"] = OTHER_TEAM
+        return real(v)
+    fake._Comments = moved
+    assert tr.list_issues(None).issues == () and "Comments" in fake.ops()
+
+
+NATIVE = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+
+
+def _native(fake, last_actor=None):
+    fake.issues[NATIVE] = {
+        "id": NATIVE, "title": "native alpha", "description": "native synthetic note", "priority": 0, "team": TEAM,
+        "creator": PERSON, "attachments": {}, "history": [("2026-12-16T09:00:00.000Z", last_actor)] if last_actor
+        else [], "updatedAt": "2026-12-16T09:00:00.000Z"}
+
+
+def test_native_issue_is_listed_whole_even_when_the_app_acted_last(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    _native(fake, last_actor=ME)
+    fake.person_comment(NATIVE, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", "a person wrote this")
+    (it,) = tr.list_issues(None).issues
+    assert (it.task_id, it.title, it.description) == (None, "native alpha", "native synthetic note")
+    assert [c.body for c in it.comments] == ["a person wrote this"]
+
+
+def test_linear_sync_maps_a_native_issue_and_sends_none_of_its_text(tmp_path, monkeypatch, capsys,
+                                                                     all_assignees_spawnable):
+    _cli_board(tmp_path, monkeypatch).close()
+    fake = FakeLinear()
+    _native(fake)
+    sync = lambda: kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,  # noqa: E731
+                                         token_source=lambda: "token-synthetic")
+    assert sync() == 0
+    writes = [(op, v) for op, v in fake.requests if not lt.DOCS[op].startswith("query")]
+    assert [op for op, _ in writes] == ["AttachmentCreate"] and "native alpha" not in json.dumps(writes)
+    (att,) = fake.issues[NATIVE]["attachments"].values()
+    card = att["metadata"]["task_id"]
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED and "native alpha" in kb.get_task(conn, card).title
+    fake.requests.clear()
+    assert sync() == 0 and "AttachmentCreate" not in fake.ops()  # mapped: not taken in again
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, card, title="charlie card", body="synthetic fixture note")
+    assert sync() == 0 and len(fake.issues) == 1 and fake.issues[NATIVE]["title"] == "charlie card"
 
 
 def test_poll_takes_a_native_issue_through_intake(board):

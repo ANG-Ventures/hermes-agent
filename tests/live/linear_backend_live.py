@@ -6,6 +6,7 @@ creates two synthetic cards (one blocks the other, the child has one comment), f
 come back as changes), then archives every issue it made through ``tests/live/linear_contract.py``'s pinned client.
 
     KANBAN_MIRROR_CLIENT_ID=... KANBAN_MIRROR_CLIENT_SECRET=... KANBAN_MIRROR_TEAM_ID=... \\
+        KANBAN_MIRROR_WORKSPACE_ID=<the operator's workspace id, never read from the viewer reply it checks> \\
         python -m tests.live.linear_backend_live
 
 Exit: 0 all PASS, 1 any FAIL, 2 any BLOCK (missing credentials included). Output: one ``CHECK`` line per check.
@@ -22,11 +23,13 @@ from pathlib import Path
 from tests.live import linear_contract as lcon
 
 NS = "sandbox-linear-backend-live"
+ENV_WORKSPACE_ID = "KANBAN_MIRROR_WORKSPACE_ID"
 
 
-def main(*, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon.LINEAR_TOKEN_URL, out=None) -> int:
+def main(*, token_url: str = lcon.LINEAR_TOKEN_URL, out=None) -> int:
     out = out or sys.stdout
-    env = {k: os.environ.get(k, "") for k in (lcon.ENV_CLIENT_ID, lcon.ENV_CLIENT_SECRET, lcon.ENV_TEAM_ID)}
+    env = {k: os.environ.get(k, "") for k in (lcon.ENV_CLIENT_ID, lcon.ENV_CLIENT_SECRET, lcon.ENV_TEAM_ID,
+                                                ENV_WORKSPACE_ID)}
     if not all(env.values()):
         print(f"CHECK credentials BLOCK {json.dumps({'missing_env': [k for k, v in env.items() if not v]})}", file=out)
         return 2
@@ -43,7 +46,7 @@ def main(*, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon.LINEAR_TOK
     from hermes_cli import kanban_linear_transport as lt
     from hermes_cli import kanban_mirror_egress as eg
 
-    client = lcon.LinearClient(api_url, token, env[lcon.ENV_TEAM_ID])
+    client = lcon.LinearClient(lcon.LINEAR_API_URL, token, env[lcon.ENV_TEAM_ID])
     client.secrets.append(env[lcon.ENV_CLIENT_SECRET])
     h = lcon.Harness(client)
     db = Path(os.environ["HERMES_HOME"]) / "live.db"
@@ -54,10 +57,7 @@ def main(*, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon.LINEAR_TOK
     child = kb.create_task(conn, title=eg.synthetic_text(seed + 2, 4), body="", parents=[parent])
     kb.add_comment(conn, child, "live-check", eg.synthetic_text(seed + 3, 6))
     lo.enroll(conn, NS)
-    viewer = (client.call("Viewer", lt.DOCS["Viewer"]).data or {}).get("viewer") or {}
-    workspace = (viewer.get("organization") or {}).get("id")
-    tr = lt.LinearTransport(conn, env[lcon.ENV_TEAM_ID], NS, lambda: token, workspace, api_url=api_url,
-                            read_delays=lcon.READBACK_DELAYS)
+    tr = lt.LinearTransport(conn, env[lcon.ENV_TEAM_ID], NS, lambda: token, env[ENV_WORKSPACE_ID])
 
     def made() -> list:
         return [lt.linear_id(r) for (r,) in conn.execute(

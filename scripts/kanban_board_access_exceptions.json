@@ -163,7 +163,7 @@
   "hermes_cli/kanban.py::_cmd_lane_model_clear": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban.py::_cmd_lane_model_set": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban.py::_cmd_lane_model_show": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
-  "hermes_cli/kanban.py::_cmd_linear_sync": {"approved": "t_54d540be (linear-sync verb: the board's own sync under its sync lock)", "findings": {"connect:connect_closing": 1, "escape:LinearTransport": 1, "escape:card_state": 1, "escape:enroll": 1, "escape:flush": 1, "escape:poll": 1, "escape:rebuild": 1, "escape:unconfirmed": 1, "exec": 1}},
+  "hermes_cli/kanban.py::_cmd_linear_sync": {"approved": "t_54d540be (linear-sync verb: the board's own sync under its sync lock)", "findings": {"connect:connect_closing": 1, "escape:LinearTransport": 1, "escape:ack_from_linear": 1, "escape:card_state": 1, "escape:enroll": 1, "escape:flush": 1, "escape:poll": 1, "escape:rebuild": 1, "escape:unconfirmed": 1, "exec": 1}},
   "hermes_cli/kanban.py::_cmd_link": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban.py::_cmd_list": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:tasks": 1}},
   "hermes_cli/kanban.py::_cmd_notify_list": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},

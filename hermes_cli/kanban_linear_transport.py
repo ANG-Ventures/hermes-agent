@@ -1,29 +1,24 @@
 """Linear backend W1: the real transports behind ``kanban_linear_out.Transport`` and ``kanban_linear_in.Transport``.
 
-One :class:`LinearTransport` per board, pinned to ONE team id given at construction. Over
-:mod:`hermes_cli.linear_client` (no-redirect post, token mint, team pin, reply reading); the post is injected, so the
-unit tests replay recorded GraphQL replies and never touch the network.
+One :class:`LinearTransport` per board over :mod:`hermes_cli.linear_client`; the post is injected, so unit tests
+replay recorded GraphQL replies and never touch the network.
 
-* **Mapping.** A card is an issue: title, description, priority (local scale bucketed to Linear 1..4, 0 = none) and
-  the local status mapped to the team workflow state of the same name (written outbound only). A comment is a Linear
-  comment created under the id the caller supplies. A link is kept ONLY in the CHILD issue's metadata record with
-  its exact kind: no native Linear relation is written, so links do not show in Linear's UI in this slice.
-* **One metadata record per issue**: an attachment whose url is ``<URL_ROOT><namespace>/<card id>`` holds the local
-  card id and the exact source of every allowlisted field this transport sent (title, origin-stripped body, status,
-  priority, comment bodies, links). Status and priority read back from the LIVE issue (workflow state name, priority
-  bucket); the stored exact value is returned only when the live one still maps to it. Fields the egress projection
-  does not allow out (assignee, comment author and time, the body's ``origin:`` header) are not sent in any form;
-  :meth:`read` takes them from the local row. So :meth:`read` returns the payload shape
-  :func:`kanban_linear_out._payload` built, and ``kanban_linear_out._matches`` compares like with like.
-* **Egress (T2).** Every outbound text passes :mod:`kanban_mirror_egress`'s projection (``strip_origin_stamp`` +
-  the synthetic-text rule and caps) BEFORE any request; a refusal raises :class:`TransportRefused` and is kept in
-  :attr:`LinearTransport.last_refusal`, which the caller prints as the card's pending reason.
-* **Ids (T3).** Every id sent is the caller's remote id re-stamped as version 4 (Linear refuses other versions,
-  #1016), so a retried create reuses its id: an answer of "already exists" is a create that landed. After a send,
-  :meth:`read` retries over :data:`READ_DELAYS` until Linear shows what was sent (reads lag writes).
-* **Workspace pin.** At construction one viewer query; a token of another workspace is refused before any write.
-* **Team pin.** A write goes only to an issue this transport read inside the team or created there
-  (``linear_client.check_team_pin``); an issue seen outside the team is refused before a write and skipped on a read.
+* **Mapping.** A card is an issue (title, description, priority bucketed to Linear 1..4, local status as the team
+  workflow state of the same name, outbound only); a comment is a Linear comment under the caller's id; a link lives
+  ONLY in the child issue's metadata record with its exact kind (one of ``eg.LINK_KINDS``): no native relation, so
+  links do not show in Linear's UI in this slice.
+* **One metadata record per issue** (attachment url ``<URL_ROOT><namespace>/<card id>``): the card id and the exact
+  source of every allowlisted field sent. Status and priority read back from the LIVE issue; fields egress keeps in
+  (assignee, comment author/time, the ``origin:`` header) are never sent and :meth:`read` takes them from the local
+  row, so ``kanban_linear_out._matches`` compares like with like.
+* **Egress (T2).** Every outbound text and link kind passes :mod:`kanban_mirror_egress` BEFORE any request; a refusal
+  raises :class:`TransportRefused`, kept in ``last_refusal`` as the card's pending reason.
+* **Ids (T3).** Ids are the caller's remote id re-stamped as v4 (#1016). A create is create-only: "already exists" is
+  read and compared, never updated over. Reads retry over :data:`READ_DELAYS` (reads lag writes).
+* **Scope.** One viewer query at construction: either workspace id missing, or unequal, is refused before any write.
+  Every issue node a reply carries passes :meth:`LinearTransport._scoped` (team id equal; missing never matches).
+* **Native issues** (no metadata record) are listed whole whoever acted last; :meth:`map_native` writes only the
+  record mapping one to the card intake made for it.
 """
 from __future__ import annotations
 
@@ -60,8 +55,8 @@ DOCS = {
                " $first, after: $after, orderBy: updatedAt, filter: { team: { id: { eq: $team } }, updatedAt: { gte:"
                f" $since }} }}) {{ nodes {{ {_ISSUE} history(first: 20) {{ nodes {{ createdAt actor {{ id }} }} }}"
                f" comments(first: 100) {{ {_COMMENTS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
-    "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ comments(first: 100, after:"
-                 f" $after) {{ {_COMMENTS} }} }} }}"),
+    "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ id team {{ id }} comments(first:"
+                 f" 100, after: $after) {{ {_COMMENTS} }} }} }}"),
     "IssueCreate": "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success } }",
     "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
                     " $input) { success } }"),
@@ -115,10 +110,11 @@ def _same(linear_text: Optional[str], stored: Optional[str]) -> bool:
 
 class LinearTransport:
     def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
-                 workspace_id: str, *, post: Callable = lc.http_post, api_url: str = LINEAR_API_URL,
-                 sleep: Callable = time.sleep, read_delays=READ_DELAYS) -> None:
+                 workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep) -> None:
+        if not team_id:
+            raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.api_url, self.sleep, self.delays = post, api_url, sleep, read_delays
+        self.post, self.sleep = post, sleep
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -128,7 +124,7 @@ class LinearTransport:
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
         if not self.me:
             raise LinearError("Viewer: no user id")
-        if self.workspace != workspace_id:
+        if not workspace_id or not self.workspace or self.workspace != workspace_id:
             raise TransportRefused("workspace_mismatch: the token is not of the configured workspace")
 
     # --- one request -----------------------------------------------------------------------------------------
@@ -139,7 +135,7 @@ class LinearTransport:
             if self.token is None:
                 self.token = self.token_source()
             try:
-                r = lc.graphql(self.post, self.api_url, self.token, op, DOCS[op], variables, 30.0)
+                r = lc.graphql(self.post, LINEAR_API_URL, self.token, op, DOCS[op], variables, 30.0)
             except Exception as exc:
                 raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
             if 300 <= r.status < 400:
@@ -164,6 +160,13 @@ class LinearTransport:
             raise LinearError(f"{op}: not applied")
         return True
 
+    def _scoped(self, node: dict) -> dict:
+        """Any issue node a reply carries: refused unless its team id equals the pinned team (missing never matches)."""
+        team = (node.get("team") or {}).get("id") if isinstance(node, dict) else None
+        if not team or team != self.team_id:
+            raise TransportRefused("team_pin:issue_outside_team")
+        return node
+
     def _issue(self, issue_id: str) -> Optional[dict]:
         """The issue inside the team, None when not found. Outside the team: refused (and never owned)."""
         data, err = self._call("Issue", {"id": issue_id})
@@ -172,9 +175,7 @@ class LinearTransport:
             if err and "not found" not in err:
                 raise LinearError("Issue: read failed")
             return None
-        if (issue.get("team") or {}).get("id") != self.team_id:
-            raise TransportRefused("team_pin:issue_outside_team")
-        self.owned.add(issue["id"])
+        self.owned.add(self._scoped(issue)["id"])
         return issue
 
     def setup(self) -> None:
@@ -201,6 +202,18 @@ class LinearTransport:
         self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
                                                     "title": "kanban card", "metadata": meta}})
 
+    def map_native(self, issue_id: str, card: str) -> None:
+        """Map a native issue to the card intake made for it: the sent row (the issue's own id) and the metadata
+        record only. No title or description is sent; the card is not outbound work."""
+        if self._issue(issue_id) is None:
+            raise LinearError(f"map {card}: issue not readable")
+        with lo._txn(self.conn):
+            self.conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES ('card', ?, ?)",
+                              (card, issue_id))
+        if linear_id(self._sent("card", key=card)) != issue_id:
+            raise TransportRefused(f"map {card}: card already maps to another issue")
+        self._put_meta(issue_id, card, {"schema": SCHEMA, "task_id": card, "comments": {}, "links": {}})
+
     def _sent(self, kind: str, key: Optional[str] = None, rid: Optional[str] = None) -> Optional[str]:
         """``kanban_linear_out_sent`` lookup: the remote id of (kind, key), or the key of (kind, remote id)."""
         row = self.conn.execute(
@@ -211,8 +224,7 @@ class LinearTransport:
     def _card_issue(self, card: str) -> dict:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
         can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
-        is not a delivered issue: when its issue reads absent, it is created under that same id. Not in Linear = no
-        person edit can be overwritten."""
+        whose issue reads absent is created under that same id, create-only: an existing issue is never updated here."""
         rid = self._sent("card", key=card)
         issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
         if issue is not None:
@@ -254,13 +266,14 @@ class LinearTransport:
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
-        if issue is None and not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
-            issue = self._read_retry(lambda: self._issue(iid))  # a create that landed earlier: update it in place
-            if issue is None:
-                raise LinearError("IssueCreate: id exists but is not readable yet")
-        self.owned.add(iid)
-        if issue is not None:
+        if issue is None:  # create-only: an id that exists is read and compared, never updated over
+            if not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
+                issue = self._read_retry(lambda: self._issue(iid))
+                if issue is None:
+                    raise LinearError("IssueCreate: id exists but is not readable yet")
+        else:
             self._mutate("IssueUpdate", {"id": iid, "input": fields})
+        self.owned.add(iid)
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
                         "priority": st["priority"]}
@@ -278,6 +291,8 @@ class LinearTransport:
 
     def _send_link(self, rev: lo.Revision) -> None:
         child = rev.key.partition(">")[2]
+        if not rev.payload.get("deleted") and (rev.payload.get("state") or {}).get("kind") not in eg.LINK_KINDS:
+            raise TransportRefused("egress:link_kind_unapproved")
         issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
@@ -285,7 +300,7 @@ class LinearTransport:
 
     def _read_retry(self, fetch: Callable[[], Any], ok: Callable[[Any], bool] = lambda v: v is not None) -> Any:
         got = None
-        for delay in self.delays:
+        for delay in READ_DELAYS:
             self.sleep(delay)
             got = fetch()
             if ok(got):
@@ -314,8 +329,9 @@ class LinearTransport:
                 if node is None and err and "not found" not in err:
                     raise LinearError("Comment: read failed")
                 issue = (node or {}).get("issue")
-                if issue is None or (issue.get("team") or {}).get("id") != self.team_id:
+                if issue is None:
                     return None
+                self._scoped(issue)
             else:  # the child card's issue; a read never sends, so an unsent child reads as absent
                 child = self._sent("card", key=key.partition(">")[2])
                 issue = self._issue(linear_id(child)) if child else None
@@ -363,9 +379,10 @@ class LinearTransport:
         top, out = c["max"], []
         for n in conn_["nodes"]:
             top = max(top, n.get("updatedAt") or EPOCH)
-            if (n.get("team") or {}).get("id") != self.team_id:
-                continue  # outside the pinned team: skipped
-            it = self._remote(n)
+            try:
+                it = self._remote(self._scoped(n))
+            except TransportRefused:
+                continue  # outside the pinned team (now or on a continuation page): skipped
             if it is not None:
                 out.append(it)
         page = conn_.get("pageInfo") or {}
@@ -386,6 +403,11 @@ class LinearTransport:
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                          for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
+        if meta is None:  # native: always listed whole, whoever acted last
+            return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
+                                  updated_at=n.get("updatedAt") or EPOCH, actor=str(actor or "unknown"),
+                                  title=n.get("title") or "", description=n.get("description") or "",
+                                  comments=comments)
         by_other = actor is not None and actor != self.me
         if not by_other and not comments:
             return None  # the last change is this app's own write
@@ -408,7 +430,7 @@ class LinearTransport:
         nodes = list(conn_.get("nodes") or [])
         while (conn_.get("pageInfo") or {}).get("hasNextPage"):
             data, err = self._call("Comments", {"id": n["id"], "after": conn_["pageInfo"].get("endCursor")})
-            conn_ = (data.get("issue") or {}).get("comments")
+            conn_ = self._scoped(data.get("issue") or {}).get("comments")  # the issue may have moved team meanwhile
             if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
                 raise LinearError("Comments: read failed")
             nodes += conn_["nodes"]

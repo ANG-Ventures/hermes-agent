@@ -4,6 +4,7 @@
   "admin": [
    "hermes_cli.kanban_archive_read.archived_rows",
    "hermes_cli.kanban_create_placement.preview_line",
+   "hermes_cli.kanban_linear_in.ack_from_linear",
    "hermes_cli.kanban_linear_in.poll",
    "hermes_cli.kanban_linear_in.rebuild",
    "hermes_cli.kanban_linear_out.card_state",
@@ -279,6 +280,7 @@
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
+  "hermes_cli.kanban_linear_in.ack_from_linear": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
   "hermes_cli.kanban_linear_in.rebuild": "admin",
   "hermes_cli.kanban_linear_out.card_state": "admin",
@@ -1013,6 +1015,12 @@
     }
    ],
    "_cmd_linear_sync": [
+    {
+     "callee": "hermes_cli.kanban_linear_in.ack_from_linear",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
     {
      "callee": "hermes_cli.kanban_linear_in.poll",
      "count": 1,
