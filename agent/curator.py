@@ -1502,6 +1502,14 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         final = str(conv_result.get("final_response") or "").strip() if isinstance(conv_result, dict) else ""
         result_meta["final"] = final
         result_meta["summary"] = (final[:240] + "…") if len(final) > 240 else (final or "no change")
+        # run_conversation's structured failure contract: retries/fallback exhausted (or another terminal
+        # failure) comes back as ``failed: True`` with the user-facing copy in final_response. Record it as
+        # an error so the report and the run metric don't book provider copy as a successful pass.
+        if isinstance(conv_result, dict) and conv_result.get("failed") is True:
+            reason = conv_result.get("failure_reason")
+            detail = str(conv_result.get("error") or "").strip() or "run_conversation failed"
+            result_meta["error"] = f"{reason}: {detail}" if reason and not detail.startswith(f"{reason}:") else detail
+            result_meta["summary"] = f"error: {result_meta['error']}"
         # Tool calls for the report; arguments truncated to 400 chars so a giant skill_manage create doesn't blow it up.
         fns = (tc.get("function") or {} for msg in getattr(review_agent, "_session_messages", []) or [] if isinstance(msg, dict)
                for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict))
