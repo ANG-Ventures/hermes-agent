@@ -575,6 +575,14 @@ def _ticker_age_is_fresh(age: Optional[float]) -> bool:
     return age is not None and age <= TICKER_INTERVAL_SECONDS * 3 + 20
 
 
+def _estop_engaged() -> bool:
+    try:
+        from agent.estop import is_engaged
+        return is_engaged()
+    except Exception:
+        return False
+
+
 def _print_ticker_health(pids: list, restart_command: str = "hermes gateway restart") -> None:
     """Report builtin-ticker liveness for a gateway process known to be alive.
 
@@ -614,7 +622,7 @@ def _print_ticker_health(pids: list, restart_command: str = "hermes gateway rest
         print(color(f"  Booted on {skew[0]}, checkout is now at {skew[1]} "
                     "(the code was updated under the running gateway).", Colors.RED))
         print(f"  Restart it onto the new code: {restart_command}")
-    elif (ok_age is not None and not _ticker_age_is_fresh(ok_age)) or (ok_age is None and last_error):
+    elif last_error and (ok_age is None or not _ticker_age_is_fresh(ok_age)):
         # Loop alive but every tick fails (or has never succeeded since boot).
         _warn("⚠ Gateway and cron ticker are running, but no tick has "
               f"succeeded {'in ' + str(int(ok_age)) + 's' if ok_age is not None else 'yet'} "
@@ -630,6 +638,19 @@ def _print_ticker_health(pids: list, restart_command: str = "hermes gateway rest
             elif _cron_is_fd_exhaustion_text(last_error):
                 print(color(_FD_EXHAUSTION_HINT, Colors.YELLOW))
         print("  Check the gateway log for 'Cron tick error'.")
+    elif ok_age is None or not _ticker_age_is_fresh(ok_age):
+        # Heartbeat fresh, no error, but no admitted tick recently (or ever): a busy tick lock, a
+        # pause or a drain only beats. Progress is UNCONFIRMED, never healthy; not a failure either.
+        since = f"in {int(ok_age)}s" if ok_age is not None else "yet"
+        if _estop_engaged():
+            _warn("⏸ Cron is PAUSED (`hermes pause`): the ticker is alive but no tick has "
+                  f"dispatched {since}.")
+            print("  No job will fire until `hermes resume`.")
+        else:
+            _warn("⚠ Gateway and cron ticker are running, but no tick has completed successfully "
+                  f"{since} — progress UNCONFIRMED.")
+            print("  No tick error is recorded: another process may hold this profile's cron tick "
+                  "lock, or the gateway is draining.")
     else:
         print(color("✓ Gateway is running — cron jobs will fire automatically", Colors.GREEN))
         if pid_line:

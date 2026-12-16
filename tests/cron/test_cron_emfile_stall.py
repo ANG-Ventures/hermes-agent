@@ -158,6 +158,8 @@ class TestTickerEmfileBackoff:
             attempts["n"] += 1
             if attempts["n"] <= 2:
                 raise OSError(errno.EMFILE, "Too many open files")
+            from cron.lanes import TickOutcome
+            kwargs["report"](TickOutcome.ADMITTED)  # a real tick reports one outcome per return
             return 0
 
         with patch("cron.scheduler.tick", side_effect=flaky_tick), patch(

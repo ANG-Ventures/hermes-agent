@@ -66,6 +66,18 @@ def _guarded_store_write(action, description, *args, **kwargs):
         logger.warning("Cron %s write failed: %s", description, e, exc_info=True)
 
 
+def _tick_outcome_is_success(outcome) -> bool:
+    """Whether a tick that returned without raising may bump ``ticker_last_success`` and clear
+    ``ticker_last_error``. Only an admitted tick (the due scan ran for this home, zero jobs
+    included) is progress. Every other reported outcome (LOCK_BUSY above all: a wedged lock holder
+    starves every competing writer while each still returns 0) is an attempt, so it refreshes the
+    heartbeat only, as does ``None``: ``tick()`` reports exactly one outcome per return, so a
+    return with no report proves nothing about admission and is never read as progress."""
+    from cron.lanes import TickOutcome
+
+    return outcome is TickOutcome.ADMITTED
+
+
 def _gateway_lane_tick_kwargs(home) -> tuple:
     """The gateway's per-home tick arguments under script-lane delegation (spec §5.3): ``lane=
     "agent"`` only while ``cron.lanes.delegate(home)`` holds, else no ``lane`` (``"all"``), plus the
@@ -642,27 +654,39 @@ class InProcessCronScheduler(CronScheduler):
         consecutive_failures = 0
         next_tick = time.monotonic()
         while not stop_event.is_set():
-            ok = False
+            ok = False  # success marker + error clear: an admitted tick only
+            clean = False  # returned without raising: resets the EMFILE backoff, as before
+            seen: dict = {}
+
+            def _record(outcome, _seen=seen):
+                _seen["outcome"] = outcome
+
             try:
                 if can_dispatch is not None and not can_dispatch():
                     logger.debug("Cron dispatch paused while gateway drains existing work")
                 elif delegate_script_lane:
                     lane_kwargs, finish = _gateway_lane_tick_kwargs(get_process_hermes_home())
+
+                    def _both(outcome, _lane=lane_kwargs["report"]):
+                        _record(outcome)
+                        _lane(outcome)
                     try:
                         cron_tick(
                             verbose=False, adapters=adapters, loop=loop, sync=False,
-                            can_dispatch=can_dispatch, **lane_kwargs,
+                            can_dispatch=can_dispatch, **{**lane_kwargs, "report": _both},
                         )
                     except BaseException as e:
                         finish(e)
                         raise
                     finish()
+                    ok = _tick_outcome_is_success(seen.get("outcome"))
                 else:
                     cron_tick(
                         verbose=False, adapters=adapters, loop=loop, sync=False,
-                        can_dispatch=can_dispatch,
+                        can_dispatch=can_dispatch, report=_record,
                     )
-                ok = True
+                    ok = _tick_outcome_is_success(seen.get("outcome"))
+                clean = True
             except BaseException as e:
                 # BaseException, not Exception: a SystemExit must not silently kill the ticker;
                 # KeyboardInterrupt is caught on purpose — shutdown is driven by stop_event.
@@ -689,6 +713,7 @@ class InProcessCronScheduler(CronScheduler):
             _guarded_store_write(record_ticker_heartbeat, "heartbeat", success=ok)
             if ok:
                 _guarded_store_write(clear_ticker_error, "error clear")
+            if clean:
                 consecutive_failures = 0
             wait_for = _backoff_wait_seconds(interval, consecutive_failures)
             next_tick += wait_for
@@ -779,6 +804,7 @@ class InProcessCronScheduler(CronScheduler):
             cycle_homes: list = []
             all_homes: list = []
             _outcomes: dict = {}
+            _returned: set = set()  # homes whose tick returned without raising this cycle
             try:
                 enumerated = [_profile_entry(e) for e in _existing_profile_homes(profile_homes)]
                 all_homes = enumerated
@@ -798,10 +824,11 @@ class InProcessCronScheduler(CronScheduler):
                     logger.debug("Cron dispatch paused while gateway drains existing work")
                 else:
                     for _pname, home in cycle_homes:
-                        if on_home_cycle is not None:
-                            def _report(outcome, _key=str(home)):
-                                _outcomes[_key] = outcome
-                            tick_kwargs["report"] = _report
+                        # Every tick reports into _outcomes: THIS home's outcome alone decides its
+                        # success marker (a busy lock is not progress), and on_home_cycle reads it.
+                        def _report(outcome, _key=str(home)):
+                            _outcomes[_key] = outcome
+                        tick_kwargs["report"] = _report
                         call_kwargs, _finish = tick_kwargs, None
                         if delegate_script_lane:
                             lane_kwargs, _finish = _gateway_lane_tick_kwargs(home)
@@ -831,6 +858,7 @@ class InProcessCronScheduler(CronScheduler):
                                         _on_tick_end(home)
                                 if _finish is not None:
                                     _finish()
+                            _returned.add(str(home))
                         except CronTickYielded as e:
                             # Yield for THIS profile only; one fresh gateway must not stop others.
                             logger.info("Cron tick yielded for profile at %s: %s", home, e)
@@ -856,7 +884,11 @@ class InProcessCronScheduler(CronScheduler):
             # Completed cycle: each profile's own outcome; aborted cycle: all beats unsuccessful.
             for _, home in (cycle_homes if heartbeat else []):
                 with _profile_cron_scope(home):
-                    _home_ok = _tick_error is None and str(home) not in _profile_errors
+                    # Success only for a tick of THIS home that returned admitted; a busy lock, a
+                    # gate refusal or no tick at all refreshes the heartbeat and keeps the error.
+                    _home_ok = (_tick_error is None and str(home) not in _profile_errors
+                                and str(home) in _returned
+                                and _tick_outcome_is_success(_outcomes.get(str(home))))
                     _guarded_store_write(
                         record_ticker_heartbeat, "heartbeat", success=_home_ok
                     )

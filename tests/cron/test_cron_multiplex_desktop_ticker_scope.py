@@ -78,6 +78,9 @@ def test_multiplex_ticker_profile_gate_skips_rejected_profile(tmp_path):
 
     def _tick(*args, **kwargs):
         ticked.append(str(get_hermes_home()))
+        if kwargs.get("report") is not None:  # a real tick reports one outcome per return
+            from cron.lanes import TickOutcome
+            kwargs["report"](TickOutcome.ADMITTED)
         if len(ticked) >= 3:
             stop.set()
         return 0

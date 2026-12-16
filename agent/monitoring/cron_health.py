@@ -139,6 +139,17 @@ def _freshness_metric(name: str, reader: Callable[[], Optional[float]]) -> Calla
     return build
 
 
+def _success_unconfirmed(metrics: list[GatewayMetric]) -> None:
+    """1 while the ticker beats but no successful tick is recorded, else 0. An absent
+    ``last_success_age_seconds`` series cannot fire a threshold alert, so a ticker that has only
+    ever met a busy lock (or a pause) must say so explicitly. No heartbeat yet (the gateway just
+    started) emits nothing, so normal startup never reads as unconfirmed."""
+    if get_ticker_heartbeat_age() is None:
+        return
+    metrics.append(GatewayMetric(
+        "hermes.cron.scheduler.success_unconfirmed", int(get_ticker_success_age() is None), {}))
+
+
 def _single_metric(name: str, reader: Callable[[], Any]) -> Callable[[list[GatewayMetric]], None]:
     return lambda metrics: metrics.append(GatewayMetric(name, reader(), {}))
 
@@ -148,6 +159,7 @@ def _single_metric(name: str, reader: Callable[[], Any]) -> Callable[[list[Gatew
 _METRIC_GROUPS: tuple[tuple[Callable[[list[GatewayMetric]], None], str], ...] = (
     (_freshness_metric("hermes.cron.scheduler.heartbeat_age_seconds", lambda: get_ticker_heartbeat_age()), "cron freshness metric unavailable"),
     (_freshness_metric("hermes.cron.scheduler.last_success_age_seconds", lambda: get_ticker_success_age()), "cron freshness metric unavailable"),
+    (_success_unconfirmed, "cron success-unconfirmed metric unavailable"),
     (_single_metric("hermes.cron.scheduler.catch_up_occurrences", lambda: get_catch_up_occurrence_count()), "cron catch-up metric unavailable"),
     (_job_metrics, "cron job metrics unavailable"),
     (_single_metric("hermes.cron.jobs.running", lambda: len(get_running_job_ids())), "cron running-job metric unavailable"),

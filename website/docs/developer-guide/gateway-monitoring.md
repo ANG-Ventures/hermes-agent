@@ -127,6 +127,10 @@ hermes_cron_scheduler_heartbeat_age_seconds > 180
 # Ticker loops but has not completed a successful tick recently.
 hermes_cron_scheduler_last_success_age_seconds > 300
 
+# Ticker beats but has never recorded a successful tick (a busy tick lock or
+# a pause since the first heartbeat); last_success_age has no series here.
+min_over_time(hermes_cron_scheduler_success_unconfirmed[5m]) == 1
+
 # One or more jobs are beyond their existing scheduler grace window.
 hermes_cron_jobs_overdue > 0
 
