@@ -24,7 +24,7 @@ from tests.live import linear_contract as lcon
 NS = "sandbox-linear-backend-live"
 
 
-def main(argv=None, *, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon.LINEAR_TOKEN_URL, out=None) -> int:
+def main(*, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon.LINEAR_TOKEN_URL, out=None) -> int:
     out = out or sys.stdout
     env = {k: os.environ.get(k, "") for k in (lcon.ENV_CLIENT_ID, lcon.ENV_CLIENT_SECRET, lcon.ENV_TEAM_ID)}
     if not all(env.values()):
@@ -54,7 +54,9 @@ def main(argv=None, *, api_url: str = lcon.LINEAR_API_URL, token_url: str = lcon
     child = kb.create_task(conn, title=eg.synthetic_text(seed + 2, 4), body="", parents=[parent])
     kb.add_comment(conn, child, "live-check", eg.synthetic_text(seed + 3, 6))
     lo.enroll(conn, NS)
-    tr = lt.LinearTransport(conn, env[lcon.ENV_TEAM_ID], NS, lambda: token, api_url=api_url,
+    viewer = (client.call("Viewer", lt.DOCS["Viewer"]).data or {}).get("viewer") or {}
+    workspace = (viewer.get("organization") or {}).get("id")
+    tr = lt.LinearTransport(conn, env[lcon.ENV_TEAM_ID], NS, lambda: token, workspace, api_url=api_url,
                             read_delays=lcon.READBACK_DELAYS)
 
     def made() -> list:

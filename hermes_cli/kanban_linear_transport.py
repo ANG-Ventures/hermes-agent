@@ -6,27 +6,27 @@ unit tests replay recorded GraphQL replies and never touch the network.
 
 * **Mapping.** A card is an issue: title, description, priority (local scale bucketed to Linear 1..4, 0 = none) and
   the local status mapped to the team workflow state of the same name (written outbound only). A comment is a Linear
-  comment created under the id the caller supplies. A link is kept in the CHILD issue's metadata record with its
-  exact kind, and also created as a native relation on the parent's issue (``blocks``, else ``related``).
+  comment created under the id the caller supplies. A link is kept ONLY in the CHILD issue's metadata record with
+  its exact kind: no native Linear relation is written, so links do not show in Linear's UI in this slice.
 * **One metadata record per issue**: an attachment whose url is ``<URL_ROOT><namespace>/<card id>`` holds the local
   card id and the exact source of every allowlisted field this transport sent (title, origin-stripped body, status,
-  priority, comment bodies, links). Fields the egress projection does not allow out (assignee, comment author and
-  time, the body's ``origin:`` header) are kept only as a SHA-256 digest; :meth:`read` takes them from the local row
-  when the digest still matches, else returns :data:`UNKNOWN` so the comparison fails and the revision is resent.
-  So :meth:`read` returns the payload shape :func:`kanban_linear_out._payload` built, and
-  ``kanban_linear_out._matches`` compares like with like.
+  priority, comment bodies, links). Status and priority read back from the LIVE issue (workflow state name, priority
+  bucket); the stored exact value is returned only when the live one still maps to it. Fields the egress projection
+  does not allow out (assignee, comment author and time, the body's ``origin:`` header) are not sent in any form;
+  :meth:`read` takes them from the local row. So :meth:`read` returns the payload shape
+  :func:`kanban_linear_out._payload` built, and ``kanban_linear_out._matches`` compares like with like.
 * **Egress (T2).** Every outbound text passes :mod:`kanban_mirror_egress`'s projection (``strip_origin_stamp`` +
-  the synthetic-text rule and caps) BEFORE any request; a refusal raises :class:`EgressRefused` and is kept in
+  the synthetic-text rule and caps) BEFORE any request; a refusal raises :class:`TransportRefused` and is kept in
   :attr:`LinearTransport.last_refusal`, which the caller prints as the card's pending reason.
 * **Ids (T3).** Every id sent is the caller's remote id re-stamped as version 4 (Linear refuses other versions,
   #1016), so a retried create reuses its id: an answer of "already exists" is a create that landed. After a send,
   :meth:`read` retries over :data:`READ_DELAYS` until Linear shows what was sent (reads lag writes).
+* **Workspace pin.** At construction one viewer query; a token of another workspace is refused before any write.
 * **Team pin.** A write goes only to an issue this transport read inside the team or created there
   (``linear_client.check_team_pin``); an issue seen outside the team is refused before a write and skipped on a read.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 import time
@@ -42,15 +42,15 @@ from hermes_cli import linear_client as lc
 LINEAR_API_URL = "https://api.linear.app/graphql"
 SCHEMA = "hermes-kanban-linear/1"
 URL_ROOT = "https://kanban.invalid/hermes/"
-UNKNOWN = "\x00unknown"  # a private field whose digest no longer matches the local row: never equal to a real value
 READ_DELAYS = (0.0, 0.5, 1.0, 2.0)
 PAGE = 50
 EPOCH = "1970-01-01T00:00:00.000Z"
 _PRIORITY_OUT = ((90, 1), (70, 2), (40, 3), (1, 4))  # local priority >= threshold -> Linear priority
 _PRIORITY_IN = {1: 90, 2: 70, 3: 40, 4: 10, 0: 0}
 _DUPLICATE = ("already exists", "conflict on insert")
-_ISSUE = ("id title description priority updatedAt team { id } creator { id }"
+_ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name }"
           " attachments(first: 50) { nodes { id url metadata } }")
+_COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
     "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
@@ -59,15 +59,15 @@ DOCS = {
     "Issues": ("query Issues($team: ID!, $since: DateTimeOrDuration!, $first: Int!, $after: String) { issues(first:"
                " $first, after: $after, orderBy: updatedAt, filter: { team: { id: { eq: $team } }, updatedAt: { gte:"
                f" $since }} }}) {{ nodes {{ {_ISSUE} history(first: 20) {{ nodes {{ createdAt actor {{ id }} }} }}"
-               " comments(first: 100) { nodes { id body user { id } } } } pageInfo { hasNextPage endCursor } } }"),
+               f" comments(first: 100) {{ {_COMMENTS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
+    "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ comments(first: 100, after:"
+                 f" $after) {{ {_COMMENTS} }} }} }}"),
     "IssueCreate": "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success } }",
     "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
                     " $input) { success } }"),
     "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
-    "RelationCreate": ("mutation RelationCreate($input: IssueRelationCreateInput!) { issueRelationCreate(input:"
-                       " $input) { success } }"),
 }
 
 
@@ -79,10 +79,6 @@ class TransportRefused(RuntimeError):
         self.code = code
 
 
-class EgressRefused(TransportRefused):
-    """A text field failed the egress projection: nothing was handed to the client."""
-
-
 class LinearError(RuntimeError):
     """A request had no usable answer (transport failure, HTTP error, GraphQL error): the outcome is unknown."""
 
@@ -92,10 +88,6 @@ def linear_id(remote_id: str) -> str:
     return str(uuid.UUID(bytes=uuid.UUID(remote_id).bytes, version=4))
 
 
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode("utf-8")).hexdigest()
-
-
 def _project(field: str, text: Any) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps)."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
@@ -103,7 +95,7 @@ def _project(field: str, text: Any) -> str:
     try:
         return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
     except eg._Deny as deny:
-        raise EgressRefused(f"egress:{deny.code}:{field}") from None
+        raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
 def _prefix(body: Optional[str]) -> str:
@@ -122,18 +114,22 @@ def _same(linear_text: Optional[str], stored: Optional[str]) -> bool:
 
 
 class LinearTransport:
-    def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str], *,
-                 post: Callable = lc.http_post, api_url: str = LINEAR_API_URL, sleep: Callable = time.sleep,
-                 read_delays=READ_DELAYS, timeout_s: float = 30.0) -> None:
+    def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
+                 workspace_id: str, *, post: Callable = lc.http_post, api_url: str = LINEAR_API_URL,
+                 sleep: Callable = time.sleep, read_delays=READ_DELAYS) -> None:
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.api_url, self.sleep, self.delays, self.timeout = post, api_url, sleep, read_delays, timeout_s
+        self.post, self.api_url, self.sleep, self.delays = post, api_url, sleep, read_delays
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> payload sent: read() waits for Linear to show it
         self._states: dict = {}
-        self.me: Optional[str] = None
-        self.workspace: Optional[str] = None
+        viewer = self._call("Viewer", {})[0].get("viewer") or {}  # once, before any write is possible
+        self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
+        if not self.me:
+            raise LinearError("Viewer: no user id")
+        if self.workspace != workspace_id:
+            raise TransportRefused("workspace_mismatch: the token is not of the configured workspace")
 
     # --- one request -----------------------------------------------------------------------------------------
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
@@ -143,7 +139,7 @@ class LinearTransport:
             if self.token is None:
                 self.token = self.token_source()
             try:
-                r = lc.graphql(self.post, self.api_url, self.token, op, DOCS[op], variables, self.timeout)
+                r = lc.graphql(self.post, self.api_url, self.token, op, DOCS[op], variables, 30.0)
             except Exception as exc:
                 raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
             if 300 <= r.status < 400:
@@ -182,12 +178,7 @@ class LinearTransport:
         return issue
 
     def setup(self) -> None:
-        """Resolve this app's own user, the workspace and the team's workflow states (once)."""
-        if self.me is None:
-            viewer = self._call("Viewer", {})[0].get("viewer") or {}
-            self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
-            if not self.me:
-                raise LinearError("Viewer: no user id")
+        """Resolve the team's workflow states (once)."""
         if not self._states:
             team = self._call("Team", {"id": self.team_id})[0].get("team") or {}
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
@@ -218,16 +209,19 @@ class LinearTransport:
         return str(row[0]) if row else None
 
     def _card_issue(self, card: str) -> dict:
-        """The issue of ``card``. A card never sent is sent first from its current local state (a comment or link
-        can be older than the card's newest revision; flush sends oldest first and would wait forever). Never sent =
-        not in Linear, so no person edit can be overwritten."""
+        """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
+        can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
+        is not a delivered issue: when its issue reads absent, it is created under that same id. Not in Linear = no
+        person edit can be overwritten."""
         rid = self._sent("card", key=card)
-        if rid is None:
-            state = cap._state(self.conn, "card", card)
-            if state is None:
-                raise TransportRefused(f"card_missing:{card}")
-            rid = lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
-            self._send_card(lo.Revision("card", card, 0, rid, lo._payload("card", card, state)))
+        issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
+        if issue is not None:
+            return issue
+        state = cap._state(self.conn, "card", card)
+        if state is None:
+            raise TransportRefused(f"card_missing:{card}")
+        rid = rid or lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
+        self._send_card(lo.Revision("card", card, 0, rid, lo._payload("card", card, state)))
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:
             raise LinearError(f"card {card}: issue not readable yet")
@@ -252,7 +246,7 @@ class LinearTransport:
         st = rev.payload["state"]
         title, body = _project("title", st["title"]), _project("body", st["body"])
         if st["status"] not in eg.STATUSES:
-            raise EgressRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+            raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         self.setup()
         state_id = self._states.get(str(st["status"]).capitalize())
         if state_id is None:
@@ -269,8 +263,7 @@ class LinearTransport:
             self._mutate("IssueUpdate", {"id": iid, "input": fields})
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
-                        "priority": st["priority"], "origin": _digest(_prefix(st["body"])),
-                        "private": _digest({"assignee": st["assignee"]})}
+                        "priority": st["priority"]}
         self._put_meta(iid, rev.key, meta)
 
     def _send_comment(self, rev: lo.Revision) -> None:
@@ -280,19 +273,12 @@ class LinearTransport:
         # "already exists" = an earlier create landed; comments are append-only, never edited from here
         self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
-        meta.setdefault("comments", {})[rev.key] = {"body": body, "private": _digest(
-            {k: v for k, v in st.items() if k != "body"})}
+        meta.setdefault("comments", {})[rev.key] = {"body": body}
         self._put_meta(issue["id"], st["task_id"], meta)
 
     def _send_link(self, rev: lo.Revision) -> None:
-        parent, _, child = rev.key.partition(">")
-        issue = self._card_issue(child)
-        st = rev.payload.get("state")
-        if st is not None:
-            other = self._card_issue(parent)
-            rtype = "blocks" if st.get("kind") == "blocks" else "related"
-            self._mutate("RelationCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": other["id"],
-                                                      "relatedIssueId": issue["id"], "type": rtype}})
+        child = rev.key.partition(">")[2]
+        issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
         self._put_meta(issue["id"], child, meta)
@@ -343,26 +329,25 @@ class LinearTransport:
             return meta.get("links", {}).get(key)
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
-            state = {k: v for k, v in local.items() if k != "body"}
-            if _digest(state) != got.get("private"):
-                state = {k: UNKNOWN for k in state} or {"id": UNKNOWN}
+            state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
             return {"kind": "comment", "key": key, "state": state}
         card = meta.get("card") or {}
+        live_state = (issue.get("state") or {}).get("name")  # status and priority as Linear holds them now
+        status = card.get("status") if live_state == str(card.get("status")).capitalize() else f"linear:{live_state}"
+        lin = issue.get("priority")
+        priority = card.get("priority") if lin == out_priority(card.get("priority")) else _PRIORITY_IN.get(lin, lin)
         return {"kind": "card", "key": key, "state": {
-            "id": card.get("id"), "status": card.get("status"), "priority": card.get("priority"),
-            "assignee": local.get("assignee") if _digest({"assignee": local.get("assignee")}) == card.get("private")
-            else UNKNOWN,
+            "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
 
     @staticmethod
     def _body(issue: dict, card: dict, local_body: Optional[str]) -> str:
         """Linear's description (the stored source when it still reads equal), with the local ``origin:`` header
-        put back when its digest is the one sent."""
+        (never sent) put back."""
         text = card["body"] if _same(issue.get("description"), card.get("body")) else (issue.get("description") or "")
-        head = _prefix(local_body)
-        return (head if _digest(head) == card.get("origin") else "") + text
+        return _prefix(local_body) + text
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
     def list_issues(self, cursor: Optional[str]) -> li.Page:
@@ -400,8 +385,7 @@ class LinearTransport:
         last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
-                         for c in ((n.get("comments") or {}).get("nodes") or [])
-                         if (c.get("user") or {}).get("id") not in (None, self.me))
+                         for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
         by_other = actor is not None and actor != self.me
         if not by_other and not comments:
             return None  # the last change is this app's own write
@@ -417,3 +401,15 @@ class LinearTransport:
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=n.get("updatedAt") or EPOCH, actor=str(actor or "unknown"), task_id=task,
                               title=title, description=description, priority=priority, comments=comments)
+
+    def _all_comments(self, n: dict) -> list:
+        """The issue's comments paged to the end: an issue counts as read only with every comment read."""
+        conn_ = n.get("comments") or {}
+        nodes = list(conn_.get("nodes") or [])
+        while (conn_.get("pageInfo") or {}).get("hasNextPage"):
+            data, err = self._call("Comments", {"id": n["id"], "after": conn_["pageInfo"].get("endCursor")})
+            conn_ = (data.get("issue") or {}).get("comments")
+            if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
+                raise LinearError("Comments: read failed")
+            nodes += conn_["nodes"]
+        return nodes

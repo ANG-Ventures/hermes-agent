@@ -4,6 +4,13 @@
   "admin": [
    "hermes_cli.kanban_archive_read.archived_rows",
    "hermes_cli.kanban_create_placement.preview_line",
+   "hermes_cli.kanban_linear_in.poll",
+   "hermes_cli.kanban_linear_in.rebuild",
+   "hermes_cli.kanban_linear_out.card_state",
+   "hermes_cli.kanban_linear_out.enroll",
+   "hermes_cli.kanban_linear_out.flush",
+   "hermes_cli.kanban_linear_rebuild.unconfirmed",
+   "hermes_cli.kanban_linear_transport.LinearTransport",
    "hermes_cli.kanban_open_pr.find_done_with_open_pr",
    "hermes_cli.kanban_placement_view.task_block",
    "hermes_cli.kanban_pr_owner.pr_card_map",
@@ -272,6 +279,13 @@
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
+  "hermes_cli.kanban_linear_in.poll": "admin",
+  "hermes_cli.kanban_linear_in.rebuild": "admin",
+  "hermes_cli.kanban_linear_out.card_state": "admin",
+  "hermes_cli.kanban_linear_out.enroll": "admin",
+  "hermes_cli.kanban_linear_out.flush": "admin",
+  "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
+  "hermes_cli.kanban_linear_transport.LinearTransport": "admin",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
   "hermes_cli.kanban_live_comments.record_context": "local_policy",
@@ -996,6 +1010,60 @@
      "callee": "hermes_cli.kanban_db.connect_closing",
      "count": 1,
      "kind": "open"
+    }
+   ],
+   "_cmd_linear_sync": [
+    {
+     "callee": "hermes_cli.kanban_linear_in.poll",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_in.rebuild",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.card_state",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.enroll",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.flush",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_rebuild.unconfirmed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_transport.LinearTransport",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_connect.connect_closing",
+     "count": 1,
+     "kind": "open"
+    },
+    {
+     "callee": "conn.execute:SELECT",
+     "count": 1,
+     "kind": "raw_sql"
     }
    ],
    "_cmd_link": [

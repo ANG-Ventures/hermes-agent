@@ -38,6 +38,8 @@ class FakeLinear:
         self.stale: dict = {}
         self._old: dict = {}
         self._tick = 0
+        self.org = ORG
+        self.comment_page = 100
 
     def _now(self) -> str:
         self._tick += 1
@@ -60,16 +62,24 @@ class FakeLinear:
         return [op for op, _ in self.requests]
 
     # --- replies ----------------------------------------------------------------------------------------------
+    def _comment_page(self, iid: str, after) -> dict:
+        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}}
+                for c in self.comments.values() if c["issue"] == iid]
+        start = int(after or 0)
+        return {"nodes": rows[start:start + self.comment_page], "pageInfo": {
+            "hasNextPage": start + self.comment_page < len(rows), "endCursor": str(start + self.comment_page)}}
+
     def _node(self, i: dict) -> dict:
+        state = next((s for s in STATES if f"state-{s.lower()}" == i.get("state")), None)
         return {"id": i["id"], "title": i["title"], "description": i["description"], "priority": i["priority"],
                 "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},
+                "state": {"name": state} if state else None,
                 "attachments": {"nodes": list(i["attachments"].values())},
                 "history": {"nodes": [{"createdAt": at, "actor": {"id": who}} for at, who in i["history"]]},
-                "comments": {"nodes": [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}}
-                                       for c in self.comments.values() if c["issue"] == i["id"]]}}
+                "comments": self._comment_page(i["id"], None)}
 
     def _Viewer(self, v):
-        return {"viewer": {"id": ME, "organization": {"id": ORG}}}, None
+        return {"viewer": {"id": ME, "organization": {"id": self.org}}}, None
 
     def _Team(self, v):
         return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
@@ -92,6 +102,9 @@ class FakeLinear:
         if c is None:
             return {"comment": None}, "Entity not found: Comment"
         return {"comment": {"id": c["id"], "body": c["body"], "issue": self._node(self.issues[c["issue"]])}}, None
+
+    def _Comments(self, v):
+        return {"issue": {"comments": self._comment_page(v["id"], v["after"])}}, None
 
     def _Issues(self, v):
         rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]),
@@ -138,10 +151,6 @@ class FakeLinear:
         self._touch(inp["issueId"])
         return {"attachmentCreate": {"success": True}}, None
 
-    def _RelationCreate(self, v):
-        self.issues[v["input"]["issueId"]].setdefault("relations", []).append(v["input"])
-        return {"issueRelationCreate": {"success": True}}, None
-
     # --- a person in Linear -----------------------------------------------------------------------------------
     def person_edit(self, iid: str, **fields) -> None:
         self.issues[iid].update(fields)
@@ -167,7 +176,8 @@ def board(tmp_path, monkeypatch, all_assignees_spawnable):
 
 def _transport(conn, fake, **kw):
     lo.enroll(conn, NS)
-    return lt.LinearTransport(conn, TEAM, NS, lambda: "token-synthetic", post=fake.post, sleep=lambda s: None, **kw)
+    return lt.LinearTransport(conn, TEAM, NS, lambda: "token-synthetic", ORG, post=fake.post, sleep=lambda s: None,
+                              **kw)
 
 
 def _rid(conn, kind, key):
@@ -302,13 +312,57 @@ def test_comment_and_link_are_sent_and_read_back(board):
     assert lo.flush(board, c, tr).status == lo.CONFIRMED
     assert lo.flush(board, p, tr).status == lo.CONFIRMED
     pid, cid = _rid(board, "card", p), _rid(board, "card", c)
-    assert fake.issues[pid]["relations"] == [{"id": _rid(board, "link", f"{p}>{c}"), "issueId": pid,
-                                              "relatedIssueId": cid, "type": "blocks"}]
+    assert pid in fake.issues and not [op for op in fake.ops() if "Relation" in op]  # no native relation
     links = next(iter(fake.issues[cid]["attachments"].values()))["metadata"]["links"]
     assert links[f"{p}>{c}"]["state"]["kind"] == "blocks"
     (comment,) = fake.comments.values()
     assert comment["body"] == "synthetic comment one" and comment["issue"] == cid
     assert uuid.UUID(comment["id"]).version == 4 and "lane-b" not in fake.sent_text()
+
+
+def test_link_does_not_wait_forever_on_a_reserved_but_never_created_child(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    p = kb.create_task(board, title="alpha card", body="")
+    assert lo.flush(board, p, tr).status == lo.CONFIRMED
+    c = kb.create_task(board, title="Customer invoice 4411 overdue", body="")
+    kb.link_tasks(board, p, c, kind="blocks")
+    assert lo.flush(board, p, tr).status == lo.PENDING  # the child is refused after its id is reserved
+    assert "invoice" not in fake.sent_text()
+    kb.edit_task(board, c, title="bravo card")
+    assert lo.flush(board, p, tr).status == lo.CONFIRMED  # absent issue = created now under the reserved id
+    assert lo.flush(board, c, tr).status == lo.CONFIRMED
+    assert _rid(board, "card", c) in fake.issues and len(fake.issues) == 2
+
+
+def test_card_readback_takes_status_and_priority_from_the_live_issue(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="", priority=75)
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    iid, rid = _rid(board, "card", a), board.execute(
+        "SELECT remote_id FROM kanban_linear_out_sent WHERE key = ?", (a,)).fetchone()[0]
+    st = tr.read("card", rid)["state"]
+    assert (st["status"], st["priority"]) == (kb.get_task(board, a).status, 75)
+    fake.issues[iid]["priority"] = 1  # the metadata record still says 75; Linear holds bucket 1
+    assert tr.read("card", rid)["state"]["priority"] == 90
+    fake.issues[iid].update(priority=2, state="state-done")
+    assert tr.read("card", rid)["state"]["status"] == "linear:Done"
+
+
+def test_workspace_mismatch_is_refused_before_any_write(board, tmp_path, monkeypatch, capsys):
+    fake = FakeLinear()
+    fake.org = "org-other"
+    with pytest.raises(lt.TransportRefused, match="workspace_mismatch"):
+        _transport(board, fake)
+    assert fake.ops() == ["Viewer"]
+    conn = _cli_board(tmp_path, monkeypatch)
+    kb.create_task(conn, title="alpha card", body="")
+    conn.close()
+    fake.requests.clear()
+    assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
+                                 token_source=lambda: "token-synthetic") == 2
+    assert fake.ops() == ["Viewer"] and "workspace_mismatch" in capsys.readouterr().err
 
 
 # --- list_issues ------------------------------------------------------------------------------------------------------
@@ -348,6 +402,20 @@ def test_list_issues_returns_only_other_actors_changes_with_task_id(board):
         i["updatedAt"] for i in fake.issues.values() if i["team"] == TEAM)
     # ``since`` is inclusive: only the newest row comes back (IN's watermarks and comment map make it a no-op)
     assert [it.issue_id for it in tr.list_issues(cursor).issues] == [ib]
+
+
+def test_list_issues_pages_every_comment_of_an_issue(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    lo.flush(board, a, tr)
+    ia = _rid(board, "card", a)
+    for n in range(5):
+        fake.person_comment(ia, str(uuid.UUID(int=n + 1, version=4)), f"person comment {n}")
+    fake.comment_page = 2
+    (it,) = tr.list_issues(None).issues
+    assert [c.body for c in it.comments] == [f"person comment {n}" for n in range(5)]
+    assert fake.ops().count("Comments") == 2
 
 
 def test_poll_takes_a_native_issue_through_intake(board):

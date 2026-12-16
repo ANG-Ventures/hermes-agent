@@ -5620,13 +5620,20 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
         return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     with kbc.connect_closing() as conn:
         capture = lo.enroll(conn, enr["namespace"])  # idempotent for the same namespace
-        tr = klt.LinearTransport(conn, enr["team_id"], enr["namespace"], token_source or (
-            lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)), post=post or lc.http_post)
+        try:  # one viewer query: a token of another workspace is refused before any write
+            tr = klt.LinearTransport(conn, enr["team_id"], enr["namespace"], token_source or (
+                lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)), enr["workspace_id"],
+                post=post or lc.http_post)
+        except klt.TransportRefused as exc:
+            return _err(f"kanban: refused: {exc.code}", 2)
+        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+            print(f"viewer: failed: {type(exc).__name__}: {exc}")
+            return 3
         inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                                   kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
         held = 0
         try:
-            rep = (li.rebuild if args.rebuild else li.poll)(conn, inbound, tr)
+            rep = li.rebuild(conn, inbound, tr) if args.rebuild else li.poll(conn, inbound, tr)
             print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
                   f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
         except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:

@@ -156,6 +156,11 @@ _cls("admin", "hermes_cli.kanban_pr_owner.", "pr_card_map")
 _cls("admin", "hermes_cli.kanban_swarm.", "create_swarm")
 _cls("admin", "hermes_cli.kanban_placement_view.", "task_block")
 _cls("admin", "hermes_cli.kanban_create_placement.", "preview_line")
+# linear-sync (t_54d540be): board-wide Linear backend sync, under the board sync lock
+_cls("admin", "hermes_cli.kanban_linear_in.", "poll", "rebuild")
+_cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush")
+_cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
+_cls("admin", "hermes_cli.kanban_linear_transport.", "LinearTransport")
 
 
 def classify(callee: str) -> str:
