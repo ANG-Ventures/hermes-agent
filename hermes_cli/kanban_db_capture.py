@@ -360,22 +360,37 @@ def ack(
         raise CaptureError("ack needs a connection with no open transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        meta = _verify(conn, namespace, enrollment_id)
-        ahead = [t for t in triples if t[2] > meta.revision]
-        if ahead:
-            raise CaptureUnsupported(
-                f"delivered generation {max(t[2] for t in ahead)} is newer than board revision "
-                f"{meta.revision} (restored or replaced board file)"
-            )
-        cleared = 0
-        for kind, key, generation in triples:
-            cleared += conn.execute(
-                "DELETE FROM kanban_capture_dirty WHERE kind = ? AND key = ? AND generation = ?",
-                (kind, key, generation),
-            ).rowcount
+        cleared = ack_in_txn(conn, triples, namespace=namespace, enrollment_id=enrollment_id)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    return cleared
+
+
+def ack_in_txn(
+    conn: sqlite3.Connection, delivered: Iterable[Any], *, namespace: str, enrollment_id: str,
+) -> int:
+    """:func:`ack` inside the caller's OPEN write transaction, so the delivery record the caller writes and the
+    cleared capture row commit together (a crash between them would leave two views of what is unsent)."""
+    if not conn.in_transaction:
+        raise CaptureError("ack_in_txn needs an open write transaction")
+    triples = [
+        (d.kind, d.key, d.generation) if isinstance(d, Item) else (str(d[0]), str(d[1]), int(d[2]))
+        for d in delivered
+    ]
+    meta = _verify(conn, namespace, enrollment_id)
+    ahead = [t for t in triples if t[2] > meta.revision]
+    if ahead:
+        raise CaptureUnsupported(
+            f"delivered generation {max(t[2] for t in ahead)} is newer than board revision "
+            f"{meta.revision} (restored or replaced board file)"
+        )
+    cleared = 0
+    for kind, key, generation in triples:
+        cleared += conn.execute(
+            "DELETE FROM kanban_capture_dirty WHERE kind = ? AND key = ? AND generation = ?",
+            (kind, key, generation),
+        ).rowcount
     return cleared
