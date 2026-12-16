@@ -1,7 +1,7 @@
-"""Linear IN prototype (t_f16818da): person edits, status requests and native intake reach the local board.
+"""Linear IN prototype (t_f16818da): person edits, final-state status reconcile and native intake reach the board.
 
 Offline only: file-backed disposable boards under ``tmp_path``, a fake in-process transport, synthetic text, no
-network and no credentials. One test per property Q1..Q6 of the card (several for Q3/Q5).
+network and no credentials. Q3 is the operator's replacement (2026-12-16): status reconciled on final state only.
 """
 from __future__ import annotations
 
@@ -18,28 +18,33 @@ from hermes_cli import kanban_linear_in as lin
 from hermes_cli import kanban_linear_intake as intake
 
 ROOT = Path(__file__).resolve().parents[2]
-WS, TEAM, USER = "ws-synthetic", "team-kan", "user-0001"
+WS, TEAM, USER, APP = "ws-synthetic", "team-kan", "user-0001", "app-user-9999"
 ISSUE_M = "0f1e2d3c-4b5a-4968-8776-655443322110"   # mirrors a local card
 ISSUE_N = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"   # native Linear issue
 ISSUE_T = "2b3c4d5e-6f70-4b8c-9dae-1f2a3b4c5d6e"   # tombstoned
 INTAKE = intake.Enrollment("enr-synthetic", WS, TEAM)
+T0, T1, T2, T3 = ("2026-12-16T10:00:00.000Z", "2026-12-16T10:01:00.000Z", "2026-12-16T10:02:00.000Z",
+                  "2026-12-16T10:03:00.000Z")
 
 
 class FakeTransport:
-    """Pages keyed by the cursor they are read from; records every put-back."""
+    """Pages keyed by the cursor they are read from (``always`` = the same page for any cursor); records put-backs."""
 
-    def __init__(self, pages: dict):
-        self.pages, self.reads, self.put = pages, [], []
+    def __init__(self, pages: dict = None, always=None):
+        self.pages, self.always, self.reads, self.put = pages or {}, always, [], []
 
     def list_issues(self, cursor):
         self.reads.append(cursor)
+        if self.always is not None:
+            return self.always
         return self.pages.get(cursor, lin.Page((), cursor, False))
 
-    def set_status(self, issue_id, state, change_id):
-        self.put.append((issue_id, state, change_id))
+    def set_status(self, issue_id, state):
+        self.put.append((issue_id, state))
 
 
-def _issue(issue_id=ISSUE_M, *, at="2026-12-16T10:00:00.000Z", **kw) -> lin.RemoteIssue:
+def _issue(issue_id=ISSUE_M, *, at=T0, **kw) -> lin.RemoteIssue:
+    kw.setdefault("status_by", USER if "status" in kw else None)
     return lin.RemoteIssue(issue_id=issue_id, workspace_id=WS, team_id=TEAM, updated_at=at, actor=USER, **kw)
 
 
@@ -59,7 +64,7 @@ def _new_board(home: Path, name: str):
     kb.init_db(db)
     conn = kb.connect(db)
     e = cap.enroll(conn, "kan-synthetic")
-    return conn, lin.InEnrollment(e.namespace, e.enrollment_id, INTAKE)
+    return conn, lin.InEnrollment(e.namespace, e.enrollment_id, INTAKE, APP)
 
 
 def _confirm_all(conn, enr):
@@ -69,8 +74,11 @@ def _confirm_all(conn, enr):
     cap.ack(conn, items, namespace=enr.capture_namespace, enrollment_id=enr.capture_enrollment_id)
 
 
-def _card(conn, enr, title="Synthetic card A", body="synthetic body", priority=5):
+def _card(conn, enr, title="Synthetic card A", body="synthetic body", priority=5, status=None):
     tid = kb.create_task(conn, title=title, body=body, priority=priority, created_by="ace")
+    if status:
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, tid))
+        conn.commit()
     _confirm_all(conn, enr)
     return tid
 
@@ -80,9 +88,9 @@ def _row(conn, tid) -> dict:
     return dict(zip([d[0] for d in cur.description], tuple(cur.fetchone())))
 
 
-def _requests(conn):
-    return [tuple(r) for r in conn.execute("SELECT change_id, task_id, to_state, outcome, reason, local_status FROM "
-                                           "linear_status_requests ORDER BY change_id").fetchall()]
+def _events(conn, tid):
+    return [tuple(r) for r in conn.execute("SELECT kind, actor_profile FROM task_events WHERE task_id = ? ORDER BY id",
+                                           (tid,)).fetchall()]
 
 
 # --- Q1 ----------------------------------------------------------------------------------------------------------
@@ -92,17 +100,15 @@ def test_q1_person_edit_goes_through_edit_task_as_linear_author_and_touches_no_e
     tid = _card(conn, enr)
     before = _row(conn, tid)
     t = FakeTransport({None: lin.Page((_issue(task_id=tid, title="Edited in Linear", description="new body",
-                                              priority=9, status=lin.StatusChange("chg-q1", "Done", "Ready")),),
-                                      "c1")})
+                                              priority=9),), "c1")})
     report = lin.poll(conn, enr, t)
     after = _row(conn, tid)
     assert (after["title"], after["body"], after["priority"]) == ("Edited in Linear", "new body", 9)
     assert report.applied == [(tid, ["body", "priority", "title"])]
     changed = {k for k in before if before[k] != after[k]}
     assert changed <= {"title", "body", "priority"}, changed      # status, assignee, claim, run: untouched
-    kinds = conn.execute("SELECT kind, actor_profile FROM task_events WHERE task_id = ? AND kind IN "
-                         "('edited', 'reprioritized') ORDER BY id", (tid,)).fetchall()
-    assert [tuple(k) for k in kinds] == [("reprioritized", f"linear:{USER}"), ("edited", f"linear:{USER}")]
+    kinds = [e for e in _events(conn, tid) if e[0] in ("edited", "reprioritized")]
+    assert kinds == [("reprioritized", f"linear:{USER}"), ("edited", f"linear:{USER}")]
     assert not lin._pending(conn, tid)                           # our own revision is confirmed, not left pending
 
 
@@ -119,85 +125,175 @@ def test_q1_local_validation_refusal_reports_and_keeps_local_value(board, monkey
     assert _row(conn, tid)["title"] == "Synthetic card A"
 
 
-# --- Q2 ----------------------------------------------------------------------------------------------------------
+# --- Q2 / CUT 2 --------------------------------------------------------------------------------------------------
 
-def test_q2_pending_card_is_skipped_reported_and_applied_on_a_later_poll(board):
+def test_q2_pending_card_is_skipped_reported_cursor_held_and_applied_on_a_later_poll(board):
     conn, enr = board
     tid = _card(conn, enr)
     kb.edit_task(conn, tid, title="Local agent edit, not yet in Linear")   # captured revision -> pending
-    assert lin._pending(conn, tid)
     t = FakeTransport({None: lin.Page((_issue(task_id=tid, title="Person edit"),), "c1")})
     first = lin.poll(conn, enr, t)
-    assert first.skipped_pending == [tid]
+    assert first.skipped_pending == [tid] and first.cursor is None
     assert _row(conn, tid)["title"] == "Local agent edit, not yet in Linear"
-    again = lin.poll(conn, enr, t)                               # still pending: still skipped
-    assert again.skipped_pending == [tid] and t.reads[-1] == "c1"
+    assert lin._watermark(conn, ISSUE_M, "title") == ""          # watermark unchanged
+    again = lin.poll(conn, enr, t)
+    assert again.skipped_pending == [tid] and t.reads == [None, None]
     _confirm_all(conn, enr)                                      # OUT confirms the local edit
     later = lin.poll(conn, enr, t)
     assert later.applied == [(tid, ["title"])] and _row(conn, tid)["title"] == "Person edit"
+    assert later.cursor == "c1"
 
 
-# --- Q3 ----------------------------------------------------------------------------------------------------------
-
-def test_q3_status_change_is_a_request_run_once_with_one_putback_under_50_replays(board):
+def test_cut2_pending_recheck_is_inside_the_edit_transaction(board, monkeypatch):
+    """Prism 30dc0255d000: a local edit committed after the plain pending check must survive, still pending."""
     conn, enr = board
     tid = _card(conn, enr)
-    status0 = _row(conn, tid)["status"]
-    page = lin.Page((_issue(task_id=tid, status=lin.StatusChange("chg-1", "Blocked", "Ready")),), "c1")
-    t = FakeTransport({None: page, "c1": page})
-    lin.poll(conn, enr, t, cursor=None)
-    assert _row(conn, tid)["status"] == status0                  # poll never writes tasks.status
-    assert _requests(conn) == [("chg-1", tid, "Blocked", None, None, None)]
-    assert lin.apply_requests(conn, enr, t) == [("chg-1", "applied", "verb_ran")]
-    assert _row(conn, tid)["status"] == "blocked"
-    for _ in range(50):
-        lin.poll(conn, enr, t, cursor=None)
-        assert lin.apply_requests(conn, enr, t) == []
-    assert _requests(conn) == [("chg-1", tid, "Blocked", "applied", "verb_ran", "blocked")]
-    assert t.put == [(ISSUE_M, "Blocked", "chg-1")]
-    blocks = conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'blocked'", (tid,))
-    assert blocks.fetchone()[0] == 1
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    real = kb.edit_task
+
+    def racing_edit(c, task_id, **kw):
+        other = kb.connect(Path(db))
+        real(other, task_id, title="Local edit in the window")   # second connection, commits first
+        other.close()
+        return real(c, task_id, **kw)
+    monkeypatch.setattr(kb, "edit_task", racing_edit)
+    report = lin.poll(conn, enr, FakeTransport({None: lin.Page((_issue(task_id=tid, title="Person edit"),), "c1")}))
+    assert report.skipped_pending == [tid] and report.applied == []
+    assert _row(conn, tid)["title"] == "Local edit in the window"
+    assert lin._pending(conn, tid)                               # OUT still sees the local edit
+    assert lin._watermark(conn, ISSUE_M, "title") == ""
 
 
-@pytest.mark.parametrize("via", ["local_review", "linear_from_review"])
-def test_q3_done_from_review_is_always_refused_and_local_status_put_back(board, monkeypatch, via):
+def test_cut2_partial_delivery_never_erases_an_unapplied_field(board):
+    """Prism 07414dc5268b: a title edit seen while pending, then a newer status-only delivery."""
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    kb.edit_task(conn, tid, priority=7)                          # pending
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, title="Person title"),), "c1", True),
+                       "c1": lin.Page((_issue(task_id=tid, at=T1, status="Todo"),), "c2")})
+    lin.poll(conn, enr, t)
+    _confirm_all(conn, enr)
+    lin.poll(conn, enr, t)
+    assert _row(conn, tid)["title"] == "Person title" and _row(conn, tid)["priority"] == 7
+
+
+def test_cut2_replaying_an_older_delivery_never_rolls_back_a_newer_edit(board):
+    """Prism 31288fe0e319."""
     conn, enr = board
     tid = _card(conn, enr)
-    if via == "local_review":
-        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
-        conn.commit()
+    old = lin.Page((_issue(task_id=tid, title="First", at=T0),), "c1", True)
+    t = FakeTransport({None: old, "c1": lin.Page((_issue(task_id=tid, title="Latest", at=T1),), "c2")})
+    lin.poll(conn, enr, t)
+    assert _row(conn, tid)["title"] == "Latest"
+    n = len(_events(conn, tid))
+    lin.poll(conn, enr, FakeTransport(always=lin.Page(old.issues, "c2")))
+    assert _row(conn, tid)["title"] == "Latest" and len(_events(conn, tid)) == n
+
+
+# --- Q3 (operator replacement): status reconciled on final state ------------------------------------------------
+
+def test_q3_ready_to_backlog_blocks_with_reason_and_needs_no_putback(board):
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status="Backlog"),), "c1")})
+    report = lin.poll(conn, enr, t)
+    assert _row(conn, tid)["status"] == "blocked" and report.status == [(tid, "Backlog", "block:ran")]
+    assert f"moved in Linear by {USER}" in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'blocked'", (tid,)).fetchone()[0]
+    assert t.put == []
+
+
+def test_q3_blocked_by_this_path_to_todo_unblocks(board):
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    lin.poll(conn, enr, FakeTransport({None: lin.Page((_issue(task_id=tid, status="Backlog"),), "c1")}))
+    _confirm_all(conn, enr)
+    t = FakeTransport({"c1": lin.Page((_issue(task_id=tid, at=T1, status="Todo"),), "c2")})
+    report = lin.poll(conn, enr, t)
+    assert report.status == [(tid, "Todo", "unblock:ran")]
+    assert _row(conn, tid)["status"] in ("todo", "ready") and t.put == []
+
+
+def test_q3_a_block_this_path_did_not_make_is_not_unblocked_and_is_put_back(board):
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    kb.block_task(conn, tid, reason="local operator block", kind="needs_input")
+    _confirm_all(conn, enr)
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status="Todo"),), "c1")})
+    report = lin.poll(conn, enr, t)
+    assert report.status == [(tid, "Todo", "not_allowed")] and _row(conn, tid)["status"] == "blocked"
+    assert t.put == [(ISSUE_M, "Backlog")]
+
+
+def test_q3_canceled_archives_and_an_archived_card_gets_no_putback(board):
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status="Canceled"),), "c1"),
+                       "c1": lin.Page((_issue(task_id=tid, at=T1, status="Todo"),), "c2")})
+    lin.poll(conn, enr, t)
+    assert _row(conn, tid)["status"] == "archived"
+    _confirm_all(conn, enr)
+    report = lin.poll(conn, enr, t)                             # a person drags the archived card back to Todo
+    assert report.status == [(tid, "Todo", "not_allowed")]
+    assert _row(conn, tid)["status"] == "archived" and t.put == []
+
+
+def test_q3_review_to_done_drag_is_refused_put_back_and_leaves_the_card_untouched(board, monkeypatch):
+    conn, enr = board
+    tid = _card(conn, enr, status="review")
     called = []
-    monkeypatch.setattr(kb, "complete_task", lambda *a, **k: called.append(a) or True)
-    local = _row(conn, tid)["status"]
-    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status=lin.StatusChange("chg-d", "Done", "Review")),),
-                                      "c1")})
-    lin.poll(conn, enr, t)
-    assert lin.apply_requests(conn, enr, t) == [("chg-d", "refused", "review_to_done_needs_local_approval")]
-    assert called == [] and _row(conn, tid)["status"] == local
-    assert t.put == [(ISSUE_M, local.capitalize(), "chg-d")]
+    for verb in ("complete_task", "archive_task", "block_task", "unblock_task", "edit_task"):
+        monkeypatch.setattr(kb, verb, lambda *a, _v=verb, **k: called.append(_v) or True)
+    before, n = _row(conn, tid), len(_events(conn, tid))
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status="Done"),), "c1")})
+    report = lin.poll(conn, enr, t)
+    assert called == [] and _row(conn, tid) == before and len(_events(conn, tid)) == n
+    assert report.status == [(tid, "Done", "not_allowed")] and t.put == [(ISSUE_M, "In Review")]
 
 
-def test_q3_request_matching_local_status_needs_no_putback(board):
+@pytest.mark.parametrize("seen", ["In Progress", "In Review", "Done"])
+def test_q3_nothing_from_linear_starts_reviews_or_completes(board, seen):
     conn, enr = board
-    tid = _card(conn, enr)
-    local = _row(conn, tid)["status"]
-    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status=lin.StatusChange("chg-echo", local.capitalize())),),
-                                      "c1")})
+    tid = _card(conn, enr, status="ready")
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status=seen),), "c1")})
     lin.poll(conn, enr, t)
-    assert lin.apply_requests(conn, enr, t) == [("chg-echo", "applied", "already_local_status")]
-    assert t.put == []                                           # our own put-back echoed back: no loop
+    assert _row(conn, tid)["status"] == "ready" and t.put == [(ISSUE_M, "Todo")]
 
 
-def test_q3_crash_between_verb_and_outcome_never_reruns_the_verb(board):
+def test_q3_replaying_the_same_page_50_times_writes_nothing_further(board):
     conn, enr = board
-    tid = _card(conn, enr)
-    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status=lin.StatusChange("chg-x", "Blocked")),), "c1")})
+    tid = _card(conn, enr, status="review")
+    page = lin.Page((_issue(task_id=tid, title="Person title", status="Done"),), "c1")
+    t = FakeTransport(always=page)
     lin.poll(conn, enr, t)
-    conn.execute("UPDATE linear_status_requests SET attempted_at = 1 WHERE change_id = 'chg-x'")
-    conn.commit()
-    assert lin.apply_requests(conn, enr, t) == [("chg-x", "refused", "interrupted_before_outcome")]
-    assert _row(conn, tid)["status"] != "blocked"
-    assert t.put == [(ISSUE_M, _row(conn, tid)["status"].capitalize(), "chg-x")]
+    assert t.put == [(ISSUE_M, "In Review")]
+    changes = conn.total_changes
+    for _ in range(50):
+        lin.poll(conn, enr, t)
+    assert conn.total_changes == changes and t.put == [(ISSUE_M, "In Review")]
+
+
+def test_q3_app_made_status_change_and_the_putback_echo_are_ignored(board):
+    conn, enr = board
+    tid = _card(conn, enr, status="ready")
+    t = FakeTransport({None: lin.Page((_issue(task_id=tid, status="Backlog", status_by=APP),), "c1")})
+    report = lin.poll(conn, enr, t)
+    assert report.status == [(tid, "Backlog", "app_made")]
+    assert _row(conn, tid)["status"] == "ready" and t.put == []
+
+
+def test_q3_staged_intake_card_dragged_to_todo_is_untouched(board):
+    conn, enr = board
+    lin.poll(conn, enr, FakeTransport({None: lin.Page((_issue(ISSUE_N, title="native"),), "c1")}))
+    tid = intake.candidate_task_id(INTAKE, ISSUE_N)
+    _confirm_all(conn, enr)                                      # not pending: only the staged rule protects it
+    before = _row(conn, tid)
+    t = FakeTransport({"c1": lin.Page((_issue(ISSUE_N, task_id=tid, at=T1, status="Todo"),
+                                       _issue(ISSUE_N, task_id=tid, at=T2, status="Canceled")), "c2")})
+    report = lin.poll(conn, enr, t)
+    assert report.skipped_pending == [] and [r[2] for r in report.status] == ["not_allowed", "not_allowed"]
+    assert _row(conn, tid)["status"] == before["status"] == intake.STAGED_STATUS
+    assert not [e for e in _events(conn, tid) if e[0] in ("unblocked", "archived")]
 
 
 # --- Q4 ----------------------------------------------------------------------------------------------------------
@@ -220,27 +316,19 @@ def test_q4_native_issue_goes_through_intake_once_and_gets_the_same_id_in_two_fr
 
 # --- Q5 ----------------------------------------------------------------------------------------------------------
 
-def test_q5_tombstoned_issue_is_never_created_or_updated(board):
+def test_q5_tombstoned_issue_is_never_created_or_updated_and_gets_no_putback(board):
     conn, enr = board
-    tid = _card(conn, enr)
-    kb.edit_task(conn, tid, title="local pending")              # pending: the person edit waits in the inbox
+    tid = _card(conn, enr, status="ready")
     t = FakeTransport({
-        None: lin.Page((_issue(ISSUE_M, task_id=tid, title="queued edit",
-                               status=lin.StatusChange("chg-t", "Blocked")),
-                        _issue(ISSUE_T, title="tombstoned native", tombstoned=True)), "c1", True),
-        "c1": lin.Page((_issue(ISSUE_M, task_id=tid, tombstoned=True, at="2026-12-16T10:01:00.000Z"),), "c2", True),
-        "c2": lin.Page((_issue(ISSUE_T, title="tombstoned native again", at="2026-12-16T10:02:00.000Z"),
-                        _issue(ISSUE_M, task_id=tid, title="after tombstone", at="2026-12-16T10:03:00.000Z")),
-                       "c3"),
+        None: lin.Page((_issue(ISSUE_T, title="tombstoned native", tombstoned=True),
+                        _issue(ISSUE_M, task_id=tid, tombstoned=True)), "c1", True),
+        "c1": lin.Page((_issue(ISSUE_T, title="tombstoned native again", at=T1),
+                        _issue(ISSUE_M, task_id=tid, title="after tombstone", at=T2, status="Done")), "c2"),
     })
-    lin.poll(conn, enr, t)
-    _confirm_all(conn, enr)
-    lin.poll(conn, enr, t)
-    assert _row(conn, tid)["title"] == "local pending"
+    report = lin.poll(conn, enr, t)
+    assert _row(conn, tid)["title"] == "Synthetic card A" and _row(conn, tid)["status"] == "ready"
     assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1          # no intake card for ISSUE_T
-    assert lin.apply_requests(conn, enr, t) == []
-    assert _requests(conn) == [("chg-t", tid, "Blocked", "refused", "tombstoned", None)]
-    assert t.put == [] and _row(conn, tid)["status"] != "blocked"
+    assert t.put == [] and sorted(set(report.tombstoned)) == sorted({ISSUE_M, ISSUE_T})
 
 
 # --- Q6 ----------------------------------------------------------------------------------------------------------
@@ -251,32 +339,29 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_in as lin
 from hermes_cli import kanban_linear_intake as intake
 db, mode, ns, eid, tid = sys.argv[1:6]
-enr = lin.InEnrollment(ns, eid, intake.Enrollment("enr-synthetic", "ws-synthetic", "team-kan"))
+enr = lin.InEnrollment(ns, eid, intake.Enrollment("enr-synthetic", "ws-synthetic", "team-kan"), "app-user-9999")
 
 def issue(iid, at, **kw):
     return lin.RemoteIssue(issue_id=iid, workspace_id="ws-synthetic", team_id="team-kan", updated_at=at,
-                           actor="user-0001", **kw)
+                           actor="user-0001", status_by="user-0001", **kw)
 
 class Boom:
     issue_id, tombstoned = "3c4d5e6f-7081-4c9d-8ebf-2a3b4c5d6e7f", False
-    workspace_id, team_id, updated_at, actor = "ws-synthetic", "team-kan", "2026-12-16T10:07:00.000Z", "user-0001"
-    task_id = title = description = priority = None
     @property
-    def status(self):
-        os._exit(7)          # dies with the page transaction open
+    def task_id(self):
+        os._exit(7)          # dies part way through the page
 
 class T:
     def list_issues(self, cursor):
         if cursor is None:
             return lin.Page((issue("%s", "2026-12-16T10:00:00.000Z", task_id=tid, title="page one"),), "c1", True)
         if mode == "between":
-            os._exit(7)          # dies after page 1 committed, before page 2 is read
+            os._exit(7)          # dies after page 1 and its cursor committed, before page 2 is read
         return lin.Page((issue("%s", "2026-12-16T10:05:00.000Z", title="native on page two"),
-                         issue("%s", "2026-12-16T10:06:00.000Z", task_id=tid, priority=42,
-                               status=lin.StatusChange("chg-6", "Blocked")),
+                         issue("%s", "2026-12-16T10:06:00.000Z", task_id=tid, priority=42, status="Backlog"),
                          Boom()), "c2")
     def set_status(self, *a):
-        raise AssertionError("no put-back in poll")
+        raise AssertionError("no put-back expected")
 
 from pathlib import Path
 lin.poll(kb.connect(Path(db)), enr, T())
@@ -287,44 +372,40 @@ def _full_pages(tid):
     return {
         None: lin.Page((_issue(task_id=tid, title="page one"),), "c1", True),
         "c1": lin.Page((_issue(ISSUE_N, at="2026-12-16T10:05:00.000Z", title="native on page two"),
-                        _issue(task_id=tid, at="2026-12-16T10:06:00.000Z", priority=42,
-                               status=lin.StatusChange("chg-6", "Blocked"))), "c2"),
+                        _issue(task_id=tid, at="2026-12-16T10:06:00.000Z", priority=42, status="Backlog")), "c2"),
     }
 
 
 @pytest.mark.parametrize("mode", ["between", "mid_page"])
-def test_q6_page_is_one_transaction_and_a_real_crash_replays_to_the_clean_state(board, tmp_path, mode):
+def test_q6_a_real_crash_replays_to_the_clean_state(board, tmp_path, mode):
     conn, enr = board
-    tid = _card(conn, enr)
+    tid = _card(conn, enr, status="ready")
     db = conn.execute("PRAGMA database_list").fetchone()[2]
     env = dict(os.environ, PYTHONPATH=str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", ""),
                HOME=str(tmp_path), HERMES_HOME=str(tmp_path / ".hermes"))
     p = subprocess.run([sys.executable, "-c", _CHILD, db, mode, enr.capture_namespace, enr.capture_enrollment_id,
                         tid], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
     assert p.returncode == 7, p.stderr
-    # page 1 committed and applied; nothing of page 2 (the crashed page) is on disk
-    assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] == "c1"
-    assert _row(conn, tid)["title"] == "page one" and _row(conn, tid)["priority"] == 5
-    assert _requests(conn) == [] and conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
-    assert conn.execute("SELECT COUNT(*) FROM linear_in_inbox").fetchone()[0] == 0
-    # replay from the stored cursor reaches the same state as a run that never crashed
+    assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] == "c1"   # page 2 not marked read
+    assert _row(conn, tid)["title"] == "page one"
+    if mode == "between":
+        assert _row(conn, tid)["priority"] == 5 and conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+    n = len(_events(conn, tid))
     t = FakeTransport(_full_pages(tid))
     lin.poll(conn, enr, t)
     assert t.reads == ["c1"]
-    lin.apply_requests(conn, enr, t)
+    if mode == "mid_page":
+        assert len(_events(conn, tid)) == n                      # replay re-applied nothing
     native = intake.candidate_task_id(INTAKE, ISSUE_N)
     got = (_row(conn, tid)["title"], _row(conn, tid)["priority"], _row(conn, tid)["status"],
-           _row(conn, native)["status"], _requests(conn), t.put)
+           _row(conn, native)["status"], t.put)
     clean_conn, clean_enr = _new_board(tmp_path / ".hermes", f"clean-{mode}.db")
-    clean_tid = _card(clean_conn, clean_enr)
+    clean_tid = _card(clean_conn, clean_enr, status="ready")
     ct = FakeTransport(_full_pages(clean_tid))
     lin.poll(clean_conn, clean_enr, ct)
-    lin.apply_requests(clean_conn, clean_enr, ct)
     want = (_row(clean_conn, clean_tid)["title"], _row(clean_conn, clean_tid)["priority"],
-            _row(clean_conn, clean_tid)["status"], _row(clean_conn, native)["status"],
-            [(c, tid if t_ == clean_tid else t_, *r) for c, t_, *r in _requests(clean_conn)], ct.put)
-    assert got == want
-    assert got[:3] == ("page one", 42, "blocked")
+            _row(clean_conn, clean_tid)["status"], _row(clean_conn, native)["status"], ct.put)
+    assert got == want == ("page one", 42, "blocked", intake.STAGED_STATUS, [])
 
 
 def test_unenrolled_board_fails_closed(tmp_path, monkeypatch):
@@ -334,7 +415,7 @@ def test_unenrolled_board_fails_closed(tmp_path, monkeypatch):
     db = home / "plain.db"
     kb.init_db(db)
     conn = kb.connect(db)
-    enr = lin.InEnrollment("kan-synthetic", "nope", INTAKE)
+    enr = lin.InEnrollment("kan-synthetic", "nope", INTAKE, APP)
     with pytest.raises(lin.LinearInError):
         lin.poll(conn, enr, FakeTransport({}))
     assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'linear_in_state'").fetchone()

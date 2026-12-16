@@ -1,48 +1,44 @@
 """Linear IN, prototype slice of design v0.4: a person's Linear edits and new issues reach the local board.
 
 OFFLINE, opt-in. Nothing imports this module on a runtime path and no config key turns it on: a caller passes an
-explicit :class:`InEnrollment` and a transport object (in tests, a fake). It sends nothing by itself; the transport
-is the only I/O.
+explicit :class:`InEnrollment` and a transport object (in tests, a fake). The transport is the only I/O.
 
-``poll(conn, enrollment, transport, cursor)`` reads pages of changed issues. For each page ONE local write
-transaction records the page and advances the cursor: text edits into ``linear_in_inbox`` (newest ``updated_at``
-per issue wins), status changes into ``linear_status_requests`` (keyed by Linear's own change id, ``INSERT OR
-IGNORE``), tombstones into ``linear_in_tombstones``. The inbox is then drained, item by item, through the merged
-code paths only:
+``poll(conn, enrollment, transport)`` reads pages of changed issues from the stored cursor. Each issue is handled
+on its own, through the merged code paths only:
 
-* a mirrored card's title/description/priority through ``kanban_db.edit_task`` under ``event_actor("linear:<user
-  id>")`` (its validation and ``edited`` / ``reprioritized`` events fire). Only those three fields are ever passed;
-  status, assignee, claim and run columns are never written by this module.
-* a native issue (no local card named) through ``kanban_linear_intake.intake_issue`` (blocked, unassigned,
-  deterministic id). Later text edits of a native issue are not applied (reported ``native_existing``).
+* text (title, description, priority) of a mirrored card goes through ``kanban_db.edit_task`` under
+  ``event_actor("linear:<user id>")``. Per issue and field, ``linear_in_watermarks`` keeps the Linear ``updatedAt``
+  last applied; a delivery older than or equal to it is skipped for that field, and a field the delivery leaves out
+  (``None``) is untouched. The pending re-check, the edit and the watermark advance are ONE transaction: a temporary
+  ``BEFORE UPDATE`` trigger on the card fires inside ``edit_task``'s own ``BEGIN IMMEDIATE``, aborts if the card has
+  an unconfirmed captured revision, and writes the watermarks. The card's own capture revision is then acknowledged
+  by CAS on the exact generation the edit produced, so a later local change stays pending.
+* status is reconciled on final state only (no request queue). When Linear's status differs from the one the local
+  status maps to, and the last status change was not made by this app's own user, the pair is looked up in
+  :data:`PERSON_MOVES`; a listed pair runs that ONE existing verb under its own rules. Nothing from Linear completes,
+  approves, starts, promotes or reviews a card, and a card still staged by native intake is never moved. Whether the
+  verb ran, refused, or the pair is not listed, Linear is set back to the local status at most once, unless the card
+  is archived. The status watermark makes a replayed or late delivery a no-op.
+* a native issue (no local card named) goes through ``kanban_linear_intake.intake_issue`` (blocked, unassigned,
+  deterministic id). Later edits of a native issue are not applied.
+* a tombstoned issue id is recorded in ``linear_in_tombstones`` and never created or updated afterwards.
 
-A card that is PENDING (a captured revision Linear has not confirmed: a ``card`` row in ``kanban_capture_dirty``)
-is skipped and reported; its inbox row stays, so a later poll applies it. After applying an edit, the card's own
-capture revision is acknowledged (CAS) only if the card was not pending before and its five captured columns
-still read exactly the applied state, so an inbound edit does not leave the card pending for a value Linear
-already holds. A tombstoned issue id is never created or updated: it is recorded, its inbox row dropped, its
-open requests refused.
-
-``apply_requests(conn, enrollment, transport)`` runs each open request at most once: it marks the row attempted
-(own transaction), runs the matching existing verb (``block_task`` kind ``needs_input``, ``unblock_task``,
-``complete_task``) under that verb's rules, stores ``applied`` or ``refused`` with a reason, then puts the local
-status back to Linear once per change id (``transport.set_status(issue_id, state, change_id)``; the change id is the
-idempotency key).
-Done from Review is always refused. A request whose target already equals the local status needs no put-back.
+A card found PENDING (a ``card`` row in ``kanban_capture_dirty``) is skipped and reported, watermarks unchanged. The
+stored cursor then stops before that page, so the next poll reads it again (applied items skip by watermark).
 
 Limits (stated, not hidden):
-* ``edit_task``, ``intake_issue`` and the status verbs open their own ``write_txn`` and refuse an outer
-  transaction, so they cannot share the page transaction. The page transaction covers recording + cursor; the
-  apply step is idempotent per item (edits pass only fields that differ, intake is keyed by its receipt, an inbox
-  row is removed only if its ``updated_at`` is unchanged). A crash anywhere replays to the same state.
-* The pending check runs just before ``edit_task``'s own transaction, not inside it: a local edit committed in
-  that window is overwritten by the person's value (it stays captured, so OUT still sees it).
-* A crash between a verb and its outcome row leaves the row ``refused: interrupted_before_outcome``; the verb is
-  never re-run. A crash between a put-back and its mark re-sends it with the same change id.
+* ``edit_task``, ``intake_issue`` and the status verbs open their own ``write_txn`` and refuse an outer one, so an
+  issue, not a page, is the transaction unit; the cursor advances after the page. A crash replays the page.
+* A verb that refuses leaves its status watermark to advance after the put-back: a crash in between re-sends the
+  same put-back value once on replay.
 * Priority arrives already on the local scale; mapping Linear's 0-4 is the transport's job.
+* A move to Backlog blocks with kind ``needs_input`` (``block_task`` needs a kind), which pages on a real board.
+* A verb's own capture revision is not acknowledged here (it may write the card more than once), so the card reads
+  pending until the OUT side confirms it, and later deliveries for it wait.
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional, Protocol
@@ -54,21 +50,26 @@ from hermes_cli import kanban_linear_intake as intake
 _DDL = (
     "CREATE TABLE IF NOT EXISTS linear_in_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
     " enrollment_id TEXT NOT NULL, cursor TEXT)",
-    "CREATE TABLE IF NOT EXISTS linear_in_inbox (issue_id TEXT PRIMARY KEY, task_id TEXT, workspace_id TEXT NOT NULL,"
-    " team_id TEXT NOT NULL, updated_at TEXT NOT NULL, actor TEXT NOT NULL, title TEXT, description TEXT,"
-    " priority INTEGER)",
+    "CREATE TABLE IF NOT EXISTS linear_in_watermarks (issue_id TEXT NOT NULL, field TEXT NOT NULL,"
+    " updated_at TEXT NOT NULL, PRIMARY KEY (issue_id, field))",
     "CREATE TABLE IF NOT EXISTS linear_in_tombstones (issue_id TEXT PRIMARY KEY, seen_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS linear_status_requests (change_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL,"
-    " task_id TEXT, from_state TEXT, to_state TEXT NOT NULL, actor TEXT NOT NULL, seen_at INTEGER NOT NULL,"
-    " attempted_at INTEGER, outcome TEXT CHECK (outcome IN ('applied', 'refused')), reason TEXT,"
-    " local_status TEXT, putback_at INTEGER)",
 )
-APPLIED, REFUSED = "applied", "refused"
-NO_PUTBACK = 0  # putback_at value: Linear already shows the local status
+#: local status -> the Linear state it shows as
+LINEAR_STATE = {"triage": "Backlog", "scheduled": "Backlog", "blocked": "Backlog", "todo": "Todo", "ready": "Todo",
+                "running": "In Progress", "review": "In Review", "done": "Done", "archived": "Canceled"}
+#: (local status, Linear status) a person may cause -> verb. ``*`` = any local status. Nothing else is honoured.
+PERSON_MOVES = {("*", "Canceled"): "archive", ("todo", "Backlog"): "block", ("ready", "Backlog"): "block",
+                ("blocked", "Todo"): "unblock"}
+_BLOCK_REASON = "moved in Linear by "
+_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
 class LinearInError(RuntimeError):
     """The board is not set up for this enrollment (capture missing or foreign): nothing is read or written."""
+
+
+class _Pending(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -77,13 +78,7 @@ class InEnrollment:
     capture_namespace: str
     capture_enrollment_id: str
     intake: intake.Enrollment
-
-
-@dataclass(frozen=True)
-class StatusChange:
-    change_id: str             # Linear's own id for this state change (issue history entry)
-    to_state: str              # Linear state name, e.g. "Blocked"
-    from_state: Optional[str] = None
+    app_user_id: str           # the Linear user this app writes as; its own status changes are ignored here
 
 
 @dataclass(frozen=True)
@@ -91,13 +86,14 @@ class RemoteIssue:
     issue_id: str
     workspace_id: str
     team_id: str
-    updated_at: str            # Linear updatedAt (ISO 8601, one format): orders edits of one issue
+    updated_at: str            # Linear updatedAt (ISO 8601, one format): orders deliveries of one issue
     actor: str                 # Linear user id of the person who made the change
     task_id: Optional[str] = None   # local card this issue mirrors; None = a native Linear issue
-    title: Optional[str] = None
+    title: Optional[str] = None     # None = not in this delivery: untouched
     description: Optional[str] = None
     priority: Optional[int] = None
-    status: Optional[StatusChange] = None
+    status: Optional[str] = None    # Linear state name, e.g. "Backlog"
+    status_by: Optional[str] = None  # Linear user id that last set the status
     tombstoned: bool = False
 
 
@@ -110,7 +106,7 @@ class Page:
 
 class Transport(Protocol):
     def list_issues(self, cursor: Optional[str]) -> Page: ...
-    def set_status(self, issue_id: str, state: str, change_id: str) -> None: ...
+    def set_status(self, issue_id: str, state: str) -> None: ...
 
 
 @dataclass
@@ -118,14 +114,12 @@ class PollReport:
     pages: int = 0
     cursor: Optional[str] = None
     applied: list = field(default_factory=list)          # (task_id, [fields])
-    skipped_pending: list = field(default_factory=list)  # task ids left in the inbox
+    skipped_pending: list = field(default_factory=list)  # task ids, watermarks unchanged
     intake: list = field(default_factory=list)           # (issue_id, outcome, task_id, reason)
-    rejected: list = field(default_factory=list)         # (task_id, reason) dropped from the inbox
+    rejected: list = field(default_factory=list)         # (task_id, reason)
     tombstoned: list = field(default_factory=list)       # issue ids
-
-
-def _issue_key(issue_id: str) -> str:
-    return issue_id.strip().lower()
+    status: list = field(default_factory=list)           # (task_id, linear_status, outcome)
+    putbacks: list = field(default_factory=list)         # (issue_id, state)
 
 
 def _setup(conn, enrollment: InEnrollment) -> None:
@@ -144,199 +138,197 @@ def _setup(conn, enrollment: InEnrollment) -> None:
         raise LinearInError(f"linear in: board belongs to enrollment {row[0]}, not {enrollment.intake.enrollment_id}")
 
 
-def _record_page(conn, enrollment: InEnrollment, page: Page, report: PollReport) -> None:
-    """ONE transaction: inbox, requests, tombstones and the cursor advance commit or roll back together."""
-    now = int(time.time())
-    with kb.write_txn(conn):
-        _setup(conn, enrollment)
-        for it in page.issues:
-            iid = _issue_key(it.issue_id)
-            if it.tombstoned:
-                conn.execute("INSERT OR IGNORE INTO linear_in_tombstones (issue_id, seen_at) VALUES (?, ?)", (iid, now))
-                conn.execute("DELETE FROM linear_in_inbox WHERE issue_id = ?", (iid,))
-                conn.execute("UPDATE linear_status_requests SET outcome = 'refused', reason = 'tombstoned', "
-                             "putback_at = 0 WHERE issue_id = ? AND outcome IS NULL", (iid,))
-                report.tombstoned.append(iid)
-                continue
-            if conn.execute("SELECT 1 FROM linear_in_tombstones WHERE issue_id = ?", (iid,)).fetchone():
-                report.tombstoned.append(iid)
-                continue
-            conn.execute(
-                "INSERT INTO linear_in_inbox (issue_id, task_id, workspace_id, team_id, updated_at, actor, title,"
-                " description, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (issue_id) DO UPDATE SET"
-                " task_id = excluded.task_id, updated_at = excluded.updated_at, actor = excluded.actor,"
-                " title = excluded.title, description = excluded.description, priority = excluded.priority"
-                " WHERE excluded.updated_at > linear_in_inbox.updated_at",
-                (iid, it.task_id, it.workspace_id, it.team_id, it.updated_at, it.actor, it.title, it.description,
-                 it.priority),
-            )
-            st = it.status
-            if st is not None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO linear_status_requests (change_id, issue_id, task_id, from_state, to_state,"
-                    " actor, seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (st.change_id, iid, it.task_id, st.from_state, st.to_state, it.actor, now),
-                )
-        conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1", (page.next_cursor,))
-
-
 def _pending(conn, task_id: str) -> bool:
     return conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'card' AND key = ?",
                         (task_id,)).fetchone() is not None
 
 
-def _drop_inbox(conn, issue_id: str, updated_at: str) -> None:
-    """Remove an applied inbox row only if no newer edit replaced it meanwhile (CAS on ``updated_at``)."""
+def _watermark(conn, iid: str, fld: str) -> str:
+    row = conn.execute("SELECT updated_at FROM linear_in_watermarks WHERE issue_id = ? AND field = ?",
+                       (iid, fld)).fetchone()
+    return row[0] if row else ""
+
+
+def _mark_sql(iid: str, fields, at: str) -> str:
+    return "".join(f"INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES ('{iid}', '{f}', '{at}')"
+                   " ON CONFLICT (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at; " for f in fields)
+
+
+def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
+    """Run ``verb`` with a pending re-check + watermark advance inside the verb's own transaction.
+
+    Returns ``(verb result, capture revision before the first card write or None if the card was not written)``.
+    Raises :class:`_Pending` when the card turned pending, with nothing written."""
+    for v in (task_id, iid, at):
+        if not _ID_RE.match(v):
+            raise ValueError(f"linear in: unsafe identifier {v!r}")
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS linear_in_guard (revision INTEGER)")
+    conn.execute("DELETE FROM temp.linear_in_guard")
+    conn.execute(
+        f"CREATE TEMP TRIGGER linear_in_guard_t BEFORE UPDATE ON main.tasks WHEN OLD.id = '{task_id}' AND NOT EXISTS"
+        " (SELECT 1 FROM linear_in_guard) BEGIN SELECT RAISE(ABORT, 'linear_in_pending') WHERE EXISTS (SELECT 1 FROM"
+        " kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id); INSERT INTO linear_in_guard SELECT revision"
+        f" FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
+    try:
+        try:
+            ok = verb()
+        except Exception as exc:
+            if "linear_in_pending" in str(exc):
+                raise _Pending() from None
+            raise
+        row = conn.execute("SELECT revision FROM temp.linear_in_guard").fetchone()
+        return ok, (int(row[0]) if row else None)
+    finally:
+        conn.execute("DROP TRIGGER IF EXISTS temp.linear_in_guard_t")
+        conn.execute("DELETE FROM temp.linear_in_guard")
+
+
+def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
+    """Advance watermarks with no card write, in one transaction that re-checks pending. False = pending."""
     with kb.write_txn(conn):
-        conn.execute("DELETE FROM linear_in_inbox WHERE issue_id = ? AND updated_at = ?", (issue_id, updated_at))
-
-
-def _ack_own_revision(conn, enrollment: InEnrollment, task_id: str, expected: dict) -> None:
-    """Confirm the capture revision our edit produced, only while the card still reads exactly ``expected``."""
-    with kb.write_txn(conn):
-        row = conn.execute("SELECT generation FROM kanban_capture_dirty WHERE kind = 'card' AND key = ?",
-                           (task_id,)).fetchone()
-        task = kb.get_task(conn, task_id)
-    if row is None or task is None or any(getattr(task, k) != v for k, v in expected.items()):
-        return
-    cap.ack(conn, [("card", task_id, int(row[0]))], namespace=enrollment.capture_namespace,
-            enrollment_id=enrollment.capture_enrollment_id)
-
-
-def _apply_inbox(conn, enrollment: InEnrollment, report: PollReport) -> None:
-    rows = conn.execute("SELECT issue_id, task_id, workspace_id, team_id, updated_at, actor, title, description,"
-                        " priority FROM linear_in_inbox ORDER BY updated_at, issue_id").fetchall()
-    for iid, task_id, ws, team, updated_at, actor, title, description, priority in rows:
-        if task_id is None:
-            res = intake.intake_issue(conn, enrollment.intake, intake.IssueCreated(
-                workspace_id=ws, team_id=team, issue_id=iid, title=title or "", description=description or ""))
-            report.intake.append((iid, res.outcome, res.task_id, res.reason))
-            _drop_inbox(conn, iid, updated_at)
-            continue
-        task = kb.get_task(conn, task_id)
-        if task is None:
-            report.rejected.append((task_id, "no_local_card"))
-            _drop_inbox(conn, iid, updated_at)
-            continue
         if _pending(conn, task_id):
-            if task_id not in report.skipped_pending:
-                report.skipped_pending.append(task_id)
-            continue
-        changes = {k: v for k, v in (("title", title), ("body", description), ("priority", priority))
-                   if v is not None and getattr(task, k) != v}
-        if changes:
-            try:
-                with kb.event_actor(f"linear:{actor}"):
-                    ok = kb.edit_task(conn, task_id, **changes)
-            except Exception as exc:  # local validation refused the person's text: report, never retry forever
-                report.rejected.append((task_id, f"edit_refused:{type(exc).__name__}"))
-                _drop_inbox(conn, iid, updated_at)
-                continue
-            if not ok:
-                report.rejected.append((task_id, "edit_refused"))
-                _drop_inbox(conn, iid, updated_at)
-                continue
-            expected = dict(changes, status=task.status, assignee=task.assignee)
-            expected.update({k: getattr(task, k) for k in ("title", "body", "priority") if k not in changes})
-            _ack_own_revision(conn, enrollment, task_id, expected)
-            report.applied.append((task_id, sorted(changes)))
-        _drop_inbox(conn, iid, updated_at)
+            return False
+        for f in fields:
+            conn.execute("INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES (?, ?, ?) ON CONFLICT"
+                         " (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at", (iid, f, at))
+    return True
 
 
-def poll(conn, enrollment: InEnrollment, transport: Transport, cursor: Optional[str] = None,
-         *, max_pages: int = 100) -> PollReport:
-    """Read pages from ``cursor`` (default: the stored cursor), record each in one transaction, then apply."""
+def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport) -> None:
+    given = {k: v for k, v in (("title", it.title), ("body", it.description), ("priority", it.priority))
+             if v is not None and it.updated_at > _watermark(conn, iid, k)}
+    if not given:
+        return
+    changes = {k: v for k, v in given.items() if getattr(task, k) != v}
+    if not changes:
+        if not _advance(conn, task.id, iid, given, it.updated_at):
+            raise _Pending()
+        return
+    try:
+        with kb.event_actor(f"linear:{it.actor}"):
+            ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
+                               lambda: kb.edit_task(conn, task.id, **changes))
+    except _Pending:
+        raise
+    except Exception as exc:  # local validation refused the person's text: report, do not retry it forever
+        report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
+        _advance(conn, task.id, iid, given, it.updated_at)
+        return
+    if not ok or rev is None:
+        report.rejected.append((task.id, "edit_refused"))
+        _advance(conn, task.id, iid, given, it.updated_at)
+        return
+    # edit_task writes the card once: its capture revision is exactly rev + 1. CAS: a newer local change stays dirty.
+    cap.ack(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
+            enrollment_id=enr.capture_enrollment_id)
+    report.applied.append((task.id, sorted(changes)))
+
+
+def _blocked_by_this_path(conn, task_id: str) -> bool:
+    blocks = [e for e in kb.list_events(conn, task_id) if e.kind == "blocked"]
+    return bool(blocks and (blocks[-1].actor_profile or "").startswith("linear:")
+                and _BLOCK_REASON in str(blocks[-1].payload or ""))
+
+
+def _staged_intake(conn, task_id: str, status: str) -> bool:
+    if status != intake.STAGED_STATUS or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (intake.RECEIPT_TABLE,)).fetchone():
+        return False
+    return conn.execute("SELECT 1 FROM linear_intake_receipts WHERE task_id = ?", (task_id,)).fetchone() is not None
+
+
+def _reconcile_status(conn, enr: InEnrollment, transport: Transport, it: RemoteIssue, iid: str, task,
+                      report: PollReport) -> None:
+    if it.status is None or it.updated_at <= _watermark(conn, iid, "status"):
+        return
+    local, seen = task.status, it.status
+    skip = "app_made" if it.status_by == enr.app_user_id else "equal" if LINEAR_STATE.get(local) == seen else None
+    if skip:
+        if not _advance(conn, task.id, iid, ["status"], it.updated_at):
+            raise _Pending()
+        report.status.append((task.id, seen, skip))
+        return
+    verb_name = PERSON_MOVES.get(("*", seen)) or PERSON_MOVES.get((local, seen))
+    if _staged_intake(conn, task.id, local) or (verb_name == "unblock" and not _blocked_by_this_path(conn, task.id)):
+        verb_name = None
+    outcome, wrote = "not_allowed", False
+    if verb_name:
+        verb = {"archive": lambda: kb.archive_task(conn, task.id),
+                "block": lambda: kb.block_task(conn, task.id, reason=f"{_BLOCK_REASON}{it.actor}",
+                                                   kind="needs_input"),
+                "unblock": lambda: kb.unblock_task(conn, task.id)}[verb_name]
+        try:
+            with kb.event_actor(f"linear:{it.actor}"):
+                ok, rev = _guarded(conn, task.id, iid, ["status"], it.updated_at, verb)
+            outcome, wrote = (f"{verb_name}:ran" if ok else f"{verb_name}:refused"), rev is not None
+        except _Pending:
+            raise
+        except Exception as exc:
+            outcome = f"{verb_name}:error:{type(exc).__name__}"
+    after = kb.get_task(conn, task.id)
+    if after is not None and after.status != "archived" and LINEAR_STATE.get(after.status) != seen \
+            and after.status in LINEAR_STATE:
+        transport.set_status(it.issue_id, LINEAR_STATE[after.status])
+        report.putbacks.append((it.issue_id, LINEAR_STATE[after.status]))
+    if not wrote:
+        _advance(conn, task.id, iid, ["status"], it.updated_at)
+    report.status.append((task.id, seen, outcome))
+
+
+def _apply_issue(conn, enr: InEnrollment, transport: Transport, it: RemoteIssue, report: PollReport) -> bool:
+    """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
+    iid = it.issue_id.strip().lower()
+    if it.tombstoned:
+        with kb.write_txn(conn):
+            conn.execute("INSERT OR IGNORE INTO linear_in_tombstones (issue_id, seen_at) VALUES (?, ?)",
+                         (iid, int(time.time())))
+        report.tombstoned.append(iid)
+        return False
+    if conn.execute("SELECT 1 FROM linear_in_tombstones WHERE issue_id = ?", (iid,)).fetchone():
+        report.tombstoned.append(iid)
+        return False
+    if it.task_id is None:
+        res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
+            workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title or "",
+            description=it.description or ""))
+        report.intake.append((iid, res.outcome, res.task_id, res.reason))
+        return False
+    task = kb.get_task(conn, it.task_id)
+    if task is None:
+        report.rejected.append((it.task_id, "no_local_card"))
+        return False
+    try:
+        if _pending(conn, task.id):
+            raise _Pending()
+        _apply_text(conn, enr, it, iid, task, report)
+        _reconcile_status(conn, enr, transport, it, iid, kb.get_task(conn, task.id), report)
+    except _Pending:
+        if task.id not in report.skipped_pending:
+            report.skipped_pending.append(task.id)
+        return True
+    return False
+
+
+def poll(conn, enrollment: InEnrollment, transport: Transport) -> PollReport:
+    """Read pages from the stored cursor; apply each issue; advance the cursor after each page.
+
+    Once a page had a pending card, the stored cursor stays before that page, so a later poll re-reads it."""
     report = PollReport()
     with kb.write_txn(conn):
         _setup(conn, enrollment)
-        if cursor is None:
-            cursor = conn.execute("SELECT cursor FROM linear_in_state WHERE singleton = 1").fetchone()[0]
-    _apply_inbox(conn, enrollment, report)  # rows a crash or a pending card left behind
-    for _ in range(max_pages):
+        cursor = conn.execute("SELECT cursor FROM linear_in_state WHERE singleton = 1").fetchone()[0]
+    report.cursor, held = cursor, False
+    while True:
         page = transport.list_issues(cursor)
-        _record_page(conn, enrollment, page, report)
+        for it in page.issues:
+            held = _apply_issue(conn, enrollment, transport, it, report) or held
         report.pages += 1
         cursor = page.next_cursor
-        _apply_inbox(conn, enrollment, report)
+        if not held:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE linear_in_state SET cursor = ? WHERE singleton = 1 AND cursor IS NOT ?",
+                             (cursor, cursor))
+            report.cursor = cursor
         if not page.has_more:
             break
-    report.cursor = cursor
     return report
-
-
-def _resolve_task(conn, enrollment: InEnrollment, task_id: Optional[str], issue_id: str) -> Optional[str]:
-    if task_id:
-        return task_id
-    row = intake._receipt_row(conn, enrollment.intake, issue_id)
-    return row[0] if row is not None and row[3] is None else None
-
-
-def _run_verb(conn, task_id: str, local: str, to_state: str, from_state: Optional[str], actor: str,
-              change_id: str) -> tuple[str, str]:
-    target = to_state.strip().lower()
-    note = f"Linear status request {change_id} by linear:{actor}"
-    if target == "done" and (local == "review" or (from_state or "").strip().lower() == "review"):
-        return REFUSED, "review_to_done_needs_local_approval"
-    if target == "done":
-        verb = lambda: kb.complete_task(conn, task_id, summary=note)  # noqa: E731
-    elif target == "blocked":
-        verb = lambda: kb.block_task(conn, task_id, reason=note, kind="needs_input")  # noqa: E731
-    elif target in ("ready", "todo") and local in ("blocked", "scheduled"):
-        verb = lambda: kb.unblock_task(conn, task_id)  # noqa: E731
-    else:
-        return REFUSED, f"unsupported:{local}->{target}"
-    try:
-        with kb.event_actor(f"linear:{actor}"):
-            ok = verb()
-    except Exception as exc:
-        return REFUSED, f"verb_error:{type(exc).__name__}"
-    return (APPLIED, "verb_ran") if ok else (REFUSED, "verb_refused")
-
-
-def _state_name(status: str) -> str:
-    return status[:1].upper() + status[1:]
-
-
-def apply_requests(conn, enrollment: InEnrollment, transport: Transport) -> list:
-    """Run each open request at most once, store its outcome, put the local status back once per change id.
-
-    Returns ``[(change_id, outcome, reason)]`` for the requests decided by this call."""
-    decided = []
-    with kb.write_txn(conn):
-        _setup(conn, enrollment)
-    rows = conn.execute("SELECT change_id, issue_id, task_id, from_state, to_state, actor, attempted_at FROM"
-                        " linear_status_requests WHERE outcome IS NULL ORDER BY seen_at, change_id").fetchall()
-    for change_id, iid, task_id, from_state, to_state, actor, attempted in rows:
-        task_id = _resolve_task(conn, enrollment, task_id, iid)
-        task = kb.get_task(conn, task_id) if task_id else None
-        putback = None
-        if attempted is not None:
-            outcome, reason = REFUSED, "interrupted_before_outcome"
-        elif conn.execute("SELECT 1 FROM linear_in_tombstones WHERE issue_id = ?", (iid,)).fetchone():
-            outcome, reason, putback = REFUSED, "tombstoned", NO_PUTBACK
-        elif task is None:
-            outcome, reason, putback = REFUSED, "no_local_card", NO_PUTBACK
-        elif to_state.strip().lower() == task.status:
-            outcome, reason, putback = APPLIED, "already_local_status", NO_PUTBACK
-        else:
-            with kb.write_txn(conn):
-                claimed = conn.execute("UPDATE linear_status_requests SET attempted_at = ?, task_id = ? WHERE"
-                                       " change_id = ? AND attempted_at IS NULL AND outcome IS NULL",
-                                       (int(time.time()), task_id, change_id)).rowcount
-            if not claimed:
-                continue  # another applier took it
-            outcome, reason = _run_verb(conn, task_id, task.status, to_state, from_state, actor, change_id)
-        after = kb.get_task(conn, task_id) if task_id else None
-        with kb.write_txn(conn):
-            conn.execute("UPDATE linear_status_requests SET outcome = ?, reason = ?, local_status = ?, putback_at = ?"
-                         " WHERE change_id = ? AND outcome IS NULL",
-                         (outcome, reason, after.status if after else None, putback, change_id))
-        decided.append((change_id, outcome, reason))
-    for change_id, iid, local in conn.execute(
-            "SELECT change_id, issue_id, local_status FROM linear_status_requests WHERE outcome IS NOT NULL"
-            " AND putback_at IS NULL AND local_status IS NOT NULL ORDER BY seen_at, change_id").fetchall():
-        transport.set_status(iid, _state_name(local), change_id)
-        with kb.write_txn(conn):
-            conn.execute("UPDATE linear_status_requests SET putback_at = ? WHERE change_id = ? AND putback_at IS NULL",
-                         (int(time.time()), change_id))
-    return decided
