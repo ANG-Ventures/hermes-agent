@@ -1655,6 +1655,9 @@ class GatewayInboundMixin:
         if _admitted is None:
             return None
         event, source, is_internal = _admitted
+        if not is_internal and not hasattr(event, "_gateway_authored_text"):
+            # run_busy.AUTHORED_TEXT_ATTR: the sender's words before any rewrite (session_model consent).
+            event._gateway_authored_text = event.text
         self._hm_model_effort_typo(event)
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command

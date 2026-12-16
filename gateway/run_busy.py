@@ -264,6 +264,10 @@ _STEER_ENTRIES_MAX = 64
 # ``(turn row, sender id, raw typed text)`` of each person's plain-text steer drained into the turn whose
 # user row is ``turn row``: the session_model tool's consent reads them (``turn_steer_texts``).
 _TURN_STEERS_ATTR = "_gateway_turn_steers"
+# The event text as it reached ``_handle_message``, before a skill/command rewrite of ``event.text``.
+AUTHORED_TEXT_ATTR = "_gateway_authored_text"
+# ``opener_consent`` of the running turn's opener, set on the agent by the turn runner for one run.
+OPENER_CONSENT_ATTR = "_gateway_opener_consent"
 # The longest a mid-turn image's vision description may hold the session's steer order (t_086da8be).
 # Later follow-ups wait behind it, so this bounds how long a user's next message is held. On expiry
 # the image is queued for the next turn (vision runs again there) and later follow-ups queue behind
@@ -402,7 +406,10 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
                 or event.message_type != MessageType.TEXT or event.media_urls or event.media_types
                 or getattr(event, "media_text_inlined", False) or getattr(event, "inbound_merged", False)):
             return None
-        sender, text = getattr(event.source, "user_id", None), event.text
+        # The text as it reached the gateway (run_inbound stamps it), before any skill/command rewrite.
+        sender, text = getattr(event.source, "user_id", None), getattr(event, AUTHORED_TEXT_ATTR, event.text)
+        if text is None:   # a /queue edit replaced the text: not the message the sender sent
+            return None
         if isinstance(record, dict):
             if record.get("forwarded") or record.get("merged"):
                 return None
@@ -410,6 +417,17 @@ def _steer_consent(event: Any, internal: bool, record: Any = None) -> Optional[t
         return (str(sender), text) if sender and isinstance(text, str) and text.strip() else None
     except Exception:
         return None
+
+
+def opener_consent(event: Any) -> Optional[tuple]:
+    """``(sender id, raw typed text)`` of the message that opens a turn, by the same rule as a steer
+    (:func:`_steer_consent`), else None. The gateway binds it on the agent for that run only
+    (``OPENER_CONSENT_ATTR``); the session_model tool reads nothing else of the opener."""
+    from gateway import inbound_record
+    if event is None:
+        return None
+    record = inbound_record.display_metadata(event).get(inbound_record.KEY)
+    return _steer_consent(event, bool(getattr(event, "internal", False)), record)
 
 
 def turn_steer_texts(agent: Any, sender_id: Any) -> List[str]:

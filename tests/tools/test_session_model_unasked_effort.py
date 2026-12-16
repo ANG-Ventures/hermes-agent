@@ -3,7 +3,9 @@
 Bug: "switch to opus" and an agent call ``set(model="opus --reasoning high")`` queued
 ``/model opus --reasoning high --session``: the model guard checked only the model name, so an
 effort nobody asked for rode along. The ``--reasoning`` value is now forwarded only when the
-person's message names it, exactly as typed; otherwise it is dropped and the result says so.
+person's message names it; otherwise it is dropped and the result says so. Since chat /model
+refuses any --reasoning (t_d61d063b), a named value is queued as its own ``/reasoning`` after the
+``/model`` (t_54fd656c), and a value that is not a level is refused before anything is queued.
 """
 from __future__ import annotations
 
@@ -20,7 +22,8 @@ from tools.registry import registry
 class _Runner:
     def __init__(self, user_text):
         self._gateway_loop = None
-        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text})}
+        self._running_agents = {"k": SimpleNamespace(_turn_user_row={"content": user_text},
+                                                     _gateway_opener_consent=("u1", user_text))}
         self.previewed, self.queued = [], []
 
     def _preview_agent_model_switch(self, key, model):
@@ -36,7 +39,7 @@ def _set(monkeypatch, user_text, model):
     from gateway.session_context import clear_session_vars, set_session_vars
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     runner = _Runner(user_text)
-    tokens = set_session_vars(session_key="k", cron_session="")
+    tokens = set_session_vars(session_key="k", cron_session="", user_id="u1")
     try:
         with patch("gateway.run._gateway_runner_ref", return_value=runner):
             out = json.loads(registry.dispatch("session_model", {"action": "set", "model": model}))
@@ -52,16 +55,17 @@ def test_model_only_request_drops_an_unasked_reasoning_flag(monkeypatch):
     assert "--reasoning high" in out["model"]["dropped"]
 
 
+# Chat /model refuses any --reasoning (t_d61d063b): a named flag is queued as its own /reasoning (t_54fd656c).
 @pytest.mark.parametrize("said,model,queued", [
-    ("switch to opus, high effort", "opus --reasoning high", "/model opus --reasoning high --session"),
-    ("/model opus --reasoning false", "opus --reasoning false", "/model opus --reasoning false --session"),
-    ("use opus with reasoning disabled", "opus --reasoning disabled", "/model opus --reasoning disabled --session"),
-    ("opus, reasoning off", "opus --reasoning none", "/model opus --reasoning none --session"),
-    ("switch to opus on anthropic", "opus --provider anthropic", "/model opus --provider anthropic --session"),
+    ("switch to opus, high effort", "opus --reasoning high", ["/model opus --session", "/reasoning high"]),
+    ("/model opus --reasoning false", "opus --reasoning false", ["/model opus --session", "/reasoning none"]),
+    ("use opus with reasoning disabled", "opus --reasoning disabled", ["/model opus --session", "/reasoning none"]),
+    ("opus, reasoning off", "opus --reasoning none", ["/model opus --session", "/reasoning none"]),
+    ("switch to opus on anthropic", "opus --provider anthropic", ["/model opus --provider anthropic --session"]),
 ])
-def test_a_named_flag_is_forwarded_as_typed(monkeypatch, said, model, queued):
+def test_a_named_flag_is_queued_as_its_own_reasoning_command(monkeypatch, said, model, queued):
     runner, out = _set(monkeypatch, said, model)
-    assert runner.queued == [[queued]]
+    assert runner.queued == [queued]
     assert "dropped" not in out["model"]
 
 
@@ -81,11 +85,11 @@ def test_a_known_level_matches_only_its_guarded_words(monkeypatch, said, model):
     assert "dropped" in out["model"]
 
 
-@pytest.mark.parametrize("model", ["opus --reasoning --provider anthropic", "opus \u2014reasoning --provider anthropic"])
-def test_a_valueless_reasoning_flag_is_forwarded_with_the_next_token(monkeypatch, model):
+@pytest.mark.parametrize("model", ["opus --reasoning --provider anthropic", "opus \u2014reasoning --provider anthropic",
+                                   "opus --reasoning"])
+def test_a_valueless_reasoning_flag_is_refused_at_once(monkeypatch, model):
     runner, out = _set(monkeypatch, "switch to opus", model)
-    assert runner.queued == [[f"/model {model} --session"]]
-    assert "dropped" not in out["model"]
+    assert "needs a level" in out["error"] and runner.queued == []
 
 
 @pytest.mark.parametrize("value", ["off", "false"])
@@ -98,7 +102,7 @@ def test_turn_off_fast_is_not_reasoning_off(monkeypatch, value):
 @pytest.mark.parametrize("value", ["off", "false"])
 def test_reasoning_off_and_false_are_kept_alike(monkeypatch, value):
     runner, out = _set(monkeypatch, "opus, reasoning off", f"opus --reasoning {value}")
-    assert runner.queued == [[f"/model opus --reasoning {value} --session"]]
+    assert runner.queued == [["/model opus --session", "/reasoning none"]]
 
 
 @pytest.mark.parametrize("value", ["none", "false", "disabled"])
@@ -108,10 +112,21 @@ def test_disabled_about_another_setting_is_not_reasoning_off(monkeypatch, value)
     assert "dropped" in out["model"]
 
 
-@pytest.mark.parametrize("said", ["opus, disable reasoning", "opus with thinking: false"])
+@pytest.mark.parametrize("said", ["opus, disable reasoning", "opus with thinking: false",
+                                  # Prism f42d91446531 (#1040): linking words keep the typed disable.
+                                  "switch to opus, reasoning should be disabled", "use opus; reasoning is disabled",
+                                  "switch to opus and reasoning must be off"])
 def test_disabled_next_to_reasoning_keeps_the_flag(monkeypatch, said):
     runner, out = _set(monkeypatch, said, "opus --reasoning disabled")
-    assert runner.queued == [["/model opus --reasoning disabled --session"]]
+    assert runner.queued == [["/model opus --session", "/reasoning none"]]
+
+
+@pytest.mark.parametrize("said", ["switch to opus, reasoning should not be disabled", "use opus; reasoning is not disabled",
+                                  "switch to opus, reasoning shouldn't be disabled"])
+def test_negated_disable_drops_the_flag(monkeypatch, said):
+    runner, out = _set(monkeypatch, said, "opus --reasoning disabled")
+    assert runner.queued == [["/model opus --session"]]
+    assert "dropped" in out["model"]
 
 
 @pytest.mark.parametrize("said,model", [
@@ -122,13 +137,33 @@ def test_disabled_next_to_reasoning_keeps_the_flag(monkeypatch, said):
     ("switch to opus", "opus --reasoning to"),
     ("switch to opus, banana", "opus --reasoning banana"),
 ])
-def test_a_value_that_is_not_a_level_is_forwarded_untouched(monkeypatch, said, model):
+def test_a_value_that_is_not_a_level_is_refused_at_once(monkeypatch, said, model):
     runner, out = _set(monkeypatch, said, model)
-    assert runner.queued == [[f"/model {model} --session"]]
-    assert "dropped" not in out["model"]
+    assert out.get("error") and runner.queued == []
 
 
-def test_a_dropped_flag_is_reported_as_typed(monkeypatch):
+def test_a_dash_flag_is_read_as_the_flag(monkeypatch):
     runner, out = _set(monkeypatch, "switch to opus", "opus \u2014reasoning high")
     assert runner.queued == [["/model opus --session"]]
-    assert out["model"]["dropped"].startswith("\u2014reasoning high")
+    assert out["model"]["dropped"].startswith("--reasoning high")
+
+
+@pytest.mark.parametrize("model", ["opus \u2014once", "opus \u2013global", "opus --once"])
+def test_a_dash_scope_flag_is_refused(monkeypatch, model):
+    # The gateway parser reads an em/en dash before a flag as "--": "\u2014once" is a once pick.
+    runner, out = _set(monkeypatch, "switch to opus", model)
+    assert "this session only" in out["error"] and runner.queued == []
+
+
+def test_effort_given_twice_is_refused(monkeypatch):
+    from gateway.session_context import clear_session_vars, set_session_vars
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    runner = _Runner("switch to opus, high effort")
+    tokens = set_session_vars(session_key="k", cron_session="", user_id="u1")
+    try:
+        with patch("gateway.run._gateway_runner_ref", return_value=runner):
+            out = json.loads(registry.dispatch("session_model", {"action": "set", "model": "opus --reasoning high",
+                                                                 "effort": "high"}))
+    finally:
+        clear_session_vars(tokens)
+    assert "give the effort once" in out["error"] and runner.queued == []

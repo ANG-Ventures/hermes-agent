@@ -27,9 +27,11 @@ from tools.registry import registry, tool_error
 # for each effort level (skill reasoning-effort-controls: xhigh/max only on request).
 _EFFORT_WORDS = {
     # "fast mode off" / "turn off fast" switch the speed tier, not reasoning.
-    "minimal": r"minimal|min|none|(?<!fast )(?<!mode )off(?!\s+fast)|no reasoning", "low": r"low", "medium": r"medium|med|mid",
+    "minimal": r"minimal|min|none|(?<!fast )(?<!mode )off(?!\s+fast)|no reasoning",
+    # "a high priority" / "low priority" rank a task; they name no effort.
+    "low": r"low(?!\s+priority)", "medium": r"medium|med|mid",
     # "extra high" / "x high" name xhigh, so their second word is not consent to plain high.
-    "high": r"(?<!extra )(?<!\bx )high", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
+    "high": r"(?<!extra )(?<!\bx )high(?!\s+priority)", "xhigh": r"x[- ]?high|extra[- ]?high", "max": r"max(?:imum)?",
     "ultra": r"ultra(?![-\s]*fast)",  # "ultra fast" names the speed tier, not the effort
 }
 # A negation shortly before the word in the same clause ("do not use max", "no opus") withdraws it.
@@ -43,10 +45,31 @@ _NEGATION = re.compile(
 _NEGATION_AFTER = re.compile(
     r"^\s*(?:(?:mode|speed|tier)\s+)?(?:(?:is|are|was|would|will|should|be)\s+)?"
     r"(?:no|not|never|\w*n['\u2019]t|dont|nope)\b", re.I)
-# gateway/run_inbound.py _expand_inbound_context_references (agent/context_references.py) appends
-# the expanded @file/@url text after these markers: file content, never the sender's words.
-_EXPANSION_MARKERS = ("\n\n--- Context Warnings ---\n", "\n\n--- Attached Context ---\n")
-_BACKFILL_MARKER = "\n\n[New message]\n"
+# A model or effort word denied by a copula right after it ("Neon is not wanted", "High reasoning
+# isn't needed"). A bare "not" is no denial there: "opus not sonnet" still asks for opus.
+_COPULA_DENIAL_AFTER = re.compile(
+    r"^\s*(?:(?:reasoning|effort|thinking|model|mode)\s+)?"
+    r"(?:(?:is|are|was|were|would|will|should|shall|must|be)\s+(?:no|not|never)\b"
+    r"|(?:is|are|was|were|would|will|should|must|does|do|did)n['\u2019]?t\b)", re.I)
+# A model name is asked for only in a sentence with a request word, or one that opens with the name as a
+# bare pick ("opus, high effort"). A mention ("what do you think of opus?", "opus is slow") is not.
+_SWITCH_ASK = re.compile(r"(?:^|\s)/model\b|\b(?:switch|swap|change|move|go|use|try|run|put|set|pick|select|"
+                         r"load|back|revert|return|want|prefer|give me|make it|let['\u2019]?s)\b", re.I)
+_POLITE_ASK = re.compile(r"^\W*(?:please\s+)?(?:can|could|would|will)\s+you\b", re.I)
+_BARE_PICK_LEAD = re.compile(r"^\W*(?:(?:ok(?:ay)?|now|then|please|and|yes|right)\W+)*$", re.I)
+_DESCRIBES = re.compile(r"^\s*(?:is|was|are|were|has|had|does|did|seems|sounds|looks|feels|can|could|would|"
+                        r"will|might)\b", re.I)
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)|\n")
+# /model's parser (hermes_cli.model_switch.parse_model_flags_detailed) reads a Unicode dash before a flag
+# keyword as "--": normalise the same way, so "\u2014once" is refused like "--once".
+_DASH_FLAG = re.compile(r"[\u2012\u2013\u2014\u2015](provider|reasoning|global|session|refresh|once|exact)")
+# A typed disable of reasoning in the person's words: also with linking words ("reasoning should be
+# disabled", "reasoning is off"); a negated form ("should not be disabled") does not match.
+_DISABLED_WORDS = (r"minimal|min|none|(?<!fast )(?<!mode )off(?!\s+fast)|no reasoning"
+                   r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*"
+                   r"(?:(?:is|be|been|should|must|to|get|gets|stay|stays|set|turned|switched)\s+){0,3}"
+                   r"(?:false|disabled|off)"
+                   r"|disabled?\s+(?:the\s+)?(?:reasoning|thinking)")
 _LOOP_WAIT_S = 15.0
 
 # Speed: the tool's argument words -> the /fast argument queued (cold is not offered here).
@@ -62,7 +85,8 @@ _OFF_FAST = r"(?:(?:turn|switch)(?:ing)?\s+off|disable)\s+(?:ultra[- ]?)?fast"
 _SPEED_WORDS = {
     # "turn off ultra fast" / "ultra fast off" name normal, never ultrafast.
     "ultrafast": r"(?<!off )(?<!disable )ultra[- ]?fast(?!\s+(?:mode\s+)?off)",
-    "fast": r"(?<!ultra )(?<!ultra-)(?<!off )(?<!disable )fast(?!\s+(?:mode\s+)?off)|priority",
+    # "a high priority" ranks a task; it names no speed.
+    "fast": r"(?<!ultra )(?<!ultra-)(?<!off )(?<!disable )fast(?!\s+(?:mode\s+)?off)|(?<!high )(?<!low )(?<!top )priority",
     # "turn off" alone names no speed ("turn off reasoning"): the off has to be fast's.
     "normal": (r"normal|standard|regular|(?:turn|switch)(?:ing)?\s+(?:ultra[- ]?)?fast(?:\s+mode)?\s+off"
                rf"|{_OFF_FAST}"),
@@ -94,25 +118,19 @@ def _refusal() -> str | None:
 
 
 def _current_user_text(runner, session_key: str) -> str:
-    """Text the sender wrote in the message that opened the running turn ('' when unknown).
+    """The raw text the sender typed in the message that opened the running turn, '' when none.
 
-    The persisted override is the sender's own text whenever the gateway wrapped the API copy
-    (observed group chatter, recovery notes); the turn row is the API copy, read only without one."""
+    Read only from the ``(sender id, raw typed text)`` pair the gateway binds on the agent for exactly
+    this run (gateway.run_busy.opener_consent), and only when that sender is this session's user. The
+    formatted turn text (vision descriptions, transcripts, @file expansions, reply quotes, backfill,
+    sender and triggering-note wrappers, merged batches) and the persisted override are never read."""
+    from gateway.session_context import get_session_env
     agent = (getattr(runner, "_running_agents", None) or {}).get(session_key)
-    content = getattr(agent, "_persist_user_message_override", None)
-    if content is None:
-        row = getattr(agent, "_turn_user_row", None) or {}
-        content = row.get("content") if isinstance(row, dict) else None
-    if isinstance(content, list):
-        content = " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
-    text = _strip_reply_quote(str(content or ""))
-    # Discord history backfill (_prefix_inbound_sender_context) is other people's words, joined
-    # before the trigger message as '<backfill>\n\n[New message]\n<text>'.
-    marker = text.rfind(_BACKFILL_MARKER)
-    if marker >= 0:
-        text = text[marker + len(_BACKFILL_MARKER):]
-    cut = min((i for i in (text.find(m) for m in _EXPANSION_MARKERS) if i >= 0), default=len(text))
-    return text[:cut]
+    consent = getattr(agent, "_gateway_opener_consent", None)
+    if not (isinstance(consent, tuple) and len(consent) == 2 and all(isinstance(v, str) for v in consent)):
+        return ""
+    sender, text = consent
+    return text if sender and sender == get_session_env("HERMES_SESSION_USER_ID", "") else ""
 
 
 def _turn_texts(runner, session_key: str) -> list:
@@ -131,6 +149,8 @@ def _turn_texts(runner, session_key: str) -> list:
 # Each setting's own nouns: a steer that names only the noun decides only when it declines the setting.
 _SETTING_NOUNS = {"speed": r"speed|priority|fast mode", "effort": r"reasoning|effort|thinking", "model": r"model"}
 _LEFT_ALONE = re.compile(r"^\s*(?:\w+\s+)?(?:alone|as[- ]is|unchanged|the same)\b", re.I)
+_DO_NOT_CHANGE = re.compile(r"\b(?:don['\u2019]?t|do not|never|no need to)\s+(?:change|touch|alter|adjust|switch|set)"
+                            r"(?:\s+(?:the|your|my))?\s*$", re.I)
 
 
 def _names(words: str, text: str) -> list:
@@ -159,6 +179,12 @@ def _deciding_text(setting: str, words: str, texts: list) -> str:
             return ""
         if valued:
             return text
+    # The opener decides, unless it declines the setting by its noun ("leave reasoning alone", "do not
+    # change the model"): then no value word anywhere in it is consent.
+    flat = re.sub(r"\s+", " ", texts[0])
+    if any(_LEFT_ALONE.match(flat[m.end():]) or _DO_NOT_CHANGE.search(flat[max(0, m.start() - 40):m.start()])
+           for m in _names(own, flat)):
+        return ""
     return texts[0]
 
 
@@ -169,30 +195,39 @@ _ALL_EFFORT_WORDS = "|".join(_EFFORT_WORDS.values())
 _ALL_SPEED_WORDS = "|".join(_SPEED_WORDS.values())
 
 
-# gateway/run_inbound.py _prepend_inbound_reply_context: '[Replying to<who>: "<quoted>"]\n\n<text>',
-# outermost but for a timestamp / Discord note. The quote is someone else's words, never consent.
-_REPLY_QUOTE = re.compile(r"\s*(?:\[[^\]\n]*\]\s*)*\[Replying to[^\n:]*: \"")
-
-
-def _strip_reply_quote(text: str) -> str:
-    """The sender's text without a leading reply quote. The quote may itself hold '"]\\n\\n', so
-    cut at the LAST one: an ambiguous split drops sender words (refuses), never keeps quoted ones."""
-    if not _REPLY_QUOTE.match(text):
-        return text
-    end = text.rfind('"]\n\n')
-    return text[end + 4:] if end >= 0 else ""
-
-
-def user_asked_for(words: str, user_text: str, *, denial_after: bool = False) -> bool:
-    """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
-    right before it (and, with ``denial_after``, none right after it in the same clause)."""
+def _asked_matches(words: str, user_text: str, denial_after: bool, copula_denial: bool):
+    """Each match of ``words`` in ``user_text`` with no negation right before it (nor, per flag, a
+    denial right after it in the same clause)."""
     # A dot inside a name is part of it ("gpt-4.1" does not name "gpt-4"); a full stop is not.
     for m in re.finditer(rf"(?<![\w.-])(?:{words})(?![\w-]|\.\w)", user_text or "", re.I):
         if _NEGATION.search(user_text[max(0, m.start() - 40):m.start()]):
             continue
-        if denial_after and _NEGATION_AFTER.search(user_text[m.end():m.end() + 40]):
+        after = user_text[m.end():m.end() + 40]
+        if (denial_after and _NEGATION_AFTER.search(after)) or (copula_denial and _COPULA_DENIAL_AFTER.search(after)):
             continue
-        return True
+        yield m
+
+
+def user_asked_for(words: str, user_text: str, *, denial_after: bool = False, copula_denial: bool = False) -> bool:
+    """True when ``user_text`` names one of ``words`` (a regex alternation) without a negation
+    right before it (and, with ``denial_after`` / ``copula_denial``, no denial right after it)."""
+    return next(_asked_matches(words, user_text, denial_after, copula_denial), None) is not None
+
+
+def _asked_to_switch(words: str, user_text: str) -> bool:
+    """True when ``user_text`` asks for one of ``words`` as a model: not negated or denied, in a sentence
+    that holds a request word or opens with the name as a bare pick, and not in a plain question."""
+    text = user_text or ""
+    for m in _asked_matches(words, text, False, True):
+        start = max((b.end() for b in _SENTENCE_END.finditer(text, 0, m.start())), default=0)
+        end_match = _SENTENCE_END.search(text, m.end())
+        end = end_match.start() if end_match else len(text)
+        sentence = text[start:end]
+        if end_match and text[end] == "?" and not _POLITE_ASK.match(sentence):
+            continue
+        if _SWITCH_ASK.search(sentence) or (_BARE_PICK_LEAD.match(text[start:m.start()])
+                                            and not _DESCRIBES.match(text[m.end():end])):
+            return True
     return False
 
 
@@ -230,42 +265,53 @@ def _model_words(model: str) -> str:
     return "|".join(re.escape(p) for p in sorted(parts, key=len, reverse=True)) or r"(?!)"
 
 
-def _drop_unasked_reasoning(model: str, user_text: str) -> tuple[str, str]:
-    """``(model, "")``, or ``(model without its --reasoning flag, "--reasoning <value>")`` when the
-    user's message names neither the value as typed nor its level. A named flag stays as typed."""
-    from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
-    tokens, kept, dropped = (model or "").split(), [], []
+def _providers_named(model: str) -> list:
+    """The providers a /model argument pins: a ``provider:`` prefix that is a real provider id, and
+    the ``--provider`` slug. Each must be in the person's words as well as the model."""
+    tokens, out = (model or "").split(), []
+    for i, tok in enumerate(tokens):
+        if tok == "--provider" and i + 1 < len(tokens) and not tokens[i + 1].startswith("--"):
+            out.append(tokens[i + 1])
+    targets = [tok for i, tok in enumerate(tokens)
+               if not tok.startswith("--") and (i == 0 or not tokens[i - 1].startswith("--"))]
+    if targets:
+        left, colon, right = targets[0].partition(":")
+        if colon and right and "/" not in left and _is_provider_prefix(left):
+            out.append(left)
+    return out
+
+
+def _split_reasoning(model: str) -> tuple[str, list, str | None]:
+    """``(model without its --reasoning pairs, [values], None)``, or a refusal when a --reasoning
+    has no value. Chat /model refuses any --reasoning (t_d61d063b), so an effort never rides with it."""
+    tokens, kept, values = (model or "").split(), [], []
     i = 0
     while i < len(tokens):
-        tok = tokens[i]
-        # A --reasoning with no value (last, or followed by another flag) is forwarded as base does.
-        if (re.sub(r"^[\u2012-\u2015]", "--", tok) != "--reasoning" or i + 1 >= len(tokens)
-                or re.match(r"[-\u2012-\u2015]", tokens[i + 1])):
-            kept.append(tok)
+        if tokens[i] != "--reasoning":
+            kept.append(tokens[i])
             i += 1
             continue
-        value = tokens[i + 1]
-        raw = value.lower()
-        parsed = {"enabled": False} if raw == "off" else parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
-        # Not a level: /model refuses it, so it is forwarded as typed; a level needs its guarded words.
-        if parsed is None:
-            kept += [tok, value]
-            i += 2
-            continue
-        if parsed is not None and parsed.get("enabled") is False:
-            # false/disabled count only next to reasoning ("fast mode is disabled" is not reasoning off).
-            words = (_EFFORT_WORDS["minimal"] + r"|(?:--)?(?:reasoning|thinking)\s*[:=]?\s*(?:false|disabled)"
-                     r"|disabled?\s+(?:the\s+)?(?:reasoning|thinking)")
-        elif parsed is not None and parsed.get("effort") in _EFFORT_WORDS:
-            words = _EFFORT_WORDS[parsed["effort"]]
-        else:
-            words = re.escape(value)
-        if user_asked_for(words, user_text):
-            kept += [tok, value]
-        else:
-            dropped.append(f"{tok} {value}")
+        if i + 1 >= len(tokens) or tokens[i + 1].startswith("-"):
+            return model, [], "'--reasoning' in model needs a level; pass the effort in effort instead."
+        values.append(tokens[i + 1])
         i += 2
-    return (" ".join(kept), ", ".join(dropped)) if dropped else (model, "")
+    return " ".join(kept), values, None
+
+
+def _flag_effort(value: str, user_text: str) -> tuple[str | None, str | None, bool]:
+    """``(level for /reasoning, None, asked)`` for a --reasoning value taken out of the model argument,
+    or ``(None, refusal, False)`` for a value that is not a level. ``asked``: the person's message
+    names this level (a disable value: a typed disable of reasoning)."""
+    from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
+    raw = value.lower()
+    if raw in {"off", "none", "false", "disabled"}:
+        return "none", None, user_asked_for(_DISABLED_WORDS, user_text, copula_denial=True)
+    parsed = parse_reasoning_effort(REASONING_EFFORT_SYNONYMS.get(raw, raw))
+    if parsed is None or parsed.get("enabled") is False:
+        from agent.i18n import t
+        return None, t("gateway.reasoning.unknown_arg", arg=value), False
+    level = parsed["effort"]
+    return level, None, user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text, copula_denial=True)
 
 
 def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | None]:
@@ -282,7 +328,7 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
         from agent.i18n import t
         return None, t("gateway.reasoning.unknown_arg", arg=effort)
     level = parsed["effort"]
-    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text):
+    if not user_asked_for(_EFFORT_WORDS.get(level, re.escape(level)), user_text, copula_denial=True):
         return None, (f"effort '{level}' is set only when the user asks for it in this message; "
                       "ask the user.")
     return level, None
@@ -371,13 +417,35 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
     commands, out = [], {"success": True, "status": "queued",
                          "applies": "after this reply is delivered, before the next turn; this turn keeps its model"}
     if model:
+        model = _DASH_FLAG.sub(r"--\1", model)
         tokens = model.split()
         if "--global" in tokens or "--once" in tokens:
             return tool_error("session_model changes this session only; drop --global/--once.")
-        if not user_asked_for(_model_words(model), _deciding_text("model", _model_words(model), texts)):
+        # An effort never rides with /model in chat: a --reasoning in model is queued as its own /reasoning.
+        model, flag_values, error = _split_reasoning(model)
+        if error is not None:
+            return tool_error(error)
+        if flag_values and (effort or len(flag_values) > 1):
+            return tool_error("give the effort once, in effort, not also as --reasoning in model.")
+        if not model.strip():
+            return tool_error("model names no model; pass the effort in effort.")
+        model_text = _deciding_text("model", _model_words(model), texts)
+        if not _asked_to_switch(_model_words(model), model_text):
             return tool_error(f"'{model}' is not named in the user's message this turn; switch only "
                               "to a model the user asked for, or ask the user.")
-        model, dropped = _drop_unasked_reasoning(model, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+        unnamed = [p for p in _providers_named(model) if not user_asked_for(re.escape(p), model_text)]
+        if unnamed:
+            return tool_error(f"provider '{unnamed[0]}' is not named in the user's message this turn; "
+                              "drop it or ask the user.")
+        flag_level, dropped = None, ""
+        if flag_values:
+            level, error, asked = _flag_effort(flag_values[0], _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
+            if error is not None:
+                return tool_error(error)
+            if asked:
+                flag_level = level
+            else:
+                dropped = f"--reasoning {flag_values[0]}"
         result, error = runner._preview_agent_model_switch(session_key, model)
         if error is not None:
             return tool_error(error)
@@ -388,6 +456,9 @@ def session_model_tool(action: str, model: str = "", effort: str = "", speed: st
             out["model"]["warning"] = result.warning_message
         if dropped:
             out["model"]["dropped"] = f"{dropped} (the user's message does not name this effort)"
+        if flag_level:
+            commands.append(f"/reasoning {flag_level}")
+            out["effort"] = {"requested": f"--reasoning {flag_values[0]}", "level": flag_level}
     if effort:
         level, error = normalize_effort(effort, _deciding_text("effort", _ALL_EFFORT_WORDS, texts))
         if error is not None:

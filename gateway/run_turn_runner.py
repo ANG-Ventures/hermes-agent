@@ -2263,6 +2263,7 @@ class TurnRunner:
         """Run the turn with the per-session gateway approval callback registered: dangerous-command
         approval blocks the agent thread (mirrors CLI input()); the callback bridges sync→async."""
         from gateway.run import _wrap_current_message_with_observed_context
+        from gateway.run_busy import OPENER_CONSENT_ATTR
         from tools.approval import register_gateway_notify, unregister_gateway_notify
         from tools.approval_context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
@@ -2316,9 +2317,14 @@ class TurnRunner:
                     _close_steer()
                 return {"final_response": "", "messages": [], "api_calls": 0, "interrupted": True,
                         "completed": False, "stale_run_generation": True}
+            # For this run only: session_model reads the opener's own words from here, never the turn text.
+            with suppress(Exception):
+                setattr(agent, OPENER_CONSENT_ATTR, ctx.opener_consent)
             with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                 return agent.run_conversation(api_message, **kwargs)
         finally:
+            with suppress(Exception):
+                setattr(agent, OPENER_CONSENT_ATTR, None)
             unregister_gateway_notify(session_key)
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.

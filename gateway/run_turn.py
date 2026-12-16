@@ -215,6 +215,12 @@ def _log_internal_silence_verdict(response, silent: bool, platform_name, source)
                     words, platform_name, chat)
 
 
+def _opener_consent(event):
+    """gateway.run_busy.opener_consent, imported at call time as this module's other run_busy uses are."""
+    from gateway.run_busy import opener_consent
+    return opener_consent(event)
+
+
 class _DeliveryStageClock:
     """Per-stage wall time from ``response ready`` to the platform send (spec 2026-10-24 §5.4).
 
@@ -2750,6 +2756,7 @@ class GatewayTurnMixin:
                     **wake_display_metadata(event), **inbound_record.display_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                opener_consent=_opener_consent(event),
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
@@ -4857,6 +4864,7 @@ class GatewayTurnMixin:
                     **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
                     **wake_display_metadata(pending_event), **inbound_record.display_metadata(pending_event),
                     **(_leftover_steer_meta(result, pending) if pending_event is None else {})} or None,
+                opener_consent=_opener_consent(pending_event),
             )
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
@@ -5215,6 +5223,7 @@ class GatewayTurnMixin:
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        opener_consent: Optional[tuple] = None,
     ) -> Dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -5271,6 +5280,7 @@ class GatewayTurnMixin:
             reply_expected=reply_expected,
             persist_user_display_metadata=persist_user_display_metadata,
             scheduled_heartbeat=scheduled_heartbeat,
+            opener_consent=opener_consent,
         )
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,

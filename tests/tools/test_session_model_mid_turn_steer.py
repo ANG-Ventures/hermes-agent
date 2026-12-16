@@ -18,6 +18,7 @@ class _Agent(InterruptControlMixin):
     def __init__(self, opener):
         self._persist_user_message_override = opener
         self._turn_user_row = {"role": "user", "content": opener}
+        self._gateway_opener_consent = ("ace", opener)   # what the gateway binds for a typed opener
         self._interrupt_requested = False
         self._execution_thread_id = None
 
@@ -97,6 +98,7 @@ async def test_steer_does_not_count_in_the_next_turn(tmp_path, monkeypatch):
     _steer(rig, agent, "switch to priority speed")
     assert (await rig.call(action="set", speed="fast")).get("status") == "queued"   # this turn: yes
     agent._persist_user_message_override = "what time is it"   # the next turn on the same agent
+    agent._gateway_opener_consent = ("ace", "what time is it")
     agent._turn_user_row = {"role": "user", "content": "what time is it"}
     out = await rig.call(action="set", speed="fast")
     assert _refused(out), out
@@ -115,7 +117,7 @@ async def test_steer_reader_raising_is_mains_behaviour(tmp_path, monkeypatch):
     _steer(rig, agent, "switch to priority speed")
     out = await rig.call(action="set", speed="fast")
     assert _refused(out) and rig.nothing_queued(), out
-    agent._persist_user_message_override = "priority speed please"   # the opener alone still counts
+    agent._gateway_opener_consent = ("ace", "priority speed please")   # the opener alone still counts
     out = await rig.call(action="set", speed="fast")
     assert out.get("status") == "queued", out
 

@@ -72,6 +72,8 @@ class TurnContext:
     # "internal_notification" for async-delegation/background notifications (#82888).
     persist_user_display_kind: Optional[str] = None
     persist_user_display_metadata: Optional[dict] = None
+    # ``(sender id, raw typed text)`` of the opener (gateway.run_busy.opener_consent): session_model consent.
+    opener_consent: Optional[tuple] = None
     # "🔔 wake · <label>" line opening every progress bubble of an internal turn; None for human turns.
     wake_progress_header: Optional[str] = None
     user_config: Any = None

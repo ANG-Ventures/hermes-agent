@@ -505,6 +505,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any) -> str:
         kept_media = bool(getattr(ev, "media_urls", None))
         try:
             ev.text = op.text  # D19: text only; attachments stay
+            ev._gateway_authored_text = None  # run_busy.AUTHORED_TEXT_ATTR: edited, no longer the sender's message
         except Exception:
             return t("gateway.queue.unavailable")
         if not _write_store(runner, key, adapter, which, items):
