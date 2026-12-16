@@ -329,21 +329,27 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if route_first:
             _print_gate_lines(gate, plan,
                               sys.stderr if getattr(args, "json", False) else sys.stdout)
-        res = kbd.dispatch_once(
-            conn,
-            dry_run=args.dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
-            spawn_paused=gate["spawn_paused"],
-            spawn_limit=gate["spawn_limit"],
-            spillover=plan,
-            # --max is additive across local AND remote spawns (total budget).
-            max_new=additive,
-            entry="cli",
-        )
+        try:
+            res = kbd.dispatch_once(
+                conn,
+                dry_run=args.dry_run,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                failure_limit=getattr(args, "failure_limit", kbd.DEFAULT_FAILURE_LIMIT),
+                default_assignee=default_assignee,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+                spawn_paused=gate["spawn_paused"],
+                spawn_limit=gate["spawn_limit"],
+                spillover=plan,
+                # --max is additive across local AND remote spawns (total budget).
+                max_new=additive,
+                entry="cli",
+            )
+        except kbd.PreviewUnavailable as exc:
+            # t_31b96b29: no locked fallback; the preview could not read the board without the lock.
+            if getattr(args, "json", False):
+                _print_json({"ok": False, "error": "dry_run_preview_unavailable", "detail": str(exc)})
+            return _err(f"kanban: dry-run preview unavailable: {exc}; no dispatch tick ran", 2)
         if not args.dry_run:
             for _b in _pool_builders:  # placement 1b: publish kanban's reservations
                 _b.record_placements(list(res.placed or []))
@@ -393,6 +399,9 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "skipped_locked": res.skipped_locked,
             "budget_paused": res.budget_paused,
             "lock_holder": res.lock_holder,
+            # t_31b96b29: a lock-free dry-run preview; skipped sweeps report empty by construction.
+            "indicative": bool(getattr(res, "indicative", False)),
+            "preview_skipped_sweeps": list(getattr(res, "preview_skipped_sweeps", None) or []),
             "spawned": [
                 {
                     "task_id": tid, "assignee": who, "workspace": ws,
@@ -462,6 +471,14 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         return 0
     if res.skipped_locked:
         print(kb.format_dispatch_lock_skip(res.lock_holder))
+    if getattr(res, "indicative", False):
+        _holder = (res.lock_holder or {}).get("pid")
+        print("INDICATIVE PREVIEW — read-only, board lock not taken"
+              + (f" (live tick pid {_holder} held it)" if _holder else "")
+              + "; a live tick may change the board meanwhile.")
+        _skipped = list(getattr(res, "preview_skipped_sweeps", None) or [])
+        if _skipped:
+            print(f"  not run (counts below are 0 by construction): {', '.join(_skipped)}")
     if res.budget_paused:
         # Loud: otherwise a budget-paused board prints "Spawned: 0" and is
         # byte-identical to an idle board.

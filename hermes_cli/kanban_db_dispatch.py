@@ -449,6 +449,13 @@ class DispatchResult:
     actively preventing two dispatchers from racing on ``kanban.db``."""
     lock_held_s: Optional[float] = None
     """Seconds this tick held the board's dispatch lock (t_f60f502f); None when it never held it."""
+    indicative: bool = False
+    """True for a dry-run preview (t_31b96b29): read through a read-only connection WITHOUT the board's
+    dispatch lock, so a live tick may change the board meanwhile. ``lock_holder`` names a live tick that held
+    the lock when the preview started; ``skipped_locked`` stays False."""
+    preview_skipped_sweeps: list = field(default_factory=list)
+    """Sweeps an indicative preview did not run (``PREVIEW_SKIPPED_SWEEPS``), so their fields are empty by
+    construction, not because the board had nothing for them."""
     tick_phases_s: dict = field(default_factory=dict)
     """Wall seconds per tick phase (``TickLockWindow.mark``); ``<phase>.unlocked`` = spent with the
     lock handed back (``kanban.dispatch.narrow_lock``)."""
@@ -3762,9 +3769,14 @@ def _ledger_pr_owner_stale_skips(
 
     Once per owner run: the guard runs every tick, and the event is for the
     operator reading ``kanban tail`` after the fact, not a heartbeat mirror.
+
+    A dry-run preview decides on a ``query_only`` connection (t_31b96b29): it keeps the
+    guard's verdict and skips this audit write; the next live tick records it.
     """
     from . import kanban_pr_owner as _kpo
 
+    if not owners or conn.execute("PRAGMA query_only").fetchone()[0]:
+        return
     for owner in owners:
         if owner.get("stale_skipped") != _kpo.STALE_SKIP_REASON:
             continue
@@ -4547,6 +4559,19 @@ def _dispatch_once_steps(
         with _kts.step("after_merge_release"):
             _release_after_merge_edges(conn)
     _prefetch_s = time.monotonic() - _prefetch_t0
+    if dry_run and entry == "cli":
+        preview = _dispatch_preview(
+            conn, board=board, spawn_fn=spawn_fn, ttl_seconds=ttl_seconds, max_spawn=max_spawn,
+            max_in_progress=max_in_progress, failure_limit=failure_limit,
+            stale_timeout_seconds=stale_timeout_seconds, default_assignee=default_assignee,
+            max_in_progress_per_profile=max_in_progress_per_profile, spawn_paused=spawn_paused,
+            spawn_limit=spawn_limit, reconcile_orphans=reconcile_orphans,
+            pr_gate_prefetch=pr_gate_prefetch, budget_cache=budget_cache, spillover_fn=spillover_fn,
+            spillover=spillover, max_new=max_new, entry=entry, defer_maintenance=defer_maintenance,
+        )
+        with _kts.step("tick_hook"):
+            _kb._fire_dispatch_tick_hook(preview, board=board, dry_run=True)
+        return preview
     _lock_t0 = time.monotonic()
     try:
         db_path = _kb.kanban_db_path(board=board)
@@ -4653,6 +4678,84 @@ def narrow_lock_enabled(kanban_cfg: Optional[dict] = None) -> bool:
     cfg = _root_kanban_cfg() if kanban_cfg is None else kanban_cfg
     sec = cfg.get("dispatch") if isinstance(cfg, dict) else None
     return not (isinstance(sec, dict) and sec.get("narrow_lock") is False)
+
+
+# What a lock-free dry-run preview does NOT run (t_31b96b29): these sweeps signal processes or write the
+# board even under ``dry_run``. Reported as ``preview_skipped_sweeps`` so an empty field is not read as
+# "nothing to reclaim/promote".
+PREVIEW_SKIPPED_SWEEPS = (
+    "reap_workers", "reclaim", "crashed", "stale", "orphans", "terminal_runs", "max_runtime",
+    "pr_gate_reevaluate", "promote",
+)
+
+
+def _preview_pr_state_caches(cache_key: str):
+    """Preview-only copies of the respawn guard's PR-state caches (t_31b96b29).
+
+    :func:`kanban_db._pr_state_caches_for_board` pops the process entries, consumes (unlinks) the board's
+    spill file, invalidates stale boards and spills others; the resolver then mutates what it was given.
+    The preview gets throwaway copies instead: process state if this process holds it, else the spill
+    file read in place. Nothing it resolves or skips reaches a live tick.
+    """
+    nonterminal = _kb._PR_NONTERMINAL_STATE_CACHES.get(cache_key)
+    skip = _kb._PR_QUERY_CYCLE_SKIPS.get(cache_key)
+    if nonterminal is None or skip is None:
+        restored, restored_skip = _kb._load_pr_state_cache(cache_key, consume=False)
+        nonterminal = nonterminal or restored
+        skip = skip or restored_skip
+    return dict(nonterminal), set(skip), dict(_kb._PR_TERMINAL_STATE_CACHE)
+
+
+class PreviewUnavailable(RuntimeError):
+    """``kanban dispatch --dry-run`` could not open its isolated read-only view of the board (t_31b96b29).
+
+    Raised instead of falling back to the locked dry tick: that fallback takes the board's dispatch lock and
+    runs the mutating sweeps, which is exactly what a preview must never do. No tick ran."""
+
+
+def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> "DispatchResult":
+    """A dry-run tick that can never exclude a live one (t_31b96b29).
+
+    Measured 2026-12-15 17:30:06: the gateway's default-board tick was skipped while a CLI
+    ``kanban dispatch --dry-run`` held ``.dispatch.lock`` for 14.69 s (14.4 s deciding). A preview writes
+    nothing, so it does not take that lock: it decides on a fresh ``mode=ro`` + ``query_only`` connection
+    to the same file, inside :func:`read_scope` so a nested ``connect()`` is read-only too. A dry-run
+    path that ever tried to write now fails instead of writing without the single-writer lock. The answer
+    is INDICATIVE: a live tick may move the board while the preview reads it, and the preview skips the
+    reapers and reclaim/promotion sweeps (``preview`` on :func:`_dispatch_once_locked`).
+
+    Only ``kanban dispatch --dry-run`` (``entry="cli"``) takes this path. Other ``dry_run`` callers (the
+    dashboard, tests) keep the locked dry tick, which still runs those sweeps for real.
+
+    Raises :class:`PreviewUnavailable` when the board has no file to reopen read-only (an in-memory DB) or
+    the read-only open fails. There is no locked fallback: it would take the lock and run the sweeps.
+    """
+    from pathlib import Path as _Path
+    try:
+        main = next((r[2] for r in conn.execute("PRAGMA database_list").fetchall() if r[1] == "main"), "")
+    except Exception as exc:
+        raise PreviewUnavailable(f"could not resolve the board file: {exc}") from exc
+    if not main:
+        raise PreviewUnavailable("no board file to reopen read-only (in-memory database)")
+    db_path = _Path(main)
+    try:
+        ro = _kbc._connect_readonly(db_path)
+    except Exception as exc:
+        raise PreviewUnavailable(f"read-only open of {db_path} failed: {exc}") from exc
+    try:
+        holder = _kb._read_dispatch_lock_holder(db_path)
+        window = _kbc.TickLockWindow(None, enabled=False)
+        with _kbc.read_scope(True):
+            result = _dispatch_once_locked(ro, dry_run=True, preview=True, board=board, lock_window=window,
+                                           **kwargs)
+    finally:
+        ro.close()
+    result.indicative = True
+    result.lock_holder = holder
+    result.tick_phases_s = {k: round(v, 3) for k, v in sorted(window.phases.items())}
+    _kb._log.info("kanban dry run: board=%s indicative preview, board lock not taken%s", board or "default",
+                  f" (live tick pid {holder.get('pid')} holds it)" if holder.get("pid") else "")
+    return result
 
 
 def _note_tick_lock(result: "DispatchResult", window, *, board: Optional[str], entry: str) -> None:
@@ -7118,6 +7221,7 @@ def _dispatch_once_locked(
     lock_window=None,
     defer_pool_clone: bool = False,
     defer_maintenance: bool = False,
+    preview: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7169,16 +7273,21 @@ def _dispatch_once_locked(
     ``lock_window`` (:class:`TickLockWindow`, t_f60f502f): the tick hands the board lock back between a
     claim and the next decision (workspace resolve + spawn of that claimed run) and marks each phase.
     None = a window that releases nothing (timing only).
+
+    ``preview`` (with ``dry_run``; :func:`_dispatch_preview`, t_31b96b29): the lock-free dry run. It skips
+    the reapers and the board-wide reclaim/promotion sweeps, which signal processes and write the board
+    even under ``dry_run``, and reports only the ready-lane decisions on the board as it stands.
     """
     _lw = lock_window if lock_window is not None else _kbc.TickLockWindow(None, enabled=False)
     _admit = only_task is not None
+    _sweeps = not (_admit or (preview and dry_run))
     from hermes_cli import kanban_tick_steps as _kts
     # Reap zombie children from previously spawned workers. See
     # reap_worker_zombies() for the full rationale.
     with _kts.step("reap/zombies"):
-        exited_workers = [] if _admit else reap_worker_zombies()
+        exited_workers = reap_worker_zombies() if _sweeps else []
     with _kts.step("reap/terminal_workers"):
-        result_reaped_terminal = [] if _admit else reap_terminal_workers(conn)
+        result_reaped_terminal = reap_terminal_workers(conn) if _sweeps else []
 
     result = DispatchResult()
     # Workers that outlived their closed run are terminated (upstream
@@ -7236,15 +7345,19 @@ def _dispatch_once_locked(
     # bookkeeping, not per-card gates: ``kanban admit`` (one ready card) skips
     # them, so it never reclaims or requeues another card (t_32e8796a).
     pr_cycle_key = _kb._pr_state_cache_key(_kb.kanban_db_path(board))
-    pr_nonterminal_cache, pr_cycle_skip = _kb._pr_state_caches_for_board(pr_cycle_key)
+    if preview and dry_run:
+        pr_nonterminal_cache, pr_cycle_skip, pr_terminal_cache = _preview_pr_state_caches(pr_cycle_key)
+    else:
+        pr_nonterminal_cache, pr_cycle_skip = _kb._pr_state_caches_for_board(pr_cycle_key)
+        pr_terminal_cache = _kb._PR_TERMINAL_STATE_CACHE
     pr_state_resolver = _kb._PrStateResolver(
-        terminal_cache=_kb._PR_TERMINAL_STATE_CACHE,
+        terminal_cache=pr_terminal_cache,
         terminal_cache_limit=_kb._RESPAWN_GUARD_PR_TERMINAL_CACHE_LIMIT,
         nonterminal_cache=pr_nonterminal_cache,
         nonterminal_cache_limit=_kb._RESPAWN_GUARD_PR_NONTERMINAL_CACHE_LIMIT,
         cycle_skip=pr_cycle_skip,
     )
-    if not _admit:
+    if _sweeps:
         # First tick after process start: mark lost persisted paths before reapers
         # can make them spawnable. Do not repeat O(active tasks) DB transactions and
         # write probes every tick; candidates are rechecked just before claim below.
@@ -7347,6 +7460,13 @@ def _dispatch_once_locked(
         # already left ``todo`` and can't be mis-reported as stranded.
         result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         # Scheduled cards nothing will ever wake (no timed wake, parked > 24h).
+        result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
+    elif preview and dry_run:
+        # The preview skipped the sweeps above; the pure-read diagnostics still run, on the board as it
+        # stands (no reclaim/promotion first), and the skipped sweeps are named in the result.
+        result.preview_skipped_sweeps = list(PREVIEW_SKIPPED_SWEEPS)
+        result.parent_satisfied_sticky = _kb.find_parent_satisfied_sticky_blocks(conn)
+        result.stranded_by_triage = _kb.find_stranded_by_triage(conn)
         result.unwoken_scheduled = _kb.find_unwoken_scheduled(conn)
     if not dry_run:
         # t_c754f664: one home-session wake per ready card with an unknown capability word. Before the

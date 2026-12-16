@@ -38,7 +38,9 @@ def test_cli_reports_real_contention(conn, capsys, json_output):
 
     with kbc._dispatch_tick_lock(kb.kanban_db_path()) as held:
         assert held
-        assert _cmd_dispatch(argparse.Namespace(dry_run=True, json=json_output)) == 0
+        # A live CLI tick (empty board: nothing to spawn). A CLI --dry-run no longer takes the lock at all
+        # (t_31b96b29, test_kanban_dispatch_preview_isolation.py).
+        assert _cmd_dispatch(argparse.Namespace(dry_run=False, json=json_output)) == 0
     output = capsys.readouterr().out
     if json_output:
         data = json.loads(output)
