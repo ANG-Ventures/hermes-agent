@@ -1268,6 +1268,8 @@ def clear_skills_system_prompt_cache(*, clear_snapshot: bool = False) -> None:
     """Drop the in-process skills prompt cache (and optionally the disk snapshot)."""
     with _SKILLS_PROMPT_CACHE_LOCK:
         _SKILLS_PROMPT_CACHE.clear()
+    # _SKILL_PARSE_CACHE is kept on purpose: it is per-file stat-validated, and dropping it here would make the
+    # rebuild after every skill_manage write re-parse ~1,200 unchanged files.
     try:
         if clear_snapshot:
             _skills_prompt_snapshot_path().unlink(missing_ok=True)
@@ -1359,15 +1361,53 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
     return entry
 
 
+# Parsed SKILL.md frontmatter keyed by (absolute path, file_signature). The rendered-index LRU above is keyed by
+# every render input (tools, toolsets, platform, compact/promoted sets), so each new key (a delegate_task child's
+# brief, a session with a different tool set) used to re-read and YAML-parse every SKILL.md in the external dirs:
+# ~1,200 files, 0.6-2.5 s of CPU per miss (t_67b52d2f). A file's frontmatter depends only on its bytes, so a stat
+# signature is the whole cache key; host gates (platform/environment/apps) are still evaluated on every call.
+_SKILL_PARSE_CACHE_MAX = 8192
+_SKILL_PARSE_CACHE: OrderedDict[str, tuple[tuple, dict, str]] = OrderedDict()
+_SKILL_PARSE_CACHE_LOCK = threading.Lock()
+
+
+def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
+    """(frontmatter, description) of *skill_file*, reused while its stat signature is unchanged.
+    Callers must treat the returned frontmatter as read-only (it is shared across builds)."""
+    sig = None
+    key = os.path.abspath(skill_file)
+    try:
+        sig = file_signature(os.stat(key))
+        with _SKILL_PARSE_CACHE_LOCK:
+            hit = _SKILL_PARSE_CACHE.get(key)
+            if hit is not None and hit[0] == sig:
+                _SKILL_PARSE_CACHE.move_to_end(key)
+                return hit[1], hit[2]
+    except Exception as e:  # cache trouble never blocks the direct parse
+        logger.debug("skill parse cache lookup failed for %s: %s", skill_file, e)
+        sig = None
+    frontmatter, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8-sig"))
+    description = extract_skill_description(frontmatter)
+    if sig is not None:
+        try:
+            with _SKILL_PARSE_CACHE_LOCK:
+                _SKILL_PARSE_CACHE[key] = (sig, frontmatter, description)
+                _SKILL_PARSE_CACHE.move_to_end(key)
+                while len(_SKILL_PARSE_CACHE) > _SKILL_PARSE_CACHE_MAX:
+                    _SKILL_PARSE_CACHE.popitem(last=False)
+        except Exception as e:
+            logger.debug("skill parse cache store failed for %s: %s", skill_file, e)
+    return frontmatter, description
+
+
 def _parse_skill_file(skill_file: Path) -> tuple[bool, dict, str]:
     """Read a SKILL.md once -> (is_compatible, frontmatter, description); errors yield (True, {}, "")."""
     try:
-        raw = skill_file.read_text(encoding="utf-8-sig")
-        frontmatter, _ = parse_frontmatter(raw)
+        frontmatter, description = _parse_skill_frontmatter_cached(skill_file)
         # Host-platform / runtime-environment gates are offer-time only; explicit loads bypass them.
         if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
-            return False, frontmatter, extract_skill_description(frontmatter)
-        return True, frontmatter, extract_skill_description(frontmatter)
+            return False, frontmatter, description
+        return True, frontmatter, description
     except Exception as e:
         logger.warning("Failed to parse skill file %s: %s", skill_file, e)
         return True, {}, ""
