@@ -15,7 +15,9 @@ card cannot be resolved can only be named raw. Then it drops the capture trigger
 tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a never-enrolled board, nothing is
 deleted. Open conflicts are read from ``kanban_linear_out``'s conflict table after the poll (so conflicts it finds
 count), only when its OUT tables belong to this enrollment; those tables are renamed to
-``kanban_linear_out_unenrolled_<enrollment id>_*`` in the same transaction. A re-enrol after an unenrol starts a fresh snapshot.
+``kanban_linear_out_unenrolled_<enrollment id>_*`` in the same transaction, all but ``kanban_linear_out_sent`` (the
+key -> remote id map), which stays live: a re-enrol of the same file starts a fresh snapshot that reads each card's
+existing Linear issue back and sends only what differs.
 """
 from __future__ import annotations
 
@@ -120,9 +122,17 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                 new = f"kanban_capture_unenrolled_{meta.enrollment_id}_{table[len('kanban_capture_'):]}"
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
                 archived.append(new)
-            for table in out_tables:   # outbound state belongs to this enrollment: a fresh one starts with none
+            # outbound state belongs to this enrollment, except the key -> remote id map: a card keeps its Linear
+            # issue (and a comment or link its remote object) across unenrol and a re-enrol of this same file
+            for table in (t for t in out_tables if t != "kanban_linear_out_sent"):
                 new = f"kanban_linear_out_unenrolled_{meta.enrollment_id}_{table[len('kanban_linear_out_'):]}"
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
+                archived.append(new)
+            # the inbound cursor names this enrollment: retire it, or a re-enrol's poll refuses on the old id.
+            # linear_in_watermarks / linear_in_comments stay: they stop a re-enrol re-importing comments.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_state'").fetchone():
+                new = f"kanban_linear_in_unenrolled_{meta.enrollment_id}_state"
+                conn.execute(f'ALTER TABLE "linear_in_state" RENAME TO "{new}"')
                 archived.append(new)
             conn.execute("COMMIT")
         except BaseException:

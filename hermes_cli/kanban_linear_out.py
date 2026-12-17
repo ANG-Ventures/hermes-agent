@@ -143,9 +143,21 @@ def _owner_row(conn: sqlite3.Connection) -> Optional[tuple[str, str]]:
                                         "('kanban_linear_out_sent', 'kanban_linear_out_meta')")}
     if not names:
         return None
+    if names == {"kanban_linear_out_sent"} and _unenrolled_boards(conn):
+        return None   # unenrol keeps the remote id map live; the owner rows it archived say whose it is
     row = conn.execute("SELECT enrollment_id, board FROM kanban_linear_out_meta").fetchone() \
         if "kanban_linear_out_meta" in names else None
     return (str(row[0]), str(row[1] or "")) if row else ("", "")
+
+
+def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
+    """The boards named by the owner rows unenrol archived (``kanban_linear_out_unenrolled_<id>_meta``)."""
+    boards: set[str] = set()
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        if not (name.startswith("kanban_linear_out_unenrolled_") and name.endswith("_meta")):
+            continue
+        boards.update(str(r[0] or "") for r in conn.execute(f'SELECT board FROM "{name}"'))
+    return boards
 
 
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None) -> cap.Enrollment:
@@ -164,6 +176,10 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         if owner is not None and owner[1] != board:
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file is enrolled for Linear as board "
                                    f"{owner[1]!r}, not {board!r}; nothing changed")
+        kept = owner is None and _unenrolled_boards(conn)
+        if kept and kept != {board}:   # the remote id map unenrol kept is adopted only by the board that sent it
+            raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
+                                   f"{sorted(kept)!r}, not {board!r}; nothing changed")
         with _txn(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)
@@ -171,6 +187,13 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
+            if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                                "AND name = 'linear_in_comments'").fetchone():
+                # a re-enrol's snapshot: a comment imported from Linear came from there; never send it back
+                came_in = conn.execute(
+                    "SELECT d.kind, d.key, d.generation FROM kanban_capture_dirty d JOIN linear_in_comments i "
+                    "ON d.kind = 'comment' AND d.key = CAST(i.local_id AS TEXT) WHERE i.external = 1").fetchall()
+                cap.ack_in_txn(conn, came_in, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
         return enr
 
 
@@ -703,7 +726,8 @@ def after_verb(marks: list[VerbMark]) -> Optional[dict]:
     for mark in marks:
         try:
             with contextlib.closing(kbc.connect(Path(mark.path))) as conn:
-                if int(conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]) == mark.revision:
+                enr = cap.enrollment(conn)   # None: the verb unenrolled this board (linear-unenrol), nothing to send
+                if enr is None or enr.revision == mark.revision:
                     continue
                 cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
         except Exception as exc:
