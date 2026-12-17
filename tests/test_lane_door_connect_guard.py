@@ -152,6 +152,28 @@ def test_dual_stack_wildcard_bind_covers_a_mapped_ipv4_destination(_no_lane_door
     assert _no_lane_door_connect == []
 
 
+def test_v6only_wildcard_bind_covers_localhost_on_an_ipv6_socket(_no_lane_door_connect):
+    try:
+        resolved = {ai[4][0] for ai in socket.getaddrinfo("localhost", 0, socket.AF_INET6)}
+    except OSError:
+        resolved = set()
+    if resolved != {"::1"}:
+        pytest.skip(f"IPv6 localhost does not resolve to ::1 here ({sorted(resolved)})")
+    srv, port = _bind_free_wildcard_v6(v6only=True)
+    with srv:
+        srv.listen(1)
+        _connect("localhost", port, socket.AF_INET6)
+    assert _no_lane_door_connect == []
+
+
+def test_ipv4_bind_does_not_cover_localhost_on_an_ipv6_socket(_no_lane_door_connect):
+    srv, port = _bind_free_lane_door_port("127.0.0.1")
+    with srv, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+        assert s.connect_ex(("localhost", port)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"localhost:{port} (loopback lane-door port)"]
+    _no_lane_door_connect.clear()
+
+
 def test_failure_names_every_destination_and_caller():
     text = _lane_door_failure("tests/x.py::t", [("127.0.0.1:18810 (loopback lane-door port)", "agent/a.py:1")] * 3
                               + [("100.64.0.9:3556 (non-loopback address)", "tools/b.py:2")])

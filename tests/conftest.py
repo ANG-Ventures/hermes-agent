@@ -851,6 +851,8 @@ def _connect_refusal(sock, address):
     except (TypeError, ValueError):
         return None
     host = _guard_host(address[0])
+    if host == "127.0.0.1" and sock.family == _s.AF_INET6 and str(address[0]).strip().lower() == "localhost":
+        host = "::1"  # an AF_INET6 socket resolves localhost in its own family
     loopback = _guard_is_loopback(host) or host in _WILDCARD_HOSTS  # connect to 0.0.0.0 / :: is local
     if loopback and port not in _LANE_DOOR_PORTS:
         return None
