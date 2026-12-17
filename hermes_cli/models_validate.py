@@ -557,6 +557,24 @@ def _validate_anthropic(req: _Request) -> Optional[dict[str, Any]]:
     )
 
 
+def _anthropic_probe_headers(req: _Request) -> Optional[dict[str, str]]:
+    """The headers the active provider sends on its requests, for the listing probe: the provider
+    profile's ``default_headers`` under the caller's (config ``extra_headers``) ones. A pinned relay
+    face (claude-alx-N, minted by a plugin, absent from config.yaml) carries ``x-hermes-pin-sub``
+    only there; without it the relay lists its pooled models, not the seat's (t_19c466c2).
+    None when neither has any, so a plain provider probes exactly as before."""
+    merged: dict[str, str] = {}
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile(req.normalized)
+        merged.update(getattr(profile, "default_headers", None) or {})
+    except Exception:
+        pass
+    merged.update(req.headers or {})
+    return merged or None
+
+
 def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     """Anthropic Messages transport: probe /v1/models and soft-accept either way, but say which
     happened — a proxy that never implemented the listing is a different situation from a reachable
@@ -568,7 +586,8 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     # time — a different situation from a proxy that never exposes it (fork: honest wording;
     # TestAnthropicMessagesWarningHonesty).
     probe = _m.probe_api_models(req.api_key, req.base_url, api_mode=req.api_mode,
-                                timeout=_verify_probe_timeout(req))
+                                timeout=_verify_probe_timeout(req),
+                                request_headers=_anthropic_probe_headers(req))
     models = probe.get("models")
     failure = probe.get("failure")
     # Name the ACTIVE provider and endpoint: the user may have typed a non-Anthropic-looking
