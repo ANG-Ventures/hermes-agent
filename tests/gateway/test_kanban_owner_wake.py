@@ -1772,3 +1772,66 @@ def test_gateway_slash_comment_from_idle_chat_wakes_owner(env):
     env["monkeypatch"].setattr(kb, "_process_is_gateway", lambda: False)
     assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 1
     assert '"Please resume"' in _one_turn(env, env["adapter"].handled)
+
+
+# --- t_acf9069c: a card handed to another session's home wakes the receiver ----
+
+SENDER = "20261111_224326_f1a10ee6"
+
+
+def _todo_operator_card(env, body):
+    """The measured shape (t_0e5a4856, t_618b6dcb): a todo card on human:apollo, homed to the receiver."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, boomerang_wake=True, title="Prism router fault", assignee="human:apollo",
+                             session_id=env["owner"].session_id, body=body)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (tid,))
+    return tid
+
+
+def _home_moved(env, tid, *, actor, previous, to):
+    env["monkeypatch"].setenv("HERMES_SESSION_ID", actor)
+    try:
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            kb._append_event(conn, tid, "home_moved", {
+                "previous_session": previous, "session_id": to,
+                "to": {"platform": "discord", "chat_id": CHAT, "session_id": ""},
+                "to_label": f"<#{CHAT}>", "pointers": []})
+            return conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ?", (tid,)).fetchone()[0]
+    finally:
+        env["monkeypatch"].delenv("HERMES_SESSION_ID", raising=False)
+
+
+def test_home_moved_to_another_session_wakes_the_receiver_once(env):
+    body = ("Prism router answers 503 on every review.\nSeen 20:30 on mac-studio.\n"
+            "third line\nfourth line\nfifth line\nsixth line\nseventh line")
+    tid = _todo_operator_card(env, body)
+    _home_moved(env, tid, actor=SENDER, previous=SENDER, to=env["owner"].session_id)
+    state = _comment_state(env)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 1
+    text = _one_turn(env, env["adapter"].handled)
+    assert tid in text and SENDER in text and "handed to this session" in text
+    assert "Prism router answers 503 on every review." in text and "Seen 20:30 on mac-studio." in text
+    assert "seventh line" not in text, "first lines of the body only"
+
+
+def test_home_moved_replayed_does_not_wake_twice(env):
+    tid = _todo_operator_card(env, "hand-over body")
+    _home_moved(env, tid, actor=SENDER, previous=SENDER, to=env["owner"].session_id)
+    state = _comment_state(env)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 1
+    state.cursors = {"default": 0}   # the same event scanned again (cursor rewound, a second scan)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0 + ow.COALESCE_SECONDS + 1, state=state)) == 0
+    reloaded = ow.WakeState(state.path)   # and after a restart
+    reloaded.cursors = {"default": 0}
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0 + 2 * ow.COALESCE_SECONDS + 2, state=reloaded)) == 0
+    assert len(env["adapter"].handled) == 1
+
+
+def test_home_moved_to_self_does_not_wake(env):
+    tid = _todo_operator_card(env, "body")
+    own = env["owner"].session_id
+    _home_moved(env, tid, actor=own, previous=SENDER, to=own)   # the receiver took the card itself
+    _home_moved(env, tid, actor=SENDER, previous=own, to=own)   # a no-op rehome (same home before and after)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=_comment_state(env))) == 0
+    assert env["adapter"].handled == []

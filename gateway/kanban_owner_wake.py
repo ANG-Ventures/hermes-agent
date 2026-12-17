@@ -26,7 +26,9 @@ default/aegis), these events enqueue one handoff turn into it:
     ``skipped_nonspawnable``: the wake event itself is the trigger, written once
     per wake. A ``skipped_nonspawnable`` right after a ``schedule_elapsed``
     (t_affb1951) still wakes when the predicate here calls the assignee
-    spawnable (another home's dispatcher wrote it), else that wake already fired.
+    spawnable (another home's dispatcher wrote it), else that wake already fired;
+(g) ``home_moved`` to a session other than the one that moved it, whatever the card's status (t_acf9069c):
+    one wake per move, deduped on the event id.
 
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
@@ -82,6 +84,7 @@ SCAN_KINDS = (
     "blocked", "stalled", "crashed", "gave_up", "timed_out", "reclaimed",
     "completed", "review_requested", "skipped_nonspawnable", "review_deadman",
     "mechanical_wake", "scheduled", "schedule_elapsed", "commented", "block_loop_detected",
+    "home_moved",
 )
 STUCK_KINDS = frozenset({"stalled", "crashed", "gave_up", "timed_out"})
 # Kinds the per-subscription notify+wake path turns into a wake. The owner-wake
@@ -115,6 +118,12 @@ TRIGGER_PARKED_HANDBACK = "parked_handback"
 # on the review desk's parked cards sat ~6 h until each card's own timer fired (7 d: 588 such comments on 223 cards,
 # median 70 min to the owner's next event). One wake per card per COMMENT_DEBOUNCE_SECONDS (by comment time).
 TRIGGER_FOREIGN_COMMENT = "foreign_comment"
+# t_acf9069c: a card another session handed to this one (``home_moved``) woke nobody: two operator hand-overs on
+# todo human:apollo cards sat 4 h 12 min and 71 min until the receiver happened to look. One wake per move.
+TRIGGER_HOME_MOVED = "home_moved"
+HOME_MOVED_BODY_LINES = 5
+HOME_MOVED_BODY_MAX = 500
+HOME_MOVED_SEEN_SECONDS = 7 * 86400
 TRIGGER_TRIAGE = "block_loop_triage"  # t_a80a80d1: a repeat block the kernel routed to triage
 COMMENT_DEBOUNCE_SECONDS = 600
 COMMENT_TEXT_MAX = 300
@@ -434,6 +443,12 @@ def describe(item: dict) -> str:
                 else "an event")
         out = (f"its worker ended the run and parked the card until {when}: read the handback "
                "(and any PR it names) now, do not wait for the wake")
+    elif trig == TRIGGER_HOME_MOVED:
+        out = (f"handed to this session by {item.get('sender') or '?'}"
+               + (f" (previous home {item['previous']})" if item.get("previous")
+                  and item.get("previous") != item.get("sender") else "")
+               + ": it is yours now; read it and act on it or schedule it")
+        return out + (f'. Body, first lines: "{reason}"' if reason else "")
     elif trig == TRIGGER_FOREIGN_COMMENT:
         out = (f"another session ({item.get('actor_sid') or '?'}) commented while the card is "
                f"{item.get('status') or 'parked'}: read the comment and act on it now, do not wait for the "
@@ -735,6 +750,7 @@ class WakeState:
         # t_b087ccd7 (Prism eff0ec0a3b73): board -> last event id at the first tick that scanned comments. Comments
         # at or below it are history (588 in 7 d, 177 never answered) and never wake; the lifecycle cursor is untouched.
         self.comment_floor: dict[str, int] = {}
+        self.moves_woken: dict[str, float] = {}  # t_acf9069c: "board|event" of a delivered home_moved wake -> when
         self._persisted: Optional[str] = None
         self._load()
 
@@ -750,13 +766,15 @@ class WakeState:
             self.red_seen = {str(k): float(v) for k, v in (raw.get("red_seen") or {}).items()}
             self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
             self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
+            self.moves_woken = {str(k): float(v) for k, v in (raw.get("moves_woken") or {}).items()}
             self._persisted = self._serialize()
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.
         return json.dumps({"cursors": self.cursors, "pending": self.pending,
                            "last_wake": self.last_wake, "red_seen": self.red_seen,
-                           "comment_wake": self.comment_wake, "comment_floor": self.comment_floor},
+                           "comment_wake": self.comment_wake, "comment_floor": self.comment_floor,
+                           "moves_woken": self.moves_woken},
                           sort_keys=True)
 
     def write_owner_wake_state(self, now: float) -> None:
@@ -764,6 +782,7 @@ class WakeState:
         self.last_wake = {k: v for k, v in self.last_wake.items() if now - v < COALESCE_SECONDS * 6}
         _ns.note_red_seen(self.red_seen, (), now)
         self.comment_wake = {k: v for k, v in self.comment_wake.items() if now - v < COMMENT_DEBOUNCE_SECONDS * 6}
+        self.moves_woken = {k: v for k, v in self.moves_woken.items() if now - v < HOME_MOVED_SEEN_SECONDS}
         snapshot = self._serialize()
         if snapshot == self._persisted:
             return
@@ -985,6 +1004,11 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                                    "skipping it", r["id"], slug, n, exc)
                     item = None
                 state.row_failures.pop(fkey, None)
+                if item is not None and item.get("trigger") == TRIGGER_HOME_MOVED and (
+                        f"{slug}|{item['event_id']}" in state.moves_woken
+                        or any(i.get("event_id") == item["event_id"]
+                               for i in (state.pending.get(f"{slug}|{r['task_id']}") or {}).get("items") or [])):
+                    item = None   # a replayed move: one wake per home_moved event
                 if item is not None:
                     item["queued_at"] = now
                     rkey = routed_recipient(item)
@@ -1115,6 +1139,14 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             return None   # the owner's own comment
         item.update(trigger=TRIGGER_FOREIGN_COMMENT, status=status,
                     reason=comment_text(conn, r["task_id"], p.get("comment_id")))
+    elif kind == "home_moved":
+        p = payload or {}
+        new, prev = str(p.get("session_id") or ""), str(p.get("previous_session") or "")
+        if not new or new == prev or item["actor_sid"] == new:
+            return None   # no change of home, or the receiver took the card itself
+        lines = [ln.strip() for ln in str(r["body"] or "").splitlines() if ln.strip()]
+        item.update(trigger=TRIGGER_HOME_MOVED, sender=item["actor_sid"] or prev, previous=prev,
+                    reason=_clip("\n".join(lines[:HOME_MOVED_BODY_LINES]), HOME_MOVED_BODY_MAX))
     else:
         return None
     return item
@@ -1255,7 +1287,7 @@ def _drop_redundant(kb: Any, card: dict, items: list[dict], own: set, owner_prof
     ctx = None
     kept = []
     for i in items:
-        if i.get("trigger") == TRIGGER_FOREIGN_COMMENT:
+        if i.get("trigger") in (TRIGGER_FOREIGN_COMMENT, TRIGGER_HOME_MOVED):
             kept.append(i)   # foreign by construction; an operator-profile author is the point, not redundancy
             continue
         ev = _Ev(i)
@@ -1531,6 +1563,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             state.last_wake[key] = now
             for i in card.get("items") or []:
                 _ns.note_red_seen(state.red_seen, i.get("red_keys") or (), now)
+                if i.get("trigger") == TRIGGER_HOME_MOVED:
+                    state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
                 if i.get("trigger") == TRIGGER_FOREIGN_COMMENT:
                     state.comment_wake[key] = max(state.comment_wake.get(key, 0.0), float(i.get("event_ts") or 0))
         logger.info(
