@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.anthropic_adapter import _accepts_thinking_disable
+from agent.anthropic_adapter import _accepts_forced_tool_choice, _accepts_thinking_disable
 from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "model_registry_anthropic_rows.json"
@@ -29,6 +29,7 @@ SERVING = ("active", "retiring")
 TABLES = {
     "thinking disable accepted (anthropic_adapter._MANDATORY_THINKING_CLAUDE_SUBSTRINGS)": _accepts_thinking_disable,
     "stale-stream floor (reasoning_timeouts._REASONING_STALE_TIMEOUT_FLOORS)": get_reasoning_stale_timeout_floor,
+    "forced tool_choice accepted (anthropic_adapter._NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS)": _accepts_forced_tool_choice,
 }
 
 
