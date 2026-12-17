@@ -5662,6 +5662,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     board's settings (the gate's own check); the selected slug's entry is used only to enrol a file the first time.
     Exit 0 = nothing pending, 3 = a card is pending or in conflict (or the poll failed). ``post`` / ``token_source``:
     the tests' recorded GraphQL fake and token (no network)."""
+    refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
+    if refusal:
+        return _err(refusal)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
@@ -5758,6 +5761,9 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
     """One inbound poll through ``linear-sync``'s transport path, then :func:`kanban_linear_rebuild.unenrol`, both
     under one hold of the board sync lock. Exit 2: refused (held cards printed), nothing changed; 3: the viewer or
     the poll failed, nothing changed."""
+    refusal = _web_chat_child_refusal("linear-unenrol")   # a browser cli.exec child, as dispatch-pause
+    if refusal:
+        return _err(refusal)
     from hermes_cli import kanban_linear_in as li, kanban_linear_intake as kli, kanban_linear_rebuild as klr
     from hermes_cli import kanban_linear_transport as klt, linear_client as lc
     with kbc.connect_closing() as conn:
@@ -5789,6 +5795,9 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
 def _cmd_linear_release(args: argparse.Namespace) -> int:
     """:func:`kanban_linear_out.clear_conflict` with the gate's transport; after ``--stands person`` one flush of
     the card and its receipt. Exit 2: refused with the code (``linear_no_conflict``, ``linear_conflict_unstable``)."""
+    refusal = _web_chat_child_refusal("linear-release")   # a browser cli.exec child, as dispatch-pause
+    if refusal:
+        return _err(refusal)
     from hermes_cli import kanban_linear_out as lo
     card = args.task_id
     with kbc.connect_closing() as conn:

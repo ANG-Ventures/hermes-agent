@@ -94,9 +94,12 @@ def test_unenrol_polls_then_archives_and_says_what_to_remove(tmp_path, monkeypat
         kb.create_task(conn, title="after unenrol", body="")            # verbs run as on a never-enrolled board
 
 
-def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkeypatch, all_assignees_spawnable):
+@pytest.mark.parametrize("note", ["synthetic fixture note", "Customer invoice 4411 overdue"])
+def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                 note):
     """Prism be7a3354b85e: sync, unenrol, sync again with the config entry still there. The old
-    ``linear_in_state`` (old enrollment id) must not refuse the fresh enrollment's poll."""
+    ``linear_in_state`` (old enrollment id) must not refuse the fresh enrollment's poll. Prism 83bb8fd9f366: the
+    re-enrol snapshot must not send the imported comment back (in or outside the outbound vocabulary)."""
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     conn = _cli_board(tmp_path, monkeypatch)
@@ -106,13 +109,13 @@ def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkey
     with contextlib.closing(kb.connect()) as conn:
         iid = _rid(conn, "card", card)
         first = conn.execute("SELECT enrollment_id FROM linear_in_state").fetchone()[0]
-    fake.person_comment(iid, "c-synthetic-1", "synthetic fixture note")
+    fake.person_comment(iid, "c-synthetic-1", note)
     assert cli("linear-sync")["exit"] == 0
 
     def imported() -> int:
         with contextlib.closing(kb.connect()) as conn:
             return conn.execute("SELECT COUNT(*) FROM task_comments WHERE body LIKE ?",
-                                ("%synthetic fixture note%",)).fetchone()[0]
+                                (f"%{note}%",)).fetchone()[0]
     assert imported() == 1
     step = cli("linear-unenrol")
     assert step["exit"] == 0, step
@@ -124,6 +127,8 @@ def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkey
     step = cli("linear-sync")                                               # config entry still present: re-enrols
     assert step["exit"] == 0, step
     assert "Issues" in fake.ops(), fake.ops()                               # the new enrollment polls inbound
+    assert "CommentCreate" not in fake.ops(), fake.ops()                    # the imported comment is not sent back
+    assert len(fake.comments) == 1
     with contextlib.closing(kb.connect()) as conn:
         second = conn.execute("SELECT enrollment_id FROM linear_in_state").fetchone()[0]
     assert second != first
@@ -141,6 +146,12 @@ def test_linear_operator_verbs_refused_to_non_admin_chat(tmp_path, monkeypatch, 
         out = kc.run_slash(rest, chat_admin=False)
         assert f"/kanban {rest.split()[0]} refused" in out and "Nothing was changed" in out, out
     assert fake.requests == []
+    monkeypatch.setenv(kc.WEB_CHAT_ENV, "1")             # Prism 6a7cc4fa3617: a browser cli.exec child is refused too
+    for rest in (["linear-sync"], ["linear-unenrol"], ["linear-release", "t_00000000", "--stands", "person"]):
+        step = cli(*rest)
+        assert step["exit"] != 0 and f"/kanban {rest[0]} refused" in step["stderr"], step
+    assert fake.requests == []
+    monkeypatch.delenv(kc.WEB_CHAT_ENV)
     assert cli("linear-sync")["exit"] == 0                                  # shell: unchanged
     assert cli("linear-unenrol")["exit"] == 0
 

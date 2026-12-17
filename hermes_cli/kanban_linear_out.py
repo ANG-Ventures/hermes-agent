@@ -171,6 +171,13 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
+            if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                                "AND name = 'linear_in_comments'").fetchone():
+                # a re-enrol's snapshot: a comment imported from Linear came from there; never send it back
+                came_in = conn.execute(
+                    "SELECT d.kind, d.key, d.generation FROM kanban_capture_dirty d JOIN linear_in_comments i "
+                    "ON d.kind = 'comment' AND d.key = CAST(i.local_id AS TEXT) WHERE i.external = 1").fetchall()
+                cap.ack_in_txn(conn, came_in, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
         return enr
 
 
