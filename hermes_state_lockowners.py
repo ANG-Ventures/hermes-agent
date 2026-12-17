@@ -137,6 +137,11 @@ def state_db_write_lock_holders(db_path) -> List[str]:
 # _HOLD_RECORD_MIN_S ("holding"), and the end of any hold that long is written with its duration
 # ("released"). One small JSON file per pid under ``<state.db>.lockholders/``, latest hold only.
 _HOLD_RECORD_MIN_S = 2.0
+# A hold still open after this long gets one stack sample of the holding thread (t_bd57a584: long holds
+# are mostly off-CPU, 13-15 s held on 0.04 s CPU, so the stack is what names the next stall). The watchdog
+# keeps it in memory; it reaches the ledger only in the "released" record, written after commit/rollback.
+_STACK_SAMPLE_MIN_S = 5.0
+_STACK_MAX_FRAMES = 40
 _LEDGER_SUFFIX = ".lockholders"
 _LEDGER_MAX_AGE_S = 86400.0
 _TIMEOUT_MEMORY_S = 600.0
@@ -289,7 +294,36 @@ def _select_due_holds() -> Optional[List[dict]]:
         due = [h for h in _active_holds.values() if not h["marked"] and now - h["t0"] >= _HOLD_RECORD_MIN_S]
         for hold in due:
             hold["marked"] = True
+        to_sample = [h for h in _active_holds.values()
+                     if "stack" not in h and now - h["t0"] >= _STACK_SAMPLE_MIN_S]
+        for hold in to_sample:
+            hold["stack"] = None  # claimed: one sample per hold
+    for hold in to_sample:
+        _sample_stack(hold)
     return due
+
+
+def _sample_stack(hold: dict) -> None:
+    """Store where the holding thread is now as ``file:line function`` (innermost last). Reads only code
+    objects and line numbers: no linecache, no loader, no source file is touched. Never raises."""
+    frame = None
+    try:
+        frame = sys._current_frames().get(hold.get("tid"))
+        frames = []
+        while frame is not None and len(frames) < _STACK_MAX_FRAMES:
+            code = frame.f_code
+            frames.append(f"{_short_path(code.co_filename)}:{frame.f_lineno} {code.co_name}")
+            frame = frame.f_back
+        if frames:
+            hold["stack"], hold["stack_at_s"] = frames[::-1], round(time.monotonic() - hold["t0"], 1)
+    except Exception:
+        _safe_debug("state.db lock-holder stack sample failed", exc_info=True)
+    finally:
+        del frame
+
+
+def _short_path(filename: str) -> str:
+    return "/".join(filename.replace("\\", "/").rsplit("/", 2)[-2:])
 
 
 def _publish_holding(hold: dict) -> None:
@@ -433,6 +467,8 @@ def _hold_ended(token: Optional[int]) -> None:
         fields = _phase_fields(hold, now)
         if hold.get("commit_t0") is None:  # rolled back / raised before commit(): all of it was callback
             fields.update(callback_s=round(held, 1), callback_cpu_s=_callback_cpu(hold))
+        if hold.get("stack"):  # sampled while held; published only now, with the transaction closed
+            fields.update(stack=hold["stack"], stack_at_s=hold.get("stack_at_s"))
         with _publish_lock:
             _write_record(hold, state="released", held_s=round(held, 1), released_at=time.time(), **fields)
             _append_history(hold, dict(fields, state="released", held_s=round(held, 1),
