@@ -389,10 +389,6 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
         return dict(row, outcome="skipped", why=skip)
     try:
         p = plan(Path(c.path))
-        if dry_run:
-            # The apply's size checks (raw cap, compressed attachment cap) run in capture(); without them the dry
-            # run said would-reclaim for 5 cards / 19.7 GB the apply then held (t_00064579).
-            _tarball(p)
     except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
         why = str(exc).removeprefix("survivor_unavailable: ")
         if not dry_run:
@@ -401,6 +397,12 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
     row.update(bytes=p.total_bytes, files=len(p.files), capture_bytes=p.capture_bytes,
                repositories_with_diff=sorted(p.diffs))
     if dry_run:
+        try:
+            # The apply's size checks (raw cap, compressed attachment cap) run in capture(); without them the dry
+            # run said would-reclaim for 5 cards / 19.7 GB the apply then held (t_00064579).
+            _tarball(p)
+        except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
+            return dict(row, outcome="held", why=str(exc).removeprefix("survivor_unavailable: "))
         return dict(row, outcome="would-reclaim")
     try:
         reclaimed = capture(conn, c.task_id, p)
@@ -473,8 +475,8 @@ def run(args) -> int:
         if args.as_json:
             print(json.dumps(r, sort_keys=True))
         else:
-            extra = (f"bytes={r['bytes']} files={r['files']} capture_bytes={r['capture_bytes']}"
-                     if "bytes" in r else f"why={r.get('why')}")
+            extra = " ".join(([f"bytes={r['bytes']} files={r['files']} capture_bytes={r['capture_bytes']}"]
+                              if "bytes" in r else []) + ([f"why={r['why']}"] if r.get("why") else []))
             print(f"{r['outcome']:14s} {r['card']} {extra} reason={r['reason'][:70]!r}")
     if args.as_json:
         print(json.dumps({"total": totals, "applied": apply}, sort_keys=True))
