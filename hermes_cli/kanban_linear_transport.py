@@ -156,7 +156,7 @@ class CachedToken:
             path = self.path()
             if path.stat().st_mode & 0o077:
                 return None   # readable by others: not trusted, replaced by the next mint
-            rec = json.loads(path.read_text(encoding="utf-8"))
+            rec = json.loads(path.read_text(encoding="utf-8-sig"))
             if (rec.get("client") == self.key and isinstance(rec.get("token"), str) and rec["token"]
                     and float(rec["expires_at"]) - TOKEN_EARLY > self.now()):
                 return rec["token"]
