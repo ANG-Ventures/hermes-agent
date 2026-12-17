@@ -159,7 +159,6 @@ def _load_model_provider(copied: Path, manifest):
         provider_seam._restore(generation)
         providers._SOURCES.clear()
         providers._SOURCES.update(before_sources)
-        providers._PROVIDER_LIST_CACHE = None
         sys.modules.pop(module_name, None)
         if prior_module is not None:
             sys.modules[module_name] = prior_module

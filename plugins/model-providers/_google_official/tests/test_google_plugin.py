@@ -45,7 +45,6 @@ def test_discovery_registers_gemini_and_google_ai_ultra(tmp_path, monkeypatch):
             monkeypatch.delitem(sys.modules, mod_name)
     monkeypatch.setattr(providers, "_REGISTRY", {})
     monkeypatch.setattr(providers, "_ALIASES", {})
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
     monkeypatch.setattr(providers, "_discovered", False)
     providers._discover_providers()
 

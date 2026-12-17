@@ -62,7 +62,6 @@ _ALIASES: dict[str, str] = GuardedDict(__name__, "_ALIASES", {})
 # ``$HERMES_HOME`` plugin dir) / "runtime" (entry point, legacy module, direct call).
 _SOURCES: dict[str, str] = {}
 _current_source: str | None = None
-_PROVIDER_LIST_CACHE: list[ProviderProfile] | None = None
 _discovered = False
 # True while _discover_providers() / a home-layer scan is importing plugin modules. A plugin
 # imported by that pass can read provider-derived state (CANONICAL_PROVIDERS, _PROVIDER_PREFIXES,
@@ -191,7 +190,6 @@ _PROFILES_BY_MODULE: dict[str, list[ProviderProfile]] = {}
 
 
 def _register(profile: ProviderProfile) -> None:
-    global _PROVIDER_LIST_CACHE
     layer = _REGISTRATION_TARGET.get()
     if layer is not None:
         layer.registry[profile.name] = profile
@@ -202,7 +200,6 @@ def _register(profile: ProviderProfile) -> None:
         _SOURCES[profile.name] = _current_source or "runtime"
         for alias in profile.aliases:
             _ALIASES[alias] = profile.name
-        _PROVIDER_LIST_CACHE = None
     if _discovered and not _discovering:  # post-discovery registration: mirror it immediately
         _sync_auth_registry()
 
@@ -288,8 +285,9 @@ def list_providers() -> list[ProviderProfile]:
     # Fork (registry-pins v0.2): the process-wide list is memoised PER GENERATION on the
     # seam snapshot, not in a module global — ``provider_seam.publish()`` swaps in a new
     # generation whose memo starts empty, so a publisher can never serve a stale list and
-    # no seam lock is taken on the read path. (``_PROVIDER_LIST_CACHE`` is kept only as the
-    # legacy reset knob callers/tests clear; it is not consulted here.)
+    # no seam lock is taken on the read path. There is deliberately no module-level list
+    # cache: a facade is additive-only (no clear()), and a plain global rebound on
+    # invalidation is what the pin-reader-contract forbids (RC-E2: absent is correct).
     g = provider_seam.snapshot()
     cache = g.providers_list
     if cache is None:

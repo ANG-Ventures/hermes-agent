@@ -64,7 +64,6 @@ def plugin_profiles():
                                                 base_url="https://example.invalid/v1"))
     yield seen
     provider_seam._restore(generation)
-    providers._PROVIDER_LIST_CACHE = None
 
 
 def test_pool_refresh_dispatches_to_profile_hook(plugin_profiles, monkeypatch):

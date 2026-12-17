@@ -69,7 +69,6 @@ def registered(monkeypatch):
     _providers._discover_providers()
     monkeypatch.setattr(_providers, "_REGISTRY", dict(_providers._REGISTRY))
     monkeypatch.setattr(_providers, "_ALIASES", dict(_providers._ALIASES))
-    monkeypatch.setattr(_providers, "_PROVIDER_LIST_CACHE", None)
     monkeypatch.setattr(_auth, "PROVIDER_REGISTRY", dict(_auth.PROVIDER_REGISTRY))
     scope_token = _secret_scope.set_secret_scope({_PROBE_ENV_VAR: _PROBE_KEY})
 
