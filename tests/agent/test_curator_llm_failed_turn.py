@@ -68,14 +68,15 @@ def _exhausted_result():
     return res
 
 
-@pytest.mark.parametrize("make_result, error", [
-    (_exhausted_result, "server_error: HTTP 503: relay unavailable"),
+@pytest.mark.parametrize("make_result, error, summary", [
+    (_exhausted_result, "server_error: HTTP 503: relay unavailable",
+     "error: API call failed (server_error): HTTP 503: relay unavailable"),
     # Reason already leads the error text: not prefixed twice.
     (lambda: {"final_response": "blocked", "completed": False, "failed": True,
               "error": "content_policy_blocked: flagged", "failure_reason": "content_policy_blocked"},
-     "content_policy_blocked: flagged"),
+     "content_policy_blocked: flagged", "error: API call failed (content_policy_blocked): flagged"),
 ])
-def test_failed_turn_is_recorded_as_error_in_meta_report_and_metric(curator, monkeypatch, make_result, error):
+def test_failed_turn_is_recorded_as_error_in_meta_report_and_metric(curator, monkeypatch, make_result, error, summary):
     res = make_result()
     calls = _stub(monkeypatch, res)
 
@@ -83,7 +84,7 @@ def test_failed_turn_is_recorded_as_error_in_meta_report_and_metric(curator, mon
 
     assert calls == [1], "no retry: exactly one run_conversation"
     assert meta["error"] == error
-    assert meta["summary"] == f"error: {meta['error']}"
+    assert meta["summary"] == summary
     assert meta["final"] == res["final_response"].strip()  # what came back is still kept for the report
 
     run_dir = curator._write_run_report(
@@ -125,3 +126,45 @@ def test_non_failed_results_stay_successful(curator, monkeypatch, result, summar
                         lambda **kw: recorded.update(kw))
     curator._record_run_metric("auto", False, {}, [], [], meta, None)
     assert recorded["outcome"] == "success"
+
+
+# hermes-home scripts/curator-health-guard.py pages when `hermes curator status` carries one of its
+# ERROR_TELLS; "api call failed" is the one the failed-turn summary emits on purpose.
+GUARD_TELL = "api call failed"
+
+
+def _status_text(curator, capsys, llm_summary):
+    from hermes_cli.curator import _print_curator_config
+
+    curator.save_state({**curator.load_state(), "last_run_summary": f"auto: no changes; llm: {llm_summary}"})
+    capsys.readouterr()
+    _print_curator_config(curator)
+    return capsys.readouterr().out
+
+
+def test_failed_turn_status_carries_the_health_guard_tell(curator, monkeypatch, capsys):
+    _stub(monkeypatch, _exhausted_result())
+    meta = curator._run_llm_review("p")
+    assert GUARD_TELL in _status_text(curator, capsys, meta["summary"]).lower()
+
+
+def test_successful_turn_status_has_no_health_guard_tell(curator, monkeypatch, capsys):
+    _stub(monkeypatch, {"final_response": "Merged 2 skills into an umbrella.", "completed": True})
+    meta = curator._run_llm_review("p")
+    assert GUARD_TELL not in _status_text(curator, capsys, meta["summary"]).lower()
+
+
+def test_long_multiline_diagnostic_is_bounded_in_summary_and_kept_in_error(curator, monkeypatch, capsys):
+    detail = ("HTTP 503: {\"error\": {\"message\": \"upstream\n\x1b[2J\x1b]0;pwned\x07\rdown\t" + "x" * 5000
+              + "\x00\x9b\"}}")
+    _stub(monkeypatch, {"final_response": "", "completed": False, "failed": True, "error": detail,
+                        "failure_reason": "server_error"})
+    meta = curator._run_llm_review("p")
+    assert meta["error"] == f"server_error: {detail}"  # full diagnostic kept for llm_error
+    summary = meta["summary"]
+    assert summary.startswith("error: API call failed (server_error): HTTP 503:")
+    assert len(summary) <= 240 and summary.endswith("…")
+    assert summary.isprintable() and "\x1b" not in summary and "pwned" not in summary
+    out = _status_text(curator, capsys, summary)
+    assert len([ln for ln in out.splitlines() if "API call failed" in ln]) == 1
+    assert GUARD_TELL in out.lower()
