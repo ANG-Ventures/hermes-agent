@@ -60,6 +60,8 @@ NO_FORCED_TOOLS = [
     "claude-fable-5-1",
     "claude-fable-5-2",
     "claude-mythos-5-1",
+    "claude-mythos-5-2",
+    "anthropic/claude-mythos-5.2",
 ]
 
 # Models that still accept a forced tool call.  Opus 5 is the control: the

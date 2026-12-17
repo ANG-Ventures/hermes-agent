@@ -154,9 +154,9 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS = (
 # lists: every release so far has taken the restrictions as a pair, and a
 # split invites adding an id to one list and forgetting the other.
 #
-#   claude-fable / claude-mythos  — 5 and 5.1 alike are thinking-mandatory;
-#                                   only 5.1 forbids forced tools (see the
-#                                   forced-tool set below).
+#   claude-fable / claude-mythos  — 5, 5.1 and 5.2 alike are thinking-mandatory;
+#                                   5.1 and 5.2 forbid forced tools, 5 does
+#                                   not (see the forced-tool set below).
 #   claude-opus-5-5               — Opus 5 is NOT affected; the trailing "-5"
 #                                   is load-bearing and must not be matched by
 #                                   a "claude-opus-5" prefix.
@@ -170,6 +170,7 @@ _OPUS_5_5_FAMILY_SUBSTRINGS = (
     "claude-opus-5-5", "claude-opus-5.5",
     "claude-fable-5-2", "claude-fable-5.2",
     "claude-fable-5-1", "claude-fable-5.1",
+    "claude-mythos-5-2", "claude-mythos-5.2",
     "claude-mythos-5-1", "claude-mythos-5.1",
 )
 

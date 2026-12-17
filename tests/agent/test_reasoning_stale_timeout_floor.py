@@ -58,6 +58,15 @@ def test_floor_matching_is_vendor_prefix_and_variant_suffix_transparent():
     assert floor("openai/gpt-4o") is None
 
 
+def test_mythos_gets_the_fable_floor():
+    """Mythos and Fable are the same model class; a Mythos id must not fall back to the
+    chat-model stale detector while its Fable sibling waits 600 s (t_8f25d0c5)."""
+    from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor as floor
+
+    for slug in ("claude-mythos-5-2", "claude-mythos-5.2", "anthropic/claude-mythos-5.2", "claude-mythos-5-1"):
+        assert floor(slug) == floor("claude-fable-5-2") == 600.0, slug
+
+
 def test_minimax_m2_reasoning_models_get_floor_but_non_reasoning_minimax_does_not():
     """MiniMax M2.x thinks >180s before first content (#62353); VL/chat variants don't."""
     from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor as floor
