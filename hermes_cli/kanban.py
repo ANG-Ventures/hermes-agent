@@ -531,7 +531,10 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     want_json, buf = getattr(args, "json", False), io.StringIO()
     with contextlib.redirect_stdout(buf) if want_json else contextlib.nullcontext():
         rc = int(handler(args) or 0)
-    receipt = after_verb(marks)
+    targets = [getattr(args, n, None) for n in ("task_id", "parent_id", "child_id")]
+    for n in ("task_ids", "ids"):
+        targets += list(getattr(args, n, None) or ())
+    receipt = after_verb(marks, [t for t in targets if isinstance(t, str)])   # the verb's own cards flush first
     text = buf.getvalue()
     if want_json and receipt:
         try:
@@ -544,7 +547,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
             receipt = None
     sys.stdout.write(text)
     if receipt:
-        print(f"linear: {receipt['status']} ({receipt['reason']})", file=sys.stderr if want_json else sys.stdout)
+        left = f"; {receipt['left']} card(s) left for linear-sync" if receipt.get("left") else ""
+        print(f"linear: {receipt['status']} ({receipt['reason']}{left})", file=sys.stderr if want_json else sys.stdout)
     return rc
 
 

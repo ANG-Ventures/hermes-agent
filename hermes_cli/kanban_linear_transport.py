@@ -8,9 +8,10 @@ replay recorded GraphQL replies and never touch the network.
   ONLY in the child issue's metadata record with its exact kind (one of ``eg.LINK_KINDS``): no native relation, so
   links do not show in Linear's UI in this slice.
 * **One metadata record per issue** (attachment url ``<URL_ROOT><namespace>/<card id>``): the card id and the exact
-  source of every allowlisted field sent. Status and priority read back from the LIVE issue; fields egress keeps in
-  (assignee, comment author/time, the ``origin:`` header) are never sent and :meth:`read` takes them from the local
-  row, so ``kanban_linear_out._matches`` compares like with like.
+  source of every allowlisted card field sent; per comment only the hash of the sent body and its id (W6 F4; a
+  record written before W6 keeps comment bodies and still reads). Status and priority read back from the LIVE
+  issue; fields egress keeps in (assignee, comment author/time, the ``origin:`` header) are never sent and
+  :meth:`read` takes them from the local row, so ``kanban_linear_out._matches`` compares like with like.
 * **Egress (T2).** Every outbound text and link kind passes :mod:`kanban_mirror_egress` BEFORE any request; a refusal
   raises :class:`TransportRefused`, kept in ``last_refusal`` as the card's pending reason.
 * **Ids (T3).** Ids are the caller's remote id re-stamped as v4 (#1016). A create is create-only: "already exists" is
@@ -23,6 +24,8 @@ replay recorded GraphQL replies and never touch the network.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import sqlite3
 import time
@@ -127,8 +130,77 @@ def build(enrollment: dict, *, post: Callable = lc.http_post,
         cid, secret = (get_secret_str(k) for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
         if not (cid and secret):
             raise TransportRefused("credentials_missing")
-        token_source = lambda: lc.mint_token(kms.LINEAR_TOKEN_URL, cid, secret)  # noqa: E731
+        token_source = CachedToken(cid, secret, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
     return Unbound(enrollment, token_source, post)
+
+
+TOKEN_EARLY = 300.0   # a cached token is used until this many seconds before it expires
+
+
+class CachedToken:
+    """The client-credentials token, minted once per expiry, not once per verb (W6 F3). Kept in the board owner's
+    home (``kanban_home()/cache/linear-token/<sha256 of client id + NUL + client secret>.json``, file mode 0600,
+    written whole by rename; the secret itself is never written, and a caller holding another secret for the same id
+    misses the cache and mints, so a wrong secret fails authentication on its own) and reused until
+    :data:`TOKEN_EARLY` seconds before its expiry. A mint without an expiry is not kept.
+    :meth:`invalidate` drops it after an auth failure. The token is never logged or printed."""
+
+    def __init__(self, client_id: str, client_secret: str, mint: Callable[[], tuple],
+                 now: Callable[[], float] = time.time) -> None:
+        self.key = hashlib.sha256(f"{client_id}\0{client_secret}".encode("utf-8")).hexdigest()
+        self.mint, self.now = mint, now
+
+    def path(self):
+        from hermes_cli.kanban_db import kanban_home
+        return kanban_home() / "cache" / "linear-token" / f"{self.key[:32]}.json"
+
+    def _cached(self) -> Optional[str]:
+        try:
+            path = self.path()
+            if path.stat().st_mode & 0o077:
+                return None   # readable by others: not trusted, replaced by the next mint
+            rec = json.loads(path.read_text(encoding="utf-8-sig"))
+            if (rec.get("key") == self.key and isinstance(rec.get("token"), str) and rec["token"]
+                    and float(rec["expires_at"]) - TOKEN_EARLY > self.now()):
+                return rec["token"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return None
+
+    def __call__(self) -> str:
+        token = self._cached()
+        if token is not None:
+            return token
+        token, expires_in = self.mint()
+        if expires_in:
+            try:
+                self._write({"key": self.key, "token": token, "expires_at": self.now() + float(expires_in)})
+            except OSError:
+                pass   # not cached: the next verb mints again
+        return token
+
+    def _write(self, rec: dict) -> None:
+        import os
+        path = self.path()
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def invalidate(self, token: Optional[str]) -> None:
+        """Drop the cached token when it is ``token`` (the one Linear refused); a newer one another process wrote
+        stays."""
+        if token is not None and self._cached() == token:
+            try:
+                self.path().unlink()
+            except OSError:
+                pass
 
 
 def out_priority(local: Any) -> int:
@@ -137,6 +209,12 @@ def out_priority(local: Any) -> int:
 
 def _same(linear_text: Optional[str], stored: Optional[str]) -> bool:
     return stored is not None and lo.normalize(linear_text) == lo.normalize(stored)
+
+
+def comment_hash(text: Optional[str]) -> str:
+    """sha256 of the normalized comment body, base64url without padding (43 chars: a record holds every comment)."""
+    digest = hashlib.sha256(lo.normalize(text).encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 class LinearTransport:
@@ -173,6 +251,9 @@ class LinearTransport:
             if 300 <= r.status < 400:
                 raise LinearError(f"{op}: redirect refused")
             if r.auth_failed:
+                drop = getattr(self.token_source, "invalidate", None)
+                if drop is not None:
+                    drop(self.token)   # a cached token Linear refused is never used again
                 self.token = None
                 raise LinearError(f"{op}: auth failed")
             if r.limited:
@@ -260,12 +341,34 @@ class LinearTransport:
         return issue
 
     # --- kanban_linear_out.Transport -------------------------------------------------------------------------
-    def send(self, rev: lo.Revision) -> None:
-        self._expect[(rev.kind, rev.remote_id)] = rev.payload
+    def refusal(self, rev: lo.Revision, *, texts: bool = True) -> str:
+        """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
+        the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
+        send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
         self.last_refusal = ""
         try:
             if rev.payload.get("deleted") and rev.kind != "link":
                 raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
+            st = rev.payload.get("state") or {}
+            if rev.kind == "card":
+                if texts:
+                    _project("title", st.get("title"))
+                    _project("body", st.get("body"))
+                if st.get("status") not in eg.STATUSES:
+                    raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+            elif rev.kind == "comment":
+                _project("comment", st.get("body"))
+            elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
+                raise TransportRefused("egress:link_kind_unapproved")
+        except TransportRefused as exc:
+            self.last_refusal = f"{rev.kind} {rev.key}: {exc.code}"
+        return self.last_refusal
+
+    def send(self, rev: lo.Revision) -> None:
+        if self.refusal(rev):
+            raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
+        self._expect[(rev.kind, rev.remote_id)] = rev.payload
+        try:
             {"card": self._send_card, "comment": self._send_comment, "link": self._send_link}[rev.kind](rev)
         except TransportRefused as exc:
             self.last_refusal = f"{rev.kind} {rev.key}: {exc.code}"
@@ -314,7 +417,8 @@ class LinearTransport:
         # "already exists" = an earlier create landed; comments are append-only, never edited from here
         self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
-        meta.setdefault("comments", {})[rev.key] = {"body": body}
+        # W6 F4: the hash of the sent body and the comment's id, never the body (a record holds every comment)
+        meta.setdefault("comments", {})[rev.key] = {"h": comment_hash(body), "id": linear_id(rev.remote_id)}
         self._put_meta(issue["id"], st["task_id"], meta)
 
     def _send_link(self, rev: lo.Revision) -> None:
@@ -374,7 +478,12 @@ class LinearTransport:
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
-            state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
+            if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
+                same = got["h"] == comment_hash(node.get("body")) and got.get("id") == node.get("id")
+                # ... and the sent body must be the CURRENT local body's projection, or the local value never went
+                state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
+            else:            # a record written before W6 keeps the body itself
+                state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
             return {"kind": "comment", "key": key, "state": state}
         card = meta.get("card") or {}
         live_state = (issue.get("state") or {}).get("name")  # status and priority as Linear holds them now
@@ -385,6 +494,14 @@ class LinearTransport:
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
+
+    @staticmethod
+    def _local_hash(local: dict) -> Optional[str]:
+        """The hash of the local comment body as it would be sent; None when it no longer projects."""
+        try:
+            return comment_hash(_project("comment", local.get("body")))
+        except TransportRefused:
+            return None
 
     @staticmethod
     def _body(issue: dict, card: dict, local_body: Optional[str]) -> str:

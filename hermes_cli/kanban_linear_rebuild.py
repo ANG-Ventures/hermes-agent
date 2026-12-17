@@ -16,8 +16,10 @@ tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a 
 deleted. Open conflicts are read from ``kanban_linear_out``'s conflict table after the poll (so conflicts it finds
 count), only when its OUT tables belong to this enrollment; those tables are renamed to
 ``kanban_linear_out_unenrolled_<enrollment id>_*`` in the same transaction, all but ``kanban_linear_out_sent`` (the
-key -> remote id map), which stays live: a re-enrol of the same file starts a fresh snapshot that reads each card's
-existing Linear issue back and sends only what differs.
+key -> remote id map) and ``kanban_linear_out_text`` (the text pair confirmed on both sides, and our last sent pair),
+which stay live: a re-enrol of the same file (``enroll`` refuses any other board) starts a fresh snapshot that reads
+each card's existing Linear issue back and sends only what differs, a card whose text is still the confirmed pair
+confirms without its text being judged again, and Linear text edited while unenrolled reads as a person's edit.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ from hermes_cli import kanban_db_capture as cap
 
 LOCK_SUFFIX = ".linear-sync.lock"
 _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
+_KEPT_OUT = ("kanban_linear_out_sent", "kanban_linear_out_text")   # live across unenrol (see the module doc)
 
 
 class SyncError(RuntimeError):
@@ -123,8 +126,9 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
                 archived.append(new)
             # outbound state belongs to this enrollment, except the key -> remote id map: a card keeps its Linear
-            # issue (and a comment or link its remote object) across unenrol and a re-enrol of this same file
-            for table in (t for t in out_tables if t != "kanban_linear_out_sent"):
+            # issue (and a comment or link its remote object) across unenrol and a re-enrol of this same file; and
+            # the text baseline: the pair both sides held stays the pair a re-enrol compares against (W6 r1)
+            for table in (t for t in out_tables if t not in _KEPT_OUT):
                 new = f"kanban_linear_out_unenrolled_{meta.enrollment_id}_{table[len('kanban_linear_out_'):]}"
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
                 archived.append(new)

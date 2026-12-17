@@ -206,12 +206,14 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     assert polls == [1, 2] and cap.enrollment(conn) is None
     from hermes_cli.kanban_linear_out import OUT_TABLES
     # the OUT tables go with their enrollment, except the remote id map (t_87c7b92b: a card keeps its Linear issue)
-    out = [t for t in OUT_TABLES if t in before and t != "kanban_linear_out_sent"]
+    # and the text baseline (t_59f7239f Prism 8c70cabd6708: a re-enrol compares against the pair both sides held)
+    kept = ("kanban_linear_out_sent", "kanban_linear_out_text")
+    out = [t for t in OUT_TABLES if t in before and t not in kept]
     assert out and len(archived) == 3 + len(out)
     for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained", *out), archived):
         assert after[new] == before[table] and table not in after         # nothing deleted: archived as is
-    if "kanban_linear_out_sent" in before:
-        assert after["kanban_linear_out_sent"] == before["kanban_linear_out_sent"]   # kept live, unchanged
+    for table in (t for t in kept if t in before):
+        assert after[table] == before[table]                               # kept live, unchanged
     mine = ("<schema>", "kanban_capture", "kanban_linear_out")
     assert {k: v for k, v in after.items() if not k.startswith(mine)} == \
         {k: v for k, v in before.items() if not k.startswith(mine)}
