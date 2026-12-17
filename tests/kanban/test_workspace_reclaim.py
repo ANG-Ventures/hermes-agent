@@ -82,6 +82,24 @@ def test_dry_run_writes_nothing(board):
     assert ws.is_dir() and not kb.list_attachments(board, tid)
 
 
+@pytest.mark.parametrize("cap", ["raw", "compressed"])
+def test_dry_run_holds_what_the_apply_would_hold_on_size(board, monkeypatch, cap):
+    """t_00064579: the dry run said would-reclaim for trees whose capture is over the attachment limit."""
+    tid, ws = held_done_card(board)
+    if cap == "raw":
+        monkeypatch.setattr(kr, "_RAW_CAP", 1)
+    else:
+        monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 1)
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
+    assert [r["outcome"] for r in dry] == ["held"] and "attachment limit" in dry[0]["why"], dry
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?", (tid,)).fetchone()[0]
+    applied = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], applied
+    assert ws.is_dir()
+    assert board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?",
+                         (tid,)).fetchone()[0] != held, "only the apply records the hold"
+
+
 def test_card_in_review_is_not_touched(board):
     tid, ws = held_done_card(board)
     board.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))

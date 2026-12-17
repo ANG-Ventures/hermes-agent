@@ -389,6 +389,10 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
         return dict(row, outcome="skipped", why=skip)
     try:
         p = plan(Path(c.path))
+        if dry_run:
+            # The apply's size checks (raw cap, compressed attachment cap) run in capture(); without them the dry
+            # run said would-reclaim for 5 cards / 19.7 GB the apply then held (t_00064579).
+            _tarball(p)
     except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
         why = str(exc).removeprefix("survivor_unavailable: ")
         if not dry_run:
