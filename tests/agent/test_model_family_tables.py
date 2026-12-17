@@ -32,6 +32,17 @@ TABLES = {
     "forced tool_choice accepted (anthropic_adapter._NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS)": _accepts_forced_tool_choice,
 }
 
+#: Tables whose answer differs by release on purpose (Fable 5 accepts a forced tool, Fable 5.2
+#: refuses it). For these only spellings of one release must agree, never two releases.
+PER_RELEASE = {
+    "forced tool_choice accepted (anthropic_adapter._NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS)",
+}
+
+
+def _release(model_id: str) -> str:
+    """``claude-mythos-5.2`` -> ``claude-mythos-5-2``: one key per release, however it is spelled."""
+    return model_id.replace(".", "-")
+
 
 def _family(model_id: str) -> str:
     """``claude-mythos-5-2`` -> ``mythos``. Registry rows do not all carry ``family``."""
@@ -39,7 +50,9 @@ def _family(model_id: str) -> str:
 
 
 def disagreements(rows: dict[str, str]) -> list[str]:
-    """One line per (table, family) whose serving ids get different verdicts."""
+    """One line per (table, family) whose serving ids get different verdicts.
+
+    A ``PER_RELEASE`` table is compared only across spellings of one release."""
     families: dict[str, list[str]] = defaultdict(list)
     for model_id, status in sorted(rows.items()):
         if model_id.startswith("claude-") and status in SERVING:
@@ -47,9 +60,13 @@ def disagreements(rows: dict[str, str]) -> list[str]:
     out = []
     for table, verdict in TABLES.items():
         for family, ids in sorted(families.items()):
-            answers = {model_id: verdict(model_id) for model_id in ids}
-            if len(set(answers.values())) > 1:
-                out.append(f"{table}: family {family} disagrees {answers}")
+            groups: dict[str, list[str]] = defaultdict(list)
+            for model_id in ids:
+                groups[_release(model_id) if table in PER_RELEASE else family].append(model_id)
+            for group, members in sorted(groups.items()):
+                answers = {model_id: verdict(model_id) for model_id in members}
+                if len(set(answers.values())) > 1:
+                    out.append(f"{table}: {group} disagrees {answers}")
     return out
 
 
@@ -71,8 +88,20 @@ def test_a_new_row_missing_from_a_table_is_caught(table: str, monkeypatch) -> No
     """The check itself: a table that names only the older id of a family is reported,
     and a retired sibling is not compared."""
     monkeypatch.setitem(TABLES, table, lambda m: m == "claude-zeta-1")
-    assert len(disagreements({"claude-zeta-1": "retiring", "claude-zeta-2": "active"})) == 1
+    if table in PER_RELEASE:
+        # Per-release table: two spellings of one release must agree; two releases may differ.
+        assert disagreements({"claude-zeta-1": "retiring", "claude-zeta-2": "active"}) == []
+        monkeypatch.setitem(TABLES, table, lambda m: m == "claude-zeta-1-1")
+        assert len(disagreements({"claude-zeta-1-1": "retiring", "claude-zeta-1.1": "active"})) == 1
+    else:
+        assert len(disagreements({"claude-zeta-1": "retiring", "claude-zeta-2": "active"})) == 1
     assert disagreements({"claude-zeta-1": "retired", "claude-zeta-2": "active"}) == []
+
+
+def test_forced_tool_support_may_differ_across_releases() -> None:
+    """Fable 5 accepts a forced tool and Fable 5.2 refuses it, by design (Prism c67be956dd6a)."""
+    assert _accepts_forced_tool_choice("claude-fable-5") != _accepts_forced_tool_choice("claude-fable-5-2")
+    assert disagreements({"claude-fable-5": "retiring", "claude-fable-5-2": "active"}) == []
 
 
 if __name__ == "__main__":
