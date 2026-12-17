@@ -1020,6 +1020,23 @@ def no_endpoint_probes():
 
 
 @pytest.fixture
+def no_model_catalog_fetch():
+    """Model-catalog HTTP fetches (``hermes_cli.models._urlopen_model_catalog_request``: /v1/models listing, the
+    Ollama ``/api/tags`` probe) fail at once as unreachable. Use it where a provider's base_url is a lane-door port
+    (localhost:1234, :11434) and the test does not exercise the fetch."""
+    import urllib.error
+
+    from hermes_cli import models as _models
+
+    def _unreachable(req, **_kw):
+        raise urllib.error.URLError("model catalog fetch stubbed by the no_model_catalog_fetch fixture")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_models, "_urlopen_model_catalog_request", _unreachable)
+        yield
+
+
+@pytest.fixture
 def no_relay_health_probe():
     """Kanban dispatch's relay ``/health`` probe (hermes_cli/kanban_provider_health.py ``_fetch``) reads as
     unreachable: its default pool URLs are the lane doors (127.0.0.1:18810, :18811)."""

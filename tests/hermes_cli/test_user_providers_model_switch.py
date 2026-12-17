@@ -69,6 +69,7 @@ def test_list_authenticated_providers_includes_full_models_list_from_user_provid
     assert "qwen3.5:cloud" in user_prov["models"]
 
 
+@pytest.mark.usefixtures("no_model_catalog_fetch")  # localhost:11434 Ollama /api/tags probe: a lane door
 def test_list_authenticated_providers_enumerates_dict_format_models(monkeypatch):
     """providers: dict entries with ``models:`` as a dict keyed by model id
     (canonical Hermes write format) should surface every key in the picker.

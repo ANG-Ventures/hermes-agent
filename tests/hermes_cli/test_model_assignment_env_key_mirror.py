@@ -16,6 +16,9 @@ import pytest
 import hermes_yaml as yaml
 import hermes_cli.web_server_config as _web_server_config
 
+# The providers' base_url is localhost:1234, a lane-door port on pool hosts: the /v1/models fetch is not under test.
+pytestmark = pytest.mark.usefixtures("no_model_catalog_fetch")
+
 
 @pytest.fixture()
 def _hermes_home(tmp_path, monkeypatch):

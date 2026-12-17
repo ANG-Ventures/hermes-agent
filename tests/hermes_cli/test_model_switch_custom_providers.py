@@ -2020,6 +2020,7 @@ def test_excluded_providers_hides_moa_row_from_picker(monkeypatch):
     )
 
 
+@pytest.mark.usefixtures("no_model_catalog_fetch")  # localhost:11434 Ollama /api/tags probe: a lane door
 def test_custom_provider_context_length_models_dict_still_probes(monkeypatch):
     """Dict-shaped ``models:`` from ``_save_custom_provider`` is metadata.
 
