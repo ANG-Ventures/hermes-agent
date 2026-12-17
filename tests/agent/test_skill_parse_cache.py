@@ -122,3 +122,27 @@ def test_cache_failure_falls_back_to_direct_parse(home, monkeypatch):
     monkeypatch.setattr(pb, "file_signature", broken)
     assert _build(h) == expected
     assert not getattr(pb, "_SKILL_PARSE_CACHE", None), "a failed signature must not store an entry"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="symlink + '..' resolution is POSIX")
+def test_symlink_dotdot_home_does_not_alias_another_profile(tmp_path, monkeypatch):
+    # /base/link -> /store/subdir, so /base/link/../p resolves to /store/p while abspath() spells it /base/p.
+    base, store = tmp_path / "base", tmp_path / "store"
+    (store / "subdir").mkdir(parents=True)
+    base.mkdir()
+    (base / "link").symlink_to(store / "subdir")
+    _skill(base / "p" / "skills", "ops/demo", "demo", "Base profile text")
+    _skill(store / "p" / "skills", "ops/demo", "demo", "Store profile text")
+    aliased = base / "link" / ".." / "p" / "skills"
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "unused-home"))
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _drop_parse_cache()
+    try:
+        out_base = pb.build_skills_system_prompt(skills_dir_override=base / "p" / "skills")
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)  # LRU miss, parse cache kept
+        out_alias = pb.build_skills_system_prompt(skills_dir_override=aliased)
+        assert "Base profile text" in out_base
+        assert "Store profile text" in out_alias and "Base profile text" not in out_alias
+    finally:
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+        _drop_parse_cache()

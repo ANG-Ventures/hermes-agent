@@ -1375,7 +1375,12 @@ def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
     """(frontmatter, description) of *skill_file*, reused while its stat signature is unchanged.
     Callers must treat the returned frontmatter as read-only (it is shared across builds)."""
     sig = None
-    key = os.path.abspath(skill_file)
+    # Absolute but NOT normalised: abspath() would collapse "link/.." lexically while the kernel follows the
+    # symlink first, so the key could name another profile's file. The same string is stat'ed and read.
+    key = os.fspath(skill_file)
+    if not os.path.isabs(key):
+        key = os.path.join(os.getcwd(), key)
+    skill_file = Path(key)
     try:
         sig = file_signature(os.stat(key))
         with _SKILL_PARSE_CACHE_LOCK:
