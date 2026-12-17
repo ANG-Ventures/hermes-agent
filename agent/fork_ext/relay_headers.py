@@ -337,6 +337,21 @@ def fetch_relay_stage(base_url, key, *, timeout: float = RELAY_STAGE_TIMEOUT_S,
         return None
 
 
+def on_pool_capability_relay(agent) -> bool:
+    """True when the request goes to one of the error-class-v2 pool relays, pooled or pinned.
+
+    t_b1dc9d01: a pinned face (claude-alx-N, claude-dtlx-N) dials the SAME relay origin as its
+    pooled face (t_f2d7a918), so it gets the same contract. By name it never did: 12-16 14:41
+    claude-alx-26 got a 5h 429 with no x-relay-quota-window, the banner said "account rate
+    limit" and the harness slept 600 s of a 4698 s Retry-After. A direct seat proxy
+    (claude-apx-N, its own box) has its own origin and stays out."""
+    provider = (getattr(agent, "provider", "") or "").strip().lower()
+    if provider in _POOL_CAPABILITY_PROVIDERS:
+        return True
+    origin = _active_origin(agent)
+    return bool(origin) and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS)
+
+
 def _pool_capability_headers(agent) -> dict:
     """Per-request capability negotiation for the claude pool relays.
 
@@ -344,12 +359,12 @@ def _pool_capability_headers(agent) -> dict:
     ``error_class_v2=true`` that THIS client handles the v2 error contract:
     ``x-relay-error-class`` / ``relay_error_class`` and a connect failure sent
     as ``503 + conn`` (retried in place, never an immediate fallback). A relay
-    without the flag, and every other client, keeps today's bytes. Pool-scoped:
-    never sent to a direct pin (claude-bpx-N / claude-apx-N) or any third
-    party; the relay reads it as routing-only and never forwards it upstream.
+    without the flag, and every other client, keeps today's bytes. Pool-scoped
+    (:func:`on_pool_capability_relay`): never sent to a direct pin
+    (claude-bpx-N / claude-apx-N) or any third party; the relay reads it as
+    routing-only and never forwards it upstream.
     """
-    provider = (getattr(agent, "provider", "") or "").strip().lower()
-    if provider not in _POOL_CAPABILITY_PROVIDERS:
+    if not on_pool_capability_relay(agent):
         return {}
     return {POOL_ACCEPTS_HEADER: POOL_ACCEPTS_VALUE}
 

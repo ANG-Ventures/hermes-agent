@@ -3879,6 +3879,12 @@ def _note_pool_exhausted_model(agent) -> None:
     trig = _fbe.pending_trigger(agent)
     if not trig or trig[0] != "quota_model" or trig[1] not in _POOL_WIDE_QUOTA_SOURCES:
         return
+    from agent.relay_lanes import is_relay_pinned
+
+    if trig[1] != "relay_probe" and is_relay_pinned(getattr(agent, "provider", None)):
+        # A pinned call's answer speaks for its one seat (t_b1dc9d01: the relay classes a
+        # pinned seat's 5h 429 quota_model); the pool's other seats may still serve.
+        return
     model = str(getattr(agent, "model", "") or "").strip()
     if model:
         if not isinstance(getattr(agent, "_pool_exhausted_models", None), set):
