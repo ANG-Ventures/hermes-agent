@@ -26,6 +26,9 @@ from tests.agent.test_fallback_failover_cause import (
     test_turn_loop_15_45_sequence_renders_the_true_banner as _turn_loop,
     test_turn_loop_2112_sleep_posts_the_waiting_notice as _notice_loop,
 )
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 UTC = dt.timezone.utc
 

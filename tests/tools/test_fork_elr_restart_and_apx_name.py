@@ -20,6 +20,8 @@ from tools import delegate_tool as dt
 from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _make_parent, _patches
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _FACE = "http://127.0.0.1:18821/face/claude-elr/anthropic"
 _PIN = "http://127.0.0.1:18821/pin/sub-vps-6/anthropic"
 

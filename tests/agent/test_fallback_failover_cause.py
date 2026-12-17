@@ -27,6 +27,8 @@ from agent import fallback_policy as fp
 from agent.fallback_wall_budget import FallbackWallBudgetExceeded
 from tests.agent.test_relay_error_class import RelayError
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 UTC = dt.timezone.utc
 FABLE = "claude-fable-5-1"
 ROUTE = "d4c7ed5546ba430dba56f87673e3d1dc"

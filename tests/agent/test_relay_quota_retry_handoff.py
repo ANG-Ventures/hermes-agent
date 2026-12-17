@@ -7,6 +7,8 @@ import pytest
 from tests.agent.test_relay_error_class import RelayError
 from tests.run_agent.test_pool_capacity_503_retry import _FakeClock, _fallback_client, _make_agent, _response
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 def quota_error(status=503, retry_after="1783", cls="quota_seat"):
     headers = {"retry-after": retry_after}

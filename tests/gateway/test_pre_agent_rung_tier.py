@@ -29,6 +29,8 @@ from run_agent import AIAgent
 from hermes_cli import model_registry
 from hermes_cli.auth import AuthError
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 CPA_URL = "http://127.0.0.1:18812/v1"
 _CPA = ProviderProfile(name="cpa", base_url=CPA_URL, api_mode="chat_completions", codex_subscription_backend=True)
 _KEY = "test-" + "key-12345678"

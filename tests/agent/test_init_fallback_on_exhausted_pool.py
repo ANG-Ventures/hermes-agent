@@ -4,6 +4,8 @@ import pytest
 from unittest.mock import patch, MagicMock
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 def _make_tool_defs():
     return [{"type": "function", "function": {"name": "web_search",

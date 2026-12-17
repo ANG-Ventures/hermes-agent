@@ -22,6 +22,8 @@ import pytest
 from agent import chat_completion_helpers as cch
 from agent.transports import get_transport
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 SID = "20261020_030000_abcdef12"
 

@@ -26,6 +26,8 @@ from providers.base import ProviderProfile
 from run_agent import AIAgent
 from hermes_cli import model_registry
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 CPA_URL = "http://127.0.0.1:18812/v1"
 CODEX_URL = "https://chatgpt.com/backend-api/codex"
 SLOTS = {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol"}

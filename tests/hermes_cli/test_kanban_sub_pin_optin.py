@@ -271,6 +271,7 @@ def _pinned_card(conn, *, fallback=False):
                           pin_sub_reason="acceptance", pin_sub_fallback=fallback)
 
 
+@pytest.mark.usefixtures("no_relay_health_probe")  # dispatch probes lane-door /health (t_cb24c786)
 def test_dispatch_honors_pin_route_effort_and_source(kanban_home, monkeypatch):
     monkeypatch.setattr(ph, "capped_provider", lambda *a, **k: None)
     with kb.connect_closing() as conn:

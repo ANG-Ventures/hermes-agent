@@ -24,6 +24,8 @@ import pytest
 from agent.error_classifier import FailoverReason, classify_api_error
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 CPA_URL = "http://127.0.0.1:18812/v1"
 _BASE = "auth_unavailable: no auth available (providers=codex, model=gpt-6-astra; "
 RATE_429 = _BASE + "last upstream error: 429 Too Many Requests: rate_limit_exceeded)"

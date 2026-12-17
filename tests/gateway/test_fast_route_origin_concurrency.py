@@ -24,6 +24,8 @@ from tests.gateway.test_fast_command import _make_event
 from tests.gateway.test_fast_session_cpa_endpoint import _session
 from unittest.mock import patch
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PRIMARY = {"provider": "cpa", "default": "sol"}
 HEALTHY = dict(rung.RUNG_RUNTIME)
 TIERS = {"fb": "ultrafast", "ok": "ultrafast", "plain": None}

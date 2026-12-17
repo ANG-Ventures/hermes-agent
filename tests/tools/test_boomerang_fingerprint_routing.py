@@ -11,6 +11,8 @@ from tests.tools.test_delegate_tool_fork_mode import _make_parent, _patches
 from tests.integration.test_boomerang_parent_routing_http import hermetic_http_runtime
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 @pytest.mark.parametrize("mode,status,header,sent", [
     ("fork", 503, "drain", True), ("fork", 429, "quota", True),

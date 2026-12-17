@@ -28,6 +28,14 @@ def _agent(session: str, provider: str = "claude-alr", model: str = FABLE, base_
                            _fallback_chain=CHAIN, _fallback_index=0, _wall_budget=None)
 
 
+@pytest.fixture(autouse=True)
+def _no_relay_stage_probe(monkeypatch):
+    """The notice reads the relay's /inflight stage from ALR (127.0.0.1:18810, a lane door): no stage known."""
+    from agent.fork_ext import relay_headers
+
+    monkeypatch.setattr(relay_headers, "fetch_relay_stage", lambda *a, **k: None)
+
+
 @pytest.fixture
 def emits(monkeypatch):
     sent: list[str] = []

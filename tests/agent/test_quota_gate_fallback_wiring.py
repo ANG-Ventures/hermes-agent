@@ -26,6 +26,8 @@ from agent.quota_registry_gate import (
     reset_quota_gate_turn_state,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 @pytest.fixture(autouse=True)
 def _isolate_runtime_globals():

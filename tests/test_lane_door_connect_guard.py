@@ -1,0 +1,123 @@
+"""The suite-wide lane-door connect guard in tests/conftest.py (t_cb24c786).
+
+Loopback ports 18810-18834, 4000, 1234, 11434 and 1455 are production lane doors on every pool host, and a
+non-loopback address leaves the host: the guard refuses both, names the destination, and fails the test at
+teardown. A listener the test bound itself stays reachable.
+"""
+
+import errno
+import os
+import socket
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+from tests.conftest import _LANE_DOOR_PORTS, _lane_door_failure
+
+
+def _connect(host, port, family=socket.AF_INET):
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.settimeout(2)
+        s.connect((host, port))
+
+
+@pytest.mark.parametrize("port", sorted(_LANE_DOOR_PORTS))
+def test_loopback_lane_door_port_is_refused_and_named(_no_lane_door_connect, port):
+    with pytest.raises(ConnectionRefusedError, match=f"127.0.0.1:{port} \\(loopback lane-door port\\)"):
+        _connect("127.0.0.1", port)
+    assert [d for d, _ in _no_lane_door_connect] == [f"127.0.0.1:{port} (loopback lane-door port)"]
+    assert _no_lane_door_connect[0][1].startswith("tests/test_lane_door_connect_guard.py:")
+    _no_lane_door_connect.clear()  # the guard itself is under test here; do not fail this test at teardown
+
+
+@pytest.mark.parametrize("host", ["localhost", "::1", "::ffff:127.0.0.1"])
+def test_loopback_aliases_are_refused(_no_lane_door_connect, host):
+    family = socket.AF_INET if host == "localhost" else socket.AF_INET6
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        assert s.connect_ex((host, 18810)) == errno.ECONNREFUSED
+    assert _no_lane_door_connect and all("18810 (loopback lane-door port)" in d for d, _ in _no_lane_door_connect)
+    _no_lane_door_connect.clear()
+
+
+def test_non_loopback_address_is_refused(_no_lane_door_connect):
+    with pytest.raises(ConnectionRefusedError, match="100.96.183.86:3556 \\(non-loopback address\\)"):
+        _connect("100.96.183.86", 3556)
+    assert [d for d, _ in _no_lane_door_connect] == ["100.96.183.86:3556 (non-loopback address)"]
+    _no_lane_door_connect.clear()
+
+
+def test_other_loopback_port_is_allowed(_no_lane_door_connect):
+    with socket.socket() as srv:
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        _connect("127.0.0.1", srv.getsockname()[1])
+    assert _no_lane_door_connect == []
+
+
+def test_listener_the_test_bound_on_a_lane_door_port_is_allowed(_no_lane_door_connect):
+    for port in sorted(_LANE_DOOR_PORTS):  # the first door port no live service holds on this host
+        srv = socket.socket()
+        try:
+            srv.bind(("127.0.0.1", port))
+            break
+        except OSError:
+            srv.close()
+    else:
+        pytest.skip("every lane-door port is taken on this host: nothing to bind")
+    with srv:
+        srv.listen(2)
+        _connect("127.0.0.1", port)
+    assert _no_lane_door_connect == []
+
+
+def test_failure_names_every_destination_and_caller():
+    text = _lane_door_failure("tests/x.py::t", [("127.0.0.1:18810 (loopback lane-door port)", "agent/a.py:1")] * 3
+                              + [("100.64.0.9:3556 (non-loopback address)", "tools/b.py:2")])
+    assert "tests/x.py::t made 4 real connect(s)" in text
+    assert "3x 127.0.0.1:18810 (loopback lane-door port) from agent/a.py:1" in text
+    assert "1x 100.64.0.9:3556 (non-loopback address) from tools/b.py:2" in text
+
+
+def test_swallowed_refusal_still_fails_the_test_at_teardown(tmp_path):
+    """End to end in a child pytest: a test that swallows the refusal still errors at teardown, naming the port;
+    the reasoned opt-out marker lifts the guard; the marker without a reason is refused."""
+    from tests.conftest import PROJECT_ROOT
+
+    case = PROJECT_ROOT / "tests" / f"test_zz_lane_door_guard_probe_{os.getpid()}.py"
+    case.write_text(textwrap.dedent("""
+        import socket
+        import pytest
+
+        def _try():
+            try:
+                socket.create_connection(("127.0.0.1", 18811), timeout=1)
+            except OSError:
+                pass
+
+        def test_swallows():
+            _try()
+
+        @pytest.mark.real_connect_ok(reason="probe: exercising the opt-out")
+        def test_opted_out():
+            from tests.conftest import _connect_guard_state
+            assert _connect_guard_state["off"]  # no real connect here: 18811 is a live door on pool hosts
+
+        @pytest.mark.real_connect_ok
+        def test_opt_out_without_reason():
+            pass
+    """))
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:randomly", str(case)],
+            cwd=PROJECT_ROOT, capture_output=True, text=True, timeout=240,
+        )
+    finally:
+        case.unlink(missing_ok=True)
+    out = proc.stdout + proc.stderr
+    assert "ERROR at teardown of test_swallows" in out, out[-3000:]
+    assert "127.0.0.1:18811 (loopback lane-door port)" in out, out[-3000:]
+    assert "test_opted_out" not in out.split("short test summary")[-1], out[-3000:]
+    assert "real_connect_ok needs reason" in out, out[-3000:]
+    assert "2 passed, 2 errors" in out, out[-3000:]

@@ -182,6 +182,8 @@ def test_async_codex_client_relies_on_native_anyio_racing(no_proxy_env):
         )
 
 
+@pytest.mark.real_connect_ok(reason="the IPv6 candidate is 100::1, the RFC 6666 discard prefix: a deliberate blackhole "
+                             "nothing answers, which the race under test needs (t_cb24c786)")
 def test_async_connect_races_past_blackholed_ipv6(monkeypatch):
     """IPv4 completes ~250ms after a hanging IPv6 attempt on the async path.
 

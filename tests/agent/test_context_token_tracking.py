@@ -9,6 +9,9 @@ is tested in tests/agent/test_context_compressor.py).
 import sys
 import types
 from types import SimpleNamespace
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
 sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))

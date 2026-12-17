@@ -32,6 +32,8 @@ import pytest
 from agent.fallback_wall_budget import RelayModelExhausted
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PORTS = {"claude-alr": 18818, "claude-dtlr": 18816, "claude-btpr": 18811, "claude-elr": 18821}
 POOL = frozenset({"claude-alr", "claude-dtlr", "claude-btpr"})
 PRIMARY = ("claude-alr", "claude-fable-5-2")
@@ -157,6 +159,15 @@ def _run(agent, pool, clock):
     ):
         result = agent.run_conversation("hello")
     return result, compress
+
+
+@pytest.fixture(autouse=True)
+def _relay_listener_down(monkeypatch):
+    """The relay-conn notice probes whether the rung's listener (127.0.0.1:18818, a lane door) is back:
+    read it as down instead of connecting (t_cb24c786)."""
+    from agent import fallback_events
+
+    monkeypatch.setattr(fallback_events, "probe_listener", lambda addr, timeout=None: False if addr else None)
 
 
 @pytest.fixture(autouse=True)

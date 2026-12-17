@@ -23,6 +23,8 @@ from agent import fallback_wiring as fw
 from agent.agent_runtime_helpers import extract_api_error_context
 from agent.error_classifier import FailoverReason, classify_api_error
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 APR = "http://127.0.0.1:18810/anthropic"
 MSG = ("Third-party apps now draw from your extra usage, not your plan limits. "
        "Add more at claude.ai/settings/usage and keep going.")

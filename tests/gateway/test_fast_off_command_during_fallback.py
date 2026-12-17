@@ -43,6 +43,8 @@ from providers.base import ProviderProfile
 from run_agent import AIAgent
 from hermes_cli import model_registry
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 CPA_URL = "http://127.0.0.1:18812/v1"
 CODEX_URL = "https://chatgpt.com/backend-api/codex"
 SLOTS = {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol"}
@@ -88,7 +90,7 @@ def _runner():
 
 
 @pytest.fixture(autouse=True)
-def _startup_registry():
+def _startup_registry(no_endpoint_probes):
     """The gateway has its tools and plugins loaded before the first turn. The first AIAgent build
     here runs plugin discovery, which bumps the tool-registry generation in the agent-cache signature;
     build one first so turn signatures compare as they do in a running gateway."""

@@ -287,6 +287,7 @@ def test_rate_limit_exit_with_a_real_429_stays_rate_limited(kanban_home, monkeyp
         assert task.status == "ready" and task.consecutive_failures == 0
 
 
+@pytest.mark.usefixtures("no_relay_health_probe")  # dispatch probes lane-door /health (t_cb24c786)
 def test_forced_pin_is_honoured_at_dispatch_for_that_pair_only(kanban_home, lane_catalog, monkeypatch):
     """Prism 68402070f7c9: a --force-model pin must run, not be capability-blocked every tick;
     a later re-pin to a DIFFERENT unknown id gets no exemption."""

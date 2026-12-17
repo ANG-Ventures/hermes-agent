@@ -26,6 +26,8 @@ from agent.replay_cleanup import (
 )
 from gateway.run import _build_gateway_agent_history
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 # High-risk confirmation patterns. A user message matching one of these
 # (case-insensitive) is considered a "confirmation text" and is subject

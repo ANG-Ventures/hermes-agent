@@ -34,6 +34,8 @@ import pytest
 from agent.error_classifier import FailoverReason
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PRIMARY = "claude-alx-26"
 PRIMARY_URL = "http://100.96.183.86:18801/v1"
 MSG = "This request would exceed your account's rate limit. Please try again later."

@@ -16,6 +16,8 @@ import agent.fork_ext.relay_headers as rh
 from tests.tools.test_fork_bridge_lanes import _bridge_parent_of, _build, _parent, _wire
 from tools import delegate_tool_fork as fork
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _URLS = {
     "claude-btpx-26": "http://100.96.183.86:3556/v1",
     "claude-bpx-26": "http://100.96.183.86:3556/v1",

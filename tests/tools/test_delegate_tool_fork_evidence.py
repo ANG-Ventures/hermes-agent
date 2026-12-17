@@ -21,6 +21,9 @@ from tools import delegate_tool_fork as fork
 from tools.delegate_tool import delegate_task
 
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _patches, _warm_parent, _wire_agent
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 _PARENT_TOOL_OUTPUT = "PARENT-ONLY-OUTPUT kestrel 12 percent"
 

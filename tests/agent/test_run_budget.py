@@ -30,6 +30,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 def _write_config(tmp_path: Path, body: str) -> None:
     (tmp_path / "config.yaml").write_text(body or "{}\n", encoding="utf-8")
 
