@@ -827,6 +827,17 @@ def _guard_is_loopback(host) -> bool:
         return False
 
 
+def _guard_host_family(host, default):
+    """AF_INET for an IPv4 literal (mapped ones arrive unwrapped from _guard_host), AF_INET6 for IPv6, else default."""
+    import ipaddress
+    import socket as _s
+
+    try:
+        return _s.AF_INET if ipaddress.ip_address(host).version == 4 else _s.AF_INET6
+    except ValueError:
+        return default
+
+
 def _connect_refusal(sock, address):
     """The destination text when this connect must be refused, else None."""
     import socket as _s
@@ -843,13 +854,25 @@ def _connect_refusal(sock, address):
     loopback = _guard_is_loopback(host) or host in _WILDCARD_HOSTS  # connect to 0.0.0.0 / :: is local
     if loopback and port not in _LANE_DOOR_PORTS:
         return None
+    # The family the kernel routes to: an IPv4-mapped destination on an AF_INET6 socket reaches IPv4 listeners.
+    dest_family = _guard_host_family(host, sock.family)
     with _connect_guard_state["lock"]:
         bound = list(_connect_guard_state["bound"].items())
     for owner, (family, bound_host, bound_port) in bound:
-        # Exempt only a destination a LIVE socket of this process holds, in the same address family: the exact
-        # address, or a loopback destination of a wildcard bind (0.0.0.0 / :: accept it). A wildcard never
-        # exempts a remote host, and a bind in one family never covers the other family's listener.
-        if bound_port != port or family != sock.family or owner.fileno() == -1:
+        # Exempt only a destination a LIVE socket of this process holds, for the family the connect reaches: the
+        # exact address, or a loopback destination of a wildcard bind (0.0.0.0 / :: accept it). A wildcard never
+        # exempts a remote host, and a bind never covers the other family's listener; a "::" bind covers IPv4
+        # only when it is dual-stack (IPV6_V6ONLY off).
+        if bound_port != port or owner.fileno() == -1:
+            continue
+        covers = {_guard_host_family(bound_host, family)}
+        if family == _s.AF_INET6 and bound_host == "::":
+            try:
+                if not owner.getsockopt(_s.IPPROTO_IPV6, _s.IPV6_V6ONLY):
+                    covers.add(_s.AF_INET)
+            except (OSError, AttributeError):
+                pass
+        if dest_family not in covers:
             continue
         if bound_host == host or (loopback and bound_host in _WILDCARD_HOSTS):
             return None

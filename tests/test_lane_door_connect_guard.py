@@ -72,11 +72,13 @@ def test_listener_the_test_bound_on_a_lane_door_port_is_allowed(_no_lane_door_co
     assert _no_lane_door_connect == []
 
 
-def _bind_free_lane_door_port(host="127.0.0.1", family=socket.AF_INET):
+def _bind_free_lane_door_port(host="127.0.0.1", family=socket.AF_INET, v6only=None):
     """A socket bound to the first lane-door port no live service holds on this host, else skip."""
     for port in sorted(_LANE_DOOR_PORTS):
         srv = socket.socket(family, socket.SOCK_STREAM)
         try:
+            if v6only is not None:
+                srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, int(v6only))
             srv.bind((host, port))
             return srv, port
         except OSError:
@@ -122,6 +124,32 @@ def test_bind_in_one_family_does_not_cover_the_other(_no_lane_door_connect):
         assert s.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
     assert [d for d, _ in _no_lane_door_connect] == [f"127.0.0.1:{port} (loopback lane-door port)"]
     _no_lane_door_connect.clear()
+
+
+def _bind_free_wildcard_v6(v6only):
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this host")
+    try:
+        return _bind_free_lane_door_port("::", socket.AF_INET6, v6only=v6only)
+    except OSError:
+        pytest.skip("cannot bind :: on this host")
+
+
+def test_v6only_wildcard_bind_does_not_cover_a_mapped_ipv4_destination(_no_lane_door_connect):
+    # The mapped connect is routed to IPv4 listeners, which an IPv6-only "::" fake cannot accept.
+    srv, port = _bind_free_wildcard_v6(v6only=True)
+    with srv, socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+        assert s.connect_ex(("::ffff:127.0.0.1", port)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"::ffff:127.0.0.1:{port} (loopback lane-door port)"]
+    _no_lane_door_connect.clear()
+
+
+def test_dual_stack_wildcard_bind_covers_a_mapped_ipv4_destination(_no_lane_door_connect):
+    srv, port = _bind_free_wildcard_v6(v6only=False)
+    with srv:
+        srv.listen(1)
+        _connect("::ffff:127.0.0.1", port, socket.AF_INET6)
+    assert _no_lane_door_connect == []
 
 
 def test_failure_names_every_destination_and_caller():
