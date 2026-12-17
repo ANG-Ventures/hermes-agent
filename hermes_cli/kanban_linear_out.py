@@ -153,8 +153,9 @@ def _owner_row(conn: sqlite3.Connection) -> Optional[tuple[str, str]]:
 def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
     """The boards named by the owner rows unenrol archived (``kanban_linear_out_unenrolled_<id>_meta``)."""
     boards: set[str] = set()
-    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
-                                "AND name LIKE 'kanban_linear_out_unenrolled_%_meta'").fetchall():
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall():
+        if not (name.startswith("kanban_linear_out_unenrolled_") and name.endswith("_meta")):
+            continue
         boards.update(str(r[0] or "") for r in conn.execute(f'SELECT board FROM "{name}"'))
     return boards
 
