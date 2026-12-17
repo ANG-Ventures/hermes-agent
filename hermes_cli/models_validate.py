@@ -557,28 +557,25 @@ def _validate_anthropic(req: _Request) -> Optional[dict[str, Any]]:
     )
 
 
-def _anthropic_probe_headers(req: _Request) -> Optional[dict[str, str]]:
-    """The headers the active provider sends on its requests, for the listing probe: the provider
-    profile's ``default_headers`` under the caller's (config ``extra_headers``) ones. A pinned relay
-    face (claude-alx-N, minted by a plugin, absent from config.yaml) carries ``x-hermes-pin-sub``
-    only there; without it the relay lists its pooled models, not the seat's (t_19c466c2).
-    None when neither has any, so a plain provider probes exactly as before.
-
-    Profile headers may carry a relay secret, so they ride only to the profile's OWN origin: a
-    direct alias that keeps the provider name but points at another base_url gets none of them."""
-    merged: dict[str, str] = {}
+def _anthropic_owned_listing(req: _Request) -> Optional[tuple[str, dict[str, str]]]:
+    """``(url, headers)``: the provider profile's ``default_headers`` (caller headers win), bound to
+    the ONE listing URL built from the profile's own ``base_url`` the way the Messages request path
+    builds ``/v1/messages``. A pinned relay face (claude-alx-N, minted by a plugin, absent from
+    config.yaml) carries ``x-hermes-pin-sub`` only there; without it the relay lists its pooled
+    models, not the seat's (t_19c466c2). No host or origin comparison: the probe adds the headers
+    only to a GET whose URL string equals this one, so an alias at any other base_url, the probe's
+    other candidate, and a redirect target get none of them. None leaves the probe as before."""
     try:
         from providers import get_provider_profile
-        from utils import base_url_origin
 
         profile = get_provider_profile(req.normalized)
-        home = base_url_origin(getattr(profile, "base_url", "") or "")
-        if home[1] and home == base_url_origin(req.base_url or ""):
-            merged.update(getattr(profile, "default_headers", None) or {})
     except Exception:
-        pass
-    merged.update(req.headers or {})
-    return merged or None
+        return None
+    base = str(getattr(profile, "base_url", "") or "").strip().rstrip("/")
+    merged = {**(getattr(profile, "default_headers", None) or {}), **(req.headers or {})}
+    if not base or not merged:
+        return None
+    return (base + "/models" if base.endswith("/v1") else base + "/v1/models"), merged
 
 
 def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
@@ -593,7 +590,7 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     # TestAnthropicMessagesWarningHonesty).
     probe = _m.probe_api_models(req.api_key, req.base_url, api_mode=req.api_mode,
                                 timeout=_verify_probe_timeout(req),
-                                request_headers=_anthropic_probe_headers(req))
+                                **({"owned_listing": owned} if (owned := _anthropic_owned_listing(req)) else {}))
     models = probe.get("models")
     failure = probe.get("failure")
     # Name the ACTIVE provider and endpoint: the user may have typed a non-Anthropic-looking

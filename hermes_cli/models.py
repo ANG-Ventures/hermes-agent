@@ -3293,10 +3293,13 @@ def _probe_result(
 def probe_api_models(
     api_key: Optional[str], base_url: Optional[str], timeout: float = 5.0,
     api_mode: Optional[str] = None, request_headers: Optional[dict[str, str]] = None,
+    owned_listing: Optional[tuple[str, dict[str, str]]] = None,
 ) -> dict[str, Any]:
     """Probe a ``/models`` endpoint with light URL heuristics (``base`` then ``base±/v1``).
     ``anthropic_messages`` mode sends ``x-api-key`` + ``anthropic-version`` instead of a bearer; the
-    ``data[].id`` response shape is identical. ``models`` is None when no candidate answered."""
+    ``data[].id`` response shape is identical. ``models`` is None when no candidate answered.
+    ``owned_listing`` ``(url, headers)``: those headers go only on the GET whose URL string equals
+    ``url`` (the provider's own listing); every other candidate is fetched without them."""
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
@@ -3348,6 +3351,11 @@ def probe_api_models(
     for candidate_base, is_fallback in candidates:
         url = candidate_base.rstrip("/") + "/models"
         tried.append(url)
+        get_headers = headers
+        if owned_listing and url == owned_listing[0]:
+            from hermes_cli.config import normalize_extra_headers
+
+            get_headers = {**headers, **normalize_extra_headers(owned_listing[1])}
         # One retry, but only on TRANSIENT transport faults (timeout /
         # connection failure).  A busy local relay can stall one probe and
         # answer the next; without the retry a single slow response used to
@@ -3357,7 +3365,7 @@ def probe_api_models(
         saw_busy = False
         for attempt in range(2):
             try:
-                data = _get_json(url, timeout=timeout, headers=headers, **_open_kwargs)
+                data = _get_json(url, timeout=timeout, headers=get_headers, **_open_kwargs)
                 break
             except Exception as exc:
                 # TLS, authentication and parsing failures must not hide corrected settings.
