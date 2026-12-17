@@ -562,13 +562,19 @@ def _anthropic_probe_headers(req: _Request) -> Optional[dict[str, str]]:
     profile's ``default_headers`` under the caller's (config ``extra_headers``) ones. A pinned relay
     face (claude-alx-N, minted by a plugin, absent from config.yaml) carries ``x-hermes-pin-sub``
     only there; without it the relay lists its pooled models, not the seat's (t_19c466c2).
-    None when neither has any, so a plain provider probes exactly as before."""
+    None when neither has any, so a plain provider probes exactly as before.
+
+    Profile headers may carry a relay secret, so they ride only to the profile's OWN origin: a
+    direct alias that keeps the provider name but points at another base_url gets none of them."""
     merged: dict[str, str] = {}
     try:
         from providers import get_provider_profile
+        from utils import base_url_origin
 
         profile = get_provider_profile(req.normalized)
-        merged.update(getattr(profile, "default_headers", None) or {})
+        home = base_url_origin(getattr(profile, "base_url", "") or "")
+        if home[1] and home == base_url_origin(req.base_url or ""):
+            merged.update(getattr(profile, "default_headers", None) or {})
     except Exception:
         pass
     merged.update(req.headers or {})
