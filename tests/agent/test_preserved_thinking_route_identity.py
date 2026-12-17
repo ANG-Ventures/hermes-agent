@@ -15,6 +15,8 @@ import pytest
 
 from agent.anthropic_adapter import _BINDING_CONTROLS_BETA
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 RELAY = "http://127.0.0.1:18810/anthropic"
 _CONFIG = f"""\
 model:

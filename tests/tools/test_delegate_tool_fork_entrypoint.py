@@ -23,6 +23,8 @@ from tools.delegate_tool import delegate_task
 
 from tests.tools.test_delegate_tool_fork_mode import _SEAT, _PIN, _patches, _warm_parent, _wire_agent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 class _Stop(Exception):
     status_code = 400

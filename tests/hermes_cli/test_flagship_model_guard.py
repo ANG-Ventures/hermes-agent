@@ -26,6 +26,8 @@ from hermes_cli.model_policy import (
     route_kind,
 )
 
+pytestmark = pytest.mark.usefixtures("no_relay_health_probe")  # dispatch probes lane-door /health (t_cb24c786)
+
 FABLE = "claude-fable-5-1"
 REASON = "delicate infra: dispatcher lock rewrite"
 OVERRIDE = f"flagship override: {REASON}"

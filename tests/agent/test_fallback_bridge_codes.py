@@ -32,6 +32,8 @@ from agent.error_classifier import FailoverReason, classify_api_error
 from agent.fallback_capability import BRIDGE_ERROR_CODES, bridge_error_code
 from tests.agent.test_fallback_events_ledger import _home, _rows  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 UTC = dt.timezone.utc
 TS = dt.datetime(2026, 10, 8, 4, 52, 26, tzinfo=UTC).timestamp()
 

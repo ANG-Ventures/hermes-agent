@@ -24,6 +24,8 @@ from tests.agent.test_fallback_policy import (  # noqa: F401  (wired is a fixtur
     CODEX, CONN, ELIG, FABLE, OPUS, _activate, _restore, _rows, _state, _wired_agent, wired,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 BUDGET = fp.NO_FIRST_BYTE_BUDGET_CLASS
 NOT_ELIGIBLE = fp.Eligibility(bound_seat=None, bound_eligible=False, model_eligible=False,
                               bound_expires_in_s=None, bound_idle_s=None, bound_expiry=None,

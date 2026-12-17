@@ -31,6 +31,8 @@ from tests.tools.test_delegate_tool_fork_mode import (
     _SEAT, _anthropic_response, _build, _child_first_request, _patches, _wire_agent,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _GOAL_TEXT = "Fork a child to verify the canary."
 _IN_FLIGHT_SENTENCE = "A turn is in flight in the parent and its content is not visible to you."
 

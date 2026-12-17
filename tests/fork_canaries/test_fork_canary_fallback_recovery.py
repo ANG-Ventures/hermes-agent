@@ -35,6 +35,8 @@ from tests.agent.test_relay_quota_retry_handoff import make_agent, quota_error, 
 from tests.run_agent.test_fallback_wall_budget import STALL_504, _agent, _drive
 from tests.run_agent.test_pool_capacity_503_retry import _response
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 FABLE = "claude-fable-5-1"
 
 

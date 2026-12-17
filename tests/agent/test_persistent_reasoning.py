@@ -12,6 +12,8 @@ import pytest
 
 from agent import persistent_reasoning as pr
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _MSGS = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
 _TOOLS = [{"type": "function", "function": {"name": "t1", "description": "d", "parameters": {"type": "object", "properties": {}}}}]
 _API = "https://api.openai.com/v1"

@@ -24,6 +24,8 @@ from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from tests.agent.test_fallback_events_ledger import _home, _rows  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 UTC = dt.timezone.utc
 TS = dt.datetime(2026, 11, 19, 5, 28, 36, tzinfo=UTC).timestamp()   # 21:28:36 PST
 

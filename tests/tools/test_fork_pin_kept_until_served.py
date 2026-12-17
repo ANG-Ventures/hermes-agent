@@ -20,6 +20,8 @@ from tools import delegate_tool as dt
 from tools import delegate_tool_fork as fork
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _make_parent, _patches
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PIN = "x-hermes-pin-sub"
 _TAIL = ("; drop the override to fork, or report this line; a brief-only child only when the person asked for one by name"
          " [lane=claude-alr reason=pin_refused]")   # lane and reason tail (t_ffb9bf3e)

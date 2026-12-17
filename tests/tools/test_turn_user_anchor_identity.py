@@ -26,6 +26,8 @@ from gateway.platforms.api_server_turn_boundary import response_turn_start_index
 from run_agent import AIAgent
 from tests.tools.test_delegate_tool_fork_mode import _SEAT, _anthropic_response, _patches, _wire_agent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PROMPT = "Check status"
 PLUGIN_CTX = "PLUGIN-CTX-7f3a"
 DELIVERY = {"role": "user", "content": "[Delegation deleg_ab12cd34 completed]\nrow-4 result: green.",

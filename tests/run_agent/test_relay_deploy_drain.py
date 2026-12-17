@@ -32,6 +32,8 @@ from agent import fallback_policy as fp
 from agent.error_classifier import FailoverReason, classify_api_error
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 BASE = "http://127.0.0.1:18811/v1"
 DRAIN_BODY = {"error": "draining-for-deploy", "retry_after": 15}
 

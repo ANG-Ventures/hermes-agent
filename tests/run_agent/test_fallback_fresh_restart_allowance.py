@@ -25,6 +25,16 @@ from tests.run_agent.test_pool_capacity_503_retry import (
 from agent.turn_iteration_prep import apply_retry_restarts
 from agent.turn_retry_state import TurnRetryState
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
+
+@pytest.fixture(autouse=True)
+def _relay_eligibility_unreachable(monkeypatch):
+    """The fallback walk asks the relay's /eligibility on the lane-door base_url: read it as unreachable."""
+    from agent import fallback_policy
+
+    monkeypatch.setattr(fallback_policy, "fetch_eligibility", lambda *a, **k: None)
+
 MAX_RETRIES = 3
 
 

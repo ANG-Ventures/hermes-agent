@@ -34,6 +34,8 @@ from agent.retry_utils import (
 )
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 
 # Verbatim from claude_pool_relay.py's model-scoped no-eligible return.
 POOL_503_BODY = {

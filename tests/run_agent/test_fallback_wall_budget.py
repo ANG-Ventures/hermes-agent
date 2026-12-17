@@ -19,6 +19,8 @@ from tests.agent.test_relay_error_class import RelayError
 from tests.run_agent.test_pool_capacity_503_retry import _FakeClock, _fallback_client, _response
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 FABLE = "claude-fable-5-1"
 CHAIN = [
     {"provider": "claude-dtlr", "model": FABLE},

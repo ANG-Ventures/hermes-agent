@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 from agent.error_classifier import FailoverReason, classify_api_error
 from tests.run_agent.test_pool_capacity_503_retry import _make_agent, _response, _run
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 TOO_LONG = "Claude Code returned an error result: Prompt is too long"
 CONN_HEADERS = {"x-relay-error-class": "conn", "x-relay-error-hop": "bridge->upstream",

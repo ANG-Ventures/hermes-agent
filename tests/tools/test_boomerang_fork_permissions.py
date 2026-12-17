@@ -26,6 +26,8 @@ from tools.delegate_tool import _build_child_agent
 from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
 from tests.tools.test_delegate_tool_fork_mode import _build, _patches, _warm_parent, _wire_agent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _DENIED = sorted(DELEGATE_BLOCKED_TOOLS)   # delegate_task, clarify, memory, send_message, cronjob_manage
 
 

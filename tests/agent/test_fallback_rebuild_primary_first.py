@@ -30,6 +30,8 @@ from tests.agent.test_fallback_policy import (  # noqa: F401 — `wired` is a fi
     wired,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 PRIMARY = ("claude-alr", "claude-fable-5-1")
 STORED_FB = ("claude-dtlr", "claude-fable-5-1")
 CHAIN_END = ("claude-alr", "claude-opus-5-5")

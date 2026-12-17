@@ -23,6 +23,8 @@ from tests.agent.test_fallback_policy import (  # noqa: F401  (wired is a fixtur
     OPUS, _Err, _fail, _state, _wired_agent, wired,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 RESET_S = 34_560  # the incident's first gap (12:24 PT -> 05:00Z)
 TEXT = ("no eligible sub for the requested model; this model's budget is capped "
         "on every subscription while other models are unaffected")

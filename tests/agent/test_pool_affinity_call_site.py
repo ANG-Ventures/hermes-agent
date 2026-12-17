@@ -27,6 +27,8 @@ import pytest
 import agent.chat_completion_helpers as cch
 from run_agent import AIAgent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _SESSION = "x-hermes-session"
 _LANE = "x-hermes-lane"
 _LANE_SRC = "x-hermes-lane-src"

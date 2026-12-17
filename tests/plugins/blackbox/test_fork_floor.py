@@ -17,6 +17,8 @@ from agent.usage_pricing import CanonicalUsage
 from plugins.blackbox import fork_floor as ff
 from tests.plugins.blackbox.test_turn_inherit_route import _end, bb  # noqa: F401  (fixture)
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _MISMATCH = ff.ROUTE_MISMATCH_TOKEN
 _COLD = ff.COLD_TOKEN
 

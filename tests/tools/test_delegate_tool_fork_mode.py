@@ -23,6 +23,8 @@ from run_agent import AIAgent
 from tools import delegate_tool_fork as fork
 from tools.delegate_tool import _build_child_agent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _TOOLS = [
     {"type": "function", "function": {"name": n, "description": f"{n} tool",
                                        "parameters": {"type": "object", "properties": {}}}}

@@ -26,6 +26,8 @@ from agent.error_classifier import FailoverReason, classify_api_error
 from tests.agent.test_relay_error_class import RelayError
 from tests.run_agent.test_pool_capacity_503_retry import _make_agent, _response, _run
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _V2_CONN = {"x-relay-error-class": "conn", "x-relay-error-hop": "relay->bridge",
             "x-relay-seat": "sub-vps-18", "x-relay-seats-tried": "1", "x-relay-eligible": "2"}
 

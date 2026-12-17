@@ -12,6 +12,9 @@ from run_agent import AIAgent
 from tests.run_agent._run_agent_helpers import (
     _make_tool_defs,
 )
+import pytest
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
 
 
 class TestInit:

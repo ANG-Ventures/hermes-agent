@@ -23,6 +23,8 @@ from tools.delegate_tool import _build_child_agent
 from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS
 from tests.tools.test_delegate_tool_fork_mode import _build as _claude_build, _warm_parent as _claude_parent
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _LANES = {
     "cpa": ("http://127.0.0.1:18812/v1", "chat_completions"),
     "openai-codex": ("https://chatgpt.com/backend-api/codex", "codex_responses"),

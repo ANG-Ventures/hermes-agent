@@ -21,6 +21,8 @@ from tests.tools.test_delegate_tool_fork_mode import (
     _PIN, _SEAT, _build, _child_first_request, _prefix_digest, _run, _warm_parent,
 )
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 _IN_FLIGHT = [
     {"role": "user", "content": "IN_FLIGHT_MARKER do the next thing"},
     {"role": "assistant", "content": "", "tool_calls": [

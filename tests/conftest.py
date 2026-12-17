@@ -26,6 +26,8 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
+import weakref
 from pathlib import Path
 
 import pytest
@@ -778,6 +780,271 @@ def _isolate_relay_capacity(monkeypatch):
     monkeypatch.setattr(_rc, "fetch_json", lambda url, timeout: None)
     yield
     _rc.clear_cache()
+
+
+# ── Lane-door connect guard (t_cb24c786) ─────────────────────────────────────────────────────────────
+# On every pool host where the suite runs (ci-box, ACE-AI, ACE-MEDIA, nas-fleet) these loopback ports are
+# PRODUCTION lane doors: a connect reaches a live relay or bridge (t_3fb51b9e measured 2,213 attempts from 60
+# files; t_152f0500 saw 13 requests reach the production Gemini Bridge from one run). Private, link-local and
+# shared (100.64.0.0/10, the tailnet) addresses reach fleet hosts and their relays. Both are refused for the whole
+# process, unless the address was bound by a socket in this process (a test's own fake server on that port), and
+# the running test fails at teardown naming each destination: callers usually swallow the ConnectionRefusedError.
+# Public internet addresses are not refused: no fleet service listens there. Fix the test by
+# stubbing the fetch it does not mean to exercise, or bind a local fake. Never widen this set to pass a test;
+# a test that cannot be fixed carries ``@pytest.mark.real_connect_ok(reason="...")``.
+_LANE_DOOR_PORTS = frozenset(
+    {18810, 18811, 18812, 18813, 18816, 18818, 18821, 18823, 18829, 18834, 4000, 1234, 11434, 1455}
+)
+_REAL_CONNECT_OK_MARK = "real_connect_ok"
+_WILDCARD_HOSTS = ("0.0.0.0", "::")
+# "bound": live socket -> (family, host, port) of its bind. Weak keys, and a closed socket (fileno -1) no longer
+# exempts its address, so a fake server the test has closed cannot unguard a production listener on that port.
+_connect_guard_state = {"attempts": None, "off": False, "bound": weakref.WeakKeyDictionary(), "lock": threading.Lock()}
+
+
+def _guard_host(host):
+    """Normalized host text: an IP literal (IPv4-mapped IPv6 unwrapped, scope dropped), else lowercased."""
+    import ipaddress
+
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "ignore")
+    host = str(host).split("%", 1)[0].strip().lower()
+    if host in ("", "localhost"):
+        return "127.0.0.1" if host == "localhost" else "0.0.0.0"
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return str(mapped or ip)
+
+
+def _guard_is_loopback(host) -> bool:
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _guard_is_public(host) -> bool:
+    """True for a globally routable IP literal. A name, a private/link-local/ULA address and the tailnet's
+    100.64.0.0/10 are not public."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
+def _guard_host_family(host, default):
+    """AF_INET for an IPv4 literal (mapped ones arrive unwrapped from _guard_host), AF_INET6 for IPv6, else default."""
+    import ipaddress
+    import socket as _s
+
+    try:
+        return _s.AF_INET if ipaddress.ip_address(host).version == 4 else _s.AF_INET6
+    except ValueError:
+        return default
+
+
+def _connect_refusal(sock, address):
+    """The destination text when this connect must be refused, else None."""
+    import socket as _s
+
+    if _connect_guard_state["off"] or sock.family not in (_s.AF_INET, _s.AF_INET6):
+        return None
+    if not (isinstance(address, tuple) and len(address) >= 2):
+        return None
+    try:
+        port = int(address[1])
+    except (TypeError, ValueError):
+        return None
+    host = _guard_host(address[0])
+    if host == "127.0.0.1" and sock.family == _s.AF_INET6 and str(address[0]).strip().lower() == "localhost":
+        host = "::1"  # an AF_INET6 socket resolves localhost in its own family
+    loopback = _guard_is_loopback(host) or host in _WILDCARD_HOSTS  # connect to 0.0.0.0 / :: is local
+    if loopback and port not in _LANE_DOOR_PORTS:
+        return None
+    if not loopback and _guard_is_public(host):
+        return None  # public internet: no fleet service listens there (the card's scope is doors + tailnet/LAN)
+    # The family the kernel routes to: an IPv4-mapped destination on an AF_INET6 socket reaches IPv4 listeners.
+    dest_family = _guard_host_family(host, sock.family)
+    with _connect_guard_state["lock"]:
+        bound = list(_connect_guard_state["bound"].items())
+    for owner, (family, bound_host, bound_port) in bound:
+        # Exempt only a destination a LIVE socket of this process holds, for the family the connect reaches: the
+        # exact address, or a loopback destination of a wildcard bind (0.0.0.0 / :: accept it). A wildcard never
+        # exempts a remote host, and a bind never covers the other family's listener; a "::" bind covers IPv4
+        # only when it is dual-stack (IPV6_V6ONLY off).
+        if bound_port != port or owner.fileno() == -1:
+            continue
+        covers = {_guard_host_family(bound_host, family)}
+        if family == _s.AF_INET6 and bound_host == "::":
+            try:
+                if not owner.getsockopt(_s.IPPROTO_IPV6, _s.IPV6_V6ONLY):
+                    covers.add(_s.AF_INET)
+            except (OSError, AttributeError):
+                pass
+        if dest_family not in covers:
+            continue
+        if bound_host == host or (loopback and bound_host in _WILDCARD_HOSTS):
+            return None
+    kind = "loopback lane-door port" if loopback else "private or tailnet address"
+    return f"{address[0]}:{port} ({kind})"
+
+
+def _connect_caller() -> str:
+    """Where the connect came from: the three innermost repo frames outside socket wrappers (conftest guards,
+    hermes_bootstrap's connect), else the first frame outside the transport layers."""
+    skip = ("/socket.py", "/selectors.py", "/asyncio/", "/ssl.py", "site-packages", "/http/client.py", "/urllib/",
+            "/concurrent/", "/threading.py")
+    root = str(PROJECT_ROOT.resolve()) + os.sep
+    frames, fallback = [], None
+    f = sys._getframe(2)
+    while f is not None and len(frames) < 3:
+        fn = f.f_code.co_filename
+        name = os.path.basename(fn)
+        if fn.startswith(root) and "site-packages" not in fn and name not in ("conftest.py", "hermes_bootstrap.py"):
+            frames.append(f"{fn[len(root):]}:{f.f_lineno}")
+        elif fallback is None and not any(s in fn.replace("\\", "/") for s in skip):
+            fallback = f"{fn}:{f.f_lineno}"
+        f = f.f_back
+    return " < ".join(frames) or fallback or "?"
+
+
+def _note_refused(destination: str) -> None:
+    attempts = _connect_guard_state["attempts"]
+    if attempts is not None:
+        attempts.append((destination, _connect_caller()))
+
+
+def _install_connect_guard():
+    import errno as _errno
+    import socket as _s
+
+    real_connect, real_connect_ex, real_bind = _s.socket.connect, _s.socket.connect_ex, _s.socket.bind
+
+    def connect(self, address):
+        refused = _connect_refusal(self, address)
+        if refused:
+            _note_refused(refused)
+            raise ConnectionRefusedError(
+                _errno.ECONNREFUSED, f"tests/conftest.py lane-door guard: real connect to {refused} refused"
+            )
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        refused = _connect_refusal(self, address)
+        if refused:
+            _note_refused(refused)
+            return _errno.ECONNREFUSED
+        return real_connect_ex(self, address)
+
+    def bind(self, address):
+        result = real_bind(self, address)
+        if self.family in (_s.AF_INET, _s.AF_INET6):
+            try:
+                name = self.getsockname()
+                with _connect_guard_state["lock"]:
+                    _connect_guard_state["bound"][self] = (self.family, _guard_host(name[0]), int(name[1]))
+            except (OSError, TypeError, ValueError, IndexError):
+                pass
+        return result
+
+    connect._lane_door_guard = connect_ex._lane_door_guard = bind._lane_door_guard = True
+    _s.socket.connect, _s.socket.connect_ex, _s.socket.bind = connect, connect_ex, bind
+
+
+_install_connect_guard()
+
+
+def _lane_door_failure(nodeid: str, attempts) -> str:
+    from collections import Counter
+
+    lines = [f"  {n}x {dest} from {where}" for (dest, where), n in Counter(attempts).most_common()]
+    return (
+        f"{nodeid} made {len(attempts)} real connect(s) to a production lane door or a private/tailnet host "
+        "(refused by the tests/conftest.py lane-door guard):\n" + "\n".join(lines) + "\n"
+        "Stub the network path the test does not exercise, or bind a local fake server on that port."
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_lane_door_connect(request):
+    """Fail any test that tried a real connect to a lane-door port or a private/tailnet address (see above)."""
+    mark = request.node.get_closest_marker(_REAL_CONNECT_OK_MARK)
+    if mark is not None and not str(mark.kwargs.get("reason") or (mark.args[0] if mark.args else "")).strip():
+        pytest.fail(f"@pytest.mark.{_REAL_CONNECT_OK_MARK} needs reason=\"...\"", pytrace=False)
+    if mark is not None or any(request.node.get_closest_marker(n) for n in ("live", "integration")):
+        _connect_guard_state["off"] = True
+        try:
+            yield None
+        finally:
+            _connect_guard_state["off"] = False
+        return
+    attempts = []
+    _connect_guard_state["attempts"] = attempts
+    try:
+        yield attempts
+    finally:
+        _connect_guard_state["attempts"] = None
+    if attempts:
+        pytest.fail(_lane_door_failure(request.node.nodeid, attempts), pytrace=False)
+
+
+@pytest.fixture
+def no_endpoint_probes():
+    """The endpoint probes a real AIAgent runs against its own base_url answer "unreachable" at once: the
+    context-length and Ollama ``/api/show`` probes, local server-type detection, ``/models`` metadata and the
+    Codex catalog (agent/model_metadata.py). With a lane-door base_url (127.0.0.1:18810 and the like) those
+    probes are the real connects the lane-door guard refuses. Opt a file in with
+    ``pytestmark = pytest.mark.usefixtures("no_endpoint_probes")`` when it does not test the probes. The
+    patches live on their own MonkeyPatch, so a test's ``monkeypatch.undo()`` does not lift them."""
+    from agent import model_metadata as _mm
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_mm, "_memo_local_probe", lambda cache_key, probe: None)
+        mp.setattr(_mm, "detect_local_server_type", lambda *a, **k: None)
+        mp.setattr(_mm, "fetch_endpoint_model_metadata", lambda *a, **k: {})
+        mp.setattr(_mm, "_fetch_codex_oauth_context_lengths_with_source", lambda *a, **k: ({}, False))
+        try:
+            from agent import usage_pricing as _up
+        except Exception:  # noqa: BLE001
+            _up = None
+        if _up is not None:
+            mp.setattr(_up, "fetch_endpoint_model_metadata", lambda *a, **k: {})
+        yield
+
+
+@pytest.fixture
+def no_model_catalog_fetch():
+    """Model-catalog HTTP fetches (``hermes_cli.models._urlopen_model_catalog_request``: /v1/models listing, the
+    Ollama ``/api/tags`` probe) fail at once as unreachable. Use it where a provider's base_url is a lane-door port
+    (localhost:1234, :11434) and the test does not exercise the fetch."""
+    import urllib.error
+
+    from hermes_cli import models as _models
+
+    def _unreachable(req, **_kw):
+        raise urllib.error.URLError("model catalog fetch stubbed by the no_model_catalog_fetch fixture")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_models, "_urlopen_model_catalog_request", _unreachable)
+        yield
+
+
+@pytest.fixture
+def no_relay_health_probe():
+    """Kanban dispatch's relay ``/health`` probe (hermes_cli/kanban_provider_health.py ``_fetch``) reads as
+    unreachable: its default pool URLs are the lane doors (127.0.0.1:18810, :18811)."""
+    from hermes_cli import kanban_provider_health as _kph
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_kph, "_fetch", lambda url, cache, provider: cache.setdefault(url, None))
+        yield
 
 
 # Catalogs a real AIAgent fetches on its own: the OpenRouter model catalog (agent/model_metadata.py
@@ -1999,6 +2266,11 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
     )
     config.addinivalue_line(
         "markers", "allow_network: opt out of the autouse block on openrouter.ai and models.dev."
+    )
+    config.addinivalue_line(
+        "markers",
+        f"{_REAL_CONNECT_OK_MARK}(reason): opt out of the lane-door connect guard (real connects to production "
+        "lane-door ports and private/tailnet hosts); the reason is required.",
     )
     config.addinivalue_line(
         "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."

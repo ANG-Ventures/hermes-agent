@@ -19,6 +19,8 @@ from tools import delegate_tool_fork as fork
 from tools.delegate_tool_progress import renders_failure_notice
 from tests.tools.test_fork_pin_kept_until_served import PIN, _run_fork, _status_error
 
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
+
 SESSION = "x-hermes-session"
 
 
