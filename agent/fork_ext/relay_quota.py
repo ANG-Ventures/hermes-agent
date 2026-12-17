@@ -4,7 +4,7 @@ from typing import Any, Mapping, Optional
 
 from agent.error_classifier import FailoverReason
 from agent.fallback_events import relay_error_class
-from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS
+from agent.fork_ext.relay_headers import on_pool_capability_relay
 from agent.retry_utils import RETRY_AFTER_CAP_RATE_LIMIT_S, parse_retry_after_seconds
 
 
@@ -16,7 +16,7 @@ def relay_quota_outlasts_retry_window(agent, error, classified) -> bool:
     attempt block instead, preserving the native fallback walk and terminal error.
     Classification wins over quota-looking text/headers (notably deploy drain).
     """
-    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_CAPABILITY_PROVIDERS:
+    if not on_pool_capability_relay(agent):   # pooled or pinned face of a pool relay (t_b1dc9d01)
         return False
     if classified.reason not in (FailoverReason.rate_limit, FailoverReason.pool_exhausted):
         return False
