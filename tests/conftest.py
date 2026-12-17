@@ -785,10 +785,11 @@ def _isolate_relay_capacity(monkeypatch):
 # ── Lane-door connect guard (t_cb24c786) ─────────────────────────────────────────────────────────────
 # On every pool host where the suite runs (ci-box, ACE-AI, ACE-MEDIA, nas-fleet) these loopback ports are
 # PRODUCTION lane doors: a connect reaches a live relay or bridge (t_3fb51b9e measured 2,213 attempts from 60
-# files; t_152f0500 saw 13 requests reach the production Gemini Bridge from one run). Non-loopback addresses
-# leave the host (tailnet relays included). Both are refused for the whole process, unless the address was
-# bound by a socket in this process (a test's own fake server on that port), and the running test fails at
-# teardown naming each destination: callers usually swallow the ConnectionRefusedError. Fix the test by
+# files; t_152f0500 saw 13 requests reach the production Gemini Bridge from one run). Private, link-local and
+# shared (100.64.0.0/10, the tailnet) addresses reach fleet hosts and their relays. Both are refused for the whole
+# process, unless the address was bound by a socket in this process (a test's own fake server on that port), and
+# the running test fails at teardown naming each destination: callers usually swallow the ConnectionRefusedError.
+# Public internet addresses are not refused: no fleet service listens there. Fix the test by
 # stubbing the fetch it does not mean to exercise, or bind a local fake. Never widen this set to pass a test;
 # a test that cannot be fixed carries ``@pytest.mark.real_connect_ok(reason="...")``.
 _LANE_DOOR_PORTS = frozenset(
@@ -827,6 +828,17 @@ def _guard_is_loopback(host) -> bool:
         return False
 
 
+def _guard_is_public(host) -> bool:
+    """True for a globally routable IP literal. A name, a private/link-local/ULA address and the tailnet's
+    100.64.0.0/10 are not public."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(host).is_global
+    except ValueError:
+        return False
+
+
 def _guard_host_family(host, default):
     """AF_INET for an IPv4 literal (mapped ones arrive unwrapped from _guard_host), AF_INET6 for IPv6, else default."""
     import ipaddress
@@ -856,6 +868,8 @@ def _connect_refusal(sock, address):
     loopback = _guard_is_loopback(host) or host in _WILDCARD_HOSTS  # connect to 0.0.0.0 / :: is local
     if loopback and port not in _LANE_DOOR_PORTS:
         return None
+    if not loopback and _guard_is_public(host):
+        return None  # public internet: no fleet service listens there (the card's scope is doors + tailnet/LAN)
     # The family the kernel routes to: an IPv4-mapped destination on an AF_INET6 socket reaches IPv4 listeners.
     dest_family = _guard_host_family(host, sock.family)
     with _connect_guard_state["lock"]:
@@ -878,7 +892,7 @@ def _connect_refusal(sock, address):
             continue
         if bound_host == host or (loopback and bound_host in _WILDCARD_HOSTS):
             return None
-    kind = "loopback lane-door port" if loopback else "non-loopback address"
+    kind = "loopback lane-door port" if loopback else "private or tailnet address"
     return f"{address[0]}:{port} ({kind})"
 
 
@@ -952,7 +966,7 @@ def _lane_door_failure(nodeid: str, attempts) -> str:
 
     lines = [f"  {n}x {dest} from {where}" for (dest, where), n in Counter(attempts).most_common()]
     return (
-        f"{nodeid} made {len(attempts)} real connect(s) to a production lane door or a non-loopback host "
+        f"{nodeid} made {len(attempts)} real connect(s) to a production lane door or a private/tailnet host "
         "(refused by the tests/conftest.py lane-door guard):\n" + "\n".join(lines) + "\n"
         "Stub the network path the test does not exercise, or bind a local fake server on that port."
     )
@@ -960,7 +974,7 @@ def _lane_door_failure(nodeid: str, attempts) -> str:
 
 @pytest.fixture(autouse=True)
 def _no_lane_door_connect(request):
-    """Fail any test that tried a real connect to a lane-door port or a non-loopback address (see above)."""
+    """Fail any test that tried a real connect to a lane-door port or a private/tailnet address (see above)."""
     mark = request.node.get_closest_marker(_REAL_CONNECT_OK_MARK)
     if mark is not None and not str(mark.kwargs.get("reason") or (mark.args[0] if mark.args else "")).strip():
         pytest.fail(f"@pytest.mark.{_REAL_CONNECT_OK_MARK} needs reason=\"...\"", pytrace=False)
@@ -2239,7 +2253,7 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
     config.addinivalue_line(
         "markers",
         f"{_REAL_CONNECT_OK_MARK}(reason): opt out of the lane-door connect guard (real connects to production "
-        "lane-door ports and non-loopback hosts); the reason is required.",
+        "lane-door ports and private/tailnet hosts); the reason is required.",
     )
     config.addinivalue_line(
         "markers", "real_release_channels: keep the real R2 channel reader (no local source-branch stub)."

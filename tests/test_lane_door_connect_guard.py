@@ -1,7 +1,7 @@
 """The suite-wide lane-door connect guard in tests/conftest.py (t_cb24c786).
 
 Loopback ports 18810-18834, 4000, 1234, 11434 and 1455 are production lane doors on every pool host, and a
-non-loopback address leaves the host: the guard refuses both, names the destination, and fails the test at
+private or tailnet address reaches fleet hosts: the guard refuses both, names the destination, and fails the test at
 teardown. A listener the test bound itself stays reachable.
 """
 
@@ -41,11 +41,28 @@ def test_loopback_aliases_are_refused(_no_lane_door_connect, host):
     _no_lane_door_connect.clear()
 
 
-def test_non_loopback_address_is_refused(_no_lane_door_connect):
-    with pytest.raises(ConnectionRefusedError, match="100.96.183.86:3556 \\(non-loopback address\\)"):
+def test_private_or_tailnet_address_is_refused(_no_lane_door_connect):
+    with pytest.raises(ConnectionRefusedError, match="100.96.183.86:3556 \\(private or tailnet address\\)"):
         _connect("100.96.183.86", 3556)
-    assert [d for d, _ in _no_lane_door_connect] == ["100.96.183.86:3556 (non-loopback address)"]
+    assert [d for d, _ in _no_lane_door_connect] == ["100.96.183.86:3556 (private or tailnet address)"]
     _no_lane_door_connect.clear()
+
+
+@pytest.mark.parametrize("host", ["10.37.10.5", "192.168.1.1", "172.25.0.1", "169.254.1.1", "fd7a:115c:a1e0::1"])
+def test_private_lan_and_link_local_addresses_are_refused(_no_lane_door_connect, host):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        assert s.connect_ex((host, 18818)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"{host}:18818 (private or tailnet address)"]
+    _no_lane_door_connect.clear()
+
+
+def test_public_address_is_not_refused():
+    from tests.conftest import _connect_refusal
+
+    with socket.socket() as s:
+        assert _connect_refusal(s, ("93.184.215.14", 443)) is None  # decided without a real connect
+        assert _connect_refusal(s, ("100.96.183.86", 443)) is not None
 
 
 def test_other_loopback_port_is_allowed(_no_lane_door_connect):
@@ -101,7 +118,7 @@ def test_wildcard_bind_does_not_exempt_a_remote_host(_no_lane_door_connect):
         port = srv.getsockname()[1]
         with socket.socket() as s:
             assert s.connect_ex(("100.96.183.86", port)) == errno.ECONNREFUSED
-    assert [d for d, _ in _no_lane_door_connect] == [f"100.96.183.86:{port} (non-loopback address)"]
+    assert [d for d, _ in _no_lane_door_connect] == [f"100.96.183.86:{port} (private or tailnet address)"]
     _no_lane_door_connect.clear()
 
 
@@ -176,10 +193,10 @@ def test_ipv4_bind_does_not_cover_localhost_on_an_ipv6_socket(_no_lane_door_conn
 
 def test_failure_names_every_destination_and_caller():
     text = _lane_door_failure("tests/x.py::t", [("127.0.0.1:18810 (loopback lane-door port)", "agent/a.py:1")] * 3
-                              + [("100.64.0.9:3556 (non-loopback address)", "tools/b.py:2")])
+                              + [("100.64.0.9:3556 (private or tailnet address)", "tools/b.py:2")])
     assert "tests/x.py::t made 4 real connect(s)" in text
     assert "3x 127.0.0.1:18810 (loopback lane-door port) from agent/a.py:1" in text
-    assert "1x 100.64.0.9:3556 (non-loopback address) from tools/b.py:2" in text
+    assert "1x 100.64.0.9:3556 (private or tailnet address) from tools/b.py:2" in text
 
 
 def test_swallowed_refusal_still_fails_the_test_at_teardown(tmp_path):
