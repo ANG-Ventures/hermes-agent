@@ -94,6 +94,57 @@ def test_unenrol_polls_then_archives_and_says_what_to_remove(tmp_path, monkeypat
         kb.create_task(conn, title="after unenrol", body="")            # verbs run as on a never-enrolled board
 
 
+def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism be7a3354b85e: sync, unenrol, sync again with the config entry still there. The old
+    ``linear_in_state`` (old enrollment id) must not refuse the fresh enrollment's poll."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _cli_board(tmp_path, monkeypatch)
+    card = kb.create_task(conn, title="alpha card", body="")
+    conn.close()
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        iid = _rid(conn, "card", card)
+        first = conn.execute("SELECT enrollment_id FROM linear_in_state").fetchone()[0]
+    fake.person_comment(iid, "c-synthetic-1", "synthetic fixture note")
+    assert cli("linear-sync")["exit"] == 0
+
+    def imported() -> int:
+        with contextlib.closing(kb.connect()) as conn:
+            return conn.execute("SELECT COUNT(*) FROM task_comments WHERE body LIKE ?",
+                                ("%synthetic fixture note%",)).fetchone()[0]
+    assert imported() == 1
+    step = cli("linear-unenrol")
+    assert step["exit"] == 0, step
+    assert f"archived: kanban_linear_in_unenrolled_{first}_state" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert "linear_in_state" not in _tables(conn)
+        assert {"linear_in_watermarks", "linear_in_comments"} <= _tables(conn)   # dedupe bookkeeping kept
+    fake.requests.clear()
+    step = cli("linear-sync")                                               # config entry still present: re-enrols
+    assert step["exit"] == 0, step
+    assert "Issues" in fake.ops(), fake.ops()                               # the new enrollment polls inbound
+    with contextlib.closing(kb.connect()) as conn:
+        second = conn.execute("SELECT enrollment_id FROM linear_in_state").fetchone()[0]
+    assert second != first
+    assert imported() == 1                                                  # not imported twice
+    assert cli("linear-unenrol")["exit"] == 0
+
+
+def test_linear_operator_verbs_refused_to_non_admin_chat(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 753192a4b07a / 181732344480: a non-admin ``/kanban`` sender cannot sync, unenrol or release; the
+    shell path still runs them."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    for rest in ("linear-sync", "linear-unenrol", "linear-release t_00000000 --stands person"):
+        out = kc.run_slash(rest, chat_admin=False)
+        assert f"/kanban {rest.split()[0]} refused" in out and "Nothing was changed" in out, out
+    assert fake.requests == []
+    assert cli("linear-sync")["exit"] == 0                                  # shell: unchanged
+    assert cli("linear-unenrol")["exit"] == 0
+
+
 def test_unenrol_refuses_with_the_held_cards_and_changes_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
     _inject(monkeypatch, fake)
@@ -244,7 +295,8 @@ _CHILD = textwrap.dedent('''
 
 def _child(tmp_path, store: Path, *argv: str, wait: bool = True):
     script = tmp_path / "w5_child.py"
-    script.write_text(_CHILD, encoding="utf-8")
+    if not script.exists():   # never rewrite it under a racer that is still reading it
+        script.write_text(_CHILD, encoding="utf-8")
     env = {**os.environ, "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
     cmd = [sys.executable, str(script), str(REPO), str(store), *argv]
     if wait:

@@ -124,6 +124,12 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                 new = f"kanban_linear_out_unenrolled_{meta.enrollment_id}_{table[len('kanban_linear_out_'):]}"
                 conn.execute(f'ALTER TABLE "{table}" RENAME TO "{new}"')
                 archived.append(new)
+            # the inbound cursor names this enrollment: retire it, or a re-enrol's poll refuses on the old id.
+            # linear_in_watermarks / linear_in_comments stay: they stop a re-enrol re-importing comments.
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_in_state'").fetchone():
+                new = f"kanban_linear_in_unenrolled_{meta.enrollment_id}_state"
+                conn.execute(f'ALTER TABLE "linear_in_state" RENAME TO "{new}"')
+                archived.append(new)
             conn.execute("COMMIT")
         except BaseException:
             if conn.in_transaction:

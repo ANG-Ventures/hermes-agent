@@ -5730,7 +5730,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     return 3 if held else 0
 
 
-def _linear_bound(conn, verb: str, post=None, token_source=None):
+def _linear_bound(conn, verb: str):
     """An ENROLLED board's stored settings and its transport, built the gate's way (``build(...).bind(conn)``).
     ``(rc, None)`` on a refusal already printed, else ``(None, (board, settings, capture, transport))``."""
     from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as klt
@@ -5743,7 +5743,7 @@ def _linear_bound(conn, verb: str, post=None, token_source=None):
         return _err(f"kanban: {verb}: refused: this board file is not enrolled for Linear; nothing changed", 2), None
     board, settings, capture = found
     try:
-        unbound = klt.build(settings, post=post or lc.http_post, token_source=token_source)
+        unbound = klt.build(settings, post=lc.http_post)
         tr = unbound.bind(conn)
     except klt.TransportRefused as exc:
         why = exc.code if exc.code != "credentials_missing" else f"missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}"
@@ -5754,14 +5754,14 @@ def _linear_bound(conn, verb: str, post=None, token_source=None):
     return None, (board, settings, capture, tr)
 
 
-def _cmd_linear_unenrol(args: argparse.Namespace, *, post=None, token_source=None) -> int:
+def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
     """One inbound poll through ``linear-sync``'s transport path, then :func:`kanban_linear_rebuild.unenrol`, both
     under one hold of the board sync lock. Exit 2: refused (held cards printed), nothing changed; 3: the viewer or
-    the poll failed, nothing changed. ``post`` / ``token_source``: the tests' recorded fake (no network)."""
+    the poll failed, nothing changed."""
     from hermes_cli import kanban_linear_in as li, kanban_linear_intake as kli, kanban_linear_rebuild as klr
     from hermes_cli import kanban_linear_transport as klt, linear_client as lc
     with kbc.connect_closing() as conn:
-        rc, bound = _linear_bound(conn, "linear-unenrol", post, token_source)
+        rc, bound = _linear_bound(conn, "linear-unenrol")
         if bound is None:
             return rc
         board, settings, capture, tr = bound
@@ -5786,13 +5786,13 @@ def _cmd_linear_unenrol(args: argparse.Namespace, *, post=None, token_source=Non
     return 0
 
 
-def _cmd_linear_release(args: argparse.Namespace, *, post=None, token_source=None) -> int:
+def _cmd_linear_release(args: argparse.Namespace) -> int:
     """:func:`kanban_linear_out.clear_conflict` with the gate's transport; after ``--stands person`` one flush of
     the card and its receipt. Exit 2: refused with the code (``linear_no_conflict``, ``linear_conflict_unstable``)."""
     from hermes_cli import kanban_linear_out as lo
     card = args.task_id
     with kbc.connect_closing() as conn:
-        rc, bound = _linear_bound(conn, "linear-release", post, token_source)
+        rc, bound = _linear_bound(conn, "linear-release")
         if bound is None:
             return rc
         _board, _settings, capture, tr = bound
@@ -5873,9 +5873,10 @@ Read-only commands are safe while an agent is running.\
 """
 
 
-# Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause is set and lifted
-# from a shell, or from chat only by a sender on the gateway's admin list for that scope.
-_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume"})
+# Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
+# Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
+_CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
+                                      "linear-sync", "linear-unenrol", "linear-release"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:
@@ -5884,7 +5885,7 @@ def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from
     None for a surface with no admin list at all (the browser web chat), which nobody can pass."""
     who = (f"or from chat only by a sender listed in this platform's {admin_key}" if admin_key
            else "never from this web chat (it names no admin)")
-    return (f"/kanban {action} refused: the dispatch pause is set and lifted from a shell "
+    return (f"/kanban {action} refused: this board-wide verb runs from a shell "
             f"(`hermes kanban {action}`), {who}. Nothing was changed.")
 
 
