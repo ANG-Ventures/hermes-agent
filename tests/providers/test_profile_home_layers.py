@@ -44,7 +44,6 @@ def homes(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
     monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
     monkeypatch.setattr(providers, "_HOME_LAYERS", {}, raising=False)
     yield launch, secondary
     for mod in [m for m in sys.modules if m.startswith("_hermes_user_provider")]:

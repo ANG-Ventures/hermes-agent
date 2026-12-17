@@ -136,7 +136,6 @@ def _isolated_registries():
         m for m in sys.modules if m.startswith("plugins.model_providers")
     }
     provider_seam._reset("_REGISTRY", "_ALIASES")
-    providers._PROVIDER_LIST_CACHE = None
     providers._discovered = False
     providers._discovering = False
     yield
@@ -148,7 +147,6 @@ def _isolated_registries():
     ]:
         del sys.modules[mod]
     provider_seam._restore(generation)
-    providers._PROVIDER_LIST_CACHE = None
     providers._discovered = saved_discovered
     providers._discovering = False
 

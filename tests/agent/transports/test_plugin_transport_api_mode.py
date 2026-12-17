@@ -69,7 +69,6 @@ def install_dialect_plugin(tmp_path, monkeypatch):
     for _name, mode in installed:
         _REGISTRY.pop(mode, None)
     provider_seam._restore(generation)
-    _pkg._PROVIDER_LIST_CACHE = None
 
 
 def _agent_ladder_mode(provider: str, base_url: str, api_mode: str) -> str:

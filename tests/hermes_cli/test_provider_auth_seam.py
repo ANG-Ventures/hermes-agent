@@ -98,7 +98,6 @@ def install_provider(tmp_path, monkeypatch):
     import providers as _pkg
 
     provider_seam._restore(generation)
-    _pkg._PROVIDER_LIST_CACHE = None
 
 
 def _parse_auth_args(argv: list[str]) -> argparse.Namespace:

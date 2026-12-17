@@ -29,7 +29,6 @@ def _registry_generation():
     generation = provider_seam.current()
     yield
     provider_seam._restore(generation)
-    providers._PROVIDER_LIST_CACHE = None
 
 
 @pytest.fixture
