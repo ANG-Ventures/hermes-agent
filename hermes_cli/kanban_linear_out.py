@@ -374,7 +374,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     """The transport's egress decision for ``rev`` with no request ('' = may leave); a transport without one: ''.
     A card whose title and description are the pair confirmed on both sides (``kanban_linear_out_text.hash``: e.g. a
     person's text from Linear that ``clear_conflict`` applied) sends no new text, so only its other fields are
-    judged; the pre-read in :func:`_deliver` confirms it."""
+    judged; the pre-read in :func:`_deliver` confirms it. ``linear-unenrol`` keeps that table live for a re-enrol of
+    the same board, so the exception holds across the round trip."""
     decide = getattr(transport, "refusal", None)
     if decide is None:
         return ""

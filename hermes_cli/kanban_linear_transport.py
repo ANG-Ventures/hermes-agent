@@ -130,7 +130,7 @@ def build(enrollment: dict, *, post: Callable = lc.http_post,
         cid, secret = (get_secret_str(k) for k in (kms.ENV_CLIENT_ID, kms.ENV_CLIENT_SECRET))
         if not (cid and secret):
             raise TransportRefused("credentials_missing")
-        token_source = CachedToken(cid, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
+        token_source = CachedToken(cid, secret, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
     return Unbound(enrollment, token_source, post)
 
 
@@ -139,12 +139,15 @@ TOKEN_EARLY = 300.0   # a cached token is used until this many seconds before it
 
 class CachedToken:
     """The client-credentials token, minted once per expiry, not once per verb (W6 F3). Kept in the board owner's
-    home (``kanban_home()/cache/linear-token/<sha256 of the client id>.json``, file mode 0600, written whole by
-    rename) and reused until :data:`TOKEN_EARLY` seconds before its expiry. A mint without an expiry is not kept.
+    home (``kanban_home()/cache/linear-token/<sha256 of client id + NUL + client secret>.json``, file mode 0600,
+    written whole by rename; the secret itself is never written, and a caller holding another secret for the same id
+    misses the cache and mints, so a wrong secret fails authentication on its own) and reused until
+    :data:`TOKEN_EARLY` seconds before its expiry. A mint without an expiry is not kept.
     :meth:`invalidate` drops it after an auth failure. The token is never logged or printed."""
 
-    def __init__(self, client_id: str, mint: Callable[[], tuple], now: Callable[[], float] = time.time) -> None:
-        self.key = hashlib.sha256(client_id.encode("utf-8")).hexdigest()
+    def __init__(self, client_id: str, client_secret: str, mint: Callable[[], tuple],
+                 now: Callable[[], float] = time.time) -> None:
+        self.key = hashlib.sha256(f"{client_id}\0{client_secret}".encode("utf-8")).hexdigest()
         self.mint, self.now = mint, now
 
     def path(self):
@@ -157,7 +160,7 @@ class CachedToken:
             if path.stat().st_mode & 0o077:
                 return None   # readable by others: not trusted, replaced by the next mint
             rec = json.loads(path.read_text(encoding="utf-8-sig"))
-            if (rec.get("client") == self.key and isinstance(rec.get("token"), str) and rec["token"]
+            if (rec.get("key") == self.key and isinstance(rec.get("token"), str) and rec["token"]
                     and float(rec["expires_at"]) - TOKEN_EARLY > self.now()):
                 return rec["token"]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -171,7 +174,7 @@ class CachedToken:
         token, expires_in = self.mint()
         if expires_in:
             try:
-                self._write({"client": self.key, "token": token, "expires_at": self.now() + float(expires_in)})
+                self._write({"key": self.key, "token": token, "expires_at": self.now() + float(expires_in)})
             except OSError:
                 pass   # not cached: the next verb mints again
         return token
@@ -477,7 +480,8 @@ class LinearTransport:
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
                 same = got["h"] == comment_hash(node.get("body")) and got.get("id") == node.get("id")
-                state["body"] = local.get("body") if same else node.get("body")
+                # ... and the sent body must be the CURRENT local body's projection, or the local value never went
+                state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
             else:            # a record written before W6 keeps the body itself
                 state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
             return {"kind": "comment", "key": key, "state": state}
@@ -490,6 +494,14 @@ class LinearTransport:
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
+
+    @staticmethod
+    def _local_hash(local: dict) -> Optional[str]:
+        """The hash of the local comment body as it would be sent; None when it no longer projects."""
+        try:
+            return comment_hash(_project("comment", local.get("body")))
+        except TransportRefused:
+            return None
 
     @staticmethod
     def _body(issue: dict, card: dict, local_body: Optional[str]) -> str:

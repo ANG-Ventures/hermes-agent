@@ -189,7 +189,7 @@ def _cache(tmp_path, monkeypatch, clock, minted, expires=3600.0):
     def mint():
         minted.append(clock[0])
         return f"token-{len(minted)}", expires
-    return lambda: lt.CachedToken("client-synthetic", mint, now=lambda: clock[0])
+    return lambda: lt.CachedToken("client-synthetic", "secret-synthetic", mint, now=lambda: clock[0])
 
 
 def test_cached_token_is_reused_until_five_minutes_before_expiry(tmp_path, monkeypatch):
@@ -217,7 +217,8 @@ def test_auth_failure_drops_the_cached_token(tmp_path, monkeypatch, board_w1):
     assert lo.flush(conn, a, tr).status == lo.PENDING                 # token-1 refused mid-flush
     assert not source.path().exists()
     assert lo.flush(conn, a, tr).status == lo.CONFIRMED and minted == [1000.0, 1000.0]
-    assert lt.CachedToken("client-synthetic", lambda: ("never", 1.0), now=lambda: clock[0])() == "token-2"
+    cached = lt.CachedToken("client-synthetic", "secret-synthetic", lambda: ("never", 1.0), now=lambda: clock[0])
+    assert cached() == "token-2"
 
 
 def test_a_mint_without_expiry_is_not_cached(tmp_path, monkeypatch):
@@ -275,3 +276,91 @@ def test_a_record_written_before_w6_with_comment_bodies_still_reads_back(board_w
     assert got["state"]["body"] == "alpha bravo"
     fake.comments[lt.linear_id(rid)]["body"] = "charlie delta"
     assert tr.read("comment", rid)["state"]["body"] == "charlie delta"
+
+
+# --- Prism round 1 (80af143f20ee, b7ce973ae38d, 8c70cabd6708) --------------------------------------------------------
+
+def test_a_comment_record_of_an_older_body_does_not_confirm_the_current_local_body(board_w1):
+    """Prism 80af143f20ee: the record's hash and id match what Linear holds ("first"), the local body is now
+    "second": read-back must report Linear's body, not the local one it never received."""
+    conn, fake, tr = board_w1
+    a = kb.create_task(conn, title="alpha card", body="")
+    kb.add_comment(conn, a, "lane-a", "alpha bravo")
+    assert lo.flush(conn, a, tr).status == lo.CONFIRMED
+    (key, rid) = conn.execute("SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'comment'").fetchone()
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", ("charlie delta", int(key)))
+    got = tr.read("comment", rid)
+    assert got["state"]["body"] == "alpha bravo"
+    assert not lo._matches(got, lo._payload("comment", key, cap._state(conn, "comment", key)))
+
+
+def test_a_cached_token_is_not_served_to_a_caller_holding_another_secret(tmp_path, monkeypatch):
+    """Prism b7ce973ae38d: same client id, two secrets: the second mints and never reads the first's token."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "owner-home"))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    minted = []
+
+    def mint(name):
+        def go():
+            minted.append(name)
+            return f"token-{name}", 3600.0
+        return go
+    first = lt.CachedToken("client-synthetic", "secret-one", mint("one"))
+    assert first() == "token-one"
+    second = lt.CachedToken("client-synthetic", "secret-two", mint("two"))
+    assert second() == "token-two" and minted == ["one", "two"]
+    assert first() == "token-one" and minted == ["one", "two"]   # each pair keeps its own entry
+    for path in (tmp_path / "owner-home" / "cache" / "linear-token").iterdir():
+        text = path.read_text(encoding="utf-8")
+        assert "secret-one" not in text and "secret-two" not in text and "client-synthetic" not in text
+
+
+def test_person_text_released_then_unenrol_and_re_enrol_confirms_with_no_text_sent(tmp_path, monkeypatch,
+                                                                                    all_assignees_spawnable):
+    """Prism 8c70cabd6708: sync; a person's (egress-unapproved) text in Linear and a conflicting local edit;
+    linear-release --stands person; linear-unenrol; linear-sync re-enrols: the card confirms with zero text sent.
+    Across the same round trip, a local text edit made while unenrolled is judged by egress as any new text, and a
+    Linear text edit made while unenrolled is not overwritten."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _cli_board(tmp_path, monkeypatch)
+    card = kb.create_task(conn, title="alpha card", body="synthetic fixture note")
+    local = kb.create_task(conn, title="bravo card", body="synthetic fixture note")
+    remote = kb.create_task(conn, title="charlie card", body="synthetic fixture note")
+    conn.close()
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        iid, local_iid, remote_iid = (_rid(conn, "card", c) for c in (card, local, remote))
+    person = "synthetic person text"
+    assert not eg.is_synthetic_text(person, max_len=eg.MAX_BODY)        # egress would refuse it as new text
+    fake.person_edit(iid, description=person)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, card, body="synthetic record green")
+    assert cli("linear-sync")["exit"] == 3
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 0 and "flush: confirmed " in step["stdout"], step
+    assert cli("linear-unenrol")["exit"] == 0
+
+    unapproved = "Margot asked for invoice numbers"
+    remote_text = "Linear side reworded while unenrolled"
+    with contextlib.closing(kb.connect()) as conn:                        # while unenrolled
+        kb.edit_task(conn, local, body=unapproved)
+    fake.person_edit(remote_iid, description=remote_text)
+    fake.requests.clear()
+    step = cli("linear-sync")                                             # config entry still present: re-enrols
+    sent = [(op, body) for op, body in fake.requests if op in ("IssueUpdate", "IssueCreate")]
+
+    assert fake.issues[iid]["description"] == person
+    assert not [b for op, b in sent if iid in json.dumps(b)], sent      # zero text (no write at all) for the card
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED, step
+        assert kb.get_task(conn, card).body == person
+    assert unapproved not in json.dumps(fake.requests), "unapproved local text left"
+    assert fake.issues[local_iid]["description"] == "synthetic fixture note"
+    assert fake.issues[remote_iid]["description"] == remote_text        # not overwritten
+    assert not [b for op, b in sent if remote_iid in json.dumps(b)], sent
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, local) == lo.PENDING, step           # judged by egress: refused, left pending
+        assert kb.get_task(conn, remote).body == remote_text or lo.card_state(conn, remote) == lo.CONFLICT, step
+    assert f"{lo.PENDING} {local}" in step["stdout"] and "egress" in step["stdout"], step
