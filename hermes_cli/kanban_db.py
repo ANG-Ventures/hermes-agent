@@ -6894,6 +6894,11 @@ def create_task(
         model_override, provider_override
     )
     validate_route_provider(model_override, provider_override, pin_sub_reason=pin_sub_reason)
+    from hermes_cli.model_policy import personal_seat_pin_reason_error
+
+    seat_error = personal_seat_pin_reason_error(model_override, provider_override, pin_sub_reason)
+    if seat_error:
+        raise ValueError(seat_error)
     from hermes_cli.model_policy import require_flagship_authority, validate_worker_model
 
     # Flagship authority is judged ONCE, here, before any write (t_9e7ba884).
@@ -8484,6 +8489,11 @@ def _validate_model_override_args(
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
     model, provider = _resolve_stored_model_pair(model, provider)
     validate_route_provider(model, provider, pin_sub_reason=pin_sub_reason)
+    from hermes_cli.model_policy import personal_seat_pin_reason_error
+
+    seat_error = personal_seat_pin_reason_error(model, provider, pin_sub_reason)
+    if seat_error:
+        raise ValueError(seat_error)
     # Main's flagship ban (model_policy) is the one predicate. A flagship
     # route is only writable together with the ``flagship override:`` comment
     # the dispatcher's flagship gate accepts, so a route this layer writes can
