@@ -1616,9 +1616,9 @@ def _budget_cut_body(row: Mapping[str, Any], seat_names: bool) -> str:
         seat_seg = f" ({row.get('seat_absent') or SUB_UNKNOWN})"
     else:
         seat_seg = f" ({BUDGET_CUT_BEFORE_HEADERS})"
-    from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS
+    from agent.fork_ext.relay_headers import pool_capability_lane
 
-    what = "no reply" if lane.lower() in _POOL_CAPABILITY_PROVIDERS else "no first byte"
+    what = "no reply" if pool_capability_lane(lane) else "no first byte"
     return f"{what}{took} on {lane}{seat_seg}"
 
 

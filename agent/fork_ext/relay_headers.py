@@ -352,6 +352,24 @@ def on_pool_capability_relay(agent) -> bool:
     return bool(origin) and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS)
 
 
+def pool_capability_lane(provider) -> bool:
+    """:func:`on_pool_capability_relay` for a lane NAME with no agent (a ledger row): by name,
+    or by the relay origin the registry entry dials (t_4e567af3)."""
+    p = str(provider or "").strip().lower()
+    if p in _POOL_CAPABILITY_PROVIDERS:
+        return True
+    own = _relay_origins_of(frozenset({p})) if p else frozenset()
+    return bool(own & _relay_origins_of(_POOL_CAPABILITY_PROVIDERS))
+
+
+def pooled_capability_face(provider) -> bool:
+    """By NAME only: a pooled face of an error-class-v2 relay. For checks that reason about the
+    POOL's seats (capacity, allowance): a pinned face serves one seat, possibly one the pool
+    has disabled, so the pool's answer does not speak for it (t_4e567af3). Everything that is
+    about the relay the call dials uses :func:`on_pool_capability_relay` instead."""
+    return str(provider or "").strip().lower() in _POOL_CAPABILITY_PROVIDERS
+
+
 def _pool_capability_headers(agent) -> dict:
     """Per-request capability negotiation for the claude pool relays.
 
