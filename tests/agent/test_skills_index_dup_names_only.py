@@ -40,3 +40,13 @@ def test_named_posture_demotion_also_collapses():
     lines = _index_lines(_render_skills_index(TREE, {}, frozenset({"solo"}), None))
     assert "  - solo" in lines
     assert "    - pair: Pair one." in lines  # non-demoted categories untouched
+
+
+def test_note_does_not_name_marker_when_every_demoted_category_collapsed():
+    # Named-posture demotion where the only demoted category collapses to "  - solo": no "[names only]" line is
+    # printed, so the note must not tell the model to look for that marker.
+    tree = {"solo": [("solo", "Solo skill.")], "pair": [("pair", "Pair one."), ("pair-two", "Pair two.")]}
+    rendered = _render_skills_index(tree, {}, frozenset({"solo"}), None)
+    assert "  - solo" in _index_lines(rendered)
+    assert "[names only]" not in rendered
+    assert "descriptions are omitted" in rendered

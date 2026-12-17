@@ -1519,7 +1519,7 @@ def _render_skills_index(
         )
     else:
         hidden_note = (
-            "\n(Categories marked [names only] are outside the current coding "
+            "\n(Skills listed without a description are outside the current coding "
             "context, so their descriptions are omitted — the skills work "
             "normally and load with skill_view(name) as usual.)"
         )
