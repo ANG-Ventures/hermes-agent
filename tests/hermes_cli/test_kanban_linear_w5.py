@@ -129,11 +129,38 @@ def test_unenrol_retires_the_inbound_cursor_so_a_re_enrol_syncs(tmp_path, monkey
     assert "Issues" in fake.ops(), fake.ops()                               # the new enrollment polls inbound
     assert "CommentCreate" not in fake.ops(), fake.ops()                    # the imported comment is not sent back
     assert len(fake.comments) == 1
+    assert list(fake.issues) == [iid]                                       # the card keeps its Linear issue
+    assert "IssueCreate" not in fake.ops(), fake.ops()
     with contextlib.closing(kb.connect()) as conn:
         second = conn.execute("SELECT enrollment_id FROM linear_in_state").fetchone()[0]
+        assert _rid(conn, "card", card) == iid
+        assert lo.card_state(conn, card) == lo.CONFIRMED
     assert second != first
     assert imported() == 1                                                  # not imported twice
+    with contextlib.closing(kb.connect()) as conn:                          # a comment made after the re-enrol
+        kb.add_comment(conn, card, "agent", "synthetic fixture note two")
+    assert cli("linear-sync")["exit"] == 0
+    assert list(fake.issues) == [iid] and len(fake.comments) == 2
+    assert [c for c in fake.comments.values() if c.get("issue") == iid and
+            "synthetic fixture note two" in (c.get("body") or "")], fake.comments
     assert cli("linear-unenrol")["exit"] == 0
+
+
+def test_the_kept_remote_id_map_is_never_adopted_by_another_board(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 83bb8fd9f366: unenrol keeps ``kanban_linear_out_sent`` live; the W3 copy refusal still holds for it."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _cli_board(tmp_path, monkeypatch)
+    kb.create_task(conn, title="alpha card", body="")
+    conn.close()
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert "kanban_linear_out_sent" in _tables(conn) and lo.linear_settings(conn) is None
+        with pytest.raises(lo.LinearOutRefused) as exc:
+            lo.enroll(conn, "ns-synthetic", board="copy")
+        assert exc.value.code == lo.REFUSE_REPAIR and "['default'], not 'copy'" in str(exc.value)
+        assert "kanban_capture_meta" not in _tables(conn)                   # nothing enrolled
 
 
 def test_linear_operator_verbs_refused_to_non_admin_chat(tmp_path, monkeypatch, all_assignees_spawnable):
