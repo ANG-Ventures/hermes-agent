@@ -690,6 +690,44 @@ def validate_route_provider(
         raise ValueError(error)
 
 
+# Owner-seat pin reason (t_7a440fc1). claude-apx-0 is Ace's own sub. The daily
+# lane cache audit exempts a card pinned to it only when the pin reason names the
+# owner AND a ruling; any other reason reads as leakage and pages RED every day.
+# The ONE definition of that form is RULING_RE in hermes-skills
+# llm-subscriptions/sub-lane-cache-audit/scripts/lane-cache-audit.py, applied to
+# the text after ``reason=`` in the ``sub pin:`` comment. The repos share no code,
+# so this is a verbatim copy; both sides pin the same example strings
+# (tests/hermes_cli/test_kanban_seat0_pin_reason.py here, scripts/
+# test_lane_cache_audit_pin_reason.py there). Change both in one go.
+PERSONAL_SEAT_PIN_PROVIDERS = frozenset({"claude-apx-0"})
+PERSONAL_SEAT_PIN_REASON_RE = re.compile(
+    r"\b(?:Ace|owner)\b[^;\n]*?(?:Discord\s+\d{6,}|ruling)", re.I
+)
+PERSONAL_SEAT_PIN_REASON_EXAMPLE = (
+    "Ace Discord 1580367843327873079: Ares build runs on the Opus seat 0"
+)
+
+
+def personal_seat_pin_reason_error(
+    model: Optional[str], provider: Optional[str], pin_sub_reason: Optional[str],
+) -> Optional[str]:
+    """Refusal when a --pin-sub onto the owner's seat carries a reason the lane
+    cache audit will not honour (it would count every call as leakage)."""
+    reason = (pin_sub_reason or "").strip()
+    if not reason:
+        return None
+    names = [n for n in _route_provider_names(model, provider) if n in PERSONAL_SEAT_PIN_PROVIDERS]
+    if not names or PERSONAL_SEAT_PIN_REASON_RE.search(reason):
+        return None
+    return (
+        f"--pin-sub {names[0]} is the owner's personal seat: the lane cache audit counts "
+        "every call as leakage unless the reason names the owner (Ace) and the ruling "
+        "(Discord <message id>, or the word 'ruling'), with no ';' between them. "
+        "Accepted form: 'Ace Discord <id>: <why>'. Example: "
+        f"--pin-sub \"{PERSONAL_SEAT_PIN_REASON_EXAMPLE}\". Got: {reason!r}"
+    )
+
+
 SUB_PIN_COMMENT_PREFIX = "sub pin:"
 
 
