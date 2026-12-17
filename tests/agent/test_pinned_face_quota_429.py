@@ -57,6 +57,15 @@ def relay_v2_429():
                        "x-relay-eligible": "1", "x-relay-quota-window": "five_hour"})
 
 
+def relay_v2_pin_refused():
+    """The next call on that pin (relay 22:41:46 ``no_eligible scope=pinned reason=quota_seat
+    retry_after 4694``): the relay refuses the capped pin itself, v2 states quota_seat."""
+    return RelayError(503, {"error": "pinned sub unavailable: quota_seat; a pinned request is never re-routed"},
+                      {"retry-after": "4694", "x-pool-pin-refused": "quota_seat",
+                       "x-relay-error-class": "quota_seat", "x-relay-error-hop": "relay",
+                       "x-relay-seat": "sub-vps-26", "x-relay-seats-tried": "0", "x-relay-eligible": "1"})
+
+
 def _agent(provider, base_url=RELAY):
     return SimpleNamespace(provider=provider, base_url=base_url, api_mode="anthropic_messages",
                            _anthropic_base_url=base_url)
@@ -69,7 +78,8 @@ def test_pinned_face_of_a_pool_relay_negotiates_error_class_v2():
     assert rh._pool_capability_headers(_agent("anthropic", "https://api.anthropic.com")) == {}
 
 
-@pytest.mark.parametrize("error", [card_429, relay_v2_429], ids=["card", "relay_v2"])
+@pytest.mark.parametrize("error", [card_429, relay_v2_429, relay_v2_pin_refused],
+                         ids=["card", "relay_v2", "relay_v2_pin_refused"])
 def test_pinned_5h_429_moves_on_without_sleeping(error):
     agent = make_agent([], provider="claude-alx-26")
     agent.base_url = agent._anthropic_base_url = RELAY
