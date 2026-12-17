@@ -1519,7 +1519,7 @@ def _render_skills_index(
         )
     else:
         hidden_note = (
-            "\n(Categories marked [names only] are outside the current coding "
+            "\n(Skills listed without a description are outside the current coding "
             "context, so their descriptions are omitted — the skills work "
             "normally and load with skill_view(name) as usual.)"
         )
@@ -1533,6 +1533,10 @@ def _render_skills_index(
             # Promoted skills keep full descriptions even in a demoted category (the per-task allowlist).
             cat_promoted = sorted({(n, d) for n, d in entries if n in _promoted}, key=lambda x: x[0])
             names = sorted({n for n, _ in entries if n not in _promoted})
+            if names == [category] and not cat_promoted:
+                # A category that only holds its own-named skill: print the name once, not "x [names only]: x".
+                index_lines.append(f"  - {category}")
+                continue
             if names:
                 index_lines.append(f"  {category} [names only]: {', '.join(names)}")
             elif cat_promoted:

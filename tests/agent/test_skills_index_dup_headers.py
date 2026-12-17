@@ -66,12 +66,17 @@ def test_duplicate_entries_of_one_name_still_collapse_first_wins():
     assert _index_lines(_render_skills_index(tree, {}, None, None)) == ["  - solo: first"]
 
 
-def test_demoted_rendering_unchanged():
+def test_demoted_rendering():
+    # Own-named single-skill categories print the name once (t_e9767767); everything else is unchanged.
     after = _index_lines(_render_skills_index(TREE, DESCS, frozenset({"1password", "github"}), None))
-    assert "  1password [names only]: 1password" in after
+    assert "  - 1password" in after
     assert "  github [names only]: github, github-auth" in after
     star = _index_lines(_render_skills_index(TREE, DESCS, frozenset({"*"}), None))
-    assert star == [f"  {c} [names only]: {', '.join(sorted(n for n, _ in TREE[c]))}" for c in sorted(TREE)]
+    solo = {c for c, e in TREE.items() if {n for n, _ in e} == {c}}
+    assert star == [
+        f"  - {c}" if c in solo else f"  {c} [names only]: {', '.join(sorted(n for n, _ in TREE[c]))}"
+        for c in sorted(TREE)
+    ]
 
 
 def test_promoted_skill_in_demoted_category_unchanged():
