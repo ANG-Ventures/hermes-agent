@@ -601,8 +601,9 @@ def _lane_ahead(agent: Any) -> bool:
 def _capacity(agent: Any) -> Optional[dict]:
     """The relay's capacity answer for the agent's current pool lane, else None."""
     try:
-        from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS
-        if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_CAPABILITY_PROVIDERS:
+        from agent.fork_ext.relay_headers import pooled_capability_face
+        # Pooled faces only: capacity counts the POOL's seats, a pinned face serves one.
+        if not pooled_capability_face(getattr(agent, "provider", "")):
             return None
         from agent.fork_ext.relay_capacity import model_capacity
         return model_capacity(getattr(agent, "base_url", "") or "", getattr(agent, "model", "") or "")
@@ -756,8 +757,8 @@ def _allowance_phrase(info: dict, *, shared: bool) -> Optional[str]:
 
 def _inflight(agent: Any) -> Optional[dict]:
     """The relay's ``/inflight`` answer for this session (one GET, <= 300 ms), else None."""
-    from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS, fetch_relay_stage
-    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_CAPABILITY_PROVIDERS:
+    from agent.fork_ext.relay_headers import fetch_relay_stage, on_pool_capability_relay
+    if not on_pool_capability_relay(agent):   # a pinned face's call is in the same relay's /inflight
         return None
     return fetch_relay_stage(getattr(agent, "base_url", "") or "",
                              getattr(agent, "session_id", None))
@@ -878,8 +879,8 @@ def _buffering_lane(agent: Any) -> bool:
     reads as "no first reply". Wording only; the clock and the cut are unchanged.
     t_8d6b8e30: a relay that says ``x-relay-streaming: 1`` streams after its commit
     point, so its wait IS a real no-first-byte wait and keeps the plain wording."""
-    from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS, relay_streams
-    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_CAPABILITY_PROVIDERS:
+    from agent.fork_ext.relay_headers import on_pool_capability_relay, relay_streams
+    if not on_pool_capability_relay(agent):   # a pinned face is buffered by the same relay
         return False
     return not relay_streams(getattr(agent, "base_url", "") or "")
 

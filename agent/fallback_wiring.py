@@ -316,8 +316,9 @@ def _primary_capacity_hold(agent: Any) -> Optional[str]:
         # Every pool relay face (alr, dtlr, btpr, bpr ...), not only the /eligibility
         # warm-seat lanes: dtlr has no seat signal, so without this its episodes
         # returned on the ``transient`` branch the moment the cooldown passed.
-        from agent.fork_ext.relay_headers import _POOL_CAPABILITY_PROVIDERS
-        if provider.strip().lower() not in _POOL_CAPABILITY_PROVIDERS or not base_url or not model:
+        # Pooled faces only: the hold reads the POOL's seats, a pinned face serves one seat.
+        from agent.fork_ext.relay_headers import pooled_capability_face
+        if not pooled_capability_face(provider) or not base_url or not model:
             return None
         from agent.fork_ext.relay_capacity import capacity_phrase, exhausted, model_capacity
         cap = model_capacity(base_url, model)
