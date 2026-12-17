@@ -480,6 +480,15 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://platform.kimi.ai/",
         pricing_version="moonshot-kimi-k3.1-pro-highspeed-2026-10-28",
     ),
+    # ── Refuseless (api.refuseless.com, metered) ─────────────────────────
+    # Vendor pricing page + /v1/models, read by the operator 2026-12-15
+    # (t_93bc04af): $1.40/M in, $0.14/M cached in, $2.80/M out. No cache-write
+    # rate published. Keyed on the provider "refuseless"; resolve_billing_route
+    # attributes a turn to it by provider name or base-URL host only.
+    ("refuseless", "kimi-k3.1-pro-abliterated"): _snap(
+        "1.40", "2.80", "0.14", version="refuseless-kimi-k3.1-pro-abliterated-2026-12-15",
+        url="https://api.refuseless.com/v1/models",
+    ),
     # ── Moonshot Kimi K2.x (membership ids the cpa proxy serves) ──────────
     # Notional list prices so these turns read "estimated", not "unknown"
     # (t_a9b4f1ad). Membership cash cost stays $0. Source: models.dev
@@ -2810,6 +2819,9 @@ def resolve_billing_route(
         # from the same official-docs Grok snapshot as the notional xai-oauth relay.
         elif provider_name in {"xai", "xai-api", "x-ai"} or host("api.x.ai"):
             snapshot_provider = "xai"
+        # Refuseless (t_93bc04af): by provider name or recorded base-URL host, nothing else.
+        elif provider_name in {"refuseless", "custom:refuseless"} or host("api.refuseless.com"):
+            snapshot_provider = "refuseless"
     if snapshot_provider:
         return BillingRoute(provider=snapshot_provider, model=bare, base_url=url, billing_mode="official_docs_snapshot")
     if provider_name in {"custom", "local"} or (base and base_url_hostname(base) in ("localhost", "127.0.0.1")):
@@ -3003,6 +3015,9 @@ def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]
         served = _GEMINI_BRIDGE_SLUG_ALIASES.get((route.model or "").lower().strip())
         if served:
             return _OFFICIAL_DOCS_PRICING.get(("google", served))
+    # Refuseless bills its own tariff, not the model vendor's: an unlisted id stays unpriced.
+    if route.provider == "refuseless":
+        return None
     vendor = _infer_vendor_from_model(route.model)
     if vendor and vendor != route.provider:
         return _lookup_official_docs_pricing(
