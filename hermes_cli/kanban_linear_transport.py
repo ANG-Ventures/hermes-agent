@@ -87,14 +87,50 @@ def linear_id(remote_id: str) -> str:
     return str(uuid.UUID(bytes=uuid.UUID(remote_id).bytes, version=4))
 
 
-def _project(field: str, text: Any) -> str:
-    """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps)."""
+SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
+
+
+def _project(field: str, text: Any, real_text: bool = False) -> str:
+    """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
+    board's ``real_text`` approval): any text within the same caps passes unless ``agent.redact.redact_for_egress``
+    (the runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
+    if real_text:
+        value = "" if value is None and field == "body" else value
+        if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
+            raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
+        from agent.redact import redact_for_egress
+        if redact_for_egress(value) != value:
+            raise TransportRefused(f"egress:{SECRET_PATTERN}:{field}")
+        return value
     try:
         return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
     except eg._Deny as deny:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
+
+
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False) -> str:
+    """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
+    ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
+    :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
+    try:
+        if rev.payload.get("deleted") and rev.kind != "link":
+            raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
+        st = rev.payload.get("state") or {}
+        if rev.kind == "card":
+            if texts:
+                _project("title", st.get("title"), real_text)
+                _project("body", st.get("body"), real_text)
+            if st.get("status") not in eg.STATUSES:
+                raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+        elif rev.kind == "comment":
+            _project("comment", st.get("body"), real_text)
+        elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
+            raise TransportRefused("egress:link_kind_unapproved")
+    except TransportRefused as exc:
+        return f"{rev.kind} {rev.key}: {exc.code}"
+    return ""
 
 
 def _prefix(body: Optional[str]) -> str:
@@ -114,7 +150,7 @@ class Unbound:
     def bind(self, conn: sqlite3.Connection) -> "LinearTransport":
         e = self.enrollment
         return LinearTransport(conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"],
-                               post=self.post)
+                               post=self.post, real_text=bool(e.get("real_text")))
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -219,11 +255,13 @@ def comment_hash(text: Optional[str]) -> str:
 
 class LinearTransport:
     def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
-                 workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep) -> None:
+                 workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
+                 real_text: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
+        self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -345,23 +383,7 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = ""
-        try:
-            if rev.payload.get("deleted") and rev.kind != "link":
-                raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
-            st = rev.payload.get("state") or {}
-            if rev.kind == "card":
-                if texts:
-                    _project("title", st.get("title"))
-                    _project("body", st.get("body"))
-                if st.get("status") not in eg.STATUSES:
-                    raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
-            elif rev.kind == "comment":
-                _project("comment", st.get("body"))
-            elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
-                raise TransportRefused("egress:link_kind_unapproved")
-        except TransportRefused as exc:
-            self.last_refusal = f"{rev.kind} {rev.key}: {exc.code}"
+        self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text)
         return self.last_refusal
 
     def send(self, rev: lo.Revision) -> None:
@@ -379,7 +401,7 @@ class LinearTransport:
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        title, body = _project("title", st["title"]), _project("body", st["body"])
+        title, body = _project("title", st["title"], self.real_text), _project("body", st["body"], self.real_text)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         self.setup()
@@ -412,7 +434,7 @@ class LinearTransport:
 
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        body = _project("comment", st["body"])
+        body = _project("comment", st["body"], self.real_text)
         issue = self._card_issue(st["task_id"])
         # "already exists" = an earlier create landed; comments are append-only, never edited from here
         self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
@@ -495,11 +517,10 @@ class LinearTransport:
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
 
-    @staticmethod
-    def _local_hash(local: dict) -> Optional[str]:
+    def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
         try:
-            return comment_hash(_project("comment", local.get("body")))
+            return comment_hash(_project("comment", local.get("body"), self.real_text))
         except TransportRefused:
             return None
 

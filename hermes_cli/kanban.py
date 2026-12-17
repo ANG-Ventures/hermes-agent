@@ -5687,9 +5687,14 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
                 return _err(f"kanban: refused: board {board!r} is not kanban.backend.boards.{board}: linear", 2)
             enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
             keys = ("namespace", "team_id", "workspace_id")
-            if not isinstance(enr, dict) or sorted(enr) != list(keys) or not all(isinstance(enr[k], str) for k in keys):
+            real = isinstance(enr, dict) and "real_text" in enr and kbs.real_text_approved(enr)
+            if (not isinstance(enr, dict) or sorted(set(enr) - ({"real_text"} if real else set())) != list(keys)
+                    or not all(isinstance(enr[k], str) for k in keys)):
                 return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
                             "(strings)", 2)
+            enr = {k: enr[k] for k in keys} | ({"real_text": True} if real else {})
+        if getattr(args, "dry_run", False):
+            return _linear_dry_run(conn, board, enr)
         try:   # the gate's construction path; credentials through the caller's secret scope
             unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
         except klt.TransportRefused:
@@ -5719,6 +5724,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
             rep = li.PollReport()
         if tr.native_skipped:  # issues created in Linear are not taken in by this slice
             print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
+        with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
+            lo.refresh_excluded(conn)
+        print(_linear_disposition(conn))
         cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
         cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
         for card in sorted(cards):
@@ -5735,6 +5743,45 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
                 sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
                 print(f"{out.status} {card}: {tr.last_refusal if sent else out.reason or 'newer local change'}")
     return 3 if held else 0
+
+
+def _linear_disposition(conn) -> str:
+    """P2: the board's cards as ``linear-sync`` takes them, one line: included, and excluded per status."""
+    from hermes_cli import kanban_linear_out as lo
+    included, excluded = lo.disposition(conn)
+    per = ", ".join(f"{status}={n}" for status, n in excluded.items())
+    return f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
+
+
+def _linear_dry_run(conn, board: str, settings: dict) -> int:
+    """P3, ``linear-sync --dry-run``: no request and no write to the board. The board is copied to a temporary
+    file; the copy is enrolled exactly as a real run would enrol it and :func:`kanban_linear_out.plan` decides there
+    what the flush would send, then the copy is deleted. Exit 0: nothing would be refused; 3: something would be;
+    2: the enrolment itself would be refused."""
+    import sqlite3
+    import tempfile
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as klt
+
+    class _Decide:   # the transport's egress decision, with no transport
+        def refusal(self, rev, *, texts: bool = True) -> str:
+            return klt.egress_refusal(rev, texts=texts, real_text=bool(settings.get("real_text")))
+
+    with tempfile.TemporaryDirectory(prefix="kanban-linear-dry-run-") as tmp:
+        path = Path(tmp) / "kanban.db"
+        with contextlib.closing(sqlite3.connect(path)) as dst:
+            conn.backup(dst)
+        with contextlib.closing(kbc.connect(path)) as copy:
+            try:
+                lo.enroll(copy, settings["namespace"], board=board)
+            except lo.LinearOutRefused as exc:
+                return _err(f"kanban: dry run: {exc}", 2)
+            counts, refused = lo.plan(copy, _Decide())
+            print(_linear_disposition(copy))
+    print(f"dry run: would send cards={counts['card']} comments={counts['comment']} links={counts['link']}; "
+          f"refused={len(refused)}; nothing sent, nothing changed")
+    for why in refused:
+        print(f"refused {why}")
+    return 3 if refused else 0
 
 
 def _linear_bound(conn, verb: str):

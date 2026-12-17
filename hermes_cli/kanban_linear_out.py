@@ -69,9 +69,83 @@ _SCHEMA = (
     # refuses them on any other board (a board exported and imported as a new one carries them along).
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
     " enrollment_id TEXT NOT NULL, board TEXT NOT NULL DEFAULT '')",
+    # P2: the cards a fresh enrollment left out (not active, not linked to an active card). Rows are only ever
+    # removed (reopen, a link to an included card): a card created later is never in it, so it is included.
+    "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
-              "kanban_linear_out_text", "kanban_linear_out_meta")
+              "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded")
+INACTIVE = ("done", "archived", "cancelled")   # P2: a card in one of these is not active
+REFUSE_TOO_LARGE = "linear_enrol_too_large"
+# P2: a card in the excluded table that is still inactive and linked to no included card. One hop here; the
+# transitive closure is :func:`refresh_excluded`'s, run before every send decision.
+_EXCLUDED = (
+    "SELECT x.card FROM kanban_linear_out_excluded x JOIN tasks t ON t.id = x.card "
+    f"WHERE t.status IN ({', '.join(repr(s) for s in INACTIVE)}) AND NOT EXISTS (SELECT 1 FROM task_links l WHERE"
+    " (l.parent_id = x.card AND l.child_id NOT IN (SELECT card FROM kanban_linear_out_excluded))"
+    " OR (l.child_id = x.card AND l.parent_id NOT IN (SELECT card FROM kanban_linear_out_excluded)))")
+
+
+def _has_excluded(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'kanban_linear_out_excluded'").fetchone() is not None
+
+
+def excluded_cards(conn: sqlite3.Connection, card: Optional[str] = None) -> set:
+    """P2: the cards this enrollment does not sync (all of them, or ``card`` if it is one). Read only. Such a card
+    is never pending, never sent, never blocks a claim; its local verbs work as on any board."""
+    if not _has_excluded(conn):
+        return set()
+    sql, args = (_EXCLUDED + " AND x.card = ?", (card,)) if card is not None else (_EXCLUDED, ())
+    return {str(r[0]) for r in conn.execute(sql, args)}
+
+
+def refresh_excluded(conn: sqlite3.Connection) -> None:
+    """Drop from the excluded table every card that is active again or linked, at any distance, to an included
+    card (a reopen, a new link). Inside the caller's write transaction."""
+    if _has_excluded(conn):
+        while conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_EXCLUDED})").rowcount:
+            pass
+
+
+def _exclude_inactive(conn: sqlite3.Connection) -> None:
+    """A fresh enrollment's disposition: every card starts excluded, then the active ones and their link closure are
+    taken back in. Inside the caller's write transaction."""
+    conn.execute("DELETE FROM kanban_linear_out_excluded")
+    conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks")
+    refresh_excluded(conn)
+
+
+def disposition(conn: sqlite3.Connection) -> tuple[int, dict]:
+    """``(included, {status: excluded count})`` of the board's cards. Read only."""
+    excluded = excluded_cards(conn)
+    by_status: dict = {}
+    total = 0
+    for card, status in conn.execute("SELECT id, status FROM tasks"):
+        total += 1
+        if card in excluded:
+            by_status[status] = by_status.get(status, 0) + 1
+    return total - sum(by_status.values()), dict(sorted(by_status.items()))
+
+
+def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
+    """A fresh enrollment whose included cards exceed the egress caps (``MAX_CARDS`` cards, ``MAX_COMMENTS``
+    comments on one card) is refused whole, never truncated. Computed in a transaction that is rolled back."""
+    from hermes_cli import kanban_mirror_egress as eg
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_SCHEMA[-1])
+        _exclude_inactive(conn)
+        cards = conn.execute("SELECT COUNT(*) FROM tasks WHERE id NOT IN "
+                             "(SELECT card FROM kanban_linear_out_excluded)").fetchone()[0]
+        most = conn.execute("SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) AS n FROM task_comments WHERE task_id "
+                            "NOT IN (SELECT card FROM kanban_linear_out_excluded) GROUP BY task_id)").fetchone()[0]
+    finally:
+        conn.execute("ROLLBACK")
+    if cards > eg.MAX_CARDS or most > eg.MAX_COMMENTS:
+        return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {eg.MAX_CARDS}) and up to {most} "
+                f"comment(s) on one of them (cap {eg.MAX_COMMENTS}); nothing enrolled, nothing sent")
+    return None
 
 
 class LinearOutRefused(RuntimeError):
@@ -180,6 +254,9 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         if kept and kept != {board}:   # the remote id map unenrol kept is adopted only by the board that sent it
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
                                    f"{sorted(kept)!r}, not {board!r}; nothing changed")
+        too_large = _size_refusal(conn) if current is None else None
+        if too_large:
+            raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)
@@ -187,6 +264,8 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
+            if current is None:   # P2: a fresh enrollment takes the active cards and their link closure only
+                _exclude_inactive(conn)
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                                 "AND name = 'linear_in_comments'").fetchone():
                 # a re-enrol's snapshot: a comment imported from Linear came from there; never send it back
@@ -211,7 +290,10 @@ _CARD_KEYS = (
 
 
 def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int]]:
-    """``(kind, key, generation)`` of every captured revision of ``card`` Linear has not confirmed."""
+    """``(kind, key, generation)`` of every captured revision of ``card`` Linear has not confirmed; none for a card
+    the enrollment excludes (:func:`excluded_cards`)."""
+    if excluded_cards(conn, card):
+        return []
     return [(str(k), str(key), int(g)) for k, key, g in conn.execute(_CARD_KEYS, {"id": card}).fetchall()]
 
 
@@ -421,6 +503,9 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             raise cap.CaptureUnsupported("board is not enrolled for capture")
         if enrollment_id is not None and enr.enrollment_id != enrollment_id:
             return Outcome(PENDING, "enrollment_changed")
+        if _has_excluded(conn) and conn.execute("SELECT 1 FROM kanban_linear_out_excluded LIMIT 1").fetchone():
+            with _txn(conn):   # P2: a reopened or newly linked card is in from now on, before anything is decided
+                refresh_excluded(conn)
         if _conflicted(conn, card):
             return Outcome(CONFLICT, "conflict_recorded")
         for kind, key, _ in unconfirmed(conn, card):
@@ -455,6 +540,52 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             return Outcome(PENDING, skipped, sent, done)
         # A write committed after a snapshot leaves a newer generation: still pending.
         return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
+
+
+def plan(conn: sqlite3.Connection, refusal: Any) -> tuple[dict, list]:
+    """P3, ``linear-sync --dry-run``: what the flush loop of a real run would deliver, decided locally with no
+    request. ``refusal``: an object with the transport's ``refusal(rev, texts=)`` (no I/O). Returns ``({"card": n,
+    "comment": n, "link": n}, ["<card>: <kind> <key>: <code naming the field>", ...])``. Same order and rules as
+    :func:`flush` (a refused card revision stops that card; a refused comment or link is skipped); held cards send
+    nothing. Run it on a COPY of the board:
+    a fresh board must be enrolled to be planned, and the copy is where that happens."""
+    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
+    enr = cap.enrollment(conn)
+    counts = {"card": 0, "comment": 0, "link": 0}
+    refused: list = []
+    seen: set = set()
+    stopped: set = set()   # cards whose own revision is refused: a link to one cannot reach its issue either
+    links: list = []
+    with _txn(conn):
+        refresh_excluded(conn)
+    for card in sorted({c for touched in dirty(conn).values() for c in touched}):
+        if conflict_hold(conn, card) or not sendable(conn, card):
+            continue
+        for kind, key, _ in unconfirmed(conn, card):
+            if (kind, key) in seen:
+                continue
+            seen.add((kind, key))
+            snap = _snapshot(conn, enr, kind, key)
+            if snap is None:
+                continue
+            why = _refusal(conn, refusal, Revision(kind, key, snap[0], "", snap[1]))
+            if why:
+                refused.append(f"{card}: {why}")
+                if kind == "card":
+                    stopped.add(card)
+                    break
+                continue
+            if kind == "link":
+                links.append((card, key))
+            else:
+                counts[kind] += 1
+    for card, key in links:
+        held = set(key.split(">", 1)) & stopped
+        if held:
+            refused.append(f"{card}: link {key}: card_refused:{min(held)}")
+        else:
+            counts["link"] += 1
+    return counts, refused
 
 
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:
