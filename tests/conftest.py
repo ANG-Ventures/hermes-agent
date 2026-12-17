@@ -26,6 +26,8 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
+import weakref
 from pathlib import Path
 
 import pytest
@@ -794,7 +796,9 @@ _LANE_DOOR_PORTS = frozenset(
 )
 _REAL_CONNECT_OK_MARK = "real_connect_ok"
 _WILDCARD_HOSTS = ("0.0.0.0", "::")
-_connect_guard_state = {"attempts": None, "off": False, "bound": set()}
+# "bound": live socket -> (family, host, port) of its bind. Weak keys, and a closed socket (fileno -1) no longer
+# exempts its address, so a fake server the test has closed cannot unguard a production listener on that port.
+_connect_guard_state = {"attempts": None, "off": False, "bound": weakref.WeakKeyDictionary(), "lock": threading.Lock()}
 
 
 def _guard_host(host):
@@ -836,14 +840,19 @@ def _connect_refusal(sock, address):
     except (TypeError, ValueError):
         return None
     host = _guard_host(address[0])
-    bound = _connect_guard_state["bound"]
     loopback = _guard_is_loopback(host) or host in _WILDCARD_HOSTS  # connect to 0.0.0.0 / :: is local
     if loopback and port not in _LANE_DOOR_PORTS:
         return None
-    if (host, port) in bound or any((w, port) in bound for w in _WILDCARD_HOSTS):
-        return None
-    if loopback and any(p == port and _guard_is_loopback(h) for h, p in bound):
-        return None  # the test's own listener on another loopback alias (127.0.0.1 vs ::1)
+    with _connect_guard_state["lock"]:
+        bound = list(_connect_guard_state["bound"].items())
+    for owner, (family, bound_host, bound_port) in bound:
+        # Exempt only a destination a LIVE socket of this process holds, in the same address family: the exact
+        # address, or a loopback destination of a wildcard bind (0.0.0.0 / :: accept it). A wildcard never
+        # exempts a remote host, and a bind in one family never covers the other family's listener.
+        if bound_port != port or family != sock.family or owner.fileno() == -1:
+            continue
+        if bound_host == host or (loopback and bound_host in _WILDCARD_HOSTS):
+            return None
     kind = "loopback lane-door port" if loopback else "non-loopback address"
     return f"{address[0]}:{port} ({kind})"
 
@@ -900,7 +909,8 @@ def _install_connect_guard():
         if self.family in (_s.AF_INET, _s.AF_INET6):
             try:
                 name = self.getsockname()
-                _connect_guard_state["bound"].add((_guard_host(name[0]), int(name[1])))
+                with _connect_guard_state["lock"]:
+                    _connect_guard_state["bound"][self] = (self.family, _guard_host(name[0]), int(name[1]))
             except (OSError, TypeError, ValueError, IndexError):
                 pass
         return result

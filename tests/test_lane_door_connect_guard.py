@@ -72,6 +72,58 @@ def test_listener_the_test_bound_on_a_lane_door_port_is_allowed(_no_lane_door_co
     assert _no_lane_door_connect == []
 
 
+def _bind_free_lane_door_port(host="127.0.0.1", family=socket.AF_INET):
+    """A socket bound to the first lane-door port no live service holds on this host, else skip."""
+    for port in sorted(_LANE_DOOR_PORTS):
+        srv = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            srv.bind((host, port))
+            return srv, port
+        except OSError:
+            srv.close()
+    pytest.skip("every lane-door port is taken on this host: nothing to bind")
+
+
+def test_closed_listener_no_longer_exempts_its_port(_no_lane_door_connect):
+    srv, port = _bind_free_lane_door_port()
+    srv.close()
+    with socket.socket() as s:
+        assert s.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"127.0.0.1:{port} (loopback lane-door port)"]
+    _no_lane_door_connect.clear()
+
+
+def test_wildcard_bind_does_not_exempt_a_remote_host(_no_lane_door_connect):
+    with socket.socket() as srv:
+        srv.bind(("0.0.0.0", 0))
+        port = srv.getsockname()[1]
+        with socket.socket() as s:
+            assert s.connect_ex(("100.96.183.86", port)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"100.96.183.86:{port} (non-loopback address)"]
+    _no_lane_door_connect.clear()
+
+
+def test_wildcard_bind_on_a_lane_door_port_exempts_loopback(_no_lane_door_connect):
+    srv, port = _bind_free_lane_door_port("0.0.0.0")
+    with srv:
+        srv.listen(1)
+        _connect("127.0.0.1", port)
+    assert _no_lane_door_connect == []
+
+
+def test_bind_in_one_family_does_not_cover_the_other(_no_lane_door_connect):
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this host")
+    try:
+        srv, port = _bind_free_lane_door_port("::1", socket.AF_INET6)
+    except OSError:
+        pytest.skip("cannot bind ::1 on this host")
+    with srv, socket.socket() as s:
+        assert s.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+    assert [d for d, _ in _no_lane_door_connect] == [f"127.0.0.1:{port} (loopback lane-door port)"]
+    _no_lane_door_connect.clear()
+
+
 def test_failure_names_every_destination_and_caller():
     text = _lane_door_failure("tests/x.py::t", [("127.0.0.1:18810 (loopback lane-door port)", "agent/a.py:1")] * 3
                               + [("100.64.0.9:3556 (non-loopback address)", "tools/b.py:2")])
@@ -85,7 +137,9 @@ def test_swallowed_refusal_still_fails_the_test_at_teardown(tmp_path):
     the reasoned opt-out marker lifts the guard; the marker without a reason is refused."""
     from tests.conftest import PROJECT_ROOT
 
-    case = PROJECT_ROOT / "tests" / f"test_zz_lane_door_guard_probe_{os.getpid()}.py"
+    # No test_ prefix: a concurrent pytest collecting tests/ must not pick the probe up; a path given on the
+    # command line is collected whatever its name. It stays under tests/ so tests/conftest.py applies to it.
+    case = PROJECT_ROOT / "tests" / f"_lane_door_guard_probe_{os.getpid()}.py"
     case.write_text(textwrap.dedent("""
         import socket
         import pytest
