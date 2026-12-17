@@ -63,20 +63,27 @@ def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
     """Client-credentials token. Raises :class:`TokenPaced` on 429 (with its Retry-After),
     :class:`TokenRefused` on 400/401/403 or a 200 without a token, and OSError on anything else
     (a transient failure). Messages name only the HTTP status: an odd reply's body may carry a secret."""
+    return mint_token_expiring(token_url, client_id, client_secret)[0]
+
+
+def mint_token_expiring(token_url: str, client_id: str, client_secret: str) -> tuple[str, Optional[float]]:
+    """:func:`mint_token` plus the reply's ``expires_in`` in seconds (None when absent or not a positive number)."""
     form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": client_id,
                                    "client_secret": client_secret, "scope": "read,write"}).encode()
     status, headers, raw = http_post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"})
     if status == 429:
         raise TokenPaced(retry_after(headers, 60.0))
     try:
-        token = json.loads(raw).get("access_token")
+        reply = json.loads(raw)
+        token, expires = reply.get("access_token"), reply.get("expires_in")
     except (ValueError, AttributeError):
-        token = None
+        token = expires = None
     if status in (400, 401, 403) or (status == 200 and not token):
         raise TokenRefused(f"token mint returned HTTP {status} (body not shown)")
     if status != 200:
         raise OSError(f"token mint returned HTTP {status} (body not shown)")
-    return token
+    ok = isinstance(expires, (int, float)) and not isinstance(expires, bool) and expires > 0
+    return token, float(expires) if ok else None
 
 
 def check_team_pin(op: str, variables: dict, team_id: str, owned: Container[str],

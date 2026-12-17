@@ -2227,7 +2227,9 @@ def _with_linear(handler):
         out = handler(args, **kw)
         if not marks:
             return out
-        receipt = after_verb(marks)   # only what the call wrote: a returned or named card id is never flushed
+        # only what the call wrote: a returned or named card id is never flushed; a named one only goes first
+        named = [(args or {}).get(k) for k in ("task_id", "parent_id", "child_id")]
+        receipt = after_verb(marks, [t for t in named if isinstance(t, str)])
         if receipt is None:
             return out
         try:

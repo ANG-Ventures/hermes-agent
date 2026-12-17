@@ -370,6 +370,23 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     return CONFLICT, "readback_mismatch", 1
 
 
+def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> str:
+    """The transport's egress decision for ``rev`` with no request ('' = may leave); a transport without one: ''.
+    A card whose title and description are the pair confirmed on both sides (``kanban_linear_out_text.hash``: e.g. a
+    person's text from Linear that ``clear_conflict`` applied) sends no new text, so only its other fields are
+    judged; the pre-read in :func:`_deliver` confirms it."""
+    decide = getattr(transport, "refusal", None)
+    if decide is None:
+        return ""
+    texts = _texts(rev.payload) if rev.kind == "card" else None
+    if texts is not None:
+        held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
+                                 (rev.key,)).fetchall())
+        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):
+            return decide(rev, texts=False) or ""
+    return decide(rev) or ""
+
+
 def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict]]:
     """The key's newest captured generation and the state it carries, read together; None once confirmed."""
     conn.execute("BEGIN")
@@ -388,10 +405,12 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
 def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None,
           enrollment_id: Optional[str] = None) -> Outcome:
     """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
-    confirmed. Checked at send time, per revision: when ``card`` or a gating parent holds a recorded conflict, nothing
-    more is sent (CONFLICT with that hold); a link whose child (the issue it writes to) is held that way is skipped,
-    stays pending, and the card's other revisions still go (PENDING ``link_held`` at the end). ``comments``: the
-    append coordinator that carries the one hold comment (None: hold, no comment).
+    confirmed. A revision the transport's egress refuses (``transport.refusal``) costs no request: a refused card
+    revision stops the card (PENDING with the reason); a refused comment or link stays pending with its reason and
+    the card's later revisions still go. Checked at send time, per revision: when ``card`` or a gating parent holds
+    a recorded conflict, nothing more is sent (CONFLICT with that hold); a link whose child (the issue it writes to)
+    is held that way is skipped, stays pending, and the card's other revisions still go (PENDING ``link_held`` at the
+    end). ``comments``: the append coordinator that carries the one hold comment (None: hold, no comment).
     ``enrollment_id``: the enrollment ``transport`` was built for; any other one under the lock sends nothing."""
     sent = done = 0
     skipped = ""
@@ -419,7 +438,14 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             if snap is None:
                 continue
             rid = _remote_id(conn, enr.enrollment_id, kind, key)
-            status, reason, sends = _deliver(conn, transport, Revision(kind, key, snap[0], rid, snap[1]), comments)
+            rev = Revision(kind, key, snap[0], rid, snap[1])
+            refused = _refusal(conn, transport, rev)
+            if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+                if kind == "card":
+                    return Outcome(PENDING, refused, sent, done)
+                skipped = skipped or refused   # a comment or link is independent of the card's own fields
+                continue
+            status, reason, sends = _deliver(conn, transport, rev, comments)
             sent += sends
             if status != CONFIRMED:
                 return Outcome(status, reason, sent, done)
@@ -510,6 +536,8 @@ class Gate:
 
 
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
+INLINE_CARDS = 10   # W6 F2: the most cards one verb flushes inline (its targeted card first); the rest wait for sync
+LEFT_FOR_SYNC = "left_for_sync"
 
 
 class _Unavailable:
@@ -609,10 +637,12 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
     return Gate(transport, enr.enrollment_id)
 
 
-def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
-    """Flush the :func:`sendable` ones of ``cards`` on a connection of its own, for ``gate``'s enrollment only, for
-    at most :data:`FLUSH_BUDGET_SECONDS` in total. Returns ``(status, reason)`` for every card not confirmed: a held
-    card as ``(CONFLICT, "<card>: <hold>")`` with nothing sent, ``(PENDING, "timeout")`` when the budget ran out."""
+def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = None) -> list[tuple[str, str]]:
+    """Flush the :func:`sendable` ones of ``cards`` (in the order given) on a connection of its own, for ``gate``'s
+    enrollment only, for at most :data:`FLUSH_BUDGET_SECONDS` in total. Returns ``(status, reason)`` for every card
+    not confirmed: a held card as ``(CONFLICT, "<card>: <hold>")`` with nothing sent, ``(PENDING, "timeout")`` when
+    the budget ran out. ``limit``: at most that many cards are flushed; each sendable card past it is returned as
+    ``(PENDING, "<card>: LEFT_FOR_SYNC")`` with nothing sent."""
     import contextvars
     import threading
     from pathlib import Path
@@ -627,12 +657,15 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
             return
         try:
             todo = []
-            for card in sorted(cards):   # the local decision first: a held or confirmed card never reaches a transport
+            for card in dict.fromkeys(cards):   # local decision first: a held or confirmed card reaches no transport
                 held = conflict_hold(conn, card)
                 if held:
                     found.append((CONFLICT, f"{card}: {held}"))
                 elif sendable(conn, card):
                     todo.append(card)
+            if limit is not None and len(todo) > limit:   # W6 F2: the rest wait for linear-sync and the claim door
+                found.extend((PENDING, f"{card}: {LEFT_FOR_SYNC}") for card in todo[limit:])
+                todo = todo[:limit]
             if not todo:
                 return
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
@@ -651,7 +684,9 @@ def _flush_bounded(path: str, gate: Gate, cards: Any) -> list[tuple[str, str]]:
     worker = threading.Thread(target=ctx.run, args=(run,), name="kanban-linear-flush", daemon=True)
     worker.start()
     worker.join(FLUSH_BUDGET_SECONDS)
-    return [(PENDING, "timeout")] if worker.is_alive() else found
+    if worker.is_alive():
+        return [(PENDING, "timeout"), *(f for f in list(found) if f[1].endswith(f": {LEFT_FOR_SYNC}"))]
+    return found
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:
@@ -711,17 +746,33 @@ def verb_marks(target: Optional[str] = None) -> list[VerbMark]:
     return list(marks.values())
 
 
-def after_verb(marks: list[VerbMark]) -> Optional[dict]:
+def _verb_cards(conn: sqlite3.Connection, since: int, targets: Any) -> list[str]:
+    """The cards with a captured generation newer than ``since``: the verb's ``targets`` among them first, then the
+    rest by the generation the verb first wrote them at."""
+    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
+    gens = {f"{k}:{key}": int(g) for k, key, g in conn.execute(
+        "SELECT kind, key, generation FROM kanban_capture_dirty WHERE generation > ?", (since,))}
+    first: dict[str, int] = {}
+    for ref, cards in dirty(conn, since=since).items():
+        for c in cards:
+            first[c] = min(first.get(c, gens.get(ref, 0)), gens.get(ref, 0))
+    lead = [t for t in dict.fromkeys(targets or ()) if t in first]
+    return lead + sorted((c for c in first if c not in lead), key=lambda c: (first[c], c))
+
+
+def after_verb(marks: list[VerbMark], targets: Any = ()) -> Optional[dict]:
     """After the verb committed: on each marked board whose capture revision moved since the mark (the verb wrote
-    there), flush the cards whose captured generation is newer than the mark, and nothing else. A returned card id
+    there), flush the cards whose captured generation is newer than the mark, and nothing else: at most
+    :data:`INLINE_CARDS` of them per board, the verb's ``targets`` (the card ids it was given) first. The others stay
+    pending for ``linear-sync`` and the claim door. A returned card id
     is not a reason to flush: an idempotent retry that changes nothing (a create replayed by its idempotency key)
     sends nothing and returns no receipt, even when that card is still pending; the claim door confirms such a card
     before any claim of it, and ``linear-sync`` confirms it on demand. The receipt
-    ``{"status": "pending"|"conflict", "reason": ...}``, or None when all are confirmed."""
+    ``{"status": "pending"|"conflict", "reason": ..., "left": <cards left for linear-sync, when any>}``, or None
+    when all are confirmed."""
     import contextlib
     from pathlib import Path
     from hermes_cli import kanban_db_connect as kbc
-    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
     found: list[tuple[str, str]] = []
     for mark in marks:
         try:
@@ -729,15 +780,18 @@ def after_verb(marks: list[VerbMark]) -> Optional[dict]:
                 enr = cap.enrollment(conn)   # None: the verb unenrolled this board (linear-unenrol), nothing to send
                 if enr is None or enr.revision == mark.revision:
                     continue
-                cards = {c for cs in dirty(conn, since=mark.revision).values() for c in cs}
+                cards = _verb_cards(conn, mark.revision, targets)
         except Exception as exc:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
             continue
         if mark.gate is None:   # needs repair: pending, but only for a verb that wrote a card there
             found += [(PENDING, mark.error)] if cards else []
             continue
-        found += _flush_bounded(mark.path, mark.gate, cards)
+        found += _flush_bounded(mark.path, mark.gate, cards, limit=INLINE_CARDS)
     if not found:
         return None
-    status, reason = next((f for f in found if f[0] == CONFLICT), found[0])
-    return {"status": status, "reason": reason}
+    left = sum(1 for f in found if f[1].endswith(f": {LEFT_FOR_SYNC}"))
+    other = [f for f in found if not f[1].endswith(f": {LEFT_FOR_SYNC}")]
+    status, reason = next((f for f in other if f[0] == CONFLICT), other[0] if other else (
+        PENDING, f"{LEFT_FOR_SYNC}: past the inline cap of {INLINE_CARDS} cards"))
+    return {"status": status, "reason": reason, **({"left": left} if left else {})}

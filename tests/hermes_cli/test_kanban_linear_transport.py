@@ -738,7 +738,8 @@ def test_build_reads_credentials_through_the_callers_secret_scope(monkeypatch):
     from hermes_cli import kanban_mirror_sender as kms
     from hermes_cli import linear_client as lc
     minted = []
-    monkeypatch.setattr(lc, "mint_token", lambda url, cid, secret: minted.append((cid, secret)) or "token")
+    monkeypatch.setattr(lc, "mint_token_expiring",
+                        lambda url, cid, secret: minted.append((cid, secret)) or ("token", None))
     monkeypatch.setenv(kms.ENV_CLIENT_ID, "launch-id")
     monkeypatch.setenv(kms.ENV_CLIENT_SECRET, "launch-secret")
     settings = {"team_id": TEAM, "workspace_id": ORG, "namespace": NS}
