@@ -1443,6 +1443,13 @@ def _resolve_review_provider() -> tuple:
     return rp, model_name, provider, overrides
 
 
+def _one_line(text: str, limit: int) -> str:
+    """*text* as one printable line of at most *limit* chars: ANSI/control bytes dropped, whitespace collapsed."""
+    text = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)?", "", str(text))
+    text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _run_llm_review(prompt: str) -> Dict[str, Any]:
     """Spawn an AIAgent fork on the review prompt. Returns ``final`` (untruncated response), ``summary`` (240-char cap),
     ``model``/``provider`` (what ran), ``tool_calls`` ([{name, arguments}], truncated) and ``error``. Never raises."""
@@ -1502,6 +1509,17 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         final = str(conv_result.get("final_response") or "").strip() if isinstance(conv_result, dict) else ""
         result_meta["final"] = final
         result_meta["summary"] = (final[:240] + "…") if len(final) > 240 else (final or "no change")
+        # run_conversation's structured failure contract: retries/fallback exhausted (or another terminal
+        # failure) comes back as ``failed: True`` with the user-facing copy in final_response. Record it as
+        # an error so the report and the run metric don't book provider copy as a successful pass.
+        if isinstance(conv_result, dict) and conv_result.get("failed") is True:
+            reason = conv_result.get("failure_reason")
+            detail = str(conv_result.get("error") or "").strip() or "run_conversation failed"
+            result_meta["error"] = f"{reason}: {detail}" if reason and not detail.startswith(f"{reason}:") else detail
+            # The displayed summary (last_run_summary, `curator status`, the CLI callback) is bounded and one line;
+            # the full diagnostic stays in llm_error. "API call failed" is a tell curator-health-guard pages on.
+            result_meta["summary"] = (f"error: API call failed ({_one_line(reason or 'failed', 40)}): "
+                                      f"{_one_line(detail.removeprefix(f'{reason}:') if reason else detail, 160)}")
         # Tool calls for the report; arguments truncated to 400 chars so a giant skill_manage create doesn't blow it up.
         fns = (tc.get("function") or {} for msg in getattr(review_agent, "_session_messages", []) or [] if isinstance(msg, dict)
                for tc in (msg.get("tool_calls") or []) if isinstance(tc, dict))
