@@ -8,6 +8,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
@@ -24,6 +26,8 @@ class AdmissionBaselineTests(unittest.TestCase):
             rc = LINT.main(list(args))
         return rc, output.getvalue()
 
+    @pytest.mark.slow_test(180, reason="Lints every tracked file in one process: 22.6 CPU-s alone on the Studio; ran "
+                           "past 60 s twice on main 11a5f716 (run 50222268980) under a loaded runner")
     def test_checked_in_baseline_matches_current_tree(self):
         rc, output = self.run_lint("--root", str(ROOT))
         self.assertEqual(rc, 0, output)
