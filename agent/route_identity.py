@@ -410,6 +410,33 @@ def _require_row(rowcount: Any, what: str) -> None:
         raise TranscriptWriteFailed(f"route note: {what} matched no active row")
 
 
+def _persist_note_on_fold_head(agent: Any, db: Any, tail: Dict[str, Any], note: str, base: str,
+                               patch: Dict[str, Any]) -> None:
+    """The note on a fold survivor replayed without a row id (gateway history: an unanswered stored
+    row plus this turn's row, folded by ``_merge_consecutive_users``). The durable transcript keeps
+    the two rows apart and every restore folds them again, joining their ``api_content`` with a blank
+    line; the note leads the folded message, so it belongs on the FIRST row's sidecar. Written only
+    when that row's stored wire is the head of what was sent, so the restored fold is the sent bytes.
+    Without it the note lived only in memory and the next rebuild sent the message without it."""
+    from agent.message_metadata import ABSORBED_MESSAGE_UIDS, message_uid_or_none
+    from agent.session_persistence import _persist_lock
+    uid = message_uid_or_none(tail)
+    if uid is None or not tail.get(ABSORBED_MESSAGE_UIDS):
+        return
+    found = db.active_user_row_by_message_uid(agent.session_id, uid)
+    if found is None:
+        return
+    head_id, head_content, head_wire = found
+    wire = head_wire if isinstance(head_wire, str) and head_wire else head_content
+    if not (isinstance(wire, str) and wire and (base == wire or base.startswith(wire + "\n\n"))):
+        logger.info("route note: fold head row %s is not the head of the sent bytes; note not persisted", head_id)
+        return
+    with _persist_lock(agent):
+        _require_row(db.set_message_api_content(agent.session_id, head_id, head_content, f"{note}\n\n{wire}",
+                                                display_metadata_patch=patch),
+                     "set_message_api_content (fold head)")
+
+
 def _persist_note(agent: Any, s: Any, note: str) -> None:
     """Transcript write (step 1): the note becomes part of the durable history, in the same shape
     the request carried, before ``Known`` advances. Raises ``TranscriptWriteFailed`` when any
@@ -448,6 +475,8 @@ def _persist_note(agent: Any, s: Any, note: str) -> None:
                     _require_row(write_user_row_content(agent, tail, agent.session_id, row_id, durable,
                                                         api_content=api_content, display_metadata_patch=patch),
                                  "set_message_api_content")
+            elif db is not None:
+                _persist_note_on_fold_head(agent, db, tail, note, base, patch)
             tail["display_metadata"] = {**(tail.get("display_metadata") or {}), **patch}
         elif isinstance(content, list):
             # Multimodal rows have no string sidecar: the live parts ARE what replays (same writer
