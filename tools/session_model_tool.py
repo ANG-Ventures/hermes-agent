@@ -277,9 +277,9 @@ def normalize_effort(effort: str, user_text: str) -> tuple[str | None, str | Non
     from hermes_constants import REASONING_EFFORT_SYNONYMS, parse_reasoning_effort
 
     raw = (effort or "").strip().lower()
+    raw = REASONING_EFFORT_SYNONYMS.get(raw, raw)
     if raw in {"none", "off", "disabled", "false"}:
         raw = "minimal"
-    raw = REASONING_EFFORT_SYNONYMS.get(raw, raw)
     parsed = parse_reasoning_effort(raw)
     if parsed is None or parsed.get("enabled") is False:
         from agent.i18n import t

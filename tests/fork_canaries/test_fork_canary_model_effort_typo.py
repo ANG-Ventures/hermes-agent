@@ -25,6 +25,9 @@ from hermes_constants import (
     ("high", "high"), ("LOW", "low"), ("med", "medium"), ("medium", "medium"), ("mid", "medium"),
     ("xhigh", "xhigh"), ("x-high", "xhigh"), ("max", "max"), ("minimal", "minimal"), ("min", "minimal"),
     ("ultra", "ultra"), ("none", "none"), ("  high  ", "high"), ("high --global", "high --global"),
+    # One-letter forms (Ace 2026-12-18: "/r m ... /m h ... xh to xhigh and l to low and n to none").
+    ("m", "medium"), ("h", "high"), ("xh", "xhigh"), ("l", "low"), ("n", "none"), ("H", "high"),
+    ("m --global", "medium --global"),
 ])
 def test_effort_words_become_reasoning_levels(args, level):
     assert effort_level_from_model_args(args) == level
@@ -33,7 +36,7 @@ def test_effort_words_become_reasoning_levels(args, level):
 # Red if: a real model switch is ever captured by the rewrite.
 @pytest.mark.parametrize("args", [
     "", "opus", "claude-opus-5-5", "gpt-6-astra", "high opus", "opus high", "high --provider x",
-    "maxwell", "highest", "show", "off", "--global",
+    "maxwell", "highest", "show", "off", "--global", "x", "hi", "o3", "h opus", "m --provider x",
 ])
 def test_model_switches_are_untouched(args):
     assert effort_level_from_model_args(args) is None
@@ -42,6 +45,7 @@ def test_model_switches_are_untouched(args):
 @pytest.mark.parametrize("cmd, out", [
     ("/m high", "/reasoning high"), ("/model med", "/reasoning medium"), ("/M Max", "/reasoning max"),
     ("/model@apollo_bot low", "/reasoning low"), ("/m xhigh --global", "/reasoning xhigh --global"),
+    ("/m h", "/reasoning high"), ("/m xh", "/reasoning xhigh"), ("/model n", "/reasoning none"),
     ("/m opus", "/m opus"), ("/r high", "/r high"), ("/max", "/max"), ("hello high", "hello high"),
 ])
 def test_whole_command_rewrite(cmd, out):
@@ -51,6 +55,30 @@ def test_whole_command_rewrite(cmd, out):
 def test_reasoning_accepts_med():
     assert parse_reasoning_effort("med") == {"enabled": True, "effort": "medium"}
     assert parse_reasoning_effort("hgih") is None  # still strict on typos
+
+
+# Red if: "/r m" stops parsing (Discord answered "Unknown argument: `m`", 2026-12-18).
+@pytest.mark.parametrize("word, parsed", [
+    ("m", {"enabled": True, "effort": "medium"}), ("h", {"enabled": True, "effort": "high"}),
+    ("xh", {"enabled": True, "effort": "xhigh"}), ("l", {"enabled": True, "effort": "low"}),
+    ("n", {"enabled": False}),
+])
+def test_reasoning_accepts_one_letter_levels(word, parsed):
+    assert parse_reasoning_effort(word) == parsed
+
+
+# Red if: the gateway /reasoning handler echoes or saves the shorthand instead of the level word.
+@pytest.mark.parametrize("typed, level", [("m", "medium"), ("XH", "xhigh"), ("n", "none")])
+def test_gateway_reasoning_reply_and_global_save_use_the_full_word(typed, level):
+    from gateway.run import GatewayRunner
+    saved, overrides = [], []
+    runner = object.__new__(GatewayRunner)
+    runner._save_gateway_config_key = lambda key, value: saved.append((key, value)) or True
+    runner._set_reasoning_override = lambda key, parsed: overrides.append(parsed)
+    reply = runner._apply_reasoning_selection("sk", "discord", typed)
+    assert f"`{level}`" in reply and overrides == [parse_reasoning_effort(level)] and saved == []
+    runner._apply_reasoning_selection("sk", "discord", typed, persist_global=True)
+    assert saved == [("agent.reasoning_effort", level)]
 
 
 def _event(text):

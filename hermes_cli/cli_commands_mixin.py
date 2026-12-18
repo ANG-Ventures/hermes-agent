@@ -2605,6 +2605,8 @@ class CLICommandsMixin:
                        _accent_line(_t("reasoning.display_line", display=display_state, full=full_state)),
                        _dim_line(_t("reasoning.usage")))
         arg, explicit_global = _split_scope_flags(raw)
+        from hermes_constants import canonical_reasoning_word
+        arg = canonical_reasoning_word(arg)
         toggle = _REASONING_TOGGLES.get(arg)
         if toggle is not None:  # display show/hide or full/clamp recap toggle
             attr, value, headline_key, note_key = toggle

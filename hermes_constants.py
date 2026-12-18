@@ -1102,11 +1102,19 @@ def export_scratch_tmp_env() -> bool:
 
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
-# Shorthands Ace types for a level (fork, Ace 2026-12-07). Each maps to exactly one real level.
+# Shorthands Ace types for a level (fork, Ace 2026-12-07; one-letter forms 2026-12-18: "/r m", "/m h").
+# Each maps to exactly one real level (or ``none``).
 REASONING_EFFORT_SYNONYMS = {
     "min": "minimal", "med": "medium", "mid": "medium",
     "x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh",
+    "n": "none", "l": "low", "m": "medium", "h": "high", "xh": "xhigh",
 }
+
+
+def canonical_reasoning_word(word: str) -> str:
+    """The full level word for a shorthand (``m`` -> ``medium``); any other word unchanged. Handlers call
+    this before echoing or persisting a level, so replies and config.yaml never carry the shorthand."""
+    return REASONING_EFFORT_SYNONYMS.get(word, word)
 
 
 def effort_level_from_model_args(args: str) -> str | None:

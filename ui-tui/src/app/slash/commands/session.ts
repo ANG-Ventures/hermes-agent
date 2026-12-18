@@ -87,10 +87,15 @@ const reasoningConfigPayload = (arg: string, sid: string) => {
 const MODEL_ARG_EFFORT_SYNONYMS: Record<string, string> = {
   'extra-high': 'xhigh',
   extrahigh: 'xhigh',
+  h: 'high',
+  l: 'low',
+  m: 'medium',
   med: 'medium',
   mid: 'medium',
   min: 'minimal',
-  'x-high': 'xhigh'
+  n: 'none',
+  'x-high': 'xhigh',
+  xh: 'xhigh'
 }
 
 const MODEL_ARG_EFFORT_LEVELS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
