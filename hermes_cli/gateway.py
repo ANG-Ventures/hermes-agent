@@ -6198,10 +6198,6 @@ def _status_host_kind() -> str:
 
 def _cmd_status(args):
     from hermes_cli.gateway_profile_lifecycle import print_parked_status
-    from hermes_cli.profiles import get_active_profile_name
-
-    # Name the profile this status resolved, so one profile's report is not read as another's (t_50b186c7).
-    print(f"Profile: {get_active_profile_name() or 'default'}")
     deep = getattr(args, "deep", False)
     full = getattr(args, "full", False)
     system = getattr(args, "system", False)

@@ -1014,6 +1014,8 @@ def launchd_status(deep: bool = False):
     fleet_managed = _gw()._service_definition_is_protected(plist_path, "launchd plist")
     start_hint = f"  {_FLEET_MANAGED_HINT}" if fleet_managed else "  Run: hermes gateway start"
 
+    # Named from the label this report is about, so the line and the report cannot disagree (t_50b186c7).
+    print(f"Profile: {label.removeprefix('ai.hermes.gateway-') if label != 'ai.hermes.gateway' else 'default'}")
     print(f"Launchd plist: {plist_path}")
     if fleet_managed:
         print("ℹ Service definition is fleet-managed (not written by this CLI); not compared with the generated plist")
