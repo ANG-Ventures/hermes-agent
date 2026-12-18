@@ -18,7 +18,49 @@ import pytest
 
 # ---------------------------------------------------------------------------
 # Stub mautrix so plugins.platforms.matrix.adapter can be imported without the SDK.
+#
+# The stubs exist only for the adapter import below and are rolled back right
+# after it: left in sys.modules they shadow the real SDK for every later Matrix
+# test file in the same session (``cannot import name 'SyncStream'``), and
+# ``setdefault`` + attribute writes on an already-imported REAL ``mautrix.types``
+# would overwrite its EventType/TrustState.  With the real SDK installed no
+# stub is installed at all.
 # ---------------------------------------------------------------------------
+
+def _real_mautrix_importable() -> bool:
+    try:
+        import mautrix.types  # noqa: F401
+    except ImportError:
+        return False
+    return isinstance(getattr(sys.modules.get("mautrix"), "__file__", None), str)
+
+
+def _import_adapter_isolated():
+    """Import the adapter (under stubs only if the SDK is missing) and restore module state."""
+    if _real_mautrix_importable():
+        from plugins.platforms.matrix import adapter as mod
+        return mod
+    parents = {}
+    for name in list(sys.modules):
+        if name == "plugins" or name.startswith("plugins."):
+            pkg = sys.modules[name]
+            parents[name] = dict(vars(pkg)) if isinstance(pkg, types.ModuleType) else None
+    with patch.dict(sys.modules):
+        _stub_mautrix()
+        from plugins.platforms.matrix import adapter as mod
+    # patch.dict dropped every module first imported under the stubs; undo the
+    # submodule attributes the import bound on parent packages that survive it.
+    for name, before in parents.items():
+        pkg = sys.modules.get(name)
+        if before is None or pkg is None:
+            continue
+        for attr in set(vars(pkg)) - set(before):
+            delattr(pkg, attr)
+        for attr, val in before.items():
+            if vars(pkg).get(attr, val) is not val:
+                setattr(pkg, attr, val)
+    return mod
+
 
 def _stub_mautrix():
     stub = types.ModuleType("mautrix")
@@ -62,9 +104,9 @@ def _stub_mautrix():
     m.TrustState = TrustState
 
 
-_stub_mautrix()
-
-from plugins.platforms.matrix.adapter import MatrixAdapter, _MatrixApprovalPrompt  # noqa: E402
+_adapter_mod = _import_adapter_isolated()
+MatrixAdapter = _adapter_mod.MatrixAdapter
+_MatrixApprovalPrompt = _adapter_mod._MatrixApprovalPrompt
 
 
 # ---------------------------------------------------------------------------
