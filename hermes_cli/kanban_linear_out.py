@@ -361,7 +361,12 @@ def priority_bucket(local: Any) -> int:
 def _guard(field: str, value: Any) -> str:
     """What the store keeps of a guarded value: the normalized text's hash, or the priority's Linear bucket. Two values
     with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal)."""
-    return str(priority_bucket(value)) if field == "priority" else text_hash(value)
+    if field == "priority":
+        return str(priority_bucket(value))
+    if field == "body":   # the local-only ``origin:`` header never leaves and Linear never holds it: an edit that
+        from hermes_cli import kanban_mirror_egress as eg   # drops or restamps it changes nothing Linear can hold
+        value = eg.strip_origin_stamp(value)
+    return text_hash(value)
 
 
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:

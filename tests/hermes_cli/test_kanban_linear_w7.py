@@ -184,6 +184,23 @@ def test_the_record_keeps_the_exact_body_under_a_key_linear_does_not_rewrite(tmp
     assert state == lo.CONFIRMED and "body" not in record and record["src"] == BODY, record
 
 
+def test_an_agent_edit_that_drops_the_origin_header_is_sent_not_held(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Measured on sandbox KAN 2026-12-18: `kanban edit --body` replaces the whole body, origin header included; the
+    read-back (header put back from the local body: none now) then differed from the confirmed baseline (header
+    included) and the card was held as a person's edit that nobody made."""
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert cli("linear-sync")["exit"] == 0
+    new = BODY.replace("Waiting on", "Still waiting on")
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).body != BODY            # the created card carries the header
+        kb.edit_task(conn, card, body=new)                      # ... and this edit drops it
+    step = cli("linear-sync")
+    state, iid = _state(card)
+    assert step["exit"] == 0 and state == lo.CONFIRMED, step
+    assert fake.issues[iid]["description"] == linear_markdown(new)
+
+
 def test_update_confirms_and_a_no_change_sync_sends_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = RewritingLinear()
     card = _setup(tmp_path, monkeypatch, fake)
