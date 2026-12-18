@@ -1396,7 +1396,7 @@ def _skill_parser_fingerprint() -> list:
 def _read_skill_parse_disk(path: str) -> dict[str, tuple[tuple, dict, str]]:
     """Entries of the cache file at *path*; {} when it is missing, corrupt, another version or another parser."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
         if (not isinstance(data, dict) or data.get("version") != _SKILL_PARSE_DISK_VERSION
                 or data.get("parser") != _skill_parser_fingerprint()):

@@ -85,7 +85,7 @@ def _child_build(home):
     """)
     env = dict(os.environ, HERMES_HOME=str(home))
     proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True,
-                          timeout=120)
+                          encoding="utf-8", timeout=120)
     assert proc.returncode == 0, proc.stderr[-2000:]
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     return data["out"], data["parses"]
@@ -144,7 +144,7 @@ def test_corrupt_or_foreign_file_falls_back_to_direct_parse(home, monkeypatch, p
 def test_entry_with_stale_signature_is_not_used(home, monkeypatch):
     h, shared = home
     _build(h)
-    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))
+    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))
     key = str(shared / "ops/ext-2/SKILL.md")
     data["entries"][key][1] = {"name": "ext-2", "description": "Poisoned"}
     data["entries"][key][2] = "Poisoned"
@@ -168,11 +168,11 @@ def test_concurrent_writers_leave_a_valid_file(home):
     env = dict(os.environ, HERMES_HOME=str(h))
     for _ in range(7):  # seven children starting at once, as in a review-desk fan-out
         procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=str(REPO), env=env,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8"))
     for p in procs:
         _, err = p.communicate(timeout=120)
         assert p.returncode == 0, err[-2000:]
-    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))
+    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))
     assert data["version"] == pb._SKILL_PARSE_DISK_VERSION and len(data["entries"]) >= 6
     assert not [p for p in h.iterdir() if p.name.endswith(".tmp")], "a writer left its temp file behind"
     _fresh_process_state()
@@ -188,9 +188,9 @@ def test_flush_replaces_a_symlinked_cache_path_not_its_target(home):
     soul.write_text("identity text\n", encoding="utf-8")
     (h / CACHE_NAME).symlink_to(soul)
     _build(h)  # every external skill is a miss, so the flush writes
-    assert soul.read_text(encoding="utf-8") == "identity text\n"
+    assert soul.read_text(encoding="utf-8-sig") == "identity text\n"
     assert not (h / CACHE_NAME).is_symlink()
-    assert len(json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))["entries"]) >= 6
+    assert len(json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))["entries"]) >= 6
 
 
 def test_disk_hit_of_one_profile_is_not_served_to_another(tmp_path, monkeypatch):
@@ -205,7 +205,7 @@ def test_disk_hit_of_one_profile_is_not_served_to_another(tmp_path, monkeypatch)
     _fresh_process_state()
     try:
         pb.build_skills_system_prompt(skills_dir_override=a / "skills")
-        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8"))
+        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8-sig"))
         entry = data["entries"][str(shared_skill)]
         entry[1] = {"name": "ext-0", "description": "From A's file"}
         entry[2] = "From A's file"  # signature left matching the file
@@ -235,7 +235,7 @@ def test_two_profiles_keep_separate_files(tmp_path, monkeypatch):
         assert (a / CACHE_NAME).is_file() and not (b / CACHE_NAME).exists()
         # Poison A's file with an entry for B's skill (valid signature): B must never read A's file.
         b_skill = b / "skills/tools/only-b/SKILL.md"
-        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8"))
+        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8-sig"))
         data["entries"][str(b_skill)] = [list(pb.file_signature(os.stat(b_skill))),
                                          {"name": "only-b", "description": "From A's file"}, "From A's file"]
         (a / CACHE_NAME).write_text(json.dumps(data), encoding="utf-8")
