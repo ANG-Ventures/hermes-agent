@@ -296,6 +296,25 @@ def test_named_profile_export_does_not_carry_the_cache_file(home, tmp_path, monk
     assert not [n for n in names if "skill_parse_cache" in n]
 
 
+def test_named_profile_export_skips_legacy_root_cache_before_any_prompt_build(home, tmp_path, monkeypatch):
+    """Prism fb260dc9d493: a root .skill_parse_cache.json left by the prior release is excluded by the exporter
+    itself, even when no prompt build has run yet to delete it."""
+    import tarfile
+
+    from hermes_cli.profiles import export_profile
+
+    h, _ = home
+    (h / ".skill_parse_cache.json").write_text('{"entries": {"/outside/SKILL.md": []}}', encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.profiles._get_profiles_root", lambda: h.parent)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda n: h)
+    monkeypatch.setattr("hermes_cli.profiles.validate_profile_name", lambda n: None)
+    with tarfile.open(export_profile("home", str(tmp_path / "export.tar.gz")), "r:gz") as tf:
+        names = tf.getnames()
+    assert any(n.endswith("config.yaml") for n in names)
+    assert not [n for n in names if "skill_parse_cache" in n]
+    assert (h / ".skill_parse_cache.json").is_file()  # export never mutates the live profile
+
+
 def test_only_index_keys_are_kept_and_persisted(home):
     """Prism 3baa5a05b494: fields the index never reads are not serialised; a YAML date in one of them no longer
     keeps the skill out of the file."""

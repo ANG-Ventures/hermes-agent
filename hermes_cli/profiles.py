@@ -2223,6 +2223,9 @@ def export_profile(name: str, output_path: str, extra_files: Optional[Dict[str, 
         ignored.update(_EXPORT_CREDENTIAL_FILES & set(contents))
         if Path(directory) == profile_dir:
             ignored |= PM_RUNTIME_ROOT_DIRS & set(contents)
+            # Pre-t_8b2b7312 skill parse cache (now under cache/): absolute paths and frontmatter of
+            # skills outside the profile. Excluded here, not only when a prompt build deletes it.
+            ignored |= {".skill_parse_cache.json"} & set(contents)
         return ignored
 
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _ignore_credentials
