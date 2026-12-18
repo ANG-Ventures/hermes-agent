@@ -554,7 +554,7 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
 
 def _linear_out(conn) -> Any:
     """The gate of the opened board (None: not a linear board); decided from the file, never the selector."""
-    if not kb.linear_backend_configured():
+    if not kb.linear_backend_configured() and not kb.linear_board_file(conn):
         return None
     from hermes_cli.kanban_linear_out import linear_gate
     return linear_gate(conn)
