@@ -101,6 +101,7 @@ READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc:
               f" nodes {{ {_ISSUE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body issue { id } } } }")
+_WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
 _RETURNS = {"IssueCreate": "success issue { id description }", "IssueUpdate": "success issue { id description }",
@@ -692,10 +693,20 @@ class LinearTransport:
             meta = node.get("metadata")
             if (isinstance(meta, dict) and meta.get("schema") == SCHEMA
                     and node.get("url") == self._url(str(meta.get("task_id")))):
+                card = meta.get("card")
+                if isinstance(card, dict) and _WIRE_BODY in card:   # the record's own name for the card body
+                    meta = {**meta, "card": {**{k: v for k, v in card.items() if k != _WIRE_BODY},
+                                             "body": card[_WIRE_BODY]}}
                 return meta
         return None
 
     def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
+        """Linear rewrites any metadata value under a key named ``body`` as Markdown (measured 2026-12-18: at every
+        depth, and no other key), so the card's exact body travels as ``src``. :meth:`_meta` reads it back as ``body``;
+        a record written before this keeps its (rewritten) ``body`` and reads as text that is not ours."""
+        c = meta.get("card")
+        if isinstance(c, dict) and "body" in c:
+            meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
         self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
                                                     "title": "kanban card", "metadata": meta}})
 

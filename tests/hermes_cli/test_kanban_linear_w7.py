@@ -116,6 +116,15 @@ class RewritingLinear(FakeLinear):
             v = {**v, "input": {**v["input"], "body": linear_markdown(v["input"]["body"])}}
         return super()._CommentCreate(v)
 
+    def _AttachmentCreate(self, v):
+        """Measured 2026-12-18: Linear also rewrites every attachment metadata value under a key named ``body``,
+        at any depth, and no other key."""
+        def walk(o):
+            if isinstance(o, dict):
+                return {k: linear_markdown(x) if k == "body" and isinstance(x, str) else walk(x) for k, x in o.items()}
+            return [walk(x) for x in o] if isinstance(o, list) else o
+        return super()._AttachmentCreate({**v, "input": {**v["input"], "metadata": walk(v["input"]["metadata"])}})
+
     def _ReadBatch(self, v):
         if self.fail_read:
             self.fail_read -= 1
@@ -163,6 +172,16 @@ def test_create_confirms_against_the_returned_stored_form(tmp_path, monkeypatch,
     with contextlib.closing(kb.connect()) as conn:
         assert kb.get_task(conn, card).body.endswith(BODY)                         # the local body is never rewritten
         assert conn.execute("SELECT COUNT(*) FROM kanban_linear_out_conflict").fetchone()[0] == 0
+
+
+def test_the_record_keeps_the_exact_body_under_a_key_linear_does_not_rewrite(tmp_path, monkeypatch,
+                                                                             all_assignees_spawnable):
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert cli("linear-sync")["exit"] == 0
+    state, iid = _state(card)
+    record = next(iter(fake.issues[iid]["attachments"].values()))["metadata"]["card"]
+    assert state == lo.CONFIRMED and "body" not in record and record["src"] == BODY, record
 
 
 def test_update_confirms_and_a_no_change_sync_sends_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
