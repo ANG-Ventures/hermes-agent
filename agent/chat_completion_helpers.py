@@ -66,6 +66,7 @@ from agent.fork_ext.relay_headers import (
     _pool_lane_src,
     call_id_of,
     consume_first_request_headers,
+    fork_lane_seat_ok,
     merge_pool_capability_headers,
     note_fork_first_response,
     note_main_turn_cache_split,
@@ -316,6 +317,9 @@ def _route_identity(
     served_by = headers.get("x-pool-served-by")
     if served_by:
         if _POOL_SUB_KEY_RE.fullmatch(served_by):
+            return served_by, "wire"
+        # t_dc360cbd: the credit relay names its key ``credit:<persona>``; record it verbatim on that lane only.
+        if provider == "claude-elr" and fork_lane_seat_ok(provider, served_by):
             return served_by, "wire"
         if agent is not None:
             _note_api_call_recording_failure(agent)
