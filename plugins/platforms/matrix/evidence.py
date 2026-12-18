@@ -7,9 +7,32 @@ never speaker proof. No SDK objects or crypto material leave this module.
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
 from .voice_mention import has_voice_marker
+
+
+# Same shapes the shopper gate (hermes-home chat_gate.py) accepts. A room ID's server part is optional:
+# room version 12 creates rooms whose ID is the create event's hash, with no ``:server``.
+ROOM_ID = re.compile(r"![A-Za-z0-9_-]{1,255}(?::[A-Za-z0-9.-]+(?::[0-9]+)?)?")
+EVENT_ID = re.compile(r"\$[^:\s]{1,254}(?::\S+)?")
+SENDER_ID = re.compile(r"@[^:\s]+:\S+")
+# origin_server_ts is integer milliseconds. Anything before Matrix existed, or later than this host's clock
+# allows, is not a time we know: the record is dropped (fail closed) rather than carrying a guessed date.
+MIN_TS_MS = 1_400_000_000_000          # 2014-05, before the first Matrix release
+FUTURE_SKEW_S = 120                    # the shopper gate's own future tolerance
+
+
+def original_ts_seconds(stamp: Any, now: float | None = None) -> float | None:
+    """The event's own ``origin_server_ts`` in seconds, or None when it is missing, not an int (bool and float
+    included: an SDK event always carries an int), seconds-scaled, pre-Matrix or in the future."""
+    if type(stamp) is not int or not MIN_TS_MS <= stamp < 2**53:
+        return None
+    now = time.time() if now is None else now
+    if stamp / 1000 > now + FUTURE_SKEW_S:
+        return None
+    return stamp / 1000
 
 
 def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
@@ -38,16 +61,17 @@ def _trust(event: Any, pending: bool) -> tuple[bool, bool, bool]:
         return False, False, False
 
 
-def matrix_record(event: Any, content: dict, *, pending: bool) -> dict | None:
+def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None = None) -> dict | None:
     """Snapshot original envelope and SDK body before mention/command normalization."""
     sender = getattr(event, "sender", None)
     room = getattr(event, "room_id", None)
     eid = getattr(event, "event_id", None)
     stamp = getattr(event, "timestamp", None)
-    if not (isinstance(sender, str) and re.fullmatch(r"@[^:\s]+:\S+", sender)
-            and isinstance(room, str) and re.fullmatch(r"![^:\s]+:\S+", room)
-            and isinstance(eid, str) and re.fullmatch(r"\$\S+", eid)
-            and type(stamp) is int and 0 < stamp < 2**53):
+    date = original_ts_seconds(stamp, now)
+    if not (isinstance(sender, str) and SENDER_ID.fullmatch(sender)
+            and isinstance(room, str) and ROOM_ID.fullmatch(room)
+            and isinstance(eid, str) and EVENT_ID.fullmatch(eid)
+            and date is not None):
         return None
     encrypted, device, forwarded_keys = _trust(event, pending)
     relation = content.get("m.relates_to", {})
@@ -68,7 +92,7 @@ def matrix_record(event: Any, content: dict, *, pending: bool) -> dict | None:
         kind = "voice" if has_voice_marker(content) else "audio"
     return {
         "platform": "matrix", "sender_id": sender, "room_id": room, "event_id": eid,
-        "from_id": sender, "chat_id": room, "message_id": eid, "date": stamp / 1000,
+        "from_id": sender, "chat_id": room, "message_id": eid, "date": date,
         "verified_sender": device, "encrypted": encrypted, "device_verified": device,
         "forwarded": forwarded, "edited": edited, "quoted": quoted,
         "shared_voice": msgtype == "m.audio", "kind": kind, "text": text,

@@ -9,7 +9,7 @@ import pytest
 from gateway import inbound_record
 from gateway.config import PlatformConfig
 from plugins.platforms.matrix.adapter import MatrixAdapter
-from plugins.platforms.matrix.evidence import matrix_record
+from plugins.platforms.matrix.evidence import matrix_record, original_ts_seconds
 
 
 class Trust(IntEnum):
@@ -24,10 +24,10 @@ def event(**content):
                            timestamp=1797550200000, content={"msgtype": "m.text", "body": "hello", **content})
 
 
-def sdk_event():
+def sdk_event(room_id="!room:example.org"):
     types = pytest.importorskip("mautrix.types")
     from mautrix.client import SyncStream
-    ev = types.Event.deserialize(dict(type="m.room.message", sender="@alice:example.org", room_id="!room:example.org",
+    ev = types.Event.deserialize(dict(type="m.room.message", sender="@alice:example.org", room_id=room_id,
                                       event_id="$evt", origin_server_ts=1797550200000,
                                       content=dict(msgtype="m.text", body="!model")))
     ev.source = SyncStream.JOINED_ROOM | SyncStream.TIMELINE
@@ -128,3 +128,75 @@ async def test_voice_fails_closed_and_does_not_borrow_mention_proof():
     assert rec["kind"] == "voice" and rec["shared_voice"] and not rec["verified_sender"]
     await a._handle_media_message(e.room_id, e.sender, "$parked", 0, e.content, {}, "m.audio", mention_claimed=True)
     assert not inbound_record.display_metadata(a.handle_message.await_args.args[0])
+
+
+NOW = 1797550260.0  # one minute after the fixtures' origin_server_ts
+MODERN_ROOM = "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM"   # room v12: create-event hash, no server part
+
+
+@pytest.mark.parametrize("room", [MODERN_ROOM, "!room:example.org", "!room:example.org:8448", "!a-b_c:sub.example.org"])
+def test_room_ids_the_shopper_gate_accepts(room):
+    e = event()
+    e.room_id = room
+    rec = matrix_record(e, e.content, pending=True, now=NOW)
+    assert rec is not None and rec["room_id"] == rec["chat_id"] == room
+
+
+@pytest.mark.parametrize("room", ["", "!", "room:example.org", "#alias:example.org", "!bad room", "!r:ex ample.org",
+                                  "!r:example.org:port", "!" + "a" * 256, "!r\n:example.org", 12])
+def test_room_ids_outside_the_shopper_shape_fail_closed(room):
+    e = event()
+    e.room_id = room
+    assert matrix_record(e, e.content, pending=True, now=NOW) is None
+
+
+@pytest.mark.parametrize("stamp,date", [(1797550200000, 1797550200), (1797550200123, 1797550200.123),
+                                        (int(NOW * 1000) + 119_000, NOW + 119)])
+def test_original_timestamp_is_kept_exactly(stamp, date):
+    e = event()
+    e.timestamp = stamp
+    assert matrix_record(e, e.content, pending=True, now=NOW)["date"] == date
+
+
+@pytest.mark.parametrize("stamp", [None, 0, -1, True, 1797550200.0, "1797550200000", 1797550200,  # seconds-scaled
+                                   1_399_999_999_999, 2**53, int(NOW * 1000) + 121_000])
+def test_missing_invalid_or_future_timestamp_fails_closed(stamp):
+    e = event()
+    e.timestamp = stamp
+    assert original_ts_seconds(stamp, NOW) is None
+    assert matrix_record(e, e.content, pending=True, now=NOW) is None
+
+
+def test_future_bound_follows_the_host_clock():
+    stamp = int(NOW * 1000) + 600_000
+    assert original_ts_seconds(stamp, NOW) is None
+    assert original_ts_seconds(stamp, NOW + 600) == stamp / 1000
+
+
+@pytest.mark.asyncio
+async def test_modern_room_original_timestamp_survives_to_trusted_metadata():
+    e = sdk_event(MODERN_ROOM)
+    from mautrix.types import TrustState
+    e["mautrix"] = dict(trust_state=TrustState.CROSS_SIGNED_TRUSTED, was_encrypted=True, forwarded_keys=False)
+    a = adapter()
+    a._pending_encrypted[e.event_id] = 1.0
+    await a._on_room_message(e)
+    msg = a.handle_message.await_args.args[0]
+    rec = json.loads(json.dumps(inbound_record.display_metadata(msg)))["inbound_record"]
+    assert rec["room_id"] == rec["chat_id"] == msg.source.chat_id == MODERN_ROOM
+    assert rec["verified_sender"] is rec["device_verified"] is rec["encrypted"] is True
+    assert rec["date"] == 1797550200  # origin_server_ts, not the gateway's receive time
+    assert rec["date"] != msg.timestamp.timestamp()
+
+
+@pytest.mark.asyncio
+async def test_unknown_timestamp_dispatches_without_a_record():
+    e = sdk_event(MODERN_ROOM)
+    from mautrix.types import TrustState
+    e["mautrix"] = dict(trust_state=TrustState.VERIFIED, was_encrypted=True, forwarded_keys=False)
+    e.timestamp = 0
+    a = adapter()
+    a._pending_encrypted[e.event_id] = 1.0
+    await a._on_room_message(e)
+    msg = a.handle_message.await_args.args[0]
+    assert inbound_record.display_metadata(msg) == {}   # delivered, but proves nothing

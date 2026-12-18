@@ -2367,7 +2367,7 @@ class MatrixAdapter(BasePlatformAdapter):
         if msgtype == "m.notice" and not self._process_notices:
             return
         record = matrix_record(event, source_content,
-                               pending=event_id in getattr(self, "_pending_encrypted", {}))
+                               pending=event_id in self._pending_encrypted)
         if msgtype in ("m.image", "m.audio", "m.video", "m.file"):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to,
                                              msgtype, record=record)
