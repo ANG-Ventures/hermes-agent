@@ -40,7 +40,9 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   bytes off again. A Linear description whose first non-empty line begins ``origin:`` is an unsupported record
   (Apollo's cut, 2026-12-18): it is never imported and never applied by a release; the card is held
   :data:`ORIGIN_LINE` (nothing sent over it), ``linear-release --stands person`` on it is refused, and
-  ``--stands agent`` sends the local text. Named limits: an agent's own body whose first line begins ``origin:`` is
+  ``--stands agent`` records its own mark (:data:`RELEASE_SCHEMA`) so the next flush sends the local text. The other
+  direction: a local text part led by ``origin:`` (a second ``origin:`` line under the header) is refused before any
+  request, :data:`ORIGIN_LINE_EGRESS`, pending until the agent changes that line. Named limits: an agent's own body whose first line begins ``origin:`` is
   read as the header and that line is not sent; a person cannot start a Linear description with ``origin:``.
 * **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused; archive is
   a status the flush sends like any other.
@@ -70,10 +72,10 @@ COMMENT_WORKER = "kanban-linear-out"
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 
-# H1: per card, the local ``origin:`` header of the body last sent or confirmed (taken from the LOCAL payload, never
-# from Linear's text). Only a reader that hands back the payload it was sent (the echo test fakes) needs it; the real
-# transport never stores a header and glues the card's current one onto a read. See :func:`_linear_text`.
-HEADER_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_header (card TEXT PRIMARY KEY, header TEXT NOT NULL)"
+# H1: the cards ``linear-release --stands agent`` released over a Linear description led by ``origin:``: the next
+# flush sends the agent's text over it. One row per card, written by that release only, cleared by the confirm after.
+RELEASE_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_agent_release (card TEXT PRIMARY KEY)"
+ORIGIN_LINE_EGRESS = "egress:origin_line:body"   # H1: a local text part led by ``origin:`` never leaves
 STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
                  " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
 _SCHEMA = (
@@ -99,14 +101,14 @@ _SCHEMA = (
     # hash of the form Linear returned for that write (its Markdown store rewrites real text). Written only from the
     # reply of a mutation that carried the text; see kanban_linear_transport.
     STORED_SCHEMA,
-    HEADER_SCHEMA,
+    RELEASE_SCHEMA,
     # P2: the cards a fresh enrollment left out (not active, not linked to an active card). Rows are only ever
     # removed (reopen, a link to an included card): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
-              "kanban_linear_out_stored", "kanban_linear_out_header")
+              "kanban_linear_out_stored", "kanban_linear_out_agent_release")
 INACTIVE = ("done", "archived", "cancelled")   # P2: a card in one of these is not active
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # P2: a card in the excluded table that is still inactive and linked to no included card. One hop here; the
@@ -243,40 +245,21 @@ def split_body(body: Optional[str]) -> tuple[str, str]:
     return (body[:len(body) - len(rest)], rest) if body.endswith(rest) else ("", body)
 
 
-def _record_header(conn: sqlite3.Connection, card: str, local_body: Optional[str]) -> None:
-    """Keep the header of the LOCAL body being sent or confirmed (:data:`HEADER_SCHEMA`); in the caller's txn."""
-    conn.execute(HEADER_SCHEMA)
-    conn.execute("INSERT INTO kanban_linear_out_header (card, header) VALUES (?, ?) ON CONFLICT (card) DO UPDATE "
-                 "SET header = excluded.header", (card, split_body(local_body)[0]))
-
-
-def _linear_text(conn: sqlite3.Connection, card: str, remote_body: Optional[str], local_body: Optional[str]) -> str:
-    """H1: Linear's text of a body read back. The transport glued the card's current local header onto it, and exactly
-    those bytes come off again. A reader that hands back the payload it was sent (the echo fakes) carries the header
-    recorded at that send instead: it comes off only when what is left is the body text confirmed or last sent. Nothing
-    else is taken off, so a Linear text led by ``origin:`` is seen as one (:func:`origin_led`)."""
+def _linear_text(remote_body: Optional[str], local_body: Optional[str]) -> str:
+    """H1: Linear's text of a body read back. The transport glued the card's CURRENT local header onto it, and exactly
+    those bytes come off again; nothing else is ever taken off, so a Linear text led by ``origin:`` is seen as one
+    (:func:`origin_led`)."""
     body = remote_body or ""
     header = split_body(local_body)[0]
-    if header and body.startswith(header):
-        return body[len(header):]
-    try:
-        row = conn.execute("SELECT header FROM kanban_linear_out_header WHERE card = ?", (card,)).fetchone()
-    except sqlite3.OperationalError:
-        row = None
-    if row and row[0] and body.startswith(row[0]):
-        rest = body[len(row[0]):]
-        if text_hash(rest) in _rows(conn, card).get("body", (None, None)):
-            return rest
-    return body
+    return body[len(header):] if header and body.startswith(header) else body
 
 
-def _text_values(conn: sqlite3.Connection, card: str, values: dict, local_body: Any = None, *,
-                 remote: bool = False) -> dict:
+def _text_values(values: dict, local_body: Any = None, *, remote: bool = False) -> dict:
     """``values`` (guarded fields) with the body as Linear's text: a local body's text part (:func:`split_body`), or
     (with ``remote``) a body read from Linear, the local header on it taken off (:func:`_linear_text`)."""
     if "body" not in values:
         return dict(values)
-    body = _linear_text(conn, card, values["body"], local_body) if remote else split_body(values["body"])[1]
+    body = _linear_text(values["body"], local_body) if remote else split_body(values["body"])[1]
     return {**values, "body": body}
 
 
@@ -467,7 +450,7 @@ def confirmed_guard(conn: sqlite3.Connection, card: str, field: str) -> Optional
 def unsent_fields(conn: sqlite3.Connection, card: str, state: dict) -> set:
     """The guarded fields of ``state`` whose value equals the confirmed one: a send of the card leaves them out."""
     rows = _rows(conn, card)
-    texts = _text_values(conn, card, {f: state.get(f) for f in GUARDED})
+    texts = _text_values({f: state.get(f) for f in GUARDED})
     return {f for f in GUARDED if rows.get(f, (None,))[0] == _guard(f, texts[f])}
 
 
@@ -497,9 +480,10 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
         guarded = _guarded(rev.payload)
-        if guarded is not None:   # H1: the text part is the baseline; the local header is kept for echo readers
-            _set_texts(conn, rev.key, _text_values(conn, rev.key, guarded), "hash")
-            _record_header(conn, rev.key, guarded["body"])
+        if guarded is not None:   # H1: the text part is the baseline
+            _set_texts(conn, rev.key, _text_values(guarded), "hash")
+        if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
+            conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
         enr = cap.enrollment(conn)
         if enr is not None:
             cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
@@ -515,8 +499,8 @@ def accept_inbound(conn: sqlite3.Connection, card: str, values: dict, prior_body
     imported body that is not Linear's text. Call inside the transaction that records the import, before
     anything else records a baseline. No-op on a board with no outbound tables."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
-        _set_texts(conn, card, _text_values(conn, card, {f: v for f, v in values.items() if f in GUARDED}, prior_body,
-                                            remote=True), "hash")
+        _set_texts(conn, card, _text_values({f: v for f, v in values.items() if f in GUARDED}, prior_body,
+                                                 remote=True), "hash")
 
 
 def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]) -> list:
@@ -535,8 +519,7 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     if None in (conf[f] for f in TEXT_FIELDS):
         return []
     # H1: Linear's text, without exactly the local header put on it by this side; never a line of Linear's own
-    live = {f: _guard(f, v) for f, v in _text_values(conn, rev.key, found, rev.payload["state"].get("body"),
-                                                      remote=True).items()}
+    live = {f: _guard(f, v) for f, v in _text_values(found, rev.payload["state"].get("body"), remote=True).items()}
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
@@ -548,17 +531,19 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
             and not (f == "priority" and live[f] == mine)]
 
 
-def origin_record(conn: sqlite3.Connection, card: str, remote_body: Optional[str], local_body: Optional[str]) -> bool:
-    """H1: ``remote_body`` (``card``'s description as read from Linear, the local header glued on) is led by
-    ``origin:`` and is not the text confirmed on both sides (``linear-release --stands agent`` confirms it, so the
-    agent's text is then sent over it). Outbound and inbound both decide here."""
-    text = _linear_text(conn, card, remote_body, local_body)
-    return origin_led(text) and _guard("body", text) != confirmed_guard(conn, card, "body")
+def origin_in_linear(remote_body: Optional[str], local_body: Optional[str]) -> bool:
+    """H1: ``remote_body`` (a description as read from Linear, the card's current local header glued on) is led by
+    ``origin:``: the unsupported record, never imported and never applied."""
+    return origin_led(_linear_text(remote_body, local_body))
 
 
-def _origin_line(conn: sqlite3.Connection, card: str, remote: Optional[dict], local_body: Optional[str]) -> bool:
-    found = _texts(remote)
-    return found is not None and origin_record(conn, card, found["body"], local_body)
+def agent_released(conn: sqlite3.Connection, card: str) -> bool:
+    """H1: ``linear-release --stands agent`` released ``card`` over a Linear description led by ``origin:`` and no
+    confirm has followed (:data:`RELEASE_SCHEMA`)."""
+    try:
+        return conn.execute("SELECT 1 FROM kanban_linear_out_agent_release WHERE card = ?", (card,)).fetchone() is not None
+    except sqlite3.OperationalError:   # a board with no outbound tables
+        return False
 
 
 def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
@@ -631,7 +616,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
-    if rev.kind == "card" and _origin_line(conn, rev.key, remote, (rev.payload.get("state") or {}).get("body")):
+    found = _texts(remote)
+    if rev.kind == "card" and found is not None and origin_in_linear(
+            found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):
         _hold(conn, rev, remote, ORIGIN_LINE, comments)   # H1: an unsupported record; nothing is sent over it
         return CONFLICT, ORIGIN_LINE
     held = _person_edits(conn, rev, remote)
@@ -642,15 +629,14 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
             local = rev.payload["state"].get("body")
-            sending = _text_values(conn, rev.key, _guarded(rev.payload))
+            sending = _text_values(_guarded(rev.payload))
             if found is not None and conn.execute(
                     "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND field IN ('title', 'body') "
                     "AND hash IS NOT NULL", (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
-                _set_texts(conn, rev.key, _text_values(conn, rev.key, found, local, remote=True), "hash")
+                _set_texts(conn, rev.key, _text_values(found, local, remote=True), "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
-            _record_header(conn, rev.key, local)
     return None
 
 
@@ -675,14 +661,16 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     person's text from Linear that ``clear_conflict`` applied) sends no new text, so only its other fields are
     judged; the pre-read in :func:`_deliver` confirms it. ``linear-unenrol`` keeps that table live for a re-enrol of
     the same board, so the exception holds across the round trip."""
+    texts = _texts(rev.payload) if rev.kind == "card" else None
+    if texts is not None and origin_led(split_body(texts["body"])[1]):
+        return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
     decide = getattr(transport, "refusal", None)
     if decide is None:
         return ""
-    texts = _texts(rev.payload) if rev.kind == "card" else None
     if texts is not None:
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
-        texts = _text_values(conn, rev.key, texts)   # H1: the body as Linear's text, the local header off
+        texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):
             return decide(rev, texts=False) or ""
     return decide(rev) or ""
@@ -994,11 +982,14 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         local = (cap._state(conn, "card", card) or {}).get("body")
-        if stands == "person" and origin_led(_linear_text(conn, card, found["body"], local)):
+        origin = origin_in_linear(found["body"], local)
+        if stands == "person" and origin:
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
-            _set_texts(conn, card, _text_values(conn, card, live, local, remote=True), "hash")
+            _set_texts(conn, card, _text_values(live, local, remote=True), "hash")
+            if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
+                conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
             if stands == "agent" and cap.enrollment(conn) is not None:
                 # the agent's text is sent by the next flush even when no local edit is pending (an inbound hold)
                 conn.execute("UPDATE kanban_capture_meta SET revision = revision + 1")

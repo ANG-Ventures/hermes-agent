@@ -249,6 +249,95 @@ def test_prism_ad147e0596ec_release_agent_over_an_origin_line_sends_the_local_te
     assert fake.issues[iid]["description"] == linear_markdown("Draft")
 
 
+class FailingWriteLinear(RewritingLinear):
+    """The next ``fail_write`` write batches raise before anything is applied (a mutation that never lands)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_write = 0
+
+    def _write_batch(self, query, v):
+        if self.fail_write:
+            self.fail_write -= 1
+            raise TimeoutError("synthetic write lost before it applied")
+        return super()._write_batch(query, v)
+
+
+def _released(card: str) -> bool:
+    with contextlib.closing(kb.connect()) as conn:
+        return lo.agent_released(conn, card)
+
+
+def test_prism_0a937f270dc3_a_failed_send_never_lets_a_person_origin_line_read_as_our_header(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """Ruling 2 B: no recorded header. Only the card's CURRENT local header comes off a read, so the header of a send
+    that never landed cannot make a person's origin: line look like our own write."""
+    fake = FailingWriteLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert _sync(fake)[0] == 0
+    mark = _edit(fake, card, "Original")
+    assert _sync(fake, mark)[0] == 0 and _state(card)[0] == lo.CONFIRMED
+    iid = _state(card)[1]
+    fake.fail_write = 1
+    _edit(fake, card, "origin: draft\n\nPlan B")               # header + "Plan B"; the write never applies
+    assert fake.issues[iid]["description"] == linear_markdown("Original") and _state(card)[0] == lo.PENDING
+    person = "origin: draft\n\nPlan B"
+    fake.person_edit(iid, description=person)
+    mark = _edit(fake, card, "Plan C")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0], _reason(card)) == (3, [], lo.CONFLICT, lo.ORIGIN_LINE)
+    assert fake.issues[iid]["description"] == linear_markdown(person)          # never overwritten
+    _refused_person(card)
+
+
+def test_prism_901bfd2d7293_an_origin_line_under_the_header_is_refused_before_any_request(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """Ruling 2 A: a local text part led by origin: never leaves, so Linear never holds one by our hand."""
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    n = len(fake.requests)
+    step = cli("edit", card, "--body", header + "origin: vendor notes\n\nPlan A")
+    assert step["exit"] in (0, 3)
+    rc, sent = _sync(fake, n)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.PENDING)
+    assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n), fake.requests[n:]
+    out = cli("linear-sync")
+    assert lo.ORIGIN_LINE_EGRESS in out["stdout"] + out["stderr"], out
+    assert fake.issues[iid]["description"] == linear_markdown(BODY)
+    assert lo.REFUSE_PENDING in cli("claim", card)["stderr"] + cli("claim", card)["stdout"]   # unclaimable
+    assert lt.egress_refusal(lo.Revision("card", card, 0, "x", {"state": {
+        "title": "t", "body": header + "origin: vendor notes\n\nPlan A", "status": "todo"}}), real_text=True
+        ).endswith(lo.ORIGIN_LINE_EGRESS)                                      # the dry-run decision says the same
+    mark = _edit(fake, card, header + "Vendor notes\n\nPlan A")               # the agent changes that line
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (0, ["Vendor notes\n\nPlan A"], lo.CONFIRMED)
+
+
+def test_release_agent_over_an_origin_line_is_its_own_mark_spent_by_the_confirm(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """Ruling 2 A: --stands agent is authorised by the release itself (one row), never by a confirmed hash. Its write
+    is lost here, so a full sync runs after it: inbound neither imports nor re-holds, the flush sends the local text
+    once and the confirm clears the mark; the same line written again is held again."""
+    fake = FailingWriteLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert _sync(fake)[0] == 0
+    mark = _edit(fake, card, BODY)
+    assert _sync(fake, mark)[0] == 0 and _state(card)[0] == lo.CONFIRMED
+    iid = _state(card)[1]
+    person = "origin: vendor notes\n\nPlan A"
+    fake.person_edit(iid, description=person)
+    assert _sync(fake)[0] == 3 and _reason(card) == lo.ORIGIN_LINE and not _released(card)
+    fake.fail_write = 1                                                       # the release's own flush never lands
+    assert _release(card, "agent")["exit"] == 0 and _released(card)
+    assert fake.issues[iid]["description"] == linear_markdown(person)
+    n = len(fake.requests)
+    rc, sent = _sync(fake, n)
+    assert (rc, sent, _state(card)[0]) == (0, [BODY], lo.CONFIRMED) and not _released(card)
+    assert fake.issues[iid]["description"] == linear_markdown(BODY) and _body(card) == BODY
+    fake.person_edit(iid, description=person)                                  # the same line again: held again
+    assert _sync(fake)[0] == 3 and _reason(card) == lo.ORIGIN_LINE and _body(card) == BODY
+
+
 def test_a_status_only_sync_on_a_stamped_card_sends_no_header_bytes(tmp_path, monkeypatch, all_assignees_spawnable):
     fake, card, iid = _synced(tmp_path, monkeypatch)
     header = _header(card)

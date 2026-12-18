@@ -149,6 +149,8 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
+    if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
+        raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
         caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
