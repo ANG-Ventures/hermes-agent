@@ -1498,6 +1498,11 @@ _TEXT_CAP_EXECUTED_WALK = (
     "the command and every file it runs share one 1 MiB / 16384-line scan budget, and what was "
     "left did not fit this file: run it in a command of its own, or make it smaller"
 )
+# t_b948c89e: every refusal that names a file too big to scan says how to read a data file.
+_DATA_FILE_HINT = (
+    "If that file is data, not a script, read it with read_file or execute_code instead of a "
+    "terminal command"
+)
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
@@ -1525,7 +1530,7 @@ def _budget_exhausted(
             hint = _TEXT_CAP_WAY_THROUGH
         else:
             hint = _TEXT_CAP_EXECUTED_WALK if budget.over_walk else _TEXT_CAP_EXECUTED
-        budget.refusal += f"; {hint}"
+        budget.refusal += f"; {hint}. {_DATA_FILE_HINT}"
     return True
 
 
@@ -1542,7 +1547,8 @@ def _unreadable_reason(path: Path) -> str:
         return f"`{path}` could not be read"
     if not stat.S_ISREG(metadata.st_mode):
         return f"`{path}` is not a regular file"
-    return f"`{path}` is larger than the scan cap ({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining walk budget"
+    return (f"`{path}` is larger than the scan cap ({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining "
+            f"walk budget: it is {metadata.st_size} bytes")
 
 
 def _refuse_unreadable(budget: _LifecycleScanBudget, path: Path, reason: str) -> bool:
@@ -4017,6 +4023,8 @@ def _contains_unsafe_gateway_action(
                 reason = _unreadable_reason(script_path)
                 if script_path not in shell_named and "scan cap" in reason:
                     reason += f"; {_TEXT_CAP_WAY_THROUGH}"
+                if "scan cap" in reason:
+                    reason += f". {_DATA_FILE_HINT}"
                 return _refuse_unreadable(budget, script_path, reason)
             continue
         if script_text is None and read_remote_script is not None:
