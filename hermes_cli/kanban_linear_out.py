@@ -383,8 +383,7 @@ def _stamps(conn: sqlite3.Connection, card: str) -> tuple:
     back on a read) and an edit that replaces the whole body drops it; a baseline that hashed it read every such edit
     as a person's (measured on the sandbox, 2026-12-18). Only local values are ever parsed for a header."""
     from hermes_cli import kanban_mirror_egress as eg
-    row = conn.execute("SELECT body FROM tasks WHERE id = ?", (card,)).fetchone()
-    body = (row[0] if row else None) or ""
+    body = (cap._state(conn, "card", card) or {}).get("body") or ""
     rest = eg.strip_origin_stamp(body)
     cur = body[:len(body) - len(rest)] if rest != body and body.endswith(rest) else ""
     kept = conn.execute("SELECT hash, sent_hash FROM kanban_linear_out_text WHERE card = ? AND field = 'stamp'",
