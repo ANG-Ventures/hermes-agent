@@ -343,7 +343,8 @@ def test_p4_clean_write_is_sent_and_confirmed(held):
     assert t.sends[-1].payload["state"]["body"] == "new body\r\n* item  "
     assert t.store[rid]["state"]["body"] == "new body\n- item" and not fake.rows
     stored = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?", (a,)).fetchall())
-    assert stored == {"title": lo.text_hash("alpha renamed"), "body": lo.text_hash("new body\n- item")}
+    assert stored == {"title": lo.text_hash("alpha renamed"), "body": lo.text_hash("new body\n- item"),
+                      "priority": str(lo.priority_bucket(kb.get_task(conn, a).priority))}   # B3: the accepted bucket
 
 
 def test_p4_person_edit_before_send_holds_without_sending_and_comments_once(held):

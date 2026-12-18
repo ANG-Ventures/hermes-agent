@@ -47,6 +47,7 @@ REFUSE_PARENT_PENDING, REFUSE_PARENT_CONFLICT = "linear_parent_pending", "linear
 REFUSE_HARD_DELETE = "linear_no_hard_delete"
 REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
+GUARDED = (*TEXT_FIELDS, "priority")   # B3: the guarded tuple; priority is kept as its Linear bucket (0-4)
 COMMENT_WORKER = "kanban-linear-out"
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
@@ -62,7 +63,8 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_conflict ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, reason TEXT NOT NULL,"
     " comment_handle TEXT, PRIMARY KEY (kind, key))",
-    # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent.
+    # Per card and guarded field: hash confirmed equal on both sides, and hash of the value about to be sent. B3: for
+    # the field 'priority' the "hash" is the Linear priority bucket (0-4, decimal); see :func:`_guard`.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_text ("
     " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT, sent_hash TEXT, PRIMARY KEY (card, field))",
     # The capture enrollment and the board these tables belong to; unenrol archives them with it, and linear_gate
@@ -328,22 +330,71 @@ def _texts(payload: Optional[dict]) -> Optional[dict]:
     return {f: state.get(f) for f in TEXT_FIELDS} if isinstance(state, dict) and "title" in state else None
 
 
-def _matches(remote: Optional[dict], sent: dict) -> bool:
-    """Text fields equal after normalization, everything else exactly."""
+def _guarded(payload: Optional[dict]) -> Optional[dict]:
+    """B3: the guarded tuple (title, body, priority) of a card payload, raw values; None for any other payload."""
+    texts = _texts(payload)
+    return None if texts is None else {**texts, "priority": payload["state"].get("priority")}
+
+
+PRIORITY_OUT = ((90, 1), (70, 2), (40, 3), (1, 4))  # local priority >= threshold -> Linear priority bucket
+
+
+def priority_bucket(local: Any) -> int:
+    """The Linear priority bucket (0-4) of a local priority (0-100)."""
+    return next((lin for floor, lin in PRIORITY_OUT if int(local or 0) >= floor), 0)
+
+
+def _guard(field: str, value: Any) -> str:
+    """What the store keeps of a guarded value: the normalized text's hash, or the priority's Linear bucket. Two values
+    with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal)."""
+    return str(priority_bucket(value)) if field == "priority" else text_hash(value)
+
+
+def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
+    """Guarded fields equal by :func:`_guard`, everything else exactly. ``loose``: guarded fields not compared (see
+    :func:`_loose`)."""
     if remote is None or _texts(sent) is None or _texts(remote) is None:
         return remote == sent
-    strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in TEXT_FIELDS}}  # noqa: E731
+    strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
     return strip(remote) == strip(sent) and all(
-        normalize(_texts(remote)[f]) == normalize(_texts(sent)[f]) for f in TEXT_FIELDS)
+        _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
 
 
-def _set_texts(conn: sqlite3.Connection, card: str, texts: dict, column: str) -> None:
-    """Upsert ``column`` (hash | sent_hash) per text field; confirming a hash clears the sent one."""
+def _rows(conn: sqlite3.Connection, card: str) -> dict:
+    """``{field: (hash, sent_hash)}`` of ``card``'s guarded fields."""
+    return {f: (h, s) for f, h, s in conn.execute(
+        "SELECT field, hash, sent_hash FROM kanban_linear_out_text WHERE card = ?", (card,)).fetchall()}
+
+
+def confirmed_guard(conn: sqlite3.Connection, card: str, field: str) -> Optional[str]:
+    """The confirmed :func:`_guard` of ``card``'s ``field``; None: none yet, or a board with no outbound tables."""
+    try:
+        return _rows(conn, card).get(field, (None,))[0]
+    except sqlite3.OperationalError:
+        return None
+
+
+def unsent_fields(conn: sqlite3.Connection, card: str, state: dict) -> set:
+    """The guarded fields of ``state`` whose value equals the confirmed one: a send of the card leaves them out."""
+    rows = _rows(conn, card)
+    return {f for f in GUARDED if rows.get(f, (None,))[0] == _guard(f, state.get(f))}
+
+
+def _loose(conn: sqlite3.Connection, rev: Revision) -> tuple:
+    """``("priority",)`` when the card's local priority is the confirmed one: nothing of priority is sent, so Linear's
+    (a person's, imported by inbound) is not this revision's to match. Else ``()``."""
+    if rev.kind != "card" or _guarded(rev.payload) is None:
+        return ()
+    return ("priority",) if "priority" in unsent_fields(conn, rev.key, rev.payload["state"]) else ()
+
+
+def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -> None:
+    """Upsert ``column`` (hash | sent_hash) per guarded field given; confirming a hash clears the sent one."""
     clear = ", sent_hash = NULL" if column == "hash" else ""
-    for field, text in texts.items():
+    for field, value in values.items():
         conn.execute(f"INSERT INTO kanban_linear_out_text (card, field, {column}) VALUES (?, ?, ?) "
                      f"ON CONFLICT (card, field) DO UPDATE SET {column} = excluded.{column}{clear}",
-                     (card, field, text_hash(text)))
+                     (card, field, _guard(field, value)))
 
 
 def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
@@ -353,36 +404,56 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
     with _txn(conn):
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
-        _set_texts(conn, rev.key, _texts(rev.payload) or {}, "hash")
+        _set_texts(conn, rev.key, _guarded(rev.payload) or {}, "hash")
         enr = cap.enrollment(conn)
         if enr is not None:
             cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
                            enrollment_id=enr.enrollment_id)
 
 
-def accept_inbound_texts(conn: sqlite3.Connection, card: str, title: Optional[str], body: Optional[str]) -> None:
-    """Inbound applied a person's title/description edit to ``card``: that text is now what both sides hold, so it
-    becomes the confirmed text baseline (and any older sent hash is dropped). Without this the next outbound send of
-    the card (a status change) reads the imported text, finds it equal to neither the old baseline nor its own last
-    send, and holds a false conflict. Call inside the transaction that records the import. No-op on a board with no
-    outbound tables."""
+def accept_inbound(conn: sqlite3.Connection, card: str, values: dict) -> None:
+    """Inbound applied a person's edit to ``card``: ``values`` are the guarded fields it passed to ``edit_task``
+    (title, body, priority), now what both sides hold, so they become the confirmed baseline (and any older sent hash
+    is dropped). Without this the next outbound send of the card (a status change) reads the imported value, finds it
+    equal to neither the old baseline nor its own last send, and holds a false conflict. Call inside the transaction
+    that records the import. No-op on a board with no outbound tables."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
-        _set_texts(conn, card, {"title": title, "body": body}, "hash")
+        _set_texts(conn, card, {f: v for f, v in values.items() if f in GUARDED}, "hash")
 
 
-def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
-    """The found (title, description) pair equals neither the confirmed pair nor the pair of our own last send,
-    compared as a whole (a mix of the two was written by nobody here). Cards with a confirmed pair only."""
-    found = _texts(remote)
-    if found is None:
-        return False
-    rows = dict((f, (h, s)) for f, h, s in conn.execute(
-        "SELECT field, hash, sent_hash FROM kanban_linear_out_text WHERE card = ?", (card,)).fetchall())
-    confirmed = tuple(rows.get(f, (None, None))[0] for f in TEXT_FIELDS)
-    if None in confirmed:
-        return False
-    sent = tuple(rows[f][1] for f in TEXT_FIELDS)
-    return tuple(text_hash(found[f]) for f in TEXT_FIELDS) not in (confirmed, sent)
+def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]) -> list:
+    """B3, the one collision check on the guarded tuple: the guarded fields a person changed in Linear (empty: none).
+    The (title, description) pair is compared as a whole against the confirmed pair and the pair of our own last
+    send (a mix of the two was written by nobody here); priority, by bucket, against the confirmed, the sent and the
+    local one, and only when the local priority moved off the confirmed one (unmoved, nothing of it is sent and
+    inbound imports Linear's). On a collision every field Linear holds off the confirmed tuple is named. Cards with a
+    confirmed pair only."""
+    found = _guarded(remote)
+    if found is None or rev.kind != "card":
+        return []
+    rows = _rows(conn, rev.key)
+    conf = {f: rows.get(f, (None, None))[0] for f in GUARDED}
+    sent = {f: rows.get(f, (None, None))[1] for f in GUARDED}
+    if None in (conf[f] for f in TEXT_FIELDS):
+        return []
+    live = {f: _guard(f, found[f]) for f in GUARDED}
+    mine = _guard("priority", rev.payload["state"].get("priority"))
+    pair = tuple(live[f] for f in TEXT_FIELDS)
+    text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
+    prio = conf["priority"] is not None and mine != conf["priority"] and live["priority"] not in (
+        conf["priority"], sent["priority"], mine)
+    if not (text or prio):
+        return []
+    return [f for f in GUARDED if conf[f] is not None and live[f] != conf[f]
+            and not (f == "priority" and live[f] == mine)]
+
+
+def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
+    """``person_edit`` and every held field; priority with both values (``local=<L> linear=<bucket>``)."""
+    parts = [f if f != "priority" else
+             f"priority local={rev.payload['state'].get('priority')} linear={_guard(f, _guarded(remote)[f])}"
+             for f in fields]
+    return " ".join(["person_edit", *parts])
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
@@ -434,21 +505,23 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``(CONFLICT, "person_edit")`` when a person changed the card's text (held, nothing sent), None = send it (the
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
-    if _matches(remote, rev.payload):
+    if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
-    if rev.kind == "card" and _person_edited(conn, rev.key, remote):
-        _hold(conn, rev, remote, "person_edit", comments)
+    held = _person_edits(conn, rev, remote)
+    if held:   # B3: one hold for every field a person changed, both values of priority in the record, nothing sent
+        _hold(conn, rev, remote, _hold_reason(rev, remote, held), comments)
         return CONFLICT, "person_edit"
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
             if found is not None and conn.execute(
-                    "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND hash IS NOT NULL", (rev.key,)).fetchone():
+                    "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND field IN ('title', 'body') "
+                    "AND hash IS NOT NULL", (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 _set_texts(conn, rev.key, found, "hash")
-            _set_texts(conn, rev.key, _texts(rev.payload), "sent_hash")
+            _set_texts(conn, rev.key, _guarded(rev.payload), "sent_hash")
     return None
 
 
@@ -456,7 +529,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
                 raised: bool, comments: Any) -> tuple[str, str]:
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
     reason = "send_uncertain" if raised else "readback_absent"
-    if _matches(remote, rev.payload):
+    if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
     if remote is None or (raised and remote == before):
@@ -735,7 +808,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     after[i] = transport.read(to_send[i][1].kind, to_send[i][1].remote_id)
                 except Exception:
                     after.pop(i, None)
-                if not _matches(after.get(i), to_send[i][1].payload):
+                if not _matches(after.get(i), to_send[i][1].payload, _loose(conn, to_send[i][1])):
                     still.append(i)
             waiting = still
             if not waiting:
@@ -778,10 +851,20 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         found = _texts(first)
         if found is None or first != second:
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
+        reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
+                                  (card,)).fetchone()[0])
+        live = _guarded(first)
+        # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
+        # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
+        # equals), ``agent`` sends the local one over it. Otherwise the local priority stands either way.
+        prior = _rows(conn, card).get("priority", (None,))[0]
+        held_priority = " priority " in f"{reason} " or (
+            prior is not None and prior != _guard("priority", live["priority"]))
         with _txn(conn):
-            _set_texts(conn, card, found, "hash")
+            _set_texts(conn, card, live, "hash")
             if stands == "person":
-                conn.execute("UPDATE tasks SET title = ?, body = ? WHERE id = ?", (found["title"], found["body"], card))
+                conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END "
+                             "WHERE id = ?", (found["title"], found["body"], held_priority, live["priority"], card))
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 
