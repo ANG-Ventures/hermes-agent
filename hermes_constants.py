@@ -1107,7 +1107,7 @@ VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "
 REASONING_EFFORT_SYNONYMS = {
     "min": "minimal", "med": "medium", "mid": "medium",
     "x-high": "xhigh", "extra-high": "xhigh", "extrahigh": "xhigh",
-    "n": "none", "l": "low", "m": "medium", "h": "high", "xh": "xhigh",
+    "n": "none", "l": "low", "m": "medium", "h": "high", "xh": "xhigh", "mx": "max",
 }
 
 
