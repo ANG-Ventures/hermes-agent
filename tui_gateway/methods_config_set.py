@@ -332,8 +332,8 @@ _REASONING_DISPLAY_WORDS = (
 
 @_cfgset_guarded
 def _set_reasoning(rid, params, key, value, session):
-    from hermes_constants import parse_reasoning_effort
-    arg = _word(value)
+    from hermes_constants import canonical_reasoning_word, parse_reasoning_effort
+    arg = canonical_reasoning_word(_word(value))
     scope = _word(params.get("scope"))
     for words, reported, fields, thinking, show in _REASONING_DISPLAY_WORDS:
         if arg in words:

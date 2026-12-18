@@ -1239,9 +1239,9 @@ class GatewayModelCommandsMixin:
         route=None,
     ) -> str:
         """Apply a /reasoning argument (typed or picked) and return the reply."""
-        from hermes_constants import parse_reasoning_effort
+        from hermes_constants import canonical_reasoning_word, parse_reasoning_effort
 
-        value = (value or "").strip().lower()
+        value = canonical_reasoning_word((value or "").strip().lower())
         show = _REASONING_DISPLAY_TOGGLES.get(value)
         if show is not None:  # per-platform display toggle
             self._show_reasoning = show

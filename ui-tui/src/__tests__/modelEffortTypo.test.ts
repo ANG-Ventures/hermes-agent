@@ -41,7 +41,12 @@ describe('/model <effort> routes to reasoning', () => {
     ['MED', 'medium'],
     ['x-high', 'xhigh'],
     ['max', 'max'],
-    ['none', 'none']
+    ['none', 'none'],
+    ['h', 'high'],
+    ['M', 'medium'],
+    ['l', 'low'],
+    ['xh', 'xhigh'],
+    ['n', 'none']
   ])('/m %s sets reasoning %s, never the model', async (arg, level) => {
     expect(await runModel(arg)).toEqual([['config.set', 'reasoning', level, '']])
   })
@@ -50,7 +55,7 @@ describe('/model <effort> routes to reasoning', () => {
     expect(await runModel('xhigh --global')).toEqual([['config.set', 'reasoning', 'xhigh', 'global']])
   })
 
-  it.each(['opus', 'gpt-6-astra', 'high opus', 'highest', 'off', 'show'])('/m %s stays a model switch', async arg => {
+  it.each(['opus', 'gpt-6-astra', 'high opus', 'highest', 'off', 'show', 'x', 'hi', 'o3'])('/m %s stays a model switch', async arg => {
     const calls = await runModel(arg)
 
     expect(calls[0]?.[1]).toBe('model')
