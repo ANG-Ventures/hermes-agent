@@ -413,8 +413,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             return _base_check(args)
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:
-            if not read_only:
+        try:   # linear-sync --dry-run opens its board read-only itself: no init or migration here
+            if not read_only and not (action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
         except Exception as exc:
@@ -518,8 +518,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured():
-        return int(handler(args) or 0)
+    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+        return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
         target = str(kb.kanban_db_path())
@@ -5672,7 +5672,10 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
-    with kbc.connect_closing() as conn:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run and not kb.kanban_db_path().exists():   # a dry run never creates the board it would read
+        return _err("kanban: dry run: no board database to read; nothing changed", 2)
+    with kbc.connect_closing(readonly=dry_run) as conn:   # dry run: read-only, never initialized or migrated
         try:   # the gate's own check of the FILE (owner row -> stored board, enrollment, file identity)
             found = lo.linear_settings(conn)
         except lo.LinearOutRefused as exc:
@@ -5687,13 +5690,13 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
                 return _err(f"kanban: refused: board {board!r} is not kanban.backend.boards.{board}: linear", 2)
             enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
             keys = ("namespace", "team_id", "workspace_id")
-            real = isinstance(enr, dict) and "real_text" in enr and kbs.real_text_approved(enr)
+            real = kbs.real_text_approved(enr)
             if (not isinstance(enr, dict) or sorted(set(enr) - ({"real_text"} if real else set())) != list(keys)
                     or not all(isinstance(enr[k], str) for k in keys)):
                 return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
                             "(strings)", 2)
             enr = {k: enr[k] for k in keys} | ({"real_text": True} if real else {})
-        if getattr(args, "dry_run", False):
+        if dry_run:
             return _linear_dry_run(conn, board, enr)
         try:   # the gate's construction path; credentials through the caller's secret scope
             unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
@@ -5758,9 +5761,9 @@ def _linear_dry_run(conn, board: str, settings: dict) -> int:
     file; the copy is enrolled exactly as a real run would enrol it and :func:`kanban_linear_out.plan` decides there
     what the flush would send, then the copy is deleted. Exit 0: nothing would be refused; 3: something would be;
     2: the enrolment itself would be refused."""
-    import sqlite3
     import tempfile
     from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as klt
+    from hermes_cli.sqlite_safe_read import connect_tracked
 
     class _Decide:   # the transport's egress decision, with no transport
         def refusal(self, rev, *, texts: bool = True) -> str:
@@ -5768,7 +5771,7 @@ def _linear_dry_run(conn, board: str, settings: dict) -> int:
 
     with tempfile.TemporaryDirectory(prefix="kanban-linear-dry-run-") as tmp:
         path = Path(tmp) / "kanban.db"
-        with contextlib.closing(sqlite3.connect(path)) as dst:
+        with contextlib.closing(connect_tracked(path)) as dst:   # the scratch copy; the board is only read
             conn.backup(dst)
         with contextlib.closing(kbc.connect(path)) as copy:
             try:

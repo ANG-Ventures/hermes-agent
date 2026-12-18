@@ -143,8 +143,11 @@ def _setup(conn, enrollment: InEnrollment) -> None:
 
 
 def _pending(conn, task_id: str) -> bool:
+    """An outbound revision of the card is waiting; never for a card the enrollment excludes (outbound never sends
+    nor clears its row, so it would hold every poll's import of that issue forever)."""
+    from hermes_cli.kanban_linear_out import excluded_cards
     return conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'card' AND key = ?",
-                        (task_id,)).fetchone() is not None
+                        (task_id,)).fetchone() is not None and not excluded_cards(conn, task_id)
 
 
 def _watermark(conn, iid: str, fld: str) -> str:

@@ -100,6 +100,18 @@ def excluded_cards(conn: sqlite3.Connection, card: Optional[str] = None) -> set:
     return {str(r[0]) for r in conn.execute(sql, args)}
 
 
+def unsent_tombstone(conn: sqlite3.Connection, kind: str, key: str) -> bool:
+    """A link revision whose child (the issue a link lives in) is excluded and was never issued. An excluded endpoint
+    of a captured link means the link is gone (a live link to an included card takes the card back in), and a link
+    to a card with no issue never reached Linear: there is nothing to delete, and sending the tombstone would create
+    the excluded card's issue. Acknowledged locally instead."""
+    if kind != "link":
+        return False
+    child = key.partition(">")[2]
+    return bool(excluded_cards(conn, child)) and conn.execute(
+        "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (child,)).fetchone() is None
+
+
 def refresh_excluded(conn: sqlite3.Connection) -> None:
     """Drop from the excluded table every card that is active again or linked, at any distance, to an included
     card (a reopen, a new link). Inside the caller's write transaction."""
@@ -523,6 +535,9 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             snap = _snapshot(conn, enr, kind, key)
             if snap is None:
                 continue
+            if unsent_tombstone(conn, kind, key):   # P2: never create an excluded card's issue for a deleted link
+                _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
+                continue
             rid = _remote_id(conn, enr.enrollment_id, kind, key)
             rev = Revision(kind, key, snap[0], rid, snap[1])
             refused = _refusal(conn, transport, rev)
@@ -554,19 +569,25 @@ def plan(conn: sqlite3.Connection, refusal: Any) -> tuple[dict, list]:
     counts = {"card": 0, "comment": 0, "link": 0}
     refused: list = []
     seen: set = set()
-    stopped: set = set()   # cards whose own revision is refused: a link to one cannot reach its issue either
+    stopped: set = set()   # cards whose own revision is refused: a link into one cannot reach its issue either
     links: list = []
     with _txn(conn):
         refresh_excluded(conn)
-    for card in sorted({c for touched in dirty(conn).values() for c in touched}):
-        if conflict_hold(conn, card) or not sendable(conn, card):
+    cards = {c for touched in dirty(conn).values() for c in touched}
+    cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
+    for card in sorted(cards):
+        held = conflict_hold(conn, card)
+        if held:   # a real run holds this card (exit 3) and sends nothing for it
+            refused.append(f"{card}: held: {held}")
+            continue
+        if not sendable(conn, card):
             continue
         for kind, key, _ in unconfirmed(conn, card):
             if (kind, key) in seen:
                 continue
             seen.add((kind, key))
             snap = _snapshot(conn, enr, kind, key)
-            if snap is None:
+            if snap is None or unsent_tombstone(conn, kind, key):   # acknowledged locally by a real run: no send
                 continue
             why = _refusal(conn, refusal, Revision(kind, key, snap[0], "", snap[1]))
             if why:
@@ -580,9 +601,9 @@ def plan(conn: sqlite3.Connection, refusal: Any) -> tuple[dict, list]:
             else:
                 counts[kind] += 1
     for card, key in links:
-        held = set(key.split(">", 1)) & stopped
-        if held:
-            refused.append(f"{card}: link {key}: card_refused:{min(held)}")
+        child = key.partition(">")[2]   # a link is written to its child's issue only; the parent needs none
+        if child in stopped:
+            refused.append(f"{card}: link {key}: card_refused:{child}")
         else:
             counts["link"] += 1
     return counts, refused

@@ -5,13 +5,16 @@
    "hermes_cli.kanban.<dynamic:unbound.bind>",
    "hermes_cli.kanban_archive_read.archived_rows",
    "hermes_cli.kanban_create_placement.preview_line",
+   "hermes_cli.kanban_db.write_txn",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
    "hermes_cli.kanban_linear_in.rebuild",
    "hermes_cli.kanban_linear_out.clear_conflict",
    "hermes_cli.kanban_linear_out.conflict_hold",
+   "hermes_cli.kanban_linear_out.disposition",
    "hermes_cli.kanban_linear_out.enroll",
    "hermes_cli.kanban_linear_out.flush",
+   "hermes_cli.kanban_linear_out.refresh_excluded",
    "hermes_cli.kanban_linear_out.sendable",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
@@ -153,6 +156,8 @@
    "hermes_cli.kanban._goal_mode_handoff_rejection",
    "hermes_cli.kanban._last_event_id",
    "hermes_cli.kanban._linear_bound",
+   "hermes_cli.kanban._linear_disposition",
+   "hermes_cli.kanban._linear_dry_run",
    "hermes_cli.kanban._linear_out",
    "hermes_cli.kanban._maybe_cli_auto_subscribe",
    "hermes_cli.kanban._operator_review_run_id",
@@ -184,6 +189,8 @@
   "hermes_cli.kanban._goal_mode_handoff_rejection": "surface_helper",
   "hermes_cli.kanban._last_event_id": "surface_helper",
   "hermes_cli.kanban._linear_bound": "surface_helper",
+  "hermes_cli.kanban._linear_disposition": "surface_helper",
+  "hermes_cli.kanban._linear_dry_run": "surface_helper",
   "hermes_cli.kanban._linear_out": "surface_helper",
   "hermes_cli.kanban._maybe_cli_auto_subscribe": "surface_helper",
   "hermes_cli.kanban._operator_review_run_id": "surface_helper",
@@ -278,6 +285,7 @@
   "hermes_cli.kanban_db.unlink_tasks": "record",
   "hermes_cli.kanban_db.unsatisfied_parents": "record",
   "hermes_cli.kanban_db.workspace_refusal_state": "local_only",
+  "hermes_cli.kanban_db.write_txn": "admin",
   "hermes_cli.kanban_db_dispatch.adopt_worker_pid": "claim_liveness",
   "hermes_cli.kanban_db_dispatch.heartbeat_worker": "claim_liveness",
   "hermes_cli.kanban_db_notify.add_notify_sub": "local_only",
@@ -293,10 +301,12 @@
   "hermes_cli.kanban_linear_in.rebuild": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
+  "hermes_cli.kanban_linear_out.disposition": "admin",
   "hermes_cli.kanban_linear_out.enroll": "admin",
   "hermes_cli.kanban_linear_out.flush": "admin",
   "hermes_cli.kanban_linear_out.linear_gate": "local_policy",
   "hermes_cli.kanban_linear_out.linear_settings": "local_policy",
+  "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
@@ -1059,6 +1069,24 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban._linear_disposition",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban._linear_dry_run",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.write_txn",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_linear_in.poll",
      "count": 1,
      "kind": "handle",
@@ -1091,6 +1119,12 @@
     {
      "callee": "hermes_cli.kanban_linear_out.linear_settings",
      "count": 2,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.refresh_excluded",
+     "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
@@ -2060,6 +2094,21 @@
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    }
+   ],
+   "_linear_disposition": [
+    {
+     "callee": "hermes_cli.kanban_linear_out.disposition",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    }
+   ],
+   "_linear_dry_run": [
+    {
+     "callee": "hermes_cli.kanban_db_connect.connect",
+     "count": 1,
+     "kind": "open"
     }
    ],
    "_linear_out": [

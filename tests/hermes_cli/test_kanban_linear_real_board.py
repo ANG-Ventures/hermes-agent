@@ -238,3 +238,104 @@ def test_p3_dry_run_requests_nothing_changes_nothing_and_counts_what_the_real_ru
     assert _ops(fake).count("CommentCreate") == int(counts["comments"])
     assert confirmed.get("link", 0) == int(counts["links"])
     assert f"pending {refused}: card {refused}: egress:field_unapproved:body" in real["stdout"], real
+
+
+# --- Prism round 1 on #1101: one test per finding key -------------------------------------------------------------------
+
+def test_prism_740204c9ec1f_dry_run_never_creates_or_migrates_the_live_board(tmp_path, monkeypatch,
+                                                                            all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch).close()
+    db = kb.kanban_db_path()
+    db.unlink()
+    for side in (db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+        side.unlink(missing_ok=True)
+    step = cli("linear-sync", "--dry-run")
+    assert step["exit"] == 2 and "nothing changed" in step["stderr"], step
+    assert not db.exists() and fake.requests == []
+
+
+def test_prism_275412a9e127_dry_run_reports_a_card_held_by_a_recorded_conflict(tmp_path, monkeypatch,
+                                                                              all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    active, _linked, _excluded = _p2_board(tmp_path, monkeypatch)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO kanban_linear_out_conflict (kind, key, generation, reason) "
+                     "VALUES ('card', ?, 1, 'person_edit')", (active[0],))
+    n = len(fake.requests)
+    step = cli("linear-sync", "--dry-run")
+    assert step["exit"] == 3, step
+    assert f"refused {active[0]}: held: {lo.REFUSE_CONFLICT}" in step["stdout"], step
+    assert fake.requests[n:] == []
+    assert cli("linear-sync")["exit"] == 3                             # the real run holds it too
+
+
+def _tombstone_board(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    active, _linked, excluded = _p2_board(tmp_path, monkeypatch)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:                     # linked and unlinked between two syncs
+        kb.link_tasks(conn, active[1], excluded[0])
+        kb.unlink_tasks(conn, active[1], excluded[0])
+    return fake, active, excluded
+
+
+@pytest.mark.parametrize("key", ["3e8051fb84be", "bd0e42446917"])
+def test_prism_an_unlink_never_publishes_a_card_that_is_still_excluded(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                       key):
+    fake, active, excluded = _tombstone_board(tmp_path, monkeypatch)
+    n = len(fake.requests)
+    dry = cli("linear-sync", "--dry-run")
+    assert dry["exit"] == 0 and "links=0" in dry["stdout"], dry
+    step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    assert "cards: included=4 excluded=5 (done=5)" in step["stdout"].splitlines(), step
+    assert "IssueCreate" not in _ops(fake, n) and len(fake.issues) == 4
+    assert "oscar" not in json.dumps(fake.requests[n:]) and excluded[0] not in json.dumps(fake.requests[n:])
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, active[1]) == lo.CONFIRMED            # the tombstone is not left pending
+
+
+def test_prism_c5743cf20d11_dry_run_counts_a_link_from_a_refused_parent(tmp_path, monkeypatch,
+                                                                         all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    parent = kb.create_task(conn, title="alpha card", body=ENGLISH)      # refused: not synthetic
+    child = kb.create_task(conn, title="bravo card", body="")
+    kb.link_tasks(conn, parent, child)
+    conn.close()
+    dry = cli("linear-sync", "--dry-run")
+    counts = dict(re.findall(r"(cards|comments|links)=(\d+)", dry["stdout"].split("dry run: would send ", 1)[1]))
+    assert counts["links"] == "1" and "card_refused" not in dry["stdout"], dry
+    assert cli("linear-sync")["exit"] == 3
+    with contextlib.closing(kb.connect()) as conn:
+        confirmed = dict(conn.execute("SELECT kind, COUNT(*) FROM kanban_linear_out_confirmed GROUP BY kind"))
+    assert confirmed.get("link", 0) == 1
+
+
+def test_prism_b3a3860151f8_a_person_comment_on_an_excluded_card_is_imported(tmp_path, monkeypatch,
+                                                                            all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    card = kb.create_task(conn, title="alpha card", body="")
+    conn.close()
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (card,))
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    (iid,) = fake.issues
+    fake.person_comment(iid, "c0ffee00-0000-4000-8000-000000000001", "charlie delta")
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0, step
+    with contextlib.closing(kb.connect()) as conn:
+        assert card in lo.excluded_cards(conn)                         # re-enrolment left it out
+        bodies = [r[0] for r in conn.execute("SELECT body FROM task_comments WHERE task_id = ?", (card,))]
+    assert "charlie delta" in bodies, bodies
