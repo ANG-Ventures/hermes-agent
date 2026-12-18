@@ -1475,7 +1475,8 @@ def _flush_skill_parse_disk(path: str) -> None:
 
 def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
     """(index frontmatter, description) of *skill_file*, reused while its stat signature is unchanged. The
-    frontmatter holds only the keys the skills index reads (_skill_index_frontmatter). Callers must treat the returned frontmatter as read-only (it is shared across builds)."""
+    frontmatter holds only the keys the skills index reads (_skill_index_frontmatter). Callers must treat the
+    returned frontmatter as read-only (it is shared across builds)."""
     sig = None
     # Absolute but NOT normalised: abspath() would collapse "link/.." lexically while the kernel follows the
     # symlink first, so the key could name another profile's file. The same string is stat'ed and read.
