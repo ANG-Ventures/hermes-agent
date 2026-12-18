@@ -201,6 +201,26 @@ def test_an_agent_edit_that_drops_the_origin_header_is_sent_not_held(tmp_path, m
     assert fake.issues[iid]["description"] == linear_markdown(new)
 
 
+def test_a_person_line_starting_with_origin_is_text_and_holds(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Only the card's own local header is taken off before hashing: a line a person writes in Linear that begins
+    ``origin:`` is content, and a pending local edit must not overwrite it."""
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, card, body=BODY)                     # the header is gone locally; same text
+    assert cli("linear-sync")["exit"] == 0
+    state, iid = _state(card)
+    assert state == lo.CONFIRMED
+    person = "origin: written in Linear\n\n" + fake.issues[iid]["description"]
+    fake.person_edit(iid, description=person)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, card, body="Local replacement")
+    cli("linear-sync")
+    assert _state(card)[0] == lo.CONFLICT
+    assert fake.issues[iid]["description"].startswith("origin: written in Linear")   # never overwritten
+
+
 def test_update_confirms_and_a_no_change_sync_sends_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = RewritingLinear()
     card = _setup(tmp_path, monkeypatch, fake)
