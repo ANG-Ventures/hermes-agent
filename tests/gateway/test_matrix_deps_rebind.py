@@ -32,6 +32,10 @@ def _fake_mautrix_types():
 def fresh_dependency_boundary(monkeypatch):
     """Exercise the real importer after PM admits the SDK."""
     monkeypatch.setattr(pm_extras, "ensure_import", lambda *a, **kw: None)
+    # A fresh install is one PM reports incomplete. Without this the premise depends on the host venv: with
+    # the full matrix extra installed, missing() is empty, ensure_and_bind is never reached and both
+    # rebind tests fail on an SDK venv (main included) while passing on one without it.
+    monkeypatch.setattr(pm_extras, "missing", lambda extra: ("asyncpg",) if extra == "matrix" else ())
     monkeypatch.delenv("MATRIX_E2EE_MODE", raising=False)
     monkeypatch.delenv("MATRIX_ENCRYPTION", raising=False)
     # ensure_and_bind writes module globals; isolate even successful rebinding.

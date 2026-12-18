@@ -46,6 +46,46 @@ def telegram_record(message: Any) -> dict:
             "edited": getattr(message, "edit_date", None) is not None}
 
 
+# Record fields that hold what the sender said; the gateway's inbound card mask applies to each.
+_SAID = ("text", "transcript")
+
+
+def redact_record(rec: Any) -> Any:
+    """The record with card numbers masked in ``text``/``transcript`` ALWAYS, whatever any profile's
+    ``security.mask_card_numbers_user_messages`` says: the adapter's (transport) profile is not necessarily the
+    routed profile whose row persists the record, so no knob is read here. A record the mask changed is
+    ``redacted`` and ``edited``: it no longer holds the sender's exact words, so it approves nothing (readers
+    refuse ``edited``). Nothing to mask: the record is returned unchanged."""
+    if not isinstance(rec, dict) or not any(isinstance(rec.get(k), str) for k in _SAID):
+        return rec
+    from agent.redact_cards import mask_card_numbers
+    out = dict(rec)
+    for key in _SAID:
+        value = rec.get(key)
+        if isinstance(value, str):
+            out[key] = mask_card_numbers(value, json_quoting=False)
+    if all(out.get(k) == rec.get(k) for k in _SAID):
+        return rec
+    out["redacted"] = out["edited"] = True
+    return out
+
+
+def seal_normalized(rec: Any, turn_text: Any) -> Any:
+    """``rec`` without the sender's words when the normalized turn text (mention/command stripping, batching) exposes
+    a card number: the raw-body mask skips a number glued to a letter (``@bot:example.org4111...``), so only the
+    normalized text shows it (Prism f22e8d7647df). The envelope and identity flags are kept as they are; ``text`` and
+    ``transcript`` are dropped (not masked) and the record is ``redacted``/``edited``, so it approves nothing. A
+    turn text that exposes nothing returns ``rec`` unchanged."""
+    if not isinstance(rec, dict) or not isinstance(turn_text, str) or not turn_text:
+        return rec
+    from agent.redact_cards import mask_card_numbers
+    if mask_card_numbers(turn_text, json_quoting=False) == turn_text:
+        return rec
+    out = {k: v for k, v in rec.items() if k not in _SAID}
+    out["redacted"] = out["edited"] = True
+    return out
+
+
 def mark_merged(target: Any) -> None:
     """``target`` absorbed another message (text or media batching): its record no longer names one message.
     Rebinds a fresh ``metadata`` dict, so a shallow copy's source event keeps its own record."""
@@ -76,7 +116,10 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
         tx = done[0].get("transcript")
         if isinstance(tx, str) and tx.strip():
             text, source = tx, (str(done[0].get("provider")) if done[0].get("provider") else None)
-    event.metadata = {**meta, KEY: {**rec, "transcript": text, "transcript_source": source}}
+    rec = {**rec, "transcript": text, "transcript_source": source}
+    if rec.get("platform") == "matrix":   # t_d3f783da: a Matrix record never stores a card the turn text masked
+        rec = redact_record(rec)
+    event.metadata = {**meta, KEY: rec}
 
 
 def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
@@ -90,6 +133,8 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     if not recs:
         return {}
     rec = dict(recs[0])
+    if rec.get("platform") == "matrix":
+        rec = dict(seal_normalized(rec, str(drained_text or "")))
     whole = len(entries) == 1 and str(entries[0][0]).strip() == str(drained_text or "").strip()
     if not whole:
         rec["merged"] = True
@@ -106,6 +151,8 @@ def display_metadata(event: Any) -> dict:
     if not isinstance(rec, dict):
         return {}
     rec = dict(rec)
+    if rec.get("platform") == "matrix":   # t_d3f783da: the persisted record never holds what the turn text masks
+        rec = dict(seal_normalized(rec, getattr(event, "text", None)))
     event_id = getattr(event, "message_id", None)
     if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
         rec["merged"] = True
