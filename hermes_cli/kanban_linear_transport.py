@@ -78,6 +78,11 @@ DOCS = {
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
 }
+# B2: the first inbound page of a process also reads the team's workflow states (the Team reply), so an idle sync
+# tick costs two requests (Viewer, this), not three. Same operation name: the reply is Issues' plus ``team``.
+ISSUES_WITH_TEAM = DOCS["Issues"].replace(
+    "query Issues($team: ID!, ", "query Issues($team: ID!, $teamId: String!, ").replace(
+    ") { issues(first:", ") { team(id: $teamId) { id states(first: 100) { nodes { id name } } } issues(first:", 1)
 # One aliased read of many issues and comments by id: a missing id is simply absent (a by-id field would error).
 READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
               " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
@@ -117,15 +122,19 @@ def linear_id(remote_id: str) -> str:
 
 
 SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
+# B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
+REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
 
 
 def _project(field: str, text: Any, real_text: bool = False) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
-    board's ``real_text`` approval): any text within the same caps passes unless ``agent.redact.redact_for_egress``
-    (the runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
+    board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
+    :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
+    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if real_text:
+        caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
@@ -589,10 +598,14 @@ class LinearTransport:
         self.owned.add(self._scoped(issue)["id"])
         return issue
 
-    def setup(self) -> None:
-        """Resolve the team's workflow states (once)."""
+    def setup(self, data: Optional[dict] = None) -> None:
+        """Resolve the team's workflow states (once). ``data``: a clean reply that carries ``team`` already (B2: the
+        first inbound page, :data:`ISSUES_WITH_TEAM`), kept as the Team reply; no request is made for it."""
         if not self._states:
-            team = self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id}).get("team") or {}
+            if data is not None and data.get("team") and self.token is not None:
+                _MEMO.setdefault((self.post, self.token, f"team:{self.team_id}"), {"team": data["team"]})
+            team = (data if data is not None else self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id})
+                    ).get("team") or {}
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
             if not self._states:
                 raise LinearError("Team: pinned team not readable")
@@ -806,10 +819,15 @@ class LinearTransport:
     def list_issues(self, cursor: Optional[str]) -> li.Page:
         """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
         ``since`` to the newest ``updatedAt`` seen only once the last page is read (watermarks make replays no-ops)."""
-        self.setup()
         c = json.loads(cursor) if cursor else {"since": EPOCH, "after": None, "max": EPOCH}
-        data, err = self._call("Issues", {"team": self.team_id, "since": c["since"], "first": PAGE,
-                                          "after": c["after"]})
+        variables = {"team": self.team_id, "since": c["since"], "first": PAGE, "after": c["after"]}
+        if self._states or (self.post, self.token, f"team:{self.team_id}") in _MEMO:
+            self.setup()
+            data, err = self._call("Issues", variables)
+        else:   # B2: the team's states come in the same request; an idle tick is Viewer + this
+            data, err = self._request("Issues", ISSUES_WITH_TEAM, {**variables, "teamId": self.team_id})[:2]
+            if not err:
+                self.setup(data)
         conn_ = data.get("issues")
         if err or not isinstance(conn_, dict) or not isinstance(conn_.get("nodes"), list):
             raise LinearError("Issues: read failed")

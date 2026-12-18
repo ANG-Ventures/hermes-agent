@@ -5689,11 +5689,15 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
             enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
-            if (not isinstance(enr, dict) or sorted(set(enr) - ({"real_text"} if real else set())) != list(keys)
-                    or not all(isinstance(enr[k], str) for k in keys)):
+            send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
+            if (not isinstance(enr, dict)
+                    or sorted(set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set()))
+                    != list(keys) or not all(isinstance(enr[k], str) for k in keys)
+                    or (send and enr["send"] not in kbs.SEND_MODES)):
                 return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
-                            "(strings)", 2)
-            enr = {k: enr[k] for k in keys} | ({"real_text": True} if real else {})
+                            "(strings)" + (f", send one of {', '.join(kbs.SEND_MODES)}" if send else ""), 2)
+            enr = ({k: enr[k] for k in keys} | ({"real_text": True} if real else {})
+                   | ({"send": kbs.SEND_DEFERRED} if kbs.send_deferred(enr) else {}))
         if dry_run:
             return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
         return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
