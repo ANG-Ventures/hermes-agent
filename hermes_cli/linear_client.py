@@ -127,6 +127,7 @@ class Reply:
     error: str  # the reply's error messages, lower-cased ('' when none)
     limited: bool  # 429 or RATELIMITED: pacing, send the same request again
     auth_failed: bool
+    paths: frozenset = frozenset()  # the first path element (the alias) of every error that names one
 
 
 def graphql(post: Callable, url: str, token: str, op: str, query: str, variables: dict,
@@ -148,7 +149,8 @@ def graphql(post: Callable, url: str, token: str, op: str, query: str, variables
     return Reply(status, headers, (payload.get("data") or {}) if answered else None,
                  " ".join(str((e or {}).get("message")) for e in errors).lower(),
                  status == 429 or "RATELIMITED" in codes,
-                 status in (401, 403) or bool(codes & {"AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED"}))
+                 status in (401, 403) or bool(codes & {"AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED"}),
+                 frozenset(str(p[0]) for p in ((e or {}).get("path") for e in errors) if isinstance(p, list) and p))
 
 
 class Pacer:

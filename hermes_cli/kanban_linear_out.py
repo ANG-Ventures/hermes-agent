@@ -414,12 +414,32 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         remote = transport.read(rev.kind, rev.remote_id)
     except Exception:
         return PENDING, "read_failed", 0
+    decided = _before_send(conn, rev, remote, comments)
+    if decided is not None:
+        return (*decided, 0)
+    raised = False
+    try:
+        transport.send(rev)
+    except Exception:
+        raised = True
+    try:
+        after = transport.read(rev.kind, rev.remote_id)
+    except Exception:
+        return PENDING, "read_failed", 1
+    return (*_after_send(conn, rev, remote, after, raised, comments), 1)
+
+
+def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
+                 comments: Any) -> Optional[tuple[str, str]]:
+    """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
+    ``(CONFLICT, "person_edit")`` when a person changed the card's text (held, nothing sent), None = send it (the
+    text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
     if _matches(remote, rev.payload):
         _confirm(conn, rev)
-        return CONFIRMED, "", 0
+        return CONFIRMED, ""
     if rev.kind == "card" and _person_edited(conn, rev.key, remote):
         _hold(conn, rev, remote, "person_edit", comments)
-        return CONFLICT, "person_edit", 0
+        return CONFLICT, "person_edit"
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
@@ -429,24 +449,22 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 _set_texts(conn, rev.key, found, "hash")
             _set_texts(conn, rev.key, _texts(rev.payload), "sent_hash")
-    before, reason = remote, "readback_absent"
-    try:
-        transport.send(rev)
-    except Exception:
-        reason = "send_uncertain"
-    try:
-        remote = transport.read(rev.kind, rev.remote_id)
-    except Exception:
-        return PENDING, "read_failed", 1
+    return None
+
+
+def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict], remote: Optional[dict],
+                raised: bool, comments: Any) -> tuple[str, str]:
+    """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
+    reason = "send_uncertain" if raised else "readback_absent"
     if _matches(remote, rev.payload):
         _confirm(conn, rev)
-        return CONFIRMED, "", 1
-    if remote is None or (reason == "send_uncertain" and remote == before):
-        return PENDING, reason, 1  # nothing visible, or a raised send that changed nothing: not landed (yet)
+        return CONFIRMED, ""
+    if remote is None or (raised and remote == before):
+        return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card":
-        return PENDING, "readback_mismatch", 1  # comments append-only, links outbound only: retried next flush
+        return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
     _hold(conn, rev, remote, "readback_mismatch", comments)
-    return CONFLICT, "readback_mismatch", 1
+    return CONFLICT, "readback_mismatch"
 
 
 def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> str:
@@ -482,6 +500,53 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
             conn.execute("COMMIT")
 
 
+def _flush_start(conn: sqlite3.Connection, enrollment_id: Optional[str]) -> Optional[cap.Enrollment]:
+    """Under the sync lock: the live enrollment (None: not the one the transport was built for), with reopened or
+    newly linked cards taken back in first (P2)."""
+    enr = cap.enrollment(conn)
+    if enr is None:
+        raise cap.CaptureUnsupported("board is not enrolled for capture")
+    if enrollment_id is not None and enr.enrollment_id != enrollment_id:
+        return None
+    if _has_excluded(conn) and conn.execute("SELECT 1 FROM kanban_linear_out_excluded LIMIT 1").fetchone():
+        with _txn(conn):   # P2: a reopened or newly linked card is in from now on, before anything is decided
+            refresh_excluded(conn)
+    return enr
+
+
+def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, card: str, kind: str,
+          key: str) -> tuple[str, Any]:
+    """THE local send decision for one unconfirmed key of ``card``, at send time under the lock, with no request:
+    ``("stop", (status, reason))`` the card sends nothing more, ``("skip", reason)`` this key waits (pending) and the
+    card's later keys still go, ``("done", None)`` nothing to send for it, ``("send", Revision)``."""
+    # the card this revision writes to (a link lives in the child's issue record) and its gating parents hold no
+    # conflict, as of now (an earlier send in the same run may have recorded one). :func:`sendable` is only the
+    # pre-filter that avoids binding a transport.
+    held = conflict_hold(conn, card)
+    if held:
+        return "stop", (CONFLICT, held)
+    dest = key.partition(">")[2] if kind == "link" else card
+    dest_held = conflict_hold(conn, dest) if dest != card else None
+    if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
+        return "skip", f"link_held ({dest}: {dest_held})"
+    snap = _snapshot(conn, enr, kind, key)
+    if snap is None:
+        return "done", None
+    if kind == "link" and (not included(conn, dest) or (snap[1].get("deleted") and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)).fetchone() is None)):
+        # P2: a link lives in its child's issue, and an excluded child gets none (it is excluded only when no
+        # live link joins it to an included card, so this is a tombstone); and a tombstone for a link never
+        # sent has nothing in Linear to remove. Both are acknowledged here, with no request.
+        _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
+        return "done", None
+    rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
+    refused = _refusal(conn, transport, rev)
+    if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+        # a refused card revision stops the card; a comment or link is independent of the card's own fields
+        return ("stop", (PENDING, refused)) if kind == "card" else ("skip", refused)
+    return "send", rev
+
+
 def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None,
           enrollment_id: Optional[str] = None) -> Outcome:
     """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
@@ -495,47 +560,20 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
     sent = done = 0
     skipped = ""
     with board_sync_lock(conn):
-        enr = cap.enrollment(conn)
+        enr = _flush_start(conn, enrollment_id)
         if enr is None:
-            raise cap.CaptureUnsupported("board is not enrolled for capture")
-        if enrollment_id is not None and enr.enrollment_id != enrollment_id:
             return Outcome(PENDING, "enrollment_changed")
-        if _has_excluded(conn) and conn.execute("SELECT 1 FROM kanban_linear_out_excluded LIMIT 1").fetchone():
-            with _txn(conn):   # P2: a reopened or newly linked card is in from now on, before anything is decided
-                refresh_excluded(conn)
         if _conflicted(conn, card):
             return Outcome(CONFLICT, "conflict_recorded")
         for kind, key, _ in unconfirmed(conn, card):
-            # THE send decision, at send time under the lock: the card this revision writes to (a link lives in the
-            # child's issue record) and its gating parents hold no conflict, as of now (an earlier send in the same
-            # batch may have recorded one). :func:`sendable` is only the pre-filter that avoids binding a transport.
-            held = conflict_hold(conn, card)
-            if held:
-                return Outcome(CONFLICT, held, sent, done)
-            dest = key.partition(">")[2] if kind == "link" else card
-            dest_held = conflict_hold(conn, dest) if dest != card else None
-            if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
-                skipped = skipped or f"link_held ({dest}: {dest_held})"
+            what, got = _next(conn, enr, transport, card, kind, key)
+            if what == "stop":
+                return Outcome(*got, sent, done)
+            if what == "skip":
+                skipped = skipped or got
+            if what != "send":
                 continue
-            snap = _snapshot(conn, enr, kind, key)
-            if snap is None:
-                continue
-            if kind == "link" and (not included(conn, dest) or (snap[1].get("deleted") and conn.execute(
-                    "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)).fetchone() is None)):
-                # P2: a link lives in its child's issue, and an excluded child gets none (it is excluded only when no
-                # live link joins it to an included card, so this is a tombstone); and a tombstone for a link never
-                # sent has nothing in Linear to remove. Both are acknowledged here, with no request.
-                _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
-                continue
-            rid = _remote_id(conn, enr.enrollment_id, kind, key)
-            rev = Revision(kind, key, snap[0], rid, snap[1])
-            refused = _refusal(conn, transport, rev)
-            if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
-                if kind == "card":
-                    return Outcome(PENDING, refused, sent, done)
-                skipped = skipped or refused   # a comment or link is independent of the card's own fields
-                continue
-            status, reason, sends = _deliver(conn, transport, rev, comments)
+            status, reason, sends = _deliver(conn, transport, got, comments)
             sent += sends
             if status != CONFIRMED:
                 return Outcome(status, reason, sent, done)
@@ -544,6 +582,183 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             return Outcome(PENDING, skipped, sent, done)
         # A write committed after a snapshot leaves a newer generation: still pending.
         return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
+
+
+def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, comments: Any = None,
+                enrollment_id: Optional[str] = None) -> dict[str, Outcome]:
+    """B1: :func:`flush` for many cards at O(revisions / batch) requests, the sync lock held for each batch. The cards'
+    unconfirmed keys, each card's oldest first, are taken through :func:`_next` (the same local decision) into
+    batches of ``transport.batch_size()``. Per batch: ONE read of all of them (``transport.prefetch``); per revision, in
+    order, the conflict checks again and :func:`_before_send` (a person edit is held before anything of it is
+    queued); ONE aliased mutation request for the rest (``transport.send_batch``); ONE read-back request, retried as
+    a whole while a revision still differs; then :func:`_after_send` per revision. Each revision confirms only on its
+    own matching read-back, so one failed alias leaves only its revision (and its card) pending; a request with no
+    reply leaves the whole batch pending, resent next time under the same ids. A card stops at its first revision
+    not confirmed, as in :func:`flush`. When a reply named an alias error, a card stopped without one of its own (a
+    server that stops executing a request at its first failed alias) is taken once more in a later batch.
+    ``{card: Outcome}``; a transport without ``send_batch`` is flushed card by card."""
+    cards = list(dict.fromkeys(cards))
+    if not hasattr(transport, "send_batch"):
+        return {c: flush(conn, c, transport, comments=comments, enrollment_id=enrollment_id) for c in cards}
+    out: dict[str, Outcome] = {}
+    todo: dict[str, list] = {}
+    tally: dict = {}   # card -> [sent, confirmed, first skip reason, keys left pending, rolled back by another]
+    again: set = set()
+
+    def stop(card: str, status: str, reason: str) -> None:
+        if card not in out:
+            out[card] = Outcome(status, reason, *tally.get(card, (0, 0))[:2])
+        todo.pop(card, None)
+
+    first = True
+    while first or todo:
+        with board_sync_lock(conn):   # held per batch, not for the whole run: a claim's flush gets in between
+            enr = _flush_start(conn, enrollment_id)
+            if enr is None:
+                for card in [*todo] if not first else cards:
+                    stop(card, PENDING, "enrollment_changed")
+                break
+            if first:
+                first = False
+                for card in cards:
+                    if _conflicted(conn, card):
+                        out[card] = Outcome(CONFLICT, "conflict_recorded")
+                    else:
+                        todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card)]
+                        tally[card] = [0, 0, "", set(), False]
+            batch: list = []   # (card, Revision)
+            # A rolled-back retry drains in batches of its own, never behind untried work whose own failed alias
+            # could roll it back a second time (Prism a1d46460fda0, round 3).
+            for card in [c for c in todo if c in again] or list(todo):
+                queue = todo[card]
+                while queue and len(batch) < transport.batch_size() and card not in out:
+                    kind, key = queue.pop(0)
+                    if any(rev.kind == kind and rev.key == key for _, rev in batch):
+                        continue   # a link is a key of both its cards: once per batch (settled by the read-back)
+                    what, got = _next(conn, enr, transport, card, kind, key)
+                    if what == "stop":
+                        stop(card, *got)
+                    elif what == "skip":
+                        tally[card][2] = tally[card][2] or got
+                        tally[card][3].add(key)
+                    elif what == "send":
+                        batch.append((card, got))
+                if len(batch) >= transport.batch_size():
+                    break
+            alias_error = _send_batch(conn, transport, batch, comments, tally, stop) if batch else False
+            for card in dict.fromkeys(c for c, _ in batch):
+                done = out.get(card)
+                if (done is not None and alias_error and card not in again and done.status == PENDING
+                        and tally[card][4] and card not in tally[card][3]):
+                    again.add(card)   # stopped behind another revision's failed alias: once more
+                    del out[card]
+                    todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card) if key not in tally[card][3]]
+            for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
+                stop(card, *_settled(conn, card, tally[card][2]))
+    return out
+
+
+def _settled(conn: sqlite3.Connection, card: str, skipped: str) -> tuple[str, str]:
+    """A card with nothing left to send: pending with its first skip reason, pending for a write committed after
+    its snapshot (a newer generation), else confirmed."""
+    if skipped:
+        return PENDING, skipped
+    return (PENDING if unconfirmed(conn, card) else CONFIRMED), ""
+
+
+def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments: Any, tally: dict, stop: Any) -> bool:
+    """One batch of :func:`flush_cards`: read, decide, send, read back. True when the reply named an alias error."""
+    try:
+        try:
+            transport.prefetch([rev for _, rev in batch])
+        except Exception:
+            for card, _ in batch:
+                stop(card, PENDING, "read_failed")
+            return False
+        to_send: list = []   # (card, Revision, pre-read)
+        held: set = set()
+
+        def blocked(card: str, rev: Revision) -> bool:
+            """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it."""
+            hold = conflict_hold(conn, card)
+            dest = rev.key.partition(">")[2] if rev.kind == "link" else card
+            dest_hold = conflict_hold(conn, dest) if dest != card else None
+            if hold:
+                held.add(card)
+                stop(card, CONFLICT, hold)
+            elif dest_hold:
+                tally[card][2] = tally[card][2] or f"link_held ({dest}: {dest_hold})"
+                tally[card][3].add(rev.key)
+            return bool(hold or dest_hold)
+
+        for card, rev in batch:
+            if card in held or blocked(card, rev):
+                continue
+            try:
+                remote = transport.read(rev.kind, rev.remote_id)
+            except Exception:
+                held.add(card)
+                stop(card, PENDING, "read_failed")
+                continue
+            decided = _before_send(conn, rev, remote, comments)
+            if decided is None:
+                to_send.append((card, rev, remote))
+            elif decided[0] == CONFIRMED:
+                tally[card][1] += 1
+            else:
+                held.add(card)
+                stop(card, *decided)
+        # a hold found later in the batch (a gating parent's person edit read after its child was queued) stops
+        # what was queued before it: nothing is sent for a card held as of the send
+        to_send = [t for t in to_send if not blocked(t[0], t[1])]
+        if not to_send:
+            return False
+        alias_error = False
+        own: set = set()   # revisions that failed on their own (their alias, or a refusal): not resent this flush
+        try:
+            raised, alias_error = transport.send_batch([rev for _, rev, _ in to_send])
+            own = set(raised)
+        except Exception as exc:   # no usable reply: every revision of the batch is uncertain
+            raised = {i: f"send_uncertain: {type(exc).__name__}" for i in range(len(to_send))}
+        for card, _rev, _ in to_send:
+            tally[card][0] += 1
+        after: dict = {}
+        waiting = list(range(len(to_send)))
+        for attempt in range(transport.read_attempts()):
+            try:
+                transport.prefetch([to_send[i][1] for i in waiting], attempt=attempt)
+            except Exception:
+                break
+            still = []
+            for i in waiting:
+                try:
+                    after[i] = transport.read(to_send[i][1].kind, to_send[i][1].remote_id)
+                except Exception:
+                    after.pop(i, None)
+                if not _matches(after.get(i), to_send[i][1].payload):
+                    still.append(i)
+            waiting = still
+            if not waiting:
+                break
+        for i, (card, rev, before) in enumerate(to_send):
+            if i not in after:
+                stop(card, PENDING, "read_failed")
+                continue
+            # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
+            # request back; a serial server stops at the failed alias): an unchanged read-back is an unapplied write
+            status, reason = _after_send(conn, rev, before, after[i], i in raised or alias_error, comments)
+            if status == CONFIRMED:
+                tally[card][1] += 1
+                continue
+            if i in own and status == PENDING:   # left out of the same-flush retry; a card revision: no retry
+                tally[card][2] = tally[card][2] or raised[i]
+                tally[card][3].add(rev.key)
+            elif alias_error and status == PENDING and reason in ("readback_absent", "send_uncertain"):
+                tally[card][4] = True   # unapplied only because of another alias: retried, whatever the card's outcome
+            stop(card, status, raised[i] if i in raised and status == PENDING else reason)
+        return alias_error
+    finally:
+        transport.end_batch()
 
 
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:
@@ -761,8 +976,9 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
             # the real transport works on the board's OUT tables: bound to THIS connection, only when there is work
             bind = getattr(gate.transport, "bind", None)
             transport = bind(conn) if bind else gate.transport
+            outs = flush_cards(conn, todo, transport, enrollment_id=gate.enrollment_id)   # B1: in batches
             for card in todo:
-                out = flush(conn, card, transport, enrollment_id=gate.enrollment_id)
+                out = outs[card]
                 if out.status != CONFIRMED:
                     found.append((out.status, f"{card}: {out.reason or 'newer_write'}"))
         except Exception as exc:

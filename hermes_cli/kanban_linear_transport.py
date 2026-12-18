@@ -21,6 +21,12 @@ replay recorded GraphQL replies and never touch the network.
 * **Native issues** (no metadata record) are not taken in by this slice: counted in ``native_skipped``, skipped.
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
+* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions in three requests:
+  :meth:`LinearTransport.prefetch` (one aliased read of every issue and comment they touch), :meth:`send_batch` (the
+  same ``send`` code run against a local copy of what the writes would leave, every mutation queued, then one aliased
+  mutation request: objects in order, each issue's metadata record last) and a second ``prefetch`` as the read-back.
+  Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
+* **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb.
 """
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import sqlite3
 import time
 import uuid
@@ -48,6 +55,8 @@ EPOCH = "1970-01-01T00:00:00.000Z"
 _PRIORITY_OUT = ((90, 1), (70, 2), (40, 3), (1, 4))  # local priority >= threshold -> Linear priority
 _PRIORITY_IN = {1: 90, 2: 70, 3: 40, 4: 10, 0: 0}
 _DUPLICATE = ("already exists", "conflict on insert")
+BATCH = 25   # revisions per batch: one read, one mutation and one read-back request each (B1)
+_MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once per process and token
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name }"
           " attachments(first: 50) { nodes { id url metadata } }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
@@ -69,6 +78,25 @@ DOCS = {
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
 }
+# One aliased read of many issues and comments by id: a missing id is simply absent (a by-id field would error).
+READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
+              " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
+              f" nodes {{ {_ISSUE} }} }}"
+              " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
+              " nodes { id body issue { id } } } }")
+_MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
+
+
+def is_mutation(doc: str) -> bool:
+    """Decided from the operation TEXT, never from a list of names: any operation that is a mutation is one."""
+    return bool(_MUTATION.match(doc or ""))
+
+
+def _signature(doc: str) -> tuple[str, dict]:
+    """``(root field, {variable: type})`` of a one-field operation in :data:`DOCS` (to alias it in a batch)."""
+    head, _, body = doc.partition(")")
+    types = dict(re.findall(r"\$(\w+):\s*([\w!\[\]]+)", head))
+    return re.search(r"\{\s*(\w+)\s*\(", body).group(1), types
 
 
 class TransportRefused(RuntimeError):
@@ -271,7 +299,11 @@ class LinearTransport:
         self._expect: dict = {}  # (kind, remote id) -> payload sent: read() waits for Linear to show it
         self._states: dict = {}
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
-        viewer = self._call("Viewer", {})[0].get("viewer") or {}  # once, before any write is possible
+        self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
+        self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
+        self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
+        self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
+        viewer = self._memo("viewer", "Viewer", {}).get("viewer") or {}  # before any write is possible
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
         if not self.me:
             raise LinearError("Viewer: no user id")
@@ -279,14 +311,40 @@ class LinearTransport:
             raise TransportRefused("workspace_mismatch: the token is not of the configured workspace")
 
     # --- one request -----------------------------------------------------------------------------------------
+    def _memo(self, what: str, op: str, variables: dict) -> dict:
+        """The reply of a read that only depends on the token (Viewer, Team), once per process and token. Only a
+        clean reply that carries its object is kept: an error or a null ``viewer`` / ``team`` is read again."""
+        if self.token is None:
+            self.token = self.token_source()
+        key = (self.post, self.token, what)
+        if key not in _MEMO:
+            data, err = self._call(op, variables)
+            if self.token is not None and not err and data.get(what.partition(":")[0]):
+                _MEMO[key] = data   # an auth failure dropped the token: nothing is kept for it
+            return data
+        return _MEMO[key]
+
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if not DOCS[op].startswith("query"):
+        if is_mutation(DOCS[op]):
             lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))
+            if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
+                data, err = self._simulate(op, variables)
+                if not err:   # a write the copy refuses (an existing id) would fail the same way: not queued
+                    self._collect.append((op, copy.deepcopy(variables)))
+                return data, err
+        else:
+            served = self._served(op, variables)
+            if served is not None:
+                return served
+        return self._request(op, DOCS[op], variables)[:2]
+
+    def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
+        """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
         for _ in range(3):
             if self.token is None:
                 self.token = self.token_source()
             try:
-                r = lc.graphql(self.post, LINEAR_API_URL, self.token, op, DOCS[op], variables, 30.0)
+                r = lc.graphql(self.post, LINEAR_API_URL, self.token, op, doc, variables, 30.0)
             except Exception as exc:
                 raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
             if 300 <= r.status < 400:
@@ -302,8 +360,207 @@ class LinearTransport:
                 continue
             if r.data is None:
                 raise LinearError(f"{op}: no answer (HTTP {r.status})")
-            return r.data, r.error
+            return r.data, r.error, r.paths
         raise LinearError(f"{op}: rate limited")
+
+    # --- B1: batches -------------------------------------------------------------------------------------------
+    def _served(self, op: str, variables: dict) -> Optional[tuple[dict, str]]:
+        """An ``Issue`` / ``Comment`` read answered with no request: from the queued writes' copy, then from the
+        last :meth:`prefetch`. None: not known here, read from Linear."""
+        if op == "Issue":
+            iid = variables["id"]
+            if iid in self._sim_issues:
+                return {"issue": copy.deepcopy(self._sim_issues[iid])}, ""
+            if self._pre is not None and iid in self._pre["issue"]:
+                node = self._pre["issue"][iid]
+                return ({"issue": copy.deepcopy(node)}, "") if node else ({"issue": None}, "entity not found: issue")
+        elif op == "Comment":
+            cid = variables["id"]
+            if cid in self._sim_comments:
+                c = self._sim_comments[cid]
+                issue = self._sim_issue(c["issue"])
+                return {"comment": {"id": c["id"], "body": c["body"], "issue": copy.deepcopy(issue)}}, ""
+            if self._pre is not None and cid in self._pre["comment"]:
+                node = self._pre["comment"][cid]
+                if node is None:
+                    return {"comment": None}, "entity not found: comment"
+                iid = (node.get("issue") or {}).get("id")
+                if iid in self._pre["issue"] and self._pre["issue"][iid] is not None:
+                    return {"comment": {"id": node["id"], "body": node.get("body"),
+                                        "issue": copy.deepcopy(self._pre["issue"][iid])}}, ""
+        return None
+
+    def _card_iid(self, card: str) -> Optional[str]:
+        """The issue id ``card`` has or would get (its stored remote id, else the one ``_remote_id`` would store)."""
+        rid = self._sent("card", key=card)
+        if rid is None:
+            enr = cap.enrollment(self.conn)
+            if enr is None:
+                return None
+            rid = str(uuid.uuid5(lo._ID_NS, f"{enr.enrollment_id}:card:{card}"))
+        return linear_id(rid)
+
+    def prefetch(self, revs: list, attempt: int = 0) -> None:
+        """ONE request reading every issue and comment ``revs`` touch (the card's issue, the comment and its card's
+        issue, a link's child issue). Until :meth:`end_batch`, ``read`` and the sends answer from it. ``attempt``:
+        the read-back's retry number (waits ``READ_DELAYS[attempt]`` first: reads lag writes)."""
+        self.sleep(READ_DELAYS[min(attempt, len(READ_DELAYS) - 1)])
+        issues: dict = {}
+        comments: dict = {}
+        for rev in revs:
+            st = rev.payload.get("state") or {}
+            if rev.kind == "card":
+                issues[linear_id(rev.remote_id)] = None
+            elif rev.kind == "comment":
+                comments[linear_id(rev.remote_id)] = None
+                iid = self._card_iid(st["task_id"]) if st.get("task_id") else None   # none: read on its own
+                if iid:
+                    issues[iid] = None
+            else:
+                iid = self._card_iid(rev.key.partition(">")[2])
+                if iid:
+                    issues[iid] = None
+        if not issues and not comments:
+            self._pre = {"issue": {}, "comment": {}}
+            return
+        data, err, _paths = self._request("ReadBatch", READ_BATCH, {
+            "issues": sorted(issues), "comments": sorted(comments), "ni": max(1, len(issues)),
+            "nc": max(1, len(comments))})
+        got_i, got_c = data.get("issues"), data.get("comments")
+        if err or not isinstance(got_i, dict) or not isinstance(got_c, dict):
+            raise LinearError("ReadBatch: read failed")
+        for node in got_i.get("nodes") or []:
+            if isinstance(node, dict) and node.get("id") in issues:
+                issues[node["id"]] = node
+        for node in got_c.get("nodes") or []:
+            if isinstance(node, dict) and node.get("id") in comments:
+                comments[node["id"]] = node
+        self._pre = {"issue": issues, "comment": comments}
+
+    def end_batch(self) -> None:
+        """Reads go to Linear again."""
+        self._pre = None
+
+    @staticmethod
+    def batch_size() -> int:
+        return BATCH
+
+    @staticmethod
+    def read_attempts() -> int:
+        """How many read-back requests a batch makes at most while a revision still differs (reads lag writes)."""
+        return len(READ_DELAYS)
+
+    def send_batch(self, revs: list) -> tuple[dict, bool]:
+        """Put ``revs`` together through :meth:`send` against a copy (reads from the last :meth:`prefetch`, no
+        request), then send every queued mutation in ONE aliased request: objects in the order queued (a card's issue
+        before its comments), then one metadata record per issue (the last one built: it holds all of them).
+        ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
+        the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
+        uncertain; resent next time under the same ids)."""
+        failed: dict = {}
+        owners: list = []   # queued mutation index -> revision index
+        self._collect, self._sim_issues, self._sim_comments = [], {}, {}
+        try:
+            for i, rev in enumerate(revs):
+                start = len(self._collect)
+                self.last_refusal = ""
+                try:
+                    if not self._written(rev):
+                        self.send(rev)
+                except Exception as exc:
+                    failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+                owners += [i] * (len(self._collect) - start)
+            queued = self._collect
+        finally:
+            self._collect, self._sim_issues, self._sim_comments = None, {}, {}
+        if not queued:
+            return failed, False
+        order = [n for n, (op, _) in enumerate(queued) if op != "AttachmentCreate"]
+        last: dict = {}
+        for n, (op, v) in enumerate(queued):
+            if op == "AttachmentCreate":
+                last[(v["input"]["issueId"], v["input"]["url"])] = n
+        order += sorted(last.values())
+        heads, fields, variables, alias_of = [], [], {}, {}
+        for a, n in enumerate(order):
+            op, v = queued[n]
+            field, types = _signature(DOCS[op])
+            args = ", ".join(f"{k}: $m{a}_{k}" for k in types)
+            fields.append(f"m{a}: {field}({args}) {{ success }}")
+            heads += [f"$m{a}_{k}: {t}" for k, t in types.items()]
+            variables.update({f"m{a}_{k}": v[k] for k in types})
+            alias_of[f"m{a}"] = n
+        _data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
+                                           + " ".join(fields) + " }", variables)
+        for alias, n in alias_of.items():
+            if alias in paths:
+                for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
+                          {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
+                           and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
+                    failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
+        # an error naming no alias (the whole document refused) may have applied nothing: every revision uncertain
+        return failed, bool(paths & set(alias_of)) or bool(err and not paths & set(alias_of))
+
+    def _written(self, rev: lo.Revision) -> bool:
+        """An earlier revision of this batch already wrote ``rev`` as it is (a link's implicit create of its child's
+        issue from the child's current state): nothing more to send, its read-back confirms it."""
+        if rev.kind != "card" or linear_id(rev.remote_id) not in self._sim_issues:
+            return False
+        self._expect[(rev.kind, rev.remote_id)] = rev.payload
+        return lo._matches(self._read_once(rev.kind, rev.remote_id), rev.payload)
+
+    def _sim_issue(self, iid: str) -> Optional[dict]:
+        if iid not in self._sim_issues:
+            issue = self._call("Issue", {"id": iid})[0].get("issue")
+            if issue is None:
+                return None
+            self._sim_issues[iid] = copy.deepcopy(issue)
+        return self._sim_issues[iid]
+
+    def _state_name(self, state_id: Any) -> Optional[str]:
+        return next((name for name, sid in self._states.items() if sid == state_id), None)
+
+    def _simulate(self, op: str, v: dict) -> tuple[dict, str]:
+        """What a mutation would leave, kept in the copy the next reads of this batch answer from."""
+        sim = getattr(self, f"_sim_{op}", None)
+        if sim is None:   # a mutation this copy does not model: queued as is, judged only by the read-back
+            return {_signature(DOCS[op])[0]: {"success": True}}, ""
+        return sim(v)
+
+    def _sim_IssueCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if self._sim_issue(inp["id"]) is not None:
+            return {"issueCreate": None}, "conflict on insert of issue"
+        self._sim_issues[inp["id"]] = {
+            "id": inp["id"], "title": inp["title"], "description": inp["description"], "priority": inp["priority"],
+            "state": {"name": self._state_name(inp["stateId"])}, "team": {"id": inp["teamId"]},
+            "creator": {"id": self.me}, "updatedAt": "", "attachments": {"nodes": []}}
+        return {"issueCreate": {"success": True}}, ""
+
+    def _sim_IssueUpdate(self, v: dict) -> tuple[dict, str]:
+        issue = self._sim_issue(v["id"])
+        if issue is None:
+            return {"issueUpdate": None}, "entity not found: issue"
+        for k, x in v["input"].items():
+            issue.update({"state": {"name": self._state_name(x)}} if k == "stateId" else {k: x})
+        return {"issueUpdate": {"success": True}}, ""
+
+    def _sim_CommentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if inp["id"] in self._sim_comments or self._call("Comment", {"id": inp["id"]})[0].get("comment"):
+            return {"commentCreate": None}, "entity already exists"
+        self._sim_comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"]}
+        return {"commentCreate": {"success": True}}, ""
+
+    def _sim_AttachmentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        issue = self._sim_issue(inp["issueId"])
+        if issue is None:
+            return {"attachmentCreate": None}, "entity not found: issue"
+        nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
+        nodes.append({"id": f"pending:{inp['url']}", "url": inp["url"], "metadata": copy.deepcopy(inp["metadata"])})
+        issue["attachments"] = {"nodes": nodes}
+        return {"attachmentCreate": {"success": True}}, ""
 
     def _mutate(self, op: str, variables: dict) -> bool:
         """True = applied now, False = the id already exists (an earlier create landed). Anything else raises."""
@@ -335,7 +592,7 @@ class LinearTransport:
     def setup(self) -> None:
         """Resolve the team's workflow states (once)."""
         if not self._states:
-            team = self._call("Team", {"id": self.team_id})[0].get("team") or {}
+            team = self._memo(f"team:{self.team_id}", "Team", {"id": self.team_id}).get("team") or {}
             self._states = {s["name"]: s["id"] for s in ((team.get("states") or {}).get("nodes") or [])}
             if not self._states:
                 raise LinearError("Team: pinned team not readable")
@@ -460,6 +717,8 @@ class LinearTransport:
         self._put_meta(issue["id"], child, meta)
 
     def _read_retry(self, fetch: Callable[[], Any], ok: Callable[[Any], bool] = lambda v: v is not None) -> Any:
+        if self._pre is not None:   # a batch reads what one request answered: asking again changes nothing
+            return fetch()
         got = None
         for delay in READ_DELAYS:
             self.sleep(delay)
@@ -472,6 +731,11 @@ class LinearTransport:
         want = self._expect.get((kind, remote_id))
         if want is None:
             return self._read_once(kind, remote_id)
+        if self._pre is not None:   # a batch retries its read-back request as a whole (kanban_linear_out)
+            got = self._read_once(kind, remote_id)
+            if lo._matches(got, want):
+                self._expect.pop((kind, remote_id), None)
+            return got
         got = self._read_retry(lambda: self._read_once(kind, remote_id), lambda v: lo._matches(v, want))
         if lo._matches(got, want):
             self._expect.pop((kind, remote_id), None)
@@ -611,22 +875,20 @@ class LinearTransport:
         return nodes
 
 
-MUTATIONS = ("IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate")
-
-
 class DryRunTransport(LinearTransport):
     """P3, ``linear-sync --dry-run``: the real transport, run by the real flush, with every mutation recorded in
-    place of being sent. Reads go to Linear. A read of an issue or comment this run would have written answers from
-    the record, so read-backs confirm exactly as after a real send, and every decision (egress refusals, the implicit
-    issue of a comment or link, conflicts, holds) is the real run's by construction. ``recorded``: the mutating
-    requests a real run would make, in order; ``counts``: cards, comments and links it would deliver."""
+    place of being sent. Reads go to Linear. It is always putting a batch together (B1): every mutation, known or not,
+    decided by its operation TEXT (:func:`is_mutation`), is recorded and applied to the local copy only, and a read of
+    an issue or comment this run would have written answers from that copy, so read-backs confirm exactly as after a
+    real send, and every decision (egress refusals, the implicit issue of a comment or link, conflicts, holds) is the
+    real run's by construction. ``recorded``: the mutations a real run would make, in order; ``counts``: cards,
+    comments and links it would deliver."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.recorded: list = []
         self.counts = {"card": 0, "comment": 0, "link": 0}
-        self._issues: dict = {}     # issue id -> the issue node as it would read after the recorded writes
-        self._comments: dict = {}   # comment id -> {"id", "body", "issue"}
         super().__init__(*args, **kwargs)
+        self._collect = []   # never sent: the copy is the whole effect of a dry run
 
     def _send_card(self, rev: lo.Revision) -> None:
         super()._send_card(rev)
@@ -641,60 +903,23 @@ class DryRunTransport(LinearTransport):
         self.counts["link"] += 1
 
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if op in MUTATIONS:
-            lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))   # refused as for real
+        if is_mutation(DOCS[op]):
             self.recorded.append(op)
-            return getattr(self, f"_dry_{op}")(variables)
-        if op == "Issue" and variables["id"] in self._issues:
-            return {"issue": copy.deepcopy(self._issues[variables["id"]])}, ""
-        if op == "Comment" and variables["id"] in self._comments:
-            c = self._comments[variables["id"]]
-            issue = self._dry_issue(c["issue"])
-            return {"comment": {"id": c["id"], "body": c["body"], "issue": copy.deepcopy(issue)}}, ""
         return super()._call(op, variables)
 
-    def _dry_issue(self, iid: str) -> Optional[dict]:
-        if iid not in self._issues:
-            issue = super()._call("Issue", {"id": iid})[0].get("issue")
-            if issue is None:
-                return None
-            self._issues[iid] = copy.deepcopy(issue)
-        return self._issues[iid]
+    def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
+        if is_mutation(doc):   # the last door: whatever the caller, a mutation never leaves a dry run
+            self.recorded.append(op)
+            raise LinearError(f"{op}: dry run, not sent")
+        return super()._request(op, doc, variables)
 
-    def _state_name(self, state_id: Any) -> Optional[str]:
-        return next((name for name, sid in self._states.items() if sid == state_id), None)
-
-    def _dry_IssueCreate(self, v: dict) -> tuple[dict, str]:
-        inp = v["input"]
-        if self._dry_issue(inp["id"]) is not None:
-            return {"issueCreate": None}, "conflict on insert of Issue"
-        self._issues[inp["id"]] = {
-            "id": inp["id"], "title": inp["title"], "description": inp["description"], "priority": inp["priority"],
-            "state": {"name": self._state_name(inp["stateId"])}, "team": {"id": inp["teamId"]},
-            "creator": {"id": self.me}, "updatedAt": "", "attachments": {"nodes": []}}
-        return {"issueCreate": {"success": True}}, ""
-
-    def _dry_IssueUpdate(self, v: dict) -> tuple[dict, str]:
-        issue = self._dry_issue(v["id"])
-        if issue is None:
-            return {"issueUpdate": None}, "Entity not found: Issue"
-        for k, x in v["input"].items():
-            issue.update({"state": {"name": self._state_name(x)}} if k == "stateId" else {k: x})
-        return {"issueUpdate": {"success": True}}, ""
-
-    def _dry_CommentCreate(self, v: dict) -> tuple[dict, str]:
-        inp = v["input"]
-        if inp["id"] in self._comments or super()._call("Comment", {"id": inp["id"]})[0].get("comment"):
-            return {"commentCreate": None}, "Entity already exists"
-        self._comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"]}
-        return {"commentCreate": {"success": True}}, ""
-
-    def _dry_AttachmentCreate(self, v: dict) -> tuple[dict, str]:
-        inp = v["input"]
-        issue = self._dry_issue(inp["issueId"])
-        if issue is None:
-            return {"attachmentCreate": None}, "Entity not found: Issue"
-        nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
-        nodes.append({"id": f"dry-run:{inp['url']}", "url": inp["url"], "metadata": copy.deepcopy(inp["metadata"])})
-        issue["attachments"] = {"nodes": nodes}
-        return {"attachmentCreate": {"success": True}}, ""
+    def send_batch(self, revs: list) -> tuple[dict, bool]:
+        failed: dict = {}
+        for i, rev in enumerate(revs):
+            self.last_refusal = ""
+            try:
+                if not self._written(rev):
+                    self.send(rev)
+            except Exception as exc:
+                failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+        return failed, False
