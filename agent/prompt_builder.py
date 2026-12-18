@@ -4,12 +4,14 @@ All functions are stateless; AIAgent._build_system_prompt() combines the pieces
 with memory and ephemeral prompts.
 """
 
+import contextlib
 import contextvars
 import json
 import logging
 import os
 import queue
 import sys
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -1370,6 +1372,82 @@ _SKILL_PARSE_CACHE_MAX = 8192
 _SKILL_PARSE_CACHE: OrderedDict[str, tuple[tuple, dict, str]] = OrderedDict()
 _SKILL_PARSE_CACHE_LOCK = threading.Lock()
 
+# The same entries persisted in <profile home>/.skill_parse_cache.json, so a FRESH process (a detached delegation
+# child, `python -m tools.delegate_detached`) does not re-parse ~1,200 files: 22 of 23 slow subagent prompt builds
+# on the Studio 12-17 were such children, 0.6-3.2 s CPU each (t_1f142f7a). Loaded once per process per file; every
+# entry is still checked against the file's current stat signature. Written whole by temp file + rename with no
+# lock: concurrent writers never corrupt it, the last one wins, and an entry it lacks is parsed again.
+_SKILL_PARSE_DISK_VERSION = 1
+_SKILL_PARSE_DISK: dict[str, dict[str, tuple[tuple, dict, str]]] = {}
+_SKILL_PARSE_DISK_NEW: dict[str, dict[str, tuple[tuple, dict, str]]] = {}  # parsed here, not yet written
+_SKILL_PARSE_DISK_LOCK = threading.Lock()
+# Bound by build_skills_system_prompt to the profile's cache file; None (any other caller) means memory only.
+_SKILL_PARSE_DISK_TARGET: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "skill_parse_disk_target", default=None)
+
+
+def _skill_parser_fingerprint() -> list:
+    """Stat signatures of the parsing code: a deploy that changes how frontmatter parses voids the file."""
+    import agent.skill_utils as _su
+
+    return [list(file_signature(os.stat(_su.__file__))), list(file_signature(os.stat(__file__)))]
+
+
+def _read_skill_parse_disk(path: str) -> dict[str, tuple[tuple, dict, str]]:
+    """Entries of the cache file at *path*; {} when it is missing, corrupt, another version or another parser."""
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+        if (not isinstance(data, dict) or data.get("version") != _SKILL_PARSE_DISK_VERSION
+                or data.get("parser") != _skill_parser_fingerprint()):
+            return {}
+        out = {}
+        for key, val in (data.get("entries") or {}).items():
+            if (isinstance(val, list) and len(val) == 3 and isinstance(val[0], list) and isinstance(val[1], dict)
+                    and isinstance(val[2], str)):
+                out[key] = (tuple(val[0]), val[1], val[2])
+        return out
+    except Exception as e:
+        logger.debug("skill parse cache file %s unusable: %s", path, e)
+        return {}
+
+
+def _skill_parse_disk_entries(path: str) -> dict[str, tuple[tuple, dict, str]]:
+    with _SKILL_PARSE_DISK_LOCK:
+        entries = _SKILL_PARSE_DISK.get(path)
+        if entries is None:
+            entries = _SKILL_PARSE_DISK[path] = _read_skill_parse_disk(path)
+        return entries
+
+
+def _flush_skill_parse_disk(path: str) -> None:
+    """Merge this process's new entries into the file at *path* (best-effort, never raises)."""
+    with _SKILL_PARSE_DISK_LOCK:
+        mine = _SKILL_PARSE_DISK_NEW.pop(path, None)
+    if not mine:
+        return
+    try:
+        merged = _read_skill_parse_disk(path)  # what is there now, including other processes' writes
+        merged.update(mine)
+        keys = list(merged)[-_SKILL_PARSE_CACHE_MAX:]
+        payload = json.dumps({
+            "version": _SKILL_PARSE_DISK_VERSION, "parser": _skill_parser_fingerprint(),
+            "entries": {k: [list(merged[k][0]), merged[k][1], merged[k][2]] for k in keys},
+        })
+        # A bare os.replace swaps the directory entry itself: a symlink at *path* is replaced, never written through
+        # (atomic_json_write follows it into its target, which could be any profile file).
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".skill_parse_cache.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
+    except Exception as e:
+        logger.debug("Could not write skill parse cache %s: %s", path, e)
+
 
 def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
     """(frontmatter, description) of *skill_file*, reused while its stat signature is unchanged.
@@ -1388,6 +1466,13 @@ def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
             if hit is not None and hit[0] == sig:
                 _SKILL_PARSE_CACHE.move_to_end(key)
                 return hit[1], hit[2]
+        disk_path = _SKILL_PARSE_DISK_TARGET.get()
+        if disk_path is not None:
+            # Served from this profile's file only, never promoted into the process-wide cache: another profile
+            # that shares the skill dir must not get an entry it did not parse or read from its own file.
+            hit = _skill_parse_disk_entries(disk_path).get(key)
+            if hit is not None and hit[0] == sig:
+                return hit[1], hit[2]
     except Exception as e:  # cache trouble never blocks the direct parse
         logger.debug("skill parse cache lookup failed for %s: %s", skill_file, e)
         sig = None
@@ -1395,14 +1480,22 @@ def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
     description = extract_skill_description(frontmatter)
     if sig is not None:
         try:
-            with _SKILL_PARSE_CACHE_LOCK:
-                _SKILL_PARSE_CACHE[key] = (sig, frontmatter, description)
-                _SKILL_PARSE_CACHE.move_to_end(key)
-                while len(_SKILL_PARSE_CACHE) > _SKILL_PARSE_CACHE_MAX:
-                    _SKILL_PARSE_CACHE.popitem(last=False)
+            _store_skill_parse(key, (sig, frontmatter, description), _SKILL_PARSE_DISK_TARGET.get())
         except Exception as e:
             logger.debug("skill parse cache store failed for %s: %s", skill_file, e)
     return frontmatter, description
+
+
+def _store_skill_parse(key: str, entry: tuple[tuple, dict, str], disk_path: Optional[str]) -> None:
+    with _SKILL_PARSE_CACHE_LOCK:
+        _SKILL_PARSE_CACHE[key] = entry
+        _SKILL_PARSE_CACHE.move_to_end(key)
+        while len(_SKILL_PARSE_CACHE) > _SKILL_PARSE_CACHE_MAX:
+            _SKILL_PARSE_CACHE.popitem(last=False)
+    # Persist only what JSON gives back unchanged (a YAML date or set would not): those files stay parsed per process.
+    if disk_path is not None and json.loads(json.dumps(entry[1])) == entry[1]:
+        with _SKILL_PARSE_DISK_LOCK:
+            _SKILL_PARSE_DISK_NEW.setdefault(disk_path, {})[key] = entry
 
 
 def _parse_skill_file(skill_file: Path) -> tuple[bool, dict, str]:
@@ -1473,6 +1566,8 @@ def build_skills_system_prompt(
         _home_token = set_hermes_home_override(str(skills_dir.parent))
     else:
         skills_dir = get_skills_dir()
+    disk_path = os.fspath(get_hermes_home() / ".skill_parse_cache.json")
+    _disk_token = _SKILL_PARSE_DISK_TARGET.set(disk_path)
     try:
         external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
         # Trusted project-local dirs — highest-precedence tier; cwd/trust are session-stable, so byte-stable.
@@ -1484,6 +1579,8 @@ def build_skills_system_prompt(
             skills_dir, external_dirs, available_tools, available_toolsets, compact_categories, project_dirs,
             promoted_skills=promoted_skills)
     finally:
+        _SKILL_PARSE_DISK_TARGET.reset(_disk_token)
+        _flush_skill_parse_disk(disk_path)
         if _home_token is not None:
             reset_hermes_home_override(_home_token)
 
