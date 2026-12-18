@@ -401,6 +401,10 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
             # The apply's size checks (raw cap, compressed attachment cap) run in capture(); without them the dry
             # run said would-reclaim for 5 cards / 19.7 GB the apply then held (t_00064579).
             _tarball(p)
+            # capture() stores the patch through ks._store, which refuses one over the attachment limit
+            # (Prism 3ab5a651e66e): the tarball can fit while the patch does not.
+            if p.diffs and len(_patch(p)) > kb.KANBAN_ATTACHMENT_MAX_BYTES:
+                raise ks.SurvivorUnavailable("survivor_unavailable: implementation artifact exceeds attachment limit")
         except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
             return dict(row, outcome="held", why=str(exc).removeprefix("survivor_unavailable: "))
         return dict(row, outcome="would-reclaim")

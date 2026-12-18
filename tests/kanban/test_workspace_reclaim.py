@@ -112,6 +112,33 @@ def test_dry_run_holds_what_the_apply_would_hold_on_size(board, monkeypatch, cap
                          (tid,)).fetchone()[0] != held, "only the apply records the hold"
 
 
+def test_dry_run_holds_an_oversize_patch_when_the_tarball_fits(board, tmp_path, monkeypatch):
+    """Prism 3ab5a651e66e: a tracked-file diff over the attachment limit, with a small tarball. The apply's
+    ks._store refuses the patch; the dry run must hold it too, with the same reason and bytes."""
+    tid, ws = held_done_card(board)
+    repo = ws / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "T")
+    git(repo, "config", "user.email", "t@example.invalid")
+    (repo / "code.py").write_text("value = 1\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "init", "-q", "--bare", str(tmp_path / "remote.git"))
+    git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    git(repo, "fetch", "-q", "origin")
+    (repo / "code.py").write_text("".join(f"line_{i} = {i * 7919}\n" for i in range(2000)))
+    monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 8192)
+    p = kr.plan(ws)
+    assert len(kr._tarball(p)) <= 8192 < len(kr._patch(p)), "the tarball fits, the patch does not"
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
+    assert [r["outcome"] for r in dry] == ["held"] and "attachment limit" in dry[0]["why"], dry
+    applied = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], (dry, applied)
+    assert applied[0]["bytes"] == dry[0]["bytes"] and ws.is_dir()
+
+
 def test_card_in_review_is_not_touched(board):
     tid, ws = held_done_card(board)
     board.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
