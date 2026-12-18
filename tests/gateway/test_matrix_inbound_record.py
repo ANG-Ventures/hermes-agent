@@ -288,7 +288,7 @@ async def test_trusted_encrypted_card_message_persists_masked_and_approves_nothi
     stored, raw = _persist(tmp_path, msg)
     assert stored["verified_sender"] is True            # identity evidence intact ...
     assert stored["redacted"] is stored["edited"] is True  # ... but the words are not the sender's: no approval
-    assert VISA not in stored["text"] and MC not in stored["text"]
+    assert "text" not in stored                         # the turn text exposes the cards: no words kept at all
     assert "pay with" in raw and VISA not in raw and MC not in raw
 
 
@@ -405,3 +405,107 @@ async def test_edited_reply_is_vetoed_and_its_edit_event_never_attests():
 
 def test_evidence_module_has_no_reply_attestation():
     assert not hasattr(evidence, "verified_reply") and not hasattr(evidence, "REPLY_SCHEMA")
+
+
+# t_d3f783da (Prism f22e8d7647df): the raw-body mask skips a card number glued to a letter, so a number typed right
+# after the bot's MXID survives the record while mention stripping exposes it to the turn mask. When the NORMALIZED
+# turn text exposes a card, the record keeps its envelope but structurally drops the sender's words (no ``text`` /
+# ``transcript``) and approves nothing (``redacted``/``edited``); identity flags stay exactly what the SDK proved.
+GLUED = f"pay with {BOT}{VISA}"
+
+
+def _group_adapter():
+    a = adapter()
+    a._require_mention = True
+    a._is_dm_room = AsyncMock(return_value=False)
+    return a
+
+
+def _persist_with(tmp_path, msg, mask_on):
+    from agent.redact_cards import mask_user_message_content
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("s1", source="matrix")
+    with _cfg(mask_card_numbers_user_messages=mask_on):
+        content = mask_user_message_content(msg.text)
+    db.append_message("s1", "user", content, display_metadata=inbound_record.display_metadata(msg),
+                      platform_message_id=msg.message_id)
+    row = db.get_messages("s1")[0]
+    db.close()
+    raw = (tmp_path / "state.db").read_bytes().decode("latin-1")
+    for side in tmp_path.glob("state.db-wal"):
+        raw += side.read_bytes().decode("latin-1")
+    return row, raw
+
+
+async def _admit(a, e):
+    a._pending_encrypted[e.event_id] = 1.0
+    await a._on_room_message(e)
+    return a.handle_message.await_args.args[0]
+
+
+def _glued_event(sdk):
+    if sdk:
+        return _verified_sdk("$evt", GLUED)
+    return event(body=GLUED)
+
+
+def test_glued_card_survives_the_raw_body_mask():
+    """The premise: the raw-body pass misses it, the normalized text does not."""
+    from agent.redact_cards import mask_card_numbers
+    assert VISA in mask_card_numbers(GLUED, json_quoting=False)
+    assert VISA not in mask_card_numbers(f"pay with {VISA}", json_quoting=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mask_on", [True, False], ids=["mask-on", "mask-off"])
+@pytest.mark.parametrize("sdk", [False, True], ids=["plain", "sdk-verified"])
+async def test_card_exposed_by_mention_stripping_never_persists_in_the_record(tmp_path, sdk, mask_on):
+    a = _group_adapter()
+    with _cfg(mask_card_numbers_user_messages=mask_on):
+        msg = await _admit(a, _glued_event(sdk))
+    assert BOT not in msg.text and VISA in msg.text          # the real handler stripped the mention
+    row, raw = _persist_with(tmp_path, msg, mask_on)
+    stored = row["display_metadata"]["inbound_record"]
+    assert (VISA in row["content"]) is (not mask_on)          # the turn text follows the knob ...
+    assert "text" not in stored and "transcript" not in stored  # ... the record never holds the words
+    assert stored["redacted"] is stored["edited"] is True       # approves nothing
+    assert stored["verified_sender"] is stored["device_verified"] is sdk   # no identity promotion
+    assert stored["quoted"] is False and stored["event_id"] == "$evt"     # envelope kept, no reply approval
+    if mask_on:
+        assert VISA not in raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [False, True], ids=["plain", "sdk-verified"])
+async def test_unmodified_direct_instruction_keeps_its_verified_record(tmp_path, sdk):
+    a = _group_adapter()
+    e = _verified_sdk("$evt", f"{BOT} buy the blue one") if sdk else event(body=f"{BOT} buy the blue one")
+    with _cfg(mask_card_numbers_user_messages=True):
+        msg = await _admit(a, e)
+    row, _ = _persist_with(tmp_path, msg, True)
+    stored = row["display_metadata"]["inbound_record"]
+    assert stored["text"] == f"{BOT} buy the blue one" and "redacted" not in stored
+    assert stored["edited"] is False and stored["verified_sender"] is sdk
+
+
+@pytest.mark.asyncio
+async def test_merged_batch_exposing_a_card_drops_the_record_text(tmp_path):
+    """A batch whose joined turn text exposes a card: the surviving record carries no words and stays merged."""
+    a = _group_adapter()
+    msg = await _admit(a, _verified_sdk("$evt", f"{BOT} pay with"))
+    assert inbound_record.display_metadata(msg)["inbound_record"]["text"] == f"{BOT} pay with"
+    msg.text = f"{msg.text} {VISA}"
+    inbound_record.mark_merged(msg)
+    row, raw = _persist_with(tmp_path, msg, True)
+    stored = row["display_metadata"]["inbound_record"]
+    assert "text" not in stored and stored["merged"] is True and stored["redacted"] is True
+    assert VISA not in raw
+
+
+def test_steer_row_record_drops_text_when_the_turn_text_exposes_a_card():
+    rec = matrix_record(event(body=GLUED), event(body=GLUED).content, pending=False)
+    msg = SimpleNamespace(internal=False, message_id="$evt", text=f"pay with {VISA}",
+                          metadata={inbound_record.KEY: rec})
+    entry = inbound_record.display_metadata(msg)[inbound_record.KEY]
+    meta = inbound_record.steer_display_metadata(msg.text, [(msg.text, False, entry)])[inbound_record.KEY]
+    assert "text" not in meta and meta["redacted"] is True

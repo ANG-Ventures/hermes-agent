@@ -2513,6 +2513,8 @@ class MatrixAdapter(BasePlatformAdapter):
             metadata={inbound_record.KEY: record} if record else {})
         if msg_event is None:
             return
+        if record:  # mention stripping can expose a card the raw-body mask missed: drop the words (f22e8d7647df)
+            msg_event.metadata[inbound_record.KEY] = inbound_record.seal_normalized(record, msg_event.text)
         if msg_event.message_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
             self._enqueue_text_event(msg_event)
         else:
