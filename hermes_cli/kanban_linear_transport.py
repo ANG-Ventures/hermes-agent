@@ -32,9 +32,10 @@ replay recorded GraphQL replies and never touch the network.
   Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
 * **Stored form (W7).** IssueCreate / IssueUpdate ask for ``issue { id description }`` and CommentCreate for
   ``comment { id body }`` (each alias of a batch too). A successful reply to a write that CARRIED the text records
-  ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored``; a read that finds exactly that
-  stored text answers with the text we sent (:meth:`LinearTransport._ours`). A batch whose reply names any error
-  records nothing (Linear may have undone all of it); a lost reply records nothing, so its read-back holds.
+  ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored`` (the stored hash is over the
+  exact returned bytes, never normalized); a read that finds exactly that stored text answers with the text we sent
+  (:meth:`LinearTransport._ours`). A batch whose reply names any error records nothing (Linear may have undone all
+  of it); a lost reply records nothing, so its read-back holds.
   Named limit: inbound imports a person's edit as Linear returns it (escapes included) into the local body.
 * **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb.
 """
@@ -603,6 +604,12 @@ class LinearTransport:
     def _hash(kind: str, text: Optional[str]) -> str:
         return comment_hash(text) if kind == "comment" else lo.text_hash(text)
 
+    @staticmethod
+    def _exact(text: Optional[str]) -> str:
+        """The stored side of a W7 row: sha256 of the exact text Linear returned, never normalized (``normalize``
+        folds a person's ``+ `` to ``- `` edit, so a normalized stored hash would take that edit as ours)."""
+        return hashlib.sha256((text or "").encode("utf-8")).hexdigest()
+
     def _keep_stored(self, op: str, variables: dict, reply: Any) -> None:
         """Record what Linear stored for the text a mutation carried: ``(sent hash, stored hash)`` per Linear object,
         from that mutation's own reply. Only a reply of a successful create/update that CARRIED the text and names
@@ -624,10 +631,11 @@ class LinearTransport:
             self.conn.execute(lo.STORED_SCHEMA)   # a board enrolled before W7 gets the table on first use
             self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_stored (kind, linear_id, sent_hash, "
                               "stored_hash) VALUES (?, ?, ?, ?)",
-                              (kind, oid, self._hash(kind, sent), self._hash(kind, node[field])))
+                              (kind, oid, self._hash(kind, sent), self._exact(node[field])))
 
-    def _stored_is(self, kind: str, oid: Optional[str], sent_hash: str, live_hash: str) -> bool:
-        """The stored-form row of ``oid`` says Linear returned ``live_hash`` for our write of ``sent_hash``."""
+    def _stored_is(self, kind: str, oid: Optional[str], sent_hash: str, live_text: Optional[str]) -> bool:
+        """The stored-form row of ``oid`` says Linear returned exactly ``live_text`` for our write of ``sent_hash``."""
+        live_hash = self._exact(live_text)
         try:
             row = self.conn.execute("SELECT sent_hash, stored_hash FROM kanban_linear_out_stored WHERE kind = ? "
                                     "AND linear_id = ?", (kind, oid)).fetchone()
@@ -640,8 +648,7 @@ class LinearTransport:
         to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours."""
         if sent is None:
             return False
-        return _same(linear_text, sent) or self._stored_is(kind, oid, self._hash(kind, sent),
-                                                           self._hash(kind, linear_text))
+        return _same(linear_text, sent) or self._stored_is(kind, oid, self._hash(kind, sent), linear_text)
 
     def _scoped(self, node: dict) -> dict:
         """Any issue node a reply carries: refused unless its team id equals the pinned team (missing never matches)."""
@@ -854,7 +861,7 @@ class LinearTransport:
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
                 live = comment_hash(node.get("body"))   # W7: or the form Linear returned for that very write
                 same = got.get("id") == node.get("id") and (got["h"] == live or self._stored_is(
-                    "comment", node.get("id"), got["h"], live))
+                    "comment", node.get("id"), got["h"], node.get("body")))
                 # ... and the sent body must be the CURRENT local body's projection, or the local value never went
                 state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
             else:            # a record written before W6 keeps the body itself

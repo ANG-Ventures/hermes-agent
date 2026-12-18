@@ -310,3 +310,21 @@ def test_a_batch_of_25_rewritten_bodies_confirms_in_the_same_requests_as_unrewri
         assert all(i["description"] != BODY and "\\[draft\\]" in i["description"] for i in fake.issues.values())
     print(f"{fake_kind}: {len(fake.http)} requests {fake.http}")
     assert fake.http == ["Viewer", "Issues", "ReadBatch", "WriteBatch", "ReadBatch"], fake.http
+
+
+def test_a_person_edit_normalize_cannot_see_is_imported_not_taken_as_ours(tmp_path, monkeypatch,
+                                                                         all_assignees_spawnable):
+    """Prism aad439d0d8cd: the stored side is compared byte for byte. A person's edit that ``normalize`` folds away
+    (``+ `` to ``- `` inside a fenced diff) on a card whose URL Linear rewrote is imported, never read as ours."""
+    body = "See https://example.com/x\n\n```diff\n+ enable backups\n```"
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake, body=body)
+    assert cli("linear-sync")["exit"] == 0
+    _, iid = _state(card)
+    edited = body.replace("+ enable", "- enable")
+    assert lo.normalize(linear_markdown(edited)) == lo.normalize(linear_markdown(body))   # normalize cannot tell
+    fake.person_edit(iid, description=edited)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        got = kb.get_task(conn, card).body
+    assert got.endswith(linear_markdown(edited)) and "+ enable" not in got, got
