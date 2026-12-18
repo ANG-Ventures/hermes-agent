@@ -9,7 +9,18 @@ import pytest
 from gateway import inbound_record
 from gateway.config import PlatformConfig
 from plugins.platforms.matrix.adapter import MatrixAdapter
+from plugins.platforms.matrix import evidence
 from plugins.platforms.matrix.evidence import matrix_record, original_ts_seconds
+from tests.agent.test_redact_cards import MC, VISA, _cfg
+from hermes_state import SessionDB
+
+NOW = 1797550260.0  # one minute after the fixtures' origin_server_ts
+
+
+@pytest.fixture(autouse=True)
+def _pinned_clock(monkeypatch):
+    """The fixtures' origin_server_ts is a fixed instant; the future bound reads the host clock, so pin it."""
+    monkeypatch.setattr(evidence.time, "time", lambda: NOW)
 
 
 class Trust(IntEnum):
@@ -130,7 +141,6 @@ async def test_voice_fails_closed_and_does_not_borrow_mention_proof():
     assert not inbound_record.display_metadata(a.handle_message.await_args.args[0])
 
 
-NOW = 1797550260.0  # one minute after the fixtures' origin_server_ts
 MODERN_ROOM = "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM"   # room v12: create-event hash, no server part
 
 
@@ -200,3 +210,83 @@ async def test_unknown_timestamp_dispatches_without_a_record():
     await a._on_room_message(e)
     msg = a.handle_message.await_args.args[0]
     assert inbound_record.display_metadata(msg) == {}   # delivered, but proves nothing
+
+
+
+def test_pinned_clock_is_what_the_record_reads():
+    assert matrix_record(event(), event().content, pending=True)["date"] == 1797550200
+    assert matrix_record(event(), event().content, pending=True, now=NOW - 1000) is None   # explicit now wins
+
+
+# t_d3f783da: the gateway masks card numbers in inbound user text when security.mask_card_numbers_user_messages
+# is on; the Matrix record must never store the unmasked original, and a masked record approves nothing.
+CARD_TEXT = f"pay with {VISA} and {MC}"
+
+
+def test_record_text_masked_and_fails_closed_when_gateway_masks():
+    e = event(body=CARD_TEXT)
+    with _cfg(mask_card_numbers_user_messages=True):
+        rec = matrix_record(e, e.content, pending=True)
+    assert VISA not in rec["text"] and MC not in rec["text"]
+    assert rec["text"].endswith(MC[-4:]) and "XXXX" in rec["text"]
+    assert rec["redacted"] is True and rec["edited"] is True
+
+
+def test_record_unchanged_when_mask_off_or_nothing_to_mask():
+    e = event(body=CARD_TEXT)
+    with _cfg(mask_card_numbers_user_messages=False):
+        rec = matrix_record(e, e.content, pending=True)
+    assert rec["text"] == CARD_TEXT and "redacted" not in rec and rec["edited"] is False
+    with _cfg(mask_card_numbers_user_messages=True):
+        rec = matrix_record(event(), event().content, pending=True)
+    assert rec["text"] == "hello" and "redacted" not in rec and rec["edited"] is False
+
+
+def _persist(tmp_path, msg):
+    """The user row as the turn writes it: content through the gateway's inbound mask (agent/turn_context.py),
+    display_metadata straight from the event's record."""
+    from agent.redact_cards import mask_user_message_content
+    db = SessionDB(db_path=tmp_path / "state.db")
+    db.create_session("s1", source="matrix")
+    with _cfg(mask_card_numbers_user_messages=True):
+        content = mask_user_message_content(msg.text)
+    db.append_message("s1", "user", content, display_metadata=inbound_record.display_metadata(msg),
+                      platform_message_id=msg.message_id)
+    stored = db.get_messages("s1")[0]["display_metadata"]["inbound_record"]
+    db.close()
+    raw = (tmp_path / "state.db").read_bytes().decode("latin-1")
+    for side in tmp_path.glob("state.db-wal"):
+        raw += side.read_bytes().decode("latin-1")
+    return stored, raw
+
+
+@pytest.mark.asyncio
+async def test_trusted_encrypted_card_message_persists_masked_and_approves_nothing(tmp_path):
+    e = sdk_event()
+    from mautrix.types import TrustState
+    e.content.body = CARD_TEXT
+    e["mautrix"] = dict(trust_state=TrustState.VERIFIED, was_encrypted=True, forwarded_keys=False)
+    a = adapter()
+    a._pending_encrypted[e.event_id] = 1.0
+    with _cfg(mask_card_numbers_user_messages=True):
+        await a._on_room_message(e)
+    msg = a.handle_message.await_args.args[0]
+    stored, raw = _persist(tmp_path, msg)
+    assert stored["verified_sender"] is True            # identity evidence intact ...
+    assert stored["redacted"] is stored["edited"] is True  # ... but the words are not the sender's: no approval
+    assert VISA not in stored["text"] and MC not in stored["text"]
+    assert "pay with" in raw and VISA not in raw and MC not in raw
+
+
+@pytest.mark.asyncio
+async def test_voice_transcript_with_card_persists_masked(tmp_path):
+    a = adapter()
+    e = event(msgtype="m.audio", body="clip.ogg", **{"org.matrix.msc3245.voice": {}})
+    with _cfg(mask_card_numbers_user_messages=True):
+        await a._on_room_message(e)
+        msg = a.handle_message.await_args.args[0]
+        inbound_record.attach_transcript(msg, ["/tmp/clip.ogg"],
+                                         [{"path": "/tmp/clip.ogg", "transcript": CARD_TEXT, "provider": "local"}])
+    stored, raw = _persist(tmp_path, msg)
+    assert VISA not in stored["transcript"] and stored["redacted"] is stored["edited"] is True
+    assert VISA not in raw and MC not in raw

@@ -10,6 +10,8 @@ import re
 import time
 from typing import Any
 
+from gateway import inbound_record
+
 from .voice_mention import has_voice_marker
 
 
@@ -90,10 +92,12 @@ def matrix_record(event: Any, content: dict, *, pending: bool, now: float | None
     kind = "text" if msgtype == "m.text" else "other"
     if msgtype == "m.audio":
         kind = "voice" if has_voice_marker(content) else "audio"
-    return {
+    # The gateway's inbound card mask (when on) runs on the turn text; the record gets the same mask and a
+    # masked record is redacted/edited, so it is stored without the card and approves nothing.
+    return inbound_record.redact_record({
         "platform": "matrix", "sender_id": sender, "room_id": room, "event_id": eid,
         "from_id": sender, "chat_id": room, "message_id": eid, "date": date,
         "verified_sender": device, "encrypted": encrypted, "device_verified": device,
         "forwarded": forwarded, "edited": edited, "quoted": quoted,
         "shared_voice": msgtype == "m.audio", "kind": kind, "text": text,
-    }
+    })

@@ -46,6 +46,30 @@ def telegram_record(message: Any) -> dict:
             "edited": getattr(message, "edit_date", None) is not None}
 
 
+# Record fields that hold what the sender said; the gateway's inbound card mask applies to each.
+_SAID = ("text", "transcript")
+
+
+def redact_record(rec: Any) -> Any:
+    """The record with card numbers masked in ``text``/``transcript`` whenever the gateway masks inbound user
+    text (``security.mask_card_numbers_user_messages``, ``agent.redact_cards``), so the stored record never keeps
+    the unmasked original the turn text no longer has. A record the mask changed is ``redacted`` and ``edited``:
+    it no longer holds the sender's exact words, so it approves nothing (readers refuse ``edited``). Mask off,
+    or nothing to mask: the record is returned unchanged."""
+    if not isinstance(rec, dict) or not any(isinstance(rec.get(k), str) for k in _SAID):
+        return rec
+    from agent.redact_cards import mask_user_message_content
+    out = dict(rec)
+    for key in _SAID:
+        value = rec.get(key)
+        if isinstance(value, str):
+            out[key] = mask_user_message_content(value)
+    if all(out.get(k) == rec.get(k) for k in _SAID):
+        return rec
+    out["redacted"] = out["edited"] = True
+    return out
+
+
 def mark_merged(target: Any) -> None:
     """``target`` absorbed another message (text or media batching): its record no longer names one message.
     Rebinds a fresh ``metadata`` dict, so a shallow copy's source event keeps its own record."""
@@ -76,7 +100,10 @@ def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:
         tx = done[0].get("transcript")
         if isinstance(tx, str) and tx.strip():
             text, source = tx, (str(done[0].get("provider")) if done[0].get("provider") else None)
-    event.metadata = {**meta, KEY: {**rec, "transcript": text, "transcript_source": source}}
+    rec = {**rec, "transcript": text, "transcript_source": source}
+    if rec.get("platform") == "matrix":   # t_d3f783da: a Matrix record never stores a card the turn text masked
+        rec = redact_record(rec)
+    event.metadata = {**meta, KEY: rec}
 
 
 def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
