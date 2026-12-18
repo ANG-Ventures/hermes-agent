@@ -983,6 +983,9 @@ def wait_for_launchd_gateway_supervision(
         time.sleep(max(poll_interval, 0.01))
 
 
+_FLEET_MANAGED_HINT = "fleet-managed: use the fleet restart path (skill safe-gateway-restart)"
+
+
 def launchd_status(deep: bool = False):
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
@@ -1006,8 +1009,17 @@ def launchd_status(deep: bool = False):
     # Marker from a 5/125 bootstrap/kickstart failure explains *why* launchd can't supervise.
     launchd_unsupported = _gw()._launchd_unsupported_marker_exists()
 
+    # A plist this CLI did not write (the fleet's hardened LaunchAgents) never matches the generated one, and
+    # `hermes gateway start` must not be offered for it: it would replace the definition (t_50b186c7).
+    fleet_managed = _gw()._service_definition_is_protected(plist_path, "launchd plist")
+    start_hint = f"  {_FLEET_MANAGED_HINT}" if fleet_managed else "  Run: hermes gateway start"
+
+    # Named from the label this report is about, so the line and the report cannot disagree (t_50b186c7).
+    print(f"Profile: {label.removeprefix('ai.hermes.gateway-') if label != 'ai.hermes.gateway' else 'default'}")
     print(f"Launchd plist: {plist_path}")
-    if _gw().launchd_plist_is_current():
+    if fleet_managed:
+        print("ℹ Service definition is fleet-managed (not written by this CLI); not compared with the generated plist")
+    elif _gw().launchd_plist_is_current():
         print("✓ Service definition matches the current Hermes install")
     else:
         print("⚠ Service definition is stale relative to the current Hermes install")
@@ -1016,7 +1028,7 @@ def launchd_status(deep: bool = False):
     if not service_listed:
         print("✗ Gateway service is not loaded")
         print("  Service definition exists locally but launchd has not loaded it.")
-        print("  Run: hermes gateway start")
+        print(start_hint)
         if fallback_pid:
             print(f"  Note: a detached gateway process is running (PID {fallback_pid})")
     elif launchd_pid is not None:
@@ -1032,7 +1044,7 @@ def launchd_status(deep: bool = False):
             print("  Cron jobs will fire. Stop with: hermes gateway stop")
         else:
             print("✗ No fallback process is running")
-            print("  Run: hermes gateway start")
+            print(start_hint)
         print("  ⚠ Auto-start at login and auto-restart on crash are NOT available.")
     else:
         print("✓ Gateway service is registered with launchd")
