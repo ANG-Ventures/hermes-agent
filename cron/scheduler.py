@@ -971,7 +971,8 @@ def _resolve_job_reasoning_config(job: dict, cfg: dict, model: str) -> dict | No
 
 from cron.jobs import (
     LATE_FIRE_KEY, AmbiguousJobReference, _ensure_cron_dir, advance_next_run, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
-    clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_deferred_exit, mark_job_run,
+    clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, is_declared_findings_exit, is_deferred_exit,
+    mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron.executions import (
     _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -4396,6 +4397,11 @@ def _compose_run_delivery(
         logger.info("PHASE=cron_deferred job=%s: rc 76 deferred — not paged",
                     job.get("name") or job["id"])
         deliver_content = ""
+    elif is_declared_findings_exit(job, err):
+        # The row's declared findings exit (findings_rc): the script found something and paged it
+        # itself. Not a failure: no incident, no streak nudge; the notice leaves through `deliver`
+        # (_RunDelivery.for_failure), not failure_deliver (t_ad5e6f81).
+        deliver_content = _summarize_cron_failure_for_delivery(job, error)
     else:
         # Record the job+error signature once; withhold the per-run ping while the operator
         # already acked it (closed) or was already told (alerted, inside the reminder cooldown).
@@ -4515,6 +4521,11 @@ class _RunDelivery:
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
 
+    @property
+    def for_failure(self) -> bool:
+        """Route through the failure lane: a failed run that is not its row's declared findings exit."""
+        return not self.success and not is_declared_findings_exit(self.job, self.error)
+
 
 def _save_compose_deliver(
     d: _RunDelivery, fence: _FireOwnership, final_response: str, output: str, *,
@@ -4585,8 +4596,8 @@ def _save_compose_deliver(
     if not d.should_deliver:
         return
     d.unresolved_origin = (
-        _normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)) == "origin"
-        and not _resolve_delivery_targets(job, for_failure=not d.success)
+        _normalize_deliver_value(_delivery_lane_value(job, for_failure=d.for_failure)) == "origin"
+        and not _resolve_delivery_targets(job, for_failure=d.for_failure)
     )
     try:
         with fence.side_effect_fence() as owns_delivery:
@@ -4603,7 +4614,7 @@ def _save_compose_deliver(
                 loop=loop,
                 # Failure summaries (and drift/blocked-config alerts composed into deliver_content
                 # on the failure path) honor the job's failure_deliver override (NS-788).
-                for_failure=not d.success,
+                for_failure=d.for_failure,
             )
     except Exception as de:
         if isinstance(de, _FireClaimLostDuringSideEffect):
@@ -4675,7 +4686,7 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
         should_deliver=d.should_deliver,
         unresolved_origin=d.unresolved_origin,
         # Read the lane the notice was actually routed through (failure_deliver on failure).
-        normalized_deliver=_normalize_deliver_value(_delivery_lane_value(job, for_failure=not d.success)),
+        normalized_deliver=_normalize_deliver_value(_delivery_lane_value(job, for_failure=d.for_failure)),
         incident_acked=d.incident_acked,
         success=d.success,
     )

@@ -5201,6 +5201,23 @@ def is_deferred_exit(error: Optional[str]) -> bool:
     return bool(_DEFERRED_EXIT_RE.match(error or ""))
 
 
+_SCRIPT_RC_RE = re.compile(r"^Script exited with code (\d+)\b")
+
+
+def is_declared_findings_exit(job: Dict[str, Any], error: Optional[str]) -> bool:
+    """True when a no_agent run exited on a code its row declares in ``findings_rc`` (int or list):
+    the job found something AND paged it itself (hermes-home scripts/lib/cron_signal_exits.py, written
+    into the row by cron-dashboard-refresh). Not a failure for the streak or the failure lane
+    (t_ad5e6f81). 1 (any traceback), 2 (blind) and 76 never count; a traceback never counts."""
+    m = _SCRIPT_RC_RE.match(error or "")
+    if not (m and job.get("no_agent")) or "Traceback (most recent call last)" in (error or ""):
+        return False
+    declared = job.get("findings_rc")
+    declared = declared if isinstance(declared, list) else [declared]
+    codes = {c for c in declared if isinstance(c, int) and not isinstance(c, bool)} - {0, 1, 2, 76}
+    return int(m.group(1)) in codes
+
+
 def _record_run_outcome(
     job: Dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str,
@@ -5235,6 +5252,8 @@ def _record_run_outcome(
         # A clean run closes the restart re-queue streak (fork, #1301/#1548).
         job.pop(RESTART_REQUEUE_COUNT_KEY, None)
         job["failure_streak"] = 0
+    elif not deferred and status is None and is_declared_findings_exit(job, error):
+        job["failure_streak"] = 0  # a delivered finding is the monitor working, not failing (t_ad5e6f81)
     elif not deferred:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
