@@ -455,7 +455,7 @@ class LinearTransport:
         request), then send every queued mutation in ONE aliased request: objects in the order queued (a card's issue
         before its comments), then one metadata record per issue (the last one built: it holds all of them).
         ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
-        the reply named a failed alias. A request with no usable reply raises :class:`LinearError` (every revision
+        the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
         uncertain; resent next time under the same ids)."""
         failed: dict = {}
         owners: list = []   # queued mutation index -> revision index
@@ -490,7 +490,7 @@ class LinearTransport:
             heads += [f"$m{a}_{k}: {t}" for k, t in types.items()]
             variables.update({f"m{a}_{k}": v[k] for k in types})
             alias_of[f"m{a}"] = n
-        _data, _err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
+        _data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
                                            + " ".join(fields) + " }", variables)
         for alias, n in alias_of.items():
             if alias in paths:
@@ -498,7 +498,8 @@ class LinearTransport:
                           {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
                            and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
                     failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
-        return failed, bool(paths & set(alias_of))
+        # an error naming no alias (the whole document refused) may have applied nothing: every revision uncertain
+        return failed, bool(paths & set(alias_of)) or bool(err and not paths & set(alias_of))
 
     def _written(self, rev: lo.Revision) -> bool:
         """An earlier revision of this batch already wrote ``rev`` as it is (a link's implicit create of its child's

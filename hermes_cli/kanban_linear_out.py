@@ -602,7 +602,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
         return {c: flush(conn, c, transport, comments=comments, enrollment_id=enrollment_id) for c in cards}
     out: dict[str, Outcome] = {}
     todo: dict[str, list] = {}
-    tally: dict = {}   # card -> [sent, confirmed, first skip reason, keys left pending]
+    tally: dict = {}   # card -> [sent, confirmed, first skip reason, keys left pending, rolled back by another]
     again: set = set()
 
     def stop(card: str, status: str, reason: str) -> None:
@@ -625,7 +625,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                         out[card] = Outcome(CONFLICT, "conflict_recorded")
                     else:
                         todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card)]
-                        tally[card] = [0, 0, "", set()]
+                        tally[card] = [0, 0, "", set(), False]
             batch: list = []   # (card, Revision)
             for card in list(todo):
                 queue = todo[card]
@@ -647,7 +647,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
             for card in dict.fromkeys(c for c, _ in batch):
                 done = out.get(card)
                 if (done is not None and alias_error and card not in again and done.status == PENDING
-                        and done.reason in ("readback_absent", "send_uncertain") and card not in tally[card][3]):
+                        and tally[card][4] and card not in tally[card][3]):
                     again.add(card)   # stopped behind another revision's failed alias: once more
                     del out[card]
                     todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card) if key not in tally[card][3]]
@@ -751,6 +751,8 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if i in own and status == PENDING:   # left out of the same-flush retry; a card revision: no retry
                 tally[card][2] = tally[card][2] or raised[i]
                 tally[card][3].add(rev.key)
+            elif alias_error and status == PENDING and reason in ("readback_absent", "send_uncertain"):
+                tally[card][4] = True   # unapplied only because of another alias: retried, whatever the card's outcome
             stop(card, status, raised[i] if i in raised and status == PENDING else reason)
         return alias_error
     finally:

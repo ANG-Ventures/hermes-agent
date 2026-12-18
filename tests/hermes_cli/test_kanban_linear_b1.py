@@ -206,6 +206,42 @@ def test_a_rejected_comment_is_not_resent_with_the_create_it_rolled_back(board):
     assert lo.card_state(board, card) == lo.PENDING
 
 
+def test_a_request_level_error_leaves_unapplied_updates_pending_not_held(board):
+    """Prism 2b260f6c82ee (round 2): Linear rejects the whole WriteBatch document (an error with no alias path, no
+    write applied). The unchanged read-back is an unapplied write: pending and retried, never a readback_mismatch."""
+    import json
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    (card,) = _cards(board, 1)
+    assert lo.flush_cards(board, [card], tr)[card].status == lo.CONFIRMED
+    kb.edit_task(board, card, title="bravo card two")
+    real = fake._write_batch
+    fake._write_batch = lambda q, v: (200, {}, json.dumps(
+        {"data": None, "errors": [{"message": "Document validation failed"}]}).encode())
+    out = lo.flush_cards(board, [card], tr)
+    assert out[card].status == lo.PENDING and lo.conflict_hold(board, card) is None, out
+    fake._write_batch = real
+    assert lo.flush_cards(board, [card], tr)[card].status == lo.CONFIRMED
+    assert fake.issues[_rid(board, "card", card)]["title"] == "bravo card two"
+
+
+def test_an_older_rejected_comment_does_not_stop_a_later_edit_of_its_card(board):
+    """Prism a1d46460fda0 (round 2): a comment Linear rejects every time, then a title edit of the same synced card,
+    in one atomic batch. The rejection rolls the edit back; the same-flush retry sends the edit without the comment."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    (card,) = _cards(board, 1)
+    assert lo.flush_cards(board, [card], tr)[card].status == lo.CONFIRMED
+    kb.add_comment(board, card, "lane-a", "synthetic comment one")
+    kb.edit_task(board, card, title="bravo card two")
+    fake.atomic = True
+    fake.fail_alias = _Always(CommentCreate="validation error: synthetic")
+    out = lo.flush_cards(board, [card], tr)
+    assert fake.issues[_rid(board, "card", card)]["title"] == "bravo card two", out
+    assert out[card].status == lo.PENDING and "CommentCreate not applied" in out[card].reason, out
+    assert lo.conflict_hold(board, card) is None
+
+
 def test_viewer_and_team_are_read_once_per_process_and_token(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
