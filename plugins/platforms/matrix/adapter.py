@@ -75,7 +75,7 @@ except ImportError:
 
 from gateway import inbound_record
 from gateway.config import Platform, PlatformConfig
-from plugins.platforms.matrix.evidence import matrix_record, reply_parent_id, verified_reply
+from plugins.platforms.matrix.evidence import matrix_record
 from gateway.platforms.base import (
     gateway_trust_env, BasePlatformAdapter, ExecApprovalPrompt,
     SendResult, resolve_proxy_url, proxy_kwargs_for_aiohttp, _ssrf_redirect_guard,
@@ -2366,14 +2366,9 @@ class MatrixAdapter(BasePlatformAdapter):
         # m.notice is the conventional bot-response msgtype; ignoring it prevents bot-to-bot loops.
         if msgtype == "m.notice" and not self._process_notices:
             return
-        record = matrix_record(event, source_content,
-                               pending=event_id in self._pending_encrypted)
-        if (record and msgtype == "m.text" and reply_parent_id(source_content)
-                and self._user_id and str(getattr(self._client, "mxid", "") or "") == self._user_id):
-            # t_d3f783da: a standalone "please buy it" reply; the parent is re-read from the server.
-            reply = await verified_reply(self._client, record, source_content)
-            if reply:
-                record = {**record, **reply}
+        # No await between here and the hand-off: a reply is never looked up (no contextual evidence), so events
+        # keep arrival order and an immediate correction batches with what it corrects (t_d3f783da).
+        record = matrix_record(event, source_content, pending=event_id in self._pending_encrypted)
         if msgtype in ("m.image", "m.audio", "m.video", "m.file"):
             await self._handle_media_message(room_id, sender, event_id, event_ts, source_content, relates_to,
                                              msgtype, record=record)

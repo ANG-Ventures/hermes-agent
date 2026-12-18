@@ -51,19 +51,19 @@ _SAID = ("text", "transcript")
 
 
 def redact_record(rec: Any) -> Any:
-    """The record with card numbers masked in ``text``/``transcript`` whenever the gateway masks inbound user
-    text (``security.mask_card_numbers_user_messages``, ``agent.redact_cards``), so the stored record never keeps
-    the unmasked original the turn text no longer has. A record the mask changed is ``redacted`` and ``edited``:
-    it no longer holds the sender's exact words, so it approves nothing (readers refuse ``edited``). Mask off,
-    or nothing to mask: the record is returned unchanged."""
+    """The record with card numbers masked in ``text``/``transcript`` ALWAYS, whatever any profile's
+    ``security.mask_card_numbers_user_messages`` says: the adapter's (transport) profile is not necessarily the
+    routed profile whose row persists the record, so no knob is read here. A record the mask changed is
+    ``redacted`` and ``edited``: it no longer holds the sender's exact words, so it approves nothing (readers
+    refuse ``edited``). Nothing to mask: the record is returned unchanged."""
     if not isinstance(rec, dict) or not any(isinstance(rec.get(k), str) for k in _SAID):
         return rec
-    from agent.redact_cards import mask_user_message_content
+    from agent.redact_cards import mask_card_numbers
     out = dict(rec)
     for key in _SAID:
         value = rec.get(key)
         if isinstance(value, str):
-            out[key] = mask_user_message_content(value)
+            out[key] = mask_card_numbers(value, json_quoting=False)
     if all(out.get(k) == rec.get(k) for k in _SAID):
         return rec
     out["redacted"] = out["edited"] = True
