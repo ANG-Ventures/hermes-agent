@@ -146,9 +146,11 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
     :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
-    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
+    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value. A
+    ``body`` is Linear's text already: the local ``origin:`` header is off it (``kanban_linear_out.split_body``, H1).
+    """
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
-    value = eg.strip_origin_stamp(text) if field == "body" else text
+    value = text
     if real_text:
         caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
@@ -164,9 +166,11 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
-def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False) -> str:
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False,
+                   conn: Optional[sqlite3.Connection] = None) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
     ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
+    ``conn``: the board, whose recorded lead line decides the card body's local header (H1; None: no lead).
     :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
     try:
         if rev.payload.get("deleted") and rev.kind != "link":
@@ -175,7 +179,7 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
         if rev.kind == "card":
             if texts:
                 _project("title", st.get("title"), real_text)
-                _project("body", st.get("body"), real_text)
+                _project("body", _card_text(conn, rev.key, st.get("body")), real_text)
             if st.get("status") not in eg.STATUSES:
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
@@ -187,11 +191,11 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
     return ""
 
 
-def _prefix(body: Optional[str]) -> str:
-    """The ``origin:`` header the projection strips from ``body`` (exact bytes), '' when none."""
-    body = body or ""
-    rest = eg.strip_origin_stamp(body)
-    return body[:len(body) - len(rest)] if body.endswith(rest) else ""
+def _card_text(conn: Optional[sqlite3.Connection], card: str, body: Optional[str]) -> str:
+    """H1: a local card body as the text sent to Linear (``kanban_linear_out.split_body``; no board: no lead)."""
+    if conn is None:
+        return eg.strip_origin_stamp(body or "")
+    return lo.split_body(conn, card, body)[1]
 
 
 class Unbound:
@@ -649,10 +653,11 @@ class LinearTransport:
 
     def _ours(self, kind: str, oid: Optional[str], linear_text: Optional[str], sent: Optional[str]) -> bool:
         """Linear's text of object ``oid`` is our write of ``sent``: equal to it (text Linear keeps as sent), or equal
-        to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours."""
+        to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours. Exact (H1
+        property 4): a person's edit that :func:`normalize` folds away (``+ `` to ``- ``) is not ours."""
         if sent is None:
             return False
-        return _same(linear_text, sent) or self._stored_is(kind, oid, self._hash(kind, sent), linear_text)
+        return linear_text == sent or self._stored_is(kind, oid, self._hash(kind, sent), linear_text)
 
     def _scoped(self, node: dict) -> dict:
         """Any issue node a reply carries: refused unless its team id equals the pinned team (missing never matches)."""
@@ -742,7 +747,7 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text)
+        self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text, conn=self.conn)
         return self.last_refusal
 
     def send(self, rev: lo.Revision) -> None:
@@ -760,7 +765,8 @@ class LinearTransport:
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        title, body = _project("title", st["title"], self.real_text), _project("body", st["body"], self.real_text)
+        title = _project("title", st["title"], self.real_text)
+        body = _project("body", lo.split_body(self.conn, rev.key, st["body"])[1], self.real_text)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         self.setup()
@@ -889,7 +895,7 @@ class LinearTransport:
         return {"kind": "card", "key": key, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
-            "body": self._body(issue, card, local.get("body"))}}
+            "body": self._body(issue, card, key, local.get("body"))}}
 
     def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
@@ -898,12 +904,13 @@ class LinearTransport:
         except TransportRefused:
             return None
 
-    def _body(self, issue: dict, card: dict, local_body: Optional[str]) -> str:
+    def _body(self, issue: dict, card: dict, key: str, local_body: Optional[str]) -> str:
         """Linear's description (the stored source when it still reads equal, or reads as the form Linear returned
-        for our write of it: W7), with the local ``origin:`` header (never sent) put back."""
+        for our write of it: W7), with the card's CURRENT local ``origin:`` header (never sent) put back: exactly the
+        bytes ``kanban_linear_out`` takes off again, never a line of Linear's (H1)."""
         ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
         text = card["body"] if ours else (issue.get("description") or "")
-        return _prefix(local_body) + text
+        return lo.split_body(self.conn, key, local_body)[0] + text
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
     def list_issues(self, cursor: Optional[str]) -> li.Page:
@@ -972,7 +979,7 @@ class LinearTransport:
                           if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         if by_other:
             title = card["title"] if _same(n.get("title"), card.get("title")) else n.get("title")
-            description = self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or "")
+            description = self._body(n, card, task, (local or {}).get("body")) if card else (n.get("description") or "")
             if moved:
                 priority = _PRIORITY_IN.get(lin)
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,

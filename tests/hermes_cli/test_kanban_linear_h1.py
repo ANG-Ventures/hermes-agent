@@ -1,0 +1,279 @@
+"""Linear backend H1 (t_591fb8a9): the local ``origin:`` header is out of every guarded-body comparison, and a line a
+person writes in Linear that begins ``origin:`` is text everywhere. Property 4 (folded in from t_60dc492e): whether a
+local title or description differs from the confirmed one is decided on the exact text.
+
+Measured on sandbox team KAN 2026-12-18 (md_card2.out): a kernel-created card carries an ``origin:`` first line;
+``kanban edit --body`` replaced the whole body, header included, and the next flush held the card ``person_edit``
+for an edit nobody made. md_card3.out: a local ``+ enable backups`` to ``- enable backups`` edit inside a fenced diff
+read confirmed with no send and Linear kept the old line.
+
+All on W7's Markdown-rewriting fake (the real transport over recorded GraphQL; no network, no credentials).
+"""
+from __future__ import annotations
+
+import contextlib
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+from tests.hermes_cli.test_kanban_linear_w7 import BODY, RewritingLinear, _setup, _state, linear_markdown
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+WRITES = {"IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate", "WriteBatch"}
+
+
+def _sync(fake, n=None) -> tuple[int, list]:
+    """One ``linear-sync``: its exit code and every description sent since request ``n`` (default: this sync), one
+    entry per create/update carrying one. A verb flushes inline, so pass the mark taken before it."""
+    n = len(fake.requests) if n is None else n
+    rc = cli("linear-sync")["exit"]
+    return rc, [v["input"]["description"] for op, v in fake.requests[n:]
+                if op in ("IssueCreate", "IssueUpdate") and "description" in v["input"]]
+
+
+def _writes(fake, n: int) -> set:
+    return {op for op, _ in fake.requests[n:]} & WRITES
+
+
+def _body(card: str) -> str:
+    with contextlib.closing(kb.connect()) as conn:
+        return kb.get_task(conn, card).body
+
+
+def _edit(fake, card: str, body: str) -> int:
+    """``kanban edit --body`` (it flushes inline); the request mark taken before it."""
+    n = len(fake.requests)
+    assert cli("edit", card, "--body", body)["exit"] in (0, 3)
+    return n
+
+
+def _header(card: str) -> str:
+    body = _body(card)
+    assert body.startswith("origin:") and body.endswith(BODY), body      # the kernel stamped it at create
+    return body[:len(body) - len(BODY)]
+
+
+def _synced(tmp_path, monkeypatch, body=BODY):
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake, body=body)
+    assert _sync(fake)[0] == 0
+    state, iid = _state(card)
+    assert state == lo.CONFIRMED
+    return fake, card, iid
+
+
+def _unstamped(tmp_path, monkeypatch, text: str):
+    """A synced card whose local body is ``text`` with no header (the header dropped and confirmed)."""
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    mark = _edit(fake, card, text)
+    assert _sync(fake, mark)[0] == 0 and _state(card)[0] == lo.CONFIRMED and _body(card) == text
+    return fake, card, iid
+
+
+# --- property 1: the header is not text ------------------------------------------------------------------------
+
+def test_a_whole_body_edit_dropping_only_the_header_sends_nothing_and_stays_confirmed(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    _header(card)
+    n = _edit(fake, card, BODY)                     # kanban edit --body: the header is gone, the text the same
+    rc, sent = _sync(fake, n)
+    assert (rc, sent, _state(card)[0]) == (0, [], lo.CONFIRMED)
+    assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n)
+    assert fake.issues[iid]["description"] == linear_markdown(BODY)
+    with contextlib.closing(kb.connect()) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM kanban_linear_out_conflict").fetchone()[0] == 0
+
+
+def test_measured_md_card2_a_whole_body_edit_dropping_the_header_is_sent_and_confirmed_never_held(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    new = BODY.replace("Waiting on", "Still waiting on")
+    mark = _edit(fake, card, new)
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (0, [new], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown(new)
+
+
+@pytest.mark.parametrize("change_text", [False, True])
+def test_keeping_or_restamping_the_header(tmp_path, monkeypatch, all_assignees_spawnable, change_text):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    text = BODY + "\nOne more line." if change_text else BODY
+    for head in (header, "origin: cli restamp · session s-2 · 2026-12-18\n\n"):   # keeps, then restamps
+        mark = _edit(fake, card, head + text)
+        rc, sent = _sync(fake, mark)
+        assert rc == 0 and _state(card)[0] == lo.CONFIRMED
+        assert sent == ([text] if change_text and head == header else []), sent   # the header never goes out
+    assert fake.issues[iid]["description"] == linear_markdown(text)
+
+
+def test_a_restamped_header_alone_is_not_judged_by_egress(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The text Linear holds is the confirmed one: a header-only change judges and sends no text (on any board)."""
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    judged = []
+    real = lt.egress_refusal
+
+    def spy(rev, **kw):
+        judged.append(kw.get("texts", True))
+        return real(rev, **kw)
+    monkeypatch.setattr(lt, "egress_refusal", spy)
+    mark = _edit(fake, card, "origin: cli restamp · session s-3 · 2026-12-18\n\n" + BODY)
+    assert _sync(fake, mark)[:2] == (0, []) and _state(card)[0] == lo.CONFIRMED
+    assert judged and not any(judged), judged
+
+
+# --- property 2: a person's ``origin:`` line is text -------------------------------------------------------------
+
+def test_prism_6cbc5ec329a2_a_person_origin_line_over_an_unstamped_body_holds(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _unstamped(tmp_path, monkeypatch, "Baseline")
+    person = "origin: written in Linear\n\nBaseline"
+    fake.person_edit(iid, description=person)
+    mark = _edit(fake, card, "Local replacement")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert fake.issues[iid]["description"] == linear_markdown(person)          # never overwritten
+    with contextlib.closing(kb.connect()) as conn:
+        (reason,) = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (card,)).fetchone()
+    assert reason.startswith("person_edit") and "body" in reason, reason
+
+
+def test_a_person_origin_line_over_a_stamped_body_holds(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    person = "origin: written in Linear\n\n" + fake.issues[iid]["description"]
+    fake.person_edit(iid, description=person)
+    mark = _edit(fake, card, header + BODY + "\nAn agent line.")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert fake.issues[iid]["description"] == linear_markdown(person)
+
+
+def test_prism_0388b5574a29_release_person_keeps_the_persons_origin_line_in_linear(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _unstamped(tmp_path, monkeypatch, BODY)
+    person = "origin: vendor notes\n\nPlan A"
+    fake.person_edit(iid, description=person)
+    mark = _edit(fake, card, "Plan B")
+    assert _sync(fake, mark)[0] == 3 and _state(card)[0] == lo.CONFLICT
+    n = len(fake.requests)
+    lt._MEMO.clear()
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 0, step
+    assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n), fake.requests[n:]
+    assert fake.issues[iid]["description"] == linear_markdown(person)          # the person's full text stands
+    assert _body(card) == linear_markdown(person) and _state(card)[0] == lo.CONFIRMED
+    assert _sync(fake)[:2] == (0, []) and fake.issues[iid]["description"] == linear_markdown(person)
+    # an agent edit after it keeps the person's first line: it is sent whole, never stripped
+    mark = _edit(fake, card, "origin: vendor notes\n\nPlan C")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (0, ["origin: vendor notes\n\nPlan C"], lo.CONFIRMED)
+
+
+@pytest.mark.parametrize("stamped", [False, True])
+def test_an_imported_origin_line_is_text_for_every_later_send_and_hold(tmp_path, monkeypatch,
+                                                                        all_assignees_spawnable, stamped):
+    fake, card, iid = (_synced if stamped else _unstamped)(tmp_path, monkeypatch, *(() if stamped else (BODY,)))
+    header = _header(card) if stamped else ""
+    person = "origin: vendor notes\n\nPlan A"
+    fake.person_edit(iid, description=person)
+    assert _sync(fake)[0] == 0                                                 # imported: no local edit pending
+    assert _body(card) == header + linear_markdown(person) and _state(card)[0] == lo.CONFIRMED
+    n = len(fake.requests)
+    assert _sync(fake)[:2] == (0, []) and not _writes(fake, n)                 # nothing to send back
+    with contextlib.closing(kb.connect()) as conn:
+        kb.archive_task(conn, card)                                            # a status-only send
+    rc, sent = _sync(fake)
+    assert (rc, sent, _state(card)[0]) == (0, [], lo.CONFIRMED)
+    mark = _edit(fake, card, header + "origin: vendor notes\n\nPlan B")                     # an agent edit below the line
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (0, ["origin: vendor notes\n\nPlan B"], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown("origin: vendor notes\n\nPlan B")
+    # a pending local edit over a person's new text that leads with an origin line holds
+    fake.person_edit(iid, description="origin: vendor notes\n\nPlan Z")
+    mark = _edit(fake, card, header + "origin: vendor notes\n\nPlan Y")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert fake.issues[iid]["description"] == linear_markdown("origin: vendor notes\n\nPlan Z")
+
+
+# --- property 3: release on a stamped card needs no body send ----------------------------------------------------
+
+def test_prism_8ca12e96b145_release_person_on_a_stamped_card_confirms_with_no_body_egress(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """The person's text would fail egress (a secret pattern) if it were sent; it is not sent, so it confirms."""
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    person = "Person note with token ghp_" + "a1B2" * 9
+    assert lt.egress_refusal(lo.Revision("card", card, 0, "x", {"state": {
+        "title": "t", "body": person, "status": "todo"}}), real_text=True)       # it would be refused
+    fake.person_edit(iid, description=person)
+    assert cli("edit", card, "--title", "bravo card")["exit"] == 0              # the body itself is untouched
+    assert _sync(fake)[0] == 3 and _state(card)[0] == lo.CONFLICT
+    n = len(fake.requests)
+    lt._MEMO.clear()
+    step = cli("linear-release", card, "--stands", "person")
+    assert step["exit"] == 0 and "flush: confirmed" in step["stdout"], step
+    assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n)
+    assert _body(card) == header + linear_markdown(person) and _state(card)[0] == lo.CONFIRMED
+
+
+# --- property 4: exact text ----------------------------------------------------------------------------------------
+
+def test_measured_md_card3_a_fenced_diff_sign_flip_is_sent(tmp_path, monkeypatch, all_assignees_spawnable):
+    body = "See https://example.com/x\n\n```diff\n+ enable backups\n```"
+    fake, card, iid = _synced(tmp_path, monkeypatch, body=body)
+    header = _body(card)[:-len(body)]
+    edited = body.replace("+ enable", "- enable")
+    assert lo.normalize(edited) == lo.normalize(body)                           # normalize cannot tell them apart
+    mark = _edit(fake, card, header + edited)
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (0, [edited], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown(edited) and "- enable backups" in edited
+    n = len(fake.requests)
+    assert _sync(fake)[:2] == (0, []) and not _writes(fake, n)
+
+
+class TrimmingLinear(RewritingLinear):
+    """Linear also drops trailing blank lines from a stored description (answered as the stored form)."""
+
+    def _IssueUpdate(self, v):
+        if isinstance(v["input"].get("description"), str):
+            v = {**v, "input": {**v["input"], "description": v["input"]["description"].rstrip("\n")}}
+        return super()._IssueUpdate(v)
+
+
+def test_a_trailing_blank_only_edit_is_sent_once_then_a_no_change_sync_sends_nothing(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = TrimmingLinear()
+    card = _setup(tmp_path, monkeypatch, fake)
+    assert _sync(fake)[0] == 0
+    mark = _edit(fake, card, _body(card) + "\n\n")
+    rc, sent = _sync(fake, mark)
+    state, iid = _state(card)
+    assert (rc, sent, state) == (0, [BODY + "\n\n"], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown(BODY)             # Linear's own form of our write
+    n = len(fake.requests)
+    assert _sync(fake)[:2] == (0, []) and not _writes(fake, n)
+
+
+
+def test_a_person_sign_flip_in_text_linear_keeps_as_sent_holds_a_pending_local_edit(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """Stop line, property 4 on the read side: Linear keeps this body as sent (no rewrite, no stored row needed), a
+    person flips ``+ `` to ``- `` in it, and a pending local edit of the same body is held, never sent over it."""
+    body = "```diff\n+ enable backups\n```"
+    fake, card, iid = _synced(tmp_path, monkeypatch, body=body)
+    header = _body(card)[:-len(body)]
+    assert fake.issues[iid]["description"] == body
+    fake.person_edit(iid, description=body.replace("+ enable", "- enable"))
+    mark = _edit(fake, card, header + body + "\nagent line")
+    rc, sent = _sync(fake, mark)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert fake.issues[iid]["description"] == body.replace("+ enable", "- enable")
