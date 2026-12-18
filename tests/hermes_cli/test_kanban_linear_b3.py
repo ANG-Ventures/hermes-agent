@@ -96,7 +96,7 @@ def _both_moved(board, fake, flush):
     assert (out.status, out.reason) == (lo.CONFLICT, "person_edit")
     assert _updates(fake, n) == [] and fake.issues[iid]["priority"] == 1   # nothing sent
     reason = board.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (a,)).fetchone()[0]
-    assert reason == "person_edit priority local=40 linear=90"             # both values in the conflict record
+    assert reason == "person_edit priority local=40 linear=1"              # both values in the conflict record
     assert kb.get_task(board, a).priority == 40
     return tr, a, iid
 
@@ -191,3 +191,92 @@ def test_neither_moved_sends_the_same_requests_as_main_and_no_priority(board):
     assert fake.ops()[m:] == MAIN_BATCH
     assert all("priority" not in u for u in _updates(fake, n))
     assert {fake.issues[_rid(board, "card", c)]["priority"] for c in (a, b)} == {lt.out_priority(75)}
+
+
+# --- round 2 (Prism 177076a3b91b, 6fc7e6d59077, bde097d694fe): one baseline, the last accepted Linear bucket --------
+
+def _synced_card(tmp_path, monkeypatch, fake, priority=75):
+    _linear_home(tmp_path, monkeypatch, fake, send="deferred")
+    tid = _id(cli("create", "alpha card", "--assignee", "lane-a", "--priority", str(priority), "--json"))
+    _sync()
+    with contextlib.closing(kb.connect()) as conn:
+        iid = _rid(conn, "card", tid)
+    assert fake.issues[iid]["priority"] == 2
+    return tid, iid
+
+
+def _sync(expect: int = 0) -> dict:
+    lt._MEMO.clear()
+    step = cli("linear-sync")
+    assert step["exit"] == expect, step
+    return step
+
+
+def _local(tid):
+    with contextlib.closing(kb.connect()) as conn:
+        return kb.get_task(conn, tid).priority, lo.card_state(conn, tid)
+
+
+def test_prism_177076_a_title_only_flush_after_an_import_keeps_the_persons_latest_priority(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    fake.person_edit(iid, priority=1)
+    _sync()
+    assert _local(tid) == (90, lo.CONFIRMED)                 # imported
+    assert cli("edit", tid, "--title", "alpha card two")["exit"] == 0
+    fake.person_edit(iid, priority=2)                        # the person goes back to the old bucket
+    n = len(fake.requests)
+    _sync()
+    assert all("priority" not in u for u in _updates(fake, n)), _updates(fake, n)
+    assert fake.issues[iid]["priority"] == 2 and fake.issues[iid]["title"] == "alpha card two"
+    _sync()
+    assert _local(tid) == (70, lo.CONFIRMED) and fake.issues[iid]["priority"] == 2
+
+
+def test_prism_6fc7e6_release_person_of_a_priority_hold_takes_linears_value_even_the_old_bucket(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    assert cli("edit", tid, "--priority", "40")["exit"] == 0
+    fake.person_edit(iid, priority=1)
+    _sync(3)                                                 # held: both moved
+    assert _local(tid) == (40, lo.CONFLICT) and fake.issues[iid]["priority"] == 1
+    fake.person_edit(iid, priority=2)                        # back to the bucket this board last accepted
+    n = len(fake.requests)
+    lt._MEMO.clear()
+    step = cli("linear-release", tid, "--stands", "person")
+    assert step["exit"] == 0, step
+    assert _updates(fake, n) == [] and fake.issues[iid]["priority"] == 2
+    assert _local(tid) == (70, lo.CONFIRMED)
+    _sync()
+    assert _local(tid) == (70, lo.CONFIRMED) and fake.issues[iid]["priority"] == 2
+
+
+def test_prism_6fc7e6_release_agent_of_a_priority_hold_sends_the_local_value(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    assert cli("edit", tid, "--priority", "40")["exit"] == 0
+    fake.person_edit(iid, priority=1)
+    _sync(3)
+    fake.person_edit(iid, priority=2)
+    lt._MEMO.clear()
+    assert cli("linear-release", tid, "--stands", "agent")["exit"] == 0
+    _sync()
+    assert _local(tid) == (40, lo.CONFIRMED) and fake.issues[iid]["priority"] == 3
+
+
+def test_prism_bde097_a_same_bucket_confirm_keeps_the_exact_local_priority(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    assert cli("edit", tid, "--priority", "95")["exit"] == 0
+    fake.person_edit(iid, priority=1)
+    _sync()
+    assert _local(tid) == (95, lo.CONFIRMED)
+    _sync()
+    assert _local(tid) == (95, lo.CONFIRMED) and fake.issues[iid]["priority"] == 1
+    fake.person_edit(iid, priority=3)                        # a later person move is still imported
+    _sync()
+    assert _local(tid) == (40, lo.CONFIRMED) and fake.issues[iid]["priority"] == 3

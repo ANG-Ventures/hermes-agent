@@ -62,7 +62,8 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_conflict ("
     " kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL, reason TEXT NOT NULL,"
     " comment_handle TEXT, PRIMARY KEY (kind, key))",
-    # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent.
+    # Per card and text field: hash confirmed equal on both sides, and hash of the text about to be sent. B3: the
+    # field 'priority' row holds, in ``hash``, the last Linear priority bucket (0-4, decimal) this board accepted.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_text ("
     " card TEXT NOT NULL, field TEXT NOT NULL, hash TEXT, sent_hash TEXT, PRIMARY KEY (card, field))",
     # The capture enrollment and the board these tables belong to; unenrol archives them with it, and linear_gate
@@ -355,8 +356,8 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
         _set_texts(conn, rev.key, _texts(rev.payload) or {}, "hash")
-        if rev.kind == "card" and _texts(rev.payload) is not None:
-            _set_priority(conn, rev.key, rev.payload["state"].get("priority"))
+        if rev.kind == "card" and _texts(rev.payload) is not None:   # B3: Linear holds the local value's bucket
+            _set_baseline(conn, rev.key, priority_bucket(rev.payload["state"].get("priority")))
         enr = cap.enrollment(conn)
         if enr is not None:
             cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
@@ -373,35 +374,54 @@ def accept_inbound_texts(conn: sqlite3.Connection, card: str, title: Optional[st
         _set_texts(conn, card, {"title": title, "body": body}, "hash")
 
 
-def _set_priority(conn: sqlite3.Connection, card: str, priority: Any) -> None:
-    """B3: ``priority`` is a value this board has seen on both sides (confirmed, imported, or released). Kept as the
-    ``priority`` row of ``kanban_linear_out_text`` (hash of its decimal text), next to the text baselines."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
-        _set_texts(conn, card, {"priority": str(priority)}, "hash")
+PRIORITY_OUT = ((90, 1), (70, 2), (40, 3), (1, 4))  # local priority >= threshold -> Linear priority bucket
+
+
+def priority_bucket(local: Any) -> int:
+    """The Linear priority bucket (0-4) of a local priority (0-100)."""
+    return next((lin for floor, lin in PRIORITY_OUT if int(local or 0) >= floor), 0)
+
+
+def _set_baseline(conn: sqlite3.Connection, card: str, bucket: int) -> None:
+    """B3: ``bucket`` is the Linear priority this board last accepted for ``card`` (confirmed, imported or released):
+    the ONE baseline every "did the person move it / did we" decision compares against."""
+    conn.execute("INSERT INTO kanban_linear_out_text (card, field, hash) VALUES (?, 'priority', ?) "
+                 "ON CONFLICT (card, field) DO UPDATE SET hash = excluded.hash, sent_hash = NULL", (card, str(bucket)))
+
+
+def priority_baseline(conn: sqlite3.Connection, card: str) -> Optional[int]:
+    """The bucket :func:`_set_baseline` last wrote for ``card``; None: none yet (or no outbound tables)."""
+    try:
+        row = conn.execute("SELECT hash FROM kanban_linear_out_text WHERE card = ? AND field = 'priority'",
+                           (card,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return int(row[0]) if row and str(row[0]).isdigit() else None
 
 
 def accept_inbound_priority(conn: sqlite3.Connection, card: str, priority: Any) -> None:
-    """Inbound applied a person's Linear priority to ``card``: a later local change sends over it without a hold.
-    Call inside the transaction that records the import. No-op on a board with no outbound tables."""
-    _set_priority(conn, card, priority)
+    """Inbound applied a person's Linear priority to ``card``: its bucket is the baseline now. Call inside the
+    transaction that records the import. No-op on a board with no outbound tables."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
+        _set_baseline(conn, card, priority_bucket(priority))
 
 
 def _priority_collision(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]) -> Optional[str]:
-    """B3: the local priority moved off the one this board last wrote (``seen``, the issue's record) AND Linear holds
-    a different priority that this board has never seen (neither ``seen`` nor a value confirmed, imported or released
-    here): ``"local=<L> linear=<R>"`` for the hold, else None. A Linear priority moved while the local one did not is
-    not a collision: the transport does not send it and inbound imports it."""
-    if rev.kind != "card" or not isinstance(remote, dict) or not isinstance(remote.get("seen"), dict):
+    """B3: against the one baseline (``seen.priority``: the last bucket this board accepted), the local priority moved
+    to another bucket AND Linear's bucket (``seen.linear``) moved to a third one: ``"local=<L> linear=<bucket>"``
+    for the hold, else None. Linear moved while the local bucket did not is not a collision: the transport sends
+    no priority and inbound imports it."""
+    seen = remote.get("seen") if rev.kind == "card" and isinstance(remote, dict) else None
+    if not isinstance(seen, dict) or seen.get("priority") is None or seen.get("linear") is None:
         return None
-    local, found = (rev.payload.get("state") or {}).get("priority"), (remote.get("state") or {}).get("priority")
-    seen = remote["seen"].get("priority")
-    if found == local or local == seen or found == seen:
+    local = (rev.payload.get("state") or {}).get("priority")
+    base, lin, mine = seen["priority"], seen["linear"], priority_bucket(local)
+    if mine == base or lin == base or lin == mine:
         return None
-    row = conn.execute("SELECT hash FROM kanban_linear_out_text WHERE card = ? AND field = 'priority'",
-                       (rev.key,)).fetchone()
-    if row is not None and row[0] == text_hash(str(found)):
-        return None
-    return f"local={local} linear={found}"
+    return f"local={local} linear={lin}"
+
+
+PRIORITY_HOLD = "person_edit priority"   # B3: the reason prefix of a hold recorded for priority
 
 
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
@@ -476,7 +496,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         return CONFLICT, "person_edit"
     both = _priority_collision(conn, rev, remote)
     if both:   # B3: both sides moved the priority: held, both values in the conflict record, nothing sent
-        _hold(conn, rev, remote, f"person_edit priority {both}", comments)
+        _hold(conn, rev, remote, f"{PRIORITY_HOLD} {both}", comments)
         return CONFLICT, "person_edit"
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
@@ -817,15 +837,20 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         found = _texts(first)
         if found is None or first != second:
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
-        priority = (first.get("state") or {}).get("priority")
+        reason = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
+                              (card,)).fetchone()[0]
+        lin = (first.get("seen") or {}).get("linear")
+        # B3: a hold recorded for priority accepts Linear's bucket as it is now, whatever it equals: ``person`` takes
+        # it as the card's priority, ``agent`` sends the local one over it. A text-only hold leaves priority alone.
+        held_priority = str(reason).startswith(PRIORITY_HOLD) and isinstance(lin, int)
         with _txn(conn):
             _set_texts(conn, card, found, "hash")
-            _set_priority(conn, card, priority)   # B3: Linear's priority is seen now: an agent send goes over it
+            if held_priority:
+                _set_baseline(conn, card, lin)
             if stands == "person":
-                # B3: only a priority a person moved off the one this board wrote; a text-only hold keeps the local one
-                moved = isinstance(priority, int) and priority != (first.get("seen") or {}).get("priority", priority)
+                priority = (first.get("state") or {}).get("priority") if held_priority else None
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = COALESCE(?, priority) WHERE id = ?",
-                             (found["title"], found["body"], priority if moved else None, card))
+                             (found["title"], found["body"], priority, card))
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 
