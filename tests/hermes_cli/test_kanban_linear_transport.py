@@ -168,8 +168,9 @@ class FakeLinear:
         start = int(v["after"] or 0)
         page = rows[start:start + v["first"]]
         more = start + v["first"] < len(rows)
-        return {"issues": {"nodes": [self._node(i) for i in page],
-                           "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+        team = {"team": self._Team({"id": v["teamId"]})[0]["team"]} if "teamId" in v else {}   # B2: ISSUES_WITH_TEAM
+        return {**team, "issues": {"nodes": [self._node(i) for i in page],
+                                   "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
 
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])

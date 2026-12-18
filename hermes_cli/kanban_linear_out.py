@@ -816,6 +816,7 @@ class Gate:
 
     transport: Transport
     enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
+    deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
@@ -843,6 +844,7 @@ class Gate:
 FLUSH_BUDGET_SECONDS = 15.0  # the total a verb or a claim waits for its flush; the local change stands either way
 INLINE_CARDS = 10   # W6 F2: the most cards one verb flushes inline (its targeted card first); the rest wait for sync
 LEFT_FOR_SYNC = "left_for_sync"
+DEFERRED = "deferred"   # B2: a verb on a ``send: deferred`` board left its revisions for linear-sync and the claim door
 
 
 class _Unavailable:
@@ -939,7 +941,7 @@ def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate
         transport = build(settings)
     except Exception as exc:
         transport = _Unavailable(f"transport_unavailable: {type(exc).__name__}")
-    return Gate(transport, enr.enrollment_id)
+    return Gate(transport, enr.enrollment_id, settings.get("send") == "deferred")
 
 
 def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = None) -> list[tuple[str, str]]:
@@ -1073,7 +1075,9 @@ def after_verb(marks: list[VerbMark], targets: Any = ()) -> Optional[dict]:
     pending for ``linear-sync`` and the claim door. A returned card id
     is not a reason to flush: an idempotent retry that changes nothing (a create replayed by its idempotency key)
     sends nothing and returns no receipt, even when that card is still pending; the claim door confirms such a card
-    before any claim of it, and ``linear-sync`` confirms it on demand. The receipt
+    before any claim of it, and ``linear-sync`` confirms it on demand. B2: on a ``send: deferred`` board
+    (``Gate.deferred``) nothing is flushed and no request is made; a written card still unconfirmed is reported as
+    ``(PENDING, DEFERRED)`` (a held one as its conflict), and ``linear-sync`` and the claim door send it. The receipt
     ``{"status": "pending"|"conflict", "reason": ..., "left": <cards left for linear-sync, when any>}``, or None
     when all are confirmed."""
     import contextlib
@@ -1087,6 +1091,10 @@ def after_verb(marks: list[VerbMark], targets: Any = ()) -> Optional[dict]:
                 if enr is None or enr.revision == mark.revision:
                     continue
                 cards = _verb_cards(conn, mark.revision, targets)
+                if mark.gate is not None and mark.gate.deferred:   # B2: the local decision only, nothing is sent
+                    held = [(CONFLICT, f"{c}: {h}") for c in cards for h in [conflict_hold(conn, c)] if h]
+                    found += held + ([(PENDING, DEFERRED)] if any(sendable(conn, c) for c in cards) else [])
+                    continue
         except Exception as exc:
             found.append((PENDING, f"board_unreadable: {type(exc).__name__}"))
             continue

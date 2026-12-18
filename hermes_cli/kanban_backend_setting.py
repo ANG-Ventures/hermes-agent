@@ -132,13 +132,26 @@ def real_text_approved(entry: Any) -> bool:
             and _APPROVED_REF.fullmatch(rt["approved_ref"]) is not None)
 
 
+SEND_INLINE, SEND_DEFERRED = "inline", "deferred"
+SEND_MODES = (SEND_INLINE, SEND_DEFERRED)
+
+
+def send_deferred(entry: Any) -> bool:
+    """B2: True when ``entry`` (one ``kanban.linear.boards.<slug>`` mapping) writes exactly ``send: deferred``: a verb
+    on that board captures its revision as pending and returns, and ``linear-sync`` and the claim door send it.
+    Absent, ``inline`` or any other value: False, today's inline flush (``linear-sync`` refuses an unknown value
+    when it enrols)."""
+    return isinstance(entry, dict) and entry.get("send") == SEND_DEFERRED
+
+
 def _linear_entry(section: dict, board: str) -> Optional[dict]:
     linear = section.get("linear")
     boards = linear.get("boards") if isinstance(linear, dict) else None
     entry = boards.get(board) if isinstance(boards, dict) else None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
-    return {k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
+    return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
+            | ({"send": SEND_DEFERRED} if send_deferred(entry) else {}))
 
 
 def linear_enrollment(board: Optional[str]) -> Optional[dict]:
