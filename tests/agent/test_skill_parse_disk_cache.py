@@ -1,0 +1,211 @@
+"""SKILL.md parse cache persisted under the profile home (t_1f142f7a).
+
+A detached delegation child (`python -m tools.delegate_detached`) is a fresh process: the in-process parse cache
+(t_67b52d2f) starts empty there, so each child re-parsed every SKILL.md in the external dirs. The parsed entries
+now live in <home>/.skill_parse_cache.json too, each still checked against the file's stat signature.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from agent import prompt_builder as pb
+
+REPO = Path(__file__).resolve().parents[2]
+CACHE_NAME = ".skill_parse_cache.json"
+
+
+def _fresh_process_state():
+    """What a new process starts with: no rendered index, no parsed entries, no cache file loaded."""
+    pb.clear_skills_system_prompt_cache()
+    for name in ("_SKILL_PARSE_CACHE", "_SKILL_PARSE_DISK", "_SKILL_PARSE_DISK_NEW"):
+        getattr(pb, name, {}).clear()
+
+
+def _skill(root, rel, name, desc):
+    d = root / rel
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\nbody\n", encoding="utf-8")
+    return d / "SKILL.md"
+
+
+def _profile(home, shared):
+    _skill(home / "skills", "tools/local-one", "local-one", "Local skill one")
+    (home / "config.yaml").write_text(f"skills:\n  external_dirs:\n    - {shared}\n", encoding="utf-8")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home, shared = tmp_path / "home", tmp_path / "shared"
+    for i in range(6):
+        _skill(shared, f"ops/ext-{i}", f"ext-{i}", f"External skill {i}")
+    _profile(home, shared)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _fresh_process_state()
+    yield home, shared
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _fresh_process_state()
+
+
+def _build(home, promoted=None):
+    return pb.build_skills_system_prompt(skills_dir_override=home / "skills",
+                                         promoted_skills=frozenset(promoted) if promoted else None)
+
+
+def _count_parses(monkeypatch):
+    calls = []
+    real = pb.parse_frontmatter
+
+    def counting(content):
+        calls.append(1)
+        return real(content)
+
+    monkeypatch.setattr(pb, "parse_frontmatter", counting)
+    return calls
+
+
+def _child_build(home):
+    """Build the index in a NEW interpreter; returns (index text, parse_frontmatter calls made there)."""
+    code = textwrap.dedent(f"""
+        import json, sys
+        sys.path.insert(0, {str(REPO)!r})
+        from pathlib import Path
+        from agent import prompt_builder as pb
+        calls = []
+        real = pb.parse_frontmatter
+        pb.parse_frontmatter = lambda c: (calls.append(1), real(c))[1]
+        out = pb.build_skills_system_prompt(skills_dir_override=Path({str(home / "skills")!r}))
+        print(json.dumps({{"out": out, "parses": len(calls)}}))
+    """)
+    env = dict(os.environ, HERMES_HOME=str(home))
+    proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True,
+                          timeout=120)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    data = json.loads(proc.stdout.strip().splitlines()[-1])
+    return data["out"], data["parses"]
+
+
+def test_fresh_process_with_file_builds_same_bytes_without_parsing(home):
+    h, _ = home
+    direct = _build(h)  # no file yet: direct parse, then written
+    assert (h / CACHE_NAME).is_file()
+    out, parses = _child_build(h)
+    assert out == direct
+    # The profile-local skill rides the existing index snapshot; every external SKILL.md came from the file.
+    assert parses == 0
+    # And a fresh process with no file gives the same bytes.
+    (h / CACHE_NAME).unlink()
+    out_nofile, parses_nofile = _child_build(h)
+    assert out_nofile == direct and parses_nofile >= 6
+
+
+def test_changed_skill_md_invalidates_its_entry(home):
+    h, shared = home
+    assert "External skill 1" in _build(h)
+    path = shared / "ops/ext-1/SKILL.md"
+    path.write_text("---\nname: ext-1\ndescription: Rewritten text\n---\nbody\n", encoding="utf-8")
+    st = path.stat()
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))  # coarse-mtime filesystems
+    _fresh_process_state()
+    out = _build(h)
+    assert "Rewritten text" in out and "External skill 1" not in out
+    # The file now carries the new entry: the next fresh process sees the rewrite without parsing it.
+    _fresh_process_state()
+    out2, parses = _child_build(h)
+    assert out2 == out and parses == 0
+
+
+@pytest.mark.parametrize("payload", [
+    "{not json",
+    json.dumps({"version": 999, "entries": {}}),
+    json.dumps({"version": 1, "parser": "someone-else", "entries": {}}),
+    json.dumps(["a", "list"]),
+])
+def test_corrupt_or_foreign_file_falls_back_to_direct_parse(home, monkeypatch, payload):
+    h, _ = home
+    expected = _build(h)
+    (h / CACHE_NAME).write_text(payload, encoding="utf-8")
+    _fresh_process_state()
+    calls = _count_parses(monkeypatch)
+    assert _build(h) == expected
+    assert len(calls) >= 6, "a bad cache file must mean a direct parse"
+    # ...and the file is replaced by a usable one.
+    _fresh_process_state()
+    calls.clear()
+    assert _build(h) == expected and calls == []
+
+
+def test_entry_with_stale_signature_is_not_used(home, monkeypatch):
+    h, shared = home
+    _build(h)
+    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))
+    key = str(shared / "ops/ext-2/SKILL.md")
+    data["entries"][key][1] = {"name": "ext-2", "description": "Poisoned"}
+    data["entries"][key][2] = "Poisoned"
+    data["entries"][key][0][0] += 1  # signature no longer matches the file
+    (h / CACHE_NAME).write_text(json.dumps(data), encoding="utf-8")
+    _fresh_process_state()
+    out = _build(h)
+    assert "Poisoned" not in out and "External skill 2" in out
+
+
+def test_concurrent_writers_leave_a_valid_file(home):
+    h, _ = home
+    procs = []
+    code = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(REPO)!r})
+        from pathlib import Path
+        from agent import prompt_builder as pb
+        pb.build_skills_system_prompt(skills_dir_override=Path({str(h / "skills")!r}))
+    """)
+    env = dict(os.environ, HERMES_HOME=str(h))
+    for _ in range(7):  # seven children starting at once, as in a review-desk fan-out
+        procs.append(subprocess.Popen([sys.executable, "-c", code], cwd=str(REPO), env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+    for p in procs:
+        _, err = p.communicate(timeout=120)
+        assert p.returncode == 0, err[-2000:]
+    data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))
+    assert data["version"] == pb._SKILL_PARSE_DISK_VERSION and len(data["entries"]) >= 6
+    assert not [p for p in h.iterdir() if p.name.endswith(".tmp")], "a writer left its temp file behind"
+    _fresh_process_state()
+    expected = _build(h)
+    out, parses = _child_build(h)
+    assert out == expected and parses == 0
+
+
+def test_two_profiles_keep_separate_files(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    _skill(shared, "ops/ext-0", "ext-0", "External skill 0")
+    a, b = tmp_path / "a", tmp_path / "b"
+    _profile(a, shared)
+    _profile(b, shared)
+    _skill(b / "skills", "tools/only-b", "only-b", "Profile B only")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "unused-home"))
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _fresh_process_state()
+    try:
+        pb.build_skills_system_prompt(skills_dir_override=a / "skills")
+        assert (a / CACHE_NAME).is_file() and not (b / CACHE_NAME).exists()
+        # Poison A's file with an entry for B's skill (valid signature): B must never read A's file.
+        b_skill = b / "skills/tools/only-b/SKILL.md"
+        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8"))
+        data["entries"][str(b_skill)] = [list(pb.file_signature(os.stat(b_skill))),
+                                         {"name": "only-b", "description": "From A's file"}, "From A's file"]
+        (a / CACHE_NAME).write_text(json.dumps(data), encoding="utf-8")
+        _fresh_process_state()
+        pb.build_skills_system_prompt(skills_dir_override=a / "skills")
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+        out_b = pb.build_skills_system_prompt(skills_dir_override=b / "skills")
+        assert "Profile B only" in out_b and "From A's file" not in out_b
+        assert (b / CACHE_NAME).is_file()
+    finally:
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+        _fresh_process_state()
