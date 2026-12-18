@@ -358,37 +358,10 @@ def priority_bucket(local: Any) -> int:
     return next((lin for floor, lin in PRIORITY_OUT if int(local or 0) >= floor), 0)
 
 
-def _guard(field: str, value: Any, stamps: tuple = ()) -> str:
+def _guard(field: str, value: Any) -> str:
     """What the store keeps of a guarded value: the normalized text's hash, or the priority's Linear bucket. Two values
-    with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal).
-    ``stamps`` (:func:`_stamps`): the card's own local ``origin:`` headers; a body that starts with exactly one of
-    them is hashed without it, so the stored baseline is what Linear can hold. Nothing else is ever taken off: a line
-    a person writes in Linear that begins ``origin:`` is text."""
-    if field == "priority":
-        return str(priority_bucket(value))
-    if field == "body" and isinstance(value, str):
-        value = value[len(_stamp_of(value, stamps)):]
-    return text_hash(value)
-
-
-def _stamp_of(value: Any, stamps: tuple) -> str:
-    """The longest of ``stamps`` that ``value`` starts with, '' when none."""
-    return max((s for s in stamps if s and isinstance(value, str) and value.startswith(s)), key=len, default="")
-
-
-def _stamps(conn: sqlite3.Connection, card: str) -> tuple:
-    """The local-only ``origin:`` headers ``card``'s body is known to have carried (exact bytes, with the blank lines
-    after): the current local body's, and the ones a confirmed or sent body carried (rows ``stamp`` of
-    ``kanban_linear_out_text``). The header never leaves (the transport strips it on send and puts the current one
-    back on a read) and an edit that replaces the whole body drops it; a baseline that hashed it read every such edit
-    as a person's (measured on the sandbox, 2026-12-18). Only local values are ever parsed for a header."""
-    from hermes_cli import kanban_mirror_egress as eg
-    body = (cap._state(conn, "card", card) or {}).get("body") or ""
-    rest = eg.strip_origin_stamp(body)
-    cur = body[:len(body) - len(rest)] if rest != body and body.endswith(rest) else ""
-    kept = conn.execute("SELECT hash, sent_hash FROM kanban_linear_out_text WHERE card = ? AND field = 'stamp'",
-                        (card,)).fetchone() or ()
-    return tuple(dict.fromkeys(s for s in (cur, *kept) if s))
+    with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal)."""
+    return str(priority_bucket(value)) if field == "priority" else text_hash(value)
 
 
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
@@ -418,8 +391,7 @@ def confirmed_guard(conn: sqlite3.Connection, card: str, field: str) -> Optional
 def unsent_fields(conn: sqlite3.Connection, card: str, state: dict) -> set:
     """The guarded fields of ``state`` whose value equals the confirmed one: a send of the card leaves them out."""
     rows = _rows(conn, card)
-    stamps = _stamps(conn, card)
-    return {f for f in GUARDED if rows.get(f, (None,))[0] == _guard(f, state.get(f), stamps)}
+    return {f for f in GUARDED if rows.get(f, (None,))[0] == _guard(f, state.get(f))}
 
 
 def _loose(conn: sqlite3.Connection, rev: Revision) -> tuple:
@@ -433,14 +405,10 @@ def _loose(conn: sqlite3.Connection, rev: Revision) -> tuple:
 def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -> None:
     """Upsert ``column`` (hash | sent_hash) per guarded field given; confirming a hash clears the sent one."""
     clear = ", sent_hash = NULL" if column == "hash" else ""
-    stamps = _stamps(conn, card)
-    rows = {f: _guard(f, v, stamps) for f, v in values.items()}
-    if "body" in values:   # the header this body carried, kept verbatim so a later read under it still compares
-        rows["stamp"] = _stamp_of(values["body"], stamps)
-    for field, kept in rows.items():
+    for field, value in values.items():
         conn.execute(f"INSERT INTO kanban_linear_out_text (card, field, {column}) VALUES (?, ?, ?) "
                      f"ON CONFLICT (card, field) DO UPDATE SET {column} = excluded.{column}{clear}",
-                     (card, field, kept))
+                     (card, field, _guard(field, value)))
 
 
 def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
@@ -482,8 +450,7 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     sent = {f: rows.get(f, (None, None))[1] for f in GUARDED}
     if None in (conf[f] for f in TEXT_FIELDS):
         return []
-    stamps = _stamps(conn, rev.key)
-    live = {f: _guard(f, found[f], stamps) for f in GUARDED}
+    live = {f: _guard(f, found[f]) for f in GUARDED}
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
@@ -600,8 +567,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     if texts is not None:
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
-        stamps = _stamps(conn, rev.key)
-        if all(held.get(f) == _guard(f, texts[f], stamps) for f in TEXT_FIELDS):
+        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):
             return decide(rev, texts=False) or ""
     return decide(rev) or ""
 

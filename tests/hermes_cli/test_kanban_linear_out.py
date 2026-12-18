@@ -342,8 +342,7 @@ def test_p4_clean_write_is_sent_and_confirmed(held):
     assert out.status == lo.CONFIRMED and out.sent == 1
     assert t.sends[-1].payload["state"]["body"] == "new body\r\n* item  "
     assert t.store[rid]["state"]["body"] == "new body\n- item" and not fake.rows
-    stored = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ? AND field != 'stamp'",
-                               (a,)).fetchall())   # 'stamp': the local origin header that body carried (none here)
+    stored = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?", (a,)).fetchall())
     assert stored == {"title": lo.text_hash("alpha renamed"), "body": lo.text_hash("new body\n- item"),
                       "priority": str(lo.priority_bucket(kb.get_task(conn, a).priority))}   # B3: the accepted bucket
 
