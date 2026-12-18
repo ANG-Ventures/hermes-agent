@@ -5,6 +5,7 @@ A done card closed with ``--survivor-none`` keeps its scratch tree forever: comp
 path stores them as attachments on the card, re-reads and verifies them, then deletes through the same
 choke point. A card that is not done, or a capture that does not verify, keeps its tree.
 """
+import argparse
 import io
 import json
 import subprocess
@@ -80,6 +81,62 @@ def test_dry_run_writes_nothing(board):
     rows = kr.sweep(board, dry_run=True, min_age_days=0)
     assert rows[0]["outcome"] == "would-reclaim" and rows[0]["files"] == 2
     assert ws.is_dir() and not kb.list_attachments(board, tid)
+
+
+@pytest.mark.parametrize("cap", ["raw", "compressed"])
+def test_dry_run_holds_what_the_apply_would_hold_on_size(board, monkeypatch, capsys, cap):
+    """t_00064579: the dry run said would-reclaim for trees whose capture is over the attachment limit."""
+    tid, ws = held_done_card(board)
+    if cap == "raw":
+        monkeypatch.setattr(kr, "_RAW_CAP", 1)
+    else:
+        monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 1)
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
+    assert [r["outcome"] for r in dry] == ["held"] and "attachment limit" in dry[0]["why"], dry
+    assert dry[0]["bytes"] > 0 and dry[0]["files"] > 0, "a size-held preview still counts its bytes as held"
+    board.commit()
+    for as_json in (True, False):
+        capsys.readouterr()
+        assert kr.run(argparse.Namespace(apply=False, dry_run=True, limit=None, min_age_days=0, as_json=as_json)) == 0
+        out = capsys.readouterr().out
+        if as_json:
+            assert json.loads(out.splitlines()[-1])["total"] == {"held": {"cards": 1, "bytes": dry[0]["bytes"]}}, out
+        else:
+            assert f"bytes={dry[0]['bytes']}" in out and "why=" in out and "attachment limit" in out, out
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?", (tid,)).fetchone()[0]
+    applied = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], applied
+    assert applied[0]["bytes"] == dry[0]["bytes"], (dry, applied)
+    assert ws.is_dir()
+    assert board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?",
+                         (tid,)).fetchone()[0] != held, "only the apply records the hold"
+
+
+def test_dry_run_holds_an_oversize_patch_when_the_tarball_fits(board, tmp_path, monkeypatch):
+    """Prism 3ab5a651e66e: a tracked-file diff over the attachment limit, with a small tarball. The apply's
+    ks._store refuses the patch; the dry run must hold it too, with the same reason and bytes."""
+    tid, ws = held_done_card(board)
+    repo = ws / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "T")
+    git(repo, "config", "user.email", "t@example.invalid")
+    (repo / "code.py").write_text("value = 1\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "base")
+    git(repo, "init", "-q", "--bare", str(tmp_path / "remote.git"))
+    git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    git(repo, "fetch", "-q", "origin")
+    (repo / "code.py").write_text("".join(f"line_{i} = {i * 7919}\n" for i in range(2000)))
+    monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 8192)
+    p = kr.plan(ws)
+    assert len(kr._tarball(p)) <= 8192 < len(kr._patch(p)), "the tarball fits, the patch does not"
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
+    assert [r["outcome"] for r in dry] == ["held"] and "attachment limit" in dry[0]["why"], dry
+    applied = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], (dry, applied)
+    assert applied[0]["bytes"] == dry[0]["bytes"] and ws.is_dir()
 
 
 def test_card_in_review_is_not_touched(board):
