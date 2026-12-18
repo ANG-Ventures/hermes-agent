@@ -627,7 +627,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                         todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card)]
                         tally[card] = [0, 0, "", set(), False]
             batch: list = []   # (card, Revision)
-            for card in list(todo):
+            # A rolled-back retry drains in batches of its own, never behind untried work whose own failed alias
+            # could roll it back a second time (Prism a1d46460fda0, round 3).
+            for card in [c for c in todo if c in again] or list(todo):
                 queue = todo[card]
                 while queue and len(batch) < transport.batch_size() and card not in out:
                     kind, key = queue.pop(0)

@@ -242,6 +242,29 @@ def test_an_older_rejected_comment_does_not_stop_a_later_edit_of_its_card(board)
     assert lo.conflict_hold(board, card) is None
 
 
+def test_a_rolled_back_edit_retries_in_its_own_batch_not_behind_untried_work(board):
+    """Prism a1d46460fda0 (round 3): A's first comment (of 24) and C's comment are rejected every time. A's rejection
+    rolls back B's title edit in batch one; the retry of B must not share a batch with C's untried comment, or C's
+    rejection rolls B back a second time and B never reaches Linear."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a, b, c = _cards(board, 3)
+    assert {o.status for o in lo.flush_cards(board, [a, b, c], tr).values()} == {lo.CONFIRMED}
+    kb.add_comment(board, a, "lane-a", "synthetic note 7777")
+    for j in range(23):
+        kb.add_comment(board, a, "lane-a", f"synthetic comment {j}")
+    kb.edit_task(board, b, title="bravo card two")
+    kb.add_comment(board, c, "lane-a", "synthetic note 7778")
+    fake.atomic = True
+    real = fake._CommentCreate
+    fake._CommentCreate = lambda v: (({"commentCreate": None}, "validation error: synthetic")
+                                     if "note 777" in v["input"]["body"] else real(v))
+    out = lo.flush_cards(board, [a, b, c], tr)
+    assert fake.issues[_rid(board, "card", b)]["title"] == "bravo card two", out
+    assert out[b].status == lo.CONFIRMED and lo.conflict_hold(board, b) is None, out
+    assert out[a].status == lo.PENDING and out[c].status == lo.PENDING, out
+
+
 def test_viewer_and_team_are_read_once_per_process_and_token(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
