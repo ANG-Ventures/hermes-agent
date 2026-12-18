@@ -268,7 +268,9 @@ def _run_status_with_snapshot(monkeypatch, snapshot) -> str:
     buf = io.StringIO()
     with redirect_stdout(buf):
         gateway._cmd_status(SimpleNamespace(deep=False, full=False, system=False))
-    return buf.getvalue()
+    profile_line, _, rest = buf.getvalue().partition("\n")
+    assert profile_line.startswith("Profile: "), profile_line
+    return rest
 
 
 def test_s6_supervised_gateway_without_scannable_pid_reports_running(monkeypatch):
