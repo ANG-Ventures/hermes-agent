@@ -228,13 +228,15 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
         return
     # edit_task writes the card once: its capture revision is exactly rev + 1. CAS: a newer local change stays dirty.
     # In the same transaction the imported text becomes OUT's confirmed baseline (else its next send holds falsely).
-    from hermes_cli.kanban_linear_out import accept_inbound_texts
+    from hermes_cli.kanban_linear_out import accept_inbound_priority, accept_inbound_texts
     with kb.write_txn(conn):
         cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                        enrollment_id=enr.capture_enrollment_id)
+        now = kb.get_task(conn, task.id)
         if "title" in changes or "body" in changes:
-            now = kb.get_task(conn, task.id)
             accept_inbound_texts(conn, task.id, now.title, now.body)
+        if "priority" in changes:   # B3: the person's priority is seen here now
+            accept_inbound_priority(conn, task.id, now.priority)
     report.applied.append((task.id, sorted(changes)))
 
 

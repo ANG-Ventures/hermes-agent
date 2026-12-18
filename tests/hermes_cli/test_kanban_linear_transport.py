@@ -433,6 +433,8 @@ def test_card_readback_takes_status_and_priority_from_the_live_issue(board):
     st = tr.read("card", rid)["state"]
     assert (st["status"], st["priority"]) == (kb.get_task(board, a).status, 75)
     fake.issues[iid]["priority"] = 1  # the metadata record still says 75; Linear holds bucket 1
+    assert tr.read("card", rid)["state"]["priority"] == 75   # B3: local unchanged: not ours to send, inbound's
+    kb.edit_task(board, a, priority=40)                       # the local one moved too: Linear's, on the local scale
     assert tr.read("card", rid)["state"]["priority"] == 90
     fake.issues[iid].update(priority=2, state="state-done")
     assert tr.read("card", rid)["state"]["status"] == "linear:Done"

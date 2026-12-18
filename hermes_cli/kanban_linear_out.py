@@ -332,7 +332,8 @@ def _matches(remote: Optional[dict], sent: dict) -> bool:
     """Text fields equal after normalization, everything else exactly."""
     if remote is None or _texts(sent) is None or _texts(remote) is None:
         return remote == sent
-    strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in TEXT_FIELDS}}  # noqa: E731
+    strip = lambda p: {**{k: v for k, v in p.items() if k != "seen"},  # noqa: E731  (seen: what a read knew)
+                       "state": {k: v for k, v in p["state"].items() if k not in TEXT_FIELDS}}
     return strip(remote) == strip(sent) and all(
         normalize(_texts(remote)[f]) == normalize(_texts(sent)[f]) for f in TEXT_FIELDS)
 
@@ -354,6 +355,8 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
         _set_texts(conn, rev.key, _texts(rev.payload) or {}, "hash")
+        if rev.kind == "card" and _texts(rev.payload) is not None:
+            _set_priority(conn, rev.key, rev.payload["state"].get("priority"))
         enr = cap.enrollment(conn)
         if enr is not None:
             cap.ack_in_txn(conn, [(rev.kind, rev.key, rev.generation)], namespace=enr.namespace,
@@ -368,6 +371,37 @@ def accept_inbound_texts(conn: sqlite3.Connection, card: str, title: Optional[st
     outbound tables."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
         _set_texts(conn, card, {"title": title, "body": body}, "hash")
+
+
+def _set_priority(conn: sqlite3.Connection, card: str, priority: Any) -> None:
+    """B3: ``priority`` is a value this board has seen on both sides (confirmed, imported, or released). Kept as the
+    ``priority`` row of ``kanban_linear_out_text`` (hash of its decimal text), next to the text baselines."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_text'").fetchone():
+        _set_texts(conn, card, {"priority": str(priority)}, "hash")
+
+
+def accept_inbound_priority(conn: sqlite3.Connection, card: str, priority: Any) -> None:
+    """Inbound applied a person's Linear priority to ``card``: a later local change sends over it without a hold.
+    Call inside the transaction that records the import. No-op on a board with no outbound tables."""
+    _set_priority(conn, card, priority)
+
+
+def _priority_collision(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]) -> Optional[str]:
+    """B3: the local priority moved off the one this board last wrote (``seen``, the issue's record) AND Linear holds
+    a different priority that this board has never seen (neither ``seen`` nor a value confirmed, imported or released
+    here): ``"local=<L> linear=<R>"`` for the hold, else None. A Linear priority moved while the local one did not is
+    not a collision: the transport does not send it and inbound imports it."""
+    if rev.kind != "card" or not isinstance(remote, dict) or not isinstance(remote.get("seen"), dict):
+        return None
+    local, found = (rev.payload.get("state") or {}).get("priority"), (remote.get("state") or {}).get("priority")
+    seen = remote["seen"].get("priority")
+    if found == local or local == seen or found == seen:
+        return None
+    row = conn.execute("SELECT hash FROM kanban_linear_out_text WHERE card = ? AND field = 'priority'",
+                       (rev.key,)).fetchone()
+    if row is not None and row[0] == text_hash(str(found)):
+        return None
+    return f"local={local} linear={found}"
 
 
 def _person_edited(conn: sqlite3.Connection, card: str, remote: Optional[dict]) -> bool:
@@ -440,11 +474,16 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     if rev.kind == "card" and _person_edited(conn, rev.key, remote):
         _hold(conn, rev, remote, "person_edit", comments)
         return CONFLICT, "person_edit"
+    both = _priority_collision(conn, rev, remote)
+    if both:   # B3: both sides moved the priority: held, both values in the conflict record, nothing sent
+        _hold(conn, rev, remote, f"person_edit priority {both}", comments)
+        return CONFLICT, "person_edit"
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
             if found is not None and conn.execute(
-                    "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND hash IS NOT NULL", (rev.key,)).fetchone():
+                    "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND field != 'priority' AND hash IS NOT NULL",
+                    (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 _set_texts(conn, rev.key, found, "hash")
@@ -778,10 +817,15 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         found = _texts(first)
         if found is None or first != second:
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
+        priority = (first.get("state") or {}).get("priority")
         with _txn(conn):
             _set_texts(conn, card, found, "hash")
+            _set_priority(conn, card, priority)   # B3: Linear's priority is seen now: an agent send goes over it
             if stands == "person":
-                conn.execute("UPDATE tasks SET title = ?, body = ? WHERE id = ?", (found["title"], found["body"], card))
+                # B3: only a priority a person moved off the one this board wrote; a text-only hold keeps the local one
+                moved = isinstance(priority, int) and priority != (first.get("seen") or {}).get("priority", priority)
+                conn.execute("UPDATE tasks SET title = ?, body = ?, priority = COALESCE(?, priority) WHERE id = ?",
+                             (found["title"], found["body"], priority if moved else None, card))
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

@@ -12,6 +12,9 @@ replay recorded GraphQL replies and never touch the network.
   record written before W6 keeps comment bodies and still reads). Status and priority read back from the LIVE
   issue; fields egress keeps in (assignee, comment author/time, the ``origin:`` header) are never sent and
   :meth:`read` takes them from the local row, so ``kanban_linear_out._matches`` compares like with like.
+* **Priority (B3)** is sent only when the local priority differs from the record's (the one last written); a
+  person's Linear priority over an unchanged local one is never sent over, reads back as the local one, and inbound
+  imports it. :meth:`read` puts the record's priority in ``seen`` for ``kanban_linear_out``'s pre-read decision.
 * **Egress (T2).** Every outbound text and link kind passes :mod:`kanban_mirror_egress` BEFORE any request; a refusal
   raises :class:`TransportRefused`, kept in ``last_refusal`` as the card's pending reason.
 * **Ids (T3).** Ids are the caller's remote id re-stamped as v4 (#1016). A create is create-only: "already exists" is
@@ -686,13 +689,17 @@ class LinearTransport:
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
+        seen = ((self._meta(issue) or {}).get("card") or {}).get("priority", object())
+        if seen == st["priority"]:   # B3: the local priority is the one last written: Linear's (maybe a person's) stays
+            del fields["priority"]
         if issue is None:  # create-only: an id that exists is read and compared, never updated over
             if not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
         elif self._meta(issue) is None:
-            if not (_same(issue.get("title"), title) and _same(issue.get("description"), body)):
+            if not (_same(issue.get("title"), title) and _same(issue.get("description"), body)
+                    and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no seen
                 # our create landed without its record and the text has changed since: never update over it
                 raise TransportRefused("unconfirmed_create_differs")
             if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
@@ -794,9 +801,16 @@ class LinearTransport:
         card = meta.get("card") or {}
         live_state = (issue.get("state") or {}).get("name")  # status and priority as Linear holds them now
         status = card.get("status") if live_state == str(card.get("status")).capitalize() else f"linear:{live_state}"
-        lin = issue.get("priority")
-        priority = card.get("priority") if lin == out_priority(card.get("priority")) else _PRIORITY_IN.get(lin, lin)
-        return {"kind": "card", "key": key, "state": {
+        lin, seen = issue.get("priority"), card.get("priority")
+        if lin == out_priority(seen):
+            priority = seen
+        elif local.get("priority") == seen or lin == out_priority(local.get("priority")):
+            # B3: a person's priority while the local one is still the one this board last wrote is not ours to
+            # send (inbound imports it), and a bucket equal to the local one holds it: the local value either way
+            priority = local.get("priority")
+        else:
+            priority = _PRIORITY_IN.get(lin, lin)
+        return {"kind": "card", "key": key, "seen": {"priority": seen}, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
@@ -863,16 +877,25 @@ class LinearTransport:
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                          for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
         by_other = actor is not None and actor != self.me
-        if not by_other and not comments:
+        card = (meta or {}).get("card") or {}
+        local = cap._state(self.conn, "card", task) if task else None
+        lin = n.get("priority")
+        moved = bool(card) and isinstance(lin, int) and lin != out_priority(card.get("priority"))
+        # B3: every send writes the record with the priority it sends, so a priority off the record is a person's even
+        # when this app wrote the issue last (a send that left Linear's priority alone); unless the local one holds it
+        kept = moved and not by_other and lin != out_priority((local or {}).get("priority"))
+        if not by_other and not comments and not kept:
             return None  # the last change is this app's own write
         title = description = priority = None
+        if kept:
+            priority = _PRIORITY_IN.get(lin)
+            actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
+                                                            reverse=True)
+                          if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         if by_other:
-            card = (meta or {}).get("card") or {}
-            local = cap._state(self.conn, "card", task) if task else None
             title = card["title"] if _same(n.get("title"), card.get("title")) else n.get("title")
             description = self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or "")
-            lin = n.get("priority")
-            if card and isinstance(lin, int) and lin != out_priority(card.get("priority")):
+            if moved:
                 priority = _PRIORITY_IN.get(lin)
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=n.get("updatedAt") or EPOCH, actor=str(actor or "unknown"), task_id=task,
