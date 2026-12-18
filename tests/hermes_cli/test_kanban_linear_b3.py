@@ -280,3 +280,72 @@ def test_prism_bde097_a_same_bucket_confirm_keeps_the_exact_local_priority(
     fake.person_edit(iid, priority=3)                        # a later person move is still imported
     _sync()
     assert _local(tid) == (40, lo.CONFIRMED) and fake.issues[iid]["priority"] == 3
+
+
+# --- round 3 (Prism 34d74fc9c617, 9b3f304b529b): priority is the third field of the guarded tuple -------------------
+
+def test_prism_34d74f_one_release_applies_the_persons_side_to_text_and_priority(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    assert cli("edit", tid, "--title", "alpha card two", "--priority", "40")["exit"] == 0
+    fake.person_edit(iid, title="bravo card", priority=1)
+    _sync(3)                                                 # one hold, both fields in its record
+    with contextlib.closing(kb.connect()) as conn:
+        reason = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (tid,)).fetchone()[0]
+    assert reason == "person_edit title priority local=40 linear=1"
+    n = len(fake.requests)
+    lt._MEMO.clear()
+    step = cli("linear-release", tid, "--stands", "person")
+    assert step["exit"] == 0, step
+    with contextlib.closing(kb.connect()) as conn:
+        assert (kb.get_task(conn, tid).title, kb.get_task(conn, tid).priority) == ("bravo card", 90)
+    assert _updates(fake, n) == [] and (fake.issues[iid]["title"], fake.issues[iid]["priority"]) == ("bravo card", 1)
+    _sync()
+    assert _local(tid) == (90, lo.CONFIRMED) and fake.issues[iid]["priority"] == 1
+
+
+def test_prism_34d74f_one_release_applies_the_agents_side_to_text_and_priority(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    assert cli("edit", tid, "--title", "alpha card two", "--priority", "40")["exit"] == 0
+    fake.person_edit(iid, title="bravo card", priority=1)
+    _sync(3)
+    lt._MEMO.clear()
+    assert cli("linear-release", tid, "--stands", "agent")["exit"] == 0
+    _sync()
+    assert _local(tid) == (40, lo.CONFIRMED)
+    assert (fake.issues[iid]["title"], fake.issues[iid]["priority"]) == ("alpha card two", 3)
+
+
+def test_prism_9b3f30_an_import_records_the_priority_it_passed_not_a_later_local_write(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    """A local edit committed between the import's edit_task and its acknowledgment stays the local side's change."""
+    fake = FakeLinear()
+    tid, iid = _synced_card(tmp_path, monkeypatch, fake)
+    fake.person_edit(iid, priority=1)
+    real_edit, real_txn, armed = kb.edit_task, kb.write_txn, []
+
+    def edit(conn, task_id, **kw):
+        out = real_edit(conn, task_id, **kw)
+        if kw.get("priority") == 90:   # the import's own write
+            armed.append(True)
+        return out
+
+    def txn(conn, *a, **kw):
+        if armed:                      # the import's acknowledgment is next: a local write gets in first
+            armed.clear()
+            with contextlib.closing(kb.connect()) as other:
+                real_edit(other, tid, priority=40)
+        return real_txn(conn, *a, **kw)
+
+    monkeypatch.setattr(kb, "edit_task", edit)
+    monkeypatch.setattr(kb, "write_txn", txn)
+    _sync()
+    monkeypatch.setattr(kb, "edit_task", real_edit)
+    monkeypatch.setattr(kb, "write_txn", real_txn)
+    # the import recorded bucket 1 (what it passed), so the local 40 is a change of the local side: sent, bucket 3
+    assert _local(tid) == (40, lo.CONFIRMED) and fake.issues[iid]["priority"] == 3
+    _sync()
+    assert _local(tid) == (40, lo.CONFIRMED) and fake.issues[iid]["priority"] == 3

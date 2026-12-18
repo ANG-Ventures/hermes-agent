@@ -12,11 +12,10 @@ replay recorded GraphQL replies and never touch the network.
   record written before W6 keeps comment bodies and still reads). Status and priority read back from the LIVE
   issue; fields egress keeps in (assignee, comment author/time, the ``origin:`` header) are never sent and
   :meth:`read` takes them from the local row, so ``kanban_linear_out._matches`` compares like with like.
-* **Priority (B3)** has ONE baseline: the last Linear bucket this board accepted (confirmed, imported or released;
-  ``kanban_linear_out.priority_baseline``), never the record. It is sent only when the local value's bucket differs
-  from it; a person's bucket over an unmoved local one is never sent over, reads back as the local value, and inbound
-  imports it; a live bucket equal to the local value's holds the exact local value (never imported over it).
-  :meth:`read` puts the baseline and the live bucket in ``seen`` for ``kanban_linear_out``'s pre-read decision.
+* **Guarded fields (B3).** Title, description and priority (its bucket) are the guarded tuple of
+  ``kanban_linear_out``: an update carries only the ones whose local value differs from the confirmed tuple
+  (``kanban_linear_out.unsent_fields``), so a person's priority over an unmoved local one is never sent over and
+  inbound imports it. A live bucket equal to the local value's reads back as the exact local value.
 * **Egress (T2).** Every outbound text and link kind passes :mod:`kanban_mirror_egress` BEFORE any request; a refusal
   raises :class:`TransportRefused`, kept in ``last_refusal`` as the card's pending reason.
 * **Ids (T3).** Ids are the caller's remote id re-stamped as v4 (#1016). A create is create-only: "already exists" is
@@ -283,8 +282,7 @@ class CachedToken:
                 pass
 
 
-def out_priority(local: Any) -> int:
-    return lo.priority_bucket(local)
+out_priority = lo.priority_bucket
 
 
 def _same(linear_text: Optional[str], stored: Optional[str]) -> bool:
@@ -309,7 +307,7 @@ class LinearTransport:
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
-        self._expect: dict = {}  # (kind, remote id) -> payload sent: read() waits for Linear to show it
+        self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
@@ -519,8 +517,8 @@ class LinearTransport:
         issue from the child's current state): nothing more to send, its read-back confirms it."""
         if rev.kind != "card" or linear_id(rev.remote_id) not in self._sim_issues:
             return False
-        self._expect[(rev.kind, rev.remote_id)] = rev.payload
-        return lo._matches(self._read_once(rev.kind, rev.remote_id), rev.payload)
+        self._expect[(rev.kind, rev.remote_id)] = want = (rev.payload, lo._loose(self.conn, rev))
+        return lo._matches(self._read_once(rev.kind, rev.remote_id), *want)
 
     def _sim_issue(self, iid: str) -> Optional[dict]:
         if iid not in self._sim_issues:
@@ -668,7 +666,7 @@ class LinearTransport:
     def send(self, rev: lo.Revision) -> None:
         if self.refusal(rev):
             raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
-        self._expect[(rev.kind, rev.remote_id)] = rev.payload
+        self._expect[(rev.kind, rev.remote_id)] = (rev.payload, lo._loose(self.conn, rev))
         try:
             {"card": self._send_card, "comment": self._send_comment, "link": self._send_link}[rev.kind](rev)
         except TransportRefused as exc:
@@ -690,9 +688,6 @@ class LinearTransport:
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
-        meta_card = (self._meta(issue) or {}).get("card")
-        if meta_card is not None and self._baseline(rev.key, meta_card) == fields["priority"]:
-            del fields["priority"]   # B3: the local bucket is the accepted one: Linear's (maybe a person's) stays
         if issue is None:  # create-only: an id that exists is read and compared, never updated over
             if not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
                 issue = self._read_retry(lambda: self._issue(iid))
@@ -700,15 +695,18 @@ class LinearTransport:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
         elif self._meta(issue) is None:
             if not (_same(issue.get("title"), title) and _same(issue.get("description"), body)
-                    and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no seen
+                    and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
                 # our create landed without its record and the text has changed since: never update over it
                 raise TransportRefused("unconfirmed_create_differs")
             if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
                     fields["priority"], str(st["status"]).capitalize()):
                 self._mutate("IssueUpdate", {"id": iid, "input": fields})
             # else: the create landed whole (a process lost before its record went): only the record is sent
-        else:
-            self._mutate("IssueUpdate", {"id": iid, "input": fields})
+        else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
+            unsent = lo.unsent_fields(self.conn, rev.key, st) | (
+                {"priority"} if issue.get("priority") == fields["priority"] else set())
+            self._mutate("IssueUpdate", {"id": iid, "input": {k: v for k, v in fields.items() if
+                                                              {"description": "body"}.get(k, k) not in unsent}})
         self.owned.add(iid)
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
@@ -754,11 +752,11 @@ class LinearTransport:
             return self._read_once(kind, remote_id)
         if self._pre is not None:   # a batch retries its read-back request as a whole (kanban_linear_out)
             got = self._read_once(kind, remote_id)
-            if lo._matches(got, want):
+            if lo._matches(got, *want):
                 self._expect.pop((kind, remote_id), None)
             return got
-        got = self._read_retry(lambda: self._read_once(kind, remote_id), lambda v: lo._matches(v, want))
-        if lo._matches(got, want):
+        got = self._read_retry(lambda: self._read_once(kind, remote_id), lambda v: lo._matches(v, *want))
+        if lo._matches(got, *want):
             self._expect.pop((kind, remote_id), None)
         return got
 
@@ -802,25 +800,12 @@ class LinearTransport:
         card = meta.get("card") or {}
         live_state = (issue.get("state") or {}).get("name")  # status and priority as Linear holds them now
         status = card.get("status") if live_state == str(card.get("status")).capitalize() else f"linear:{live_state}"
-        lin, base, mine = issue.get("priority"), self._baseline(key, card), out_priority(local.get("priority"))
-        if lin == mine or mine == base:
-            # B3: a bucket equal to the local value's holds it; a person's bucket over an unmoved local one is not ours
-            # to send (inbound imports it): the local value either way
-            priority = local.get("priority")
-        else:
-            priority = _PRIORITY_IN.get(lin, lin)
-        return {"kind": "card", "key": key, "seen": {"priority": base, "linear": lin}, "state": {
+        lin = issue.get("priority")   # B3: a bucket equal to the local value's holds the exact local value
+        priority = local.get("priority") if lin == out_priority(local.get("priority")) else _PRIORITY_IN.get(lin, lin)
+        return {"kind": "card", "key": key, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
-
-    def _baseline(self, card: str, record: dict) -> Optional[int]:
-        """B3: the Linear bucket this board last accepted for ``card``. A card confirmed before B3 has none yet: the
-        bucket of its record's priority (what it last sent) seeds it, once, until the next confirm writes one."""
-        base = lo.priority_baseline(self.conn, card)
-        if base is None and isinstance(record, dict) and "priority" in record:
-            base = out_priority(record.get("priority"))
-        return base
 
     def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
@@ -887,9 +872,10 @@ class LinearTransport:
         card = (meta or {}).get("card") or {}
         local = cap._state(self.conn, "card", task) if task else None
         lin = n.get("priority")
-        # B3: a bucket off the accepted one is a person's even when this app wrote the issue last (a send that left
+        # B3: a bucket off the confirmed one is a person's even when this app wrote the issue last (a send that left
         # Linear's priority alone), unless it is the local value's bucket (the exact local value stands)
-        moved = (bool(card) and isinstance(lin, int) and lin != self._baseline(task, card)
+        confirmed = lo.confirmed_guard(self.conn, task, "priority") if task else None
+        moved = (bool(card) and isinstance(lin, int) and str(lin) != confirmed
                  and lin != out_priority((local or {}).get("priority")))
         kept = moved and not by_other
         if not by_other and not comments and not kept:
