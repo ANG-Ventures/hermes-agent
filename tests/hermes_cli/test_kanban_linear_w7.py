@@ -328,3 +328,26 @@ def test_a_person_edit_normalize_cannot_see_is_imported_not_taken_as_ours(tmp_pa
     with contextlib.closing(kb.connect()) as conn:
         got = kb.get_task(conn, card).body
     assert got.endswith(linear_markdown(edited)) and "+ enable" not in got, got
+
+
+def test_a_local_edit_normalize_cannot_see_is_not_confirmed_by_the_old_stored_row(tmp_path, monkeypatch,
+                                                                                   all_assignees_spawnable):
+    """Prism c732ee8aa502: the sent side of a card row is exact too. A local ``+ `` to ``- `` edit inside a fenced
+    diff, with Linear still holding its form of the ORIGINAL write, is not our write of the edited text."""
+    from hermes_cli import kanban_linear_transport as lt
+    from tests.hermes_cli.test_kanban_linear_transport import ORG, TEAM
+    body = "See https://example.com/x\n\n```diff\n+ enable backups\n```"
+    fake = RewritingLinear()
+    card = _setup(tmp_path, monkeypatch, fake, body=body)
+    assert cli("linear-sync")["exit"] == 0
+    _, iid = _state(card)
+    stored = fake.issues[iid]["description"]
+    assert stored == linear_markdown(body) != body
+    edited = body.replace("+ enable", "- enable")
+    assert lo.normalize(edited) == lo.normalize(body)                       # normalize cannot tell
+    with contextlib.closing(kb.connect()) as conn:
+        tr = lt.LinearTransport(conn, TEAM, NS, lambda: "token-synthetic", ORG, post=fake.post, sleep=lambda s: None)
+        sent = conn.execute("SELECT COUNT(*) FROM kanban_linear_out_stored WHERE linear_id = ?", (iid,)).fetchone()
+        assert sent[0] == 1
+        assert tr._ours("card", iid, stored, body)                           # our write, in Linear's form
+        assert not tr._ours("card", iid, stored, edited)                     # not our write of the edited text

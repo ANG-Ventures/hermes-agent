@@ -32,10 +32,10 @@ replay recorded GraphQL replies and never touch the network.
   Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
 * **Stored form (W7).** IssueCreate / IssueUpdate ask for ``issue { id description }`` and CommentCreate for
   ``comment { id body }`` (each alias of a batch too). A successful reply to a write that CARRIED the text records
-  ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored`` (the stored hash is over the
-  exact returned bytes, never normalized); a read that finds exactly that stored text answers with the text we sent
-  (:meth:`LinearTransport._ours`). A batch whose reply names any error records nothing (Linear may have undone all
-  of it); a lost reply records nothing, so its read-back holds.
+  ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored`` (the stored hash, and a card's
+  sent hash, are over the exact bytes, never normalized); a read that finds exactly that stored text answers with
+  the text we sent (:meth:`LinearTransport._ours`). A batch whose reply names any error records nothing (Linear
+  may have undone all of it); a lost reply records nothing, so its read-back holds.
   Named limit: inbound imports a person's edit as Linear returns it (escapes included) into the local body.
 * **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb.
 """
@@ -600,9 +600,12 @@ class LinearTransport:
         return True
 
     # --- W7: Linear's stored form of our own write ---------------------------------------------------------------
-    @staticmethod
-    def _hash(kind: str, text: Optional[str]) -> str:
-        return comment_hash(text) if kind == "comment" else lo.text_hash(text)
+    @classmethod
+    def _hash(cls, kind: str, text: Optional[str]) -> str:
+        """The sent side of a W7 row. A card's is exact (a local ``+ `` to ``- `` edit that ``normalize`` folds is a
+        different write); a comment's is the W6 record hash ``h`` it is matched against (comments are never edited
+        from here)."""
+        return comment_hash(text) if kind == "comment" else cls._exact(text)
 
     @staticmethod
     def _exact(text: Optional[str]) -> str:
