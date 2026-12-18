@@ -370,31 +370,33 @@ def test_two_processes_race_claim_on_a_confirmed_card_twenty_times(tmp_path, mon
     assert len(issues) == 20 and all(i["state"] == "state-running" for i in issues.values())
 
 
-@pytest.mark.parametrize("die_after", ["IssueCreate", "AttachmentCreate"])
-def test_a_process_killed_after_the_create_left_resumes_without_a_second_send(tmp_path, monkeypatch, die_after):
-    """Killed right after the issue create, and right after its metadata record (the whole send, before
-    ``_confirm``): a fresh linear-sync confirms the card and sends again only what Linear does not hold yet."""
+def test_a_process_killed_after_the_batch_mutation_resumes_without_a_second_create(tmp_path, monkeypatch):
+    """B1: killed right after the batch's one mutation request (issue, its comments and its record all landed),
+    before the read-back and ``_confirm``: a fresh linear-sync confirms everything from its pre-read and creates
+    nothing a second time."""
     conn = _cli_board(tmp_path, monkeypatch)
     card = kb.create_task(conn, title="alpha card", body="synthetic fixture note")
+    for n in range(3):
+        kb.add_comment(conn, card, "lane-a", f"synthetic comment {n}")
     conn.close()
     store = tmp_path / "linear.json"
-    store.write_text(json.dumps({"die_after": [die_after]}), encoding="utf-8")
+    store.write_text(json.dumps({"die_after": ["WriteBatch"]}), encoding="utf-8")
     killed = _child(tmp_path, store, "verb", "linear-sync")
     assert killed.returncode == 9, killed.stdout + killed.stderr
     st = _store(store)
-    assert [op for op, _ in st["requests"]][-1] == die_after and len(st["issues"]) == 1
+    assert st["http"][-1] == "WriteBatch" and len(st["issues"]) == 1 and len(st["comments"]) == 3
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, card) == lo.PENDING                  # _confirm never committed
     st.pop("die_after", None)
     store.write_text(json.dumps(st), encoding="utf-8")
+    n = len(st["requests"])
     fresh = _child(tmp_path, store, "verb", "linear-sync")
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
     st = _store(store)
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, card) == lo.CONFIRMED
         iid = _rid(conn, "card", card)
-    assert list(st["issues"]) == [iid]
-    ops = [op for op, _ in st["requests"]]
-    again = ops[ops.index(die_after) + 1:]
-    assert ops.count("IssueCreate") == 1 and "IssueUpdate" not in ops, ops   # nothing Linear held was sent again
-    assert again.count("AttachmentCreate") == (1 if die_after == "IssueCreate" else 0), ops   # only the missing record
+    assert list(st["issues"]) == [iid] and len(st["comments"]) == 3
+    again = [op for op, _ in st["requests"][n:]]
+    assert not {"IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate"} & set(again), again
+    assert "WriteBatch" not in st["http"][len(st["http"]) - len(again):], st["http"]   # confirmed by reads only

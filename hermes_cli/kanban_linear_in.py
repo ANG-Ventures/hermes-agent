@@ -171,11 +171,14 @@ def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
             raise ValueError(f"linear in: unsafe identifier {v!r}")
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS linear_in_guard (revision INTEGER)")
     conn.execute("DELETE FROM temp.linear_in_guard")
+    from hermes_cli import kanban_linear_out as lo
+    # the same predicate as :func:`_pending`: a card the enrollment excludes is never pending (Prism ea0c568515e4)
+    excluded = f" AND NOT EXISTS ({lo._EXCLUDED} AND x.card = OLD.id)" if lo._has_excluded(conn) else ""
     conn.execute(
         f"CREATE TEMP TRIGGER linear_in_guard_t BEFORE UPDATE ON main.tasks WHEN OLD.id = '{task_id}' AND NOT EXISTS"
         " (SELECT 1 FROM linear_in_guard) BEGIN SELECT RAISE(ABORT, 'linear_in_pending') WHERE EXISTS (SELECT 1 FROM"
-        " kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id); INSERT INTO linear_in_guard SELECT revision"
-        f" FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
+        f" kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id){excluded}; INSERT INTO linear_in_guard SELECT"
+        f" revision FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
     try:
         try:
             ok = verb()

@@ -9,6 +9,7 @@ import argparse
 import os
 import contextlib
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -34,6 +35,10 @@ class FakeLinear:
         self.issues: dict = {}
         self.comments: dict = {}
         self.requests: list = []
+        self.http: list = []   # one operationName per HTTP request (a batch's aliases are each in ``requests``)
+        self.fail_alias: dict = {}   # op name -> error text: the next alias of that op in a batch fails (B1)
+        self.abort_after_error = False   # a failed alias stops the rest of its batch (serial mutation execution)
+        self.atomic = False   # a failed alias undoes the whole batch (live Linear, 2026-12-17: none of 3 landed)
         self.lose: set = set()
         self.hide: dict = {}
         self.stale: dict = {}
@@ -49,12 +54,60 @@ class FakeLinear:
     def post(self, url, body, headers, timeout):
         req = json.loads(body)
         op, v = req["operationName"], req["variables"]
+        self.http.append(op)
+        if op == "WriteBatch":
+            return self._write_batch(req["query"], v)
         self.requests.append((op, v))
         data, errors = getattr(self, f"_{op}")(v)
         if op in self.lose:
             self.lose.discard(op)
             raise TimeoutError("synthetic lost reply")
         return 200, {}, json.dumps({"data": data, **({"errors": [{"message": errors}]} if errors else {})}).encode()
+
+    def _write_batch(self, query: str, v: dict):
+        """B1: one aliased mutation request. Each alias runs as its own op (recorded in ``requests`` under that op's
+        name) in document order; an error names its alias in ``path``. ``abort_after_error``: the rest is not run and
+        ``data`` is null (a non-null mutation field failing, as a GraphQL server executes mutations serially)."""
+        data, errors, lost = {}, [], False
+        before = json.loads(json.dumps([self.issues, self.comments])) if self.atomic else None
+        for alias, field, args in re.findall(r"(m\d+): (\w+)\(([^)]*)\)", query):
+            sub = field[0].upper() + field[1:]
+            sv = {k: v[ref] for k, ref in re.findall(r"(\w+): \$(\w+)", args)}
+            self.requests.append((sub, sv))
+            if sub in self.fail_alias:
+                got, err = None, self.fail_alias.pop(sub)
+            else:
+                try:
+                    got, err = getattr(self, f"_{sub}")(sv)
+                    got = got[field]
+                except KeyError:   # an issue an earlier alias failed to create
+                    got, err = None, "Entity not found: Issue"
+            lost = lost or sub in self.lose
+            self.lose.discard(sub)
+            data[alias] = got
+            if err:
+                errors.append({"message": err, "path": [alias]})
+                if self.abort_after_error:
+                    data = None
+                    break
+        if errors and before is not None:
+            self.issues, self.comments = before
+            data = None
+        if lost or "WriteBatch" in self.lose:
+            self.lose.discard("WriteBatch")
+            raise TimeoutError("synthetic lost reply")
+        return 200, {}, json.dumps({"data": data, **({"errors": errors} if errors else {})}).encode()
+
+    def _ReadBatch(self, v):
+        """B1: issues and comments by id; an id that does not exist is simply absent."""
+        issues = []
+        for iid in v["issues"] or []:
+            got, _ = self._Issue({"id": iid})
+            if got["issue"] is not None:
+                issues.append(got["issue"])
+        comments = [{"id": c["id"], "body": c["body"], "issue": {"id": c["issue"]}}
+                    for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
+        return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
     def sent_text(self) -> str:
         return json.dumps(self.requests)
@@ -396,7 +449,8 @@ def test_workspace_mismatch_is_refused_before_any_write(board, tmp_path, monkeyp
     fake.requests.clear()
     assert kcli._cmd_linear_sync(argparse.Namespace(rebuild=False), post=fake.post,
                                  token_source=lambda: "token-synthetic") == 2
-    assert fake.ops() == ["Viewer"] and "workspace_mismatch" in capsys.readouterr().err
+    # B1: Viewer is read once per process and token; the same token's cached answer refuses with no request
+    assert fake.ops() == [] and "workspace_mismatch" in capsys.readouterr().err
     from hermes_cli import kanban_db_capture as cap
     with contextlib.closing(kb.connect()) as conn:
         assert cap.enrollment(conn) is None  # refused before anything was created

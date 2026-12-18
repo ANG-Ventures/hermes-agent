@@ -5748,19 +5748,21 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     print(_linear_disposition(conn))
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
+    todo = []
     for card in sorted(cards):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
             print(f"{lo.CONFLICT} {card}: {hold}")
             continue
-        if not lo.sendable(conn, card):
-            continue
-        out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
+        if lo.sendable(conn, card):
+            todo.append(card)
+    outs = lo.flush_cards(conn, todo, tr, enrollment_id=capture.enrollment_id)   # B1: in batches, one lock hold
+    for card in todo:
+        out = outs[card]
         if out.status != lo.CONFIRMED:
             held += 1
-            sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
-            print(f"{out.status} {card}: {tr.last_refusal if sent else out.reason or 'newer local change'}")
+            print(f"{out.status} {card}: {out.reason or 'newer local change'}")
     return (3 if held else 0), tr
 
 
