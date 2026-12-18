@@ -147,6 +147,8 @@ _cls("local_policy", "hermes_cli.kanban_parser.", "live_band_default")
 _cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_gate")  # Linear backend claim/delete gate (t_5d679c8f)
 # the gate's one check of the board FILE (owner row, stored board, file identity); linear-sync calls it too (t_c373b737)
 _cls("local_policy", "hermes_cli.kanban_linear_out.", "linear_settings")
+# G1 (t_01ab9a51): one sqlite_master read of the board FILE, does it carry the Linear outbound tables
+_cls("local_policy", "hermes_cli.kanban_db.", "linear_board_file")
 # operator comments posted during a live run, held into the handback (t_b2884e4e)
 _cls("local_policy", "hermes_cli.kanban_live_comments.", "handback_refusal", "poster_receipt", "record_context")
 
