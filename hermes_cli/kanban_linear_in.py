@@ -143,8 +143,11 @@ def _setup(conn, enrollment: InEnrollment) -> None:
 
 
 def _pending(conn, task_id: str) -> bool:
+    """An outbound revision of the card is waiting; never for a card the enrollment excludes (outbound never sends
+    nor clears its row, so it would hold every poll's import of that issue forever)."""
+    from hermes_cli.kanban_linear_out import included
     return conn.execute("SELECT 1 FROM kanban_capture_dirty WHERE kind = 'card' AND key = ?",
-                        (task_id,)).fetchone() is not None
+                        (task_id,)).fetchone() is not None and included(conn, task_id)
 
 
 def _watermark(conn, iid: str, fld: str) -> str:
@@ -289,8 +292,10 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
     try:
         if _pending(conn, task.id):
             raise _Pending()
-        _apply_text(conn, enr, it, iid, task, report)
-        _apply_comments(conn, enr, it, task.id, report)
+        from hermes_cli.kanban_linear_out import included
+        if included(conn, task.id):   # P2: an excluded card's fields are the local ones (its edits never go out)
+            _apply_text(conn, enr, it, iid, task, report)
+        _apply_comments(conn, enr, it, task.id, report)   # a person's comment is imported on any card
     except _Pending:
         if task.id not in report.skipped_pending:
             report.skipped_pending.append(task.id)

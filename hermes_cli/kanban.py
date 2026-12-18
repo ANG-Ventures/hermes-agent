@@ -413,8 +413,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             return _base_check(args)
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:
-            if not read_only:
+        try:   # linear-sync --dry-run opens its board read-only itself: no init or migration here
+            if not read_only and not (action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
         except Exception as exc:
@@ -518,8 +518,8 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
     """Run the verb; when a linear board is configured, flush what it wrote (kanban_linear_out.after_verb) and add the
     receipt: a ``linear`` field in the --json object, or one ``linear: <status> (<reason>)`` line. Exit code unchanged.
     With no linear board configured this is the handler alone (``linear_backend_configured`` is the only cost)."""
-    if not kb.linear_backend_configured():
-        return int(handler(args) or 0)
+    if not kb.linear_backend_configured() or (action == "linear-sync" and getattr(args, "dry_run", False)):
+        return int(handler(args) or 0)   # a dry run opens no board writable and flushes nothing
     from hermes_cli.kanban_linear_out import after_verb, verb_marks
     try:   # the board file the verb targets: marked even when unconfigured (an enrolled copy reports repair)
         target = str(kb.kanban_db_path())
@@ -5669,10 +5669,11 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_in as li, kanban_linear_intake as kli
-    from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
-    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
-    with kbc.connect_closing() as conn:
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo
+    dry_run = bool(getattr(args, "dry_run", False))
+    if dry_run and not kb.kanban_db_path().exists():   # a dry run never creates the board it would read
+        return _err("kanban: dry run: no board database to read; nothing changed", 2)
+    with kbc.connect_closing(readonly=dry_run) as conn:   # dry run: read-only, never initialized or migrated
         try:   # the gate's own check of the FILE (owner row -> stored board, enrollment, file identity)
             found = lo.linear_settings(conn)
         except lo.LinearOutRefused as exc:
@@ -5687,54 +5688,112 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) 
                 return _err(f"kanban: refused: board {board!r} is not kanban.backend.boards.{board}: linear", 2)
             enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
             keys = ("namespace", "team_id", "workspace_id")
-            if not isinstance(enr, dict) or sorted(enr) != list(keys) or not all(isinstance(enr[k], str) for k in keys):
+            real = kbs.real_text_approved(enr)
+            if (not isinstance(enr, dict) or sorted(set(enr) - ({"real_text"} if real else set())) != list(keys)
+                    or not all(isinstance(enr[k], str) for k in keys)):
                 return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
                             "(strings)", 2)
-        try:   # the gate's construction path; credentials through the caller's secret scope
-            unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
-        except klt.TransportRefused:
-            return _err(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
-        try:  # one viewer query, before anything is created: a token of another workspace is refused
-            tr = unbound.bind(conn)
-        except klt.TransportRefused as exc:
-            return _err(f"kanban: refused: {exc.code}", 2)
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
-            print(f"viewer: failed: {type(exc).__name__}: {exc}")
-            return 3
-        try:
-            lo.enroll(conn, enr["namespace"], board=board)  # idempotent for the same namespace and board
+            enr = {k: enr[k] for k in keys} | ({"real_text": True} if real else {})
+        if dry_run:
+            return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
+        return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
+
+
+def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, post=None, token_source=None,
+                     dry_run: bool = False):
+    """linear-sync on the opened board ``conn``: bind, enrol, one inbound poll, then the flush loop. ``(rc, transport)``
+    (transport None when it was never bound). ``dry_run``: the same run with :class:`DryRunTransport` (reads go to
+    Linear, mutations are recorded, not sent); the caller passes a scratch copy of the board."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
+    from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
+
+    def _fail(msg: str, rc: int = 1):
+        return _err(msg, rc), None
+
+    try:   # the gate's construction path; credentials through the caller's secret scope
+        unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
+    except klt.TransportRefused:
+        return _fail(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
+    try:  # one viewer query, before anything is created: a token of another workspace is refused
+        tr = unbound.bind(conn, dry_run=dry_run)
+    except klt.TransportRefused as exc:
+        return _fail(f"kanban: refused: {exc.code}", 2)
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+        print(f"viewer: failed: {type(exc).__name__}: {exc}")
+        return 3, None
+    try:
+        lo.enroll(conn, enr["namespace"], board=board)  # idempotent for the same namespace and board
+        if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
+            capture = cap.enrollment(conn)
+        else:
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
-        except lo.LinearOutRefused as exc:
-            return _err(f"kanban: {exc}", 2)
-        inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
-                                  kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
-        held = 0
-        try:
-            rep = li.rebuild(conn, inbound, tr) if args.rebuild else li.poll(conn, inbound, tr)
-            print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
-                  f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
-        except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+    except lo.LinearOutRefused as exc:
+        return _fail(f"kanban: {exc}", 2)
+    inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
+                              kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
+    held = 0
+    try:
+        rep = li.rebuild(conn, inbound, tr) if args.rebuild else li.poll(conn, inbound, tr)
+        print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
+              f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
+    except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:
+        held += 1
+        print(f"poll: failed: {type(exc).__name__}: {exc}")
+        rep = li.PollReport()
+    if tr.native_skipped:  # issues created in Linear are not taken in by this slice
+        print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
+    with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
+        lo.refresh_excluded(conn)
+    print(_linear_disposition(conn))
+    cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
+    cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
+    for card in sorted(cards):
+        hold = lo.conflict_hold(conn, card)
+        if hold:   # the local decision: nothing is sent for a held card
             held += 1
-            print(f"poll: failed: {type(exc).__name__}: {exc}")
-            rep = li.PollReport()
-        if tr.native_skipped:  # issues created in Linear are not taken in by this slice
-            print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
-        cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
-        cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
-        for card in sorted(cards):
-            hold = lo.conflict_hold(conn, card)
-            if hold:   # the local decision: nothing is sent for a held card
-                held += 1
-                print(f"{lo.CONFLICT} {card}: {hold}")
-                continue
-            if not lo.sendable(conn, card):
-                continue
-            out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
-            if out.status != lo.CONFIRMED:
-                held += 1
-                sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
-                print(f"{out.status} {card}: {tr.last_refusal if sent else out.reason or 'newer local change'}")
-    return 3 if held else 0
+            print(f"{lo.CONFLICT} {card}: {hold}")
+            continue
+        if not lo.sendable(conn, card):
+            continue
+        out = lo.flush(conn, card, tr, enrollment_id=capture.enrollment_id)
+        if out.status != lo.CONFIRMED:
+            held += 1
+            sent = out.reason in ("send_uncertain", "readback_absent") and tr.last_refusal
+            print(f"{out.status} {card}: {tr.last_refusal if sent else out.reason or 'newer local change'}")
+    return (3 if held else 0), tr
+
+
+def _linear_disposition(conn) -> str:
+    """P2: the board's cards as ``linear-sync`` takes them, one line: included, and excluded per status."""
+    from hermes_cli import kanban_linear_out as lo
+    included, excluded = lo.disposition(conn)
+    per = ", ".join(f"{status}={n}" for status, n in excluded.items())
+    return f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
+
+
+def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
+                    token_source=None) -> int:
+    """P3, ``linear-sync --dry-run``: no planner of its own. The board (opened read-only by the caller: no init, no
+    migration) is copied to a scratch file and the REAL run (:func:`_linear_sync_run`: enrol, poll, flush) runs on the
+    copy with :class:`DryRunTransport`, which lets reads through to Linear and records every mutation in place of
+    sending it. Counts, refusals, held conflicts and the exit code are the real run's by construction; the copy is
+    deleted after. Nothing is written to Linear or to the board."""
+    import tempfile
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with tempfile.TemporaryDirectory(prefix="kanban-linear-dry-run-") as tmp:
+        path = Path(tmp) / "kanban.db"
+        with contextlib.closing(connect_tracked(path)) as dst:   # the scratch copy; the board is only read
+            conn.backup(dst)
+        with contextlib.closing(kbc.connect(path)) as copy:
+            rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
+                                      dry_run=True)
+    if tr is not None:
+        n = tr.counts
+        print(f"dry run: would send cards={n['card']} comments={n['comment']} links={n['link']} "
+              f"(mutating requests={len(tr.recorded)}); nothing sent, nothing changed")
+    return rc
 
 
 def _linear_bound(conn, verb: str):

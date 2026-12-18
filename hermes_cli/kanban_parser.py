@@ -1080,7 +1080,9 @@ _SPECS = [
         _arg("--interval", type=float, default=0.5, help="Poll interval in seconds (default: 0.5)"),
     ], help="Live-stream task_events to the terminal (Ctrl+C to exit)"),
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
-    _cmd("linear-sync", [_arg("--rebuild", action="store_true", help="Run the inbound poll from cursor zero")],
+    _cmd("linear-sync", [_arg("--rebuild", action="store_true", help="Run the inbound poll from cursor zero"),
+                         _arg("--dry-run", action="store_true",
+                              help="No request, no local change: print what a real run would send and refuse")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",

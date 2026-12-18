@@ -25,6 +25,7 @@ replay recorded GraphQL replies and never touch the network.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import sqlite3
@@ -87,14 +88,50 @@ def linear_id(remote_id: str) -> str:
     return str(uuid.UUID(bytes=uuid.UUID(remote_id).bytes, version=4))
 
 
-def _project(field: str, text: Any) -> str:
-    """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps)."""
+SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
+
+
+def _project(field: str, text: Any, real_text: bool = False) -> str:
+    """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
+    board's ``real_text`` approval): any text within the same caps passes unless ``agent.redact.redact_for_egress``
+    (the runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
+    if real_text:
+        value = "" if value is None and field == "body" else value
+        if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
+            raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
+        from agent.redact import redact_for_egress
+        if redact_for_egress(value) != value:
+            raise TransportRefused(f"egress:{SECRET_PATTERN}:{field}")
+        return value
     try:
         return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
     except eg._Deny as deny:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
+
+
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False) -> str:
+    """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
+    ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
+    :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
+    try:
+        if rev.payload.get("deleted") and rev.kind != "link":
+            raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
+        st = rev.payload.get("state") or {}
+        if rev.kind == "card":
+            if texts:
+                _project("title", st.get("title"), real_text)
+                _project("body", st.get("body"), real_text)
+            if st.get("status") not in eg.STATUSES:
+                raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+        elif rev.kind == "comment":
+            _project("comment", st.get("body"), real_text)
+        elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
+            raise TransportRefused("egress:link_kind_unapproved")
+    except TransportRefused as exc:
+        return f"{rev.kind} {rev.key}: {exc.code}"
+    return ""
 
 
 def _prefix(body: Optional[str]) -> str:
@@ -111,10 +148,12 @@ class Unbound:
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
-    def bind(self, conn: sqlite3.Connection) -> "LinearTransport":
+    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent)."""
         e = self.enrollment
-        return LinearTransport(conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"],
-                               post=self.post)
+        return (DryRunTransport if dry_run else LinearTransport)(
+            conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
+            real_text=bool(e.get("real_text")))
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -219,11 +258,13 @@ def comment_hash(text: Optional[str]) -> str:
 
 class LinearTransport:
     def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
-                 workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep) -> None:
+                 workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
+                 real_text: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
+        self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -330,6 +371,8 @@ class LinearTransport:
         issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
         if issue is not None:
             return issue
+        if not lo.included(self.conn, card):   # P2: an excluded card never gets an issue, not even implicitly
+            raise TransportRefused(f"card_excluded:{card}")
         state = cap._state(self.conn, "card", card)
         if state is None:
             raise TransportRefused(f"card_missing:{card}")
@@ -345,23 +388,7 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = ""
-        try:
-            if rev.payload.get("deleted") and rev.kind != "link":
-                raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
-            st = rev.payload.get("state") or {}
-            if rev.kind == "card":
-                if texts:
-                    _project("title", st.get("title"))
-                    _project("body", st.get("body"))
-                if st.get("status") not in eg.STATUSES:
-                    raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
-            elif rev.kind == "comment":
-                _project("comment", st.get("body"))
-            elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
-                raise TransportRefused("egress:link_kind_unapproved")
-        except TransportRefused as exc:
-            self.last_refusal = f"{rev.kind} {rev.key}: {exc.code}"
+        self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text)
         return self.last_refusal
 
     def send(self, rev: lo.Revision) -> None:
@@ -379,7 +406,7 @@ class LinearTransport:
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        title, body = _project("title", st["title"]), _project("body", st["body"])
+        title, body = _project("title", st["title"], self.real_text), _project("body", st["body"], self.real_text)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         self.setup()
@@ -412,7 +439,7 @@ class LinearTransport:
 
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        body = _project("comment", st["body"])
+        body = _project("comment", st["body"], self.real_text)
         issue = self._card_issue(st["task_id"])
         # "already exists" = an earlier create landed; comments are append-only, never edited from here
         self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
@@ -425,6 +452,8 @@ class LinearTransport:
         child = rev.key.partition(">")[2]
         if not rev.payload.get("deleted") and (rev.payload.get("state") or {}).get("kind") not in eg.LINK_KINDS:
             raise TransportRefused("egress:link_kind_unapproved")
+        if not lo.included(self.conn, child):   # P2: a link is sent only into an included child's issue
+            raise TransportRefused(f"card_excluded:{child}")
         issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
@@ -495,11 +524,10 @@ class LinearTransport:
             "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
             "body": self._body(issue, card, local.get("body"))}}
 
-    @staticmethod
-    def _local_hash(local: dict) -> Optional[str]:
+    def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
         try:
-            return comment_hash(_project("comment", local.get("body")))
+            return comment_hash(_project("comment", local.get("body"), self.real_text))
         except TransportRefused:
             return None
 
@@ -581,3 +609,92 @@ class LinearTransport:
                 raise LinearError("Comments: read failed")
             nodes += conn_["nodes"]
         return nodes
+
+
+MUTATIONS = ("IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate")
+
+
+class DryRunTransport(LinearTransport):
+    """P3, ``linear-sync --dry-run``: the real transport, run by the real flush, with every mutation recorded in
+    place of being sent. Reads go to Linear. A read of an issue or comment this run would have written answers from
+    the record, so read-backs confirm exactly as after a real send, and every decision (egress refusals, the implicit
+    issue of a comment or link, conflicts, holds) is the real run's by construction. ``recorded``: the mutating
+    requests a real run would make, in order; ``counts``: cards, comments and links it would deliver."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.recorded: list = []
+        self.counts = {"card": 0, "comment": 0, "link": 0}
+        self._issues: dict = {}     # issue id -> the issue node as it would read after the recorded writes
+        self._comments: dict = {}   # comment id -> {"id", "body", "issue"}
+        super().__init__(*args, **kwargs)
+
+    def _send_card(self, rev: lo.Revision) -> None:
+        super()._send_card(rev)
+        self.counts["card"] += 1
+
+    def _send_comment(self, rev: lo.Revision) -> None:
+        super()._send_comment(rev)
+        self.counts["comment"] += 1
+
+    def _send_link(self, rev: lo.Revision) -> None:
+        super()._send_link(rev)
+        self.counts["link"] += 1
+
+    def _call(self, op: str, variables: dict) -> tuple[dict, str]:
+        if op in MUTATIONS:
+            lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))   # refused as for real
+            self.recorded.append(op)
+            return getattr(self, f"_dry_{op}")(variables)
+        if op == "Issue" and variables["id"] in self._issues:
+            return {"issue": copy.deepcopy(self._issues[variables["id"]])}, ""
+        if op == "Comment" and variables["id"] in self._comments:
+            c = self._comments[variables["id"]]
+            issue = self._dry_issue(c["issue"])
+            return {"comment": {"id": c["id"], "body": c["body"], "issue": copy.deepcopy(issue)}}, ""
+        return super()._call(op, variables)
+
+    def _dry_issue(self, iid: str) -> Optional[dict]:
+        if iid not in self._issues:
+            issue = super()._call("Issue", {"id": iid})[0].get("issue")
+            if issue is None:
+                return None
+            self._issues[iid] = copy.deepcopy(issue)
+        return self._issues[iid]
+
+    def _state_name(self, state_id: Any) -> Optional[str]:
+        return next((name for name, sid in self._states.items() if sid == state_id), None)
+
+    def _dry_IssueCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if self._dry_issue(inp["id"]) is not None:
+            return {"issueCreate": None}, "conflict on insert of Issue"
+        self._issues[inp["id"]] = {
+            "id": inp["id"], "title": inp["title"], "description": inp["description"], "priority": inp["priority"],
+            "state": {"name": self._state_name(inp["stateId"])}, "team": {"id": inp["teamId"]},
+            "creator": {"id": self.me}, "updatedAt": "", "attachments": {"nodes": []}}
+        return {"issueCreate": {"success": True}}, ""
+
+    def _dry_IssueUpdate(self, v: dict) -> tuple[dict, str]:
+        issue = self._dry_issue(v["id"])
+        if issue is None:
+            return {"issueUpdate": None}, "Entity not found: Issue"
+        for k, x in v["input"].items():
+            issue.update({"state": {"name": self._state_name(x)}} if k == "stateId" else {k: x})
+        return {"issueUpdate": {"success": True}}, ""
+
+    def _dry_CommentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if inp["id"] in self._comments or super()._call("Comment", {"id": inp["id"]})[0].get("comment"):
+            return {"commentCreate": None}, "Entity already exists"
+        self._comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"]}
+        return {"commentCreate": {"success": True}}, ""
+
+    def _dry_AttachmentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        issue = self._dry_issue(inp["issueId"])
+        if issue is None:
+            return {"attachmentCreate": None}, "Entity not found: Issue"
+        nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
+        nodes.append({"id": f"dry-run:{inp['url']}", "url": inp["url"], "metadata": copy.deepcopy(inp["metadata"])})
+        issue["attachments"] = {"nodes": nodes}
+        return {"attachmentCreate": {"success": True}}, ""

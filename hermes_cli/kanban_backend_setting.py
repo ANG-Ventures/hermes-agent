@@ -24,6 +24,7 @@ A verb path imports this module only after its own config pre-check saw a board 
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -119,13 +120,25 @@ def _board_owner_kanban_section() -> dict:
     return section if isinstance(section, dict) else {}
 
 
+_APPROVED_REF = re.compile(r"[0-9]{17,20}")
+
+
+def real_text_approved(entry: Any) -> bool:
+    """True when ``entry`` (one ``kanban.linear.boards.<slug>`` mapping) carries the owner's approval for real card
+    text, exactly ``real_text: {approved_ref: "<17-20 digit id>"}`` (the owner's message id). Absent or malformed:
+    False, and the board stays on synthetic text only."""
+    rt = entry.get("real_text") if isinstance(entry, dict) else None
+    return (isinstance(rt, dict) and set(rt) == {"approved_ref"} and isinstance(rt["approved_ref"], str)
+            and _APPROVED_REF.fullmatch(rt["approved_ref"]) is not None)
+
+
 def _linear_entry(section: dict, board: str) -> Optional[dict]:
     linear = section.get("linear")
     boards = linear.get("boards") if isinstance(linear, dict) else None
     entry = boards.get(board) if isinstance(boards, dict) else None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
-    return {k: entry[k] for k in LINEAR_KEYS}
+    return {k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
 
 
 def linear_enrollment(board: Optional[str]) -> Optional[dict]:
