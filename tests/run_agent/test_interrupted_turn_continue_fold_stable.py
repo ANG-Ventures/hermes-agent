@@ -114,3 +114,46 @@ def test_interrupted_turn_plus_continue_sends_one_byte_form_live_and_after_resto
     assert MEMORY in live["content"]
     assert restored["content"] == live["content"]
     assert _message_violations(sent_n[-1], sent_n1[0]) == []
+
+
+def test_plain_text_pair_keeps_the_route_note_after_restore(tmp_path):
+    """Timestamps off, no injected context: neither row needs a sidecar, so the restore fold takes
+    the plain-text path. The note written on the head row must still lead the folded message
+    (Prism 635b8b79d54d on #1120)."""
+    ts_off = {"gateway": {"message_timestamps": {"enabled": False}}}
+    db_path = tmp_path / "state.db"
+    session_id = "interrupted-continue-fold-plain"
+    now = time.time()
+    db = SessionDB(db_path=db_path)
+    db.create_session(session_id, source="test")
+    db.append_message(session_id, "user", "hello", timestamp=now - 300)
+    db.append_message(session_id, "assistant", "hi", timestamp=now - 290)
+    db.append_message(session_id, "user", "Check the living room", timestamp=now - 12)
+    db.close()
+
+    def _replay():
+        db = SessionDB(db_path=db_path)
+        try:
+            rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        finally:
+            db.close()
+        return _build_gateway_agent_history(rows, inject_timestamps=False)[0]
+
+    from agent.route_identity import Known, RouteIdentity
+    with patch.object(gateway_run, "_load_gateway_config", return_value=ts_off):
+        agent = _make_agent()
+        _attach_real_session_db(agent, db_path, session_id)
+        old = RouteIdentity("claude-opus-5-5", None)
+        agent.model = "claude-fable-5-2"
+        agent._route_known = Known(old, old)
+        sent_n = _run_turn(agent, "Continue", _replay(), persist_user_message="Continue")
+
+        rebuilt = _make_agent()
+        _attach_real_session_db(rebuilt, db_path, session_id)
+        sent_n1 = _run_turn(rebuilt, "next", _replay(), persist_user_message="next")
+
+    live = [m for m in sent_n[-1]["messages"] if m.get("role") == "user"][-1]
+    restored = [m for m in sent_n1[0]["messages"] if m.get("role") == "user"][-2]
+    assert live["content"].startswith("[Route note:")
+    assert restored["content"] == live["content"]
+    assert _message_violations(sent_n[-1], sent_n1[0]) == []

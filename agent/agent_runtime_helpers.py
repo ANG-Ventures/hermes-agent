@@ -665,11 +665,16 @@ def _merge_consecutive_users(messages: List[Dict]) -> Tuple[List[Dict], int]:
                 prev[MERGED_TURN_PREFIX] = prev_content
             # Merged content invalidates the api_content sidecar; drop it so replay cannot use stale bytes.
             drop_stale_api_content(prev)
-            # When BOTH parts carry their sent bytes, the merged row's wire form is those bytes joined
-            # the same way: rebuilding it from clean text drops the absorbed turn's timestamp prefix
-            # on replay (class B, t_91b6a4c4).
-            if isinstance(prev_wire, str) and prev_wire and isinstance(new_wire, str) and new_wire:
-                prev["api_content"] = prev_wire + "\n\n" + new_wire
+            # When EITHER part carries its sent bytes, the merged row's wire form is each part's sent
+            # bytes joined the same way (a part with no sidecar sent its content): rebuilding it from
+            # clean text drops the absorbed turn's timestamp prefix (class B, t_91b6a4c4), or a route
+            # note recorded on the head row when the absorbed row has no sidecar (t_ae6fca17).
+            prev_has = isinstance(prev_wire, str) and bool(prev_wire)
+            new_has = isinstance(new_wire, str) and bool(new_wire)
+            if prev_has or new_has:
+                head = prev_wire if prev_has else prev_content
+                tail = new_wire if new_has else new_content
+                prev["api_content"] = (head + "\n\n" + tail) if head and tail else (head or tail)
                 # Mark the merge even for an empty prefix (resume row, content=''): replay keys on presence.
                 prev.setdefault(MERGED_TURN_PREFIX, prev_content)
             # A display-marker row (e.g. a model-switch marker persisted as role=user on
