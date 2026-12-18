@@ -50,7 +50,9 @@ def _run_status():
         gw._gateway_command_inner(
             SimpleNamespace(gateway_command="status", deep=False, full=False, system=False)
         )
-    return buf.getvalue().splitlines()[0]
+    lines = buf.getvalue().splitlines()
+    assert lines[0] == "Profile: beta"
+    return lines[1]
 
 def test_served_named_profile_reports_running(monkeypatch, tmp_path):
     from hermes_cli.profiles import list_profiles
