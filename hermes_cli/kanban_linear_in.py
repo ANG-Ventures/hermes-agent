@@ -209,6 +209,15 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
              if v is not None and it.updated_at > _watermark(conn, iid, k)}
     if not given:
         return
+    from hermes_cli import kanban_linear_out as lo
+    if "body" in given and lo.origin_record(conn, task.id, given["body"], task.body):
+        # H1: a Linear description led by ``origin:`` is an unsupported record: never imported, the card is held
+        with kb.write_txn(conn):
+            if _pending(conn, task.id):
+                raise _Pending()
+            lo.hold_origin_line(conn, task.id)
+        report.rejected.append((task.id, lo.ORIGIN_LINE))
+        return
     changes = {k: v for k, v in given.items() if getattr(task, k) != v}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):

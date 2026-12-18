@@ -1,5 +1,6 @@
-"""Linear backend H1 (t_591fb8a9): the local ``origin:`` header is out of every guarded-body comparison, and a line a
-person writes in Linear that begins ``origin:`` is text everywhere. Property 4 (folded in from t_60dc492e): whether a
+"""Linear backend H1 (t_591fb8a9): the local ``origin:`` header is out of every guarded-body comparison, and (Apollo's
+cut, 2026-12-18) a Linear description whose first non-empty line begins ``origin:`` is an unsupported record: never
+imported, never applied by a release, the card held ``origin_line_in_linear``. Property 4 (folded in from t_60dc492e): whether a
 local title or description differs from the confirmed one is decided on the exact text.
 
 Measured on sandbox team KAN 2026-12-18 (md_card2.out): a kernel-created card carries an ``origin:`` first line;
@@ -12,6 +13,7 @@ All on W7's Markdown-rewriting fake (the real transport over recorded GraphQL; n
 from __future__ import annotations
 
 import contextlib
+import json
 import sys
 
 import pytest
@@ -128,7 +130,30 @@ def test_a_restamped_header_alone_is_not_judged_by_egress(tmp_path, monkeypatch,
     assert judged and not any(judged), judged
 
 
-# --- property 2: a person's ``origin:`` line is text -------------------------------------------------------------
+# --- property 2, by Apollo's cut: a Linear description led by ``origin:`` is an unsupported record -----------------
+
+def _reason(card: str):
+    with contextlib.closing(kb.connect()) as conn:
+        row = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (card,)).fetchone()
+    return row and row[0]
+
+
+def _no_header_bytes(fake, header: str) -> None:
+    """Stop line: no request ever carried the local header's line."""
+    line = header.strip()
+    assert line and not any(line in json.dumps(v) for _, v in fake.requests), line
+
+
+def _release(card: str, stands: str) -> dict:
+    lt._MEMO.clear()
+    return cli("linear-release", card, "--stands", stands)
+
+
+def _refused_person(card: str) -> None:
+    step = _release(card, "person")
+    assert step["exit"] == 2 and lo.REFUSE_ORIGIN_LINE in step["stderr"], step
+    assert _state(card)[0] == lo.CONFLICT and _reason(card) == lo.ORIGIN_LINE
+
 
 def test_prism_6cbc5ec329a2_a_person_origin_line_over_an_unstamped_body_holds(
         tmp_path, monkeypatch, all_assignees_spawnable):
@@ -137,11 +162,9 @@ def test_prism_6cbc5ec329a2_a_person_origin_line_over_an_unstamped_body_holds(
     fake.person_edit(iid, description=person)
     mark = _edit(fake, card, "Local replacement")
     rc, sent = _sync(fake, mark)
-    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert (rc, sent, _state(card)[0], _reason(card)) == (3, [], lo.CONFLICT, lo.ORIGIN_LINE)
     assert fake.issues[iid]["description"] == linear_markdown(person)          # never overwritten
-    with contextlib.closing(kb.connect()) as conn:
-        (reason,) = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (card,)).fetchone()
-    assert reason.startswith("person_edit") and "body" in reason, reason
+    assert _body(card) == "Local replacement"
 
 
 def test_a_person_origin_line_over_a_stamped_body_holds(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -151,56 +174,90 @@ def test_a_person_origin_line_over_a_stamped_body_holds(tmp_path, monkeypatch, a
     fake.person_edit(iid, description=person)
     mark = _edit(fake, card, header + BODY + "\nAn agent line.")
     rc, sent = _sync(fake, mark)
-    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert (rc, sent, _state(card)[0], _reason(card)) == (3, [], lo.CONFLICT, lo.ORIGIN_LINE)
     assert fake.issues[iid]["description"] == linear_markdown(person)
+    _no_header_bytes(fake, header)
 
 
-def test_prism_0388b5574a29_release_person_keeps_the_persons_origin_line_in_linear(
+def test_prism_0388b5574a29_release_person_over_an_origin_line_is_refused_agent_sends_the_local_text(
         tmp_path, monkeypatch, all_assignees_spawnable):
     fake, card, iid = _unstamped(tmp_path, monkeypatch, BODY)
     person = "origin: vendor notes\n\nPlan A"
     fake.person_edit(iid, description=person)
     mark = _edit(fake, card, "Plan B")
-    assert _sync(fake, mark)[0] == 3 and _state(card)[0] == lo.CONFLICT
+    assert _sync(fake, mark)[0] == 3 and _reason(card) == lo.ORIGIN_LINE
     n = len(fake.requests)
-    lt._MEMO.clear()
-    step = cli("linear-release", card, "--stands", "person")
-    assert step["exit"] == 0, step
+    _refused_person(card)
     assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n), fake.requests[n:]
-    assert fake.issues[iid]["description"] == linear_markdown(person)          # the person's full text stands
-    assert _body(card) == linear_markdown(person) and _state(card)[0] == lo.CONFIRMED
-    assert _sync(fake)[:2] == (0, []) and fake.issues[iid]["description"] == linear_markdown(person)
-    # an agent edit after it keeps the person's first line: it is sent whole, never stripped
-    mark = _edit(fake, card, "origin: vendor notes\n\nPlan C")
-    rc, sent = _sync(fake, mark)
-    assert (rc, sent, _state(card)[0]) == (0, ["origin: vendor notes\n\nPlan C"], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown(person) and _body(card) == "Plan B"
+    n = len(fake.requests)
+    assert _release(card, "agent")["exit"] == 0                                   # explicit: the agent's text stands
+    rc, sent = _sync(fake, n)
+    assert (rc, sent, _state(card)[0]) == (0, ["Plan B"], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown("Plan B")
 
 
 @pytest.mark.parametrize("stamped", [False, True])
-def test_an_imported_origin_line_is_text_for_every_later_send_and_hold(tmp_path, monkeypatch,
-                                                                        all_assignees_spawnable, stamped):
+def test_an_origin_led_linear_text_is_never_imported_and_holds(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                               stamped):
     fake, card, iid = (_synced if stamped else _unstamped)(tmp_path, monkeypatch, *(() if stamped else (BODY,)))
     header = _header(card) if stamped else ""
     person = "origin: vendor notes\n\nPlan A"
     fake.person_edit(iid, description=person)
-    assert _sync(fake)[0] == 0                                                 # imported: no local edit pending
-    assert _body(card) == header + linear_markdown(person) and _state(card)[0] == lo.CONFIRMED
-    n = len(fake.requests)
-    assert _sync(fake)[:2] == (0, []) and not _writes(fake, n)                 # nothing to send back
+    assert _sync(fake)[0] == 3                                                  # not imported: held
+    assert _body(card) == header + BODY and _reason(card) == lo.ORIGIN_LINE
     with contextlib.closing(kb.connect()) as conn:
-        kb.archive_task(conn, card)                                            # a status-only send
+        kb.archive_task(conn, card)                                            # a status-only change
+    rc, sent = _sync(fake)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)                 # nothing sent over it
+    assert fake.issues[iid]["description"] == linear_markdown(person)
+    _refused_person(card)
+    if stamped:
+        _no_header_bytes(fake, header)
+
+
+def test_prism_e72a4694ad08_a_linear_text_led_by_the_stamp_line_holds_and_never_sends_the_stamp(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    person = header.strip() + "\nedited"
+    fake.person_edit(iid, description=person)
+    assert _sync(fake)[0] == 3 and _reason(card) == lo.ORIGIN_LINE              # not imported
+    assert _body(card) == header + BODY
+    n = len(fake.requests)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.archive_task(conn, card)                                            # a status-only change
+    rc, sent = _sync(fake)
+    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
+    assert not {"IssueUpdate", "IssueCreate"} & _writes(fake, n)
+    assert fake.issues[iid]["description"] == linear_markdown(person)
+    _refused_person(card)
+
+
+def test_prism_ad147e0596ec_release_agent_over_an_origin_line_sends_the_local_text_whole(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _unstamped(tmp_path, monkeypatch, "Original")
+    fake.person_edit(iid, description="origin: notes\n\nOriginal")
+    assert _sync(fake)[0] == 3 and _body(card) == "Original"                     # not imported
+    fake.person_edit(iid, description="Other")
+    mark = _edit(fake, card, "Draft")
+    assert _sync(fake, mark)[0] == 3 and _state(card)[0] == lo.CONFLICT
+    n = len(fake.requests)
+    assert _release(card, "agent")["exit"] == 0
+    rc, sent = _sync(fake, n)
+    assert (rc, sent, _state(card)[0]) == (0, ["Draft"], lo.CONFIRMED)
+    assert fake.issues[iid]["description"] == linear_markdown("Draft")
+
+
+def test_a_status_only_sync_on_a_stamped_card_sends_no_header_bytes(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake, card, iid = _synced(tmp_path, monkeypatch)
+    header = _header(card)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.archive_task(conn, card)
     rc, sent = _sync(fake)
     assert (rc, sent, _state(card)[0]) == (0, [], lo.CONFIRMED)
-    mark = _edit(fake, card, header + "origin: vendor notes\n\nPlan B")                     # an agent edit below the line
-    rc, sent = _sync(fake, mark)
-    assert (rc, sent, _state(card)[0]) == (0, ["origin: vendor notes\n\nPlan B"], lo.CONFIRMED)
-    assert fake.issues[iid]["description"] == linear_markdown("origin: vendor notes\n\nPlan B")
-    # a pending local edit over a person's new text that leads with an origin line holds
-    fake.person_edit(iid, description="origin: vendor notes\n\nPlan Z")
-    mark = _edit(fake, card, header + "origin: vendor notes\n\nPlan Y")
-    rc, sent = _sync(fake, mark)
-    assert (rc, sent, _state(card)[0]) == (3, [], lo.CONFLICT)
-    assert fake.issues[iid]["description"] == linear_markdown("origin: vendor notes\n\nPlan Z")
+    assert fake.issues[iid]["description"] == linear_markdown(BODY)
+    _no_header_bytes(fake, header)
 
 
 # --- property 3: release on a stamped card needs no body send ----------------------------------------------------

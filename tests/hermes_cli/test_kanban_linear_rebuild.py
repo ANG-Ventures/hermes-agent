@@ -207,8 +207,8 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
     from hermes_cli.kanban_linear_out import OUT_TABLES
     # the OUT tables go with their enrollment, except the remote id map (t_87c7b92b: a card keeps its Linear issue)
     # and the text baseline (t_59f7239f Prism 8c70cabd6708: a re-enrol compares against the pair both sides held)
-    # and (t_5b769463, W7) the stored form Linear returned for that baseline, and (t_591fb8a9, H1) its lead line
-    kept = ("kanban_linear_out_sent", "kanban_linear_out_text", "kanban_linear_out_stored", "kanban_linear_out_header")
+    # and (t_5b769463, W7) the stored form Linear returned for that baseline
+    kept = ("kanban_linear_out_sent", "kanban_linear_out_text", "kanban_linear_out_stored")
     out = [t for t in OUT_TABLES if t in before and t not in kept]
     assert out and len(archived) == 3 + len(out)
     for table, new in zip(("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained", *out), archived):
