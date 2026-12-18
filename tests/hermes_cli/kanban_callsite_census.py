@@ -175,6 +175,8 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 # linear-sync P2 (t_a5c7df35): the enrolment's active-card disposition, refreshed in one write txn and printed
 _cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "refresh_excluded")
 _cls("admin", _KB, "write_txn")
+# linear-sync --dry-run: the scratch copy's own capture enrollment (the live file passed linear_settings first)
+_cls("admin", "hermes_cli.kanban_db_capture.", "enrollment")
 
 
 def classify(callee: str) -> str:

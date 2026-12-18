@@ -91,25 +91,11 @@ def _has_excluded(conn: sqlite3.Connection) -> bool:
                         "AND name = 'kanban_linear_out_excluded'").fetchone() is not None
 
 
-def excluded_cards(conn: sqlite3.Connection, card: Optional[str] = None) -> set:
-    """P2: the cards this enrollment does not sync (all of them, or ``card`` if it is one). Read only. Such a card
-    is never pending, never sent, never blocks a claim; its local verbs work as on any board."""
-    if not _has_excluded(conn):
-        return set()
-    sql, args = (_EXCLUDED + " AND x.card = ?", (card,)) if card is not None else (_EXCLUDED, ())
-    return {str(r[0]) for r in conn.execute(sql, args)}
-
-
-def unsent_tombstone(conn: sqlite3.Connection, kind: str, key: str) -> bool:
-    """A link revision whose child (the issue a link lives in) is excluded and was never issued. An excluded endpoint
-    of a captured link means the link is gone (a live link to an included card takes the card back in), and a link
-    to a card with no issue never reached Linear: there is nothing to delete, and sending the tombstone would create
-    the excluded card's issue. Acknowledged locally instead."""
-    if kind != "link":
-        return False
-    child = key.partition(">")[2]
-    return bool(excluded_cards(conn, child)) and conn.execute(
-        "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (child,)).fetchone() is None
+def included(conn: sqlite3.Connection, card: str) -> bool:
+    """P2, THE inclusion predicate: is ``card`` synced on this enrollment. Outbound flush, the link send, the
+    transport's implicit issue create, inbound's pending check and the disposition count all ask here. An excluded
+    card is never pending, never sent, never blocks a claim; its local verbs work as on any board. Read only."""
+    return not (_has_excluded(conn) and conn.execute(_EXCLUDED + " AND x.card = ?", (card,)).fetchone())
 
 
 def refresh_excluded(conn: sqlite3.Connection) -> None:
@@ -129,13 +115,12 @@ def _exclude_inactive(conn: sqlite3.Connection) -> None:
 
 
 def disposition(conn: sqlite3.Connection) -> tuple[int, dict]:
-    """``(included, {status: excluded count})`` of the board's cards. Read only."""
-    excluded = excluded_cards(conn)
+    """``(included, {status: excluded count})`` of the board's cards, by :func:`included`. Read only."""
     by_status: dict = {}
     total = 0
-    for card, status in conn.execute("SELECT id, status FROM tasks"):
+    for card, status in conn.execute("SELECT id, status FROM tasks").fetchall():
         total += 1
-        if card in excluded:
+        if not included(conn, card):
             by_status[status] = by_status.get(status, 0) + 1
     return total - sum(by_status.values()), dict(sorted(by_status.items()))
 
@@ -303,8 +288,8 @@ _CARD_KEYS = (
 
 def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int]]:
     """``(kind, key, generation)`` of every captured revision of ``card`` Linear has not confirmed; none for a card
-    the enrollment excludes (:func:`excluded_cards`)."""
-    if excluded_cards(conn, card):
+    the enrollment excludes (:func:`included`)."""
+    if not included(conn, card):
         return []
     return [(str(k), str(key), int(g)) for k, key, g in conn.execute(_CARD_KEYS, {"id": card}).fetchall()]
 
@@ -535,7 +520,11 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             snap = _snapshot(conn, enr, kind, key)
             if snap is None:
                 continue
-            if unsent_tombstone(conn, kind, key):   # P2: never create an excluded card's issue for a deleted link
+            if kind == "link" and (not included(conn, dest) or (snap[1].get("deleted") and conn.execute(
+                    "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)).fetchone() is None)):
+                # P2: a link lives in its child's issue, and an excluded child gets none (it is excluded only when no
+                # live link joins it to an included card, so this is a tombstone); and a tombstone for a link never
+                # sent has nothing in Linear to remove. Both are acknowledged here, with no request.
                 _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
                 continue
             rid = _remote_id(conn, enr.enrollment_id, kind, key)
@@ -555,58 +544,6 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             return Outcome(PENDING, skipped, sent, done)
         # A write committed after a snapshot leaves a newer generation: still pending.
         return Outcome(PENDING if unconfirmed(conn, card) else CONFIRMED, "", sent, done)
-
-
-def plan(conn: sqlite3.Connection, refusal: Any) -> tuple[dict, list]:
-    """P3, ``linear-sync --dry-run``: what the flush loop of a real run would deliver, decided locally with no
-    request. ``refusal``: an object with the transport's ``refusal(rev, texts=)`` (no I/O). Returns ``({"card": n,
-    "comment": n, "link": n}, ["<card>: <kind> <key>: <code naming the field>", ...])``. Same order and rules as
-    :func:`flush` (a refused card revision stops that card; a refused comment or link is skipped); held cards send
-    nothing. Run it on a COPY of the board:
-    a fresh board must be enrolled to be planned, and the copy is where that happens."""
-    from hermes_cli.kanban_linear_rebuild import unconfirmed as dirty
-    enr = cap.enrollment(conn)
-    counts = {"card": 0, "comment": 0, "link": 0}
-    refused: list = []
-    seen: set = set()
-    stopped: set = set()   # cards whose own revision is refused: a link into one cannot reach its issue either
-    links: list = []
-    with _txn(conn):
-        refresh_excluded(conn)
-    cards = {c for touched in dirty(conn).values() for c in touched}
-    cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
-    for card in sorted(cards):
-        held = conflict_hold(conn, card)
-        if held:   # a real run holds this card (exit 3) and sends nothing for it
-            refused.append(f"{card}: held: {held}")
-            continue
-        if not sendable(conn, card):
-            continue
-        for kind, key, _ in unconfirmed(conn, card):
-            if (kind, key) in seen:
-                continue
-            seen.add((kind, key))
-            snap = _snapshot(conn, enr, kind, key)
-            if snap is None or unsent_tombstone(conn, kind, key):   # acknowledged locally by a real run: no send
-                continue
-            why = _refusal(conn, refusal, Revision(kind, key, snap[0], "", snap[1]))
-            if why:
-                refused.append(f"{card}: {why}")
-                if kind == "card":
-                    stopped.add(card)
-                    break
-                continue
-            if kind == "link":
-                links.append((card, key))
-            else:
-                counts[kind] += 1
-    for card, key in links:
-        child = key.partition(">")[2]   # a link is written to its child's issue only; the parent needs none
-        if child in stopped:
-            refused.append(f"{card}: link {key}: card_refused:{child}")
-        else:
-            counts["link"] += 1
-    return counts, refused
 
 
 def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *, stands: str) -> dict:

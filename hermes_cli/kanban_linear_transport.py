@@ -25,6 +25,7 @@ replay recorded GraphQL replies and never touch the network.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import json
 import sqlite3
@@ -147,10 +148,12 @@ class Unbound:
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
-    def bind(self, conn: sqlite3.Connection) -> "LinearTransport":
+    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent)."""
         e = self.enrollment
-        return LinearTransport(conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"],
-                               post=self.post, real_text=bool(e.get("real_text")))
+        return (DryRunTransport if dry_run else LinearTransport)(
+            conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
+            real_text=bool(e.get("real_text")))
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -368,6 +371,8 @@ class LinearTransport:
         issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
         if issue is not None:
             return issue
+        if not lo.included(self.conn, card):   # P2: an excluded card never gets an issue, not even implicitly
+            raise TransportRefused(f"card_excluded:{card}")
         state = cap._state(self.conn, "card", card)
         if state is None:
             raise TransportRefused(f"card_missing:{card}")
@@ -447,6 +452,8 @@ class LinearTransport:
         child = rev.key.partition(">")[2]
         if not rev.payload.get("deleted") and (rev.payload.get("state") or {}).get("kind") not in eg.LINK_KINDS:
             raise TransportRefused("egress:link_kind_unapproved")
+        if not lo.included(self.conn, child):   # P2: a link is sent only into an included child's issue
+            raise TransportRefused(f"card_excluded:{child}")
         issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
@@ -602,3 +609,92 @@ class LinearTransport:
                 raise LinearError("Comments: read failed")
             nodes += conn_["nodes"]
         return nodes
+
+
+MUTATIONS = ("IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate")
+
+
+class DryRunTransport(LinearTransport):
+    """P3, ``linear-sync --dry-run``: the real transport, run by the real flush, with every mutation recorded in
+    place of being sent. Reads go to Linear. A read of an issue or comment this run would have written answers from
+    the record, so read-backs confirm exactly as after a real send, and every decision (egress refusals, the implicit
+    issue of a comment or link, conflicts, holds) is the real run's by construction. ``recorded``: the mutating
+    requests a real run would make, in order; ``counts``: cards, comments and links it would deliver."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self.recorded: list = []
+        self.counts = {"card": 0, "comment": 0, "link": 0}
+        self._issues: dict = {}     # issue id -> the issue node as it would read after the recorded writes
+        self._comments: dict = {}   # comment id -> {"id", "body", "issue"}
+        super().__init__(*args, **kwargs)
+
+    def _send_card(self, rev: lo.Revision) -> None:
+        super()._send_card(rev)
+        self.counts["card"] += 1
+
+    def _send_comment(self, rev: lo.Revision) -> None:
+        super()._send_comment(rev)
+        self.counts["comment"] += 1
+
+    def _send_link(self, rev: lo.Revision) -> None:
+        super()._send_link(rev)
+        self.counts["link"] += 1
+
+    def _call(self, op: str, variables: dict) -> tuple[dict, str]:
+        if op in MUTATIONS:
+            lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))   # refused as for real
+            self.recorded.append(op)
+            return getattr(self, f"_dry_{op}")(variables)
+        if op == "Issue" and variables["id"] in self._issues:
+            return {"issue": copy.deepcopy(self._issues[variables["id"]])}, ""
+        if op == "Comment" and variables["id"] in self._comments:
+            c = self._comments[variables["id"]]
+            issue = self._dry_issue(c["issue"])
+            return {"comment": {"id": c["id"], "body": c["body"], "issue": copy.deepcopy(issue)}}, ""
+        return super()._call(op, variables)
+
+    def _dry_issue(self, iid: str) -> Optional[dict]:
+        if iid not in self._issues:
+            issue = super()._call("Issue", {"id": iid})[0].get("issue")
+            if issue is None:
+                return None
+            self._issues[iid] = copy.deepcopy(issue)
+        return self._issues[iid]
+
+    def _state_name(self, state_id: Any) -> Optional[str]:
+        return next((name for name, sid in self._states.items() if sid == state_id), None)
+
+    def _dry_IssueCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if self._dry_issue(inp["id"]) is not None:
+            return {"issueCreate": None}, "conflict on insert of Issue"
+        self._issues[inp["id"]] = {
+            "id": inp["id"], "title": inp["title"], "description": inp["description"], "priority": inp["priority"],
+            "state": {"name": self._state_name(inp["stateId"])}, "team": {"id": inp["teamId"]},
+            "creator": {"id": self.me}, "updatedAt": "", "attachments": {"nodes": []}}
+        return {"issueCreate": {"success": True}}, ""
+
+    def _dry_IssueUpdate(self, v: dict) -> tuple[dict, str]:
+        issue = self._dry_issue(v["id"])
+        if issue is None:
+            return {"issueUpdate": None}, "Entity not found: Issue"
+        for k, x in v["input"].items():
+            issue.update({"state": {"name": self._state_name(x)}} if k == "stateId" else {k: x})
+        return {"issueUpdate": {"success": True}}, ""
+
+    def _dry_CommentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        if inp["id"] in self._comments or super()._call("Comment", {"id": inp["id"]})[0].get("comment"):
+            return {"commentCreate": None}, "Entity already exists"
+        self._comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"]}
+        return {"commentCreate": {"success": True}}, ""
+
+    def _dry_AttachmentCreate(self, v: dict) -> tuple[dict, str]:
+        inp = v["input"]
+        issue = self._dry_issue(inp["issueId"])
+        if issue is None:
+            return {"attachmentCreate": None}, "Entity not found: Issue"
+        nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
+        nodes.append({"id": f"dry-run:{inp['url']}", "url": inp["url"], "metadata": copy.deepcopy(inp["metadata"])})
+        issue["attachments"] = {"nodes": nodes}
+        return {"attachmentCreate": {"success": True}}, ""
