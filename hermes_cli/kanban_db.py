@@ -11086,11 +11086,20 @@ def linear_backend_configured() -> bool:
     return bool(linear_backend_boards())
 
 
+def linear_board_file(conn: sqlite3.Connection) -> bool:
+    """Whether the opened FILE carries the Linear outbound tables (it was enrolled): one ``sqlite_master`` lookup, no
+    import of ``kanban_linear_out``. The same table names ``kanban_linear_out._owner_row`` reads. G1 (t_01ab9a51): a
+    process whose config names no linear board still takes the door on such a file."""
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name IN "
+                        "('kanban_linear_out_sent', 'kanban_linear_out_meta') LIMIT 1").fetchone() is not None
+
+
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Optional[Task]], **kw) -> Optional[Task]:
-    """Every claim path calls this with ``claim_task`` or ``claim_review_task``. With no linear board configured it is
-    ``claim`` itself; otherwise ``kanban_linear_out.gated_claim`` (the one claim door) decides and may raise
-    ``LinearOutRefused`` with the typed reason."""
-    if not linear_backend_configured():
+    """Every claim path calls this with ``claim_task`` or ``claim_review_task``. With no linear board configured and
+    a board file never enrolled it is ``claim`` itself; otherwise ``kanban_linear_out.gated_claim`` (the one claim
+    door) decides and may raise ``LinearOutRefused`` with the typed reason (``linear_needs_repair`` on an enrolled
+    file in a process whose config does not name it)."""
+    if not linear_backend_configured() and not linear_board_file(conn):
         return claim(conn, task_id, **kw)
     from hermes_cli.kanban_linear_out import gated_claim as door
     return door(conn, task_id, claim, **kw)
