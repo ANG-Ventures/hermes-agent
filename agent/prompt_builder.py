@@ -4,12 +4,14 @@ All functions are stateless; AIAgent._build_system_prompt() combines the pieces
 with memory and ephemeral prompts.
 """
 
+import contextlib
 import contextvars
 import json
 import logging
 import os
 import queue
 import sys
+import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -1428,10 +1430,21 @@ def _flush_skill_parse_disk(path: str) -> None:
         merged = _read_skill_parse_disk(path)  # what is there now, including other processes' writes
         merged.update(mine)
         keys = list(merged)[-_SKILL_PARSE_CACHE_MAX:]
-        atomic_json_write(Path(path), {
+        payload = json.dumps({
             "version": _SKILL_PARSE_DISK_VERSION, "parser": _skill_parser_fingerprint(),
             "entries": {k: [list(merged[k][0]), merged[k][1], merged[k][2]] for k in keys},
-        }, indent=None)
+        })
+        # A bare os.replace swaps the directory entry itself: a symlink at *path* is replaced, never written through
+        # (atomic_json_write follows it into its target, which could be any profile file).
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".skill_parse_cache.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
     except Exception as e:
         logger.debug("Could not write skill parse cache %s: %s", path, e)
 
@@ -1455,9 +1468,10 @@ def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
                 return hit[1], hit[2]
         disk_path = _SKILL_PARSE_DISK_TARGET.get()
         if disk_path is not None:
+            # Served from this profile's file only, never promoted into the process-wide cache: another profile
+            # that shares the skill dir must not get an entry it did not parse or read from its own file.
             hit = _skill_parse_disk_entries(disk_path).get(key)
             if hit is not None and hit[0] == sig:
-                _store_skill_parse(key, hit, None)
                 return hit[1], hit[2]
     except Exception as e:  # cache trouble never blocks the direct parse
         logger.debug("skill parse cache lookup failed for %s: %s", skill_file, e)

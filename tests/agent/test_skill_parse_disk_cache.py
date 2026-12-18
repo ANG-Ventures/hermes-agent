@@ -181,6 +181,45 @@ def test_concurrent_writers_leave_a_valid_file(home):
     assert out == expected and parses == 0
 
 
+def test_flush_replaces_a_symlinked_cache_path_not_its_target(home):
+    """Prism 839e74cec797: the write must not follow a symlink at the cache path into another file."""
+    h, _ = home
+    soul = h / "SOUL.md"
+    soul.write_text("identity text\n", encoding="utf-8")
+    (h / CACHE_NAME).symlink_to(soul)
+    _build(h)  # every external skill is a miss, so the flush writes
+    assert soul.read_text(encoding="utf-8") == "identity text\n"
+    assert not (h / CACHE_NAME).is_symlink()
+    assert len(json.loads((h / CACHE_NAME).read_text(encoding="utf-8"))["entries"]) >= 6
+
+
+def test_disk_hit_of_one_profile_is_not_served_to_another(tmp_path, monkeypatch):
+    """Prism 6c2d86eedace: an entry read from A's file must not reach B through the process-wide cache."""
+    shared = tmp_path / "shared"
+    shared_skill = _skill(shared, "ops/ext-0", "ext-0", "External skill 0")
+    a, b = tmp_path / "a", tmp_path / "b"
+    _profile(a, shared)
+    _profile(b, shared)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "unused-home"))
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _fresh_process_state()
+    try:
+        pb.build_skills_system_prompt(skills_dir_override=a / "skills")
+        data = json.loads((a / CACHE_NAME).read_text(encoding="utf-8"))
+        entry = data["entries"][str(shared_skill)]
+        entry[1] = {"name": "ext-0", "description": "From A's file"}
+        entry[2] = "From A's file"  # signature left matching the file
+        (a / CACHE_NAME).write_text(json.dumps(data), encoding="utf-8")
+        _fresh_process_state()
+        assert "From A's file" in pb.build_skills_system_prompt(skills_dir_override=a / "skills")
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+        out_b = pb.build_skills_system_prompt(skills_dir_override=b / "skills")
+        assert "External skill 0" in out_b and "From A's file" not in out_b
+    finally:
+        pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+        _fresh_process_state()
+
+
 def test_two_profiles_keep_separate_files(tmp_path, monkeypatch):
     shared = tmp_path / "shared"
     _skill(shared, "ops/ext-0", "ext-0", "External skill 0")
