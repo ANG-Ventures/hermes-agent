@@ -312,14 +312,15 @@ class LinearTransport:
 
     # --- one request -----------------------------------------------------------------------------------------
     def _memo(self, what: str, op: str, variables: dict) -> dict:
-        """The reply of a read that only depends on the token (Viewer, Team), once per process and token."""
+        """The reply of a read that only depends on the token (Viewer, Team), once per process and token. Only a
+        clean reply that carries its object is kept: an error or a null ``viewer`` / ``team`` is read again."""
         if self.token is None:
             self.token = self.token_source()
         key = (self.post, self.token, what)
         if key not in _MEMO:
-            data = self._call(op, variables)[0]
-            if self.token is not None:   # an auth failure dropped the token: nothing is kept for it
-                _MEMO[key] = data
+            data, err = self._call(op, variables)
+            if self.token is not None and not err and data.get(what.partition(":")[0]):
+                _MEMO[key] = data   # an auth failure dropped the token: nothing is kept for it
             return data
         return _MEMO[key]
 
@@ -412,8 +413,7 @@ class LinearTransport:
                 issues[linear_id(rev.remote_id)] = None
             elif rev.kind == "comment":
                 comments[linear_id(rev.remote_id)] = None
-                card = st.get("task_id") or self._comment_card(rev.key)
-                iid = self._card_iid(card) if card else None
+                iid = self._card_iid(st["task_id"]) if st.get("task_id") else None   # none: read on its own
                 if iid:
                     issues[iid] = None
             else:
@@ -436,10 +436,6 @@ class LinearTransport:
             if isinstance(node, dict) and node.get("id") in comments:
                 comments[node["id"]] = node
         self._pre = {"issue": issues, "comment": comments}
-
-    def _comment_card(self, key: str) -> Optional[str]:
-        row = self.conn.execute("SELECT task_id FROM task_comments WHERE id = ?", (key,)).fetchone()
-        return str(row[0]) if row else None
 
     def end_batch(self) -> None:
         """Reads go to Linear again."""

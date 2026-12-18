@@ -145,7 +145,10 @@ def test_a_link_is_sent_once_and_settles_both_its_cards(board):
     assert [op for op, _ in fake.requests[n:]].count("AttachmentCreate") == 1
 
 
-def test_a_held_parent_inside_a_batch_stops_its_gating_child(board):
+@pytest.mark.parametrize("child_first", [False, True])
+def test_a_held_parent_inside_a_batch_stops_its_gating_child(board, child_first):
+    """Prism b3102ccb0113: the child's update queued BEFORE its parent's pre-read finds the person edit is not sent
+    either: every queued revision is checked against the holds once more before the batch goes out."""
     fake = FakeLinear()
     tr = _transport(board, fake)
     p, c = _cards(board, 2)
@@ -155,9 +158,52 @@ def test_a_held_parent_inside_a_batch_stops_its_gating_child(board):
     kb.edit_task(board, p, body="synthetic record green")
     kb.edit_task(board, c, title="bravo card two")
     n = len(fake.requests)
-    out = lo.flush_cards(board, [p, c], tr)
+    out = lo.flush_cards(board, [c, p] if child_first else [p, c], tr)
     assert out[p].status == lo.CONFLICT and out[c] == lo.Outcome(lo.CONFLICT, lo.REFUSE_PARENT_CONFLICT, 0, 0), out
     assert not [op for op, _ in fake.requests[n:] if op in ("IssueUpdate", "AttachmentCreate")]
+
+
+@pytest.mark.parametrize("mode", ["abort", "atomic"])
+def test_a_rolled_back_update_of_another_card_is_retried_not_held(board, mode):
+    """Prism 2b260f6c82ee / 11467279b0c3 / 8beba5d1bb67: a reply that names only A's failed alias also left B's update
+    unapplied (atomic: nothing applied; abort: nothing after the failed alias). B reads back unchanged: that is an
+    unapplied write, retried in the same flush, never a readback_mismatch conflict."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a, b = _cards(board, 2)
+    assert {o.status for o in lo.flush_cards(board, [a, b], tr).values()} == {lo.CONFIRMED}
+    kb.add_comment(board, a, "lane-a", "synthetic comment one")
+    kb.edit_task(board, b, title="bravo card two")
+    fake.abort_after_error, fake.atomic = mode == "abort", mode == "atomic"
+    fake.fail_alias["CommentCreate"] = "internal error on this one"
+    out = lo.flush_cards(board, [a, b], tr)
+    assert out[b].status == lo.CONFIRMED and lo.conflict_hold(board, b) is None, out
+    assert fake.issues[_rid(board, "card", b)]["title"] == "bravo card two"
+    assert out[a].status == lo.PENDING and "CommentCreate not applied" in out[a].reason, out
+    assert lo.flush_cards(board, [a, b], tr)[a].status == lo.CONFIRMED
+
+
+class _Always(dict):
+    """``fail_alias`` whose entry fails every attempt (a persistent validation error), not only the next one."""
+
+    def pop(self, key, *default):
+        return self[key]
+
+
+def test_a_rejected_comment_is_not_resent_with_the_create_it_rolled_back(board):
+    """Prism a1d46460fda0: a new card's comment that Linear rejects every time rolls back the card's create in the
+    same atomic batch. The same-flush retry sends the create without that comment: the issue exists, only the
+    rejected comment stays pending."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    (card,) = _cards(board, 1, comments=1)
+    fake.atomic = True
+    fake.fail_alias = _Always(CommentCreate="validation error: synthetic")
+    out = lo.flush_cards(board, [card], tr)
+    assert _rid(board, "card", card) in fake.issues and not fake.comments, (out, fake.http)
+    assert out[card].status == lo.PENDING and "CommentCreate not applied" in out[card].reason, out
+    assert [op for op, _ in fake.requests].count("CommentCreate") == 1   # the retry did not carry it again
+    assert lo.card_state(board, card) == lo.PENDING
 
 
 def test_viewer_and_team_are_read_once_per_process_and_token(board):
@@ -171,6 +217,21 @@ def test_viewer_and_team_are_read_once_per_process_and_token(board):
         kb.edit_task(board, cards[0], title=title)
         assert lo.flush_cards(board, [cards[0]], again)[cards[0]].status == lo.CONFIRMED
     assert fake.http.count("Viewer") == 1 and fake.http.count("Team") == 1, fake.http
+
+
+def test_a_null_team_reply_is_not_kept(board):
+    """Prism a51cae126877: a reply with ``team: null`` is refused now and read from Linear again next time."""
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    real = fake._Team
+    fake._Team = lambda v: ({"team": None}, "synthetic transient error")
+    with pytest.raises(lt.LinearError):
+        tr.setup()
+    fake._Team = real
+    again = lt.LinearTransport(board, TEAM, tr.namespace, lambda: "token-synthetic", tr.workspace,
+                               post=fake.post, sleep=lambda s: None)
+    again.setup()
+    assert fake.http.count("Team") == 2 and again._states, fake.http
 
 
 def test_dry_run_records_any_mutation_by_its_text_and_sends_none(board, monkeypatch):

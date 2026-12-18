@@ -647,7 +647,7 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
             for card in dict.fromkeys(c for c, _ in batch):
                 done = out.get(card)
                 if (done is not None and alias_error and card not in again and done.status == PENDING
-                        and done.reason in ("readback_absent", "send_uncertain")):
+                        and done.reason in ("readback_absent", "send_uncertain") and card not in tally[card][3]):
                     again.add(card)   # stopped behind another revision's failed alias: once more
                     del out[card]
                     todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card) if key not in tally[card][3]]
@@ -675,19 +675,22 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             return False
         to_send: list = []   # (card, Revision, pre-read)
         held: set = set()
-        for card, rev in batch:
-            if card in held:
-                continue
-            hold = conflict_hold(conn, card)   # a hold recorded by an earlier revision of this batch
+
+        def blocked(card: str, rev: Revision) -> bool:
+            """A hold recorded by now (an earlier revision of this batch may have recorded one) stops it."""
+            hold = conflict_hold(conn, card)
             dest = rev.key.partition(">")[2] if rev.kind == "link" else card
             dest_hold = conflict_hold(conn, dest) if dest != card else None
-            if hold or dest_hold:
-                if hold:
-                    held.add(card)
-                    stop(card, CONFLICT, hold)
-                else:
-                    tally[card][2] = tally[card][2] or f"link_held ({dest}: {dest_hold})"
-                    tally[card][3].add(rev.key)
+            if hold:
+                held.add(card)
+                stop(card, CONFLICT, hold)
+            elif dest_hold:
+                tally[card][2] = tally[card][2] or f"link_held ({dest}: {dest_hold})"
+                tally[card][3].add(rev.key)
+            return bool(hold or dest_hold)
+
+        for card, rev in batch:
+            if card in held or blocked(card, rev):
                 continue
             try:
                 remote = transport.read(rev.kind, rev.remote_id)
@@ -703,11 +706,16 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             else:
                 held.add(card)
                 stop(card, *decided)
+        # a hold found later in the batch (a gating parent's person edit read after its child was queued) stops
+        # what was queued before it: nothing is sent for a card held as of the send
+        to_send = [t for t in to_send if not blocked(t[0], t[1])]
         if not to_send:
             return False
         alias_error = False
+        own: set = set()   # revisions that failed on their own (their alias, or a refusal): not resent this flush
         try:
             raised, alias_error = transport.send_batch([rev for _, rev, _ in to_send])
+            own = set(raised)
         except Exception as exc:   # no usable reply: every revision of the batch is uncertain
             raised = {i: f"send_uncertain: {type(exc).__name__}" for i in range(len(to_send))}
         for card, _rev, _ in to_send:
@@ -734,11 +742,16 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if i not in after:
                 stop(card, PENDING, "read_failed")
                 continue
-            status, reason = _after_send(conn, rev, before, after[i], i in raised, comments)
+            # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
+            # request back; a serial server stops at the failed alias): an unchanged read-back is an unapplied write
+            status, reason = _after_send(conn, rev, before, after[i], i in raised or alias_error, comments)
             if status == CONFIRMED:
                 tally[card][1] += 1
-            else:
-                stop(card, status, raised[i] if i in raised and status == PENDING else reason)
+                continue
+            if i in own and status == PENDING:   # left out of the same-flush retry; a card revision: no retry
+                tally[card][2] = tally[card][2] or raised[i]
+                tally[card][3].add(rev.key)
+            stop(card, status, raised[i] if i in raised and status == PENDING else reason)
         return alias_error
     finally:
         transport.end_batch()
