@@ -93,6 +93,7 @@ const MODEL_ARG_EFFORT_SYNONYMS: Record<string, string> = {
   med: 'medium',
   mid: 'medium',
   min: 'minimal',
+  mx: 'max',
   n: 'none',
   'x-high': 'xhigh',
   xh: 'xhigh'

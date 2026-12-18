@@ -1843,7 +1843,7 @@
       "tui_gateway/server_*.py",
       "ui-tui/src/app/slash/commands/session.ts"
     ],
-    "why": "Ace types /m high meaning /r high (2026-12-07). A bare effort word or synonym (med, mid, min, x-high; one-letter n, l, m, h, xh since 2026-12-18, also accepted by /reasoning itself) as the whole /model argument is rewritten to /reasoning <level> at the gateway's shared entry, CLI process_command, TUI slash.exec + its live reasoning mirror, and the TUI client /model handler (which calls config.set itself and never reaches slash.exec). Real model ids are never captured.",
+    "why": "Ace types /m high meaning /r high (2026-12-07). A bare effort word or synonym (med, mid, min, x-high; short n, l, m, h, xh, mx since 2026-12-18, also accepted by /reasoning itself) as the whole /model argument is rewritten to /reasoning <level> at the gateway's shared entry, CLI process_command, TUI slash.exec + its live reasoning mirror, and the TUI client /model handler (which calls config.set itself and never reaches slash.exec). Real model ids are never captured.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,

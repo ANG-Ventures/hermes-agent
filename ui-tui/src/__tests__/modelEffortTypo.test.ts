@@ -46,6 +46,7 @@ describe('/model <effort> routes to reasoning', () => {
     ['M', 'medium'],
     ['l', 'low'],
     ['xh', 'xhigh'],
+    ['mx', 'max'],
     ['n', 'none']
   ])('/m %s sets reasoning %s, never the model', async (arg, level) => {
     expect(await runModel(arg)).toEqual([['config.set', 'reasoning', level, '']])

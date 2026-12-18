@@ -27,6 +27,7 @@ from hermes_constants import (
     ("ultra", "ultra"), ("none", "none"), ("  high  ", "high"), ("high --global", "high --global"),
     # One-letter forms (Ace 2026-12-18: "/r m ... /m h ... xh to xhigh and l to low and n to none").
     ("m", "medium"), ("h", "high"), ("xh", "xhigh"), ("l", "low"), ("n", "none"), ("H", "high"),
+    ("mx", "max"), ("MX", "max"),
     ("m --global", "medium --global"),
 ])
 def test_effort_words_become_reasoning_levels(args, level):
@@ -45,7 +46,7 @@ def test_model_switches_are_untouched(args):
 @pytest.mark.parametrize("cmd, out", [
     ("/m high", "/reasoning high"), ("/model med", "/reasoning medium"), ("/M Max", "/reasoning max"),
     ("/model@apollo_bot low", "/reasoning low"), ("/m xhigh --global", "/reasoning xhigh --global"),
-    ("/m h", "/reasoning high"), ("/m xh", "/reasoning xhigh"), ("/model n", "/reasoning none"),
+    ("/m h", "/reasoning high"), ("/m mx", "/reasoning max"), ("/m xh", "/reasoning xhigh"), ("/model n", "/reasoning none"),
     ("/m opus", "/m opus"), ("/r high", "/r high"), ("/max", "/max"), ("hello high", "hello high"),
 ])
 def test_whole_command_rewrite(cmd, out):
@@ -61,7 +62,7 @@ def test_reasoning_accepts_med():
 @pytest.mark.parametrize("word, parsed", [
     ("m", {"enabled": True, "effort": "medium"}), ("h", {"enabled": True, "effort": "high"}),
     ("xh", {"enabled": True, "effort": "xhigh"}), ("l", {"enabled": True, "effort": "low"}),
-    ("n", {"enabled": False}),
+    ("n", {"enabled": False}), ("mx", {"enabled": True, "effort": "max"}),
 ])
 def test_reasoning_accepts_one_letter_levels(word, parsed):
     assert parse_reasoning_effort(word) == parsed
