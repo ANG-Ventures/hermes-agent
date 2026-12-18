@@ -1365,6 +1365,16 @@ class SessionMessagesMixin:
             (_scrub_surrogates(api_content), row_id, session_id, self._encode_content(content)),
             row_id, display_metadata_patch)
 
+    def active_user_row_by_message_uid(self, session_id: str, message_uid: str) -> Optional[Tuple[int, Any, Any]]:
+        """``(row id, content, api_content)`` of the active user row carrying *message_uid*, else ``None``.
+        For a live dict replayed without ``_row_id`` (gateway history): the uid is restored on every load."""
+        if not session_id or not isinstance(message_uid, str) or not message_uid:
+            return None
+        row = self._read_one(
+            "SELECT id, content, api_content FROM messages WHERE session_id = ? AND message_uid = ? "
+            "AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1", (session_id, message_uid))
+        return None if row is None else (int(row[0]), self._decode_content(row[1]), row[2])
+
     def set_user_message_content(self, session_id: str, row_id: int, content: Any,
                                  display_metadata_patch: Optional[Dict[str, Any]] = None, *,
                                  clear_api_content: bool = False) -> int:
