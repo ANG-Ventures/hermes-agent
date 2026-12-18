@@ -2,7 +2,7 @@
 
 A detached delegation child (`python -m tools.delegate_detached`) is a fresh process: the in-process parse cache
 (t_67b52d2f) starts empty there, so each child re-parsed every SKILL.md in the external dirs. The parsed entries
-now live in <home>/.skill_parse_cache.json too, each still checked against the file's stat signature.
+now live in <home>/cache/skill_parse_cache.json too, each still checked against the file's stat signature.
 """
 
 import json
@@ -17,7 +17,8 @@ import pytest
 from agent import prompt_builder as pb
 
 REPO = Path(__file__).resolve().parents[2]
-CACHE_NAME = ".skill_parse_cache.json"
+CACHE_NAME = "cache/skill_parse_cache.json"
+LEGACY_NAME = ".skill_parse_cache.json"  # the pre-t_8b2b7312 home, at the profile root
 
 
 def _fresh_process_state():
@@ -186,6 +187,7 @@ def test_flush_replaces_a_symlinked_cache_path_not_its_target(home):
     h, _ = home
     soul = h / "SOUL.md"
     soul.write_text("identity text\n", encoding="utf-8")
+    (h / CACHE_NAME).parent.mkdir()
     (h / CACHE_NAME).symlink_to(soul)
     _build(h)  # every external skill is a miss, so the flush writes
     assert soul.read_text(encoding="utf-8-sig") == "identity text\n"
@@ -248,3 +250,88 @@ def test_two_profiles_keep_separate_files(tmp_path, monkeypatch):
     finally:
         pb.clear_skills_system_prompt_cache(clear_snapshot=True)
         _fresh_process_state()
+
+
+def test_parser_fingerprint_is_taken_at_import(home, monkeypatch):
+    """Prism b04b6ae2e5ed: a process that imported the old parser must keep stamping (and accepting) the OLD
+    fingerprint after a deploy changes the parser files' stat, and a process on the new code rejects its file."""
+    h, _ = home
+    at_import = pb._SKILL_PARSER_FINGERPRINT
+    redeployed = [[sig[0] + 1, *sig[1:]] for sig in at_import]
+    monkeypatch.setattr(pb, "_skill_parser_fingerprint", lambda: redeployed)  # the files' stat changed after import
+    expected = _build(h)
+    assert json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))["parser"] == at_import
+    _fresh_process_state()
+    calls = _count_parses(monkeypatch)
+    assert _build(h) == expected and calls == [], "this process must still accept its own import-time stamp"
+    # A process that imported the new parser has the new fingerprint: the old-parser file is not used.
+    monkeypatch.setattr(pb, "_SKILL_PARSER_FINGERPRINT", redeployed)
+    _fresh_process_state()
+    assert _build(h) == expected and len(calls) >= 6
+
+
+def test_cache_file_lives_under_cache_and_legacy_root_file_is_removed(home):
+    h, _ = home
+    (h / LEGACY_NAME).write_text("{}", encoding="utf-8")
+    _build(h)
+    assert (h / CACHE_NAME).is_file()
+    assert not (h / LEGACY_NAME).exists(), "the old root-level file is removed on first use"
+
+
+def test_named_profile_export_does_not_carry_the_cache_file(home, tmp_path, monkeypatch):
+    """Prism adb7564c2bc9: the file holds absolute paths and frontmatter of skills outside the profile."""
+    import tarfile
+
+    from hermes_cli.profiles import export_profile
+
+    h, _ = home
+    _build(h)
+    assert (h / CACHE_NAME).is_file()
+    monkeypatch.setattr("hermes_cli.profiles._get_profiles_root", lambda: h.parent)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda n: h)
+    monkeypatch.setattr("hermes_cli.profiles.validate_profile_name", lambda n: None)
+    with tarfile.open(export_profile("home", str(tmp_path / "export.tar.gz")), "r:gz") as tf:
+        names = tf.getnames()
+    assert any(n.endswith("config.yaml") for n in names)
+    assert not [n for n in names if "skill_parse_cache" in n]
+
+
+def test_named_profile_export_skips_legacy_root_cache_before_any_prompt_build(home, tmp_path, monkeypatch):
+    """Prism fb260dc9d493: a root .skill_parse_cache.json left by the prior release is excluded by the exporter
+    itself, even when no prompt build has run yet to delete it."""
+    import tarfile
+
+    from hermes_cli.profiles import export_profile
+
+    h, _ = home
+    (h / ".skill_parse_cache.json").write_text('{"entries": {"/outside/SKILL.md": []}}', encoding="utf-8")
+    monkeypatch.setattr("hermes_cli.profiles._get_profiles_root", lambda: h.parent)
+    monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda n: h)
+    monkeypatch.setattr("hermes_cli.profiles.validate_profile_name", lambda n: None)
+    with tarfile.open(export_profile("home", str(tmp_path / "export.tar.gz")), "r:gz") as tf:
+        names = tf.getnames()
+    assert any(n.endswith("config.yaml") for n in names)
+    assert not [n for n in names if "skill_parse_cache" in n]
+    assert (h / ".skill_parse_cache.json").is_file()  # export never mutates the live profile
+
+
+def test_only_index_keys_are_kept_and_persisted(home):
+    """Prism 3baa5a05b494: fields the index never reads are not serialised; a YAML date in one of them no longer
+    keeps the skill out of the file."""
+    h, shared = home
+    d = shared / "ops/dated"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text(
+        "---\nname: dated\ndescription: Dated skill\ncreated: 2024-01-01\nauthor: someone\n"
+        "metadata:\n  hermes:\n    tags: [a, b]\n    requires_tools: [terminal]\n---\nbody\n", encoding="utf-8")
+    expected = _build(h)
+    assert "Dated skill" in expected
+    entry = json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))["entries"][str(d / "SKILL.md")]
+    assert entry[1] == {"name": "dated", "metadata": {"hermes": {"requires_tools": ["terminal"]}}}
+    assert entry[2] == "Dated skill"
+    # The kept condition still gates the skill, from memory and from the file.
+    gated = pb.build_skills_system_prompt(skills_dir_override=h / "skills", available_tools={"web_search"})
+    assert "Dated skill" not in gated and "External skill 0" in gated
+    _fresh_process_state()
+    out, parses = _child_build(h)
+    assert out == expected and parses == 0

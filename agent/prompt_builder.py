@@ -28,7 +28,7 @@ from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, ORG_ACTIVE_MARKER, ORG_MIRROR_DIR_NAME, ORG_PROVENANCE_FILE, SKILL_SUPPORT_DIRS,
     extract_skill_conditions, extract_skill_description, get_all_skills_dirs, get_disabled_skill_names,
     iter_skill_index_files, parse_frontmatter, read_active_org_id, skill_matches_apps, skill_matches_environment,
-    skill_matches_platform, skill_matches_platform_list,
+    skill_matches_platform, skill_matches_platform_list, _CONDITION_KEYS, _hermes_metadata,
 )
 from tools.threat_patterns import scan_for_threats as _scan_for_threats
 # Stale-module bridge: this module binds ``utils.file_signature`` at import time and is reached
@@ -1372,11 +1372,12 @@ _SKILL_PARSE_CACHE_MAX = 8192
 _SKILL_PARSE_CACHE: OrderedDict[str, tuple[tuple, dict, str]] = OrderedDict()
 _SKILL_PARSE_CACHE_LOCK = threading.Lock()
 
-# The same entries persisted in <profile home>/.skill_parse_cache.json, so a FRESH process (a detached delegation
+# The same entries persisted in <profile home>/cache/skill_parse_cache.json, so a FRESH process (a detached delegation
 # child, `python -m tools.delegate_detached`) does not re-parse ~1,200 files: 22 of 23 slow subagent prompt builds
 # on the Studio 12-17 were such children, 0.6-3.2 s CPU each (t_1f142f7a). Loaded once per process per file; every
 # entry is still checked against the file's current stat signature. Written whole by temp file + rename with no
 # lock: concurrent writers never corrupt it, the last one wins, and an entry it lacks is parsed again.
+# Under cache/ so a profile export never carries it (t_8b2b7312): it holds absolute paths of skills outside the profile.
 _SKILL_PARSE_DISK_VERSION = 1
 _SKILL_PARSE_DISK: dict[str, dict[str, tuple[tuple, dict, str]]] = {}
 _SKILL_PARSE_DISK_NEW: dict[str, dict[str, tuple[tuple, dict, str]]] = {}  # parsed here, not yet written
@@ -1393,13 +1394,32 @@ def _skill_parser_fingerprint() -> list:
     return [list(file_signature(os.stat(_su.__file__))), list(file_signature(os.stat(__file__)))]
 
 
+# Taken once at import: the code this process runs. Stat'ing at write time would stamp an old-parser process's
+# entries with a newer deploy's fingerprint, and new-code processes would accept them (Prism b04b6ae2e5ed).
+try:
+    _SKILL_PARSER_FINGERPRINT: Optional[list] = _skill_parser_fingerprint()
+except OSError:  # no source file to stat (frozen build): memory cache only
+    _SKILL_PARSER_FINGERPRINT = None
+
+
+def _skill_index_frontmatter(frontmatter: dict) -> dict:
+    """The frontmatter keys the skills index reads (_build_snapshot_entry, the platform/environment/apps gates and
+    extract_skill_conditions); the rest is never needed after the parse, so it is neither kept nor persisted."""
+    out = {k: frontmatter[k] for k in ("name", "platforms", "environments", "requires_apps") if k in frontmatter}
+    hermes = _hermes_metadata(frontmatter)
+    conditions = {k: hermes[k] for k in _CONDITION_KEYS if k in hermes}
+    if conditions:
+        out["metadata"] = {"hermes": conditions}
+    return out
+
+
 def _read_skill_parse_disk(path: str) -> dict[str, tuple[tuple, dict, str]]:
     """Entries of the cache file at *path*; {} when it is missing, corrupt, another version or another parser."""
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
-        if (not isinstance(data, dict) or data.get("version") != _SKILL_PARSE_DISK_VERSION
-                or data.get("parser") != _skill_parser_fingerprint()):
+        if (_SKILL_PARSER_FINGERPRINT is None or not isinstance(data, dict)
+                or data.get("version") != _SKILL_PARSE_DISK_VERSION or data.get("parser") != _SKILL_PARSER_FINGERPRINT):
             return {}
         out = {}
         for key, val in (data.get("entries") or {}).items():
@@ -1417,6 +1437,9 @@ def _skill_parse_disk_entries(path: str) -> dict[str, tuple[tuple, dict, str]]:
         entries = _SKILL_PARSE_DISK.get(path)
         if entries is None:
             entries = _SKILL_PARSE_DISK[path] = _read_skill_parse_disk(path)
+            # The file's pre-t_8b2b7312 home was the profile root, where exports picked it up.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(os.path.dirname(os.path.dirname(path)), ".skill_parse_cache.json"))
         return entries
 
 
@@ -1424,18 +1447,19 @@ def _flush_skill_parse_disk(path: str) -> None:
     """Merge this process's new entries into the file at *path* (best-effort, never raises)."""
     with _SKILL_PARSE_DISK_LOCK:
         mine = _SKILL_PARSE_DISK_NEW.pop(path, None)
-    if not mine:
+    if not mine or _SKILL_PARSER_FINGERPRINT is None:
         return
     try:
         merged = _read_skill_parse_disk(path)  # what is there now, including other processes' writes
         merged.update(mine)
         keys = list(merged)[-_SKILL_PARSE_CACHE_MAX:]
         payload = json.dumps({
-            "version": _SKILL_PARSE_DISK_VERSION, "parser": _skill_parser_fingerprint(),
+            "version": _SKILL_PARSE_DISK_VERSION, "parser": _SKILL_PARSER_FINGERPRINT,
             "entries": {k: [list(merged[k][0]), merged[k][1], merged[k][2]] for k in keys},
         })
         # A bare os.replace swaps the directory entry itself: a symlink at *path* is replaced, never written through
         # (atomic_json_write follows it into its target, which could be any profile file).
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".skill_parse_cache.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1450,8 +1474,9 @@ def _flush_skill_parse_disk(path: str) -> None:
 
 
 def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
-    """(frontmatter, description) of *skill_file*, reused while its stat signature is unchanged.
-    Callers must treat the returned frontmatter as read-only (it is shared across builds)."""
+    """(index frontmatter, description) of *skill_file*, reused while its stat signature is unchanged. The
+    frontmatter holds only the keys the skills index reads (_skill_index_frontmatter). Callers must treat the
+    returned frontmatter as read-only (it is shared across builds)."""
     sig = None
     # Absolute but NOT normalised: abspath() would collapse "link/.." lexically while the kernel follows the
     # symlink first, so the key could name another profile's file. The same string is stat'ed and read.
@@ -1478,6 +1503,7 @@ def _parse_skill_frontmatter_cached(skill_file: Path) -> tuple[dict, str]:
         sig = None
     frontmatter, _ = parse_frontmatter(skill_file.read_text(encoding="utf-8-sig"))
     description = extract_skill_description(frontmatter)
+    frontmatter = _skill_index_frontmatter(frontmatter)
     if sig is not None:
         try:
             _store_skill_parse(key, (sig, frontmatter, description), _SKILL_PARSE_DISK_TARGET.get())
@@ -1566,7 +1592,7 @@ def build_skills_system_prompt(
         _home_token = set_hermes_home_override(str(skills_dir.parent))
     else:
         skills_dir = get_skills_dir()
-    disk_path = os.fspath(get_hermes_home() / ".skill_parse_cache.json")
+    disk_path = os.fspath(get_hermes_home() / "cache" / "skill_parse_cache.json")
     _disk_token = _SKILL_PARSE_DISK_TARGET.set(disk_path)
     try:
         external_dirs = get_all_skills_dirs()[1:]  # skip local (index 0)
