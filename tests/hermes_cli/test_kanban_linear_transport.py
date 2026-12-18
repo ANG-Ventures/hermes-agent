@@ -186,19 +186,23 @@ class FakeLinear:
                                   "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
                                   "creator": ME, "attachments": {}, "history": [], "updatedAt": ""}
         self._touch(inp["id"])
-        return {"issueCreate": {"success": True}}, None
+        return {"issueCreate": {"success": True, "issue": self._stored(inp["id"])}}, None
 
     def _IssueUpdate(self, v):
         self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
         self._touch(v["id"])
-        return {"issueUpdate": {"success": True}}, None
+        return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
+
+    def _stored(self, iid: str) -> dict:
+        """The issue a mutation answers with (``issue { id description }``): what Linear stored."""
+        return {"id": iid, "description": self.issues[iid]["description"]}
 
     def _CommentCreate(self, v):
         inp = v["input"]
         if inp["id"] in self.comments:
             return {"commentCreate": None}, "Entity already exists"
         self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
-        return {"commentCreate": {"success": True}}, None
+        return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
 
     def _AttachmentCreate(self, v):
         inp = v["input"]

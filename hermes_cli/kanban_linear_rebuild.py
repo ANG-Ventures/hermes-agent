@@ -16,10 +16,11 @@ tables to ``kanban_capture_unenrolled_<enrollment id>_*``: verbs behave as on a 
 deleted. Open conflicts are read from ``kanban_linear_out``'s conflict table after the poll (so conflicts it finds
 count), only when its OUT tables belong to this enrollment; those tables are renamed to
 ``kanban_linear_out_unenrolled_<enrollment id>_*`` in the same transaction, all but ``kanban_linear_out_sent`` (the
-key -> remote id map) and ``kanban_linear_out_text`` (the text pair confirmed on both sides, and our last sent pair),
-which stay live: a re-enrol of the same file (``enroll`` refuses any other board) starts a fresh snapshot that reads
-each card's existing Linear issue back and sends only what differs, a card whose text is still the confirmed pair
-confirms without its text being judged again, and Linear text edited while unenrolled reads as a person's edit.
+key -> remote id map), ``kanban_linear_out_text`` (the text pair confirmed on both sides, and our last sent pair)
+and ``kanban_linear_out_stored`` (the form Linear stored for our last write of each text, W7), which stay live: a
+re-enrol of the same file (``enroll`` refuses any other board) starts a fresh snapshot that reads each card's
+existing Linear issue back and sends only what differs, a card whose text is still the confirmed pair confirms
+without its text being judged again, and Linear text edited while unenrolled reads as a person's edit.
 """
 from __future__ import annotations
 
@@ -32,7 +33,8 @@ from hermes_cli import kanban_db_capture as cap
 
 LOCK_SUFFIX = ".linear-sync.lock"
 _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
-_KEPT_OUT = ("kanban_linear_out_sent", "kanban_linear_out_text")   # live across unenrol (see the module doc)
+# live across unenrol (see the module doc); W7: with the text baseline, the stored form Linear returned for it
+_KEPT_OUT = ("kanban_linear_out_sent", "kanban_linear_out_text", "kanban_linear_out_stored")
 
 
 class SyncError(RuntimeError):
