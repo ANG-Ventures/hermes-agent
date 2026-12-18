@@ -149,6 +149,8 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
+    if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
+        raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
         caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
@@ -649,10 +651,11 @@ class LinearTransport:
 
     def _ours(self, kind: str, oid: Optional[str], linear_text: Optional[str], sent: Optional[str]) -> bool:
         """Linear's text of object ``oid`` is our write of ``sent``: equal to it (text Linear keeps as sent), or equal
-        to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours."""
+        to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours. Exact (H1
+        property 4): a person's edit that :func:`normalize` folds away (``+ `` to ``- ``) is not ours."""
         if sent is None:
             return False
-        return _same(linear_text, sent) or self._stored_is(kind, oid, self._hash(kind, sent), linear_text)
+        return linear_text == sent or self._stored_is(kind, oid, self._hash(kind, sent), linear_text)
 
     def _scoped(self, node: dict) -> dict:
         """Any issue node a reply carries: refused unless its team id equals the pinned team (missing never matches)."""

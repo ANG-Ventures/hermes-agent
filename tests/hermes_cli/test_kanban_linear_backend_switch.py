@@ -34,7 +34,9 @@ TABLES = ("tasks", "task_comments", "task_links", "task_events", "task_runs")
 class FakeLinear:
     """Remote store keyed by remote id. ``faults`` consumed one per send: ok | lost_reply (written, then raise) |
     rewrite (the provider stores other text) | hang (blocks until ``release`` is set, then writes).
-    ``read_faults`` one per read: ok | fail (raise)."""
+    ``read_faults`` one per read: ok | fail (raise). H1: like the real transport, a card's description is stored
+    without the local ``origin:`` header and a read hands it back under the card's CURRENT local header (an echo of the
+    sent payload, header included, was a wrong contract: Linear never holds the header)."""
 
     def __init__(self) -> None:
         self.store: dict[str, dict] = {}
@@ -43,6 +45,7 @@ class FakeLinear:
         self.read_faults: list[str] = []
         self.release = threading.Event()
         self.down = False                                             # every read raises while set
+        self.cards: dict[str, str] = {}
 
     def send(self, rev: lo.Revision):
         self.sends.append(rev)
@@ -50,6 +53,9 @@ class FakeLinear:
         if fault == "hang":
             self.release.wait(30)
         stored = json.loads(json.dumps(rev.payload))
+        if rev.kind == "card" and "body" in (stored.get("state") or {}):
+            stored["state"]["body"] = lo.split_body(stored["state"]["body"])[1]
+            self.cards[rev.remote_id] = rev.key
         if fault == "rewrite":
             stored["state"]["title"] = "rewritten by the provider"
         self.store[rev.remote_id] = stored
@@ -59,7 +65,14 @@ class FakeLinear:
     def read(self, kind: str, remote_id: str):
         if (self.read_faults.pop(0) if self.read_faults else "ok") == "fail" or self.down:
             raise OSError("synthetic read outage")
-        return self.store.get(remote_id)
+        stored = self.store.get(remote_id)
+        if remote_id not in self.cards or stored is None:
+            return stored
+        with kb.connect_closing() as conn:
+            row = conn.execute("SELECT body FROM tasks WHERE id = ?", (self.cards[remote_id],)).fetchone()
+        stored = json.loads(json.dumps(stored))
+        stored["state"]["body"] = lo.split_body(row[0] if row else "")[0] + (stored["state"]["body"] or "")
+        return stored
 
 
 def _home(tmp_path: Path, monkeypatch, name: str, *, linear: bool, enrol: bool = True, cfg: dict | None = None,

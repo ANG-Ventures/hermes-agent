@@ -209,6 +209,17 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
              if v is not None and it.updated_at > _watermark(conn, iid, k)}
     if not given:
         return
+    from hermes_cli import kanban_linear_out as lo
+    if "body" in given and lo.origin_in_linear(given["body"], task.body):
+        # H1: a Linear description led by ``origin:`` is an unsupported record: never imported, the card is held
+        # (unless an agent release already chose the local text, which the next flush sends over it)
+        with kb.write_txn(conn):
+            if _pending(conn, task.id):
+                raise _Pending()
+            if not lo.agent_released(conn, task.id):
+                lo.hold_origin_line(conn, task.id)
+        report.rejected.append((task.id, lo.ORIGIN_LINE))
+        return
     changes = {k: v for k, v in given.items() if getattr(task, k) != v}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):
@@ -234,7 +245,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
     with kb.write_txn(conn):
         cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                        enrollment_id=enr.capture_enrollment_id)
-        accept_inbound(conn, task.id, given)
+        accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
     report.applied.append((task.id, sorted(changes)))
 
 

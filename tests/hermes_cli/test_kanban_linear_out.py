@@ -4,9 +4,11 @@ Synthetic boards and text only; the transport is an in-memory fake with injected
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import textwrap
@@ -29,13 +31,18 @@ class FakeLinear:
     """Remote store keyed by remote id. ``faults`` is a list consumed one per send:
     ok | lost_reply (written, then raise) | timeout (not written, raise) | mangle (written altered) |
     rewrite (the provider stores another description) | normalize (the provider normalizes the texts).
-    ``read_faults`` likewise per read: ok | fail (raise) | absent (None)."""
+    ``read_faults`` likewise per read: ok | fail (raise) | absent (None).
+    H1: like the real transport, a card's description is stored without the local ``origin:`` header
+    (:func:`lo.split_body`) and a read hands it back under the card's CURRENT local header (read from ``conn``'s
+    database file, when given). A fake that echoed the sent payload, header included, was a wrong contract: Linear never holds the header."""
 
-    def __init__(self) -> None:
+    def __init__(self, conn=None) -> None:
         self.store: dict[str, dict] = {}
         self.sends: list[lo.Revision] = []
         self.faults: list[str] = []
         self.read_faults: list[str] = []
+        self.db = conn.execute("PRAGMA database_list").fetchone()[2] if conn is not None else None
+        self.cards: dict[str, str] = {}
 
     def send(self, rev: lo.Revision):
         self.sends.append(rev)
@@ -43,6 +50,9 @@ class FakeLinear:
         if fault == "timeout":
             raise TimeoutError("synthetic timeout")
         stored = json.loads(json.dumps(rev.payload))
+        if rev.kind == "card" and "body" in (stored.get("state") or {}):
+            stored["state"]["body"] = lo.split_body(stored["state"]["body"])[1]
+            self.cards[rev.remote_id] = rev.key
         if fault == "mangle":
             stored["mangled"] = True
         elif fault in ("rewrite", "normalize"):
@@ -60,7 +70,14 @@ class FakeLinear:
             raise OSError("synthetic read outage")
         if fault == "absent":
             return None
-        return self.store.get(remote_id)
+        stored = self.store.get(remote_id)
+        if self.db is None or remote_id not in self.cards or stored is None:
+            return stored
+        with contextlib.closing(sqlite3.connect(self.db)) as db:   # any thread: a flush may read from its own
+            row = db.execute("SELECT body FROM tasks WHERE id = ?", (self.cards[remote_id],)).fetchone()
+        stored = json.loads(json.dumps(stored))
+        stored["state"]["body"] = lo.split_body(row[0] if row else "")[0] + (stored["state"]["body"] or "")
+        return stored
 
 
 @pytest.fixture
@@ -73,7 +90,7 @@ def board(tmp_path, all_assignees_spawnable):
 
 def _enrolled(conn):
     lo.enroll(conn, NS)
-    return lo.Gate(FakeLinear())
+    return lo.Gate(FakeLinear(conn))
 
 
 def _confirm_all(conn, transport):
@@ -337,13 +354,14 @@ def test_p4_normalize_table(raw, expected):
 def test_p4_clean_write_is_sent_and_confirmed(held):
     conn, t, coord, fake, a, rid = held
     assert kb.edit_task(conn, a, title="alpha renamed", body="new body\r\n* item  ")
-    t.faults = ["normalize"]  # Linear normalizes; the exact source bytes still went out in the revision
+    # H1 property 4: the exact text is compared, so this fake no longer normalizes here (a provider that rewrites our
+    # text is recognised only by the W7 stored row, test_kanban_linear_w7); the exact source bytes go out
     out = lo.flush(conn, a, t, comments=coord)
     assert out.status == lo.CONFIRMED and out.sent == 1
     assert t.sends[-1].payload["state"]["body"] == "new body\r\n* item  "
-    assert t.store[rid]["state"]["body"] == "new body\n- item" and not fake.rows
+    assert t.store[rid]["state"]["body"] == "new body\r\n* item  " and not fake.rows
     stored = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?", (a,)).fetchall())
-    assert stored == {"title": lo.text_hash("alpha renamed"), "body": lo.text_hash("new body\n- item"),
+    assert stored == {"title": lo.text_hash("alpha renamed"), "body": lo.text_hash("new body\r\n* item  "),
                       "priority": str(lo.priority_bucket(kb.get_task(conn, a).priority))}   # B3: the accepted bucket
 
 
