@@ -84,8 +84,8 @@ def _child_build(home):
         print(json.dumps({{"out": out, "parses": len(calls)}}))
     """)
     env = dict(os.environ, HERMES_HOME=str(home))
-    proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True,
-                          encoding="utf-8", timeout=120)
+    proc = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True,
+                          text=True, encoding="utf-8", timeout=120)
     assert proc.returncode == 0, proc.stderr[-2000:]
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     return data["out"], data["parses"]
