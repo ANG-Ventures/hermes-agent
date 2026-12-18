@@ -30,6 +30,12 @@ replay recorded GraphQL replies and never touch the network.
   same ``send`` code run against a local copy of what the writes would leave, every mutation queued, then one aliased
   mutation request: objects in order, each issue's metadata record last) and a second ``prefetch`` as the read-back.
   Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
+* **Stored form (W7).** IssueCreate / IssueUpdate ask for ``issue { id description }`` and CommentCreate for
+  ``comment { id body }`` (each alias of a batch too). A successful reply to a write that CARRIED the text records
+  ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored``; a read that finds exactly that
+  stored text answers with the text we sent (:meth:`LinearTransport._ours`). A batch whose reply names any error
+  records nothing (Linear may have undone all of it); a lost reply records nothing, so its read-back holds.
+  Named limit: inbound imports a person's edit as Linear returns it (escapes included) into the local body.
 * **Viewer and Team** are read once per process and token (:data:`_MEMO`), not once per verb.
 """
 from __future__ import annotations
@@ -74,10 +80,12 @@ DOCS = {
                f" comments(first: 100) {{ {_COMMENTS} }} }} pageInfo {{ hasNextPage endCursor }} }} }}"),
     "Comments": (f"query Comments($id: String!, $after: String) {{ issue(id: $id) {{ id team {{ id }} comments(first:"
                  f" 100, after: $after) {{ {_COMMENTS} }} }} }}"),
-    "IssueCreate": "mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success } }",
+    "IssueCreate": ("mutation IssueCreate($input: IssueCreateInput!) { issueCreate(input: $input) { success"
+                    " issue { id description } } }"),
     "IssueUpdate": ("mutation IssueUpdate($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input:"
-                    " $input) { success } }"),
-    "CommentCreate": "mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success } }",
+                    " $input) { success issue { id description } } }"),
+    "CommentCreate": ("mutation CommentCreate($input: CommentCreateInput!) { commentCreate(input: $input) { success"
+                      " comment { id body } } }"),
     "AttachmentCreate": ("mutation AttachmentCreate($input: AttachmentCreateInput!) { attachmentCreate(input: $input)"
                          " { success } }"),
 }
@@ -93,6 +101,9 @@ READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc:
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body issue { id } } } }")
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
+# W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
+_RETURNS = {"IssueCreate": "success issue { id description }", "IssueUpdate": "success issue { id description }",
+            "CommentCreate": "success comment { id body }"}
 
 
 def is_mutation(doc: str) -> bool:
@@ -497,13 +508,15 @@ class LinearTransport:
             op, v = queued[n]
             field, types = _signature(DOCS[op])
             args = ", ".join(f"{k}: $m{a}_{k}" for k in types)
-            fields.append(f"m{a}: {field}({args}) {{ success }}")
+            fields.append(f"m{a}: {field}({args}) {{ {_RETURNS.get(op, 'success')} }}")
             heads += [f"$m{a}_{k}: {t}" for k, t in types.items()]
             variables.update({f"m{a}_{k}": v[k] for k in types})
             alias_of[f"m{a}"] = n
-        _data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
-                                           + " ".join(fields) + " }", variables)
+        data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
+                                          + " ".join(fields) + " }", variables)
         for alias, n in alias_of.items():
+            if not err:   # W7: each alias's reply carries the stored form of what it wrote; any error: maybe undone
+                self._keep_stored(*queued[n], (data or {}).get(alias))
             if alias in paths:
                 for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
                           {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
@@ -578,9 +591,57 @@ class LinearTransport:
         data, err = self._call(op, variables)
         if any(d in err for d in _DUPLICATE):
             return False
-        if err or not (next(iter(data.values()), None) or {}).get("success"):
+        reply = next(iter(data.values()), None) or {}
+        if err or not reply.get("success"):
             raise LinearError(f"{op}: not applied")
+        if self._collect is None:   # a real reply (a batch being put together answers from its copy: never kept)
+            self._keep_stored(op, variables, reply)
         return True
+
+    # --- W7: Linear's stored form of our own write ---------------------------------------------------------------
+    @staticmethod
+    def _hash(kind: str, text: Optional[str]) -> str:
+        return comment_hash(text) if kind == "comment" else lo.text_hash(text)
+
+    def _keep_stored(self, op: str, variables: dict, reply: Any) -> None:
+        """Record what Linear stored for the text a mutation carried: ``(sent hash, stored hash)`` per Linear object,
+        from that mutation's own reply. Only a reply of a successful create/update that CARRIED the text and names
+        the object written: an update without a description answers whatever Linear holds (a person's text, maybe),
+        which is never taken as the stored form of ours."""
+        if not isinstance(reply, dict) or not reply.get("success"):
+            return
+        inp = variables.get("input") or {}
+        if op in ("IssueCreate", "IssueUpdate") and "description" in inp:
+            kind, oid, sent, node, field = ("card", inp.get("id") if op == "IssueCreate" else variables.get("id"),
+                                            inp["description"], reply.get("issue"), "description")
+        elif op == "CommentCreate":
+            kind, oid, sent, node, field = "comment", inp.get("id"), inp.get("body"), reply.get("comment"), "body"
+        else:
+            return
+        if not oid or not isinstance(node, dict) or node.get("id") != oid or not isinstance(node.get(field), str):
+            return
+        with lo._txn(self.conn):
+            self.conn.execute(lo.STORED_SCHEMA)   # a board enrolled before W7 gets the table on first use
+            self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_stored (kind, linear_id, sent_hash, "
+                              "stored_hash) VALUES (?, ?, ?, ?)",
+                              (kind, oid, self._hash(kind, sent), self._hash(kind, node[field])))
+
+    def _stored_is(self, kind: str, oid: Optional[str], sent_hash: str, live_hash: str) -> bool:
+        """The stored-form row of ``oid`` says Linear returned ``live_hash`` for our write of ``sent_hash``."""
+        try:
+            row = self.conn.execute("SELECT sent_hash, stored_hash FROM kanban_linear_out_stored WHERE kind = ? "
+                                    "AND linear_id = ?", (kind, oid)).fetchone()
+        except sqlite3.OperationalError:
+            return False   # no table (a board enrolled before W7): nothing stored yet
+        return row is not None and (row[0], row[1]) == (sent_hash, live_hash)
+
+    def _ours(self, kind: str, oid: Optional[str], linear_text: Optional[str], sent: Optional[str]) -> bool:
+        """Linear's text of object ``oid`` is our write of ``sent``: equal to it (text Linear keeps as sent), or equal
+        to the form Linear returned when we wrote exactly ``sent`` there. Anything else is not ours."""
+        if sent is None:
+            return False
+        return _same(linear_text, sent) or self._stored_is(kind, oid, self._hash(kind, sent),
+                                                           self._hash(kind, linear_text))
 
     def _scoped(self, node: dict) -> dict:
         """Any issue node a reply carries: refused unless its team id equals the pinned team (missing never matches)."""
@@ -694,7 +755,7 @@ class LinearTransport:
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
         elif self._meta(issue) is None:
-            if not (_same(issue.get("title"), title) and _same(issue.get("description"), body)
+            if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                     and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
                 # our create landed without its record and the text has changed since: never update over it
                 raise TransportRefused("unconfirmed_create_differs")
@@ -791,7 +852,9 @@ class LinearTransport:
             got = meta.get("comments", {}).get(key) or {}
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
-                same = got["h"] == comment_hash(node.get("body")) and got.get("id") == node.get("id")
+                live = comment_hash(node.get("body"))   # W7: or the form Linear returned for that very write
+                same = got.get("id") == node.get("id") and (got["h"] == live or self._stored_is(
+                    "comment", node.get("id"), got["h"], live))
                 # ... and the sent body must be the CURRENT local body's projection, or the local value never went
                 state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
             else:            # a record written before W6 keeps the body itself
@@ -814,11 +877,11 @@ class LinearTransport:
         except TransportRefused:
             return None
 
-    @staticmethod
-    def _body(issue: dict, card: dict, local_body: Optional[str]) -> str:
-        """Linear's description (the stored source when it still reads equal), with the local ``origin:`` header
-        (never sent) put back."""
-        text = card["body"] if _same(issue.get("description"), card.get("body")) else (issue.get("description") or "")
+    def _body(self, issue: dict, card: dict, local_body: Optional[str]) -> str:
+        """Linear's description (the stored source when it still reads equal, or reads as the form Linear returned
+        for our write of it: W7), with the local ``origin:`` header (never sent) put back."""
+        ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
+        text = card["body"] if ours else (issue.get("description") or "")
         return _prefix(local_body) + text
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------

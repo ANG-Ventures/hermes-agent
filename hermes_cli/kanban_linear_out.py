@@ -26,6 +26,13 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   held in conflict and ONE comment with the intended and the found text goes through the merged
   :class:`~hermes_cli.kanban_linear_append.AppendCoordinator`. A differing readback holds the same way; never
   retried on its own. :func:`clear_conflict` is the only way out.
+* **Confirmed against Linear's own stored form (W7).** Linear's Markdown store rewrites real text (autolinks a bare
+  URL, escapes ``[ ] _ ~``, inserts blank lines, re-indents list continuations); :func:`normalize` does not model it
+  and is not grown to. The transport asks every create/update that carries a description (and every comment create)
+  to return the stored text, keeps ``(sent hash, stored hash)`` per Linear object (``kanban_linear_out_stored``), and
+  reads that exact stored text back as the text we sent. Any other text is not ours: a person's edit, held as above.
+  The local body is never rewritten by a confirm. Named limit: a person's edit imported from Linear becomes the local
+  body exactly as Linear returns it, so workers may see backslash escapes and ``[url](<url>)`` after one.
 * **No hard delete (S1).** On an enrolled board ``delete_task`` and ``delete_archived_task`` are refused; archive is
   a status the flush sends like any other.
 """
@@ -52,6 +59,8 @@ COMMENT_WORKER = "kanban-linear-out"
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 
+STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
+                 " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
 _SCHEMA = (
     # The remote id of a key, written before its first send and never changed.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_sent ("
@@ -71,12 +80,17 @@ _SCHEMA = (
     # refuses them on any other board (a board exported and imported as a new one carries them along).
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_meta (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
     " enrollment_id TEXT NOT NULL, board TEXT NOT NULL DEFAULT '')",
+    # W7: per Linear object (issue description, comment body), the hash of the text our last write carried and the
+    # hash of the form Linear returned for that write (its Markdown store rewrites real text). Written only from the
+    # reply of a mutation that carried the text; see kanban_linear_transport.
+    STORED_SCHEMA,
     # P2: the cards a fresh enrollment left out (not active, not linked to an active card). Rows are only ever
     # removed (reopen, a link to an included card): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
-              "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded")
+              "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
+              "kanban_linear_out_stored")
 INACTIVE = ("done", "archived", "cancelled")   # P2: a card in one of these is not active
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # P2: a card in the excluded table that is still inactive and linked to no included card. One hop here; the
