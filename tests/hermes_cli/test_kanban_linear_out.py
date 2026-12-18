@@ -5,7 +5,6 @@ Synthetic boards and text only; the transport is an in-memory fake with injected
 from __future__ import annotations
 
 import json
-import sqlite3
 import os
 import signal
 import subprocess
@@ -32,9 +31,8 @@ class FakeLinear:
     rewrite (the provider stores another description) | normalize (the provider normalizes the texts).
     ``read_faults`` likewise per read: ok | fail (raise) | absent (None)."""
 
-    def __init__(self, conn=None) -> None:
-        self.conn = conn   # the board: a read hands a card body back under the card's CURRENT local origin header,
-        self.store: dict[str, dict] = {}   # as the real transport does (the header never leaves, Linear never holds it)
+    def __init__(self) -> None:
+        self.store: dict[str, dict] = {}
         self.sends: list[lo.Revision] = []
         self.faults: list[str] = []
         self.read_faults: list[str] = []
@@ -62,16 +60,7 @@ class FakeLinear:
             raise OSError("synthetic read outage")
         if fault == "absent":
             return None
-        got = self.store.get(remote_id)
-        state = (got or {}).get("state")
-        if self.conn is not None and kind == "card" and isinstance(state, dict) and isinstance(state.get("body"), str):
-            from hermes_cli import kanban_mirror_egress as eg
-            try:
-                body = lo._stamp(self.conn, got["key"]) + eg.strip_origin_stamp(state["body"])
-            except sqlite3.ProgrammingError:   # a flush on another thread's connection: the echo is all it needs
-                return got
-            got = {**got, "state": {**state, "body": body}}
-        return got
+        return self.store.get(remote_id)
 
 
 @pytest.fixture
@@ -84,7 +73,7 @@ def board(tmp_path, all_assignees_spawnable):
 
 def _enrolled(conn):
     lo.enroll(conn, NS)
-    return lo.Gate(FakeLinear(conn))
+    return lo.Gate(FakeLinear())
 
 
 def _confirm_all(conn, transport):
