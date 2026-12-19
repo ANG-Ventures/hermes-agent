@@ -177,6 +177,24 @@ def test_skill_read_tools_are_idempotent_and_block_repeated_identical_success_ou
         assert blocked.code == "idempotent_no_progress_block"
 
 
+def test_cached_skill_views_do_not_accumulate_across_successful_work():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(
+        hard_stop_enabled=True, no_progress_block_after=5))
+    args = {"name": "explain-to-ace"}
+    cached = '{"success":true,"status":"unchanged","dedup":true}'
+    for i in range(6):
+        assert guard.before_call("skill_view", args).action == "allow"
+        guard.after_call("skill_view", args, cached)
+        guard.after_call("terminal", {"command": f"step {i}"}, '{"exit_code":0}', failed=False)
+    assert guard.halt_decision is None
+    for _ in range(5):
+        assert guard.before_call("skill_view", args).action == "allow"
+        guard.after_call("skill_view", args, cached)
+        guard.after_call("skill_view", {"name": "babysit"}, cached)
+        guard.after_call("terminal", {"command": "step 5"}, '{"exit_code":0}', failed=False)
+    assert guard.before_call("skill_view", args).code == "idempotent_no_progress_block"
+
+
 def test_mutating_or_unknown_tools_are_not_blocked_for_repeated_identical_success_output_by_default():
     controller = ToolCallGuardrailController(
         ToolCallGuardrailConfig(no_progress_warn_after=2, no_progress_block_after=2)
