@@ -482,11 +482,11 @@ def start_loop_liveness_watchdog(
             if stop_event.is_set():
                 return
             if pre_exit is not None:
-                # The log drain below comes out of the same budget, so the exit
-                # is no later than before (t_7bc6400c).
-                budget_s = max(_coerce_float(pre_exit_timeout, 10.0), 0.0)
-                drain_s = min(_PRE_EXIT_LOG_DRAIN_S, budget_s / 2)
-                join_s = budget_s - drain_s
+                # The hook keeps the whole budget; the log drain overlaps its
+                # last second, so the exit is no later than before (t_7bc6400c).
+                deadline = time.monotonic() + pre_exit_timeout
+                drain_s = min(_PRE_EXIT_LOG_DRAIN_S, pre_exit_timeout / 2)
+                join_s = pre_exit_timeout - drain_s
                 worker = None
                 try:
                     worker = threading.Thread(
@@ -504,7 +504,10 @@ def start_loop_liveness_watchdog(
                 # (and every line above) can die with the process (#66892).
                 with contextlib.suppress(Exception):
                     from hermes_logging import drain_log_queue
-                    drain_log_queue(timeout=drain_s)
+                    drain_log_queue(timeout=max(deadline - time.monotonic(), 0.0))
+                # Rows the hook writes in what is left of the budget still land.
+                if worker is not None and worker.is_alive():
+                    worker.join(timeout=max(deadline - time.monotonic(), 0.0))
             _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
             _hard_exit(exit_code)
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")

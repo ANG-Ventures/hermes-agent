@@ -1073,7 +1073,10 @@ def emit_session_end(
                 # (file cleanup, call hangup) that must not run on a turn that
                 # is still live. Usage is left to the consumer's own per-call
                 # ledger; only identity + attribution travel here.
-                _invoke_hook(
+                # A callback returns True once its row is written; the
+                # watchdog's exit report counts only those (t_7bc6400c).
+                agent._turn_abandoned_ack = (turn_id, False)
+                _acks = _invoke_hook(
                     "on_turn_abandoned",
                     session_id=agent.session_id,
                     task_id=effective_task_id,
@@ -1095,6 +1098,7 @@ def emit_session_end(
                     depth=getattr(agent, "_blackbox_depth", None),
                     reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
                 )
+                agent._turn_abandoned_ack = (turn_id, any(a is True for a in _acks or ()))
                 return True
             agent._session_end_emitted_turn_id = turn_id
             _invoke_hook(
@@ -1263,6 +1267,8 @@ def in_flight_turn_ids(agents):
         try:
             stack.extend(list(getattr(agent, "_active_children", None) or ()))
             turn_id = getattr(agent, "_current_turn_id", None)
+            if turn_id and getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
+                continue  # finished: it has its real row
         except Exception:
             continue
         if turn_id and turn_id not in ids:
@@ -1283,7 +1289,8 @@ def emit_abandoned_session_ends(agents, reason, recorded=None):
     that already emitted (finished, early-returned) are skipped by the
     per-turn marker, so it is safe to call on every agent. Returns the number
     of turns it emitted for. Never raises. ``recorded``, when given, gets each
-    emitted turn id as it lands (the watchdog reads it if this never returns).
+    turn id a callback acknowledged as written (returned True), as it lands
+    (the watchdog reads it if this never returns).
     """
     emitted = 0
     seen = set()
@@ -1319,7 +1326,7 @@ def emit_abandoned_session_ends(agents, reason, recorded=None):
         try:
             if emit_unfinalized_session_end(agent, turn_id, abandoned_reason=reason):
                 emitted += 1
-                if recorded is not None:
+                if recorded is not None and getattr(agent, "_turn_abandoned_ack", None) == (turn_id, True):
                     recorded.append(str(turn_id))
         finally:
             if token is not None:
