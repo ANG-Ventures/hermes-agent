@@ -166,6 +166,24 @@ def test_hook_a_new_gate_spelling_emits_once_after_the_board_decision(fleet, mon
     assert len([r for r in _ledger(fleet) if r["task_id"] == tid]) == 1
 
 
+def test_hook_a_browser_public_absent_writes_one_gap_naming_browser_public(fleet, monkeypatch):
+    """t_4369d901: a BROWSER_PUBLIC_ABSENT block (rail_preflight layer 1b) wrote no gap event and no ledger row."""
+    from hermes_cli import kanban_placement_failfast as pff
+    from hermes_cli import kanban_worker_exit as kwe
+    tid, run_id = _card(monkeypatch)
+    _placed(monkeypatch, host="ci-box")
+    line = pff.absent_line("browser-public", "ci-box")
+    assert line.startswith("BROWSER_PUBLIC_ABSENT cap=browser-public host=ci-box")
+    assert kwe.block_on_rail_absent(line) is True
+    hooks.on_rail_absent(line)                              # same run again: deduped
+    (e,) = _events(tid)
+    assert (e["gap_class"], e["tool"], e["requirement_id"], e["host"], e["_run_id"]) == (
+        "rail_absent", "browser_*", "K23", "ci-box", run_id)
+    assert "cap=browser-public" in e["message"]
+    (row,) = [r for r in _ledger(fleet) if r["task_id"] == tid]
+    assert "cap=browser-public" in row["message"]
+
+
 def test_hook_a_old_spelling_still_emits(fleet, monkeypatch):
     tid, _ = _card(monkeypatch)
     from hermes_cli import kanban_worker_exit as kwe
