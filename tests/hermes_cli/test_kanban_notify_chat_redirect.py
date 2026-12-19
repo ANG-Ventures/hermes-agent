@@ -136,6 +136,45 @@ def test_thread_redirected_row_is_not_thread_typed(board, monkeypatch):
         assert (sub["delivery_metadata"] or {}).get("chat_type") in (None, "group")
 
 
+def _live(board, chat):
+    import time
+    db = sqlite3.connect(board / "state.db")
+    db.execute("INSERT INTO sessions (id, source, chat_id, started_at, last_activity_at)"
+               " VALUES (?, 'discord', ?, ?, ?)", (f"s-{chat}", chat, time.time(), time.time()))
+    db.commit()
+    db.close()
+
+
+@pytest.mark.parametrize("inherited", ["sibling_thread", "other_redirected_channel"])
+def test_inherited_row_redirected_to_same_home_is_dropped(board, monkeypatch, inherited):
+    """Prism 6b3f440643e1. The inherited row may sit on a sibling thread of the redirected
+    channel, or on another channel redirected to the same Home; both are rows the redirect
+    moves to this destination, so they lose to it and the child ends with a Home waker."""
+    import tools.kanban_tools as kt
+    cfg = {"kanban": {"notify_chat_redirect": {
+        f"discord:{ALERTS}": {"chat_id": HOME, "scope_id": GUILD},
+        f"discord:{OTHER}": {"chat_id": HOME, "scope_id": GUILD}}}}
+    monkeypatch.setattr(kt, "load_config", lambda: cfg)
+    sibling = "1580000000000000005"
+    row_chat = sibling if inherited == "sibling_thread" else OTHER
+    _live(board, row_chat)
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=parent, platform="discord", chat_id=row_chat,
+                           thread_id=sibling if inherited == "sibling_thread" else None,
+                           chat_type="thread" if inherited == "sibling_thread" else "group",
+                           delivery_mode="notify",
+                           delivery_metadata={"parent_chat_id": ALERTS}
+                           if inherited == "sibling_thread" else None)
+        child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
+        assert [s["chat_id"] for s in kbn.list_notify_subs(conn, child)] == [row_chat]
+        _env(monkeypatch, ALERTS)
+        assert kc._maybe_cli_auto_subscribe(conn, child, boomerang_wake=True)
+        subs = kbn.list_notify_subs(conn, child)
+        assert [(s["chat_id"], s["delivery_mode"] in kbn.NOTIFY_WAKE_MODES) for s in subs] \
+            == [(HOME, True)]
+
+
 def test_unlisted_chat_is_unchanged(board, monkeypatch):
     _env(monkeypatch, OTHER)
     with kb.connect_closing() as conn:
