@@ -1248,7 +1248,29 @@ def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, aband
         return False
 
 
-def emit_abandoned_session_ends(agents, reason):
+def in_flight_turn_ids(agents):
+    """Turn ids in flight on ``agents`` and their live subagents, lock-free.
+
+    For the watchdog's exit log only: it must name the turns even when the
+    record below is stuck, so it takes no lock (a child list is copied as is).
+    Never raises."""
+    ids, seen, stack = [], set(), list(agents or ())
+    while stack:
+        agent = stack.pop()
+        if agent is None or id(agent) in seen:
+            continue
+        seen.add(id(agent))
+        try:
+            stack.extend(list(getattr(agent, "_active_children", None) or ()))
+            turn_id = getattr(agent, "_current_turn_id", None)
+        except Exception:
+            continue
+        if turn_id and turn_id not in ids:
+            ids.append(str(turn_id))
+    return ids
+
+
+def emit_abandoned_session_ends(agents, reason, recorded=None):
     """Record every still-in-flight turn of ``agents`` (and their live
     subagents) as interrupted before the host process abandons them.
 
@@ -1260,7 +1282,8 @@ def emit_abandoned_session_ends(agents, reason):
     the gateway counterpart of cli ``_emit_interrupted_session_end``. Turns
     that already emitted (finished, early-returned) are skipped by the
     per-turn marker, so it is safe to call on every agent. Returns the number
-    of turns it emitted for. Never raises.
+    of turns it emitted for. Never raises. ``recorded``, when given, gets each
+    emitted turn id as it lands (the watchdog reads it if this never returns).
     """
     emitted = 0
     seen = set()
@@ -1296,6 +1319,8 @@ def emit_abandoned_session_ends(agents, reason):
         try:
             if emit_unfinalized_session_end(agent, turn_id, abandoned_reason=reason):
                 emitted += 1
+                if recorded is not None:
+                    recorded.append(str(turn_id))
         finally:
             if token is not None:
                 try:

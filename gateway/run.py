@@ -7549,12 +7549,35 @@ class GatewayRunner(
         """Loop-liveness watchdog pre-exit: the watchdog ``os._exit``s, so no
         drain runs and every in-flight turn would keep its ``turn_api_calls``
         with no ``turns`` row (Apollo 2026-10-01 23:38:35, turn ...:b8249399;
-        r31 G). Record them as abandoned first. Runs on the watchdog thread."""
-        from agent.turn_finalizer import emit_abandoned_session_ends
+        r31 G). Record them as abandoned first. Runs on the watchdog thread.
 
+        Logs the in-flight ids before the record and the outcome after it; the
+        record can block past the watchdog's join (12-18: 3 exits, 23 turns, 0
+        rows, no log line), and then ``_watchdog_pre_exit_report`` says how far
+        it got (t_7bc6400c)."""
+        from agent.turn_finalizer import emit_abandoned_session_ends, in_flight_turn_ids
+
+        self._watchdog_pre_exit_progress = None
         agents = self._abandonable_agents()
+        ids, recorded = in_flight_turn_ids(agents), []
+        self._watchdog_pre_exit_progress = (ids, recorded)
+        logger.warning(
+            "PHASE=watchdog_pre_exit recording %d in-flight turn(s): %s", len(ids), " ".join(ids)
+        )
         if agents:
-            emit_abandoned_session_ends(agents, "loop_liveness_watchdog")
+            emit_abandoned_session_ends(agents, "loop_liveness_watchdog", recorded=recorded)
+        logger.warning("PHASE=watchdog_pre_exit %s", self._watchdog_pre_exit_report())
+
+    def _watchdog_pre_exit_report(self) -> str:
+        """One line: how many in-flight turns the pre-exit hook recorded, and which not."""
+        progress = getattr(self, "_watchdog_pre_exit_progress", None)
+        if not progress:
+            return "in-flight turns not yet listed"
+        ids, recorded = list(progress[0]), set(progress[1])
+        missed = [t for t in ids if t not in recorded]
+        return "recorded %d of %d in-flight turn(s); not recorded: %s" % (
+            len(ids) - len(missed), len(ids), " ".join(missed) or "none",
+        )
 
     async def _emit_abandoned_turn_session_ends(
         self, active_agents: Dict[str, Any]

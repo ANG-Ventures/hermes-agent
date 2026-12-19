@@ -348,6 +348,7 @@ def test_gateway_runner_liveness_guards_start_and_stop():
         # The watchdog os._exits with no drain: in-flight turns are recorded
         # first (r31 G).
         pre_exit=runner._record_abandoned_turns_before_watchdog_exit,
+        pre_exit_report=runner._watchdog_pre_exit_report,
     )
     assert runner._loop_floor_timer_handle is floor_timer
     assert runner._loop_liveness_watchdog is watchdog

@@ -150,6 +150,32 @@ def _log_blocked_loop_site(thread_ident: Optional[int], blocked_s: float) -> Non
         pass
 
 
+# Part of pre_exit_timeout spent draining the async log queue before os._exit.
+_PRE_EXIT_LOG_DRAIN_S = 1.0
+
+
+def _log_unfinished_pre_exit(
+    worker: threading.Thread, waited_s: float, report: Optional[Callable[[], str]]
+) -> None:
+    """The pre-exit hook outlived its bound: say how far it got and where it is stuck. Never raises."""
+    try:
+        try:
+            progress = report() if report is not None else "no progress report"
+        except Exception as exc:
+            progress = f"progress report failed: {exc!r}"
+        site, stack = describe_blocked_loop_thread(worker.ident)
+        logger.critical(
+            "PHASE=watchdog_pre_exit_timeout waited=%.1fs, exiting without it: %s; "
+            "hook stuck at %s; hook-thread stack:\n%s",
+            waited_s,
+            progress,
+            site,
+            stack,
+        )
+    except Exception:
+        pass
+
+
 class _LoopLivenessWatchdogHandle:
     def __init__(self, stop_event: threading.Event, thread: threading.Thread):
         self._stop_event = stop_event
@@ -320,6 +346,7 @@ def start_loop_liveness_watchdog(
     exit_code: int = GATEWAY_SERVICE_RESTART_EXIT_CODE,
     pre_exit: Optional[Callable[[], None]] = None,
     pre_exit_timeout: float = 10.0,
+    pre_exit_report: Optional[Callable[[], str]] = None,
 ) -> Optional[_LoopLivenessWatchdogHandle]:
     """Start an out-of-loop watchdog that hard-exits after missed probes. The caller
     (``GatewayRunner._start_loop_liveness_guards``) enforces the ``gateway.loop_watchdog: false``
@@ -328,6 +355,8 @@ def start_loop_liveness_watchdog(
     ``pre_exit`` runs on a daemon thread right before the hard exit, bounded
     by ``pre_exit_timeout`` (the gateway records its in-flight turns there,
     r31 G). It must not need the event loop, which is wedged by definition.
+    If it is still running at the bound, one CRITICAL line carries
+    ``pre_exit_report()`` and the hook thread's stack (t_7bc6400c).
     """
     stop_event = threading.Event()
     # The thread whose stack names the blocking site when probes go unanswered.
@@ -453,16 +482,29 @@ def start_loop_liveness_watchdog(
             if stop_event.is_set():
                 return
             if pre_exit is not None:
+                # The log drain below comes out of the same budget, so the exit
+                # is no later than before (t_7bc6400c).
+                budget_s = max(_coerce_float(pre_exit_timeout, 10.0), 0.0)
+                drain_s = min(_PRE_EXIT_LOG_DRAIN_S, budget_s / 2)
+                join_s = budget_s - drain_s
+                worker = None
                 try:
                     worker = threading.Thread(
                         target=pre_exit, name="loop-watchdog-pre-exit", daemon=True
                     )
                     worker.start()
-                    worker.join(timeout=pre_exit_timeout)
+                    worker.join(timeout=join_s)
                 except Exception:
                     logger.debug("Loop liveness pre-exit hook failed", exc_info=True)
+                if worker is not None and worker.is_alive():
+                    _log_unfinished_pre_exit(worker, join_s, pre_exit_report)
                 if stop_event.is_set():
                     return
+                # os._exit skips atexit: without a drain the async log queue
+                # (and every line above) can die with the process (#66892).
+                with contextlib.suppress(Exception):
+                    from hermes_logging import drain_log_queue
+                    drain_log_queue(timeout=drain_s)
             _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
             _hard_exit(exit_code)
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
