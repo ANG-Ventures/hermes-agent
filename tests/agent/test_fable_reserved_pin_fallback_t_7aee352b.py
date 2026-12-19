@@ -135,3 +135,40 @@ def test_card_pinned_reservation_move_keeps_the_flagship_gate(monkeypatch, autho
     agent._pending_fallback_error = {"body": fable_reserved_v2().body}
     assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-astra") is refused
     assert kwr.refuse_runtime_failover(agent, "claude-dtlr", "claude-opus-5-5") is False
+
+
+def test_unauthorized_flagship_rung_is_refused_even_when_an_alias_moved_the_model(monkeypatch):
+    """Prism f22d09a8acd9: the stored pin is claude-opus-5-5 but the assignee alias serves
+    claude-opus-4-8, so the ordinary pin rules drop the model constraint. A same-provider Fable rung
+    with no ``flagship override:`` comment must still be refused after ``fable_reserved``."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import model_policy
+
+    monkeypatch.setattr(kwr, "card_pinned_route", lambda: ("claude-opus-5-5", "claude-bpx-24"))
+    monkeypatch.setattr(model_policy, "is_firepower_model", lambda m, c=None: "fable" in str(m))
+    monkeypatch.setattr(kb, "_card_flagship_authorized", lambda conn, tid: False)
+    monkeypatch.setattr(kb, "connect", lambda *a, **k: type("C", (), {"close": lambda s: None})())
+    agent = _agent("claude-opus-4-8")
+    agent.provider = "claude-bpx-24"
+    agent._primary_runtime["provider"] = "claude-bpx-24"
+    agent._pending_fallback_error = {"body": fable_reserved_v2().body}
+    assert kwr.refuse_runtime_failover(agent, "claude-bpx-24", "claude-fable-5-2") is True
+    assert isinstance(agent._kanban_pin_refused_failover, dict)
+
+
+def test_reservation_move_reads_the_dispatchers_ban_list(monkeypatch):
+    """Prism b97e65832d64: the worker's profile config does not ban ``sol``, the host root config
+    (the dispatcher's) does. With no override comment the R1 move onto a sol rung is refused."""
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kwr, "card_pinned_route", lambda: ("claude-opus-5-5", PIN))
+    monkeypatch.setattr(cfg, "load_config", lambda: {"kanban": {}})
+    monkeypatch.setattr(cfg, "read_host_root_config",
+                        lambda: {"kanban": {"banned_worker_model_substrings": ["fable", "astra", "mythos", "sol"]}})
+    monkeypatch.setattr(kb, "_card_flagship_authorized", lambda conn, tid: False)
+    monkeypatch.setattr(kb, "connect", lambda *a, **k: type("C", (), {"close": lambda s: None})())
+    agent = _agent()
+    agent._pending_fallback_error = {"body": fable_reserved_v2().body}
+    assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-sol") is True
+    assert kwr.refuse_runtime_failover(agent, "claude-dtlr", "claude-opus-5-5") is False

@@ -281,12 +281,14 @@ def _pending_pin_refusal(agent) -> Optional[str]:
 def _fallback_flagship_unauthorized(to_model) -> bool:
     """The dispatcher's flagship gate on a fallback rung (``fallback_flagship_banned``), applied
     to the R1 runtime move: a flagship ``to_model`` needs the card's ``flagship override:``
-    comment (Prism 01fb733b86d9). Fails closed: an unreadable board or policy keeps the pin."""
+    comment (Prism 01fb733b86d9). The ban list is the dispatcher's too: this worker runs under
+    its assignee's HERMES_HOME, so the host ROOT config is read as well and either one banning
+    the model is enough (Prism b97e65832d64). Fails closed: an unreadable board or policy refuses."""
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import load_config, read_host_root_config
         from hermes_cli.model_policy import is_firepower_model
 
-        if not is_firepower_model(to_model, load_config()):
+        if not any(is_firepower_model(to_model, cfg) for cfg in (load_config(), read_host_root_config())):
             return False
         from hermes_cli import kanban_db as kb
 
@@ -319,9 +321,13 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     pinned_model, pinned = card_pinned_route()
     if not pinned and not pinned_model:
         return False
-    if (_pending_pin_refusal(agent) == PIN_FABLE_RESERVED
-            and not _fallback_flagship_unauthorized(to_model)):
-        return False    # R1: move on (recorded as worker_route_substituted, stage=runtime)
+    if _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
+        if not _fallback_flagship_unauthorized(to_model):
+            return False    # R1: move on (recorded as worker_route_substituted, stage=runtime)
+        # An unauthorized flagship rung is refused outright, never handed to the ordinary pin
+        # allowances below, which can admit any model on the pinned provider (Prism f22d09a8acd9).
+        return _record_pin_refusal(agent, pinned or _norm(getattr(agent, "provider", "")),
+                                   to_provider, to_model, reason)
     primary = getattr(agent, "_primary_runtime", None)
     primary = primary if isinstance(primary, dict) else {}
     serving = str(primary.get("provider") or getattr(agent, "provider", "") or "").strip().lower()
@@ -345,13 +351,18 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
             return False
         if _is_sibling_pool_same_model(pinned, to_provider, serving_model, to_model):
             return False
+    return _record_pin_refusal(agent, pinned or serving, to_provider, to_model, reason)
+
+
+def _record_pin_refusal(agent, provider, to_provider, to_model, reason) -> bool:
+    """Mark the agent and write the one ``worker_route_pin_refused`` event; always True."""
     reason_value = str(getattr(reason, "value", reason) or "") or None
     if not isinstance(getattr(agent, "_kanban_pin_refused_failover", None), dict):
         agent._kanban_pin_refused_failover = {
-            "provider": pinned or serving, "to_provider": to_provider, "reason": reason_value,
+            "provider": provider, "to_provider": to_provider, "reason": reason_value,
         }
         record_worker_route_pin_refused(
-            provider=pinned or serving, model=getattr(agent, "model", None),
+            provider=provider, model=getattr(agent, "model", None),
             reason=reason_value, rate_limited=reason_value in _RATE_LIMIT_REASONS,
             stage="runtime", to_provider=to_provider, to_model=to_model,
         )
