@@ -66,6 +66,38 @@ def test_boomerang_create_from_alerts_subscribes_home(board, monkeypatch):
         assert _subs(conn, tid) == [(HOME, "")]
 
 
+def test_thread_under_redirected_channel_subscribes_home(board, monkeypatch):
+    """Prism ff1618bf0463. The Discord adapter's thread shape (plugins/platforms/discord/
+    adapter.py build_source): chat_id AND thread_id are the thread, chat_type 'thread',
+    parent_chat_id the channel. The redirect keyed on the channel must still apply."""
+    thread = "1580000000000000002"
+    _env(monkeypatch, thread, thread=thread)
+    monkeypatch.setenv("HERMES_SESSION_CHAT_TYPE", "thread")
+    monkeypatch.setenv("HERMES_SESSION_PARENT_CHAT_ID", ALERTS)
+    monkeypatch.setenv("HERMES_SESSION_SCOPE_ID", GUILD)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="worker")
+        assert kc._maybe_cli_auto_subscribe(conn, tid, boomerang_wake=True)
+        assert _subs(conn, tid) == [(HOME, "")]
+
+
+def test_thread_exact_key_wins_over_parent_channel(board, monkeypatch):
+    """A redirect keyed on the thread itself is matched before the parent channel's."""
+    import tools.kanban_tools as kt
+    thread = "1580000000000000003"
+    cfg = {"kanban": {"notify_chat_redirect": {
+        f"discord:{ALERTS}": {"chat_id": HOME, "scope_id": GUILD},
+        f"discord:{thread}": {"chat_id": OTHER, "scope_id": GUILD}}}}
+    monkeypatch.setattr(kt, "load_config", lambda: cfg)
+    _env(monkeypatch, thread, thread=thread)
+    monkeypatch.setenv("HERMES_SESSION_CHAT_TYPE", "thread")
+    monkeypatch.setenv("HERMES_SESSION_PARENT_CHAT_ID", ALERTS)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="worker")
+        assert kc._maybe_cli_auto_subscribe(conn, tid, boomerang_wake=True)
+        assert _subs(conn, tid) == [(OTHER, "")]
+
+
 def test_unlisted_chat_is_unchanged(board, monkeypatch):
     _env(monkeypatch, OTHER)
     with kb.connect_closing() as conn:

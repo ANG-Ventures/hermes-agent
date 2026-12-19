@@ -2096,10 +2096,17 @@ def _redirect_notify_chat(target: dict[str, Any]) -> dict[str, Any]:
     instead, so handbacks never land there (Ace 2026-09-16; replaces the
     kanban-notify-route-sweep cron that moved them after the fact). Every auto path
     (CLI create, boomerang wake, agent tool) goes through here. Thread and parent
-    belong to the old channel and are dropped. Unreadable config: target unchanged."""
+    belong to the old channel and are dropped. Unreadable config: target unchanged.
+
+    A Discord thread carries the thread id in ``chat_id`` and its channel in
+    ``delivery_metadata.parent_chat_id`` (Prism ff1618bf0463): the exact chat's key is
+    matched first, then the parent channel's."""
     try:
         redirects = cfg_get(load_config(), "kanban", "notify_chat_redirect", default=None) or {}
+        parent = (target.get("delivery_metadata") or {}).get("parent_chat_id")
         to = redirects.get(f"{target['platform']}:{target['chat_id']}")
+        if to is None and parent:
+            to = redirects.get(f"{target['platform']}:{parent}")
     except Exception:
         return target
     if not isinstance(to, dict) or not to.get("chat_id"):
