@@ -99,18 +99,22 @@ def register_credential_redaction_value(name: str, value) -> None:
             _vault_bucket_add_locked(scope, _redaction_forms(displaced))
 
 
-def redact_registered_vault_values(text: str) -> str:
+def redact_registered_vault_values(text: str, *, process_values: bool = True) -> str:
     """Exact-substring scrub of every vault secret / configured credential registered for the current profile,
     every value served this session, and every never-print op-cache value (t_68a28e58). Valid JSON in stays
-    valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``)."""
+    valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``).
+    ``process_values=False``: only the whole-vault op-cache values, which every process on the host reads alike
+    (the values registered in this process and those served to this session are left out; t_6bc68fc2)."""
     if not isinstance(text, str) or not text:
         return text
-    return _exact_json_guard(text)
+    return _exact_json_guard(text, process_values=process_values)
 
 
-def _exact_masker():
+def _exact_masker(process_values: bool = True):
     """The exact-value passes as one function, with the registered values read once (a JSON walk calls it
-    per string)."""
+    per string). ``process_values=False``: the whole-vault pass alone."""
+    if not process_values:
+        return redact_vault_values
     with _VAULT_REDACTION_LOCK:
         scope = _vault_scope()
         values = {*(_VAULT_REDACTION_VALUES.get(scope) or ())}
@@ -130,14 +134,14 @@ def _exact_masker():
 _EXACT_MASK_OUTSIDE_ESCAPE_RE = re.compile(r"(?<!\\)(?:«redacted-vault-secret»|«redacted-served-secret»)")
 
 
-def _exact_json_guard(text: str) -> str:
+def _exact_json_guard(text: str, process_values: bool = True) -> str:
     """The exact-value masks, JSON-aware. A raw match can start inside an escape (``\\n`` then a value
     that begins with ``n``) and break the document (Prism 7d2d5807b9d5), and a value written with escapes
     (``\\u004f``, ``\\/``) has no raw match at all (Prism 0f5fdd26f188). So when the raw result no longer
     parses, or the input holds a backslash, each decoded string (keys included) is masked and the document
     is written back in its own layout. A value spanning JSON syntax stays masked even when that breaks the
     document (masked beats parseable, Prism 21ae4e934ebc)."""
-    exact = _exact_masker()
+    exact = _exact_masker(process_values)
     out = exact(text)
     body = text.strip()
     if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
@@ -1598,7 +1602,7 @@ def _json_layout(doc, body: str) -> dict:
     return {} if re.search(r'[,:] ["{\[\d\-tfn]', body) else {"separators": (",", ":")}
 
 
-def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
+def _json_structural_guard(raw, out: str, leaf, field_mask, process_values: bool = True) -> str:
     """Masked beats parseable: the rebuild may never return less masked than the pattern pass (``out``)."""
     if not isinstance(raw, str) or not isinstance(out, str) or _JSON_GUARD_OFF.get():
         return out
@@ -1625,7 +1629,7 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
             return out
     except (ValueError, RecursionError):
         src = raw
-        body = redact_registered_vault_values(raw.strip())
+        body = redact_registered_vault_values(raw.strip(), process_values=process_values)
         try:
             doc = parse(body)
         except (ValueError, RecursionError):
@@ -1653,7 +1657,7 @@ def _json_structural_guard(raw, out: str, leaf, field_mask) -> str:
             # the pass removes is something new, and then the pattern output of the input stands.
             if any(t not in again for t in _json_words(redacted, set())):
                 return out
-    if redact_registered_vault_values(rebuilt) != rebuilt:  # a registered value is back: discard the rebuild
+    if redact_registered_vault_values(rebuilt, process_values=process_values) != rebuilt:  # a registered value is back: discard the rebuild
         return out
     if rebuilt != out and _guard_unmasks(raw, out, rebuilt):
         return out
@@ -1692,8 +1696,11 @@ def _json_words(value, acc: set) -> set:
 
 def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = False,
                           file_read: bool = False, secret_file: bool = False,
-                          redact_url_credentials: bool = False) -> str:
+                          redact_url_credentials: bool = False, process_values: bool = True) -> str:
     """Apply all redaction patterns to a block of text.
+
+    ``process_values=False``: the exact-value pass uses only the whole-vault values (see
+    :func:`redact_registered_vault_values`), so the result does not depend on which process or session runs it.
 
     Safe on any string. Enabled by default (``security.redact_secrets: false``
     disables); ``force=True`` is for safety boundaries that must never return
@@ -1737,7 +1744,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         return text
     raw = text
     # Vault secrets are a hard model-egress boundary: scrubbed regardless of the redact_secrets preference.
-    text = redact_registered_vault_values(text)
+    text = redact_registered_vault_values(text, process_values=process_values)
     if not (force or _redact_enabled()):
         return text
     # ``secret_file`` is authoritative: a caller that classified the source as secret-bearing must not
@@ -1810,9 +1817,10 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     if file_read:  # file content keeps its bytes; a re-serialised document would be written back by an edit
         return text
     kwargs = {"force": force, "code_file": code_file, "secret_file": secret_file,
-              "redact_url_credentials": redact_url_credentials}
+              "redact_url_credentials": redact_url_credentials, "process_values": process_values}
     return _json_structural_guard(
-        raw, text, lambda s: redact_sensitive_text(s, **kwargs), None if code_file else _json_key_field_mask)
+        raw, text, lambda s: redact_sensitive_text(s, **kwargs), None if code_file else _json_key_field_mask,
+        process_values)
 
 
 # Commands whose stdout is an env-var dump: terminal redaction runs the
@@ -1974,14 +1982,15 @@ REDACTION_UNAVAILABLE = "[redaction-unavailable]"
 _BEARER_RESIDUE_RE = re.compile(r"\bBearer\s+(?:\[[^\]]+\]|[A-Za-z0-9._~+/-]{20,}=*)", re.IGNORECASE)
 
 
-def redact_for_egress(text: str) -> str:
+def redact_for_egress(text: str, *, process_values: bool = True) -> str:
     """The one scrub for text leaving the process for a remote reader (chat platforms, A2A peers,
     telemetry). ``redact_sensitive_text(force=True)`` — the only secret-pattern list — plus a bearer
     sweep, because a ``Bearer <opaque>`` value with no vendor prefix carries no shape the prefix
-    matcher can key on. Fails CLOSED: if the redactor raises, the raw text is never returned."""
+    matcher can key on. Fails CLOSED: if the redactor raises, the raw text is never returned.
+    ``process_values=False``: process-independent (the pattern list and the whole-vault values only)."""
     text = str(text or "")
     try:
-        text = redact_sensitive_text(text, force=True)
+        text = redact_sensitive_text(text, force=True, process_values=process_values)
     except Exception:
         return REDACTION_UNAVAILABLE
     if "earer" in text:

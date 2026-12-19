@@ -146,7 +146,10 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
     :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
-    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
+    runtime's one secret-pattern list, fail closed) would change it. That check is process-independent
+    (``process_values=False``: the pattern list and the whole-vault op-cache values only, never values served to
+    the current session or registered in this process), so an operator shell and the sync cron decide the same
+    text alike (t_6bc68fc2). A refusal names the field, never the value."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
@@ -157,7 +160,7 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
         from agent.redact import redact_for_egress
-        if redact_for_egress(value) != value:
+        if redact_for_egress(value, process_values=False) != value:
             raise TransportRefused(f"egress:{SECRET_PATTERN}:{field}")
         return value
     try:
