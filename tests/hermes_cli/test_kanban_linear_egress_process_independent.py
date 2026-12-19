@@ -80,6 +80,27 @@ def test_a_refusal_by_the_process_that_knows_the_value_holds_in_one_that_does_no
         assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
+def test_a_link_does_not_create_the_issue_of_a_child_the_board_refused(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 97e560635543: sending a link creates its child's missing issue; that implicit send honours the row."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch, real_text=REAL)
+    child = kb.create_task(conn, title="Tile labels", body=f"Label for the left tile: {KNOWN}.")
+    parent = kb.create_task(conn, title="Clean parent", body="Nothing to hide here.")
+    kb.link_tasks(conn, parent, child)
+    conn.close()
+
+    _process(monkeypatch, knows=True)                                    # A: refuses the child, writes the row
+    assert cli("linear-sync")["exit"] == 3
+    assert ("card", "body") in _rows()
+    _process(monkeypatch, knows=False)                                   # B: its redactor passes the text
+    step = cli("linear-sync")
+    assert step["exit"] == 3, step
+    assert KNOWN not in fake.sent_text()
+    assert not any(i.get("description") == f"Label for the left tile: {KNOWN}." for i in fake.issues.values())
+    assert re.search(rf"pending {parent}: link {parent}>{child}: egress:{lt.SECRET_PATTERN}:body", step["stdout"]), step
+
+
 def test_a_pattern_list_secret_is_refused_in_both_with_no_row_needed(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
     _inject(monkeypatch, fake)
