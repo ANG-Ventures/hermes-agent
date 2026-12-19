@@ -127,45 +127,94 @@ def test_r4_one_exclusive_lock_second_holder_waits(tmp_path):
 
 # --- R5: drained unenrol ------------------------------------------------------------------------------------------
 
-_ARM = """
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, {repo!r})
-from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_linear_rebuild as rb
-from tests.hermes_cli import kanban_public_oracle as oracle
-home = Path(os.environ["HERMES_HOME"])
-with kb.connect_closing(kb.kanban_db_path()) as conn:
-    if {enrol!r}:
-        rb.enrol(conn, "synthetic-linear")
-        rb.unenrol(conn)
-trace = oracle.run_arm(home)
-for step in trace["steps"]:
-    for db in step["state"].values():
-        for name in [n for n in db if n.startswith("kanban_capture_unenrolled_")]:
-            del db[name]
-        # pinned exception: the init receipt stores SQLite's schema cookie, which counts every DDL ever run on
-        # the file (enrol and unenrol are DDL), so its value differs; the receipt's signature is still compared
-        for receipt in db.get("kanban_initialization", []):
-            receipt["schema_version"] = "<schema cookie>"
-Path({out!r}).write_text(json.dumps(trace, sort_keys=True, default=str))
-"""
+_ENROL_KEY = "KANBAN_LINEAR_ARM_ENROL"
 
 
-def _arm(tmp_path: Path, name: str, enrol: bool) -> dict:
-    home = tmp_path / name / ".hermes"
-    home.mkdir(parents=True)
-    out = tmp_path / f"{name}.json"
+def _arm_main(argv: list[str]) -> int:
+    """One R5 arm: (enrol then unenrol when the job asked for it,) then the public lifecycle oracle on the board.
+
+    Run as a forked child of the #983 zygote (``kanban_worker_store_parity.serve``), which pays the interpreter
+    start-up once for both arms; the child takes the arm's environment before this runs (t_c91d0450)."""
+    from tests.hermes_cli import kanban_public_oracle as oracle
+
+    out = Path(argv[argv.index("--out") + 1])
+    enrol = os.environ.pop(_ENROL_KEY, "") == "1"          # never seen by the oracle run
+    home = Path(os.environ["HERMES_HOME"])
+    with kb.connect_closing(kb.kanban_db_path()) as conn:
+        if enrol:
+            rb.enrol(conn, NS)
+            rb.unenrol(conn)
+    parser = {}
+
+    def cli(self, argv_):
+        # ``oracle.Runner._cli`` with the parser built once per arm instead of once per CLI step (as the CLI and
+        # worker parity twins do, #983/#1001); parsing and dispatch are unchanged
+        import argparse
+        import contextlib
+        import io
+
+        from hermes_cli import kanban as kc
+
+        if "p" not in parser:
+            wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
+            parser["p"] = kc.build_parser(wrap.add_subparsers(dest="_top"))
+        o, e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
+            try:
+                rc = kc.kanban_command(parser["p"].parse_args(argv_))
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 2
+        return {"exit": rc, "stdout": o.getvalue(), "stderr": e.getvalue()}
+
+    oracle.Runner._cli = cli
+    trace = oracle.run_arm(home)
+    for step in trace["steps"]:
+        for db in step["state"].values():
+            for name in [n for n in db if n.startswith("kanban_capture_unenrolled_")]:
+                del db[name]
+            # pinned exception: the init receipt stores SQLite's schema cookie, which counts every DDL ever run on
+            # the file (enrol and unenrol are DDL), so its value differs; the receipt's signature is still compared
+            for receipt in db.get("kanban_initialization", []):
+                receipt["schema_version"] = "<schema cookie>"
+    out.write_text(json.dumps(trace, sort_keys=True, default=str), encoding="utf-8")
+    return 0
+
+
+def _env(home: Path) -> dict:
+    # No PYTHONDONTWRITEBYTECODE (as in the parity twins, #983): bytecode is read from and written to the checkout's
+    # __pycache__, as for the pytest process itself.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(home.parent), "HERMES_HOME": str(home),
-           "PYTHONPATH": str(REPO), "PYTHONDONTWRITEBYTECODE": "1"}
+           "PYTHONPATH": str(REPO)}
     for key in ("TZ", "LANG", "LC_ALL", "TMPDIR"):
         if key in os.environ:
             env[key] = os.environ[key]
-    src = textwrap.dedent(_ARM).format(repo=str(REPO), enrol=enrol, out=str(out))
-    proc = subprocess.run([sys.executable, "-c", src], cwd=str(REPO), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=900)
-    assert proc.returncode == 0, proc.stderr[-4000:]
-    return json.loads(out.read_text(encoding="utf-8-sig"))
+    return env
+
+
+def _arms(tmp_path: Path, arms: dict[str, bool]) -> dict[str, dict]:
+    """``name -> enrol``: every arm in its own process and board home, forked together from one zygote."""
+    spec = []
+    for name, enrol in arms.items():
+        home = tmp_path / name / ".hermes"
+        home.mkdir(parents=True)
+        env = dict(_env(home), **({_ENROL_KEY: "1"} if enrol else {}))
+        spec.append({"name": name, "env": env, "out": str(tmp_path / f"{name}.json"), "scenario": None,
+                     "log": str(tmp_path / f"{name}.log")})
+    zygote = tmp_path / "zygote" / ".hermes"
+    zygote.mkdir(parents=True)
+    jobs, results = tmp_path / "jobs.json", tmp_path / "results.json"
+    jobs.write_text(json.dumps(spec), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-m", "tests.hermes_cli.test_kanban_linear_rebuild", "--serve",
+                           str(jobs), str(results), str(len(spec))], cwd=str(REPO), env=_env(zygote),
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
+    assert proc.returncode == 0, f"zygote failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
+    rcs = json.loads(results.read_text(encoding="utf-8"))
+    traces = {}
+    for job in spec:
+        log = Path(job["log"]).read_text(encoding="utf-8", errors="replace")
+        assert rcs.get(job["name"]) == 0, f"arm {job['name']} failed rc={rcs.get(job['name'])}:\n{log[-4000:]}"
+        traces[job["name"]] = json.loads(Path(job["out"]).read_text(encoding="utf-8-sig"))
+    return traces
 
 
 def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, all_assignees_spawnable):
@@ -222,7 +271,8 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
 
     # differential: the public lifecycle oracle on an unenrolled board vs a never-enrolled board
     from tests.hermes_cli import kanban_public_oracle as oracle
-    never, rolled = _arm(tmp_path, "never", False), _arm(tmp_path, "rolled", True)
+    arms = _arms(tmp_path, {"never": False, "rolled": True})
+    never, rolled = arms["never"], arms["rolled"]
     assert oracle.first_divergence(never, rolled) is None
 
 
@@ -260,3 +310,11 @@ def test_r5_unenrol_reads_conflicts_after_its_poll(tmp_path):
     rb.unenrol(conn, named=[a], poll=lambda: conflict(path, a))
     assert cap.enrollment(conn) is None
     conn.close()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--serve"]:
+        from tests.tools import kanban_worker_store_parity as parity
+
+        sys.exit(parity.serve(Path(sys.argv[2]), Path(sys.argv[3]), int(sys.argv[4]), entry=_arm_main))
+    sys.exit(_arm_main(sys.argv[1:]))
