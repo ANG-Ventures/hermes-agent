@@ -291,6 +291,16 @@ def test_lowercase_assignment_redacted_even_with_our_card_url_in_the_document():
     assert "kanban.ace/t/" in body and "example-password-1234" not in body
 
 
+def test_assignment_line_redacted_when_the_summary_also_carries_a_url():
+    """Prism c14a2ff5e982: a URL on another line of the same text must not switch the assignment rule off."""
+    g = FakeGh()
+    _check(g, _proof(g, summary="db_password=example-password-1234\nlive-evidence: https://example.com/run/42",
+                     metadata={"note": "api_secret=sekrit-value-9876\nsee https://example.com/x"}))
+    body = g.puts[0][1]["body"]
+    assert "example-password-1234" not in body and "sekrit-value-9876" not in body
+    assert "https://example.com/run/42" in body
+
+
 def test_live_head_mode_pins_to_the_head_github_reports():
     g = FakeGh()
     st = _proof(g)("o/r", 5, None)

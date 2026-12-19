@@ -165,13 +165,27 @@ def redact(text: str) -> str:
     """Prism ef05c6be8932: the artifact is readable by everyone who can read the PR. Mask credentials (the
     agent's own patterns, forced on, URL userinfo and credential query params too) before anything leaves."""
     from agent.redact import redact_sensitive_text
-    return redact_sensitive_text(text, force=True, redact_url_credentials=True)
+
+    def _r(t):
+        return redact_sensitive_text(t, force=True, redact_url_credentials=True)
+    # Prism c14a2ff5e982: a URL anywhere in a text turns off the lowercase assignment rule for all of it, so each
+    # line is also redacted on its own; the whole-text pass still catches multi-line shapes.
+    return _r("\n".join(_r(line) for line in (text or "").split("\n")))
 
 
 def redact_tree(value):
     """Leaf-by-leaf redaction of a JSON-compatible structure (keys and nested JSON strings too)."""
     from agent.redact import redact_sensitive_json
-    return redact_sensitive_json(value, json_strings=True, force=True, redact_url_credentials=True)
+
+    def _walk(v):   # then each string leaf line by line (c14a2ff5e982), keys kept
+        if isinstance(v, str):
+            return redact(v)
+        if isinstance(v, dict):
+            return {k: _walk(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [_walk(x) for x in v]
+        return v
+    return _walk(redact_sensitive_json(value, json_strings=True, force=True, redact_url_credentials=True))
 
 
 def handback_text(summary: Optional[str], result: Optional[str]) -> str:
@@ -337,7 +351,7 @@ def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str
                 status = f"{status}: live head read failed: {str(exc)[:160]}"
                 _log.warning("pr proof: %s#%s %s (handback continues)", repo, number, status)
                 return status
-        key = (repo.lower(), int(number), head)
+        key = (repo, int(number), head)
         if key in done:
             return f"skipped: already tried at this head this handback ({done[key]})"
         try:
