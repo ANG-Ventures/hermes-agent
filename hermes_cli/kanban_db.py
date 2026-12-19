@@ -14354,6 +14354,7 @@ def _live_owners_of_path(
 
     found: set = set()
     all_owners: set = set()
+    ancestors: list = []
     cwd_in_path: Optional[bool] = None
     with contextlib.ExitStack() as stack:
         conns = []
@@ -14426,6 +14427,11 @@ def _live_owners_of_path(
                         cwd_in_path = _process_cwd_within(resolved)
                     if not cwd_in_path:
                         continue
+                elif path_in and not stored_in:
+                    # Strictly above the candidate: decided below, once every
+                    # board's direct owners are known.
+                    ancestors.append((c, row["id"]))
+                    continue
                 ids.add(row["id"])
             all_owners.update(ids)
             for tid in ids:
@@ -14433,6 +14439,24 @@ def _live_owners_of_path(
                     found.add(tid)
             for tid in readers:
                 if live_only and _task_has_live_run(c, tid):
+                    found.add(tid)
+        # When the candidate has its own owner (a row naming it or a path
+        # beneath it, e.g. card t_x for <repo>/.worktrees/t_x), an enclosing
+        # row (a dir: card on the repo root) takes the dir:home rule: it owns
+        # only when live AND a process has its cwd inside. Otherwise non-live
+        # repo-root rows make every done worktree <ambiguous-owner>
+        # (t_e8e4352f: 262 reaper refusals on 2026-12-19). With no direct
+        # owner, enclosing rows still own it, fail-closed as before.
+        direct = bool(all_owners)
+        for c, tid in ancestors:
+            if not direct:
+                all_owners.add(tid)
+                if not live_only or _task_has_live_run(c, tid):
+                    found.add(tid)
+            elif live_only and _task_has_live_run(c, tid):
+                if cwd_in_path is None:
+                    cwd_in_path = _process_cwd_within(resolved)
+                if cwd_in_path:
                     found.add(tid)
     if live_only and not found:
         if not all_owners:

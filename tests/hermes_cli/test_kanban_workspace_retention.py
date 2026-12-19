@@ -859,3 +859,106 @@ def test_sandbox_with_native_pin_in_other_case_still_refuses(tmp_path, monkeypat
         kb.kanban_db_path()
     with pytest.raises(kb.KanbanPinDivergenceError):
         kb.kanban_db_path("default")
+
+
+# t_e8e4352f: the reaper's live-refusal retry on 2026-12-19 refused 262 done
+# worktrees as <ambiguous-owner>: non-live dir: rows on the repo root
+# (~/.hermes/hermes-agent) counted as owners of <repo>/.worktrees/t_x. Outside
+# the managed root, an enclosing row now takes the dir:home rule whenever the
+# candidate has its own owner.
+
+
+def _repo_worktree(tmp_path, n_root_rows: int, root_status: str = "done"):
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "t_wt"
+    wt.mkdir(parents=True)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    roots = []
+    for i in range(n_root_rows):
+        tid = _mktask(f"dir card on the repo root {i}")
+        extra = ({"claim_expires": int(time.time()) + 3600}
+                 if root_status == "running" else {})
+        _set(tid, status=root_status, workspace_kind="dir",
+             workspace_path=str(repo), **extra)
+        roots.append(tid)
+    return repo, wt, own, roots
+
+
+def test_non_live_repo_root_rows_do_not_make_a_done_worktree_ambiguous(
+        kanban_home, tmp_path):
+    """The reaper's lane: a clean, pushed linked worktree of a done card,
+    under a repo root that three non-live dir: cards name."""
+    import shutil
+    from hermes_cli import kanban_db_workspace as kbw
+    if shutil.which("git") is None:  # pragma: no cover - env dependent
+        pytest.skip("git not available")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, check=False, timeout=60)
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-b", "main", cwd=repo)
+    git("config", "user.email", "t@example.com", cwd=repo)
+    git("config", "user.name", "T", cwd=repo)
+    git("remote", "add", "origin", str(remote), cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-m", "init", cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    wt = repo / ".worktrees" / "t_wt"
+    res = git("worktree", "add", "--detach", str(wt), "main", cwd=repo)
+    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
+        pytest.skip("git worktree add unavailable: %s" % res.stderr)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    for i in range(3):
+        _set(_mktask(f"dir card on the repo root {i}"), status="done",
+             workspace_kind="dir", workspace_path=str(repo))
+
+    assert kb._live_owners_of_path(wt) == []
+    with kb.connect_closing() as conn:
+        kbw._cleanup_worktree_workspace(own, str(wt), None, conn=conn,
+                                        reason="live-refusal-retry")
+    audit = kb.workspace_deletion_log_path().read_text(encoding="utf-8")
+    assert "ambiguous-owner" not in audit, audit
+    assert not wt.exists(), audit
+
+
+def test_live_repo_root_row_with_a_cwd_inside_still_refuses(
+        kanban_home, tmp_path, monkeypatch):
+    _, wt, _, roots = _repo_worktree(tmp_path, n_root_rows=2,
+                                     root_status="running")
+    (wt / "sub").mkdir()
+    _fake_lsof(monkeypatch, _listing(str(wt / "sub")))
+    assert kb._live_owners_of_path(wt) == sorted(roots)
+
+
+def test_live_repo_root_row_with_no_cwd_inside_does_not_own(
+        kanban_home, tmp_path, monkeypatch):
+    repo, wt, _, _ = _repo_worktree(tmp_path, n_root_rows=1,
+                                    root_status="running")
+    _fake_lsof(monkeypatch, _listing(str(repo)))
+    assert kb._live_owners_of_path(wt) == []
+
+
+def test_enclosing_rows_still_own_a_path_with_no_owner_of_its_own(
+        kanban_home, tmp_path):
+    """Control: no row names the candidate, so the enclosing rows keep owning
+    it, and two non-live ones stay <ambiguous-owner> (fail closed)."""
+    repo, _, _, roots = _repo_worktree(tmp_path, n_root_rows=2)
+    stray = repo / "stray"
+    stray.mkdir()
+    assert kb._live_owners_of_path(stray) == ["<ambiguous-owner>", *sorted(roots)]
+
+
+def test_two_exact_owners_of_a_worktree_stay_ambiguous(kanban_home, tmp_path):
+    _, wt, own, _ = _repo_worktree(tmp_path, n_root_rows=2)
+    other = _mktask("second done card naming the same worktree")
+    _set(other, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    assert kb._live_owners_of_path(wt) == [
+        "<ambiguous-owner>", *sorted([own, other])]
