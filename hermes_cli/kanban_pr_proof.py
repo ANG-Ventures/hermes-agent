@@ -17,6 +17,9 @@ any update-branch), the same handback path the Intent block rides (``kanban_db.c
 * Once per handback: the applier remembers ``(repo, number, head)``; the gate's re-arm second pass attaches nothing.
 * Markdown only (``generic``): the content is built from worker text, and an HTML artifact runs JS in the reader's
   browser. One name per producer, so a new head makes a new version and the older ones show Outdated.
+* Visibility (operator send-back 2026-12-18): the repo's ``visibility`` is read first (cached per repo). Only a
+  ``private`` repo gets the full proof; a public or internal repo gets the Verification lines alone (no summary,
+  metadata, command output, card links or attachment names); an unreadable visibility attaches nothing.
 * Fail-open: any failure is one log line plus ``entry["proof"]`` in the handoff metadata; it never blocks a handback.
   Kill switch ``KANBAN_PR_PROOF=0`` / ``KANBAN_HANDOFF_PR_PROOF=0`` (env) or ``kanban.pr_proof: false`` (config).
 """
@@ -51,6 +54,8 @@ LINK_KEYS = ("screenshot", "screenshots", "links", "urls", "evidence", "attachme
 COUNT_KEYS = ("tests", "tests_run", "tests_passed", "tests_failed", "revert_fails", "live_evidence")
 URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 _TIMEOUT_S = 30
+VISIBILITY_TTL_S = 3600
+_visibility_cache: dict = {}   # repo -> (visibility, read_at); only successful reads are cached
 
 GhFn = Callable[..., str]                      # (args, stdin=None) -> stdout; raises on failure
 ProofFn = Callable[..., str]                   # (repo, number, head|None) -> status for the handoff metadata
@@ -111,15 +116,19 @@ def _urls(val) -> list:
 
 
 def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, head: str,
-                   summary: Optional[str], metadata: Optional[dict], attachments: list) -> str:
+                   summary: Optional[str], metadata: Optional[dict], attachments: list,
+                   public: bool = False) -> str:
+    """``public``: the repo is not private, so only the Verification claims go out: no title, card URL, summary,
+    metadata, command output, links or attachment names (worker text carries internal hosts, paths, output)."""
     # Prism ef05c6be8932 (r2): redact each worker-supplied field BEFORE it is assembled with our own URLs; the
     # whole-document pass below stays as a backstop.
     meta = redact_tree(metadata) if isinstance(metadata, dict) else {}
     summary = redact(str(summary or "")) if summary else summary
     title = redact(title) if title else title
     lines = [x.rstrip() for x in str(summary or "").splitlines() if x.strip()]
-    out = [f"# Worker proof: `{task_id}`" + (f" {_inline(title)}" if title else ""), ""]
-    out.append(f"- Card: {CARD_URL % task_id}" + (f" (run {run_id})" if run_id is not None else ""))
+    out = [f"# Worker proof: `{task_id}`" + (f" {_inline(title)}" if title and not public else ""), ""]
+    if not public:
+        out.append(f"- Card: {CARD_URL % task_id}" + (f" (run {run_id})" if run_id is not None else ""))
     out.append(f"- PR: {repo}#{number}, head `{head}`. This artifact describes that head only.")
     out.append(f"- Written at handback: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}")
 
@@ -133,6 +142,10 @@ def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, 
                 val = meta[key]
                 ver.append(f"{label}: {val if isinstance(val, (str, int, float)) else json.dumps(val, default=str)}")
     out += ["", "## Verification", ""] + [f"- {_inline(x)}" for x in ver or ["(the handback carries no verification line)"]]
+    if public:
+        out += ["", "Public repository: only the verification lines are published here; the full evidence is on "
+                    "the card."]
+        return _capped(redact("\n".join(out) + "\n"))
 
     cmds = [(k, meta[k]) for k in COMMAND_KEYS if meta.get(k) not in (None, "", {}, [])]
     if cmds:
@@ -155,10 +168,25 @@ def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, 
     out += ["", "## Handback summary", "", _block(str(summary or "(empty)"))]
     if meta:
         out += ["", "## Handback metadata", "", _block(json.dumps(meta, indent=2, sort_keys=True, default=str), "json")]
-    body = redact("\n".join(out) + "\n")
+    return _capped(redact("\n".join(out) + "\n"))
+
+
+def _capped(body: str) -> str:
     if len(body.encode("utf-8")) > BODY_CAP:
         body = body.encode("utf-8")[:BODY_CAP].decode("utf-8", errors="ignore") + "\n\n[... cut at the size cap ...]\n"
     return body
+
+
+def repo_visibility(repo: str, gh: GhFn) -> str:
+    """``private`` / ``public`` / ``internal`` from ``GET repos/{repo}``, cached per repo; raises when unreadable."""
+    hit = _visibility_cache.get(repo)
+    if hit and time.monotonic() - hit[1] < VISIBILITY_TTL_S:
+        return hit[0]
+    vis = json.loads(gh([f"repos/{repo}"]) or "{}").get("visibility")
+    if vis not in ("private", "public", "internal"):
+        raise Refused(f"repo visibility unreadable for {repo} (got {str(vis)[:40]!r}); nothing attached")
+    _visibility_cache[repo] = (vis, time.monotonic())
+    return vis
 
 
 def redact(text: str) -> str:
@@ -355,9 +383,18 @@ def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str
         if key in done:
             return f"skipped: already tried at this head this handback ({done[key]})"
         try:
+            try:
+                vis = repo_visibility(repo, _gh_fn())
+            except Refused:
+                raise
+            except Exception as exc:  # noqa: BLE001 -- fail closed: no visibility, no artifact
+                raise Refused(f"repo visibility unreadable for {repo}: {str(exc)[:120]}; nothing attached")
             md = build_markdown(task_id=task_id, title=title, run_id=run_id, repo=repo, number=number, head=head,
-                                summary=summary, metadata=metadata, attachments=list(attachments or []))
+                                summary=summary, metadata=metadata, attachments=list(attachments or []),
+                                public=vis != "private")
             status = attach(repo, number, head, md, gh=_gh_fn())
+            if vis != "private" and status.startswith("attached"):
+                status += f" [verification lines only: {vis} repo]"
         except Exception as exc:  # noqa: BLE001
             status = "%s: %s" % ("refused" if isinstance(exc, Refused) else "error", str(exc)[:200])
         done[key] = status.split(" ", 1)[0].rstrip(":")

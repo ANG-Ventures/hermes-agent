@@ -26,6 +26,7 @@ def _hermetic(monkeypatch, tmp_path):
     for var in ("KANBAN_PR_PROOF", "KANBAN_HANDOFF_PR_PROOF"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(pp, "library_path", lambda: None)   # in-repo writer unless a test says otherwise
+    getattr(pp, "_visibility_cache", {}).clear()
 
 
 class FakeGh:
@@ -37,6 +38,8 @@ class FakeGh:
         self.puts = []                 # (name, payload)
         self.log = []                  # ordered: ("put", sha) / ("update-branch", sha)
         self.put_error = None
+        self.visibility = "private"    # None = the repo read fails
+        self.repo_reads = 0
 
     def fresh(self, *args):
         if args[0] == "-X":
@@ -61,6 +64,11 @@ class FakeGh:
             self.puts.append((name, payload))
             self.log.append(("put", payload["commit_oid"]))
             return json.dumps({"number": len(self.puts), "commit_oid": payload["commit_oid"], "name": name})
+        if args[-1] == "repos/o/r":
+            self.repo_reads += 1
+            if self.visibility is None:
+                raise pp.GitHubError("gh api repos/o/r: rc=1: HTTP 404")
+            return json.dumps({"full_name": "o/r", "visibility": self.visibility})
         return json.dumps({"state": "open", "head": {"sha": self.live_head}})
 
 
@@ -112,7 +120,7 @@ def test_gh_failure_is_logged_and_the_handback_continues(how, caplog):
     caplog.set_level("WARNING")
     rep = _check(g, _proof(g, ) if how == "github_error" else pp.applier(task_id=TASK, summary=SUMMARY, gh=gh))
     st = rep["prs"]["o/r#5"]["proof"]
-    assert st.startswith("error:") and g.puts == []
+    assert st.startswith(("error:", "refused: repo visibility unreadable")) and g.puts == []   # a dead gh fails closed at the visibility read
     assert rep["prs"]["o/r#5"]["waiting"] == "waiting:fast-tier"   # (c) still ran
     assert sum("pr proof: o/r#5" in r.getMessage() for r in caplog.records) == 1
 
@@ -313,6 +321,8 @@ def test_writes_as_the_card_identity_and_refuses_when_unresolved(monkeypatch):
 
     def fake_gh(args, stdin, env):
         seen.append((args, env.get("GH_TOKEN")))
+        if args[-1] == "repos/o/r":
+            return json.dumps({"visibility": "private"})
         if "-X" not in args:
             return json.dumps({"state": "open", "head": {"sha": HEAD}})
         return json.dumps({"number": 1, "commit_oid": HEAD})
@@ -322,3 +332,55 @@ def test_writes_as_the_card_identity_and_refuses_when_unresolved(monkeypatch):
     fn = pp.applier(task_id=TASK, summary="x", identity=lambda: (True, {"GH_TOKEN": "card-token"}))
     assert fn("o/r", 5, HEAD).startswith("attached")
     assert seen and all(tok == "card-token" for _a, tok in seen)
+
+
+# ---- operator send-back 2026-12-18: repo visibility ------------------------------------------------------------------
+
+LEAKY_SUMMARY = SUMMARY + "\nran on ci-box 10.37.10.5 under /home/ace/secret-path"
+LEAKY_META = {"output": "tail from /srv/ci/scratch/x: 14 passed", "commands": ["ssh studio cat ~/.hermes/config.yaml"],
+              "screenshot": "https://docs.ace/shot.png", "tests_run": 14, "revert_fails": "yes"}
+
+
+@pytest.mark.parametrize("vis", ["public", "internal"])
+def test_non_private_repo_gets_verification_lines_only(vis):
+    g = FakeGh()
+    g.visibility = vis
+    rep = _check(g, _proof(g, summary=LEAKY_SUMMARY, metadata=LEAKY_META,
+                           attachments=[{"id": 9, "filename": "studio-shot.png", "size": 10}]))
+    assert len(g.puts) == 1 and g.puts[0][1]["commit_oid"] == HEAD
+    body = g.puts[0][1]["body"]
+    assert "Test · verified: pytest tests/x.py -q -> 14 passed" in body and "revert-fails: yes" in body
+    assert "tests_run: 14" in body
+    for raw in ("## Handback summary", "## Handback metadata", "## Commands and output", "~~~", "```",
+                "10.37.10.5", "/home/ace", "/srv/ci", "config.yaml", "docs.ace", "kanban.ace", "studio-shot.png",
+                "worker proof"):   # the card title is not published either
+        assert raw not in body, raw
+    assert rep["prs"]["o/r#5"]["proof"].endswith(f"[verification lines only: {vis} repo]")
+
+
+def test_unreadable_visibility_attaches_nothing(caplog):
+    g = FakeGh()
+    g.visibility = None
+    caplog.set_level("WARNING")
+    rep = _check(g, _proof(g))
+    st = rep["prs"]["o/r#5"]["proof"]
+    assert g.puts == [] and st.startswith("refused: repo visibility unreadable for o/r")
+    assert rep["prs"]["o/r#5"]["waiting"] == "waiting:fast-tier"     # the handback still went through the gate
+
+
+def test_visibility_without_a_known_value_attaches_nothing():
+    g = FakeGh()
+    g.visibility = "weird"
+    assert _proof(g)("o/r", 5, HEAD).startswith("refused: repo visibility unreadable") and g.puts == []
+
+
+def test_private_repo_keeps_the_full_proof_and_visibility_is_cached():
+    g = FakeGh()
+    _check(g, _proof(g, summary=LEAKY_SUMMARY, metadata=LEAKY_META))
+    body = g.puts[0][1]["body"]
+    for full in ("## Handback summary", "## Handback metadata", "## Commands and output", "kanban.ace/t/",
+                 "docs.ace/shot.png", "10.37.10.5"):
+        assert full in body, full
+    g.head = g.live_head = NEW_HEAD
+    _check(g, _proof(g))
+    assert len(g.puts) == 2 and g.repo_reads == 1      # one visibility read per repo
