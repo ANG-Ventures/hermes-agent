@@ -14300,6 +14300,19 @@ def _process_cwd_within(path: Path) -> bool:
         return True
 
 
+def _is_linked_worktree_dir(path: Path) -> bool:
+    """Whether *path* is a git LINKED worktree (its ``.git`` is a file).
+
+    A repo's main checkout (``.git`` directory) or a plain directory is a
+    broad root that many cards name; a linked worktree is one card's own
+    checkout. Fails toward True (keep owning) when ``.git`` cannot be
+    statted."""
+    try:
+        return (path / ".git").is_file()
+    except OSError:
+        return True
+
+
 def _live_owners_of_path(
     path: Path,
     *,
@@ -14428,11 +14441,13 @@ def _live_owners_of_path(
                     if not cwd_in_path:
                         continue
                 elif (path_in and not stored_in
-                        and not _is_managed_scratch_path(stored)):
+                        and not _is_managed_scratch_path(stored)
+                        and not _is_linked_worktree_dir(stored)):
                     # Strictly above the candidate and outside managed scratch
                     # (a repo root): decided below, once every board's direct
-                    # owners are known. A managed scratch row (a live card's
-                    # own workspace) keeps owning what is below it.
+                    # owners are known. A managed scratch row or a linked
+                    # worktree (a live card's own checkout) keeps owning what
+                    # is below it (Prism b53ba08e537f).
                     ancestors.append((c, row["id"]))
                     continue
                 ids.add(row["id"])
