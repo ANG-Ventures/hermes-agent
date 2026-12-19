@@ -1335,7 +1335,9 @@ class SessionStore(
                 self._routing_entry_staleness_in_db(observed), self._route_reset_reason(observed),
             )
         # Phase 2 (lock): apply the decisions to _entries.
-        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now)
+        decision = self._apply_route_checks(
+            session_key, checks, force_new, touch_activity, now, source=source,
+        )
 
         # Phase 3 (no lock): recovery + create + save + DB ops.
         if decision.needs_recover and decision.prev_session_id is None:
@@ -1360,7 +1362,7 @@ class SessionStore(
 
     def _apply_route_checks(
         self, session_key: str, checks: Optional[_RouteChecks], force_new: bool,
-        touch_activity: bool, now: datetime,
+        touch_activity: bool, now: datetime, source: Optional[SessionSource] = None,
     ) -> _RouteDecision:
         """Apply stale/reset decisions to ``_entries`` under ``_lock``. If another thread replaced
         the entry during the lock-free window the snapshot no longer applies: route is healthy."""
@@ -1412,10 +1414,29 @@ class SessionStore(
                 # Internal/system events preserve the user-activity clock.
                 if touch_activity:
                     entry.updated_at = now
+                # Only real inbound messages carry the live name; internal events may replay an
+                # older persisted chat_name and must not roll a rename back.
+                renamed = touch_activity and self._refresh_display_name_locked(entry, source)
                 decision.entry = entry
-                decision.needs_save = touch_activity or healed
-                decision.metadata_only_save = touch_activity and not healed
+                decision.needs_save = touch_activity or healed or renamed
+                # A rename takes the full rewrite so the sessions.json mirror carries the new name.
+                decision.metadata_only_save = touch_activity and not healed and not renamed
         return decision
+
+    @staticmethod
+    def _refresh_display_name_locked(entry: "SessionEntry", source: Optional[SessionSource]) -> bool:
+        """A renamed chat (Discord channel rename etc.) arrives with the new ``chat_name`` on every
+        inbound message; carry it onto the reused entry and its stored origin (internal turns
+        rebuild their source from ``entry.origin``). Never clears a name with an empty one."""
+        new = getattr(source, "chat_name", None) if source is not None else None
+        if not new or new == entry.display_name:
+            return False
+        old = entry.display_name
+        entry.display_name = new
+        if entry.origin is not None and entry.origin.chat_name != new:
+            entry.origin = replace(entry.origin, chat_name=new)
+        logger.info("session display name refreshed: %s -> %s (%s)", old, new, entry.session_key)
+        return True
 
     def _route_recover(
         self, decision: _RouteDecision, session_key: str, source: SessionSource, now: datetime
