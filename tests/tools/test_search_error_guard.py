@@ -27,7 +27,10 @@ import shutil
 import pytest
 
 from tools.file_operations import ShellFileOperations
-from tools.file_operations_search import _pattern_has_regex_newline, _split_tool_diagnostics
+from tools.file_operations_common import ExecuteResult
+from tools.file_operations_search import (
+    _parse_search_output, _pattern_has_regex_newline, _split_tool_diagnostics,
+)
 from tools.environments.local import LocalEnvironment
 
 
@@ -151,6 +154,19 @@ class TestSplitToolDiagnostics:
         diagnostics, payload = _split_tool_diagnostics(out)
         assert diagnostics == ""
         assert payload == out.strip()
+
+
+    def test_os_error_for_sibling_file_is_not_context_of_matched_file(self):
+        # "app.log-20261218-backup: ..." parses as context line 20261218 of
+        # app.log, which has a real match, but no result line sits next to it.
+        line = "app.log-20261218-backup: Permission denied (os error 13)"
+        diagnostics, payload = _split_tool_diagnostics(f"app.log:1:needle\n{line}\n")
+        assert payload == "app.log:1:needle"
+        assert diagnostics == line
+        result = _parse_search_output(
+            ExecuteResult(stdout=f"app.log:1:needle\n{line}\n", exit_code=2),
+            "content", 50, 0, 1)
+        assert [(m.path, m.line_number) for m in result.matches] == [("app.log", 1)]
 
 
     def test_match_line_ending_in_os_error_text_stays_payload(self):

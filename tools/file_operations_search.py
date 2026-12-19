@@ -152,7 +152,7 @@ _SEARCH_OUTPUT_RE = re.compile(r'^([A-Za-z]:)?[^\s:][^\n]*?[:\-]\d|^[^\s:][^\s]*
 # Old rg prints per-file I/O errors without the "rg: " prefix:
 # "<path>: Permission denied (os error 13)". A "-<digits>" in that path makes it
 # pass _SEARCH_OUTPUT_RE, so such a line is a result only if it is a context line
-# of a file that also has a match/context line in the same output.
+# next to (line n-1 or n+1) a match/context line of the same file in the output.
 _UNPREFIXED_OS_ERROR_RE = re.compile(r'^[^\n]+?: [^\n]*\(os error \d+\)$')
 
 
@@ -174,21 +174,36 @@ def _split_tool_diagnostics(output: str) -> tuple[str, str]:
             classified.append((line, None if suspect else True))
         else:
             classified.append((line, False))
-    result_paths = set()
+    # A context line sits in a contiguous block: a result line of the same file
+    # is at line n-1 or n+1. A same-path match elsewhere is not enough.
+    result_lines = set()
     for line, is_payload in classified:
         if is_payload:
             m = _MATCH_LINE_RE.match(line)
             ctx = None if m else _parse_search_context_line(line)
             if m:
-                result_paths.add((m.group(1) or '') + m.group(2))
+                result_lines.add(((m.group(1) or '') + m.group(2), int(m.group(3))))
             elif ctx:
-                result_paths.add(ctx[0])
+                result_lines.add(ctx[:2])
+    suspects = {i: _parse_search_context_line(line)
+                for i, (line, is_payload) in enumerate(classified) if is_payload is None}
+    accepted: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for i, ctx in suspects.items():
+            if i in accepted or not ctx:
+                continue
+            path, n = ctx[0], ctx[1]
+            if (path, n - 1) in result_lines or (path, n + 1) in result_lines:
+                accepted.add(i)
+                result_lines.add((path, n))
+                changed = True
     diagnostics: list[str] = []
     payload: list[str] = []
-    for line, is_payload in classified:
+    for i, (line, is_payload) in enumerate(classified):
         if is_payload is None:
-            ctx = _parse_search_context_line(line)
-            is_payload = bool(ctx) and ctx[0] in result_paths
+            is_payload = i in accepted
         (payload if is_payload else diagnostics).append(line)
     return '\n'.join(diagnostics), '\n'.join(payload)
 
