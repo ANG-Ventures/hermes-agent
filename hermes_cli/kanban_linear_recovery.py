@@ -209,7 +209,13 @@ def guard_destination(path):
 
     suffix = ".linear-records.db"
     _checked(path.name.endswith(suffix), "recovery destination is not a recovery cache")
-    kb._assert_live_board_write_allowed(path.with_name(path.name[:-len(suffix)]))
+    operational = path.name[:-len(suffix)]
+    kb._assert_live_board_write_allowed(path.with_name(operational))
+    # The cache and its lock land in the RESOLVED parent, whatever the DB entry there links to: guard that directory
+    # on its own (the DB's name in it, plus the named-board tree), so an external DB target cannot hide a live root.
+    parent = path.parent.resolve(strict=False)
+    kb._assert_live_board_write_allowed(parent / operational)
+    kb._assert_live_board_tree_write_allowed(parent)
 
 
 def rebuild(path, enrollment, transport):

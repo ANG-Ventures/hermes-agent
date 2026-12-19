@@ -5735,6 +5735,15 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
     """One inbound poll, then flush sendable cards. Explicit --rebuild instead stages a read-only
     remote inventory, never opens an execution database and never sends to Linear."""
+    from hermes_cli import kanban_linear_rebuild as klr
+
+    try:   # a symlinked sync lock is refused, never followed and never retried unlocked
+        return _linear_sync(args, post=post, token_source=token_source, recovery_board=recovery_board)
+    except klr.SyncLockRefused as exc:
+        return _err(f"kanban: {exc}", 3)
+
+
+def _linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)

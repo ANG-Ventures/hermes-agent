@@ -25,6 +25,7 @@ without its text being judged again, and Linear text edited while unenrolled rea
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import sqlite3
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Optional
@@ -41,6 +42,10 @@ class SyncError(RuntimeError):
     """Refused; nothing was written."""
 
 
+class SyncLockRefused(SyncError):
+    """The board sync lock path is a symlink: never followed, never taken."""
+
+
 def board_path(conn: sqlite3.Connection) -> str:
     for row in conn.execute("PRAGMA database_list"):
         if row[1] == "main" and row[2]:
@@ -54,7 +59,13 @@ def board_sync_lock(path: str) -> Iterator[None]:
     import fcntl   # POSIX-only; imported here so the module still imports on Windows
 
     # O_NOFOLLOW: a planted lock symlink (dangling or not) raises ELOOP instead of opening or creating its target.
-    fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    lock = os.fspath(path) + LOCK_SUFFIX
+    try:
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        raise SyncLockRefused(f"linear sync: the board sync lock {lock} is a symlink; refused") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

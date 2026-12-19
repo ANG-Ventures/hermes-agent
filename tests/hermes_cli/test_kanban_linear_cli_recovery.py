@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import json
 import uuid
 
@@ -356,7 +357,102 @@ def test_sync_lock_refuses_symlinked_lock_path(tmp_path):
     lock = str(board) + klr.LOCK_SUFFIX
     import os
     os.symlink(outside / "planted", lock)
-    with pytest.raises(OSError):
+    with pytest.raises(klr.SyncLockRefused):
         with klr.board_sync_lock(str(board)):
             pass
     assert list(outside.iterdir()) == []
+
+
+def _protected_parent_with_external_db(tmp_path, monkeypatch):
+    """Prism 3488b2d42646 layout: HERMES_HOME is a symlink into a protected root whose kanban.db points outside it."""
+    _cli_board(tmp_path, monkeypatch).close()
+    external = kb.kanban_db_path()   # cli-home/kanban.db: outside every protected root
+    config = (kb.kanban_home() / "config.yaml").read_bytes()
+    protected_root = tmp_path / "protected"
+    protected_root.mkdir()
+    (protected_root / "config.yaml").write_bytes(config)
+    (protected_root / "kanban.db").symlink_to(external)
+    link = tmp_path / "home-link"
+    link.symlink_to(protected_root, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(link))
+    monkeypatch.setattr(kb, "_production_kanban_roots", lambda: [protected_root])
+    monkeypatch.setenv("HERMES_KANBAN_DRILL", "fixture")
+    return protected_root
+
+
+def test_rebuild_refuses_protected_cache_parent_with_external_db_before_io(tmp_path, monkeypatch, capsys):
+    """Prism 3488b2d42646: the cache and lock land in the resolved parent, whatever the DB symlink points at."""
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    protected_root = _protected_parent_with_external_db(tmp_path, monkeypatch)
+    before = sorted(p.name for p in protected_root.iterdir())
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    rc = kc.kanban_command(parser.parse_args(["linear-sync", "--board", "default", "--rebuild"]))
+    assert rc == 3
+    assert "live-system guard" in capsys.readouterr().err
+    assert fake.http == []
+    assert sorted(p.name for p in protected_root.iterdir()) == before
+
+
+def test_direct_rebuild_refuses_protected_cache_parent_before_io(tmp_path, monkeypatch):
+    """The same layout at recovery.rebuild itself: refused before the lock, the inventory or any write."""
+    protected_root = _protected_parent_with_external_db(tmp_path, monkeypatch)
+    path, enrollment, _settings = recovery.location("default")
+    before = sorted(p.name for p in protected_root.iterdir())
+
+    class NoTransport:
+        calls: list = []
+
+        def __getattr__(self, name):
+            self.calls.append(name)
+            raise AssertionError(f"transport touched: {name}")
+
+    transport = NoTransport()
+    with pytest.raises(kb.LiveBoardWriteRefused):
+        recovery.rebuild(path, enrollment, transport)
+    assert transport.calls == []
+    assert sorted(p.name for p in protected_root.iterdir()) == before
+
+
+def _plant_lock(target, tmp_path):
+    from hermes_cli import kanban_linear_rebuild as klr
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    import os
+    os.symlink(outside / "planted", str(target) + klr.LOCK_SUFFIX)
+    return outside
+
+
+def test_sync_with_symlinked_lock_is_a_clear_refusal(tmp_path, monkeypatch):
+    """Prism bb3898c0efb0: ordinary linear-sync takes the same lock; a planted symlink is rc 3, no traceback."""
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        kb.create_task(source, title="alpha card")
+    outside = _plant_lock(kb.kanban_db_path(), tmp_path)
+    got = cli("linear-sync")
+    assert got["exit"] == 3, got
+    assert "sync lock" in got["stderr"] and "symlink" in got["stderr"], got
+    assert "Traceback" not in got["stderr"] + got["stdout"]
+    assert list(outside.iterdir()) == []
+
+
+def test_rebuild_with_symlinked_lock_is_a_clear_refusal(tmp_path, monkeypatch):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        kb.create_task(source, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    fresh = tmp_path / "lock-recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes((kb.kanban_home() / "config.yaml").read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    path, _enr, _cfg = recovery.location("default")
+    outside = _plant_lock(path, tmp_path)
+    got = cli("linear-sync", "--rebuild")
+    assert got["exit"] == 3, got
+    assert "sync lock" in got["stderr"] and "symlink" in got["stderr"], got
+    assert "Traceback" not in got["stderr"] + got["stdout"]
+    assert list(outside.iterdir()) == []
+    assert not os.path.lexists(path)
