@@ -78,6 +78,12 @@ RELEASE_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_agent_release (ca
 ORIGIN_LINE_EGRESS = "egress:origin_line:body"   # H1: a local text part led by ``origin:`` never leaves
 STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
                  " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
+# E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
+# Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
+# text with the same code before judging it. A different text for the field drops the row; unenrol archives it.
+SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
+                 " field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (kind, key, field))")
+SECRET_PATTERN_EGRESS = "egress:secret_pattern:"   # + field: kanban_linear_transport's SECRET_PATTERN refusal code
 _SCHEMA = (
     # The remote id of a key, written before its first send and never changed.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_sent ("
@@ -102,13 +108,14 @@ _SCHEMA = (
     # reply of a mutation that carried the text; see kanban_linear_transport.
     STORED_SCHEMA,
     RELEASE_SCHEMA,
+    SECRET_SCHEMA,
     # P2: the cards a fresh enrollment left out (not active, not linked to an active card). Rows are only ever
     # removed (reopen, a link to an included card): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
-              "kanban_linear_out_stored", "kanban_linear_out_agent_release")
+              "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret")
 INACTIVE = ("done", "archived", "cancelled")   # P2: a card in one of these is not active
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # P2: a card in the excluded table that is still inactive and linked to no included card. One hop here; the
@@ -660,7 +667,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     A card whose title and description are the pair confirmed on both sides (``kanban_linear_out_text.hash``: e.g. a
     person's text from Linear that ``clear_conflict`` applied) sends no new text, so only its other fields are
     judged; the pre-read in :func:`_deliver` confirms it. ``linear-unenrol`` keeps that table live for a re-enrol of
-    the same board, so the exception holds across the round trip."""
+    the same board, so the exception holds across the round trip. A remembered secret refusal (E1) still holds for it:
+    any send writes the text again (the metadata record, an implicit create)."""
     texts = _texts(rev.payload) if rev.kind == "card" else None
     if texts is not None and origin_led(split_body(texts["body"])[1]):
         return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
@@ -671,9 +679,39 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
-        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):
-            return decide(rev, texts=False) or ""
-    return decide(rev) or ""
+        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
+            return _secret_remembered(conn, rev, texts) or decide(rev, texts=False) or ""
+    elif rev.kind == "comment":
+        texts = {"comment": (rev.payload.get("state") or {}).get("body")}
+    return _secret_remembered(conn, rev, texts or {}) or _secret_remember(conn, rev, texts or {}, decide(rev) or "")
+
+
+def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> str:
+    """E1: the remembered secret_pattern refusal of a text of ``rev`` about to be sent ('' when none), whatever this
+    process's redactor says. A row whose field now holds a different text is dropped."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'"
+                        ).fetchone():
+        return ""
+    rows = conn.execute("SELECT field, hash FROM kanban_linear_out_secret WHERE kind = ? AND key = ?",
+                        (rev.kind, rev.key)).fetchall()
+    stale = [f for f, h in rows if f not in texts or text_hash(texts[f]) != h]
+    if stale:
+        with _txn(conn):
+            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?",
+                             [(rev.kind, rev.key, f) for f in stale])
+    hit = [f for f, _ in rows if f not in stale]
+    return f"{rev.kind} {rev.key}: {SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
+
+
+def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str) -> str:
+    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back."""
+    field = refused.rpartition(SECRET_PATTERN_EGRESS)[2] if SECRET_PATTERN_EGRESS in refused else None
+    if field in texts:
+        with _txn(conn):
+            conn.execute(SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
+            conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
+                         (rev.kind, rev.key, field, text_hash(texts[field])))
+    return refused
 
 
 def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict]]:

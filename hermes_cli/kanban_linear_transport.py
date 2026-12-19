@@ -734,7 +734,11 @@ class LinearTransport:
         if state is None:
             raise TransportRefused(f"card_missing:{card}")
         rid = rid or lo._remote_id(self.conn, cap.enrollment(self.conn).enrollment_id, "card", card)
-        self._send_card(lo.Revision("card", card, 0, rid, lo._payload("card", card, state)))
+        rev = lo.Revision("card", card, 0, rid, lo._payload("card", card, state))
+        refused = lo._refusal(self.conn, self, rev)   # E1: the board's remembered refusals hold here too
+        if refused:
+            raise TransportRefused(refused.partition(": ")[2])
+        self._send_card(rev)
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:
             raise LinearError(f"card {card}: issue not readable yet")
