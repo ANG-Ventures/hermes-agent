@@ -278,6 +278,28 @@ def _pending_pin_refusal(agent) -> Optional[str]:
     return None
 
 
+def _fallback_flagship_unauthorized(to_model) -> bool:
+    """The dispatcher's flagship gate on a fallback rung (``fallback_flagship_banned``), applied
+    to the R1 runtime move: a flagship ``to_model`` needs the card's ``flagship override:``
+    comment (Prism 01fb733b86d9). Fails closed: an unreadable board or policy keeps the pin."""
+    try:
+        from hermes_cli.config import load_config
+        from hermes_cli.model_policy import is_firepower_model
+
+        if not is_firepower_model(to_model, load_config()):
+            return False
+        from hermes_cli import kanban_db as kb
+
+        conn = kb.connect()
+        try:
+            return not kb._card_flagship_authorized(conn, os.environ.get("HERMES_KANBAN_TASK") or "")
+        finally:
+            conn.close()
+    except Exception:
+        logger.debug("flagship check for the R1 fallback failed", exc_info=True)
+        return True
+
+
 def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     """True when a card-pinned worker must NOT fail over to ``to_provider``.
 
@@ -297,7 +319,8 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     pinned_model, pinned = card_pinned_route()
     if not pinned and not pinned_model:
         return False
-    if _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
+    if (_pending_pin_refusal(agent) == PIN_FABLE_RESERVED
+            and not _fallback_flagship_unauthorized(to_model)):
         return False    # R1: move on (recorded as worker_route_substituted, stage=runtime)
     primary = getattr(agent, "_primary_runtime", None)
     primary = primary if isinstance(primary, dict) else {}

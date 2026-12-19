@@ -495,6 +495,17 @@ def _is_fable_class(model, data: dict | None) -> bool:
     return resolved.startswith(tuple(fams))
 
 
+def _worker_model(task):
+    """The model the worker RUNS for the card's stored pin: resolved through the assignee
+    profile's own aliases, as worker startup does (Prism 64500228eca7)."""
+    pin = getattr(task, "model_override", None)
+    if not pin:
+        return None
+    from hermes_cli.model_policy import assignee_pinned_model
+
+    return assignee_pinned_model(getattr(task, "assignee", None), pin) or pin
+
+
 def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: bool,
                        model=None):
     """Held only on positive evidence that THIS sub is out of quota.
@@ -558,7 +569,7 @@ def capped_provider(
             if route[1] is not None:
                 return _pinned_sub_capped(
                     provider, route[1], pool_urls.get(route[0]), cache, box_health,
-                    model=getattr(task, "model_override", None))
+                    model=_worker_model(task))
             url = pool_urls.get(route[0])
     if not _valid_url(url):
         return None

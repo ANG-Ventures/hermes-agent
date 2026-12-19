@@ -118,3 +118,20 @@ def test_card_pinned_worker_still_holds_its_pin_for_other_refusals():
     _result, _activate, _call, attempts = run(agent, drained(), [])
     assert "claude-dtlr" not in [p for p, _ in attempts]
     assert isinstance(agent._kanban_pin_refused_failover, dict)
+
+
+@pytest.mark.usefixtures("card_pinned")
+@pytest.mark.parametrize("authorized,refused", [(False, True), (True, False)])
+def test_card_pinned_reservation_move_keeps_the_flagship_gate(monkeypatch, authorized, refused):
+    """Prism 01fb733b86d9: the R1 move onto a flagship rung needs the card's ``flagship override:``
+    comment, the same gate the dispatcher applies to a fallback rung."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import model_policy
+
+    monkeypatch.setattr(model_policy, "is_firepower_model", lambda m, c=None: m == "gpt-6.2-astra")
+    monkeypatch.setattr(kb, "_card_flagship_authorized", lambda conn, tid: authorized)
+    monkeypatch.setattr(kb, "connect", lambda *a, **k: type("C", (), {"close": lambda s: None})())
+    agent = _agent()
+    agent._pending_fallback_error = {"body": fable_reserved_v2().body}
+    assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-astra") is refused
+    assert kwr.refuse_runtime_failover(agent, "claude-dtlr", "claude-opus-5-5") is False

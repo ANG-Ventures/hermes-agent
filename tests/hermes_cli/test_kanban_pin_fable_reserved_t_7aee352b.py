@@ -112,3 +112,20 @@ def test_reserved_pin_with_no_healthy_rung_defers_with_the_reason(kanban_home, m
     assert seen == []
     assert (tid, "fable_reserved") in res.respawn_guarded
     assert events and events[-1]["pin_fallback"] == "profile"
+
+
+def test_reservation_check_reads_the_model_the_worker_runs(monkeypatch):
+    """Prism 64500228eca7: the assignee's own aliases decide (an Opus pin its profile maps to
+    Fable runs Fable, so the reserved seat serves it); the raw pin alone is held."""
+    from types import SimpleNamespace
+
+    from hermes_cli import model_policy
+
+    monkeypatch.setattr(ph, "_fetch", lambda url, cache, provider: _health())
+    task = SimpleNamespace(id="t_x", assignee="a", model_override=OPUS, provider_override=PINNED)
+    pool_urls = {ph.pool_route(PINNED)[0]: "http://127.0.0.1:18811/health"}
+    monkeypatch.setattr(model_policy, "assignee_pinned_model", lambda a, m: m)
+    assert (ph.capped_provider(task, {}, {}, pool_urls=pool_urls, box_health=False)
+            or {}).get("reason") == "fable_reserved"
+    monkeypatch.setattr(model_policy, "assignee_pinned_model", lambda a, m: "claude-fable-5-2")
+    assert ph.capped_provider(task, {}, {}, pool_urls=pool_urls, box_health=False) is None
