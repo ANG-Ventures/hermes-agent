@@ -8288,13 +8288,18 @@ def _dispatch_once_locked(
             return False, None
         from hermes_cli.model_policy import is_sub_pin_route, sub_pin_family_pool
 
+        # t_7aee352b R1 (Ace 2026-12-19): a pinned sub held for its Fable reservation (a non-Fable
+        # card) is not out of quota: the card works "as if the seat was in the pool". It rides its
+        # family pool when that pool is admissible, else the profile ladder below; it never waits.
+        fable_reserved = payload.get("reason") == "fable_reserved"
         if task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider):
             # A deliberate pin (t_957ca870) bypasses the pool, not the
             # governors: a capped / cooling / circuit-open pinned sub WAITS. It
             # never drifts onto the profile ladder; only --pin-sub-fallback lets
             # it ride its family pool (claude-bpr / claude-apr), and only while
             # that pool is itself admissible.
-            pool = sub_pin_family_pool(route_provider) if task.pin_sub_fallback else None
+            pool = (sub_pin_family_pool(route_provider)
+                    if task.pin_sub_fallback or fable_reserved else None)
             if pool is not None:
                 from dataclasses import replace as _dc_replace
 
@@ -8311,17 +8316,21 @@ def _dispatch_once_locked(
                 if not pool_blocked:
                     admitted_routes[task_id] = pool_key(pool)
                     return False, ((task.model_override, pool), payload)
-            payload = {**payload, "pin": route_provider,
-                       "pin_fallback": pool if task.pin_sub_fallback else "wait"}
-            result.respawn_guarded.append((task_id, payload["reason"]))
-            _kb._log.info(
-                "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
-                task_id, route_provider, payload["reason"], payload["pin_fallback"],
-            )
-            if not dry_run:
-                with _kbc.write_txn(conn):
-                    _kb._append_deferred_event_once(conn, task_id, payload)
-            return True, None
+            if fable_reserved:
+                # R1: the family pool is not admissible either: take the profile ladder below.
+                payload = {**payload, "pin": route_provider, "pin_fallback": "profile"}
+            else:
+                payload = {**payload, "pin": route_provider,
+                           "pin_fallback": pool if task.pin_sub_fallback else "wait"}
+                result.respawn_guarded.append((task_id, payload["reason"]))
+                _kb._log.info(
+                    "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
+                    task_id, route_provider, payload["reason"], payload["pin_fallback"],
+                )
+                if not dry_run:
+                    with _kbc.write_txn(conn):
+                        _kb._append_deferred_event_once(conn, task_id, payload)
+                return True, None
         skipped: list = []
         fallback = available_profile_fallback(
             task, health_probes, health_cache, min_eligible=min_eligible,

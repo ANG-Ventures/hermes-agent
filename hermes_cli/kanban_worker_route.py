@@ -255,6 +255,29 @@ def _model_key(value) -> str:
     return str(slot_resolve(str(value or "").strip())[0] or "")
 
 
+# t_7aee352b R1 (Ace 2026-12-19): the relay refused the pinned seat because it is held for its
+# Fable reservation (claude-pool ``fable_reserved``). The seat has quota; this request may not use
+# it. A card pinned to that seat works "as if the seat was in the pool": its run moves on to the
+# next fallback entry instead of retrying a refusal that holds until the weekly reset.
+PIN_FABLE_RESERVED = "fable_reserved"
+
+
+def _pending_pin_refusal(agent) -> Optional[str]:
+    """The relay's pinned-seat refusal reason behind the pending failover, else None."""
+    pend = getattr(agent, "_pending_fallback_error", None)
+    if not isinstance(pend, dict):
+        return None
+    try:
+        from agent.error_classifier import pin_refusal_reason
+    except Exception:
+        return None
+    for src in (pend.get("body"), pend.get("text")):
+        why = pin_refusal_reason(src) if src else None
+        if why is not None:
+            return why
+    return None
+
+
 def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     """True when a card-pinned worker must NOT fail over to ``to_provider``.
 
@@ -274,6 +297,8 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     pinned_model, pinned = card_pinned_route()
     if not pinned and not pinned_model:
         return False
+    if _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
+        return False    # R1: move on (recorded as worker_route_substituted, stage=runtime)
     primary = getattr(agent, "_primary_runtime", None)
     primary = primary if isinstance(primary, dict) else {}
     serving = str(primary.get("provider") or getattr(agent, "provider", "") or "").strip().lower()
