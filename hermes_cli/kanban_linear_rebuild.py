@@ -53,7 +53,8 @@ def board_sync_lock(path: str) -> Iterator[None]:
     """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death."""
     import fcntl   # POSIX-only; imported here so the module still imports on Windows
 
-    fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT, 0o600)
+    # O_NOFOLLOW: a planted lock symlink (dangling or not) raises ELOOP instead of opening or creating its target.
+    fd = os.open(os.fspath(path) + LOCK_SUFFIX, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield

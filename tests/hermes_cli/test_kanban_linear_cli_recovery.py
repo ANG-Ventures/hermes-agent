@@ -301,3 +301,62 @@ def test_bad_inventory_refuses_without_replacing_the_stage(tmp_path, monkeypatch
     if fault == "foreign_attachment_creator":
         assert "RecoveryAttachments" in fake.http
     assert stage_path.read_bytes() == before
+
+def test_registered_show_in_config_only_home_creates_no_execution_db(tmp_path, monkeypatch):
+    """Prism 5ecadc231b73: the registered tool wrapper (verb_marks) must not create the default board's DB."""
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        tid = kb.create_task(source, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    fresh = tmp_path / "registry-recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes((kb.kanban_home() / "config.yaml").read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    assert not kb.kanban_db_path().exists()
+    got = json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": tid}))
+    assert got["task"]["id"] == tid, got
+    assert not kb.kanban_db_path().exists()
+
+
+def test_rebuild_refuses_destination_resolving_to_protected_root_before_io(tmp_path, monkeypatch, capsys):
+    """Prism bd6397a71d15: the default board's sidecar sits in the root itself, outside kanban/boards/."""
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    config = (kb.kanban_home() / "config.yaml").read_bytes()
+    protected_root = tmp_path / "protected"
+    protected_root.mkdir()
+    (protected_root / "config.yaml").write_bytes(config)
+    link = tmp_path / "home-link"
+    link.symlink_to(protected_root, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(link))
+    monkeypatch.setattr(kb, "_production_kanban_roots", lambda: [protected_root])
+    monkeypatch.setenv("HERMES_KANBAN_DRILL", "fixture")
+    before = sorted(p.name for p in protected_root.iterdir())
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    rc = kc.kanban_command(parser.parse_args(["linear-sync", "--board", "default", "--rebuild"]))
+    assert rc == 3
+    assert "live-system guard" in capsys.readouterr().err
+    assert fake.http == []
+    assert sorted(p.name for p in protected_root.iterdir()) == before
+
+
+def test_sync_lock_refuses_symlinked_lock_path(tmp_path):
+    """Prism 3b904066b43e: a planted (dangling) lock symlink must not create a file outside the directory."""
+    from hermes_cli import kanban_linear_rebuild as klr
+
+    guarded, outside = tmp_path / "guarded", tmp_path / "outside"
+    guarded.mkdir()
+    outside.mkdir()
+    board = guarded / "kanban.db"
+    lock = str(board) + klr.LOCK_SUFFIX
+    import os
+    os.symlink(outside / "planted", lock)
+    with pytest.raises(OSError):
+        with klr.board_sync_lock(str(board)):
+            pass
+    assert list(outside.iterdir()) == []

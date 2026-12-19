@@ -202,8 +202,19 @@ def _verify_destination(path, enrollment):
     raise RecoveryRefused("recovery destination is not a recovery cache")
 
 
+def guard_destination(path):
+    """No I/O: the operational DB beside the sidecar (never opened) must not resolve, after symlinks, into a
+    protected live root, including the root itself, where the default board's sidecar sits outside kanban/boards/."""
+    from hermes_cli import kanban_db as kb
+
+    suffix = ".linear-records.db"
+    _checked(path.name.endswith(suffix), "recovery destination is not a recovery cache")
+    kb._assert_live_board_write_allowed(path.with_name(path.name[:-len(suffix)]))
+
+
 def rebuild(path, enrollment, transport):
     """Publish a validated visible stage atomically; errors leave any previous stage intact."""
+    guard_destination(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with locks.board_sync_lock(str(path)):
         replacing = os.path.lexists(path)

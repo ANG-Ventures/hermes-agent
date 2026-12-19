@@ -1300,7 +1300,9 @@ def verb_marks(target: Optional[str] = None) -> list[VerbMark]:
     marks: dict[Any, VerbMark] = {}
     for slug, file in [*((slug, None) for slug in kb.linear_backend_boards()), *([(None, target)] if target else [])]:
         try:
-            if not (kb.board_exists(slug) if slug else Path(file).exists()):
+            # The file itself, not board_exists(): that reports ``default`` as existing always, and the writable
+            # connect below would create an empty execution DB in a config-only recovery home.
+            if not (kb.kanban_db_path(slug) if slug else Path(file)).exists():
                 continue
             with contextlib.closing(kbc.connect(board=slug) if slug else kbc.connect(Path(file))) as conn:
                 path = board_path(conn)
