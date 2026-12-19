@@ -2143,6 +2143,7 @@ def subscribe_calling_session(
                                   wake=wake)
         if target is None:
             return False
+        original_chat = target["chat_id"]
         if not takeover:
             target = _redirect_excluded_chat(task_id, target)
             if target is None:
@@ -2158,7 +2159,8 @@ def subscribe_calling_session(
         if mine and not (wake is True and target["delivery_mode"] in _kbn.NOTIFY_WAKE_MODES
                          and all(s["delivery_mode"] not in _kbn.NOTIFY_WAKE_MODES for s in mine)):
             return True
-        outcome = _kbn.add_notify_sub(conn, task_id=task_id, takeover=takeover, **target)
+        outcome = _kbn.add_notify_sub(conn, task_id=task_id, takeover=takeover,
+                                      preserve_live_owner=target["chat_id"] != original_chat, **target)
         return outcome != "kept"
     except Exception as _exc:
         logger.warning(
