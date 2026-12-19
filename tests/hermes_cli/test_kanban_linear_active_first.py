@@ -179,21 +179,28 @@ def test_a_revised_prerequisite_admits_the_new_parent_and_leaves_sent_records_al
     old = kb.create_task(conn, title="bravo card", body="")
     later = kb.create_task(conn, title="charlie card", body="")
     kb.link_tasks(conn, old, a)
+    kb.link_tasks(conn, later, a, kind="derived-from")
     _done(conn, old, later)
     conn.close()
     assert _sync()["exit"] == 0
     assert _sent_cards(fake) == {a, old}
     with contextlib.closing(kb.connect()) as conn:
         before = _rids(conn)
-        kb.link_tasks(conn, later, a)                              # a new prerequisite, already closed
+        kb.unlink_tasks(conn, old, a)
+        kb.link_tasks(conn, later, a, kind="after-merge")           # provenance becomes a required prerequisite
     n = len(fake.requests)
     step = _sync()
     assert step["exit"] == 0, step
     assert "cards: included=3 excluded=0" in step["stdout"].splitlines(), step
     creates = [v["input"]["title"] for op, v in fake.requests[n:] if op == "IssueCreate"]
     assert creates == ["charlie card"]                             # only the new parent; nothing re-created
-    assert set(_sent_links(fake)) == {f"{old}>{a}", f"{later}>{a}"}
+    assert _sent_links(fake) == {
+        f"{old}>{a}": {"kind": "link", "key": f"{old}>{a}", "deleted": True},
+        f"{later}>{a}": {"kind": "link", "key": f"{later}>{a}",
+                        "state": {"parent_id": later, "child_id": a, "kind": "after-merge"}},
+    }
     with contextlib.closing(kb.connect()) as conn:
+        assert lo.included(conn, old)
         after = _rids(conn)
     assert {k: v for k, v in after.items() if k in before} == before   # the identity map is untouched
 
