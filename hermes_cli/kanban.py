@@ -5881,10 +5881,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
 def _linear_disposition(conn) -> str:
     """P2: the board's cards as ``linear-sync`` takes them, one line: included, and excluded per status."""
     from hermes_cli import kanban_linear_out as lo
-    included, excluded = lo.disposition(conn)
+    included, excluded, withheld = lo.disposition(conn)
     per = ", ".join(f"{status}={n}" for status, n in excluded.items())
     line = f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
-    withheld = lo.withheld_links(conn)   # active first: the links not sent because one end is out of scope
     if withheld:
         line += (f"\nlinks: withheld={sum(withheld.values())} ("
                  + ", ".join(f"{kind}={n}" for kind, n in withheld.items()) + ")")

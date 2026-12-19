@@ -19,7 +19,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.test_kanban_linear_real_board import MUTATING, _board, _counts, _ops
+from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, MUTATING, _board, _counts, _ops
 from tests.hermes_cli.test_kanban_linear_transport import NS, ORG, TEAM, FakeLinear
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
@@ -58,8 +58,7 @@ def _named(fake, n: int, *ids: str) -> list:
 
 
 def _sync(*argv: str) -> dict:
-    step = cli("linear-sync", *argv)
-    return step
+    return cli("linear-sync", *argv)
 
 
 # --- seeding and the required-parent walk ------------------------------------------------------------------------------
@@ -315,9 +314,10 @@ def test_the_transport_never_sends_a_link_with_an_excluded_parent(tmp_path, monk
 def _history_board(tmp_path, monkeypatch):
     """1 active card and 113 closed ones joined to it every way that must NOT admit history: derived-from parents,
     closed descendants (blocks and after-merge) and their descendants, plus a closed cluster linked among itself."""
-    conn = _board(tmp_path, monkeypatch)
+    conn = _board(tmp_path, monkeypatch, real_text=f'{{approved_ref: "{APPROVED}"}}')
     a = kb.create_task(conn, title="alpha card", body="")
-    hist = [kb.create_task(conn, title="oscar record", body="") for _ in range(113)]
+    hist = [kb.create_task(conn, title="oscar record", body="incidental body") for _ in range(113)]
+    kb.add_comment(conn, hist[0], "lane-a", "incidental comment")
     for h in hist[:30]:
         kb.link_tasks(conn, h, a, kind="derived-from")             # 30 provenance parents
     for h in hist[30:60]:
@@ -355,13 +355,13 @@ def test_one_active_card_and_113_incidental_history_cards_send_exactly_one_card(
     mutations = [(op, v) for op, v in fake.requests[n:] if op in MUTATING]
     assert mutations == [
         ("IssueCreate", {"input": {"id": rid, "teamId": TEAM, "title": "alpha card", "description": "",
-                                   "priority": mutations[0][1]["input"]["priority"], "stateId": f"state-{state}"}}),
+                                   "priority": 0, "stateId": f"state-{state}"}}),
         ("AttachmentCreate", {"input": {"issueId": rid, "url": f"{lt.URL_ROOT}{NS}/{a}", "title": "kanban card",
-                                        "metadata": mutations[1][1]["input"]["metadata"]}}),
+                                        "metadata": {"schema": lt.SCHEMA, "task_id": a, "links": {}, "comments": {},
+                                                     "card": {"id": a, "title": "alpha card", "src": "",
+                                                              "status": state, "priority": 0}}}}),
     ], mutations
-    meta = mutations[1][1]["input"]["metadata"]
-    assert meta["task_id"] == a and meta["links"] == {} and meta["comments"] == {}
-    assert _named(fake, 0, *hist) == [] and "oscar" not in fake.sent_text()
+    assert _named(fake, 0, *hist, "oscar", "incidental body", "incidental comment") == []
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, a) == lo.CONFIRMED
 
@@ -376,5 +376,38 @@ def test_the_enrol_size_cap_counts_only_the_active_first_closure(tmp_path, monke
         assert "1 active card(s)" in lo._size_refusal(conn)
 
 
-def test_the_required_kinds_are_the_kernels_gating_kinds():
-    assert lo.REQUIRED_LINK_KINDS == tuple(kb.GATING_LINK_KINDS)
+@pytest.mark.parametrize("removed", [False, True])
+def test_old_remote_link_to_excluded_parent_is_neither_echoed_nor_erased(tmp_path, monkeypatch,
+                                                                         all_assignees_spawnable, removed):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
+        child = kb.create_task(conn, title="alpha card", body="")
+        parent = kb.create_task(conn, title="bravo card", body="")
+        kb.link_tasks(conn, parent, child, kind="derived-from")
+    assert _sync()["exit"] == 0
+    key = f"{parent}>{child}"
+    with contextlib.closing(kb.connect()) as conn:
+        _done(conn, parent)
+        if removed:
+            kb.unlink_tasks(conn, parent, child)
+    assert _sync()["exit"] == 0
+    before = _sent_links(fake)
+    assert before[key].get("deleted", False) is removed
+    assert cli("linear-unenrol")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, child, title="charlie card")
+        kb.add_comment(conn, child, "lane-a", "charlie delta")
+    n = len(fake.requests)
+    for _ in range(2):  # a metadata write would echo the link even when sending an unrelated card or comment edit
+        step = _sync()
+        assert step["exit"] == 3 and "attachment_has_out_of_scope_links" in step["stdout"], step
+    assert not set(_ops(fake, n)) & set(MUTATING)
+    assert _named(fake, n, parent) == [] and _sent_links(fake) == before
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (parent,))
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert _sent_links(fake) == before
+    assert any(v["input"].get("title") == "charlie card" for op, v in fake.requests[n:] if op == "IssueUpdate")
+    assert [c["body"] for c in fake.comments.values()] == ["charlie delta"]

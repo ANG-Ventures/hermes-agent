@@ -759,6 +759,13 @@ class LinearTransport:
                 return meta
         return None
 
+    def _writable_meta(self, issue: Optional[dict]) -> Optional[dict]:
+        """Do not echo an out-of-scope link from an older enrollment, or drop it when replacing the attachment."""
+        meta = self._meta(issue)
+        if meta and any(lo.link_scope(self.conn, key) for key in (meta.get("links") or {})):
+            raise TransportRefused("attachment_has_out_of_scope_links")
+        return meta
+
     def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
         """Linear rewrites any metadata value under a key named ``body`` as Markdown (measured 2026-12-18: at every
         depth, and no other key), so the card's exact body travels as ``src``. :meth:`_meta` reads it back as ``body``;
@@ -836,6 +843,8 @@ class LinearTransport:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
         can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
         whose issue reads absent is created under that same id, create-only: an existing issue is never updated here."""
+        if not lo.included(self.conn, card):   # P2: an excluded card is not read or updated here, even with a saved id
+            raise TransportRefused(f"card_excluded:{card}")
         rid = self._sent("card", key=card)
         issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
         if issue is not None:
@@ -844,8 +853,6 @@ class LinearTransport:
                 # would make the next card send an update over the person's text)
                 raise TransportRefused(f"native_card_unsent:{card}")
             return issue
-        if not lo.included(self.conn, card):   # P2: an excluded card never gets an issue, not even implicitly
-            raise TransportRefused(f"card_excluded:{card}")
         state = cap._state(self.conn, "card", card)
         if state is None:
             raise TransportRefused(f"card_missing:{card}")
@@ -866,6 +873,14 @@ class LinearTransport:
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
         self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text)
+        if not self.last_refusal:
+            if rev.kind == "link":
+                reason = lo.link_scope(self.conn, rev.key)
+            else:
+                card = rev.key if rev.kind == "card" else rev.payload["state"]["task_id"]
+                reason = "" if lo.included(self.conn, card) else "card_excluded"
+            if reason:
+                self.last_refusal = f"{rev.kind} {rev.key}: {reason}"
         return self.last_refusal
 
     def _wired(self, rev: lo.Revision) -> lo.Revision:
@@ -899,7 +914,7 @@ class LinearTransport:
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         native = self._native_issue(rev.key) == iid
-        previous = self._meta(issue)
+        previous = self._writable_meta(issue)
         if native and issue is not None:
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text)
             if refused:
@@ -971,7 +986,7 @@ class LinearTransport:
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         self.owned.add(iid)
-        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
+        meta = previous or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
         if "native_kept" in meta:
             meta["native_kept"] = kept
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
@@ -984,9 +999,9 @@ class LinearTransport:
         st = rev.payload["state"]
         body = _project("comment", st["body"], self.real_text)
         issue = self._card_issue(st["task_id"])
+        meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
         # "already exists" = an earlier create landed; comments are append-only, never edited from here
         self._mutate("CommentCreate", {"input": {"id": linear_id(rev.remote_id), "issueId": issue["id"], "body": body}})
-        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
         # W6 F4: the hash of the sent body and the comment's id, never the body (a record holds every comment)
         meta.setdefault("comments", {})[rev.key] = {"h": comment_hash(body), "id": linear_id(rev.remote_id)}
         self._put_meta(issue["id"], st["task_id"], meta)
@@ -995,13 +1010,8 @@ class LinearTransport:
         child = rev.key.partition(">")[2]
         if not rev.payload.get("deleted") and (rev.payload.get("state") or {}).get("kind") not in eg.LINK_KINDS:
             raise TransportRefused("egress:link_kind_unapproved")
-        if not lo.included(self.conn, child):   # P2: a link is sent only into an included child's issue
-            raise TransportRefused(f"card_excluded:{child}")
-        scope = lo.link_scope(self.conn, rev.key)   # and never names a parent out of scope, not even on a retry
-        if scope:
-            raise TransportRefused(scope)
         issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
-        meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
+        meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
         self._put_meta(issue["id"], child, meta)
 
