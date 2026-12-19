@@ -275,10 +275,20 @@ def test_credentials_are_redacted_before_upload():
     assert "example-password-1234" not in body and tok not in body
 
 
-def test_summary_and_result_both_reach_the_artifact_once():
-    assert pp.handback_text("A", "B") == "A\nB"
-    assert pp.handback_text("same\n", "same") == "same"
-    assert pp.handback_text(None, "only result") == "only result"
+def test_result_is_published_only_when_there_is_no_summary():
+    assert pp.handback_text("A", "B") == "A"          # b62c54581ca4: the summary is what the worker chose to show
+    assert pp.handback_text(None, "only result") == "only result"   # 31032cc0bb2c
+    assert pp.handback_text("  ", "only result") == "only result"
+    assert pp.handback_text(None, None) == ""
+
+
+def test_lowercase_assignment_redacted_even_with_our_card_url_in_the_document():
+    """Prism ef05c6be8932 r2: a URL anywhere in the document turns off the dotted/lowercase assignment rules of a
+    whole-document pass, so each worker field is redacted before assembly."""
+    g = FakeGh()
+    _check(g, _proof(g, summary="Test · verified: ok", metadata={"pr_url": PR_URL, "output": "db_password=example-password-1234"}))
+    body = g.puts[0][1]["body"]
+    assert "kanban.ace/t/" in body and "example-password-1234" not in body
 
 
 def test_live_head_mode_pins_to_the_head_github_reports():

@@ -112,7 +112,11 @@ def _urls(val) -> list:
 
 def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, head: str,
                    summary: Optional[str], metadata: Optional[dict], attachments: list) -> str:
-    meta = metadata if isinstance(metadata, dict) else {}
+    # Prism ef05c6be8932 (r2): redact each worker-supplied field BEFORE it is assembled with our own URLs; the
+    # whole-document pass below stays as a backstop.
+    meta = redact_tree(metadata) if isinstance(metadata, dict) else {}
+    summary = redact(str(summary or "")) if summary else summary
+    title = redact(title) if title else title
     lines = [x.rstrip() for x in str(summary or "").splitlines() if x.strip()]
     out = [f"# Worker proof: `{task_id}`" + (f" {_inline(title)}" if title else ""), ""]
     out.append(f"- Card: {CARD_URL % task_id}" + (f" (run {run_id})" if run_id is not None else ""))
@@ -164,21 +168,28 @@ def redact(text: str) -> str:
     return redact_sensitive_text(text, force=True, redact_url_credentials=True)
 
 
+def redact_tree(value):
+    """Leaf-by-leaf redaction of a JSON-compatible structure (keys and nested JSON strings too)."""
+    from agent.redact import redact_sensitive_json
+    return redact_sensitive_json(value, json_strings=True, force=True, redact_url_credentials=True)
+
+
 def handback_text(summary: Optional[str], result: Optional[str]) -> str:
-    """Prism 31032cc0bb2c: ``result`` is a supported evidence field too; both, identical text once."""
-    parts = [str(x).strip("\n") for x in (summary, result) if x and str(x).strip()]
-    if len(parts) == 2 and parts[0].strip() == parts[1].strip():
-        parts = parts[:1]
-    return "\n".join(parts)
+    """The handback text to publish: ``summary``; ``result`` only when there is no summary (Prism 31032cc0bb2c:
+    a result-only handback still has proof; b62c54581ca4: a worker that wrote a separate summary chose what PR
+    readers see, and ``result`` may be board-only)."""
+    if summary and str(summary).strip():
+        return str(summary)
+    return str(result) if result and str(result).strip() else ""
 
 
 def attachments_from_board(conn, task_id: str) -> list:
+    from hermes_cli.kanban_db import list_attachments
     try:
-        rows = conn.execute("SELECT id, filename, size FROM task_attachments WHERE task_id = ? ORDER BY id",
-                            (task_id,)).fetchall()
+        rows = list_attachments(conn, task_id)
     except Exception:  # noqa: BLE001 -- an old board without the table
         return []
-    return [{"id": r[0], "filename": r[1], "size": r[2]} for r in rows]
+    return [{"id": a.id, "filename": a.filename, "size": a.size} for a in rows]
 
 
 # ---- write -------------------------------------------------------------------------------------------------------
@@ -348,8 +359,9 @@ def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optio
     if not enabled():
         return None
     try:
-        row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return applier(task_id=task_id, title=str((row or [""])[0] or ""), run_id=run_id,
+        from hermes_cli.kanban_db import get_task
+        task = get_task(conn, task_id)
+        return applier(task_id=task_id, title=str(getattr(task, "title", "") or ""), run_id=run_id,
                        summary=handback_text(summary, result), metadata=metadata,
                        attachments=attachments_from_board(conn, task_id), identity=identity)
     except Exception as exc:  # noqa: BLE001
