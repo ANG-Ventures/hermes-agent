@@ -15,6 +15,7 @@ row from its own per-call ledger; a real row written later supersedes it.
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 import threading
 import time
@@ -43,13 +44,14 @@ def ledger(tmp_path, monkeypatch):
 
     from hermes_cli import lifecycle
 
-    def invoke_hook(name, **kwargs):
+    def invoke_hook(name, **kwargs):  # like the real one: non-None callback results
         HOOKS.append(name)
+        result = None
         if name == "on_session_end":
-            blackbox._on_session_end(**kwargs)
+            result = blackbox._on_session_end(**kwargs)
         elif name == "on_turn_abandoned":
-            blackbox._on_turn_abandoned(**kwargs)
-        return []
+            result = blackbox._on_turn_abandoned(**kwargs)
+        return [] if result is None else [result]
 
     monkeypatch.setattr(lifecycle, "invoke_hook", invoke_hook)
     return store._db_path()
@@ -218,6 +220,7 @@ def test_turn_that_unwinds_after_shutdown_emit_supersedes_it(ledger, monkeypatch
         agent, tid, result={"completed": True, "final_response": "done"}
     ) is True
     assert _row(ledger, tid, "interrupted")[0] == 0
+    assert agent._session_end_done_turn_id == tid  # set once on_session_end returned (aa4da913768d)
 
 
 def test_provisional_blackbox_record_keeps_live_session_state(ledger, monkeypatch):
@@ -414,7 +417,7 @@ def test_late_call_after_the_real_row_does_not_resurrect_the_provisional_one(led
     assert _row(ledger, tid, "interrupted, final_text") == (0, "done")
 
 
-def test_loop_liveness_watchdog_exit_records_in_flight_turns(ledger, monkeypatch):
+def test_loop_liveness_watchdog_exit_records_in_flight_turns(ledger, monkeypatch, caplog):
     """r31 G: Apollo 2026-10-01 23:38:35 -- the loop-liveness watchdog
     os._exit'd mid-turn (no drain), leaving ...:b8249399 with calls and no
     turns row. The watchdog pre-exit hook records it without the event loop."""
@@ -429,13 +432,229 @@ def test_loop_liveness_watchdog_exit_records_in_flight_turns(ledger, monkeypatch
 
     monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
     monkeypatch.setattr(br, "_live_review_agents", {})
+    caplog.set_level(logging.WARNING, logger="gateway.run")
     runner._record_abandoned_turns_before_watchdog_exit()
 
     assert _orphan_ids(ledger) == []
     assert _row(ledger, tid, "interrupted")[0] == 1
     assert HOOKS == ["on_turn_abandoned"]
+    # t_7bc6400c: the hook says what it did, success included.
+    assert f"PHASE=watchdog_pre_exit recording 1 in-flight turn(s): {tid}" in caplog.text
+    assert "PHASE=watchdog_pre_exit recorded 1 of 1 in-flight turn(s); not recorded: none" in caplog.text
     # Prism #1631 P1: the watchdog snapshot fences review startup too.
     assert br.background_reviews_fenced()
+
+
+def test_liveness_exit_with_turns_db_write_locked_says_what_it_did_not_record(ledger, monkeypatch, caplog):
+    """t_7bc6400c, 2026-12-18 02:13:52 / 02:23:21 / 02:31:13: three watchdog exits,
+    23 turns in flight, 0 provisional rows and not one log line. Reproduced with
+    another writer holding turns.db: the insert waits on sqlite's 30 s timeout, the
+    10 s join expires, and the old code exited in silence. Now the exit stays inside
+    the bound and one line names the count, the unrecorded ids and where it is stuck."""
+    from agent import background_review as br
+    from gateway import shutdown_watchdog as wd
+
+    tids = [
+        "20261218_021300_aaaaaa:11111111:0000000a",
+        "20261218_021300_bbbbbb:sa-0-22222222:0000000b",
+    ]
+    for tid in tids:
+        _in_flight_call(tid, http_status=200)
+    runner = _runner(monkeypatch)
+    live = {f"k{i}": _agent(t) for i, t in enumerate(tids)}
+    runner._snapshot_running_agents = lambda: dict(live)
+    monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
+    monkeypatch.setattr(br, "_live_review_agents", {})
+    events: list = []
+    exited = threading.Event()
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: (events.append("exit"), exited.set()))
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+    import hermes_logging
+
+    monkeypatch.setattr(hermes_logging, "drain_log_queue", lambda timeout=1.0: events.append(("drain", timeout)))
+    caplog.set_level(logging.WARNING)
+
+    holder = sqlite3.connect(ledger, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")  # a concurrent writer owns turns.db
+    handle = None
+    try:
+        loop = asyncio.new_event_loop()  # never run: wedged
+        t0 = time.monotonic()
+        handle = wd.start_loop_liveness_watchdog(
+            loop, probe_interval=0.02, probe_timeout=0.02, max_strikes=1,
+            starvation_load_factor=1e9,
+            pre_exit=runner._record_abandoned_turns_before_watchdog_exit,
+            pre_exit_timeout=2.0, pre_exit_report=runner._watchdog_pre_exit_report,
+        )
+        assert handle is not None
+        assert exited.wait(10.0), "watchdog never reached the hard exit"
+        elapsed = time.monotonic() - t0
+    finally:
+        if handle is not None:  # the patched exit returns; a second round must not reach the real one
+            handle.stop()
+            handle.join(timeout=5.0)
+        holder.execute("ROLLBACK")
+        holder.close()
+        for t in threading.enumerate():
+            if t.name == "loop-watchdog-pre-exit":
+                t.join(35.0)
+        loop.close()
+
+    assert elapsed < 2.0 + 1.0, f"exit took {elapsed:.2f}s, past the 2.0s pre-exit bound"
+    assert [e if e == "exit" else e[0] for e in events] == ["drain", "exit"]
+    assert events[0][1] == wd._PRE_EXIT_LOG_DRAIN_S, events  # bounded drain after the hook's budget
+    text = caplog.text
+    assert "PHASE=watchdog_pre_exit recording 2 in-flight turn(s):" in text
+    line = next(r.getMessage() for r in caplog.records if "PHASE=watchdog_pre_exit_timeout" in r.getMessage())
+    assert "waited=2.0s" in line
+    assert "recorded 0 of 2 in-flight turn(s); not recorded:" in line
+    assert all(t in line for t in tids)
+    assert "hook stuck at plugins/blackbox/store.py:" in line
+
+
+def test_watchdog_report_counts_written_rows_not_dispatched_hooks(ledger, monkeypatch, caplog):
+    """Prism #1126 d3a5cbf9643b: store.insert_turn catches its error and returns
+    False; the report must not call that turn recorded."""
+    from agent import background_review as br
+
+    tid = "20261218_021300_cccccc:33333333:0000000c"
+    _in_flight_call(tid, http_status=200)
+    runner = _runner(monkeypatch)
+    runner._snapshot_running_agents = lambda: {"k": _agent(tid)}
+    monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
+    monkeypatch.setattr(br, "_live_review_agents", {})
+    with sqlite3.connect(ledger) as conn:
+        conn.execute("CREATE TRIGGER no_turns BEFORE INSERT ON turns BEGIN SELECT RAISE(ABORT, 'no'); END")
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    runner._record_abandoned_turns_before_watchdog_exit()
+
+    assert _orphan_ids(ledger) == [tid]
+    assert f"PHASE=watchdog_pre_exit recorded 0 of 1 in-flight turn(s); not recorded: {tid}" in caplog.text
+
+
+def test_finished_turn_is_not_listed_as_in_flight():
+    """Prism #1126 399a1ff53894: a turn that already has its real row is not unrecorded."""
+    from agent.turn_finalizer import in_flight_turn_ids
+
+    done, live = _agent("s:d:1"), _agent("s:l:2")
+    done._session_end_emitted_turn_id = "s:d:1"
+    done._session_end_done_turn_id = "s:d:1"
+    assert in_flight_turn_ids([done, live]) == ["s:l:2"]
+
+
+def test_turn_blocked_in_its_own_final_write_is_reported_unconfirmed(ledger, monkeypatch, caplog):
+    """Prism #1126 aa4da913768d: the emitted marker is set before on_session_end
+    writes. A turn whose real insert is blocked at the exit must not vanish from
+    the report ("recorded 0 of 0"); it is named as unconfirmed, and counted once
+    its write returns."""
+    from agent import background_review as br
+
+    tid = "20261218_021300_dddddd:44444444:0000000d"
+    _in_flight_call(tid, http_status=200)
+    runner = _runner(monkeypatch)
+    finalizing = _agent(tid)
+    finalizing._session_end_emitted_turn_id = tid  # on_session_end entered, not returned
+    runner._snapshot_running_agents = lambda: {"k": finalizing}
+    monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
+    monkeypatch.setattr(br, "_live_review_agents", {})
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    runner._record_abandoned_turns_before_watchdog_exit()
+
+    assert HOOKS == []  # the provisional emit stands down for it, as before
+    assert (f"PHASE=watchdog_pre_exit recorded 0 of 1 in-flight turn(s); not recorded: {tid}; "
+            f"own final write unconfirmed: {tid}") in caplog.text
+    finalizing._session_end_done_turn_id = tid  # its write returned before the report
+    assert runner._watchdog_pre_exit_report() == "recorded 1 of 1 in-flight turn(s); not recorded: none"
+
+
+def test_log_drain_does_not_cut_short_the_turn_recording_window(monkeypatch):
+    """Prism #1126 8dd97572d63e: a hook that needs most of the budget still
+    finishes when the log drain returns at once; the exit stays inside the budget."""
+    from gateway import shutdown_watchdog as wd
+    import hermes_logging
+
+    finished, exited = threading.Event(), threading.Event()
+    exit_at = []
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: (exit_at.append(time.monotonic()), exited.set()))
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+    monkeypatch.setattr(hermes_logging, "drain_log_queue", lambda timeout=1.0: None)
+
+    def pre_exit():
+        time.sleep(1.5)  # past budget - drain (1.0 s), inside the 2.0 s budget
+        finished.set()
+
+    loop = asyncio.new_event_loop()  # never run: wedged
+    t0 = time.monotonic()
+    handle = wd.start_loop_liveness_watchdog(
+        loop, probe_interval=0.02, probe_timeout=0.02, max_strikes=1,
+        starvation_load_factor=1e9, pre_exit=pre_exit, pre_exit_timeout=2.0,
+    )
+    try:
+        assert exited.wait(10.0), "watchdog never reached the hard exit"
+        assert finished.is_set(), "exited before the hook's budget was spent"
+        assert exit_at[0] - t0 < 2.0 + 1.0
+    finally:
+        handle.stop()
+        handle.join(timeout=5.0)
+        loop.close()
+
+
+def test_hook_outcome_logged_late_in_the_budget_reaches_the_log(monkeypatch):
+    """Prism #1126 8dd97572d63e (round 2): the drain stops the log listener, so a
+    hook that logs its final count after the drain started lost that line. With the
+    real drain_log_queue and a queue listener, a line the hook logs at 1.5 s of a
+    2.0 s budget must reach the handler, and no interim timeout line is logged."""
+    import logging.handlers
+    import queue
+
+    from gateway import shutdown_watchdog as wd
+    import hermes_logging
+
+    written: list = []
+
+    class _Sink(logging.Handler):
+        def emit(self, record):
+            written.append(record.getMessage())
+
+    q: queue.Queue = queue.Queue()
+    listener = logging.handlers.QueueListener(q, _Sink())
+    listener.start()
+    monkeypatch.setattr(hermes_logging, "_queue_listener", listener)
+    hook_log = logging.getLogger("t_7bc6400c.hook")
+    hook_log.propagate = False
+    qh = logging.handlers.QueueHandler(q)
+    hook_log.addHandler(qh)
+    wd_qh = logging.handlers.QueueHandler(q)
+    wd.logger.addHandler(wd_qh)
+    exited = threading.Event()
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+
+    def pre_exit():
+        time.sleep(1.5)
+        hook_log.warning("PHASE=watchdog_pre_exit recorded 1 of 1 in-flight turn(s); not recorded: none")
+
+    loop = asyncio.new_event_loop()  # never run: wedged
+    t0 = time.monotonic()
+    handle = wd.start_loop_liveness_watchdog(
+        loop, probe_interval=0.02, probe_timeout=0.02, max_strikes=1,
+        starvation_load_factor=1e9, pre_exit=pre_exit, pre_exit_timeout=2.0,
+        pre_exit_report=lambda: "recorded 0 of 1 in-flight turn(s); not recorded: s:x:1",
+    )
+    try:
+        assert exited.wait(10.0), "watchdog never reached the hard exit"
+        elapsed = time.monotonic() - t0
+    finally:
+        handle.stop()
+        handle.join(timeout=5.0)
+        loop.close()
+        hook_log.removeHandler(qh)
+        wd.logger.removeHandler(wd_qh)
+        listener.stop()
+
+    assert any("recorded 1 of 1" in m for m in written), written
+    assert not any("PHASE=watchdog_pre_exit_timeout" in m for m in written), written
+    assert elapsed < 2.0 + wd._PRE_EXIT_LOG_DRAIN_S + 0.5, elapsed
 
 
 def test_live_delegate_child_of_an_idle_parent_is_covered(ledger, monkeypatch):

@@ -1043,6 +1043,8 @@ class GatewayStartupMixin:
                     )),
                     # Record in-flight turns before the hard exit (r31 G, t_2f8b03ac).
                     pre_exit=self._record_abandoned_turns_before_watchdog_exit,
+                    # Logged if that record outlives its bound (t_7bc6400c).
+                    pre_exit_report=self._watchdog_pre_exit_report,
                 )
             except Exception:
                 logger.debug("Failed to start gateway loop liveness watchdog", exc_info=True)

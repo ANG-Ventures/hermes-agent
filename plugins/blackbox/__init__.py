@@ -8,7 +8,7 @@ import time
 import uuid
 import logging
 from threading import Lock
-from typing import Any
+from typing import Any, Optional
 
 _PREVIEW_CHARS = 2000
 
@@ -878,19 +878,20 @@ def _abandoned_record(args: dict[str, Any], cfg: dict[str, Any]) -> TurnRecord |
     )
 
 
-def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> None:
+def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> Optional[bool]:
     """Provisional interrupted row for a turn the host abandons mid-flight.
 
     The gateway fires this at shutdown for turns that will never reach
     ``on_session_end``. Usage comes from the turn's own main-lane
     ``turn_api_calls`` (authoritative for every billed call); the row never
     replaces an existing one nor the channel's latest-turn pointer, and a real
-    row written later supersedes it.
+    row written later supersedes it. Returns True once the row is written,
+    False when the write failed, None when disabled (watchdog exit report).
     """
     try:
         cfg = _config()
         if cfg is None or not turn_id:
-            return
+            return None
         from plugins.blackbox import store
 
         args = {**kwargs, "turn_id": str(turn_id)}
@@ -898,8 +899,11 @@ def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> None:
             record = _abandoned_record(args, cfg)
             if record is not None and store.insert_turn(record, provisional=True):
                 _provisional_turns[str(turn_id)] = args
+                return True
+        return False
     except Exception:
         logger.warning("blackbox on_turn_abandoned failed", exc_info=True)
+        return False
 
 
 def _refresh_provisional_turn(turn_id: str) -> None:

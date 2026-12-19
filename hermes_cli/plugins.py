@@ -151,7 +151,8 @@ VALID_HOOKS: Set[str] = {
     "agent_loop_stopped",
     # on_turn_abandoned: a turn still live at shutdown/timeout is recorded provisionally (agent/turn_finalizer.py,
     # cli.py, hermes_cli/cron.py); NOT on_session_end, so no teardown runs. Kwargs: session_id, task_id,
-    # turn_id, reason, model, model_slot, platform, provider, chat_id, ... Observer; returns ignored.
+    # turn_id, reason, model, model_slot, platform, provider, chat_id, ... Observer; True = row written (the
+    # watchdog exit report counts those, t_7bc6400c), otherwise ignored.
     "on_turn_abandoned",
     # Approval observers (tools/approval.py); returns ignored — plugins cannot veto or pre-answer
     # (use pre_tool_call). Kwargs: command, description, pattern_key, pattern_keys, session_key,

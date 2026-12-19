@@ -1073,7 +1073,10 @@ def emit_session_end(
                 # (file cleanup, call hangup) that must not run on a turn that
                 # is still live. Usage is left to the consumer's own per-call
                 # ledger; only identity + attribution travel here.
-                _invoke_hook(
+                # A callback returns True once its row is written; the
+                # watchdog's exit report counts only those (t_7bc6400c).
+                agent._turn_abandoned_ack = (turn_id, False)
+                _acks = _invoke_hook(
                     "on_turn_abandoned",
                     session_id=agent.session_id,
                     task_id=effective_task_id,
@@ -1095,6 +1098,7 @@ def emit_session_end(
                     depth=getattr(agent, "_blackbox_depth", None),
                     reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
                 )
+                agent._turn_abandoned_ack = (turn_id, any(a is True for a in _acks or ()))
                 return True
             agent._session_end_emitted_turn_id = turn_id
             _invoke_hook(
@@ -1128,6 +1132,10 @@ def emit_session_end(
                 # turn so /context and /usage can show it (t_09a1e42a).
                 reasoning_effort=turn_reasoning_effort(agent, _turn_calls),
             )
+            # The marker above is set before the write; this one after it, so the
+            # watchdog exit report can tell a turn still in its own final write
+            # from a finished one (t_7bc6400c, Prism #1126 aa4da913768d).
+            agent._session_end_done_turn_id = turn_id
     except Exception as exc:
         logger.warning("on_session_end hook failed: %s", exc)
     return True
@@ -1248,7 +1256,36 @@ def emit_unfinalized_session_end(agent, turn_id, *, result=None, exc=None, aband
         return False
 
 
-def emit_abandoned_session_ends(agents, reason):
+def in_flight_turn_ids(agents, finalizing=None):
+    """Turn ids in flight on ``agents`` and their live subagents, lock-free.
+
+    For the watchdog's exit log only: it must name the turns even when the
+    record below is stuck, so it takes no lock (a child list is copied as is).
+    A turn whose own ``on_session_end`` has started but not returned (its real
+    write may be the one blocked) stays listed, and ``(agent, turn_id)`` goes
+    to ``finalizing`` when given. Never raises."""
+    ids, seen, stack = [], set(), list(agents or ())
+    while stack:
+        agent = stack.pop()
+        if agent is None or id(agent) in seen:
+            continue
+        seen.add(id(agent))
+        try:
+            stack.extend(list(getattr(agent, "_active_children", None) or ()))
+            turn_id = getattr(agent, "_current_turn_id", None)
+            if turn_id and getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
+                if getattr(agent, "_session_end_done_turn_id", None) == turn_id:
+                    continue  # finished: its on_session_end returned
+                if finalizing is not None:
+                    finalizing.append((agent, str(turn_id)))
+        except Exception:
+            continue
+        if turn_id and turn_id not in ids:
+            ids.append(str(turn_id))
+    return ids
+
+
+def emit_abandoned_session_ends(agents, reason, recorded=None):
     """Record every still-in-flight turn of ``agents`` (and their live
     subagents) as interrupted before the host process abandons them.
 
@@ -1260,7 +1297,9 @@ def emit_abandoned_session_ends(agents, reason):
     the gateway counterpart of cli ``_emit_interrupted_session_end``. Turns
     that already emitted (finished, early-returned) are skipped by the
     per-turn marker, so it is safe to call on every agent. Returns the number
-    of turns it emitted for. Never raises.
+    of turns it emitted for. Never raises. ``recorded``, when given, gets each
+    turn id a callback acknowledged as written (returned True), as it lands
+    (the watchdog reads it if this never returns).
     """
     emitted = 0
     seen = set()
@@ -1296,6 +1335,8 @@ def emit_abandoned_session_ends(agents, reason):
         try:
             if emit_unfinalized_session_end(agent, turn_id, abandoned_reason=reason):
                 emitted += 1
+                if recorded is not None and getattr(agent, "_turn_abandoned_ack", None) == (turn_id, True):
+                    recorded.append(str(turn_id))
         finally:
             if token is not None:
                 try:
