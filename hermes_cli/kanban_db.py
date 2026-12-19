@@ -12947,13 +12947,18 @@ def complete_task(
             # None when KANBAN_PR_INTENT/KANBAN_HANDOFF_PR_INTENT=0. Never raises.
             from hermes_cli import kanban_pr_intent as _intent
             intent_fn = _intent.applier_for_task(conn, task_id, summary, metadata)
+            # The handback's proof as a `worker-proof` PR artifact pinned to the handback head (t_3e0a8bd2);
+            # None when KANBAN_PR_PROOF/KANBAN_HANDOFF_PR_PROOF=0. Never raises; once per (PR, head).
+            from hermes_cli import kanban_pr_proof as _proof
+            proof_fn = _proof.applier_for_task(conn, task_id, summary, metadata,
+                                               run_id=candidate.current_run_id)
 
             def _freshness_gate(refs, allow_arm):
                 try:
                     out = _fresh.check(
                         refs, task_id=task_id, allow_arm=allow_arm, armable=armable,
                         draft_ok=draft_ok is not None, flipped=dict(flip_records),
-                        intent=intent_fn,
+                        intent=intent_fn, proof=proof_fn,
                     )
                 except _fresh.DraftPrError as draft_err:
                     _record_flips(draft_err.flipped)

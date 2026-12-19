@@ -1,0 +1,305 @@
+"""The handback's proof as a GitHub PR artifact named ``worker-proof`` (t_3e0a8bd2, trial t_0e47562d).
+
+Owner ruling 2026-12-18 19:02 PST: PR artifacts are where proof lives on every fleet PR. This module renders the
+handback's evidence (the Test/verified line, ``Proof:`` / ``revert-fails:`` / ``live-evidence:`` lines, commands and
+their output tails from the metadata, card attachments and links, the full summary and metadata) as Markdown and
+attaches it to each of the card's OWN open PRs, pinned to the head the handback describes.
+
+Seam: :func:`kanban_pr_freshness.check` calls the applier for every own, non-draft PR (after the ready flip, BEFORE
+any update-branch), the same handback path the Intent block rides (``kanban_db.complete_task``; a non-milestone
+``request_review`` completes through it too).
+
+* Writer: hermes-home ``scripts/pr_artifact.py`` (``attach()``: refuses a moved head, a closed PR, > 4 MiB, a bad
+  name) loaded from the fleet root when present, else :func:`_attach_fallback` here with the same checks, so pool
+  hosts without the home tree attach too. Both get :func:`gh_run` (timeout-bounded, API version header).
+* Pinning: the head is the one the gate read for this handback; the writer re-reads the live head and attaches
+  nothing when it moved. GitHub does not validate ``commit_oid``, so that re-read is the only guard.
+* Once per handback: the applier remembers ``(repo, number, head)``; the gate's re-arm second pass attaches nothing.
+* Markdown only (``generic``): the content is built from worker text, and an HTML artifact runs JS in the reader's
+  browser. One name per producer, so a new head makes a new version and the older ones show Outdated.
+* Fail-open: any failure is one log line plus ``entry["proof"]`` in the handoff metadata; it never blocks a handback.
+  Kill switch ``KANBAN_PR_PROOF=0`` / ``KANBAN_HANDOFF_PR_PROOF=0`` (env) or ``kanban.pr_proof: false`` (config).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+_log = logging.getLogger(__name__)
+
+NAME = "worker-proof"
+API_VERSION = "2026-03-10"
+MAX_BYTES = 4 * 1024 * 1024        # measured ceiling (t_0e47562d); same as pr_artifact.MAX_BYTES
+BODY_CAP = 512 * 1024              # what we render; far under the ceiling
+SECTION_CAP = 64 * 1024            # per free-text section (summary, metadata, one command block)
+CARD_URL = "https://kanban.ace/t/%s"
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+STAGE_RE = re.compile(r"^\s*(?:Test|Code|Plan)\s*·", re.I)
+LINE_KEYS_RE = re.compile(r"^\s*(?:proof|revert-fails|live-evidence|problem)\s*:", re.I)
+COMMAND_KEYS = ("commands", "commands_run", "verification", "verify", "proof", "test_output", "tests_output",
+                "output", "battery")
+LINK_KEYS = ("screenshot", "screenshots", "links", "urls", "evidence", "attachments", "artifacts", "report")
+COUNT_KEYS = ("tests", "tests_run", "tests_passed", "tests_failed", "revert_fails", "live_evidence")
+URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
+_TIMEOUT_S = 30
+
+GhFn = Callable[..., str]                      # (args, stdin=None) -> stdout; raises on failure
+ProofFn = Callable[[str, int, str], str]       # (repo, number, head) -> status for the handoff metadata
+
+
+# ---- kill switch -------------------------------------------------------------------------------------------------
+
+def enabled() -> bool:
+    for var in ("KANBAN_PR_PROOF", "KANBAN_HANDOFF_PR_PROOF"):
+        if os.environ.get(var, "1").strip() == "0":
+            return False
+    try:
+        from hermes_cli.config import load_config
+        value = ((load_config() or {}).get("kanban") or {}).get("pr_proof", True)
+    except Exception:  # noqa: BLE001 -- an unreadable config never turns the feature into a failure
+        return True
+    return value is not False and str(value).strip().lower() not in ("0", "false", "off", "no")
+
+
+# ---- render ------------------------------------------------------------------------------------------------------
+
+def _fence(text: str) -> str:
+    """A tilde fence longer than any tilde run inside ``text``."""
+    runs = [len(m) for m in re.findall(r"~{3,}", text or "")]
+    return "~" * max(3, (max(runs) + 1) if runs else 3)
+
+
+def _clip(text: str, cap: int = SECTION_CAP) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= cap:
+        return text
+    # Keep the TAIL: output tails carry the verdict line.
+    tail = raw[-cap:].decode("utf-8", errors="ignore")
+    return f"[... {len(raw) - cap} bytes cut, tail kept ...]\n{tail}"
+
+
+def _block(text: str, lang: str = "text") -> str:
+    text = _clip(text)
+    f = _fence(text)
+    return f"{f}{lang}\n{text.rstrip()}\n{f}"
+
+
+def _inline(line: str) -> str:
+    # Markdown artifact, rendered by GitHub; keep worker text from opening raw HTML.
+    return line.replace("<", "&lt;").strip()
+
+
+def _as_text(val) -> str:
+    if isinstance(val, str):
+        return val
+    if isinstance(val, list) and all(isinstance(x, str) for x in val):
+        return "\n".join(val)
+    return json.dumps(val, indent=2, sort_keys=True, default=str)
+
+
+def _urls(val) -> list:
+    return URL_RE.findall(val if isinstance(val, str) else json.dumps(val, default=str))
+
+
+def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, head: str,
+                   summary: Optional[str], metadata: Optional[dict], attachments: list) -> str:
+    meta = metadata if isinstance(metadata, dict) else {}
+    lines = [x.rstrip() for x in str(summary or "").splitlines() if x.strip()]
+    out = [f"# Worker proof: `{task_id}`" + (f" {_inline(title)}" if title else ""), ""]
+    out.append(f"- Card: {CARD_URL % task_id}" + (f" (run {run_id})" if run_id is not None else ""))
+    out.append(f"- PR: {repo}#{number}, head `{head}`. This artifact describes that head only.")
+    out.append(f"- Written at handback: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}")
+
+    ver = [x for x in lines if STAGE_RE.match(x) or LINE_KEYS_RE.match(x)]
+    if not any(STAGE_RE.match(x) for x in ver) and lines:
+        ver.insert(0, lines[0])   # no stage label: the summary's first line is the claim
+    for key in COUNT_KEYS:
+        if key in meta and meta[key] not in (None, "", {}, []):
+            label = key.replace("_", "-") if key in ("revert_fails", "live_evidence") else key
+            if not any(x.lower().lstrip().startswith(label + ":") for x in ver):
+                val = meta[key]
+                ver.append(f"{label}: {val if isinstance(val, (str, int, float)) else json.dumps(val, default=str)}")
+    out += ["", "## Verification", ""] + [f"- {_inline(x)}" for x in ver or ["(the handback carries no verification line)"]]
+
+    cmds = [(k, meta[k]) for k in COMMAND_KEYS if meta.get(k) not in (None, "", {}, [])]
+    if cmds:
+        out += ["", "## Commands and output"]
+        for key, val in cmds:
+            out += ["", f"**{key}**", "", _block(_as_text(val))]
+
+    links, seen = [], set()
+    for key in LINK_KEYS:
+        for url in _urls(meta.get(key)) if key in meta else []:
+            if url not in seen:
+                seen.add(url)
+                links.append(f"- {key}: {url}")
+    for att in attachments:
+        links.append(f"- card attachment {att.get('id')}: `{_inline(str(att.get('filename')))}`"
+                     f" ({att.get('size', 0)} bytes, on {CARD_URL % task_id})")
+    if links:
+        out += ["", "## Screenshots, attachments and links", ""] + links
+
+    out += ["", "## Handback summary", "", _block(str(summary or "(empty)"))]
+    if meta:
+        out += ["", "## Handback metadata", "", _block(json.dumps(meta, indent=2, sort_keys=True, default=str), "json")]
+    body = "\n".join(out) + "\n"
+    if len(body.encode("utf-8")) > BODY_CAP:
+        body = body.encode("utf-8")[:BODY_CAP].decode("utf-8", errors="ignore") + "\n\n[... cut at the size cap ...]\n"
+    return body
+
+
+def attachments_from_board(conn, task_id: str) -> list:
+    try:
+        rows = conn.execute("SELECT id, filename, size FROM task_attachments WHERE task_id = ? ORDER BY id",
+                            (task_id,)).fetchall()
+    except Exception:  # noqa: BLE001 -- an old board without the table
+        return []
+    return [{"id": r[0], "filename": r[1], "size": r[2]} for r in rows]
+
+
+# ---- write -------------------------------------------------------------------------------------------------------
+
+class Refused(Exception):
+    """Fallback writer: a precondition failed; nothing was written (pr_artifact.Refused)."""
+
+
+class GitHubError(Exception):
+    """Fallback writer: gh returned non-zero (pr_artifact.GitHubError)."""
+
+
+def gh_run(args: list, stdin: Optional[str] = None) -> str:
+    """``gh api`` with the artifacts API version; the same contract as ``pr_artifact.run_gh`` plus a timeout.
+
+    GH_SHIM_FRESH=1: the fleet gh shim caches reads for 30 s, and the head check must see the live head."""
+    proc = subprocess.run(["gh", "api", "-H", f"X-GitHub-Api-Version: {API_VERSION}", *args],
+                          input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=_TIMEOUT_S, check=False, env=dict(os.environ, GH_SHIM_FRESH="1"))
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+        raise GitHubError(f"gh api {' '.join(args[:3])}: rc={proc.returncode}: {msg[-1] if msg else ''}")
+    return proc.stdout
+
+
+def library_path() -> Optional[Path]:
+    """hermes-home ``scripts/pr_artifact.py`` under the fleet root, or None (pool hosts without the home tree)."""
+    try:
+        from hermes_constants import get_default_hermes_root
+        p = get_default_hermes_root() / "scripts" / "pr_artifact.py"
+    except Exception:  # noqa: BLE001
+        return None
+    return p if p.is_file() else None
+
+
+def _load_library(path: Path):
+    spec = importlib.util.spec_from_file_location("_fleet_pr_artifact", str(path))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if not callable(getattr(mod, "attach", None)):
+        raise ImportError(f"{path} has no attach()")
+    return mod
+
+
+def _attach_fallback(repo: str, pr: int, head: str, path: Path, name: str, dry_run: bool = False,
+                     gh: GhFn = gh_run) -> dict:
+    """Port of ``pr_artifact.attach`` for a Markdown file (the only type this module writes)."""
+    if not SHA_RE.match(head):
+        raise Refused(f"head must be the full 40-hex lowercase sha, got {head!r}")
+    body = path.read_text(encoding="utf-8")
+    if len(body.encode("utf-8")) > MAX_BYTES:
+        raise Refused(f"{path} is over {MAX_BYTES} bytes")
+    pull = json.loads(gh([f"repos/{repo}/pulls/{pr}"]))
+    if pull.get("state") != "open":
+        raise Refused(f"{repo}#{pr} is {pull.get('state')}, not open")
+    live = (pull.get("head") or {}).get("sha")
+    if live != head:
+        raise Refused(f"head moved: {repo}#{pr} head is {live}, --head is {head}")
+    out = json.loads(gh(["-X", "PUT", f"repos/{repo}/pulls/{pr}/artifacts/{name}", "--input", "-"],
+                        stdin=json.dumps({"type": "generic", "body": body, "commit_oid": head})))
+    if out.get("commit_oid") != head:
+        raise GitHubError(f"GitHub stored commit_oid {out.get('commit_oid')}, expected {head}")
+    return {"number": out.get("number"), "commit_oid": head,
+            "url": f"https://github.com/{repo}/pull/{pr}/artifacts/{out.get('number')}"}
+
+
+def attach(repo: str, number: int, head: str, markdown: str, *, gh: GhFn = gh_run) -> str:
+    """Attach ``markdown`` as ``worker-proof`` pinned to ``head``. -> status; never raises."""
+    writer, which = _attach_fallback, "fallback"
+    lib = library_path()
+    if lib is not None:
+        try:
+            writer, which = _load_library(lib).attach, "library"
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 -- a broken library falls back, it never blocks
+            _log.warning("pr proof: %s unusable, using the in-repo writer: %s", lib, exc)
+    tmpdir = tempfile.mkdtemp(prefix="worker-proof-")
+    path = Path(tmpdir) / f"{NAME}.md"
+    try:
+        path.write_text(markdown, encoding="utf-8")
+        res = writer(repo, number, head, path, name=NAME, dry_run=False, gh=gh)
+        return f"attached {NAME} #{res.get('number')} at {head[:12]} ({which}) {res.get('url', '')}".rstrip()
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 -- the proof never blocks a handback
+        kind = "refused" if type(exc).__name__ == "Refused" else "error"
+        return f"{kind}: {str(exc)[:200]} ({which})"
+    finally:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+
+
+def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str] = None,
+            metadata: Optional[dict] = None, attachments: Optional[list] = None,
+            gh: Optional[GhFn] = None) -> Optional[ProofFn]:
+    """``(repo, number, head) -> status`` for ``kanban_pr_freshness.check``, or None when off or under pytest
+    without an injected ``gh`` (never a live GitHub write from the test suite)."""
+    if not enabled():
+        return None
+    if gh is None:
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        gh = gh_run
+    done: dict = {}
+
+    def _apply(repo: str, number: int, head: str) -> str:
+        key = (repo.lower(), int(number), head)
+        if key in done:
+            return f"skipped: already tried at this head this handback ({done[key]})"
+        try:
+            md = build_markdown(task_id=task_id, title=title, run_id=run_id, repo=repo, number=number, head=head,
+                                summary=summary, metadata=metadata, attachments=list(attachments or []))
+            status = attach(repo, number, head, md, gh=gh)
+        except Exception as exc:  # noqa: BLE001
+            status = "error: %s" % str(exc)[:200]
+        done[key] = status.split(" ", 1)[0].rstrip(":")
+        if not status.startswith("attached"):
+            _log.warning("pr proof: %s#%s %s (handback continues)", repo, number, status)
+        return status
+    return _apply
+
+
+def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict],
+                     run_id=None) -> Optional[ProofFn]:
+    """The handback's applier from the board row; None (logged) on any failure."""
+    if not enabled():
+        return None
+    try:
+        row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return applier(task_id=task_id, title=str((row or [""])[0] or ""), run_id=run_id, summary=summary,
+                       metadata=metadata, attachments=attachments_from_board(conn, task_id))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("pr proof: %s card read failed (handback continues): %s", task_id, exc)
+        return None

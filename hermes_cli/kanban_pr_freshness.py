@@ -391,7 +391,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
           behind_max: int = STALE_BEHIND_MAX,
           armable=None, draft_ok: bool = False, ready: Optional[ReadyFn] = None,
           flipped: Optional[dict] = None, evaluate: Optional[ArmFn] = None,
-          event_land: Optional[bool] = None, intent=None) -> dict:
+          event_land: Optional[bool] = None, intent=None, proof=None) -> dict:
     """Apply (a)/(b)/(c) to OPEN PR ``refs``. Raises :class:`DraftPrError`.
 
     ``armable`` is the set of ``"o/r#n"`` keys this card actually handed off
@@ -417,6 +417,10 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     card's Intent block into each OWN PR body (:func:`_owns_draft`, draft or not) after every refusal check and
     BEFORE the ready flip, so Prism starts on a body that carries the card's ask. Its status lands in
     ``entry["intent"]``; it never raises or refuses.
+
+    ``proof`` (t_3e0a8bd2): ``(repo, number, head) -> status`` from :func:`kanban_pr_proof.applier`. Called for each
+    OWN non-draft PR (handed off, or head branch names this card) after the ready flip and before (b), with the head
+    read here; status in ``entry["proof"]``. It never raises or refuses.
     """
     report: dict = {"prs": {}, "checked_at": int(time.time())}
     # Never update-branch or arm a third-party PR (t_06dccfe3): the caller
@@ -517,6 +521,22 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
         report["draft_flipped_at"] = flipped_now
     elif drafts:
         report["draft_override"] = drafts
+
+    if proof is not None:
+        # t_3e0a8bd2: the handback's proof as a `worker-proof` PR artifact on each OWN PR, pinned to the head
+        # read above and written BEFORE (b) can update-branch it away. Never raises, never refuses.
+        from hermes_cli.kanban_open_pr import branch_names_card
+        for ref, key, pr, entry in views:
+            head = str(((pr.get("head") or {}).get("sha")) or "")
+            head_ref = str(((pr.get("head") or {}).get("ref")) or "")
+            if not head or not (armable_keys is None or key.lower() in armable_keys
+                                or branch_names_card(head_ref, task_id)):
+                continue
+            try:
+                entry["proof"] = proof(ref.repo, ref.number, head)
+            except Exception as exc:  # noqa: BLE001 -- the proof never blocks the handback
+                entry["proof"] = f"error: {str(exc)[:160]}"
+                _log.warning("handoff freshness: pr proof %s failed: %s", key, exc)
 
     for ref, key, pr, entry in views:
         head = str(((pr.get("head") or {}).get("sha")) or "")
