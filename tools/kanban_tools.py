@@ -2151,8 +2151,21 @@ def subscribe_calling_session(
                                   wake=wake)
         if target is None:
             return False
-        target = _redirect_notify_chat(target)
+        redirected = _redirect_notify_chat(target)
         from hermes_cli import kanban_db_notify as _kbn
+        if redirected is not target:
+            # Precedence (Prism 2e282da38334): the redirect wins over a row the card
+            # inherited on the chat being redirected away from (the thread or its parent
+            # channel). Left in place, a live inherited row owns the card under the
+            # one-subscriber rule, the redirect row is refused ("kept"), and a wake
+            # request ends with the old notify-only ping and no waker. Drop it first.
+            old = {target["chat_id"],
+                   (target.get("delivery_metadata") or {}).get("parent_chat_id")} - {None, ""}
+            for sub in _kbn.list_notify_subs(conn, task_id):
+                if sub["platform"] == target["platform"] and sub["chat_id"] in old:
+                    _kbn.remove_notify_sub(conn, task_id=task_id, platform=sub["platform"],
+                                           chat_id=sub["chat_id"], thread_id=sub["thread_id"])
+        target = redirected
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an
         # explicit ``wake=True`` (boomerang wake implies it) does, through the same

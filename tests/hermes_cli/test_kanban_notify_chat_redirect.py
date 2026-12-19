@@ -98,6 +98,29 @@ def test_thread_exact_key_wins_over_parent_channel(board, monkeypatch):
         assert _subs(conn, tid) == [(OTHER, "")]
 
 
+def test_inherited_notify_row_on_redirected_chat_ends_with_home_waker(board, monkeypatch):
+    """Prism 2e282da38334. The parent's #alerts row is notify-only and #alerts is live, so
+    the one-subscriber rule kept it and refused the redirected Home row: the child ended
+    with the old ping and no waker. The redirect wins over the inherited row."""
+    import time
+    db = sqlite3.connect(board / "state.db")
+    db.execute("INSERT INTO sessions (id, source, chat_id, started_at, last_activity_at)"
+               " VALUES ('s1', 'discord', ?, ?, ?)", (ALERTS, time.time(), time.time()))
+    db.commit()
+    db.close()
+    with kb.connect_closing() as conn:
+        parent = kb.create_task(conn, title="parent", assignee="worker")
+        kbn.add_notify_sub(conn, task_id=parent, platform="discord", chat_id=ALERTS,
+                           chat_type="group", delivery_mode="notify")
+        child = kb.create_task(conn, title="child", assignee="worker", parents=[parent])
+        assert _subs(conn, child) == [(ALERTS, "")]  # inherited, notify-only
+        _env(monkeypatch, ALERTS)
+        assert kc._maybe_cli_auto_subscribe(conn, child, boomerang_wake=True)
+        subs = kbn.list_notify_subs(conn, child)
+        assert [(s["chat_id"], s["delivery_mode"] in kbn.NOTIFY_WAKE_MODES) for s in subs] \
+            == [(HOME, True)]
+
+
 def test_unlisted_chat_is_unchanged(board, monkeypatch):
     _env(monkeypatch, OTHER)
     with kb.connect_closing() as conn:
