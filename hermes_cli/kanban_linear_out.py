@@ -667,7 +667,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     A card whose title and description are the pair confirmed on both sides (``kanban_linear_out_text.hash``: e.g. a
     person's text from Linear that ``clear_conflict`` applied) sends no new text, so only its other fields are
     judged; the pre-read in :func:`_deliver` confirms it. ``linear-unenrol`` keeps that table live for a re-enrol of
-    the same board, so the exception holds across the round trip."""
+    the same board, so the exception holds across the round trip. A remembered secret refusal (E1) still holds for it:
+    any send writes the text again (the metadata record, an implicit create)."""
     texts = _texts(rev.payload) if rev.kind == "card" else None
     if texts is not None and origin_led(split_body(texts["body"])[1]):
         return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
@@ -678,8 +679,8 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
-        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):
-            return decide(rev, texts=False) or ""
+        if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
+            return _secret_remembered(conn, rev, texts) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
         texts = {"comment": (rev.payload.get("state") or {}).get("body")}
     return _secret_remembered(conn, rev, texts or {}) or _secret_remember(conn, rev, texts or {}, decide(rev) or "")

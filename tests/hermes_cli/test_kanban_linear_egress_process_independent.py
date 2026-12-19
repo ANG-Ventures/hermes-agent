@@ -117,3 +117,30 @@ def test_a_pattern_list_secret_is_refused_in_both_with_no_row_needed(tmp_path, m
         step = cli("linear-sync")
         assert step["exit"] == 3 and want in step["stdout"], (knows, step)
     assert FAKE_SECRET not in fake.sent_text() and "ghp_" not in fake.sent_text()
+
+
+def test_a_confirmed_pair_does_not_bypass_the_remembered_refusal(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 97e560635543 (round 3): a card whose title and body hash as the confirmed pair still carries that text
+    in any mutation (the metadata record, an implicit create), so a row matching it refuses there too."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch, real_text=REAL)
+    card = kb.create_task(conn, title="Tile labels", body=f"Label for the left tile: {KNOWN}.")
+    conn.close()
+
+    _process(monkeypatch, knows=True)                                    # A: refuses, writes the row
+    assert cli("linear-sync")["exit"] == 3
+    assert _rows() == [("card", "body")]
+    with contextlib.closing(kb.connect()) as conn:                       # the same pair now reads as confirmed
+        texts = lo._text_values(lo._texts(lo._payload("card", card, lo.cap._state(conn, "card", card))))
+        conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash) VALUES (?, ?, ?)",
+                         [(card, f, lo.text_hash(texts[f])) for f in lo.TEXT_FIELDS])
+        conn.commit()
+
+    _process(monkeypatch, knows=False)                                   # B: its redactor passes the text
+    n = len(fake.requests)
+    step = cli("linear-sync")
+    assert step["exit"] == 3, step
+    assert f"pending {card}: card {card}: egress:{lt.SECRET_PATTERN}:body" in step["stdout"], step
+    assert KNOWN not in fake.sent_text()
+    assert not any(op in ("IssueCreate", "IssueUpdate", "AttachmentCreate") for op, _ in fake.requests[n:])
