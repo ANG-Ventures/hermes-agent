@@ -233,6 +233,7 @@ def _notify_sub_admission(
     chat_id: str,
     thread_id: str,
     notifier_profile: Optional[str],
+    preserve_live_owner: bool = False,
 ) -> tuple[str, list[dict]]:
     """Decide whether a new subscriber chat may join ``task_id``.
 
@@ -259,7 +260,8 @@ def _notify_sub_admission(
     if home is not None:
         if any(_sub_matches_chat(o, home) for o in others):
             return "keep", others
-        if _sub_matches_chat(new_sub, home):
+        # A redirected auto-subscribe should not use home priority to evict a live owner.
+        if not preserve_live_owner and _sub_matches_chat(new_sub, home):
             return "replace", others
     if any(
         notify_chat_is_live(o["platform"], o["chat_id"], o.get("notifier_profile"))
@@ -446,6 +448,7 @@ def add_notify_sub(
     delivery_metadata: Optional[Mapping[str, Any]] = None,
     also: bool = False,
     takeover: bool = False,
+    preserve_live_owner: bool = False,
 ) -> str:
     """Register a gateway source that wants terminal-state notifications
     for ``task_id``. Idempotent on (task, platform, chat, thread).
@@ -460,8 +463,10 @@ def add_notify_sub(
     already subscribes and its session is live, nothing is written and
     ``"kept"`` is returned (logged as ``subscription kept: <chat> owns
     <card>``). A dead owner (24 h idle), or a new chat that is the card's home
-    chat, is REPLACED (``"rehomed"``). ``also=True`` adds a second chat on
-    purpose (``"added"``). Otherwise returns ``"added"``.
+    chat, is REPLACED (``"rehomed"``). ``preserve_live_owner=True`` lets a
+    redirected auto-subscribe claim home priority only if no live owner would
+    be replaced. ``also=True`` adds a second chat on purpose (``"added"``).
+    Otherwise returns ``"added"``.
 
     ``user_id_alt`` records the originating source's platform-specific stable
     alt ID (Signal UUID, Feishu union_id, ...) alongside ``user_id``. Active-wake
@@ -542,6 +547,7 @@ def add_notify_sub(
             decision, others = _notify_sub_admission(
                 conn, task_id=task_id, platform=platform, chat_id=chat_id,
                 thread_id=thread_id or "", notifier_profile=notifier_profile,
+                preserve_live_owner=preserve_live_owner,
             )
             if decision == "keep":
                 _log_sub_kept(task_id, others, chat_id)

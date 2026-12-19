@@ -48,10 +48,11 @@ def script_env(tmp_path, monkeypatch):
     monkeypatch.setattr(kt, "_is_dispatcher_owned_worker", lambda: False)
     monkeypatch.setattr(kt, "_persisted_session_id", lambda v: v or None)
     kb.init_db()
-    from hermes_state import SessionDB
-    db = SessionDB()
+    import hermes_state
+    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", home / "state.db")
+    db = hermes_state.SessionDB()
     try:
-        db.create_session(session_id=HOME_SID, source="discord", origin_json=json.dumps({
+        db.create_session(session_id=HOME_SID, source="discord", chat_id="chat-home", origin_json=json.dumps({
             "platform": "discord", "chat_id": "chat-home", "chat_type": "group",
             "user_id": "u1", "scope_id": "g1"}))
         db.create_session(session_id=CLI_SID, source="cli", origin_json=json.dumps({
