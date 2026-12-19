@@ -22,7 +22,10 @@ replay recorded GraphQL replies and never touch the network.
   read and compared, never updated over. Reads retry over :data:`READ_DELAYS` (reads lag writes).
 * **Scope.** One viewer query at construction: either workspace id missing, or unequal, is refused before any write.
   Every issue node a reply carries passes :meth:`LinearTransport._scoped` (team id equal; missing never matches).
-* **Native issues** (no metadata record) are not taken in by this slice: counted in ``native_skipped``, skipped.
+* **Native issues** (no metadata record) are counted in ``native_skipped`` and skipped, unless the board owner set
+  ``intake_creators`` (t_4cc00b6b): then an issue a person created (not this app; no kanban record of any namespace)
+  is handed to inbound's native intake. Such a card's remote id IS the person's issue (no echo issue is created);
+  its intake-encoded local text has the decoded person's text as its Linear form (:meth:`LinearTransport._wire`).
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
 * **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions in three requests:
@@ -53,6 +56,7 @@ from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
+from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
@@ -217,7 +221,7 @@ class Unbound:
         e = self.enrollment
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-            real_text=bool(e.get("real_text")))
+            real_text=bool(e.get("real_text")), intake="intake_creators" in e)
     def bind_recovery(self) -> "LinearTransport":
         """Open a viewer-verified inventory reader without access to any SQLite connection."""
         e = self.enrollment
@@ -326,12 +330,13 @@ def comment_hash(text: Optional[str]) -> str:
 class LinearTransport:
     def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
-                 real_text: bool = False) -> None:
+                 real_text: bool = False, intake: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
+        self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -704,6 +709,18 @@ class LinearTransport:
     def _url(self, card: str) -> str:
         return f"{URL_ROOT}{self.namespace}/{card}"
 
+    @staticmethod
+    def _foreign_record(issue: Optional[dict]) -> bool:
+        """t_4cc00b6b: the issue carries a kanban record of ANY namespace (an attachment under :data:`URL_ROOT`, or
+        one whose metadata names :data:`SCHEMA`): another board's card on a shared team, never a person's issue.
+        Only the first page of attachments is read; an issue with more is treated as foreign too (fail closed)."""
+        att = (issue or {}).get("attachments") or {}
+        if (att.get("pageInfo") or {}).get("hasNextPage"):
+            return True
+        return any(isinstance(a, dict) and (str(a.get("url") or "").startswith(URL_ROOT) or (
+            isinstance(a.get("metadata"), dict) and a["metadata"].get("schema") == SCHEMA))
+            for a in (att.get("nodes") or []))
+
     def _meta(self, issue: Optional[dict]) -> Optional[dict]:
         for node in (((issue or {}).get("attachments") or {}).get("nodes") or []):
             meta = node.get("metadata")
@@ -733,6 +750,56 @@ class LinearTransport:
             "SELECT key FROM kanban_linear_out_sent WHERE kind = ? AND remote_id = ?", (kind, key or rid)).fetchone()
         return str(row[0]) if row else None
 
+    # --- t_4cc00b6b: a card taken in from a person's issue ----------------------------------------------------
+    def _native_issue(self, card: str) -> Optional[str]:
+        """The person's issue ``card`` was taken in from (native intake), when its live receipt in this team names
+        it and the card's remote id IS that issue; else None (every other card)."""
+        try:
+            row = self.conn.execute(
+                "SELECT issue_id FROM linear_intake_receipts WHERE task_id = ? AND team_id = ? AND purged_at IS NULL",
+                (card, self.team_id)).fetchone()
+        except sqlite3.OperationalError:
+            return None   # no receipts table: this board never took an issue in
+        if row is None or self._sent("card", key=card) != row[0]:
+            return None
+        return str(row[0])
+
+    def _wire(self, card: str, title: Any, body: Any) -> tuple:
+        """The (title, body) Linear holds for the card's local (title, body). An intaken card's text is stored
+        locally in the intake encoding (``kanban_linear_intake``); while a field is still EXACTLY that encoding its
+        Linear form is the decoded person's text (the body keeps its local header, which egress takes off). Any other
+        text, and every other card, is its own Linear form."""
+        iid = self._native_issue(card)
+        if iid is None:
+            return title, body
+        if isinstance(title, str) and title.startswith(intake.TITLE_PREFIX):
+            try:
+                text = json.loads(title[len(intake.TITLE_PREFIX):])
+            except ValueError:
+                text = None
+            if isinstance(text, str) and intake._title(intake.IssueCreated("", "", iid, text)) == title:
+                title = text
+        head, rest = lo.split_body(body)
+        lines = rest.split("\n")
+        if len(lines) >= 2 and lines[0].startswith(f"Linear issue {iid} ("):
+            try:
+                _t, text = intake.decode_card(intake.TITLE_PREFIX + '""', rest)
+            except intake.IntakeRepresentationError:
+                text = None
+            parts = text.split("\n") if text else []
+            if text is not None and "\n".join([lines[0], intake._DESC_HEADER.format(n=len(parts))]
+                                              + ["> " + intake._js(p) for p in parts]) == rest:
+                body = head + text
+        return title, body
+
+    def _unwire(self, card: Optional[str], local: dict, field: str, value: Any) -> Any:
+        """A text read from Linear as the local value when it is exactly the local value's Linear form
+        (:meth:`_wire`); ``field``: title or body (a body's local header is already on ``value``)."""
+        if not card or not local:
+            return value
+        wt, wb = self._wire(card, local.get("title"), local.get("body"))
+        return local.get(field) if value == (wt if field == "title" else wb) else value
+
     def _card_issue(self, card: str) -> dict:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
         can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
@@ -740,6 +807,10 @@ class LinearTransport:
         rid = self._sent("card", key=card)
         issue = self._read_retry(lambda: self._issue(linear_id(rid))) if rid is not None else None
         if issue is not None:
+            if self._meta(issue) is None and self._native_issue(card) == issue["id"]:
+                # t_4cc00b6b: a comment or link waits for the intaken card's own record (a record without the card
+                # would make the next card send an update over the person's text)
+                raise TransportRefused(f"native_card_unsent:{card}")
             return issue
         if not lo.included(self.conn, card):   # P2: an excluded card never gets an issue, not even implicitly
             raise TransportRefused(f"card_excluded:{card}")
@@ -762,8 +833,17 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text)
+        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text)
         return self.last_refusal
+
+    def _wired(self, rev: lo.Revision) -> lo.Revision:
+        """``rev`` with a card's title and body in their Linear form (:meth:`_wire`): what egress judges."""
+        st = rev.payload.get("state") if rev.kind == "card" else None
+        if not isinstance(st, dict) or self._native_issue(rev.key) is None:
+            return rev
+        title, body = self._wire(rev.key, st.get("title"), st.get("body"))
+        return lo.Revision(rev.kind, rev.key, rev.generation, rev.remote_id,
+                           {**rev.payload, "state": {**st, "title": title, "body": body}})
 
     def send(self, rev: lo.Revision) -> None:
         if self.refusal(rev):
@@ -780,7 +860,8 @@ class LinearTransport:
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        title, body = _project("title", st["title"], self.real_text), _project("body", st["body"], self.real_text)
+        wt, wb = self._wire(rev.key, st["title"], st["body"])
+        title, body = _project("title", wt, self.real_text), _project("body", wb, self.real_text)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         self.setup()
@@ -790,11 +871,24 @@ class LinearTransport:
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
+        native = self._native_issue(rev.key) == iid
         if issue is None:  # create-only: an id that exists is read and compared, never updated over
+            if native:   # a person's issue this board took in is never created by us (moved team, deleted)
+                raise TransportRefused("native_issue_unreadable")
             if not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
+        elif self._meta(issue) is None and native:
+            # t_4cc00b6b: the issue a person created, taken in here: Linear holds the person's text, which is this
+            # card's (the intake encoding decodes to it). Nothing is sent over it; status and priority are local.
+            if not (_same(issue.get("title"), title)
+                    and self._ours("card", iid, issue.get("description") or "", body)):
+                raise TransportRefused("native_text_differs")   # a person's edit before the record: never over it
+            if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
+                    fields["priority"], str(st["status"]).capitalize()):
+                self._mutate("IssueUpdate", {"id": iid, "input": {"priority": fields["priority"],
+                                                                  "stateId": state_id}})
         elif self._meta(issue) is None:
             if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                     and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
@@ -813,6 +907,8 @@ class LinearTransport:
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
                         "priority": st["priority"]}
+        if native:   # the app's claim that this record belongs to the person's issue it sits on (recovery reads it)
+            meta["native"] = iid
         self._put_meta(iid, rev.key, meta)
 
     def _send_comment(self, rev: lo.Revision) -> None:
@@ -908,8 +1004,9 @@ class LinearTransport:
         priority = local.get("priority") if lin == out_priority(local.get("priority")) else _PRIORITY_IN.get(lin, lin)
         return {"kind": "card", "key": key, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
-            "title": card["title"] if _same(issue.get("title"), card.get("title")) else issue.get("title"),
-            "body": self._body(issue, card, local.get("body"))}}
+            "title": self._unwire(key, local, "title", card["title"] if _same(issue.get("title"), card.get("title"))
+                                  else issue.get("title")),
+            "body": self._unwire(key, local, "body", self._body(issue, card, local.get("body")))}}
 
     def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
@@ -1005,9 +1102,19 @@ class LinearTransport:
         meta = self._meta(n)
         if meta is None:
             # An issue without our record: one a person created in Linear, or our own create whose record has not
-            # landed. Neither is taken in by this slice (native intake returns as its own slice): counted, skipped.
-            self.native_skipped.add(n["id"])
-            return None
+            # landed (its creator is this app: never taken in). A person's is handed to native intake only on a board
+            # whose owner set intake_creators (t_4cc00b6b); otherwise counted and skipped.
+            creator = (n.get("creator") or {}).get("id") if isinstance(n.get("creator"), dict) else None
+            if not self.intake or creator == self.me or self._foreign_record(n):
+                self.native_skipped.add(n["id"])
+                return None
+            comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
+                             for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
+            desc = n.get("description")
+            return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
+                                  updated_at=n.get("updatedAt") or EPOCH, actor=str(creator or "unknown"),
+                                  title=n.get("title"), description="" if desc is None else desc,
+                                  comments=comments, native=True, creator=creator)
         task = str(meta["task_id"])
         rid = self._sent("card", key=task)
         if rid is not None and linear_id(rid) != n["id"]:
@@ -1036,8 +1143,10 @@ class LinearTransport:
                                                             reverse=True)
                           if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         if by_other:
-            title = card["title"] if _same(n.get("title"), card.get("title")) else n.get("title")
-            description = self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or "")
+            title = self._unwire(task, local, "title", card["title"] if _same(n.get("title"), card.get("title"))
+                                 else n.get("title"))
+            description = self._unwire(task, local, "body", self._body(n, card, (local or {}).get("body"))
+                                       if card else (n.get("description") or ""))
             if moved:
                 priority = _PRIORITY_IN.get(lin)
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,

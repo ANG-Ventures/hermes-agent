@@ -5769,14 +5769,24 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
+            intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
+            scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             if (not isinstance(enr, dict)
-                    or sorted(set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set()))
+                    or sorted(set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
+                              - ({kbs.INTAKE_KEY} if intake_on else set())
+                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set()))
                     != list(keys) or not all(isinstance(enr[k], str) for k in keys)
-                    or (send and enr["send"] not in kbs.SEND_MODES)):
+                    or (send and enr["send"] not in kbs.SEND_MODES)
+                    or (intake_on and kbs.intake_creators(enr) is None)
+                    or (scope and enr[kbs.INTAKE_SCOPE_KEY] != kbs.DEDICATED_TEAM)):
                 return _err(f"kanban: refused: kanban.linear.boards.{board} must be exactly {', '.join(keys)} "
-                            "(strings)" + (f", send one of {', '.join(kbs.SEND_MODES)}" if send else ""), 2)
+                            "(strings)" + (f", send one of {', '.join(kbs.SEND_MODES)}" if send else "")
+                            + (f", {kbs.INTAKE_KEY} a list of Linear user ids" if intake_on else "")
+                            + (f", {kbs.INTAKE_SCOPE_KEY}: {kbs.DEDICATED_TEAM}" if scope else ""), 2)
             enr = ({k: enr[k] for k in keys} | ({"real_text": True} if real else {})
-                   | ({"send": kbs.SEND_DEFERRED} if kbs.send_deferred(enr) else {}))
+                   | ({"send": kbs.SEND_DEFERRED} if kbs.send_deferred(enr) else {})
+                   | ({kbs.INTAKE_KEY: kbs.intake_creators(enr)} if intake_on else {})
+                   | ({kbs.INTAKE_SCOPE_KEY: kbs.DEDICATED_TEAM} if scope else {}))
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5816,8 +5826,12 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
+    from hermes_cli import kanban_backend_setting as kbs
+    creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
-                              kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
+                              kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
+                              intake_creators=frozenset(creators) if creators is not None else None,
+                              intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None)
     held = 0
     try:
         rep = li.poll(conn, inbound, tr)
@@ -5827,7 +5841,19 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         held += 1
         print(f"poll: failed: {type(exc).__name__}: {exc}")
         rep = li.PollReport()
-    if tr.native_skipped:  # issues created in Linear are not taken in by this slice
+    for iid, outcome, task_id, _reason in rep.intake:   # t_4cc00b6b: native intake, one line per new card
+        if outcome == kli.CREATED:
+            status = kb.get_task(conn, task_id).status if kb.get_task(conn, task_id) else "missing"
+            print(f"intake: created {task_id} ({status}) from issue {iid}")
+    for iid, task_id, why in rep.intake_staged:
+        print(f"intake: staged {task_id}: {why}")
+    for iid, task_id, why in rep.intake_promotion_held:   # bound evidence changed or missing: stays staged
+        held += 1
+        print(f"intake: promotion held {task_id} (issue {iid}): {why}")
+    for iid, reason, candidate in rep.intake_held:   # a collision or tombstone: never mapped onto another card
+        held += 1
+        print(f"intake: held issue {iid}{f' (id {candidate})' if candidate else ''}: {reason}")
+    if tr.native_skipped:  # issues without a kanban record that this board does not take in
         print(f"native: skipped {len(tr.native_skipped)} issue(s) without a kanban record")
     with kb.write_txn(conn):   # P2: reopened or newly linked cards are in before the cards to send are listed
         lo.refresh_excluded(conn)

@@ -144,14 +144,53 @@ def send_deferred(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("send") == SEND_DEFERRED
 
 
+INTAKE_KEY = "intake_creators"
+_LINEAR_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
+def intake_creators(entry: Any) -> Optional[tuple]:
+    """t_4cc00b6b: ``kanban.linear.boards.<slug>.intake_creators``, the Linear user ids whose issues ``linear-sync``
+    admits to ``triage``, as a sorted tuple. Present (a list of user-id strings, possibly empty) turns native intake
+    on: every issue a person creates in the team becomes one card, staged unless its creator is listed. Absent or
+    malformed: None, native intake off (``linear-sync`` refuses a malformed list when it enrols)."""
+    value = entry.get(INTAKE_KEY) if isinstance(entry, dict) else None
+    if not isinstance(value, list) or not all(isinstance(v, str) and _LINEAR_USER.fullmatch(v) for v in value):
+        return None
+    return tuple(sorted(set(value)))
+
+
+INTAKE_SCOPE_KEY, DEDICATED_TEAM = "intake_scope", "dedicated-team"
+
+
+def intake_scope_hold(board: str, entry: Any, section: Any = None) -> Optional[str]:
+    """t_4cc00b6b: why an issue a person created in ``entry``'s team cannot be scoped to ``board`` (an unmarked issue
+    names no board): the entry does not write exactly ``intake_scope: dedicated-team``, or another
+    ``kanban.linear.boards`` entry of the board owner's config names the same team. None: the team is proven this
+    board's. ``section``: the owner's ``kanban`` section (read here when None); unreadable is a hold."""
+    if not isinstance(entry, dict) or entry.get(INTAKE_SCOPE_KEY) != DEDICATED_TEAM:
+        return f"scope_unproven: set kanban.linear.boards.{board}.{INTAKE_SCOPE_KEY}: {DEDICATED_TEAM}"
+    try:
+        section = _board_owner_kanban_section() if section is None else section
+    except Exception:
+        return "scope_unproven: the board owner's config is unreadable"
+    linear = section.get("linear") if isinstance(section, dict) else None
+    boards = linear.get("boards") if isinstance(linear, dict) else None
+    others = sorted(str(slug) for slug, e in (boards or {}).items()
+                    if slug != board and isinstance(e, dict) and e.get("team_id") == entry.get("team_id"))
+    return f"team_shared: team also configured for board(s) {', '.join(others)}" if others else None
+
+
 def _linear_entry(section: dict, board: str) -> Optional[dict]:
     linear = section.get("linear")
     boards = linear.get("boards") if isinstance(linear, dict) else None
     entry = boards.get(board) if isinstance(boards, dict) else None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
+    creators = intake_creators(entry)
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
-            | ({"send": SEND_DEFERRED} if send_deferred(entry) else {}))
+            | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
+            | ({INTAKE_KEY: creators} if creators is not None else {})
+            | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 
 
 def linear_enrollment(board: Optional[str]) -> Optional[dict]:

@@ -119,12 +119,15 @@ def _inventory(transport, enrollment):
             # the same view could be an unrelated issue or a migrated issue that lost its only attachment.
             unscoped += 1
             continue
-        _checked(len(candidates) == 1 and _actor(node, "creator") == app,
-                 f"issue {iid}: ambiguous attachment provenance")
+        _checked(len(candidates) == 1, f"issue {iid}: ambiguous attachment provenance")
         attachment = candidates[0]
         _checked(_actor(attachment, "creator") == app, f"issue {iid}: missing or mismatched attachment creator")
         raw = attachment.get("metadata")
         _checked(isinstance(raw, dict), f"issue {iid}: unreadable attachment metadata")
+        # An issue the app created, or a person's issue the board took in (native intake, t_4cc00b6b): the app's own
+        # record on it names exactly this issue. Anything else is not ours to recover.
+        _checked(_actor(node, "creator") == app or raw.get("native") == iid,
+                 f"issue {iid}: ambiguous attachment provenance")
         tid = raw.get("task_id")
         card = raw.get("card")
         _checked(raw.get("schema") == lt.SCHEMA and isinstance(tid, str) and candidates[0]["url"] == prefix + tid

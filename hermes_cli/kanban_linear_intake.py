@@ -23,8 +23,10 @@ parent or block kind, so nothing promotes it on its own. The auto-decomposer onl
 text never reaches a model and no child is minted from it; the dispatcher never spawns a ``blocked`` card. It is
 also unassigned, ``boomerang_wake=False``, and an explicit scratch card with no project (a project-scoped board named
 by the environment cannot claim it). ``created_by`` is a fixed local minter name, so mint policy (moratorium,
-ruling-citation checks) still applies to it. This module has no promotion path: moving a staged card out of the
-hold is out of scope here and needs its own atomic check-and-transition.
+ruling-citation checks) still applies to it. Promotion out of the hold is :func:`_promote_in_txn` only (t_4cc00b6b):
+a compare-and-set to ``triage`` inside the caller's intake transaction (or :func:`promote_staged`'s own), valid only
+while the evidence bound to the receipt at intake (creator, provider revision, exact stored text digest, routing
+columns, last event id; ``linear_intake_admission``) still matches the card exactly.
 
 Remote text is stored WHOLE and reversibly, never truncated: the title as ``Linear intake: <JSON string>`` and each
 description line as ``> <JSON string>`` under a header that states the line count. Every non-printable character
@@ -73,7 +75,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import write_txn
@@ -287,7 +289,10 @@ def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: st
     return row[1], row[2]
 
 
-def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated) -> IntakeResult:
+def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated, *,
+                 evidence: Optional["Evidence"] = None, admitted: Optional[frozenset] = None,
+                 hold_reason: Optional[str] = None,
+                 bind: Optional[Callable[[sqlite3.Connection, str], None]] = None) -> IntakeResult:
     """Map one provider issue to exactly one local staged card, atomically.
 
     Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
@@ -296,6 +301,14 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
     :func:`candidate_task_id`; an occupied candidate is a HELD result with ``task_id=""`` (see the module docstring).
     Any failure inside the transaction (a mint-policy refusal, a crash before the receipt, a lossy store) rolls
     back the card AND the receipt together, so a retry starts clean.
+
+    Native intake on an enrolled board (t_4cc00b6b), all in the SAME transaction as the receipt and only for a NEW
+    card (an EXISTING or HELD result changes nothing): ``hold_reason`` records why the card stays staged as a
+    ``blocked`` event (its visible block reason); ``bind(conn, task_id)`` writes the caller's own mapping rows
+    (raising rolls back the card and the receipt too); ``evidence`` binds the staged record (see :class:`Evidence`)
+    to the receipt; then, when ``evidence.creator`` is in ``admitted`` (the board owner's list, never remote data),
+    the card is promoted to ``triage`` by :func:`_promote_in_txn`, which validates that bound evidence. The card is
+    always minted staged first; promotion is never a raw ready flip.
     """
     issue_id = _check_scope(enrollment, event)
     _check_text(event)
@@ -348,4 +361,135 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
             raise IntakeRepresentationError(
                 "linear intake: the stored card does not reproduce the issue text exactly; refused, nothing kept")
         _insert_receipt(conn, enrollment, issue_id, task_id, event)
+        if hold_reason:   # the visible block reason; the creation hold's source stays sticky
+            kb._append_event(conn, task_id, "blocked", {"reason": hold_reason, "source": "initial_status"})
+        if bind is not None:
+            bind(conn, task_id)
+        if evidence is not None:
+            _bind_evidence(conn, key, task_id, evidence)   # after every write of the mint: the exact staged record
+            if evidence.creator is not None and evidence.creator in (admitted or ()):
+                why = _promote_in_txn(conn, key, admitted, evidence.revision)
+                if why is not None:   # never expected on a fresh mint: the card stays staged, saying why
+                    kb._append_event(conn, task_id, "blocked",
+                                     {"reason": f"linear intake: promotion held: {why}", "source": "initial_status"})
     return IntakeResult(CREATED, task_id)
+
+
+# --- t_4cc00b6b: bound evidence and validated promotion (the boundary t_a548a74f measured) --------------------------
+ADMISSION_TABLE = "linear_intake_admission"
+_ADMISSION_DDL = (
+    "CREATE TABLE IF NOT EXISTS linear_intake_admission (enrollment_id TEXT NOT NULL, workspace_id TEXT NOT NULL,"
+    " team_id TEXT NOT NULL, issue_id TEXT NOT NULL, task_id TEXT NOT NULL, creator TEXT, revision TEXT NOT NULL,"
+    " text_digest TEXT NOT NULL, routing TEXT NOT NULL, last_event_id INTEGER NOT NULL, promoted_at INTEGER,"
+    " PRIMARY KEY (enrollment_id, workspace_id, team_id, issue_id))"
+)
+# Every column that routes or places a card: any change since the staged record was bound holds the promotion.
+ROUTING_FIELDS = ("assignee", "priority", "skills", "model_override", "provider_override", "reasoning_effort",
+                  "workspace_kind", "workspace_path", "workspace_of", "project_id", "tenant", "session_id",
+                  "boomerang_wake", "block_kind", "goal_mode", "goal_max_turns", "max_runtime_seconds",
+                  "max_retries", "brain", "pin_sub_reason", "no_worker", "completion_contract", "asap")
+PROMOTED_EVENT = "linear_intake_promoted"
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """What admitted the staged record, bound to its receipt: the issue's creator (Linear user id, None = unknown)
+    and the provider revision (``updatedAt``) whose text the card holds. Creator alone is not authority for the
+    current text: a later promotion must see this same revision."""
+    creator: Optional[str]
+    revision: str
+
+
+def _digest(task) -> str:
+    """sha256 over the exact stored (title, body), system decorations (an ``origin:`` line) included."""
+    return hashlib.sha256(json.dumps([task.title, task.body], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _routing(task) -> str:
+    return json.dumps({f: getattr(task, f, None) for f in ROUTING_FIELDS}, sort_keys=True, default=str)
+
+
+def _last_event(conn: sqlite3.Connection, task_id: str) -> int:
+    return max((int(e.id) for e in kb.list_events(conn, task_id)), default=0)
+
+
+def _bind_evidence(conn: sqlite3.Connection, key: tuple, task_id: str, evidence: Evidence) -> None:
+    if not isinstance(evidence.revision, str) or not evidence.revision:
+        raise IntakeInputError("linear intake: evidence revision is missing; refused")
+    task = kb.get_task(conn, task_id)
+    conn.execute(_ADMISSION_DDL)
+    conn.execute(
+        "INSERT INTO linear_intake_admission (enrollment_id, workspace_id, team_id, issue_id, task_id, creator,"
+        " revision, text_digest, routing, last_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (*key, task_id, evidence.creator, evidence.revision, _digest(task), _routing(task),
+         _last_event(conn, task_id)))
+
+
+def _promote_in_txn(conn: sqlite3.Connection, key: tuple, admitted: Optional[frozenset],
+                    revision: Optional[str]) -> Optional[str]:
+    """Inside the caller's write transaction: validate the whole staged record against the evidence bound at intake
+    and, only if every check holds, move it ``blocked`` -> ``triage`` by compare-and-set. None = promoted (or
+    already promoted); else the hold reason, nothing written. Checks: the receipt is live and names this card, the
+    bound creator is admitted NOW, the delivered revision is the bound one, the card is still the staged,
+    unassigned, parentless record (exact text digest, every routing column, no event since)."""
+    row = conn.execute(
+        "SELECT task_id, creator, revision, text_digest, routing, last_event_id, promoted_at FROM"
+        " linear_intake_admission WHERE enrollment_id = ? AND workspace_id = ? AND team_id = ? AND issue_id = ?",
+        key).fetchone() if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_intake_admission'").fetchone() else None
+    if row is None:
+        return "evidence_missing"
+    task_id, creator, bound_rev, digest, routing, last_event, promoted_at = row
+    receipt = conn.execute(
+        "SELECT task_id, purged_at FROM linear_intake_receipts WHERE enrollment_id = ? AND workspace_id = ? AND"
+        " team_id = ? AND issue_id = ?", key).fetchone()
+    if receipt is None or receipt[0] != task_id or receipt[1] is not None:
+        return "receipt_not_live"
+    task = kb.get_task(conn, task_id)
+    if task is None:
+        return "card_missing"
+    if promoted_at is not None:
+        return None if task.status != STAGED_STATUS else "promotion_undone"
+    if creator is None or creator not in (admitted or ()):
+        return "creator_not_admitted"
+    if revision != bound_rev:
+        return "revision_changed"
+    if task.status != STAGED_STATUS:
+        return f"not_staged:{task.status}"
+    if _digest(task) != digest:
+        return "text_changed"
+    if _routing(task) != routing:
+        return "routing_changed"
+    if kb.parent_ids(conn, task_id):
+        return "parent_linked"
+    if _last_event(conn, task_id) != last_event:
+        return "events_since_staged"
+    cur = conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ? AND status = 'blocked' AND assignee IS NULL",
+                       (task_id,))
+    if cur.rowcount != 1:
+        return "cas_lost"
+    kb._append_event(conn, task_id, PROMOTED_EVENT, {"creator": creator, "revision": bound_rev})
+    conn.execute("UPDATE linear_intake_admission SET promoted_at = ? WHERE enrollment_id = ? AND workspace_id = ?"
+                 " AND team_id = ? AND issue_id = ?", (int(time.time()), *key))
+    return None
+
+
+def promote_staged(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str, *,
+                   admitted: Optional[frozenset], revision: Optional[str]) -> Optional[str]:
+    """:func:`_promote_in_txn` in its own outermost write transaction (a staged card delivered again after its
+    intake). None = promoted or already promoted; else the hold reason."""
+    key = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id.strip().lower())
+    with write_txn(conn):
+        return _promote_in_txn(conn, key, admitted, revision)
+
+
+def admission(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: str) -> Optional[dict]:
+    """The bound evidence row of an issue (read only), or None."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'linear_intake_admission'"
+                        ).fetchone():
+        return None
+    row = conn.execute(
+        "SELECT task_id, creator, revision, promoted_at FROM linear_intake_admission WHERE enrollment_id = ? AND"
+        " workspace_id = ? AND team_id = ? AND issue_id = ?",
+        (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id, issue_id.strip().lower())).fetchone()
+    return None if row is None else dict(zip(("task_id", "creator", "revision", "promoted_at"), row))
