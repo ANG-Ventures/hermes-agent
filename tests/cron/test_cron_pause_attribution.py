@@ -95,3 +95,46 @@ def test_explicit_reason_is_kept_verbatim(tmp_path, monkeypatch):
     importlib.reload(cron.jobs)
     job = cron.jobs.create_job(prompt="p", schedule="every 5m", name="w", deliver="local")
     assert cron.jobs.pause_job(job["id"], reason="until #123 lands")["paused_reason"] == "until #123 lands"
+
+
+def _fresh_jobs(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    import importlib
+    import hermes_constants
+    import cron.jobs
+
+    importlib.reload(hermes_constants)
+    importlib.reload(cron.jobs)
+    return cron.jobs, home / "cron" / "lifecycle.jsonl"
+
+
+def _events(journal, job_id):
+    return [(r["event"], r.get("reason")) for r in map(json.loads, journal.read_text().splitlines())
+            if r.get("job_id") == job_id]
+
+
+def test_first_pause_journals_one_paused_event(tmp_path, monkeypatch):
+    jobs, journal = _fresh_jobs(tmp_path, monkeypatch)
+    job = jobs.create_job(prompt="p", schedule="every 5m", name="w", deliver="local")
+    jobs.pause_job(job["id"], reason="first")
+    assert _events(journal, job["id"]) == [("created", None), ("paused", "first")]
+
+
+def test_repause_of_paused_row_journals_the_new_reason(tmp_path, monkeypatch):
+    """t_643f008f: a second pause rewrote paused_at/paused_reason and journalled nothing, so hermes-home's
+    committer could never explain the change. It journals another `paused` event with the new reason."""
+    jobs, journal = _fresh_jobs(tmp_path, monkeypatch)
+    job = jobs.create_job(prompt="p", schedule="every 5m", name="w", deliver="local")
+    jobs.pause_job(job["id"], reason="first")
+    row = jobs.pause_job(job["id"], reason="second")
+    assert row["paused_reason"] == "second" and row["state"] == "paused" and not row["enabled"]
+    assert _events(journal, job["id"]) == [("created", None), ("paused", "first"), ("paused", "second")]
+    # A write that leaves the pause keys alone on a paused row journals no pause.
+    jobs.update_job(job["id"], {"prompt": "p2"})
+    assert _events(journal, job["id"])[-1] == ("paused", "second")
+    assert len(_events(journal, job["id"])) == 3
+    from cron.lifecycle_journal import read_entries_with_health
+
+    assert read_entries_with_health()[1] == 0  # no malformed lines

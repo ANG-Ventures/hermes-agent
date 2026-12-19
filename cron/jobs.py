@@ -3721,6 +3721,18 @@ def _journal_toggled(before: Any, job: Dict[str, Any], reason: Optional[str] = N
     _after_store_write(append)
 
 
+def _journal_repaused(before: Dict[str, Any], job: Dict[str, Any]) -> None:
+    """Journal a re-pause (t_643f008f): an API write that rewrites ``paused_at``/``paused_reason`` on a row that
+    was already paused and stays paused. ``enabled`` does not flip, so _journal_toggled writes nothing, and the
+    rewritten pause keys in jobs.json then have no event to explain them. Journalled as another ``paused`` event
+    carrying the new reason: a new kind would be counted malformed by every lifecycle reader. Never raises."""
+    if bool(before.get("enabled", True)) or bool(job.get("enabled", True)) or job.get("state") != "paused":
+        return
+    if all(before.get(k) == job.get(k) for k in ("paused_at", "paused_reason")):
+        return
+    _journal_toggled(True, job)
+
+
 # Keys an edit journal record never carries: scheduler runtime (cron/runtime_state.py) and the toggle state the
 # pause/resume events already journal.
 _EDIT_JOURNAL_SKIP = frozenset(_rs.RUNTIME_FIELDS) | {"enabled", "state", "paused_at", "paused_reason"}
@@ -4763,6 +4775,7 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
         jobs[i] = updated
         save_jobs(jobs)
         _journal_toggled(job.get("enabled", True), updated)
+        _journal_repaused(job, updated)
         _journal_updated(job, updated)
         if updates.get("allow_flagship_reason"):
             logger.info("flagship override: cron update id=%s model=%s reason=%s", job_id, updated.get("model"), updates["allow_flagship_reason"])
