@@ -184,7 +184,7 @@ def test_library_writer_is_used_when_present(monkeypatch, tmp_path):
         "        raise Refused('head moved')\n"
         "    out = json.loads(gh(['-X', 'PUT', f'repos/{repo}/pulls/{pr}/artifacts/{name}', '--input', '-'],\n"
         "                       stdin=json.dumps({'type': 'generic', 'body': Path(path).read_text(), 'commit_oid': head})))\n"
-        "    return {'number': out['number'], 'url': 'u/' + str(out['number'])}\n")
+        "    return {'number': out['number'], 'url': 'u/' + str(out['number'])}\n", encoding="utf-8")
     monkeypatch.setattr(pp, "library_path", lambda: lib)
     g = FakeGh()
     rep = _check(g, _proof(g))
@@ -197,7 +197,7 @@ def test_library_writer_is_used_when_present(monkeypatch, tmp_path):
 
 def test_broken_library_falls_back(monkeypatch, tmp_path):
     lib = tmp_path / "pr_artifact.py"
-    lib.write_text("raise SystemExit(2)\n")
+    lib.write_text("raise SystemExit(2)\n", encoding="utf-8")
     monkeypatch.setattr(pp, "library_path", lambda: lib)
     g = FakeGh()
     rep = _check(g, _proof(g))
@@ -234,21 +234,71 @@ def test_complete_task_attaches_and_a_failure_never_blocks(tmp_path, monkeypatch
     monkeypatch.setattr(pi, "applier", lambda *a, **k: None)
     monkeypatch.setattr(fr, "event_land_enabled", lambda root=None: False)
     results = {}
+    real = pp.applier   # captured once: each round binds its own FakeGh (Prism 27d0be022c48)
     for label, err in (("ok", None), ("fail", "rc=1: HTTP 503 Artifact storage is temporarily unavailable")):
         g = FakeGh()
         g.put_error = err
         monkeypatch.setattr(fr, "_default_gh", lambda g=g: g.fresh)
-        real = pp.applier
-        monkeypatch.setattr(pp, "applier", lambda real=real, g=g, **kw: real(**dict(kw, gh=g.api)))
+        monkeypatch.setattr(pp, "applier", lambda g=g, **kw: real(**dict(kw, gh=g.api)))
         kb.init_db()
         with kb.connect() as conn:
             tid = kb.create_task(conn, title=f"impl {label}", assignee="daedalus", body="do it")
             g.head_ref = f"daedalus/{tid}-x"
             kb.claim_task(conn, tid)
-            assert kb.complete_task(conn, tid, summary=SUMMARY, metadata={"pr_url": PR_URL, "tests_run": 3})
+            g.attempts = 0
+            orig_api = g.api
+
+            def counting(args, stdin=None, g=g, orig_api=orig_api):
+                if args[0] == "-X":
+                    g.attempts += 1
+                return orig_api(args, stdin)
+            g.api = counting
+            assert kb.complete_task(conn, tid, result=SUMMARY, metadata={"pr_url": PR_URL, "tests_run": 3})
             status = conn.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
-        results[label] = (status, list(g.puts))
+        results[label] = (status, list(g.puts), g.attempts)
     assert results["ok"][1] and results["ok"][1][0][1]["commit_oid"] == HEAD
-    assert "tests_run: 3" in results["ok"][1][0][1]["body"]
-    assert results["fail"][1] == []
+    body = results["ok"][1][0][1]["body"]
+    assert "tests_run: 3" in body and "Test · verified: pytest tests/x.py" in body   # result-only handback
+    assert results["fail"][1] == [] and results["fail"][2] == 1     # the PUT was tried and failed
     assert results["ok"][0] == results["fail"][0]     # same transition with or without the artifact
+
+
+# ---- Prism round 1 ------------------------------------------------------------------------------------------------
+
+def test_credentials_are_redacted_before_upload():
+    g = FakeGh()
+    secret = "postgres://ci:example-password-1234@db.internal/app"
+    tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    _check(g, _proof(g, summary=f"Test · verified: ok\nGH_TOKEN={tok}",
+                     metadata={"output": f"DATABASE_URL={secret}", "commands": [f"curl -H 'Authorization: token {tok}'"]}))
+    body = g.puts[0][1]["body"]
+    assert "example-password-1234" not in body and tok not in body
+
+
+def test_summary_and_result_both_reach_the_artifact_once():
+    assert pp.handback_text("A", "B") == "A\nB"
+    assert pp.handback_text("same\n", "same") == "same"
+    assert pp.handback_text(None, "only result") == "only result"
+
+
+def test_live_head_mode_pins_to_the_head_github_reports():
+    g = FakeGh()
+    st = _proof(g)("o/r", 5, None)
+    assert st.startswith("attached") and g.puts[0][1]["commit_oid"] == HEAD
+
+
+def test_writes_as_the_card_identity_and_refuses_when_unresolved(monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    seen = []
+
+    def fake_gh(args, stdin, env):
+        seen.append((args, env.get("GH_TOKEN")))
+        if "-X" not in args:
+            return json.dumps({"state": "open", "head": {"sha": HEAD}})
+        return json.dumps({"number": 1, "commit_oid": HEAD})
+    monkeypatch.setattr(pp, "_gh", fake_gh)
+    fn = pp.applier(task_id=TASK, summary="x", identity=lambda: (False, RuntimeError("no profile")))
+    assert fn("o/r", 5, HEAD).startswith("refused: card gh identity unresolved") and seen == []
+    fn = pp.applier(task_id=TASK, summary="x", identity=lambda: (True, {"GH_TOKEN": "card-token"}))
+    assert fn("o/r", 5, HEAD).startswith("attached")
+    assert seen and all(tok == "card-token" for _a, tok in seen)

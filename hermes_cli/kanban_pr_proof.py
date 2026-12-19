@@ -53,7 +53,7 @@ URL_RE = re.compile(r"https?://[^\s)\]>\"'`]+")
 _TIMEOUT_S = 30
 
 GhFn = Callable[..., str]                      # (args, stdin=None) -> stdout; raises on failure
-ProofFn = Callable[[str, int, str], str]       # (repo, number, head) -> status for the handoff metadata
+ProofFn = Callable[..., str]                   # (repo, number, head|None) -> status for the handoff metadata
 
 
 # ---- kill switch -------------------------------------------------------------------------------------------------
@@ -151,10 +151,25 @@ def build_markdown(*, task_id: str, title: str, run_id, repo: str, number: int, 
     out += ["", "## Handback summary", "", _block(str(summary or "(empty)"))]
     if meta:
         out += ["", "## Handback metadata", "", _block(json.dumps(meta, indent=2, sort_keys=True, default=str), "json")]
-    body = "\n".join(out) + "\n"
+    body = redact("\n".join(out) + "\n")
     if len(body.encode("utf-8")) > BODY_CAP:
         body = body.encode("utf-8")[:BODY_CAP].decode("utf-8", errors="ignore") + "\n\n[... cut at the size cap ...]\n"
     return body
+
+
+def redact(text: str) -> str:
+    """Prism ef05c6be8932: the artifact is readable by everyone who can read the PR. Mask credentials (the
+    agent's own patterns, forced on, URL userinfo and credential query params too) before anything leaves."""
+    from agent.redact import redact_sensitive_text
+    return redact_sensitive_text(text, force=True, redact_url_credentials=True)
+
+
+def handback_text(summary: Optional[str], result: Optional[str]) -> str:
+    """Prism 31032cc0bb2c: ``result`` is a supported evidence field too; both, identical text once."""
+    parts = [str(x).strip("\n") for x in (summary, result) if x and str(x).strip()]
+    if len(parts) == 2 and parts[0].strip() == parts[1].strip():
+        parts = parts[:1]
+    return "\n".join(parts)
 
 
 def attachments_from_board(conn, task_id: str) -> list:
@@ -176,13 +191,27 @@ class GitHubError(Exception):
     """Fallback writer: gh returned non-zero (pr_artifact.GitHubError)."""
 
 
-def gh_run(args: list, stdin: Optional[str] = None) -> str:
+def gh_runner(env: Optional[dict] = None) -> GhFn:
     """``gh api`` with the artifacts API version; the same contract as ``pr_artifact.run_gh`` plus a timeout.
 
-    GH_SHIM_FRESH=1: the fleet gh shim caches reads for 30 s, and the head check must see the live head."""
-    proc = subprocess.run(["gh", "api", "-H", f"X-GitHub-Api-Version: {API_VERSION}", *args],
-                          input=stdin, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=_TIMEOUT_S, check=False, env=dict(os.environ, GH_SHIM_FRESH="1"))
+    ``env``: the card profile's gh env (Prism aab80d65f380: write as the card's identity, not the launch login);
+    None = ambient. ``--hostname github.com``: a profile env may carry GH_HOST. GH_SHIM_FRESH=1: the fleet gh shim
+    caches reads for 30 s, and the head check must see the live head."""
+    base = dict(os.environ if env is None else env, GH_SHIM_FRESH="1")
+
+    def _run(args: list, stdin: Optional[str] = None) -> str:
+        return _gh(args, stdin, base)
+    return _run
+
+
+def gh_run(args: list, stdin: Optional[str] = None) -> str:
+    return _gh(args, stdin, dict(os.environ, GH_SHIM_FRESH="1"))
+
+
+def _gh(args: list, stdin: Optional[str], env: dict) -> str:
+    proc = subprocess.run(["gh", "api", "--hostname", "github.com", "-H", f"X-GitHub-Api-Version: {API_VERSION}",
+                           *args], input=stdin, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=_TIMEOUT_S, check=False, env=env)
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or "").strip().splitlines()
         raise GitHubError(f"gh api {' '.join(args[:3])}: rc={proc.returncode}: {msg[-1] if msg else ''}")
@@ -215,7 +244,7 @@ def _attach_fallback(repo: str, pr: int, head: str, path: Path, name: str, dry_r
     """Port of ``pr_artifact.attach`` for a Markdown file (the only type this module writes)."""
     if not SHA_RE.match(head):
         raise Refused(f"head must be the full 40-hex lowercase sha, got {head!r}")
-    body = path.read_text(encoding="utf-8")
+    body = path.read_text(encoding="utf-8-sig")
     if len(body.encode("utf-8")) > MAX_BYTES:
         raise Refused(f"{path} is over {MAX_BYTES} bytes")
     pull = json.loads(gh([f"repos/{repo}/pulls/{pr}"]))
@@ -263,27 +292,49 @@ def attach(repo: str, number: int, head: str, markdown: str, *, gh: GhFn = gh_ru
 
 def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str] = None,
             metadata: Optional[dict] = None, attachments: Optional[list] = None,
-            gh: Optional[GhFn] = None) -> Optional[ProofFn]:
+            gh: Optional[GhFn] = None, identity: Optional[Callable[[], tuple]] = None) -> Optional[ProofFn]:
     """``(repo, number, head) -> status`` for ``kanban_pr_freshness.check``, or None when off or under pytest
-    without an injected ``gh`` (never a live GitHub write from the test suite)."""
+    without an injected ``gh`` (never a live GitHub write from the test suite).
+
+    ``identity``: lazy ``() -> (resolved, env)`` for the card's profile (``kanban_db._assignee_gh_env``). Unresolved
+    = nothing is written; ``env`` None = ambient. ``head`` None (merge-hold flip, where the gate read no head) =
+    read the live head and pin to it."""
     if not enabled():
         return None
-    if gh is None:
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return None
-        gh = gh_run
-    done: dict = {}
+    if gh is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    done: dict = {}   # gh None: bound lazily to the card identity on first use
+    bound: list = []
 
-    def _apply(repo: str, number: int, head: str) -> str:
+    def _gh_fn() -> GhFn:
+        if gh is not None:
+            return gh
+        if not bound:
+            resolved, env = identity() if identity is not None else (True, None)
+            if not resolved:
+                raise Refused(f"card gh identity unresolved ({str(env)[:120]}); not written as another login")
+            bound.append(gh_runner(env if isinstance(env, dict) else None))
+        return bound[0]
+
+    def _apply(repo: str, number: int, head: Optional[str] = None) -> str:
+        if not head:
+            try:
+                head = str(((json.loads(_gh_fn()([f"repos/{repo}/pulls/{number}"])).get("head") or {})
+                            .get("sha")) or "")
+            except Exception as exc:  # noqa: BLE001
+                status = "refused" if isinstance(exc, Refused) else "error"
+                status = f"{status}: live head read failed: {str(exc)[:160]}"
+                _log.warning("pr proof: %s#%s %s (handback continues)", repo, number, status)
+                return status
         key = (repo.lower(), int(number), head)
         if key in done:
             return f"skipped: already tried at this head this handback ({done[key]})"
         try:
             md = build_markdown(task_id=task_id, title=title, run_id=run_id, repo=repo, number=number, head=head,
                                 summary=summary, metadata=metadata, attachments=list(attachments or []))
-            status = attach(repo, number, head, md, gh=gh)
+            status = attach(repo, number, head, md, gh=_gh_fn())
         except Exception as exc:  # noqa: BLE001
-            status = "error: %s" % str(exc)[:200]
+            status = "%s: %s" % ("refused" if isinstance(exc, Refused) else "error", str(exc)[:200])
         done[key] = status.split(" ", 1)[0].rstrip(":")
         if not status.startswith("attached"):
             _log.warning("pr proof: %s#%s %s (handback continues)", repo, number, status)
@@ -292,14 +343,15 @@ def applier(*, task_id: str, title: str = "", run_id=None, summary: Optional[str
 
 
 def applier_for_task(conn, task_id: str, summary: Optional[str], metadata: Optional[dict],
-                     run_id=None) -> Optional[ProofFn]:
+                     run_id=None, result: Optional[str] = None, identity=None) -> Optional[ProofFn]:
     """The handback's applier from the board row; None (logged) on any failure."""
     if not enabled():
         return None
     try:
         row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return applier(task_id=task_id, title=str((row or [""])[0] or ""), run_id=run_id, summary=summary,
-                       metadata=metadata, attachments=attachments_from_board(conn, task_id))
+        return applier(task_id=task_id, title=str((row or [""])[0] or ""), run_id=run_id,
+                       summary=handback_text(summary, result), metadata=metadata,
+                       attachments=attachments_from_board(conn, task_id), identity=identity)
     except Exception as exc:  # noqa: BLE001
         _log.warning("pr proof: %s card read failed (handback continues): %s", task_id, exc)
         return None

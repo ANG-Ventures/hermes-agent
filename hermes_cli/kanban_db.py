@@ -12951,7 +12951,8 @@ def complete_task(
             # None when KANBAN_PR_PROOF/KANBAN_HANDOFF_PR_PROOF=0. Never raises; once per (PR, head).
             from hermes_cli import kanban_pr_proof as _proof
             proof_fn = _proof.applier_for_task(conn, task_id, summary, metadata,
-                                               run_id=candidate.current_run_id)
+                                               run_id=candidate.current_run_id, result=result,
+                                               identity=_card_ident)
 
             def _freshness_gate(refs, allow_arm):
                 try:
@@ -12993,6 +12994,13 @@ def complete_task(
                     merge_held = _mh.apply(hold_keys, why=draft_ok, by=_mh.by_of(
                         candidate.assignee, candidate.current_run_id, task_id))
                     override["merge_hold"] = merge_held
+                    if proof_fn is not None:
+                        # Prism 85a2f2f3d64d: the merge-hold flip readied an own draft the gate skipped. The gate
+                        # read no head for a draft; the flip does not move it, so pin to the live head.
+                        for _key, _held in merge_held.items():
+                            _repo, _, _num = _key.rpartition("#")
+                            if isinstance(_held, dict) and _held.get("ok") and _num.isdigit():
+                                override.setdefault("proof", {})[_key] = proof_fn(_repo, int(_num), None)
                 with write_txn(conn):
                     _append_event(conn, task_id, "completion_draft_override", override)
                 metadata = dict(metadata or {}, draft_override=override)
