@@ -326,6 +326,7 @@ class ToolCallGuardrailController:
         # signature -> a mutating call succeeded since its last failure
         self._progress_since_failure: dict[ToolCallSignature, bool] = {}
         self._no_progress: dict[ToolCallSignature, tuple[str, int]] = {}
+        self._successful_work: set[ToolCallSignature] = set()
         self._halt_decision: ToolGuardrailDecision | None = None
         # Identical-call streak: CONSECUTIVE identical (tool, args, result) calls; any different call or
         # result resets it, so re-reads after edits and varied polling are never flagged.
@@ -439,6 +440,19 @@ class ToolCallGuardrailController:
         if tool_name in PROGRESS_RESET_TOOL_NAMES or file_mutation_result_landed(tool_name, result):
             self._progress_since_failure.update(dict.fromkeys(self._exact_failure_counts, True))
             self._same_tool_failure_counts.clear()
+            # Skill reminders recur across productive batches. Count them between
+            # distinct successful steps, not across the turn. Replaying the same
+            # command between reminders must not keep a stalled loop alive.
+            # A rejected terminal request can be classified non-failing with no exit code.
+            data = safe_json_loads(result or "") if tool_name == "terminal" else None
+            completed = tool_name != "terminal" or (
+                isinstance(data, dict) and data.get("exit_code") == 0 and not data.get("error")
+            )
+            if completed and signature not in self._successful_work:
+                self._successful_work.add(signature)
+                for key in tuple(self._no_progress):
+                    if key.tool_name == "skill_view":
+                        del self._no_progress[key]
         if not self._is_idempotent(tool_name):
             self._no_progress.pop(signature, None)
             return ToolGuardrailDecision(tool_name=tool_name, signature=signature)
