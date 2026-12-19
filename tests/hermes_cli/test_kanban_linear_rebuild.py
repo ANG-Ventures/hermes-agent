@@ -6,8 +6,10 @@ R5 (drained unenrol) reuses the public lifecycle oracle differential against a n
 """
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -208,10 +210,21 @@ def _arms(tmp_path: Path, arms: dict[str, bool]) -> dict[str, dict]:
     zygote.mkdir(parents=True)
     jobs, results = tmp_path / "jobs.json", tmp_path / "results.json"
     jobs.write_text(json.dumps(spec), encoding="utf-8")
-    proc = subprocess.run([sys.executable, "-m", "tests.hermes_cli.test_kanban_linear_rebuild", "--serve",
-                           str(jobs), str(results), str(len(spec))], cwd=str(REPO), env=_env(zygote),
-                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900)
-    assert proc.returncode == 0, f"zygote failed rc={proc.returncode}:\n{proc.stderr[-4000:]}"
+    with subprocess.Popen(
+        [sys.executable, "-m", "tests.hermes_cli.test_kanban_linear_rebuild", "--serve",
+         str(jobs), str(results), str(len(spec))], cwd=str(REPO), env=_env(zygote),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True,
+    ) as proc:
+        try:
+            _, stderr = proc.communicate(timeout=900)
+        except BaseException:
+            # The watchdog raises BaseException. Stop the forked arms along with
+            # their zygote, before Popen's context manager reaps the group leader.
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            raise
+    assert proc.returncode == 0, f"zygote failed rc={proc.returncode}:\n{stderr[-4000:]}"
     rcs = json.loads(results.read_text(encoding="utf-8"))
     traces = {}
     for job in spec:
