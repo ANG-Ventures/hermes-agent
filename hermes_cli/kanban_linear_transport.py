@@ -997,6 +997,9 @@ class LinearTransport:
             raise TransportRefused("egress:link_kind_unapproved")
         if not lo.included(self.conn, child):   # P2: a link is sent only into an included child's issue
             raise TransportRefused(f"card_excluded:{child}")
+        scope = lo.link_scope(self.conn, rev.key)   # and never names a parent out of scope, not even on a retry
+        if scope:
+            raise TransportRefused(scope)
         issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
         meta = self._meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted

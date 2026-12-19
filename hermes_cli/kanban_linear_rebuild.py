@@ -76,13 +76,15 @@ def board_sync_lock(path: str) -> Iterator[None]:
 def unconfirmed(conn: sqlite3.Connection, *, since: int = 0) -> Dict[str, FrozenSet[str]]:
     """Every captured revision not yet confirmed (generation > ``since``): ``<kind>:<key>`` -> the card ids it
     touches (may be empty). A revision touching only cards the enrollment excludes is not one (never sent)."""
-    from hermes_cli.kanban_linear_out import included
+    from hermes_cli.kanban_linear_out import LINK_WITHHELD, included, link_scope
     out: Dict[str, FrozenSet[str]] = {}
     for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
                                   "ORDER BY kind, key", (since,)).fetchall():
         if kind == "card":
             cards = {key}
         elif kind == "link":
+            if link_scope(conn, key) == LINK_WITHHELD:   # an end out of scope: never sent, so never waited on
+                continue
             cards = set(key.split(">", 1))
         else:   # comment: its card, if a hot or retained row still names it
             cards = {r[0] for r in conn.execute(

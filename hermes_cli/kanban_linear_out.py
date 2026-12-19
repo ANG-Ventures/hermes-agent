@@ -110,8 +110,8 @@ _SCHEMA = (
     STORED_SCHEMA,
     RELEASE_SCHEMA,
     SECRET_SCHEMA,
-    # P2: the cards a fresh enrollment left out (not active, not linked to an active card). Rows are only ever
-    # removed (reopen, a link to an included card): a card created later is never in it, so it is included.
+    # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
+    # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
@@ -119,13 +119,24 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret")
 INACTIVE = ("done", "archived", "cancelled")   # P2: a card in one of these is not active
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
-# P2: a card in the excluded table that is still inactive and linked to no included card. One hop here; the
-# transitive closure is :func:`refresh_excluded`'s, run before every send decision.
+# Active first (t_e5c02eab): the link kinds that make a parent REQUIRED by its child, the kernel's
+# ``kanban_db.GATING_LINK_KINDS`` (NULL kind = ``blocks``). Inclusion walks child -> parent over these only: a closed
+# descendant, or a ``derived-from`` link alone, never admits a card.
+REQUIRED_LINK_KINDS = ("blocks", "after-merge")
+_INACTIVE_SQL = ", ".join(repr(s) for s in INACTIVE)
+_REQUIRED_SQL = ", ".join(repr(s) for s in REQUIRED_LINK_KINDS)
+# P2: a card in the excluded table that is still inactive and the required parent of no included card (a child is
+# included when it is not in the table or is active). One hop here; the transitive closure is
+# :func:`refresh_excluded`'s, run before every send decision. Cycle-safe: rows are only ever removed.
 _EXCLUDED = (
     "SELECT x.card FROM kanban_linear_out_excluded x JOIN tasks t ON t.id = x.card "
-    f"WHERE t.status IN ({', '.join(repr(s) for s in INACTIVE)}) AND NOT EXISTS (SELECT 1 FROM task_links l WHERE"
-    " (l.parent_id = x.card AND l.child_id NOT IN (SELECT card FROM kanban_linear_out_excluded))"
-    " OR (l.child_id = x.card AND l.parent_id NOT IN (SELECT card FROM kanban_linear_out_excluded)))")
+    f"WHERE t.status IN ({_INACTIVE_SQL}) AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks c ON c.id = l.child_id"
+    f" WHERE l.parent_id = x.card AND COALESCE(l.kind, 'blocks') IN ({_REQUIRED_SQL})"
+    f" AND (c.status NOT IN ({_INACTIVE_SQL}) OR l.child_id NOT IN (SELECT card FROM kanban_linear_out_excluded)))")
+# A link with one end out of scope: never sent and never acknowledged (it goes once both ends are in), counted by
+# :func:`withheld_links`. A REQUIRED link of an included child whose parent card does not exist is refused instead.
+LINK_WITHHELD = "link_withheld_cross_scope"
+LINK_PARENT_MISSING = "link_parent_missing"
 
 
 def _has_excluded(conn: sqlite3.Connection) -> bool:
@@ -141,16 +152,16 @@ def included(conn: sqlite3.Connection, card: str) -> bool:
 
 
 def refresh_excluded(conn: sqlite3.Connection) -> None:
-    """Drop from the excluded table every card that is active again or linked, at any distance, to an included
-    card (a reopen, a new link). Inside the caller's write transaction."""
+    """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
+    included card (a reopen, a new prerequisite). Inside the caller's write transaction."""
     if _has_excluded(conn):
         while conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_EXCLUDED})").rowcount:
             pass
 
 
 def _exclude_inactive(conn: sqlite3.Connection) -> None:
-    """A fresh enrollment's disposition: every card starts excluded, then the active ones and their link closure are
-    taken back in. Inside the caller's write transaction."""
+    """A fresh enrollment's disposition: every card starts excluded, then the active ones and, recursively, their
+    required parents are taken back in. Inside the caller's write transaction."""
     conn.execute("DELETE FROM kanban_linear_out_excluded")
     conn.execute("INSERT INTO kanban_linear_out_excluded (card) SELECT id FROM tasks")
     refresh_excluded(conn)
@@ -165,6 +176,34 @@ def disposition(conn: sqlite3.Connection) -> tuple[int, dict]:
         if not included(conn, card):
             by_status[status] = by_status.get(status, 0) + 1
     return total - sum(by_status.values()), dict(sorted(by_status.items()))
+
+
+def _card_exists(conn: sqlite3.Connection, card: str) -> bool:
+    return conn.execute("SELECT 1 FROM tasks WHERE id = ?", (card,)).fetchone() is not None
+
+
+def link_scope(conn: sqlite3.Connection, key: str) -> str:
+    """'' when the link ``parent>child`` may be sent (both ends exist and are :func:`included`); :data:`LINK_WITHHELD`
+    when an end is out of scope (sending it would name excluded work); :data:`LINK_PARENT_MISSING` for a required
+    link of an included child whose parent card does not exist. Read only; the same answer for every caller."""
+    parent, _, child = key.partition(">")
+    if not (_card_exists(conn, child) and included(conn, child)):
+        return LINK_WITHHELD
+    if not _card_exists(conn, parent):
+        row = conn.execute("SELECT COALESCE(kind, 'blocks') FROM task_links WHERE parent_id = ? AND child_id = ?",
+                           (parent, child)).fetchone()
+        return LINK_PARENT_MISSING if row and row[0] in REQUIRED_LINK_KINDS else LINK_WITHHELD
+    return "" if included(conn, parent) else LINK_WITHHELD
+
+
+def withheld_links(conn: sqlite3.Connection) -> dict:
+    """``{kind: count}`` of the board's links :func:`link_scope` withholds: the explicit account of what an
+    enrollment does not send. Read only."""
+    out: dict = {}
+    for parent, child, kind in conn.execute("SELECT parent_id, child_id, COALESCE(kind, 'blocks') FROM task_links"):
+        if link_scope(conn, f"{parent}>{child}") == LINK_WITHHELD:
+            out[kind] = out.get(kind, 0) + 1
+    return dict(sorted(out.items()))
 
 
 def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
@@ -343,7 +382,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
-            if current is None:   # P2: a fresh enrollment takes the active cards and their link closure only
+            if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only
                 _exclude_inactive(conn)
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                                 "AND name = 'linear_in_comments'").fetchone():
@@ -370,10 +409,11 @@ _CARD_KEYS = (
 
 def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int]]:
     """``(kind, key, generation)`` of every captured revision of ``card`` Linear has not confirmed; none for a card
-    the enrollment excludes (:func:`included`)."""
+    the enrollment excludes (:func:`included`), and no link :func:`link_scope` withholds (it stays captured)."""
     if not included(conn, card):
         return []
-    return [(str(k), str(key), int(g)) for k, key, g in conn.execute(_CARD_KEYS, {"id": card}).fetchall()]
+    return [(str(k), str(key), int(g)) for k, key, g in conn.execute(_CARD_KEYS, {"id": card}).fetchall()
+            if k != "link" or link_scope(conn, str(key)) != LINK_WITHHELD]
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
@@ -784,11 +824,14 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     snap = _snapshot(conn, enr, kind, key)
     if snap is None:
         return "done", None
-    if kind == "link" and (not included(conn, dest) or (snap[1].get("deleted") and conn.execute(
-            "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)).fetchone() is None)):
-        # P2: a link lives in its child's issue, and an excluded child gets none (it is excluded only when no
-        # live link joins it to an included card, so this is a tombstone); and a tombstone for a link never
-        # sent has nothing in Linear to remove. Both are acknowledged here, with no request.
+    scope = link_scope(conn, key) if kind == "link" else ""
+    if scope == LINK_WITHHELD:   # an end out of scope: nothing sent, nothing acknowledged; it goes once both are in
+        return "done", None
+    if scope:   # a required parent that does not exist: refused visibly, the card stays pending
+        return "skip", f"link {key}: {scope}"
+    if kind == "link" and snap[1].get("deleted") and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)).fetchone() is None:
+        # a tombstone for a link never sent has nothing in Linear to remove: acknowledged here, with no request
         _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
         return "done", None
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
