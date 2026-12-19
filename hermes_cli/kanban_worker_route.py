@@ -331,7 +331,7 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     # Once R1 moved the run off its reserved pin, the rest of the walk is off the pin too: a later
     # failure on the rung it moved to keeps walking the chain (Prism f22d09a8acd9, round 2).
     # ``_primary_runtime`` still names the pin, so the serving check below cannot see the move.
-    left = (getattr(agent, "_kanban_left_reserved_pin", False)
+    left = (getattr(agent, "_kanban_left_reserved_pin", False) is True
             and _norm(getattr(agent, "provider", "")) != (pinned or ""))
     if left or _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
         if not _fallback_flagship_unauthorized(to_model):
