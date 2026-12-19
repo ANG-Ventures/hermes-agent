@@ -8236,7 +8236,7 @@ def _dispatch_once_locked(
             budget_available=lambda provider: pool_budget(provider) is None,
             skip_providers=frozenset(cooling), skipped=skipped, non_pool_only=True,
         )
-        if fallback is None or fallback_flagship_banned(task.id, fallback[0]):
+        if fallback is None or fallback_flagship_banned(task.id, fallback[0], task.assignee):
             return None
         payload = {"reason": "pool_shed", "provider": route_provider, "pool": route[0],
                    "eligible": eligible, "max_priority": max_prio,
@@ -8340,7 +8340,7 @@ def _dispatch_once_locked(
         )
         if skipped:
             payload = {**payload, "fallback_skipped": skipped}
-        if fallback is not None and fallback_flagship_banned(task_id, fallback[0]):
+        if fallback is not None and fallback_flagship_banned(task_id, fallback[0], task.assignee):
             # The flagship gate covers the post-fallback route too: a capped
             # pool must not become a side door onto a banned model. Defer
             # instead, exactly as if no healthy rung existed.
@@ -8410,13 +8410,21 @@ def _dispatch_once_locked(
     except Exception:
         _model_policy_config = {}
 
-    def fallback_flagship_banned(task_id: str, model: Optional[str]) -> bool:
+    def fallback_flagship_banned(task_id: str, model: Optional[str],
+                                 assignee: Optional[str] = None) -> bool:
         """Whether a capped-pool fallback rung would put ``task_id`` on a
         flagship model this tick's policy bans (alias-aware), with no
-        ``flagship override:`` comment on the card to authorize it."""
-        from hermes_cli.model_policy import is_firepower_model
+        ``flagship override:`` comment on the card to authorize it. The rung
+        is judged as the ASSIGNEE runs it too: ``-m <rung>`` resolves through
+        the assignee's own aliases at startup (Prism 25ab7b0858e4; an
+        unreadable profile fails closed, as for a pin)."""
+        from hermes_cli.model_policy import (
+            assignee_pinned_model, assignee_route_gated, is_firepower_model,
+        )
 
-        if not is_firepower_model(model, _model_policy_config):
+        if not is_firepower_model(model, _model_policy_config) and not (
+                assignee and assignee_route_gated(
+                    assignee_pinned_model(assignee, model), _model_policy_config)):
             return False
         return not _kb._card_flagship_authorized(conn, task_id)
 

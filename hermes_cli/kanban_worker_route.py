@@ -288,7 +288,14 @@ def _fallback_flagship_unauthorized(to_model) -> bool:
         from hermes_cli.config import load_config, read_host_root_config
         from hermes_cli.model_policy import is_firepower_model
 
-        if not any(is_firepower_model(to_model, cfg) for cfg in (load_config(), read_host_root_config())):
+        host = read_host_root_config()
+        if not host:
+            from hermes_constants import get_default_hermes_root
+
+            path = get_default_hermes_root() / "config.yaml"
+            if path.exists() and path.stat().st_size:
+                return True     # the host policy exists but did not read: fail closed
+        if not any(is_firepower_model(to_model, cfg) for cfg in (load_config(), host)):
             return False
         from hermes_cli import kanban_db as kb
 
@@ -321,8 +328,14 @@ def refuse_runtime_failover(agent, to_provider, to_model, reason=None) -> bool:
     pinned_model, pinned = card_pinned_route()
     if not pinned and not pinned_model:
         return False
-    if _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
+    # Once R1 moved the run off its reserved pin, the rest of the walk is off the pin too: a later
+    # failure on the rung it moved to keeps walking the chain (Prism f22d09a8acd9, round 2).
+    # ``_primary_runtime`` still names the pin, so the serving check below cannot see the move.
+    left = (getattr(agent, "_kanban_left_reserved_pin", False)
+            and _norm(getattr(agent, "provider", "")) != (pinned or ""))
+    if left or _pending_pin_refusal(agent) == PIN_FABLE_RESERVED:
         if not _fallback_flagship_unauthorized(to_model):
+            agent._kanban_left_reserved_pin = True
             return False    # R1: move on (recorded as worker_route_substituted, stage=runtime)
         # An unauthorized flagship rung is refused outright, never handed to the ordinary pin
         # allowances below, which can admit any model on the pinned provider (Prism f22d09a8acd9).

@@ -172,3 +172,34 @@ def test_reservation_move_reads_the_dispatchers_ban_list(monkeypatch):
     agent._pending_fallback_error = {"body": fable_reserved_v2().body}
     assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-sol") is True
     assert kwr.refuse_runtime_failover(agent, "claude-dtlr", "claude-opus-5-5") is False
+
+
+def test_unreadable_host_policy_fails_closed(monkeypatch, tmp_path):
+    """Prism b97e65832d64 (round 2): a host config.yaml that exists but reads as nothing is not
+    permission; the R1 move is refused instead of trusting the profile's ban list alone."""
+    import hermes_constants
+    from hermes_cli import config as cfg
+
+    (tmp_path / "config.yaml").write_text(": not yaml :\n")
+    monkeypatch.setattr(kwr, "card_pinned_route", lambda: ("claude-opus-5-5", PIN))
+    monkeypatch.setattr(cfg, "load_config", lambda: {"kanban": {}})
+    monkeypatch.setattr(cfg, "read_host_root_config", lambda: {})
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda **k: tmp_path)
+    agent = _agent()
+    agent._pending_fallback_error = {"body": fable_reserved_v2().body}
+    assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-sol") is True
+
+
+def test_walk_keeps_going_after_leaving_a_reserved_pin(monkeypatch):
+    """Prism f22d09a8acd9 (round 2): R1 moved the run to claude-dtlr; dtlr then fails with an
+    ordinary error. The next rung on another provider is allowed: the run already left the pin."""
+    monkeypatch.setattr(kwr, "card_pinned_route", lambda: ("claude-opus-5-5", PIN))
+    monkeypatch.setattr(kwr, "_fallback_flagship_unauthorized", lambda m: False)
+    agent = _agent()
+    agent._pending_fallback_error = {"body": fable_reserved_v2().body}
+    assert kwr.refuse_runtime_failover(agent, "claude-dtlr", "claude-opus-5-5") is False
+    agent.provider = "claude-dtlr"                      # the move; _primary_runtime still says PIN
+    agent._pending_fallback_error = {"body": {"error": "rate limited"}}
+    assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-mini") is False
+    agent.provider = PIN                                # a later turn back on the pin: rule holds
+    assert kwr.refuse_runtime_failover(agent, "openai-codex", "gpt-6.2-mini") is True

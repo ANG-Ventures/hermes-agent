@@ -129,3 +129,19 @@ def test_reservation_check_reads_the_model_the_worker_runs(monkeypatch):
             or {}).get("reason") == "fable_reserved"
     monkeypatch.setattr(model_policy, "assignee_pinned_model", lambda a, m: "claude-fable-5-2")
     assert ph.capped_provider(task, {}, {}, pool_urls=pool_urls, box_health=False) is None
+
+
+def test_profile_rung_is_judged_as_the_assignee_runs_it(kanban_home, monkeypatch):
+    """Prism 25ab7b0858e4: the pool is blocked and the first healthy rung is ``claude-apr/rescue``,
+    an assignee-only alias of Fable. With no ``flagship override:`` comment nothing spawns."""
+    from hermes_cli import model_policy
+
+    _reserved(monkeypatch, pool_capped=True, profile_rung=("rescue", "claude-apr"))
+    real = model_policy.assignee_pinned_model
+    monkeypatch.setattr(model_policy, "assignee_pinned_model",
+                        lambda a, m: "claude-fable-5-2" if m == "rescue" else real(a, m))
+    with kb.connect_closing() as conn:
+        _card(conn)
+        seen = []
+        kbd.dispatch_once(conn, spawn_fn=_spawner(seen))
+    assert seen == []
