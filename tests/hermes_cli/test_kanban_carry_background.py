@@ -91,6 +91,9 @@ def board(kanban_home, monkeypatch):
         kcb.reset()
     # the in-tick copy must never run on this path: a call is a test failure
     monkeypatch.setattr(kwh, "carry_workspace", lambda *a, **k: pytest.fail("in-tick carry_workspace ran"))
+    # the orphan sweep reads the HOST process table every tick (3.9 s of the deleted-paths test's 20 s on ci-box,
+    # ~5,800 processes, py-spy, t_c91d0450); no card here is terminal and this file tests the carry, not the sweep
+    monkeypatch.setattr(kb, "sweep_terminal_workspace_orphans", lambda conn, **kw: {})
     yield kanban_home
     if kcb is not None:
         kcb.reset()
@@ -499,20 +502,18 @@ def _g(*args, cwd=None):
 
 def _origin_with_many_files(tmp_path: Path, n: int) -> Path:
     """A bare origin whose main holds ``n`` tracked files (they never travel: the pool clone gets them). ``tmp_path``
-    must lie outside the loopback's Studio root: the loopback rewrites that root in every remote script."""
-    seed = tmp_path / "seed"
-    seed.mkdir()
-    _g("init", "-q", str(seed))
-    for i in range(n):
-        d = seed / f"src{i // 1000}"
-        d.mkdir(exist_ok=True)
-        (d / f"f{i}.txt").write_text(f"{i}\n")
-    (seed / "tracked.txt").write_text("v1\n")
-    (seed / ".gitignore").write_text("*.env\n__pycache__/\n")
-    _g("add", "-A", cwd=seed)
-    _g("commit", "-qm", "base", cwd=seed)
+    must lie outside the loopback's Studio root: the loopback rewrites that root in every remote script.
+
+    One ``git fast-import`` stream writes the commit straight into the bare origin (t_c91d0450): the same tree as
+    writing ``n`` files to a seed checkout, ``git add`` and ``clone --bare``, without the ``n`` file writes."""
     origin = tmp_path / "origin.git"
-    _g("clone", "-q", "--bare", str(seed), str(origin))
+    _g("init", "-q", "--bare", str(origin))
+    files = [(f"src{i // 1000}/f{i}.txt", f"{i}\n") for i in range(n)]
+    files += [("tracked.txt", "v1\n"), (".gitignore", "*.env\n__pycache__/\n")]
+    stream = [f"commit refs/heads/main\ncommitter t <t@t> {int(time.time())} +0000\ndata 4\nbase\n"]
+    stream += [f"M 100644 inline {path}\ndata {len(text.encode())}\n{text}\n" for path, text in files]
+    subprocess.run(["git", "fast-import", "--quiet"], cwd=origin, input="".join(stream).encode(), check=True,
+                   capture_output=True)
     return origin
 
 
@@ -638,7 +639,7 @@ def test_a_checkout_with_most_tracked_files_absent_is_rebuilt_with_them_absent(b
     n = int(os.environ.get("CARRY_DELETED_N", kwh.CARRY_MAX_ENTRIES + 500))
     origin = _origin_with_many_files(tmp_path_factory.mktemp("origin"), n)
     home = tmp_path / "home"
-    _g("clone", "-q", str(origin), str(home))
+    _g("clone", "-q", "--no-checkout", str(origin), str(home))   # only its git dir matters to the linked worktree
     timing = {}
     real = loop.__call__
 
@@ -652,9 +653,11 @@ def test_a_checkout_with_most_tracked_files_absent_is_rebuilt_with_them_absent(b
     with kb.connect_closing() as conn:
         tid, path = _card(conn)
         wt = path / "repo"
-        _g("worktree", "add", "-q", "-b", "card/d", str(wt), cwd=home)
-        for d in wt.glob("src*"):
-            subprocess.run(["rm", "-rf", "--", str(d)], check=True)
+        # the index holds every tracked file, the working tree only the two top-level ones: the state a full
+        # checkout followed by ``rm -rf src*`` leaves, without writing and removing the n files (t_c91d0450)
+        _g("worktree", "add", "-q", "--no-checkout", "-b", "card/d", str(wt), cwd=home)
+        _g("read-tree", "HEAD", cwd=wt)
+        _g("checkout", "HEAD", "--", "tracked.txt", ".gitignore", cwd=wt)
         before = _git_view(wt)
         assert len(_g("ls-files", "-d", cwd=wt).splitlines()) == n   # every tracked src file absent, 0 others
         _waits, _spawned = _carry_until_claimed(conn, tid)
