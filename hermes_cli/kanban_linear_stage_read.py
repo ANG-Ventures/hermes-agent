@@ -45,6 +45,7 @@ row.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import urllib.parse
@@ -54,7 +55,7 @@ from hermes_cli import sqlite_safe_read as _ssr
 from hermes_cli.kanban_db import VALID_LINK_KINDS
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
-from hermes_cli.kanban_linear_stage import _DDL, SCHEMA_VERSION, STAGED_STATUS
+from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
 
 RESULT_SCHEMA = "linear-stage-show/1"
 UNAVAILABLE = tuple(sorted((
@@ -72,6 +73,11 @@ _EXPECTED_MASTER = frozenset(
     + [("index", "sqlite_autoindex_linear_stage_cards_1", "linear_stage_cards", None),
        ("index", "sqlite_autoindex_linear_stage_cards_2", "linear_stage_cards", None),
        ("index", "sqlite_autoindex_linear_stage_edges_1", "linear_stage_edges", None)])
+
+_RECOVERY_MASTER = _EXPECTED_MASTER | {
+    ("table", "linear_stage_recovery", "linear_stage_recovery", _RECOVERY_DDL[0].replace("main.", "", 1)),
+    ("index", "sqlite_autoindex_linear_stage_recovery_1", "linear_stage_recovery", None),
+}
 
 # (column, allowed typeof() results)
 _BATCH_COLS = (("id", "integer"), ("schema_version", "integer"), ("enrollment_id", "text"),
@@ -116,7 +122,7 @@ def _rows(conn: sqlite3.Connection, table: str, cols: Tuple[Tuple[str, str], ...
     return out
 
 
-def _read(conn: sqlite3.Connection) -> Tuple[list, list, list]:
+def _read(conn: sqlite3.Connection) -> Tuple[list, list, list, Any]:
     if [r[1] for r in conn.execute("PRAGMA database_list")] != [b"main"]:
         raise StageReadError("linear stage read: connection sees more than the one stage file")
     if conn.execute("PRAGMA main.encoding").fetchone()[0] != b"UTF-8":
@@ -126,10 +132,40 @@ def _read(conn: sqlite3.Connection) -> Tuple[list, list, list]:
     master = set()
     for row in conn.execute("SELECT type, name, tbl_name, sql FROM main.sqlite_master"):
         master.add(tuple(None if v is None else _text(v, "schema") for v in row))
-    if master != _EXPECTED_MASTER:
+    details = None
+    if master == _RECOVERY_MASTER:
+        details = _rows(conn, "linear_stage_recovery", (("task_id", "text"), ("details", "text")))
+    elif master != _EXPECTED_MASTER:
         raise StageInvalidError("linear stage read: schema is not exactly the expected stage tables")
     return (_rows(conn, "linear_stage_batch", _BATCH_COLS), _rows(conn, "linear_stage_cards", _CARD_COLS),
-            _rows(conn, "linear_stage_edges", _EDGE_COLS))
+            _rows(conn, "linear_stage_edges", _EDGE_COLS), details)
+
+
+def _verify_details(rows, task_ids):
+    out, seen_local, seen_remote = {}, set(), set()
+    try:
+        for tid, raw in rows:
+            d = json.loads(raw)
+            count, comments, removed = d["unbound_comments"], d["comments"], d["removed_parents"]
+            if (set(d) != {"comments", "unbound_comments", "removed_parents"}
+                    or type(count) is not int or count < 0 or not isinstance(comments, list)
+                    or not isinstance(removed, list) or removed != sorted(set(removed))
+                    or not set(removed) <= task_ids - {tid}):
+                raise ValueError
+            for c in comments:
+                cid, remote = c["id"], c["remote_id"]
+                if (set(c) != {"id", "remote_id", "body"} or type(cid) is not int or cid < 1 or cid in seen_local
+                        or not _UUID_RE.fullmatch(remote) or remote in seen_remote or not isinstance(c["body"], str)):
+                    raise ValueError
+                c["body"].encode("utf-8", "strict")
+                seen_local.add(cid)
+                seen_remote.add(remote)
+            out[tid] = d
+        if set(out) != task_ids or len(out) != len(rows):
+            raise ValueError
+    except (ValueError, KeyError, TypeError) as exc:
+        raise StageInvalidError("linear stage read: malformed recovery details") from exc
+    return out
 
 
 def _verify(enrollment: Enrollment, batch: list, cards: list, edges: list) -> None:
@@ -173,7 +209,7 @@ def _verify(enrollment: Enrollment, batch: list, cards: list, edges: list) -> No
         seen.add((parent, child, kind))
 
 
-def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str, Any]:
+def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery: bool = False) -> Dict[str, Any]:
     """Return the show projection of ``task_id`` from the stage file at ``path``; see the module docstring."""
     if not isinstance(enrollment, Enrollment):
         raise TypeError("linear stage read: enrollment must be an Enrollment")
@@ -199,7 +235,7 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
         conn.execute("PRAGMA query_only = ON")
         conn.execute("BEGIN")
         try:
-            batch, cards, edges = _read(conn)   # one read snapshot
+            batch, cards, edges, rows = _read(conn)   # one read snapshot
         finally:
             conn.execute("COMMIT")
     except sqlite3.Error as exc:
@@ -210,6 +246,9 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
         conn.close()
 
     _verify(enrollment, batch, cards, edges)
+    if recovery and rows is None:
+        raise StageInvalidError("linear stage read: recovery details missing")
+    details = _verify_details(rows, {c[0] for c in cards}) if rows is not None else None
     card = next((c for c in cards if c[0] == task_id), None)
     if card is None:
         raise StageTaskNotFound(f"linear stage read: task {task_id!r} is not in this stage")
@@ -227,5 +266,11 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str) -> Dict[str
         "children": sorted({c for c, _ in child_links}),
         "parent_links": [{"id": p, "kind": k} for p, k in parent_links],
         "child_links": [{"id": c, "kind": k} for c, k in child_links],
-        "unavailable": list(UNAVAILABLE),
+        "unavailable": [x for x in UNAVAILABLE if details is None or x != "comments"],
+        **({"comments": details[task_id]["comments"], "recovery": {
+            "completeness": "unknown", "comment_text": "Linear stored form; exact source bytes unavailable",
+            "card_body": "source projection; origin header and original nullness unavailable",
+            "unbound_comments": details[task_id]["unbound_comments"],
+            "removed_parents": details[task_id]["removed_parents"], "removed_link_kind": "unavailable",
+        }} if details is not None else {}),
     }

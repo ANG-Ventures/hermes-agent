@@ -38,6 +38,7 @@ class StageShowReader:
 
     path: str
     enrollment: Enrollment
+    recovery: bool = False
 
     def __post_init__(self) -> None:
         path = os.fspath(self.path)
@@ -57,7 +58,7 @@ def staged_view(reader: StageShowReader, task_id: str) -> Dict[str, Any]:
     if not isinstance(reader, StageShowReader):
         raise TypeError("linear stage show: stage_reader must be a StageShowReader")
     try:
-        return read_stage_show(reader.path, reader.enrollment, task_id)
+        return read_stage_show(reader.path, reader.enrollment, task_id, recovery=reader.recovery)
     except StageTaskNotFound as exc:
         raise StagedShowRefused(f"no such task in the stage: {task_id} ({exc}); nothing else was read") from exc
     except (StageReadError, FileNotFoundError) as exc:
@@ -124,6 +125,12 @@ def format_text(view: Dict[str, Any]) -> str:
         parts = body.split("\n")
         lines.append(f"Body ({len(parts)} line{'s' if len(parts) != 1 else ''}, escaped; '|' starts each line):")
         lines.extend(f"  |{_safe(part)}" for part in parts)
+    if "recovery" in view:
+        rec = view["recovery"]
+        lines += ["", "Recovery completeness: unknown", "  Body: " + rec["card_body"],
+                  f"  Comments: {rec['comment_text']} ({rec['unbound_comments']} unbound, not imported)"]
+        lines.extend(f"    {c['id']} ({c['remote_id']}): {_quoted(c['body'])}" for c in view["comments"])
+        lines.append("  Removed parent pairs (kind unavailable): " + (", ".join(rec["removed_parents"]) or "(none)"))
     lines += ["", "Unavailable (not held by a stage; not shown, not inferred):",
               "  " + ", ".join(view["unavailable"])]
     return "\n".join(lines)

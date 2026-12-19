@@ -9,8 +9,16 @@ from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 from tools import kanban_tools
 
 
+class RecoveryLinear(FakeLinear):
+    def _RecoveryIssues(self, variables):
+        result, err = self._Issues({**variables, "since": ""})
+        for node in result["issues"]["nodes"]:
+            node["attachments"]["pageInfo"] = {"hasNextPage": False, "endCursor": None}
+        return result, err
+
+
 def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypatch, all_assignees_spawnable):
-    fake = FakeLinear()
+    fake = RecoveryLinear()
     _inject(monkeypatch, fake)
     source = _cli_board(tmp_path, monkeypatch)
     cfg = kb.kanban_home() / "config.yaml"

@@ -70,6 +70,15 @@ _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once p
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name }"
           " attachments(first: 50) { nodes { id url metadata } }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
+_ATTACHMENTS = "nodes { id url metadata } pageInfo { hasNextPage endCursor }"
+_RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
+                    " after: $after, includeArchived: true, filter: { team: { id: { eq: $team } } }) {"
+                    f" nodes {{ id title description team {{ id }} creator {{ id }} attachments(first: 50)"
+                    f" {{ {_ATTACHMENTS} }} comments(first: 100) {{ {_COMMENTS} }} }}"
+                    " pageInfo { hasNextPage endCursor } } }")
+_RECOVERY_ATTACHMENTS = ("query RecoveryAttachments($id: String!, $after: String) { issue(id: $id)"
+                         f" {{ id team {{ id }} attachments(first: 50, after: $after) {{ {_ATTACHMENTS} }} }} }}")
+_RECOVERY_MAX_PAGES = 200  # bounded even if a provider never ends the listing
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
     "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
@@ -209,6 +218,10 @@ class Unbound:
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")))
+    def bind_recovery(self) -> "LinearTransport":
+        """Open a viewer-verified inventory reader without access to any SQLite connection."""
+        e = self.enrollment
+        return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post)
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -911,6 +924,51 @@ class LinearTransport:
         ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
         text = card["body"] if ours else (issue.get("description") or "")
         return _prefix(local_body) + text
+
+    # --- read-only recovery inventory (no edit cursors, echo suppression or operational SQL) ----------------
+    @staticmethod
+    def _recovery_page(fetch):
+        cursor, seen = None, set()
+        for _ in range(_RECOVERY_MAX_PAGES):
+            page = fetch(cursor)
+            nodes = page.get("nodes") if isinstance(page, dict) else None
+            info = page.get("pageInfo") if isinstance(page, dict) else None
+            if (not isinstance(nodes, list) or any(not isinstance(n, dict) for n in nodes)
+                    or not isinstance(info, dict) or type(info.get("hasNextPage")) is not bool):
+                raise LinearError("recovery: invalid inventory page")
+            yield from nodes
+            if not info["hasNextPage"]:
+                return
+            cursor = info.get("endCursor")
+            if not nodes or not isinstance(cursor, str) or not cursor or cursor in seen:
+                raise LinearError("recovery: incomplete or repeated inventory cursor")
+            seen.add(cursor)
+        raise LinearError("recovery: inventory page limit exceeded")
+
+    def recovery_issues(self):
+        def fetch(after):
+            data, err, _ = self._request("RecoveryIssues", _RECOVERY_ISSUES,
+                                         {"team": self.team_id, "first": PAGE, "after": after})
+            if err:
+                raise LinearError("recovery: issue inventory read failed")
+            return data.get("issues")
+
+        for node in self._recovery_page(fetch):
+            yield self._scoped(node)
+
+    def recovery_children(self, issue, field):
+        def fetch(after):
+            if after is None:
+                return issue.get(field)
+            op, doc = (("RecoveryAttachments", _RECOVERY_ATTACHMENTS) if field == "attachments"
+                       else ("Comments", DOCS["Comments"]))
+            data, err, _ = self._request(op, doc, {"id": issue["id"], "after": after})
+            node = data.get("issue")
+            if err or not isinstance(node, dict) or node.get("id") != issue["id"]:
+                raise LinearError(f"recovery: {field} inventory read failed")
+            return self._scoped(node).get(field)
+
+        return self._recovery_page(fetch)
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
     def list_issues(self, cursor: Optional[str]) -> li.Page:

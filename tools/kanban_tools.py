@@ -891,6 +891,25 @@ def _bounded_show(out: dict[str, Any], spans: Optional[dict] = None) -> dict[str
     return out
 
 
+def _recovered_show(args: dict, tid: str):
+    from hermes_cli import kanban_board_select as kbsel, kanban_db as kb
+
+    try:
+        slug = kbsel.resolve_slug(args.get("board"), verb="show", card_ids=(tid,))
+    except kbsel.BoardNotFound:
+        slug = kbsel.resolve_selector(args.get("board"))
+        if not slug or kb.raw_db_pin():
+            raise
+    if kb.kanban_db_path(slug).exists():
+        return None
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_show as kls
+
+    reader = recovery.show_reader(slug)
+    if reader is not None:
+        return kls.worker_show({**args, "board": None}, tid, reader)
+    return None
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, *, stage_reader=None, **kw) -> str:
     """Task state, bounded: newest review first, then the row, links, the newest comments, events
@@ -903,6 +922,9 @@ def _handle_show(args: dict, *, stage_reader=None, **kw) -> str:
         from hermes_cli import kanban_linear_show as kls
 
         return kls.worker_show(args, tid, stage_reader)
+    recovered = _recovered_show(args, tid)
+    if recovered is not None:
+        return recovered
     with _board(args.get("board"), verb="show", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
         task = _existing_task(kb, conn, tid)

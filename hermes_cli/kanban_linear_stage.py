@@ -32,6 +32,8 @@ operator deleting the file. A batch size bound is the caller's; this module only
 """
 from __future__ import annotations
 
+import contextlib
+import json
 import sqlite3
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
@@ -70,6 +72,13 @@ _DDL = (
     " revision INTEGER NOT NULL CHECK (revision >= 1),"
     " present INTEGER NOT NULL CHECK (present IN (0, 1)),"
     " PRIMARY KEY (parent_task_id, child_task_id, kind))",
+)
+
+
+_RECOVERY_DDL = (
+    "CREATE TABLE main.linear_stage_recovery ("
+    " task_id TEXT PRIMARY KEY REFERENCES linear_stage_cards(task_id),"
+    " details TEXT NOT NULL)",
 )
 
 
@@ -140,7 +149,7 @@ def _check_target(conn: sqlite3.Connection) -> None:
 
 def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Iterable[lid.ScopedIssue],
                 bindings: Iterable[lid.MigrationBinding], records: Iterable[le.RelationRecord],
-                texts: Mapping[str, Tuple[str, Optional[str]]]) -> StageResult:
+                texts: Mapping[str, Tuple[str, Optional[str]]], *, details: Optional[dict] = None) -> StageResult:
     """Stage the whole batch atomically, or raise and write nothing."""
     if not isinstance(conn, sqlite3.Connection):
         raise StageStateError("linear stage: conn must be a sqlite3.Connection")
@@ -151,6 +160,8 @@ def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Ite
         raise StageInputError("linear stage: empty batch; nothing to stage")
     projection = le.project_edges(enrollment, plan.mapping(), records)
     exact = _check_texts(texts, plan.mapping())
+    if details is not None and set(details) != set(exact):
+        raise StageInputError("linear stage: recovery details do not cover the staged issues")
 
     if conn.in_transaction:
         raise StageStateError("linear stage: connection is already inside a transaction; refused")
@@ -160,7 +171,7 @@ def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Ite
         raise StageStateError(f"linear stage: could not take the write lock ({exc}); refused") from exc
     try:
         _check_target(conn)
-        for ddl in _DDL:
+        for ddl in _DDL + (_RECOVERY_DDL if details is not None else ()):
             conn.execute(ddl)
         conn.execute("INSERT INTO main.linear_stage_batch (id, schema_version, enrollment_id, workspace_id, team_id, "
                      "card_count, edge_count) VALUES (1, ?, ?, ?, ?, ?, ?)",
@@ -171,6 +182,9 @@ def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Ite
             conn.execute("INSERT INTO main.linear_stage_cards (task_id, issue_id, origin, title, description, status, "
                          "assignee, execution_permitted) VALUES (?, ?, ?, ?, ?, ?, NULL, 0)",
                          (entry.task_id, entry.issue_id, entry.origin, title, description, STAGED_STATUS))
+            if details is not None:
+                conn.execute("INSERT INTO main.linear_stage_recovery (task_id, details) VALUES (?, ?)",
+                             (entry.task_id, json.dumps(details[entry.issue_id], sort_keys=True)))
         for parent, child, kind, revision, present in projection.latest:
             conn.execute("INSERT INTO main.linear_stage_edges (parent_task_id, child_task_id, kind, revision, present) "
                          "VALUES (?, ?, ?, ?, ?)", (parent, child, kind, revision, int(present)))
@@ -180,3 +194,17 @@ def stage_batch(conn: sqlite3.Connection, enrollment: li.Enrollment, issues: Ite
             conn.execute("ROLLBACK")
         raise
     return StageResult(cards=len(plan.entries), edges=len(projection.latest), active_edges=len(projection.active))
+
+
+def stage_file(path, enrollment, issues, bindings, records, texts, *, details):
+    """Create a private stage candidate. Never open an existing file, even if it is empty."""
+    with open(path, "xb", opener=_private_file):
+        pass
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return stage_batch(conn, enrollment, issues, bindings, records, texts, details=details)
+
+
+def _private_file(path, flags):
+    import os
+
+    return os.open(path, flags, 0o600)
