@@ -2088,6 +2088,32 @@ def _home_target(task_id: str, home_sid: str, caller_sid: Optional[str],
     return resolve_notify_target_for_source(origin, wake=wake, session_id=home_sid)
 
 
+def _redirect_notify_chat(target: dict[str, Any]) -> dict[str, Any]:
+    """Apply ``kanban.notify_chat_redirect`` to an auto-subscription target.
+
+    Keys are ``"<platform>:<chat_id>"``; values are ``{"chat_id": ..., "scope_id": ...}``.
+    A card created from a project channel (e.g. #alerts) subscribes the redirect chat
+    instead, so handbacks never land there (Ace 2026-09-16; replaces the
+    kanban-notify-route-sweep cron that moved them after the fact). Every auto path
+    (CLI create, boomerang wake, agent tool) goes through here. Thread and parent
+    belong to the old channel and are dropped. Unreadable config: target unchanged."""
+    try:
+        redirects = cfg_get(load_config(), "kanban", "notify_chat_redirect", default=None) or {}
+        to = redirects.get(f"{target['platform']}:{target['chat_id']}")
+    except Exception:
+        return target
+    if not isinstance(to, dict) or not to.get("chat_id"):
+        return target
+    meta = {k: v for k, v in (target.get("delivery_metadata") or {}).items()
+            if k not in ("thread_id", "parent_chat_id")}
+    if to.get("scope_id"):
+        meta["scope_id"] = str(to["scope_id"])
+    logger.info("kanban: notify chat %s redirected to %s (kanban.notify_chat_redirect)",
+                target["chat_id"], to["chat_id"])
+    return {**target, "chat_id": str(to["chat_id"]), "thread_id": None,
+            "delivery_metadata": meta or None}
+
+
 def subscribe_calling_session(
     conn: Any, task_id: str, *, require_platform_identity: bool = False,
     wake: Optional[bool] = None, takeover: bool = False,
@@ -2118,6 +2144,7 @@ def subscribe_calling_session(
                                   wake=wake)
         if target is None:
             return False
+        target = _redirect_notify_chat(target)
         from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an

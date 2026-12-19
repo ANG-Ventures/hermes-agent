@@ -1,0 +1,74 @@
+"""``kanban.notify_chat_redirect``: a card created from a project channel subscribes
+the redirect chat on every auto path, including the boomerang-wake path that skips
+``kanban.cli_auto_subscribe`` (hermes_cli/kanban.py ``_maybe_cli_auto_subscribe``).
+
+Before this knob a hermes-home cron (kanban-notify-route-sweep, every 30 min) moved
+#alerts subs to Home after the fact; 3 moved on 2026-12-18 (t_99c61b3c row 2j).
+"""
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban as kc
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_notify as kbn
+
+ALERTS = "1480528231286181948"
+HOME = "1502228850338435153"
+GUILD = "1480524732964278294"
+OTHER = "1553876718639390760"
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(home / "kanban.db"))
+    monkeypatch.delenv("HERMES_DELEGATED_CHILD_CONTEXT", raising=False)
+    kbn._CHAT_LIVENESS_CACHE.clear()
+    kb.init_db()
+    db = sqlite3.connect(home / "state.db")
+    db.execute(
+        "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, session_key TEXT,"
+        " chat_id TEXT, thread_id TEXT, started_at REAL, last_activity_at REAL,"
+        " effective_last_active REAL)"
+    )
+    db.commit()
+    db.close()
+    import tools.kanban_tools as kt
+    cfg = {"kanban": {"notify_chat_redirect": {
+        f"discord:{ALERTS}": {"chat_id": HOME, "scope_id": GUILD}}}}
+    monkeypatch.setattr(kt, "load_config", lambda: cfg)
+    return home
+
+
+def _env(monkeypatch, chat, thread=""):
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "discord")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", chat)
+    monkeypatch.setenv("HERMES_SESSION_CHAT_TYPE", "group")
+    monkeypatch.setenv("HERMES_SESSION_USER_ID", "u1")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", thread)
+
+
+def _subs(conn, tid):
+    return [(s["chat_id"], s["thread_id"] or "") for s in kbn.list_notify_subs(conn, tid)]
+
+
+def test_boomerang_create_from_alerts_subscribes_home(board, monkeypatch):
+    _env(monkeypatch, ALERTS, thread="1580000000000000001")
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="worker")
+        assert kc._maybe_cli_auto_subscribe(conn, tid, boomerang_wake=True)
+        assert _subs(conn, tid) == [(HOME, "")]
+
+
+def test_unlisted_chat_is_unchanged(board, monkeypatch):
+    _env(monkeypatch, OTHER)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="worker")
+        assert kc._maybe_cli_auto_subscribe(conn, tid, boomerang_wake=True)
+        assert _subs(conn, tid) == [(OTHER, "")]
