@@ -27,10 +27,7 @@ import shutil
 import pytest
 
 from tools.file_operations import ShellFileOperations
-from tools.file_operations_common import ExecuteResult
-from tools.file_operations_search import (
-    _parse_search_output, _pattern_has_regex_newline, _split_tool_diagnostics,
-)
+from tools.file_operations_search import _pattern_has_regex_newline, _split_tool_diagnostics
 from tools.environments.local import LocalEnvironment
 
 
@@ -132,23 +129,8 @@ class TestSplitToolDiagnostics:
         assert "a.py-6-after" in payload
 
 
-    @pytest.mark.parametrize("line", [
-        "/tmp/pytest-686-/locked.txt: Permission denied (os error 13)",
-        "/tmp/a-12-b/locked.txt: Permission denied (os error 13)",
-        "/tmp/pytest-686/locked.txt: Permission denied (os error 13)",
-    ])
-    def test_unprefixed_os_error_with_digit_path_is_diagnostic(self, line):
-        # Old rg prints per-file I/O errors without the "rg: " prefix. A path
-        # holding "-<digits>" must not make the line look like a result.
-        out = f"a.py:5:hit\n{line}\n"
-        diagnostics, payload = _split_tool_diagnostics(out)
-        assert payload == "a.py:5:hit"
-        assert diagnostics == line
-
-
     def test_context_line_ending_in_os_error_text_stays_payload(self):
-        # A context line of a file that also has a match line is a result,
-        # even when its content reads like an I/O error.
+        # A context line whose content reads like an I/O error is still a result.
         out = ("dir/f-12-x.py:7:hit\n"
                "dir/f-12-x.py-8-log: Permission denied (os error 13)\n")
         diagnostics, payload = _split_tool_diagnostics(out)
@@ -156,21 +138,77 @@ class TestSplitToolDiagnostics:
         assert payload == out.strip()
 
 
-    def test_os_error_for_sibling_file_is_not_context_of_matched_file(self):
-        # "app.log-20261218-backup: ..." parses as context line 20261218 of
-        # app.log, which has a real match, but no result line sits next to it.
-        line = "app.log-20261218-backup: Permission denied (os error 13)"
-        diagnostics, payload = _split_tool_diagnostics(f"app.log:1:needle\n{line}\n")
-        assert payload == "app.log:1:needle"
-        assert diagnostics == line
-        result = _parse_search_output(
-            ExecuteResult(stdout=f"app.log:1:needle\n{line}\n", exit_code=2),
-            "content", 50, 0, 1)
-        assert [(m.path, m.line_number) for m in result.matches] == [("app.log", 1)]
-
-
     def test_match_line_ending_in_os_error_text_stays_payload(self):
         out = "a-1-b.py:3:raise OSError: Permission denied (os error 13)\n"
         diagnostics, payload = _split_tool_diagnostics(out)
         assert diagnostics == ""
         assert payload == out.strip()
+
+
+# Old rg prints per-file I/O errors on stderr WITHOUT the "rg: " prefix. Once
+# merged into stdout, "<file>-<N>-<rest>: ... (os error 13)" is byte-identical
+# to a context line of <file>, so both transports must keep stderr provenance.
+_OLD_RG_ERRORS = [
+    "/tmp/pytest-686-/locked.txt: Permission denied (os error 13)",  # t_8a7ca846
+    "/tmp/a-12-b/locked.txt: Permission denied (os error 13)",       # t_8a7ca846
+    "/tmp/pytest-686/locked.txt: Permission denied (os error 13)",   # t_8a7ca846
+    "app.log-20261218-backup: Permission denied (os error 13)",      # Prism c68bf5e23399
+    "app.log-2-backup: Permission denied (os error 13)",             # Prism cb840e773ba5
+]
+
+
+@pytest.fixture
+def old_rg(tmp_path):
+    """A stand-in for old rg: real matches on stdout, a bare os error on stderr, exit 2."""
+    script = tmp_path / "old-rg"
+    script.write_text(
+        "#!/bin/sh\n"
+        "case \" $* \" in *' -l '*) echo app.log ;; *) printf 'app.log:1:needle\\n' ;; esac\n"
+        "printf '%s\\n' \"$OLD_RG_ERROR\" >&2\n"
+        "exit 2\n")
+    script.chmod(0o755)
+    return str(script)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fake rg is a POSIX shell script")
+@pytest.mark.parametrize("native", ["0", "1"])
+@pytest.mark.parametrize("error_line", _OLD_RG_ERRORS)
+def test_old_rg_bare_os_error_never_becomes_a_match(tmp_path, old_rg, monkeypatch, native, error_line):
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
+    monkeypatch.setenv("OLD_RG_ERROR", error_line)
+    ops = _ops(tmp_path)
+    for context in (0, 1):
+        res = ops._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", context,
+                                  rg_executable=old_rg)
+        assert res.error is None
+        assert [(m.path, m.line_number) for m in res.matches] == [("app.log", 1)]
+        assert res.total_count == 1
+    res = ops._search_with_rg("needle", str(tmp_path), None, 50, 0, "files_only", 0,
+                              rg_executable=old_rg)
+    assert res.error is None and res.files == ["app.log"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="fake rg is a POSIX shell script")
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch, native):
+    # rg's exit 2 survives the transport and its stderr arrives tagged "rg: ",
+    # so a pure failure surfaces the error and a partial one keeps the match.
+    monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
+    line = "app.log-2-backup: Permission denied (os error 13)"
+    monkeypatch.setenv("OLD_RG_ERROR", line)
+    ops = _ops(tmp_path)
+    raw = ops._run_rg_bounded([old_rg], 50, timeout=30, merge_stderr=True,
+                              shell_prefix="set -o pipefail; ")
+    assert raw.exit_code == 2
+    assert f"rg: {line}" in raw.stdout.splitlines()
+    assert "app.log:1:needle" in raw.stdout.splitlines()
+    diagnostics, payload = _split_tool_diagnostics(raw.stdout)
+    assert payload == "app.log:1:needle"
+    assert diagnostics == f"rg: {line}"
+    failing = tmp_path / "failing-rg"
+    failing.write_text(f"#!/bin/sh\nprintf '%s\\n' '{line}' >&2\nexit 2\n")
+    failing.chmod(0o755)
+    res = ops._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1,
+                              rg_executable=str(failing))
+    assert res.error is not None and line in res.error
+    assert not res.matches
