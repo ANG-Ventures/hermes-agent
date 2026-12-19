@@ -2115,10 +2115,17 @@ def _redirect_notify_chat(target: dict[str, Any]) -> dict[str, Any]:
             if k not in ("thread_id", "parent_chat_id")}
     if to.get("scope_id"):
         meta["scope_id"] = str(to["scope_id"])
+    # The destination is a channel, not the thread (Prism 789d15ccfc26): a 'thread' type
+    # with no thread id would make the wake key a thread session on a channel.
+    chat_type = to.get("chat_type") or target.get("chat_type")
+    if chat_type == "thread":
+        chat_type = "group"
+    if chat_type and "chat_type" in meta:
+        meta["chat_type"] = chat_type
     logger.info("kanban: notify chat %s redirected to %s (kanban.notify_chat_redirect)",
                 target["chat_id"], to["chat_id"])
     return {**target, "chat_id": str(to["chat_id"]), "thread_id": None,
-            "delivery_metadata": meta or None}
+            "chat_type": chat_type, "delivery_metadata": meta or None}
 
 
 def subscribe_calling_session(

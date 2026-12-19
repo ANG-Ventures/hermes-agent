@@ -121,6 +121,21 @@ def test_inherited_notify_row_on_redirected_chat_ends_with_home_waker(board, mon
             == [(HOME, True)]
 
 
+def test_thread_redirected_row_is_not_thread_typed(board, monkeypatch):
+    """Prism 789d15ccfc26. The Home row has no thread, so a 'thread' chat_type would make
+    the wake rebuild a thread-shaped session on a channel. It is stored 'group'."""
+    thread = "1580000000000000004"
+    _env(monkeypatch, thread, thread=thread)
+    monkeypatch.setenv("HERMES_SESSION_CHAT_TYPE", "thread")
+    monkeypatch.setenv("HERMES_SESSION_PARENT_CHAT_ID", ALERTS)
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="card", assignee="worker")
+        assert kc._maybe_cli_auto_subscribe(conn, tid, boomerang_wake=True)
+        [sub] = kbn.list_notify_subs(conn, tid)
+        assert (sub["chat_id"], sub["chat_type"]) == (HOME, "group")
+        assert (sub["delivery_metadata"] or {}).get("chat_type") in (None, "group")
+
+
 def test_unlisted_chat_is_unchanged(board, monkeypatch):
     _env(monkeypatch, OTHER)
     with kb.connect_closing() as conn:
