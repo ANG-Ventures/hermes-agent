@@ -9,7 +9,8 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   card, comment (also one a retention move took out of ``task_comments``) and link with a generation inside the writer's own transaction. A card is pending exactly when one
   of its keys (the card, its comments, a link with the card at either end) has a captured generation newer than the
   generation this module confirmed for it. There is no pending flag to set or forget: a process killed between the
-  verb's commit and the send leaves the card pending. The capture's own ``ack`` is never called here.
+  verb's commit and the send leaves the card pending. A newer revision of a confirmed comment that does not match
+  readback is reported as an append-only conflict; it stays pending without another create.
 * **Flush confirms only on a matching readback (P2).** :func:`flush` holds the board sync lock (S3: one exclusive
   lock file per board, ``<board>.linear-sync.lock``) for the whole read, send, read-back and confirm, so two flushes
   never overlap. Under it, each unconfirmed key's generation and state are re-read together and only that newest
@@ -618,11 +619,18 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
 def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
                  comments: Any) -> Optional[tuple[str, str]]:
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
-    ``(CONFLICT, "person_edit")`` when a person changed the card's text (held, nothing sent), None = send it (the
+    ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
+    if rev.kind == "comment" and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ? AND generation < ?",
+            (rev.key, rev.generation)).fetchone():
+        # A confirmed mapping is not an uncertain create, even if the remote comment is now absent.
+        # Leave capture dirty so a later matching read can settle it; do not use the card-text release workflow.
+        return CONFLICT, (f"comment {rev.key}: comment_edit_append_only; preserve the revision as a new comment "
+                          "and restore the original locally before syncing again")
     found = _texts(remote)
     if rev.kind == "card" and found is not None and origin_in_linear(
             found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):

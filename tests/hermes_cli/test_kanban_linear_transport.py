@@ -686,6 +686,69 @@ def test_linear_sync_prints_pending_with_reason_and_exits_3(tmp_path, monkeypatc
     assert len(fake.issues) == 2
 
 
+@pytest.mark.parametrize("mode", ["single", "batch", "dry_run"])
+def test_confirmed_comment_edit_conflicts_without_recreating_it(tmp_path, monkeypatch, capsys,
+                                                               all_assignees_spawnable, mode):
+    fake = FakeLinear()
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
+    conn = _cli_board(tmp_path, monkeypatch)
+    card = kb.create_task(conn, title="alpha card", body="")
+    other = kb.create_task(conn, title="bravo card", body="")
+    original, edited = "synthetic comment alpha", "synthetic comment bravo"
+    cid = kb.add_comment(conn, card, "lane-a", original)
+    key = str(cid)
+    tr = _transport(conn, fake)
+    sync = lambda dry: kcli._cmd_linear_sync(  # noqa: E731
+        argparse.Namespace(rebuild=False, dry_run=dry), post=fake.post, token_source=lambda: "token-synthetic")
+    assert sync(False) == 0
+    rid = _rid(conn, "comment", key)
+    confirmed = conn.execute("SELECT generation FROM kanban_linear_out_confirmed WHERE kind='comment' AND key=?",
+                             (key,)).fetchone()[0]
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", (edited, cid))
+    pending = lo.unconfirmed(conn, card)
+    assert len(pending) == 1 and pending[0][:2] == ("comment", key) and pending[0][2] > confirmed
+    capsys.readouterr()
+
+    fresh = kb.add_comment(conn, other, "lane-a", "synthetic comment charlie") if mode == "batch" else None
+    for attempt in range(2):
+        start = len(fake.http)
+        request_start = len(fake.requests)
+        if mode == "dry_run":
+            assert sync(True) == 3
+            report = capsys.readouterr().out
+            assert f"conflict {card}: comment {key}: comment_edit_append_only" in report
+            assert "comments=0 links=0 (mutating requests=0)" in report
+        else:
+            if mode == "batch":
+                outcomes = lo.flush_cards(conn, [card, other], tr)
+                assert outcomes[other].status == lo.CONFIRMED
+                out = outcomes[card]
+            else:
+                out = lo.flush(conn, card, tr)
+            assert out.status == lo.CONFLICT and out.sent == out.confirmed == 0
+            assert out.reason.startswith(f"comment {key}: comment_edit_append_only")
+            assert "new comment" in out.reason
+        creates = [v["input"]["id"] for op, v in fake.requests[request_start:] if op == "CommentCreate"]
+        expected_create = [_rid(conn, "comment", str(fresh))] if fresh is not None and attempt == 0 else []
+        assert creates == expected_create
+        assert fake.http[start:].count("WriteBatch") == len(expected_create)
+        assert fake.comments[rid]["body"] == original
+        assert conn.execute("SELECT body FROM task_comments WHERE id = ?", (cid,)).fetchone()[0] == edited
+        assert lo.unconfirmed(conn, card) == pending
+        assert conn.execute("SELECT generation FROM kanban_linear_out_confirmed WHERE kind='comment' AND key=?",
+                            (key,)).fetchone()[0] == confirmed
+        assert _rid(conn, "comment", key) == rid
+    if fresh is not None:
+        assert fake.comments[_rid(conn, "comment", str(fresh))]["body"] == "synthetic comment charlie"
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", (original, cid))
+    start = len(fake.http)
+    assert lo.flush(conn, card, tr) == lo.Outcome(lo.CONFIRMED, "", 0, 1)
+    assert "CommentCreate" not in fake.http[start:] and not lo.unconfirmed(conn, card)
+    conn.close()
+
+
 # --- the gate's transport: kanban_linear_out.linear_gate -> build -> bind on the flush connection -------------------
 
 def test_gate_flushes_through_the_real_transport_bound_to_the_flush_connection(tmp_path, monkeypatch,
