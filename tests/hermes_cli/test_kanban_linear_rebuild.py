@@ -140,6 +140,10 @@ def _arm_main(argv: list[str]) -> int:
     out = Path(argv[argv.index("--out") + 1])
     enrol = os.environ.pop(_ENROL_KEY, "") == "1"          # never seen by the oracle run
     home = Path(os.environ["HERMES_HOME"])
+    # the dispatcher's orphan sweep reads the HOST process table on every dispatch step (about 2 CPU-s an arm on a
+    # ~5,800-process runner, py-spy, t_c91d0450); this board has no terminal card with a live process, so it finds
+    # nothing in either arm
+    kb.sweep_terminal_workspace_orphans = lambda conn, **kw: {}
     with kb.connect_closing(kb.kanban_db_path()) as conn:
         if enrol:
             rb.enrol(conn, NS)
