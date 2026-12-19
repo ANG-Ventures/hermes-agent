@@ -6926,6 +6926,9 @@ def create_task(
     pin_notices = []
     body = prepare_body(body, pin_notices)
     assignee = _canonical_assignee(assignee)
+    from hermes_cli.kanban_retired_assignee import refusal as _retired_refusal
+    if (retired := _retired_refusal(assignee)):
+        raise ValueError(retired)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
