@@ -501,11 +501,11 @@ def test_liveness_exit_with_turns_db_write_locked_says_what_it_did_not_record(le
 
     assert elapsed < 2.0 + 1.0, f"exit took {elapsed:.2f}s, past the 2.0s pre-exit bound"
     assert [e if e == "exit" else e[0] for e in events] == ["drain", "exit"]
-    assert 0.5 < events[0][1] <= 1.0, events  # the drain gets what is left of the budget
+    assert events[0][1] == wd._PRE_EXIT_LOG_DRAIN_S, events  # bounded drain after the hook's budget
     text = caplog.text
     assert "PHASE=watchdog_pre_exit recording 2 in-flight turn(s):" in text
     line = next(r.getMessage() for r in caplog.records if "PHASE=watchdog_pre_exit_timeout" in r.getMessage())
-    assert "waited=1.0s" in line
+    assert "waited=2.0s" in line
     assert "recorded 0 of 2 in-flight turn(s); not recorded:" in line
     assert all(t in line for t in tids)
     assert "hook stuck at plugins/blackbox/store.py:" in line
@@ -570,6 +570,64 @@ def test_log_drain_does_not_cut_short_the_turn_recording_window(monkeypatch):
         handle.stop()
         handle.join(timeout=5.0)
         loop.close()
+
+
+def test_hook_outcome_logged_late_in_the_budget_reaches_the_log(monkeypatch):
+    """Prism #1126 8dd97572d63e (round 2): the drain stops the log listener, so a
+    hook that logs its final count after the drain started lost that line. With the
+    real drain_log_queue and a queue listener, a line the hook logs at 1.5 s of a
+    2.0 s budget must reach the handler, and no interim timeout line is logged."""
+    import logging.handlers
+    import queue
+
+    from gateway import shutdown_watchdog as wd
+    import hermes_logging
+
+    written: list = []
+
+    class _Sink(logging.Handler):
+        def emit(self, record):
+            written.append(record.getMessage())
+
+    q: queue.Queue = queue.Queue()
+    listener = logging.handlers.QueueListener(q, _Sink())
+    listener.start()
+    monkeypatch.setattr(hermes_logging, "_queue_listener", listener)
+    hook_log = logging.getLogger("t_7bc6400c.hook")
+    hook_log.propagate = False
+    qh = logging.handlers.QueueHandler(q)
+    hook_log.addHandler(qh)
+    wd_qh = logging.handlers.QueueHandler(q)
+    wd.logger.addHandler(wd_qh)
+    exited = threading.Event()
+    monkeypatch.setattr(wd, "_hard_exit", lambda code: exited.set())
+    monkeypatch.setattr(wd, "_mark_exited_quietly", lambda *a, **k: None)
+
+    def pre_exit():
+        time.sleep(1.5)
+        hook_log.warning("PHASE=watchdog_pre_exit recorded 1 of 1 in-flight turn(s); not recorded: none")
+
+    loop = asyncio.new_event_loop()  # never run: wedged
+    t0 = time.monotonic()
+    handle = wd.start_loop_liveness_watchdog(
+        loop, probe_interval=0.02, probe_timeout=0.02, max_strikes=1,
+        starvation_load_factor=1e9, pre_exit=pre_exit, pre_exit_timeout=2.0,
+        pre_exit_report=lambda: "recorded 0 of 1 in-flight turn(s); not recorded: s:x:1",
+    )
+    try:
+        assert exited.wait(10.0), "watchdog never reached the hard exit"
+        elapsed = time.monotonic() - t0
+    finally:
+        handle.stop()
+        handle.join(timeout=5.0)
+        loop.close()
+        hook_log.removeHandler(qh)
+        wd.logger.removeHandler(wd_qh)
+        listener.stop()
+
+    assert any("recorded 1 of 1" in m for m in written), written
+    assert not any("PHASE=watchdog_pre_exit_timeout" in m for m in written), written
+    assert elapsed < 2.0 + wd._PRE_EXIT_LOG_DRAIN_S + 0.5, elapsed
 
 
 def test_live_delegate_child_of_an_idle_parent_is_covered(ledger, monkeypatch):

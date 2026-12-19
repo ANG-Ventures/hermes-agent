@@ -150,8 +150,8 @@ def _log_blocked_loop_site(thread_ident: Optional[int], blocked_s: float) -> Non
         pass
 
 
-# Part of pre_exit_timeout spent draining the async log queue before os._exit.
-_PRE_EXIT_LOG_DRAIN_S = 1.0
+# Bound on draining the async log queue after the pre-exit hook, before os._exit.
+_PRE_EXIT_LOG_DRAIN_S = 0.5
 
 
 def _log_unfinished_pre_exit(
@@ -482,32 +482,30 @@ def start_loop_liveness_watchdog(
             if stop_event.is_set():
                 return
             if pre_exit is not None:
-                # The hook keeps the whole budget; the log drain overlaps its
-                # last second, so the exit is no later than before (t_7bc6400c).
-                deadline = time.monotonic() + pre_exit_timeout
-                drain_s = min(_PRE_EXIT_LOG_DRAIN_S, pre_exit_timeout / 2)
-                join_s = pre_exit_timeout - drain_s
+                # The hook keeps the whole budget, and the drain runs only once
+                # its outcome is final: the hook's own last line, or the timeout
+                # line below. A drain stops the log listener, so any line logged
+                # after it is lost (t_7bc6400c).
                 worker = None
                 try:
                     worker = threading.Thread(
                         target=pre_exit, name="loop-watchdog-pre-exit", daemon=True
                     )
                     worker.start()
-                    worker.join(timeout=join_s)
+                    worker.join(timeout=pre_exit_timeout)
                 except Exception:
                     logger.debug("Loop liveness pre-exit hook failed", exc_info=True)
                 if worker is not None and worker.is_alive():
-                    _log_unfinished_pre_exit(worker, join_s, pre_exit_report)
+                    _log_unfinished_pre_exit(worker, pre_exit_timeout, pre_exit_report)
                 if stop_event.is_set():
                     return
                 # os._exit skips atexit: without a drain the async log queue
                 # (and every line above) can die with the process (#66892).
+                # A live listener drains in milliseconds; the bound only
+                # matters when the log writer itself is wedged.
                 with contextlib.suppress(Exception):
                     from hermes_logging import drain_log_queue
-                    drain_log_queue(timeout=max(deadline - time.monotonic(), 0.0))
-                # Rows the hook writes in what is left of the budget still land.
-                if worker is not None and worker.is_alive():
-                    worker.join(timeout=max(deadline - time.monotonic(), 0.0))
+                    drain_log_queue(timeout=_PRE_EXIT_LOG_DRAIN_S)
             _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
             _hard_exit(exit_code)
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
