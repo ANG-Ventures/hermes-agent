@@ -51,7 +51,7 @@ def script_env(tmp_path, monkeypatch):
     from hermes_state import SessionDB
     db = SessionDB()
     try:
-        db.create_session(session_id=HOME_SID, source="discord", origin_json=json.dumps({
+        db.create_session(session_id=HOME_SID, source="discord", chat_id="chat-home", origin_json=json.dumps({
             "platform": "discord", "chat_id": "chat-home", "chat_type": "group",
             "user_id": "u1", "scope_id": "g1"}))
         db.create_session(session_id=CLI_SID, source="cli", origin_json=json.dumps({

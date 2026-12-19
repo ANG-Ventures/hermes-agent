@@ -7,7 +7,10 @@ kanban-notify-route-sweep then moved those rows to Home every 30 min.
 from __future__ import annotations
 
 import json
+import re
+from unittest.mock import Mock
 
+from hermes_cli import kanban as kc, kanban_db_notify as kbn
 from tests.hermes_cli.test_kanban_boomerang_home_default import (  # noqa: F401  (fixture)
     HOME_SID, _cli_create, _state, script_env,
 )
@@ -36,16 +39,17 @@ def test_tool_create_redirects_listed_chat(script_env):
     assert _state(created["task_id"]) == (True, [("chat-dest", "notify+wake", "u1")])
 
 
-def test_inherited_home_sub_is_preserved_and_redirect_not_reported(script_env, capsys):
+def test_inherited_home_sub_is_preserved_and_redirect_not_reported(script_env, capsys, monkeypatch):
     parent = _cli_create(f"--session {HOME_SID}")
     assert _state(parent)[1] == [("chat-home", "notify+wake", "u1")]
     _cfg(script_env, "    chat-home: chat-dest\n")
-    from hermes_cli import kanban as kc
-    import re
+    add_notify_sub = Mock(wraps=kbn.add_notify_sub)
+    monkeypatch.setattr(kbn, "add_notify_sub", add_notify_sub)
 
     out = kc.run_slash(f'--board default create "child card" --assignee worker1 --parent {parent} --session {HOME_SID}')
     match = re.search(r"Created\s+(t_[0-9a-f]+)\b", out)
     assert match, (out, capsys.readouterr())
+    assert any(call.kwargs.get("chat_id") == "chat-dest" for call in add_notify_sub.call_args_list), out
     assert _state(match[1])[1] == [("chat-home", "notify+wake", "u1")]
     assert "Subscribed the calling session" not in out
 
