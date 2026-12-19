@@ -220,6 +220,7 @@ def test_turn_that_unwinds_after_shutdown_emit_supersedes_it(ledger, monkeypatch
         agent, tid, result={"completed": True, "final_response": "done"}
     ) is True
     assert _row(ledger, tid, "interrupted")[0] == 0
+    assert agent._session_end_done_turn_id == tid  # set once on_session_end returned (aa4da913768d)
 
 
 def test_provisional_blackbox_record_keeps_live_session_state(ledger, monkeypatch):
@@ -537,7 +538,33 @@ def test_finished_turn_is_not_listed_as_in_flight():
 
     done, live = _agent("s:d:1"), _agent("s:l:2")
     done._session_end_emitted_turn_id = "s:d:1"
+    done._session_end_done_turn_id = "s:d:1"
     assert in_flight_turn_ids([done, live]) == ["s:l:2"]
+
+
+def test_turn_blocked_in_its_own_final_write_is_reported_unconfirmed(ledger, monkeypatch, caplog):
+    """Prism #1126 aa4da913768d: the emitted marker is set before on_session_end
+    writes. A turn whose real insert is blocked at the exit must not vanish from
+    the report ("recorded 0 of 0"); it is named as unconfirmed, and counted once
+    its write returns."""
+    from agent import background_review as br
+
+    tid = "20261218_021300_dddddd:44444444:0000000d"
+    _in_flight_call(tid, http_status=200)
+    runner = _runner(monkeypatch)
+    finalizing = _agent(tid)
+    finalizing._session_end_emitted_turn_id = tid  # on_session_end entered, not returned
+    runner._snapshot_running_agents = lambda: {"k": finalizing}
+    monkeypatch.setattr(br, "_review_exit_fence", threading.Event())
+    monkeypatch.setattr(br, "_live_review_agents", {})
+    caplog.set_level(logging.WARNING, logger="gateway.run")
+    runner._record_abandoned_turns_before_watchdog_exit()
+
+    assert HOOKS == []  # the provisional emit stands down for it, as before
+    assert (f"PHASE=watchdog_pre_exit recorded 0 of 1 in-flight turn(s); not recorded: {tid}; "
+            f"own final write unconfirmed: {tid}") in caplog.text
+    finalizing._session_end_done_turn_id = tid  # its write returned before the report
+    assert runner._watchdog_pre_exit_report() == "recorded 1 of 1 in-flight turn(s); not recorded: none"
 
 
 def test_log_drain_does_not_cut_short_the_turn_recording_window(monkeypatch):
