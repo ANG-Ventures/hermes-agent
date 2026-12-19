@@ -2088,6 +2088,30 @@ def _home_target(task_id: str, home_sid: str, caller_sid: Optional[str],
     return resolve_notify_target_for_source(origin, wake=wake, session_id=home_sid)
 
 
+def _redirect_excluded_chat(task_id: str, target: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Apply ``kanban.auto_subscribe_redirect_chats`` ({chat_id: chat_id or ""}) to an
+    AUTO subscription. A listed chat (a project/alert channel) is never auto-subscribed:
+    the sub moves to the mapped chat on the same platform, or is dropped when the value is
+    empty. Every auto path (tool create, CLI create, the boomerang home fallback) passes
+    through here, so a card homed to an #alerts session no longer subscribes #alerts
+    (t_66fed2ea; the cron kanban-notify-route-sweep did this move after the fact)."""
+    try:
+        redirects = cfg_get(load_config(), "kanban", "auto_subscribe_redirect_chats", default={})
+    except Exception:
+        return target
+    redirects = {str(k): v for k, v in redirects.items()} if isinstance(redirects, dict) else {}
+    if str(target["chat_id"]) not in redirects:
+        return target
+    dest = str(redirects[str(target["chat_id"])] or "").strip()
+    if not dest:
+        logger.info("kanban: %s auto-sub to excluded chat %s dropped", task_id, target["chat_id"])
+        return None
+    logger.info("kanban: %s auto-sub %s -> %s (auto_subscribe_redirect_chats)",
+                task_id, target["chat_id"], dest)
+    meta = {k: v for k, v in (target.get("delivery_metadata") or {}).items() if k != "thread_id"}
+    return dict(target, chat_id=dest, thread_id=None, delivery_metadata=meta or None)
+
+
 def subscribe_calling_session(
     conn: Any, task_id: str, *, require_platform_identity: bool = False,
     wake: Optional[bool] = None, takeover: bool = False,
@@ -2118,6 +2142,10 @@ def subscribe_calling_session(
                                   wake=wake)
         if target is None:
             return False
+        if not takeover:
+            target = _redirect_excluded_chat(task_id, target)
+            if target is None:
+                return False
         from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an

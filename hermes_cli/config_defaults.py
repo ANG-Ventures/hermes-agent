@@ -2762,6 +2762,9 @@ DEFAULT_CONFIG = {
         # card is enforced in the store; false = notify-only.
         "auto_subscribe_wake": True,
         "auto_subscribe_boomerang": True,  # every new card's boomerang_wake level unless set explicitly
+        # {chat_id: chat_id or ""}: an AUTO subscription to a listed chat (an alert or
+        # project channel) moves to the mapped chat, or is dropped when "" (t_66fed2ea).
+        "auto_subscribe_redirect_chats": {},
         # Wake -> notify downgrade per EVENT under contention (t_74bf5296).
         # host_axis cpu (default): downgrade at cpu_pause (0.90) busy. host_axis
         # load1 (kill switch): the pause_above / resume_below band set HERE.
