@@ -36,6 +36,20 @@ def test_tool_create_redirects_listed_chat(script_env):
     assert _state(created["task_id"]) == (True, [("chat-dest", "notify+wake", "u1")])
 
 
+def test_inherited_home_sub_is_preserved_and_redirect_not_reported(script_env, capsys):
+    parent = _cli_create(f"--session {HOME_SID}")
+    assert _state(parent)[1] == [("chat-home", "notify+wake", "u1")]
+    _cfg(script_env, "    chat-home: chat-dest\n")
+    from hermes_cli import kanban as kc
+    import re
+
+    out = kc.run_slash(f'--board default create "child card" --assignee worker1 --parent {parent} --session {HOME_SID}')
+    match = re.search(r"Created\s+(t_[0-9a-f]+)\b", out)
+    assert match, (out, capsys.readouterr())
+    assert _state(match[1])[1] == [("chat-home", "notify+wake", "u1")]
+    assert "Subscribed the calling session" not in out
+
+
 def test_unlisted_chat_unchanged(script_env):
     _cfg(script_env, "    chat-other: chat-dest\n")
     assert _state(_cli_create(f"--session {HOME_SID}")) == (True, [("chat-home", "notify+wake", "u1")])

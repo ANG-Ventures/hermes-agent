@@ -2092,9 +2092,8 @@ def _redirect_excluded_chat(task_id: str, target: dict[str, Any]) -> Optional[di
     """Apply ``kanban.auto_subscribe_redirect_chats`` ({chat_id: chat_id or ""}) to an
     AUTO subscription. A listed chat (a project/alert channel) is never auto-subscribed:
     the sub moves to the mapped chat on the same platform, or is dropped when the value is
-    empty. Every auto path (tool create, CLI create, the boomerang home fallback) passes
-    through here, so a card homed to an #alerts session no longer subscribes #alerts
-    (t_66fed2ea; the cron kanban-notify-route-sweep did this move after the fact)."""
+    empty. The tool and CLI create paths, including the boomerang home fallback, pass
+    through here before attempting to add a new row. Existing rows keep admission priority."""
     try:
         redirects = cfg_get(load_config(), "kanban", "auto_subscribe_redirect_chats", default={})
     except Exception:
@@ -2108,7 +2107,9 @@ def _redirect_excluded_chat(task_id: str, target: dict[str, Any]) -> Optional[di
         return None
     logger.info("kanban: %s auto-sub %s -> %s (auto_subscribe_redirect_chats)",
                 task_id, target["chat_id"], dest)
-    meta = {k: v for k, v in (target.get("delivery_metadata") or {}).items() if k != "thread_id"}
+    # Reply anchors, thread IDs and a parent chat ID belong to the old chat.
+    meta = {k: v for k, v in (target.get("delivery_metadata") or {}).items()
+            if k in {"chat_type", "scope_id"}}
     return dict(target, chat_id=dest, thread_id=None, delivery_metadata=meta or None)
 
 
@@ -2157,8 +2158,8 @@ def subscribe_calling_session(
         if mine and not (wake is True and target["delivery_mode"] in _kbn.NOTIFY_WAKE_MODES
                          and all(s["delivery_mode"] not in _kbn.NOTIFY_WAKE_MODES for s in mine)):
             return True
-        _kbn.add_notify_sub(conn, task_id=task_id, takeover=takeover, **target)
-        return True
+        outcome = _kbn.add_notify_sub(conn, task_id=task_id, takeover=takeover, **target)
+        return outcome != "kept"
     except Exception as _exc:
         logger.warning(
             "subscribe_calling_session failed: %r (platform=%r key_set=%r)",
