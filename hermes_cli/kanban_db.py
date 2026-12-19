@@ -14300,6 +14300,19 @@ def _process_cwd_within(path: Path) -> bool:
         return True
 
 
+def _is_linked_worktree_dir(path: Path) -> bool:
+    """Whether *path* is a git LINKED worktree (its ``.git`` is a file).
+
+    A repo's main checkout (``.git`` directory) or a plain directory is a
+    broad root that many cards name; a linked worktree is one card's own
+    checkout. Fails toward True (keep owning) when ``.git`` cannot be
+    statted."""
+    try:
+        return (path / ".git").is_file()
+    except OSError:
+        return True
+
+
 def _live_owners_of_path(
     path: Path,
     *,
@@ -14354,6 +14367,11 @@ def _live_owners_of_path(
 
     found: set = set()
     all_owners: set = set()
+    ancestors: list = []
+    # A row at or below the candidate (or the managed name convention); an
+    # enclosing linked-worktree or scratch row in all_owners is not one
+    # (Prism 82b32d35654c).
+    has_direct = False
     cwd_in_path: Optional[bool] = None
     with contextlib.ExitStack() as stack:
         conns = []
@@ -14391,6 +14409,7 @@ def _live_owners_of_path(
                         and _TASK_DIR_NAME_RE.fullmatch(row["id"])
                         and _same_tree(resolved, managed_root / row["id"], spelling_memo)):
                     ids.add(row["id"])
+                    has_direct = True
                 if not row["workspace_path"]:
                     continue
                 try:
@@ -14426,6 +14445,18 @@ def _live_owners_of_path(
                         cwd_in_path = _process_cwd_within(resolved)
                     if not cwd_in_path:
                         continue
+                elif (path_in and not stored_in
+                        and not _is_managed_scratch_path(stored)
+                        and not _is_linked_worktree_dir(stored)):
+                    # Strictly above the candidate and outside managed scratch
+                    # (a repo root): decided below, once every board's direct
+                    # owners are known. A managed scratch row or a linked
+                    # worktree (a live card's own checkout) keeps owning what
+                    # is below it (Prism b53ba08e537f).
+                    ancestors.append((c, row["id"]))
+                    continue
+                if stored_in:
+                    has_direct = True
                 ids.add(row["id"])
             all_owners.update(ids)
             for tid in ids:
@@ -14433,6 +14464,23 @@ def _live_owners_of_path(
                     found.add(tid)
             for tid in readers:
                 if live_only and _task_has_live_run(c, tid):
+                    found.add(tid)
+        # When the candidate has its own owner (a row naming it or a path
+        # beneath it, e.g. card t_x for <repo>/.worktrees/t_x), an enclosing
+        # row (a dir: card on the repo root) takes the dir:home rule: it owns
+        # only when live AND a process has its cwd inside. Otherwise non-live
+        # repo-root rows make every done worktree <ambiguous-owner>
+        # (t_e8e4352f: 262 reaper refusals on 2026-12-19). With no direct
+        # owner, enclosing rows still own it, fail-closed as before.
+        for c, tid in ancestors:
+            if not has_direct:
+                all_owners.add(tid)
+                if not live_only or _task_has_live_run(c, tid):
+                    found.add(tid)
+            elif live_only and _task_has_live_run(c, tid):
+                if cwd_in_path is None:
+                    cwd_in_path = _process_cwd_within(resolved)
+                if cwd_in_path:
                     found.add(tid)
     if live_only and not found:
         if not all_owners:

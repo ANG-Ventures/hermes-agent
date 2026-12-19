@@ -98,6 +98,18 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
         check=False,
     )
 
+
+def _branch_tip_is_durable(repo_root: Path, branch: str, checked_head: str) -> bool:
+    """Whether force-deleting local *branch* loses no commit: its tip is the
+    HEAD the worktree's unpushed check already cleared. A remote-tracking ref
+    is not proof (it can be stale, Prism 223eff50bada). Fails toward False."""
+    try:
+        tip = _git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", timeout=30)
+        return bool(checked_head) and tip.returncode == 0 and tip.stdout.strip() == checked_head
+    except Exception:
+        return False
+
+
 # kanban.workspace.retention_key (read per GC decision, spec §6, D-S3).
 # ``links`` = main before Phase 2b-i (task_links, any kind); ``union`` (the
 # default) = links OR workspace_of OR the canonical-path shared set;
@@ -629,6 +641,12 @@ def _cleanup_worktree_workspace(
         # linked worktree, so move this process back to the main checkout
         # before asking Git to remove the worktree.
         worktree_path = wp.resolve(strict=False)
+        # The HEAD the dirty/unpushed checks just cleared; the recorded wt/
+        # branch is deleted below only when its tip is this commit (Prism
+        # 82b32d35654c, 223eff50bada: a checkout detached
+        # at a pushed commit says nothing about the branch's own commits).
+        head_rev = _git(wp, "rev-parse", "--verify", "HEAD", timeout=30)
+        checked_head = head_rev.stdout.strip() if head_rev.returncode == 0 else ""
         try:
             cwd = Path.cwd().resolve(strict=False)
         except OSError:
@@ -676,7 +694,8 @@ def _cleanup_worktree_workspace(
         _kb._log.debug("Removed worktree workspace: %s", wp)
         branch = (branch_name or "").strip() or f"wt/{task_id}"
         if branch.startswith("wt/"):
-            _git(repo_root, "branch", "-D", branch, timeout=30)
+            if _branch_tip_is_durable(repo_root, branch, checked_head):
+                _git(repo_root, "branch", "-D", branch, timeout=30)
     except Exception:
         pass  # best-effort — never block completion
 

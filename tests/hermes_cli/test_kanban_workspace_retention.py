@@ -859,3 +859,319 @@ def test_sandbox_with_native_pin_in_other_case_still_refuses(tmp_path, monkeypat
         kb.kanban_db_path()
     with pytest.raises(kb.KanbanPinDivergenceError):
         kb.kanban_db_path("default")
+
+
+# t_e8e4352f: the reaper's live-refusal retry on 2026-12-19 refused 262 done
+# worktrees as <ambiguous-owner>: non-live dir: rows on the repo root
+# (~/.hermes/hermes-agent) counted as owners of <repo>/.worktrees/t_x. Outside
+# the managed root, an enclosing row now takes the dir:home rule whenever the
+# candidate has its own owner.
+
+
+def _repo_worktree(tmp_path, n_root_rows: int, root_status: str = "done"):
+    repo = tmp_path / "repo"
+    wt = repo / ".worktrees" / "t_wt"
+    wt.mkdir(parents=True)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    roots = []
+    for i in range(n_root_rows):
+        tid = _mktask(f"dir card on the repo root {i}")
+        extra = ({"claim_expires": int(time.time()) + 3600}
+                 if root_status == "running" else {})
+        _set(tid, status=root_status, workspace_kind="dir",
+             workspace_path=str(repo), **extra)
+        roots.append(tid)
+    return repo, wt, own, roots
+
+
+def test_non_live_repo_root_rows_do_not_make_a_done_worktree_ambiguous(
+        kanban_home, tmp_path):
+    """The reaper's lane: a clean, pushed linked worktree of a done card,
+    under a repo root that three non-live dir: cards name."""
+    import shutil
+    from hermes_cli import kanban_db_workspace as kbw
+    if shutil.which("git") is None:  # pragma: no cover - env dependent
+        pytest.skip("git not available")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, check=False, timeout=60)
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-b", "main", cwd=repo)
+    git("config", "user.email", "t@example.com", cwd=repo)
+    git("config", "user.name", "T", cwd=repo)
+    git("remote", "add", "origin", str(remote), cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-m", "init", cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    wt = repo / ".worktrees" / "t_wt"
+    res = git("worktree", "add", "--detach", str(wt), "main", cwd=repo)
+    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
+        pytest.skip("git worktree add unavailable: %s" % res.stderr)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    for i in range(3):
+        _set(_mktask(f"dir card on the repo root {i}"), status="done",
+             workspace_kind="dir", workspace_path=str(repo))
+
+    assert kb._live_owners_of_path(wt) == []
+    with kb.connect_closing() as conn:
+        kbw._cleanup_worktree_workspace(own, str(wt), None, conn=conn,
+                                        reason="live-refusal-retry")
+    audit = kb.workspace_deletion_log_path().read_text(encoding="utf-8")
+    assert "ambiguous-owner" not in audit, audit
+    assert not wt.exists(), audit
+
+
+def test_live_repo_root_row_with_a_cwd_inside_still_refuses(
+        kanban_home, tmp_path, monkeypatch):
+    _, wt, _, roots = _repo_worktree(tmp_path, n_root_rows=2,
+                                     root_status="running")
+    (wt / "sub").mkdir()
+    _fake_lsof(monkeypatch, _listing(str(wt / "sub")))
+    assert kb._live_owners_of_path(wt) == sorted(roots)
+
+
+def test_live_repo_root_row_with_no_cwd_inside_does_not_own(
+        kanban_home, tmp_path, monkeypatch):
+    repo, wt, _, _ = _repo_worktree(tmp_path, n_root_rows=1,
+                                    root_status="running")
+    _fake_lsof(monkeypatch, _listing(str(repo)))
+    assert kb._live_owners_of_path(wt) == []
+
+
+def test_enclosing_rows_still_own_a_path_with_no_owner_of_its_own(
+        kanban_home, tmp_path):
+    """Control: no row names the candidate, so the enclosing rows keep owning
+    it, and two non-live ones stay <ambiguous-owner> (fail closed)."""
+    repo, _, _, roots = _repo_worktree(tmp_path, n_root_rows=2)
+    stray = repo / "stray"
+    stray.mkdir()
+    assert kb._live_owners_of_path(stray) == ["<ambiguous-owner>", *sorted(roots)]
+
+
+def test_two_exact_owners_of_a_worktree_stay_ambiguous(kanban_home, tmp_path):
+    _, wt, own, _ = _repo_worktree(tmp_path, n_root_rows=2)
+    other = _mktask("second done card naming the same worktree")
+    _set(other, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    assert kb._live_owners_of_path(wt) == [
+        "<ambiguous-owner>", *sorted([own, other])]
+
+
+# Prism 9ed2aec75df4 on #1132: the repo-root exemption is for enclosing rows
+# OUTSIDE managed scratch storage. A live card whose workspace is itself a
+# managed scratch dir keeps owning everything below it, even when a done card
+# names a nested path and no process cwd sits inside that path.
+
+
+def test_live_continuing_card_still_owns_a_nested_path_in_its_scratch(
+        kanban_home, tmp_path, monkeypatch):
+    src = _mktask("done source card")
+    ws = _scratch(src, "done")
+    live = _mktask("live --continues card working in the source's dir")
+    _set(live, status="running", workspace_kind="scratch", workspace_path=str(ws),
+         claim_expires=int(time.time()) + 3600)
+    nested = ws / "sub"
+    nested.mkdir()
+    (nested / "work.txt").write_text("unretained\n", encoding="utf-8")
+    other = _mktask("done card naming the nested dir")
+    _set(other, status="done", workspace_kind="dir", workspace_path=str(nested))
+    _fake_lsof(monkeypatch, _listing(str(ws)))
+    assert live in kb._live_owners_of_path(nested)
+
+
+def test_live_custom_scratch_dir_owns_a_nested_path_with_a_done_owner(
+        kanban_home, monkeypatch):
+    root = kb.workspaces_root()
+    root.mkdir(parents=True, exist_ok=True)
+    custom = root / "custom"
+    (custom / "repo").mkdir(parents=True)
+    live = _mktask("live custom-dir card")
+    _set(live, status="running", workspace_kind="dir", workspace_path=str(custom),
+         claim_expires=int(time.time()) + 3600)
+    done = _mktask("done card naming the nested repo")
+    _set(done, status="done", workspace_kind="dir",
+         workspace_path=str(custom / "repo"))
+    _fake_lsof(monkeypatch, _listing(str(custom)))
+    assert kb._live_owners_of_path(custom / "repo") == [live]
+
+
+# Prism b53ba08e537f on #1132: a live card's own LINKED worktree (``.git`` is a
+# file) is not a broad repo root; it keeps owning a nested checkout a done card
+# names, even with no process cwd inside that nested checkout.
+
+
+def test_live_linked_worktree_still_owns_a_nested_checkout(
+        kanban_home, tmp_path, monkeypatch):
+    a_wt = tmp_path / "repo" / ".worktrees" / "t_a"
+    b_wt = a_wt / ".worktrees" / "t_b"
+    b_wt.mkdir(parents=True)
+    (a_wt / ".git").write_text("gitdir: /repo/.git/worktrees/t_a\n", encoding="utf-8")
+    live = _mktask("live worktree card")
+    _set(live, status="running", workspace_kind="worktree", workspace_path=str(a_wt),
+         claim_expires=int(time.time()) + 3600)
+    done = _mktask("done nested worktree card")
+    _set(done, status="done", workspace_kind="worktree", workspace_path=str(b_wt))
+    _fake_lsof(monkeypatch, _listing(str(a_wt)))
+    assert kb._live_owners_of_path(b_wt) == [live]
+
+
+# Prism 82b32d35654c on #1132: removing a clean checkout detached at a pushed
+# commit must not force-delete a wt/ branch whose own tip is unpushed.
+
+
+def test_cleanup_keeps_a_wt_branch_whose_tip_is_unpushed(kanban_home, tmp_path):
+    import shutil
+    from hermes_cli import kanban_db_workspace as kbw
+    if shutil.which("git") is None:  # pragma: no cover - env dependent
+        pytest.skip("git not available")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, check=False, timeout=60)
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-b", "main", cwd=repo)
+    git("config", "user.email", "t@example.com", cwd=repo)
+    git("config", "user.name", "T", cwd=repo)
+    git("remote", "add", "origin", str(remote), cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-m", "init", cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    # wt/t_b carries a local-only commit no other ref names.
+    git("branch", "wt/t_b", "main", cwd=repo)
+    git("checkout", "wt/t_b", cwd=repo)
+    (repo / "local.txt").write_text("unpushed\n", encoding="utf-8")
+    git("add", "local.txt", cwd=repo)
+    git("commit", "-m", "unpushed", cwd=repo)
+    tip = git("rev-parse", "wt/t_b", cwd=repo).stdout.strip()
+    git("checkout", "main", cwd=repo)
+    wt = repo / ".worktrees" / "t_b"
+    res = git("worktree", "add", "--detach", str(wt), "origin/main", cwd=repo)
+    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
+        pytest.skip("git worktree add unavailable: %s" % res.stderr)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+    for i in range(2):
+        _set(_mktask(f"dir card on the repo root {i}"), status="done",
+             workspace_kind="dir", workspace_path=str(repo))
+
+    with kb.connect_closing() as conn:
+        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_b", conn=conn,
+                                        reason="live-refusal-retry")
+    assert not wt.exists()
+    assert git("rev-parse", "--verify", "wt/t_b", cwd=repo).stdout.strip() == tip
+
+
+def test_cleanup_deletes_a_wt_branch_at_the_checked_head(kanban_home, tmp_path):
+    """Control: the usual case, branch tip == the clean, pushed HEAD."""
+    import shutil
+    from hermes_cli import kanban_db_workspace as kbw
+    if shutil.which("git") is None:  # pragma: no cover - env dependent
+        pytest.skip("git not available")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, check=False, timeout=60)
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-b", "main", cwd=repo)
+    git("config", "user.email", "t@example.com", cwd=repo)
+    git("config", "user.name", "T", cwd=repo)
+    git("remote", "add", "origin", str(remote), cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-m", "init", cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    wt = repo / ".worktrees" / "t_c"
+    res = git("worktree", "add", "-b", "wt/t_c", str(wt), "main", cwd=repo)
+    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
+        pytest.skip("git worktree add unavailable: %s" % res.stderr)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+
+    with kb.connect_closing() as conn:
+        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_c", conn=conn,
+                                        reason="done")
+    assert not wt.exists()
+    assert git("rev-parse", "--verify", "--quiet", "wt/t_c", cwd=repo).returncode != 0
+
+
+# Prism 82b32d35654c (round 3) on #1132: an ENCLOSING linked-worktree row is
+# not a direct owner, so it must not exempt the repo-root row. With no row at
+# or below the candidate, both stay owners and the path stays ambiguous.
+
+
+def test_enclosing_linked_worktree_row_is_not_a_direct_owner(kanban_home, tmp_path):
+    repo = tmp_path / "repo"
+    a_wt = repo / ".worktrees" / "a"
+    sub = a_wt / "sub"
+    sub.mkdir(parents=True)
+    (a_wt / ".git").write_text("gitdir: /repo/.git/worktrees/a\n", encoding="utf-8")
+    root = _mktask("done dir card on the repo root")
+    _set(root, status="done", workspace_kind="dir", workspace_path=str(repo))
+    wt_card = _mktask("done linked worktree card")
+    _set(wt_card, status="done", workspace_kind="worktree", workspace_path=str(a_wt))
+    assert kb._live_owners_of_path(sub) == ["<ambiguous-owner>", *sorted([root, wt_card])]
+
+
+# Prism 223eff50bada on #1132: a remote-tracking ref naming the wt/ branch tip
+# (possibly stale) does not authorise deleting the branch; only tip == the
+# checked HEAD does.
+
+
+def test_cleanup_keeps_a_wt_branch_a_remote_ref_names(kanban_home, tmp_path):
+    import shutil
+    from hermes_cli import kanban_db_workspace as kbw
+    if shutil.which("git") is None:  # pragma: no cover - env dependent
+        pytest.skip("git not available")
+
+    def git(*args, cwd):
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                              text=True, check=False, timeout=60)
+
+    remote = tmp_path / "remote.git"
+    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git("init", "-b", "main", cwd=repo)
+    git("config", "user.email", "t@example.com", cwd=repo)
+    git("config", "user.name", "T", cwd=repo)
+    git("remote", "add", "origin", str(remote), cwd=repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    git("add", "README.md", cwd=repo)
+    git("commit", "-m", "init", cwd=repo)
+    git("push", "-u", "origin", "main", cwd=repo)
+    git("checkout", "-b", "wt/t_d", cwd=repo)
+    (repo / "b.txt").write_text("b\n", encoding="utf-8")
+    git("add", "b.txt", cwd=repo)
+    git("commit", "-m", "b", cwd=repo)
+    tip = git("rev-parse", "wt/t_d", cwd=repo).stdout.strip()
+    # A remote-tracking ref this clone believes in; the remote never had it.
+    git("update-ref", "refs/remotes/origin/wt/t_d", tip, cwd=repo)
+    git("checkout", "main", cwd=repo)
+    wt = repo / ".worktrees" / "t_d"
+    res = git("worktree", "add", "--detach", str(wt), "origin/main", cwd=repo)
+    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
+        pytest.skip("git worktree add unavailable: %s" % res.stderr)
+    own = _mktask("done worktree card")
+    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
+
+    with kb.connect_closing() as conn:
+        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_d", conn=conn,
+                                        reason="done")
+    assert not wt.exists()
+    assert git("rev-parse", "--verify", "wt/t_d", cwd=repo).stdout.strip() == tip
