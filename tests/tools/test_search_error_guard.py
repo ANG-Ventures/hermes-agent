@@ -127,3 +127,34 @@ class TestSplitToolDiagnostics:
         assert diagnostics == ""
         assert "--" in payload
         assert "a.py-6-after" in payload
+
+
+    @pytest.mark.parametrize("line", [
+        "/tmp/pytest-686-/locked.txt: Permission denied (os error 13)",
+        "/tmp/a-12-b/locked.txt: Permission denied (os error 13)",
+        "/tmp/pytest-686/locked.txt: Permission denied (os error 13)",
+    ])
+    def test_unprefixed_os_error_with_digit_path_is_diagnostic(self, line):
+        # Old rg prints per-file I/O errors without the "rg: " prefix. A path
+        # holding "-<digits>" must not make the line look like a result.
+        out = f"a.py:5:hit\n{line}\n"
+        diagnostics, payload = _split_tool_diagnostics(out)
+        assert payload == "a.py:5:hit"
+        assert diagnostics == line
+
+
+    def test_context_line_ending_in_os_error_text_stays_payload(self):
+        # A context line of a file that also has a match line is a result,
+        # even when its content reads like an I/O error.
+        out = ("dir/f-12-x.py:7:hit\n"
+               "dir/f-12-x.py-8-log: Permission denied (os error 13)\n")
+        diagnostics, payload = _split_tool_diagnostics(out)
+        assert diagnostics == ""
+        assert payload == out.strip()
+
+
+    def test_match_line_ending_in_os_error_text_stays_payload(self):
+        out = "a-1-b.py:3:raise OSError: Permission denied (os error 13)\n"
+        diagnostics, payload = _split_tool_diagnostics(out)
+        assert diagnostics == ""
+        assert payload == out.strip()

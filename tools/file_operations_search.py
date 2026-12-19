@@ -149,24 +149,47 @@ def _search_stdout_and_limit(result: ExecuteResult) -> tuple[str, Optional[str]]
 # ("rg: ...", indented carets) never match.
 _SEARCH_OUTPUT_RE = re.compile(r'^([A-Za-z]:)?[^\s:][^\n]*?[:\-]\d|^[^\s:][^\s]*$')
 
+# Old rg prints per-file I/O errors without the "rg: " prefix:
+# "<path>: Permission denied (os error 13)". A "-<digits>" in that path makes it
+# pass _SEARCH_OUTPUT_RE, so such a line is a result only if it is a context line
+# of a file that also has a match/context line in the same output.
+_UNPREFIXED_OS_ERROR_RE = re.compile(r'^[^\n]+?: [^\n]*\(os error \d+\)$')
+
 
 def _split_tool_diagnostics(output: str) -> tuple[str, str]:
     """Separate rg/grep diagnostic lines from real match output → ``(diagnostics, payload)``.
     ``_exec`` merges stderr into stdout; classifying by SHAPE lets the exit-2 guard
     tell a pure failure (no payload) from a partial one (one unreadable file, others
     matched) and guarantees error text is never parsed as a match."""
-    diagnostics: list[str] = []
-    payload: list[str] = []
+    classified: list[tuple[str, Optional[bool]]] = []  # None = os-error lookalike
     for line in output.split('\n'):
         if not line.strip():
             continue
         # Prefix check first: a match path can contain "-<digit>" (".../pytest-686/...").
         if line.lstrip().startswith(("rg: ", "grep: ")):
-            diagnostics.append(line)
+            classified.append((line, False))
         elif line == "--" or _SEARCH_OUTPUT_RE.match(line):
-            payload.append(line)
+            suspect = (_UNPREFIXED_OS_ERROR_RE.match(line)
+                       and not _MATCH_LINE_RE.match(line))
+            classified.append((line, None if suspect else True))
         else:
-            diagnostics.append(line)
+            classified.append((line, False))
+    result_paths = set()
+    for line, is_payload in classified:
+        if is_payload:
+            m = _MATCH_LINE_RE.match(line)
+            ctx = None if m else _parse_search_context_line(line)
+            if m:
+                result_paths.add((m.group(1) or '') + m.group(2))
+            elif ctx:
+                result_paths.add(ctx[0])
+    diagnostics: list[str] = []
+    payload: list[str] = []
+    for line, is_payload in classified:
+        if is_payload is None:
+            ctx = _parse_search_context_line(line)
+            is_payload = bool(ctx) and ctx[0] in result_paths
+        (payload if is_payload else diagnostics).append(line)
     return '\n'.join(diagnostics), '\n'.join(payload)
 
 
