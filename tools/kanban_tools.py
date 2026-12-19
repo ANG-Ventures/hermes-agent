@@ -891,19 +891,26 @@ def _bounded_show(out: dict[str, Any], spans: Optional[dict] = None) -> dict[str
     return out
 
 
-def _recovered_show(args: dict, tid: str):
+def _recovered_show(args: dict, tid: str, *, missing_row=False):
     from hermes_cli import kanban_board_select as kbsel, kanban_db as kb
+
+    if not kb.linear_backend_configured():
+        return None
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_show as kls
 
     try:
         slug = kbsel.resolve_slug(args.get("board"), verb="show", card_ids=(tid,))
+    except kb.KanbanCardNotFound:
+        slug = recovery.board_for_staged_task(tid)
+        if slug is None:
+            raise
+        missing_row = True
     except kbsel.BoardNotFound:
         slug = kbsel.resolve_selector(args.get("board"))
         if not slug or kb.raw_db_pin():
             raise
-    if kb.kanban_db_path(slug).exists():
+    if not missing_row and kb.kanban_db_path(slug).exists():
         return None
-    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_show as kls
-
     reader = recovery.show_reader(slug)
     if reader is not None:
         return kls.worker_show({**args, "board": None}, tid, reader)
@@ -927,7 +934,12 @@ def _handle_show(args: dict, *, stage_reader=None, **kw) -> str:
         return recovered
     with _board(args.get("board"), verb="show", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
-        task = _existing_task(kb, conn, tid)
+        task = store.get_task(tid)
+        if task is None:
+            recovered = _recovered_show(args, tid, missing_row=True)
+            if recovered is not None:
+                return recovered
+            _check(False, f"task {tid} not found")
         runs = store.list_runs(tid)
         comments = store.list_comments(tid)
         events = store.list_events(tid)

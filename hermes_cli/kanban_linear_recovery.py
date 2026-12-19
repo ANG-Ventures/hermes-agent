@@ -54,25 +54,54 @@ def show_reader(board):
     return None
 
 
+def board_for_staged_task(task_id):
+    """Derive a board only after the normal card lookup found no operational row."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_linear_stage_read import StageReadError, StageTaskNotFound, read_stage_show
+
+    matches = []
+    for board in kb.linear_backend_boards():
+        reader = show_reader(board)
+        if reader is None:
+            continue
+        try:
+            read_stage_show(reader.path, reader.enrollment, task_id, recovery=True)
+        except StageTaskNotFound:
+            continue
+        except (StageReadError, FileNotFoundError) as exc:
+            raise RecoveryRefused(f"cannot derive board: Linear recovery cache for {board!r} is unreadable") from exc
+        matches.append(board)
+    _checked(len(matches) <= 1, "task is in multiple Linear recovery caches; pass --board explicitly")
+    return matches[0] if matches else None
+
+
+def _actor(node, field):
+    value = node.get(field)
+    return value.get("id") if isinstance(value, dict) and isinstance(value.get("id"), str) else None
+
+
 def _inventory(transport, enrollment):
     scope = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id)
     prefix = f"{lt.URL_ROOT}{transport.namespace}/"
     issues, bindings, texts, details, relations = [], [], {}, {}, []
     seen_issues, seen_tasks, seen_comments, seen_remote_comments = set(), {}, set(), set()
     pending_links = []
+    app = getattr(transport, "me", None)
+    _checked(isinstance(app, str) and app, "viewer actor is missing or malformed")
     for node in transport.recovery_issues():
         iid = node.get("id")
         _checked(isinstance(iid, str) and intake._UUID_RE.fullmatch(iid) and iid not in seen_issues,
                  "malformed or repeated issue ID in inventory")
         seen_issues.add(iid)
-        actor = (node.get("creator") or {}).get("id")
-        attachments = transport.recovery_children(node, "attachments")
+        actor = _actor(node, "creator")
+        attachments = list(transport.recovery_children(node, "attachments"))
+        _checked(all(isinstance(a.get("url"), str) for a in attachments), f"issue {iid}: unreadable attachments")
         candidates = [a for a in attachments if a["url"].startswith(prefix)]
         if not candidates:
-            _checked(actor and (actor != transport.me or any(a["url"].startswith(lt.URL_ROOT) for a in attachments)),
+            _checked(actor and (actor != app or any(a["url"].startswith(lt.URL_ROOT) for a in attachments)),
                      f"issue {iid}: missing integration attachment or creator")
             continue  # native admission and other namespaces are not recovery
-        _checked(len(candidates) == 1 and actor == transport.me, f"issue {iid}: ambiguous attachment provenance")
+        _checked(len(candidates) == 1 and actor == app, f"issue {iid}: ambiguous attachment provenance")
         raw = candidates[0].get("metadata")
         _checked(isinstance(raw, dict), f"issue {iid}: unreadable attachment metadata")
         tid = raw.get("task_id")
@@ -107,7 +136,7 @@ def _inventory(transport, enrollment):
             _checked(isinstance(cid, str) and cid in live and cid not in bound,
                      f"issue {iid}: missing or multiply bound comment")
             comment = live[cid]
-            _checked((comment.get("user") or {}).get("id") == transport.me
+            _checked(_actor(comment, "user") == app
                      and entry.get("h") == lt.comment_hash(comment["body"]),
                      f"issue {iid}: migrated comment differs or cannot be verified")
             seen_comments.add(key)

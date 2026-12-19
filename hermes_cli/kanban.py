@@ -380,6 +380,20 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         resolved = kbsel.resolve(args)
     except kbsel.BoardRequired as exc:
         return _err(str(exc), 2)
+    except kb.KanbanCardNotFound as exc:
+        if action != "show" or not kb.linear_backend_configured():
+            return _err(str(exc), 2)
+        from hermes_cli import kanban_linear_recovery as recovery
+
+        try:
+            found = recovery.board_for_staged_task(args.task_id)
+            if found is not None:
+                rc = _show_recovered(args, found)
+                if rc is not None:
+                    return rc
+        except ValueError as bad:
+            return _err(f"kanban show: {bad}", 2)
+        return _err(str(exc), 2)
     except kbsel.BoardNotFound as exc:
         # A config-only recovery has no board marker or execution DB yet. Permit only the two
         # recovery verbs, with an explicit named enrollment and no DB pin to bypass.
@@ -1683,7 +1697,8 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     with kbc.connect_closing() as conn:
         task = kb.SqliteRecordStore(conn).get_task(args.task_id)
         if not task:
-            return _err(f"no such task: {args.task_id}")
+            recovered = _show_recovered(args, kb.get_current_board())
+            return recovered if recovered is not None else _err(f"no such task: {args.task_id}")
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
         parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
@@ -5694,6 +5709,7 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
 def _linear_recover(board: str, *, post=None, token_source=None) -> int:
     import sqlite3
 
+    from agent.delegation_context import kanban_path_is_fenced
     from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_stage as stage
     from hermes_cli import kanban_linear_transport as lt, linear_client as lc
 
@@ -5702,6 +5718,8 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         if target is None:
             return _err("kanban: recovery refused: this board is not configured for Linear", 2)
         path, enrollment, settings = target
+        if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
+            return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
         transport = lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
         result, comments, removals = recovery.rebuild(path, enrollment, transport)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,

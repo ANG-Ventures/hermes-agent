@@ -1,6 +1,6 @@
 """Linear cold recovery: stage one batch of mixed cards and typed relations into an isolated SQLite file (t_0e547663).
 
-OFFLINE. Nothing calls it yet. :func:`stage_batch` writes ONE complete batch into an EMPTY recovery staging database,
+:func:`stage_batch` writes ONE validated batch into an EMPTY recovery staging database,
 in dedicated ``linear_stage_*`` tables only. It never touches the operational ``tasks``/``task_links`` tables or any
 kernel table, never promotes, and never grants execution: every staged card is ``blocked``, unassigned and carries
 ``execution_permitted = 0``, each enforced by a CHECK constraint.

@@ -1,10 +1,8 @@
 """Linear cold recovery: the ONE staged ``show`` projection behind CLI ``show`` and worker ``kanban_show`` (t_97c5d175).
 
-OFFLINE, opt-in by in-process dependency injection only. A trusted caller builds a :class:`StageShowReader`
-(one existing stage file written by :func:`~hermes_cli.kanban_linear_stage.stage_batch` plus its enrollment) and
-passes it as the keyword-only ``stage_reader`` argument of ``hermes_cli.kanban.kanban_command`` /
-``hermes_cli.kanban._cmd_show`` or ``tools.kanban_tools._handle_show``. No CLI flag, tool argument, environment
-variable or config setting can name a stage; with no reader every handler behaves exactly as before.
+Built-in recovery readers resolve a fixed sidecar from the selected Linear board. A trusted in-process caller may
+also pass a :class:`StageShowReader` directly; no CLI flag or tool argument accepts an arbitrary stage path.
+Ordinary shows prefer operational rows; stages never provide execution state.
 
 With a reader the handler returns from here BEFORE it opens an operational board, the archive, notify subscriptions,
 diagnostics, the run context or placement: the only file read is the stage, read-only, by
