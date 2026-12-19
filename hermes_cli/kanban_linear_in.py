@@ -104,6 +104,9 @@ class RemoteIssue:
     comments: tuple = ()            # RemoteComment, oldest first
     native: bool = False            # an issue a person created in Linear (no record of ours): native intake
     creator: Optional[str] = None   # Linear user id of the issue's creator (native only; None = unknown)
+    hold: Optional[str] = None      # native only: the read's evidence is incomplete (why); held, never minted
+    state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
+    native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
 
 
 @dataclass(frozen=True)
@@ -307,6 +310,10 @@ def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollRepo
 
 NOT_ADMITTED = "linear intake: creator {who} is not on intake_creators; staged, not admitted"
 CREATOR_UNKNOWN = "linear intake: the issue's creator is unknown; staged, not admitted"
+NOT_ACTIVE = "linear intake: the issue's workflow state is {kind}; staged, not admitted"
+# Linear workflow state types an admitted issue may be in: a completed or canceled one (or an unknown type) is never
+# promoted into active triage.
+ACTIVE_STATE_TYPES = frozenset({"triage", "backlog", "unstarted", "started"})
 
 
 def _bind_native(iid: str):
@@ -333,6 +340,9 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     if enr.intake_scope_hold:   # an unmarked issue on a team not proven dedicated to this board: never minted
         report.intake_held.append((iid, enr.intake_scope_hold, None))
         return True
+    if it.hold:   # the read could not prove what the issue is (attachments, revision): never minted or touched
+        report.intake_held.append((iid, it.hold, None))
+        return True
     if not isinstance(it.title, str):
         raise intake.IntakeInputError("linear intake: title is not a well-formed string; refused")
     if not intake._UUID_RE.fullmatch(iid) or linear_id(iid) != iid:
@@ -340,21 +350,24 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     admitted = enr.intake_creators or frozenset()
     why = None if it.creator in admitted else (NOT_ADMITTED.format(who=it.creator) if it.creator
                                                 else CREATOR_UNKNOWN)
+    if why is None and it.state_type not in ACTIVE_STATE_TYPES:
+        why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
     res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
         workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
         description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
-        admitted=admitted, hold_reason=why, bind=_bind_native(iid))
+        admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid))
     report.intake.append((iid, res.outcome, res.task_id, res.reason))
     if res.outcome == intake.HELD:
         report.intake_held.append((iid, res.reason, res.candidate or res.task_id))
         return True
     if res.outcome == intake.CREATED and why:
         report.intake_staged.append((iid, res.task_id, why))
-    if res.outcome == intake.EXISTING and it.creator in admitted:
+    if res.outcome == intake.EXISTING and why is None:
         bound = intake.admission(conn, enr.intake, iid)
         if bound is not None and bound["promoted_at"] is None:
             # staged earlier (creator listed since): promoted only if the bound evidence still holds exactly
-            held = intake.promote_staged(conn, enr.intake, iid, admitted=admitted, revision=it.updated_at)
+            held = ("creator_changed" if bound["creator"] != it.creator else
+                    intake.promote_staged(conn, enr.intake, iid, admitted=admitted, revision=it.updated_at))
             if held:
                 report.intake_promotion_held.append((iid, res.task_id, held))
     if kb.get_task(conn, res.task_id) is not None:
@@ -373,6 +386,29 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         # only a board whose owner configured intake_creators is handed native issues; any other is untouched
         return _intake_native(conn, enr, it, iid, report) if enr.intake_creators is not None else False
     task = kb.get_task(conn, it.task_id) if it.task_id is not None else None
+    if it.native_record:
+        if task is None:
+            # The record is already bound to the old card. In particular, re-enrolment must not mint a new
+            # candidate id after a purge; the read-only rebuild is the recovery path for such records.
+            report.intake_held.append((iid, "native_card_missing", it.task_id))
+            return True
+        if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
+            bound = intake.admission(conn, enr.intake, iid)
+            if bound is not None and bound["task_id"] == task.id and bound["promoted_at"] is None:
+                if bound["creator"] != it.creator:
+                    why = "creator_changed"
+                elif it.state_type not in ACTIVE_STATE_TYPES:
+                    why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
+                elif not intake.valid_revision(it.updated_at):
+                    why = "revision_unproven"
+                else:
+                    why = intake.promote_staged(conn, enr.intake, iid, admitted=enr.intake_creators,
+                                                revision=it.updated_at)
+                if why:
+                    report.intake_promotion_held.append((iid, task.id, why))
+        if not intake.valid_revision(it.updated_at):
+            report.intake_held.append((iid, "revision_unproven", task.id))
+            return True
     if task is None:
         _intake(conn, enr, it, iid, report)
         return False

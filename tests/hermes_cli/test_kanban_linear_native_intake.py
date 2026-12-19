@@ -87,7 +87,9 @@ def test_admitted_creator_yields_one_triage_card_and_the_flush_writes_the_record
     meta = _record(fake)
     assert meta["task_id"] == card and meta["native"] == NATIVE
     assert (meta["card"]["title"], meta["card"]["src"]) == (TITLE, DESC)
-    assert fake.issues[NATIVE]["state"] == "state-triage"
+    assert fake.issues[NATIVE]["state"] == "state-todo" and fake.issues[NATIVE]["priority"] == 2
+    assert "IssueUpdate" not in fake.ops()
+    assert meta["native_kept"] == {"status": "Todo", "priority": 2}
 
     # replay: the next syncs read the issue again (and once more after a person's comment) and mint nothing
     fake.person_comment(NATIVE, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", "a person wrote this")
@@ -137,6 +139,10 @@ def test_a_creator_not_admitted_stays_staged_blocked_with_the_hold_reason(tmp_pa
         assert _cards(conn) == [card := _candidate(conn)]
         assert kb.get_task(conn, card).status == "blocked"
         assert kb._latest_block_reason(conn, card) == why
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    assert fake.issues[NATIVE]["state"] == "state-todo" and fake.issues[NATIVE]["priority"] == 2
+    assert "IssueCreate" not in fake.ops() and "IssueUpdate" not in fake.ops()
+    assert _record(fake)["native_kept"] == {"status": "Todo", "priority": 2}
     assert f"intake: staged {card}: {why}" in step["stdout"]
     show = cli("show", card, "--json")
     assert show["exit"] == 0 and json.loads(show["stdout"])["task"]["status"] == "blocked"
@@ -283,6 +289,142 @@ def test_an_issue_carrying_another_namespaces_record_is_never_taken_in(tmp_path,
     assert step["exit"] == 0 and "native: skipped 1 issue(s)" in step["stdout"], step
     with contextlib.closing(kb.connect()) as conn:
         assert _cards(conn) == []
+
+
+@pytest.mark.parametrize("evidence,reason", [
+    ("later-page", "attachments_unproven"), ("missing-page-info", "attachments_unproven"),
+    ("malformed-page-info", "attachments_unproven"), ("missing-revision", "revision_unproven"),
+    ("malformed-revision", "revision_unproven"),
+])
+def test_native_intake_requires_complete_wire_evidence(tmp_path, monkeypatch, evidence, reason):
+    class EvidenceLinear(FakeLinear):
+        def _Issues(self, v):
+            data, err = super()._Issues(v)
+            for node in data["issues"]["nodes"]:
+                attachments = node["attachments"]
+                if evidence == "later-page":
+                    node["attachments"] = {"nodes": attachments["nodes"][:50], "pageInfo": {"hasNextPage": True}}
+                elif evidence == "missing-page-info":
+                    del attachments["pageInfo"]
+                elif evidence == "malformed-page-info":
+                    attachments["pageInfo"] = {"hasNextPage": "false"}
+                elif evidence == "missing-revision":
+                    del node["updatedAt"]
+                else:
+                    node["updatedAt"] = "bogus"
+            return data, err
+
+    fake = EvidenceLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    if evidence == "later-page":
+        for i in range(50):
+            url = f"https://example.invalid/{i}"
+            fake.issues[NATIVE]["attachments"][url] = {"id": str(i), "url": url, "metadata": None}
+        url = f"{lt.URL_ROOT}other-ns/t_0badc0de"
+        fake.issues[NATIVE]["attachments"][url] = {"id": "51", "url": url, "metadata": {"schema": lt.SCHEMA}}
+    before = json.dumps(fake.issues)
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and f"intake: held issue {NATIVE}: {reason}" in step["stdout"], step
+    assert "attachments(first: 50) { nodes { id url metadata } pageInfo { hasNextPage" in fake.issue_queries[0]
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == []
+    assert json.dumps(fake.issues) == before
+    assert not {"IssueCreate", "IssueUpdate", "AttachmentCreate"} & set(fake.ops())
+
+
+@pytest.mark.parametrize("state,kind", [("state-done", "completed"), ("state-archived", "canceled")])
+def test_terminal_native_issue_binds_without_admitting_or_reopening(tmp_path, monkeypatch, state, kind):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    fake.person_edit(NATIVE, state=state, priority=1)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and f"workflow state is {kind}; staged, not admitted" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == [card := _candidate(conn)]
+        task = kb.get_task(conn, card)
+        assert (task.status, task.priority, task.assignee) == ("blocked", 0, None)
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == (state, 1)
+    assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
+
+
+def test_first_bind_preserves_an_edit_between_poll_and_write(tmp_path, monkeypatch):
+    class RacingLinear(FakeLinear):
+        def _ReadBatch(self, v):
+            if v["issues"] and not self.issues[NATIVE]["attachments"]:
+                self.person_edit(NATIVE, state="state-running", priority=1)
+            return super()._ReadBatch(v)
+
+    fake = RacingLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    assert cli("linear-sync")["exit"] == 0
+    assert _record(fake)["native_kept"] == {"status": "Running", "priority": 1}
+    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == ("state-running", 1)
+    assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
+
+
+def test_local_rewrite_after_intake_does_not_conflict_or_overwrite_workflow(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    assert cli("linear-sync")["exit"] == 0
+    fake.person_edit(NATIVE, state="state-running", priority=1)
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        kb.edit_task(conn, card, title="bravo charlie card", body="synthetic fixture note\n")
+    step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    updates = [v["input"] for op, v in fake.requests if op == "IssueUpdate"]
+    assert updates == [{"title": "bravo charlie card", "description": "synthetic fixture note\n"}]
+    assert (fake.issues[NATIVE]["state"], fake.issues[NATIVE]["priority"]) == ("state-running", 1)
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).priority == 0
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+
+
+def test_recorded_native_rechecks_admission_but_still_imports_comments(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[])
+    _native(fake)
+    assert cli("linear-sync")["exit"] == 0
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("intake_creators: []", f"intake_creators: [{PERSON}]"))
+    fake.person_comment(NATIVE, NATIVE_B, "a person wrote this")
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and "revision_changed" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == [card := _candidate(conn)]
+        assert kb.get_task(conn, card).status == "blocked"
+        assert [c.body for c in kb.list_comments(conn, card)] == ["a person wrote this"]
+
+
+def test_native_record_for_missing_card_does_not_fall_back_to_generic_intake(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        old_enrollment = cap.enrollment(conn).enrollment_id
+        card = _candidate(conn)
+    assert cli("linear-unenrol")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.delete_task(conn, card)
+        assert conn.execute("SELECT purged_at FROM linear_intake_receipts WHERE task_id = ?", (card,)).fetchone()[0]
+    fake.person_comment(NATIVE, NATIVE_B, "a person wrote this")
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and "native_card_missing" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == [] and cap.enrollment(conn).enrollment_id != old_enrollment
+    assert set(fake.issues) == {NATIVE} and "IssueCreate" not in fake.ops()
 
 
 # --- 3c. promotion validates the evidence bound to the receipt (t_a548a74f boundary) --------------------------------

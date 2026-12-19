@@ -75,6 +75,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Optional, Tuple
 
 from hermes_cli import kanban_db as kb
@@ -413,9 +414,20 @@ def _last_event(conn: sqlite3.Connection, task_id: str) -> int:
     return max((int(e.id) for e in kb.list_events(conn, task_id)), default=0)
 
 
+def valid_revision(revision: object) -> bool:
+    if not isinstance(revision, str) or not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", revision):
+        return False
+    try:
+        datetime.fromisoformat(revision[:-1] + "+00:00")
+    except ValueError:
+        return False
+    return True
+
+
 def _bind_evidence(conn: sqlite3.Connection, key: tuple, task_id: str, evidence: Evidence) -> None:
-    if not isinstance(evidence.revision, str) or not evidence.revision:
-        raise IntakeInputError("linear intake: evidence revision is missing; refused")
+    if not valid_revision(evidence.revision):
+        raise IntakeInputError("linear intake: evidence revision is missing or malformed; refused")
     task = kb.get_task(conn, task_id)
     conn.execute(_ADMISSION_DDL)
     conn.execute(
