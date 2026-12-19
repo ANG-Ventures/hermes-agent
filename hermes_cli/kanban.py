@@ -5737,20 +5737,16 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
     remote inventory, never opens an execution database and never sends to Linear."""
     from hermes_cli import kanban_linear_rebuild as klr
 
-    try:   # a symlinked sync lock is refused, never followed and never retried unlocked
-        return _linear_sync(args, post=post, token_source=token_source, recovery_board=recovery_board)
-    except klr.SyncLockRefused as exc:
-        return _err(f"kanban: {exc}", 3)
-
-
-def _linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)
     if getattr(args, "rebuild", False):
         if getattr(args, "dry_run", False):
             return _err("kanban: --rebuild and --dry-run are separate operations", 2)
-        return _linear_recover(recovery_board or kb.get_current_board(), post=post, token_source=token_source)
+        try:   # a symlinked sync lock is refused, never followed and never retried unlocked
+            return _linear_recover(recovery_board or kb.get_current_board(), post=post, token_source=token_source)
+        except klr.SyncLockRefused as exc:
+            return _err(f"kanban: {exc}", 3)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run and not kb.kanban_db_path().exists():   # a dry run never creates the board it would read
@@ -5780,9 +5776,12 @@ def _linear_sync(args: argparse.Namespace, *, post=None, token_source=None, reco
                             "(strings)" + (f", send one of {', '.join(kbs.SEND_MODES)}" if send else ""), 2)
             enr = ({k: enr[k] for k in keys} | ({"real_text": True} if real else {})
                    | ({"send": kbs.SEND_DEFERRED} if kbs.send_deferred(enr) else {}))
-        if dry_run:
-            return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
-        return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
+        try:   # every poll, enrol and flush below takes the board sync lock
+            if dry_run:
+                return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
+            return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
+        except klr.SyncLockRefused as exc:
+            return _err(f"kanban: {exc}", 3)
 
 
 def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, post=None, token_source=None,
