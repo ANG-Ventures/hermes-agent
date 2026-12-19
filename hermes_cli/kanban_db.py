@@ -14368,6 +14368,10 @@ def _live_owners_of_path(
     found: set = set()
     all_owners: set = set()
     ancestors: list = []
+    # A row at or below the candidate (or the managed name convention); an
+    # enclosing linked-worktree or scratch row in all_owners is not one
+    # (Prism 82b32d35654c).
+    has_direct = False
     cwd_in_path: Optional[bool] = None
     with contextlib.ExitStack() as stack:
         conns = []
@@ -14405,6 +14409,7 @@ def _live_owners_of_path(
                         and _TASK_DIR_NAME_RE.fullmatch(row["id"])
                         and _same_tree(resolved, managed_root / row["id"], spelling_memo)):
                     ids.add(row["id"])
+                    has_direct = True
                 if not row["workspace_path"]:
                     continue
                 try:
@@ -14450,6 +14455,8 @@ def _live_owners_of_path(
                     # is below it (Prism b53ba08e537f).
                     ancestors.append((c, row["id"]))
                     continue
+                if stored_in:
+                    has_direct = True
                 ids.add(row["id"])
             all_owners.update(ids)
             for tid in ids:
@@ -14465,9 +14472,8 @@ def _live_owners_of_path(
         # repo-root rows make every done worktree <ambiguous-owner>
         # (t_e8e4352f: 262 reaper refusals on 2026-12-19). With no direct
         # owner, enclosing rows still own it, fail-closed as before.
-        direct = bool(all_owners)
         for c, tid in ancestors:
-            if not direct:
+            if not has_direct:
                 all_owners.add(tid)
                 if not live_only or _task_has_live_run(c, tid):
                     found.add(tid)

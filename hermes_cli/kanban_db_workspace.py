@@ -101,17 +101,11 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
 
 def _branch_tip_is_durable(repo_root: Path, branch: str, checked_head: str) -> bool:
     """Whether force-deleting local *branch* loses no commit: its tip is the
-    HEAD the worktree's unpushed check already cleared, or every commit on it
-    is reachable from a remote-tracking ref. Fails toward False (keep)."""
+    HEAD the worktree's unpushed check already cleared. A remote-tracking ref
+    is not proof (it can be stale, Prism 223eff50bada). Fails toward False."""
     try:
         tip = _git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", timeout=30)
-        if tip.returncode != 0:
-            return False
-        if checked_head and tip.stdout.strip() == checked_head:
-            return True
-        unpushed = _git(repo_root, "rev-list", "--max-count=1", f"refs/heads/{branch}", "--not", "--remotes",
-                        timeout=30)
-        return unpushed.returncode == 0 and not unpushed.stdout.strip()
+        return bool(checked_head) and tip.returncode == 0 and tip.stdout.strip() == checked_head
     except Exception:
         return False
 
@@ -648,8 +642,8 @@ def _cleanup_worktree_workspace(
         # before asking Git to remove the worktree.
         worktree_path = wp.resolve(strict=False)
         # The HEAD the dirty/unpushed checks just cleared; the recorded wt/
-        # branch is deleted below only when its tip is this commit or is
-        # reachable from a remote ref (Prism 82b32d35654c: a checkout detached
+        # branch is deleted below only when its tip is this commit (Prism
+        # 82b32d35654c, 223eff50bada: a checkout detached
         # at a pushed commit says nothing about the branch's own commits).
         head_rev = _git(wp, "rev-parse", "--verify", "HEAD", timeout=30)
         checked_head = head_rev.stdout.strip() if head_rev.returncode == 0 else ""
@@ -699,8 +693,9 @@ def _cleanup_worktree_workspace(
         )
         _kb._log.debug("Removed worktree workspace: %s", wp)
         branch = (branch_name or "").strip() or f"wt/{task_id}"
-        if branch.startswith("wt/") and _branch_tip_is_durable(repo_root, branch, checked_head):
-            _git(repo_root, "branch", "-D", branch, timeout=30)
+        if branch.startswith("wt/"):
+            if _branch_tip_is_durable(repo_root, branch, checked_head):
+                _git(repo_root, "branch", "-D", branch, timeout=30)
     except Exception:
         pass  # best-effort — never block completion
 
