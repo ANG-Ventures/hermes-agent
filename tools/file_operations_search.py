@@ -170,6 +170,14 @@ def _split_tool_diagnostics(output: str) -> tuple[str, str]:
     return '\n'.join(diagnostics), '\n'.join(payload)
 
 
+def _tag_rg_stderr(text: str) -> str:
+    """Prefix every rg stderr line with ``rg: `` (old rg prints per-file errors
+    bare, and ``<file>-<N>-<rest>: ... (os error 13)`` is byte-identical to a
+    context line once merged into stdout)."""
+    return "\n".join(ln if ln.startswith("rg: ") else f"rg: {ln}"
+                     for ln in text.splitlines() if ln.strip())
+
+
 def _parse_search_context_line(line: str) -> tuple[str, int, str] | None:
     """Parse a ``path-line-content`` context line using the RIGHTMOST numeric
     separator (filenames may contain ``-<digits>-`` segments):
@@ -384,16 +392,17 @@ class SearchMixin:
         stdout follow the shell contract (rg 0/1/2; 124 on timeout with partial
         output; 130 on interrupt), so ``_parse_search_output`` is shared. Once the
         bound is reached rg is killed like ``head`` closing the pipe would.
-        ``merge_stderr`` mirrors the shell path's stderr handling: merged for content
+        ``merge_stderr`` mirrors the shell path's stderr handling: kept for content
         search (diagnostics feed the error message), discarded (``2>/dev/null``) for
-        file lists and probes."""
+        file lists and probes. Kept stderr is read on its own pipe and appended
+        ``rg: ``-tagged, so the parser never has to guess which stream a line came from."""
         from tools.environments.local import _kill_process_group_posix, _make_run_env
         cwd = getattr(self.env, "cwd", None) or self.cwd
         args = shlex.split(" ".join(argv))
         try:
             proc = subprocess.Popen(
                 args, cwd=cwd, env=_make_run_env(self.env.env), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE if merge_stderr else subprocess.DEVNULL,
                 start_new_session=True)
         except OSError as exc:
             return ExecuteResult(stdout=f"rg: {exc}", exit_code=2)
@@ -412,6 +421,10 @@ class SearchMixin:
 
         drainer = threading.Thread(target=_drain, daemon=True)
         drainer.start()
+        err: List[bytes] = []
+        err_drainer = threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)
+        if merge_stderr:
+            err_drainer.start()
         deadline = time.monotonic() + timeout
         exit_code: Optional[int] = None
         while True:
@@ -430,6 +443,12 @@ class SearchMixin:
         drainer.join()
         proc.stdout.close()
         stdout = b"".join(lines).decode("utf-8", errors="replace")
+        if merge_stderr:
+            err_drainer.join()
+            proc.stderr.close()
+            tagged = _tag_rg_stderr(b"".join(err).decode("utf-8", errors="replace"))
+            if tagged:
+                stdout += ("" if not stdout or stdout.endswith("\n") else "\n") + tagged + "\n"
         if exit_code == 124:
             return ExecuteResult(stdout=stdout + f"\n[Command timed out after {timeout}s]", exit_code=124)
         if exit_code == 130:
@@ -447,8 +466,14 @@ class SearchMixin:
  lane cannot express (the multi-root ``cd`` prefix); ``shell_prefix`` is shell-only."""
         if native_ok and self._native_read_enabled():
             return self._run_rg_native(words, fetch_limit, timeout, merge_stderr=merge_stderr)
-        stderr = "" if merge_stderr else " 2>/dev/null"
-        return self._exec(f"{shell_prefix}{' '.join(words)}{stderr} | head -n {fetch_limit}", timeout=timeout)
+        if not merge_stderr:
+            return self._exec(f"{shell_prefix}{' '.join(words)} 2>/dev/null | head -n {fetch_limit}",
+                              timeout=timeout)
+        # fd swap: rg's stderr goes through sed (tagged "rg: ") to the shell's stderr,
+        # past head; stdout alone feeds head. Under pipefail the group keeps rg's exit.
+        return self._exec(f"{shell_prefix}{{ {' '.join(words)} 2>&1 1>&3 3>&- | "
+                          f"sed 's/^/rg: /; s/^rg: rg: /rg: /' >&2; }} 3>&1 | head -n {fetch_limit}",
+                          timeout=timeout)
 
     def _quote_executable(self, executable: str) -> str:
         """Quote an executable without leaking controller path semantics."""
