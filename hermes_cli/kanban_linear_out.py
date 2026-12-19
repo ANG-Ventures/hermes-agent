@@ -136,7 +136,7 @@ _EXCLUDED = (
     " AND l.parent_id IN (SELECT id FROM board_cards))"
     " SELECT x.card FROM kanban_linear_out_excluded x WHERE x.card NOT IN (SELECT id FROM cohort)")
 # A link with one end out of scope: never sent and never acknowledged (it goes once both ends are in), counted by
-# :func:`disposition`. A REQUIRED link of an included child whose parent card does not exist is refused instead.
+# :func:`disposition`. A required link with an included endpoint and a missing endpoint is refused instead.
 LINK_WITHHELD = "link_withheld_cross_scope"
 LINK_PARENT_MISSING = "link_parent_missing"
 LINK_CHILD_MISSING = "link_child_missing"
@@ -189,8 +189,8 @@ def disposition(conn: sqlite3.Connection) -> tuple[int, dict, dict]:
 
 def link_scope(conn: sqlite3.Connection, key: str) -> str:
     """'' when the link ``parent>child`` may be sent (both ends exist and are :func:`included`); :data:`LINK_WITHHELD`
-    when an end is out of scope (sending it would name excluded work); :data:`LINK_PARENT_MISSING` for a required
-    link of an included child whose parent card does not exist. Read only; the same answer for every caller."""
+    when an end is out of scope (sending it would name excluded work); a missing-endpoint reason for a required
+    link with one existing included endpoint. Read only; the same answer for every caller."""
     parent, _, child = key.partition(">")
     if not included(conn, child) or not included(conn, parent):
         return LINK_WITHHELD

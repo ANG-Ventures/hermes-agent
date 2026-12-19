@@ -5853,7 +5853,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
 
 
 def _linear_disposition(conn) -> str:
-    """P2: the board's cards as ``linear-sync`` takes them, one line: included, and excluded per status."""
+    """P2: included cards, excluded cards by status, and withheld links by kind."""
     from hermes_cli import kanban_linear_out as lo
     included, excluded, withheld = lo.disposition(conn)
     per = ", ".join(f"{status}={n}" for status, n in excluded.items())
