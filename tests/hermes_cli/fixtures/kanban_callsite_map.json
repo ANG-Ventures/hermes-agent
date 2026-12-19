@@ -3000,6 +3000,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db_notify.list_notify_subs",
+     "count": 2,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_notify.remove_notify_sub",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
