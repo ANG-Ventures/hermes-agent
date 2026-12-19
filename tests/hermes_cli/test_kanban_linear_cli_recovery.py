@@ -456,3 +456,27 @@ def test_rebuild_with_symlinked_lock_is_a_clear_refusal(tmp_path, monkeypatch):
     assert "Traceback" not in got["stderr"] + got["stdout"]
     assert list(outside.iterdir()) == []
     assert not os.path.lexists(path)
+
+
+def test_recovery_custom_name_protected_parent(tmp_path, monkeypatch):
+    protected = _protected_parent_with_external_db(tmp_path, monkeypatch)
+    with pytest.raises(kb.LiveBoardWriteRefused):
+        recovery.guard_destination(protected / 'custom.sqlite.linear-records.db')
+
+
+def test_recovery_uses_checked_parent(tmp_path):
+    dest = tmp_path / 'checked'
+    dest.mkdir()
+    alias = tmp_path / 'alias'
+    alias.symlink_to(dest, target_is_directory=True)
+    path = alias / 'kanban.db.linear-records.db'
+    assert recovery.guard_destination(path) == dest.resolve() / path.name
+
+
+def test_recovery_lock_precedes_transport(tmp_path):
+    path = tmp_path / 'kanban.db.linear-records.db'
+    outside = _plant_lock(path, tmp_path)
+    from hermes_cli import kanban_linear_rebuild as klr
+    with pytest.raises(klr.SyncLockRefused):
+        recovery.rebuild(path, None, bind=lambda: pytest.fail('unexpected transport binding'))
+    assert not list(outside.iterdir())
