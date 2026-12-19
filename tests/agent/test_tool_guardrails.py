@@ -177,6 +177,17 @@ def test_skill_read_tools_are_idempotent_and_block_repeated_identical_success_ou
         assert blocked.code == "idempotent_no_progress_block"
 
 
+def test_rejected_terminal_does_not_reset_skill_reads():
+    guard = ToolCallGuardrailController(ToolCallGuardrailConfig(
+        hard_stop_enabled=True, no_progress_block_after=5))
+    args = {"name": "bookkeeping"}
+    for i in range(5):
+        guard.after_call("skill_view", args, '{"status":"unchanged","dedup":true}')
+        guard.after_call("terminal", {"command": f"echo {i}", "notify": True},
+                         '{"error":"notify requires background"}', failed=False)
+    assert guard.before_call("skill_view", args).code == "idempotent_no_progress_block"
+
+
 def test_cached_skill_views_do_not_accumulate_across_successful_work():
     guard = ToolCallGuardrailController(ToolCallGuardrailConfig(
         hard_stop_enabled=True, no_progress_block_after=5))

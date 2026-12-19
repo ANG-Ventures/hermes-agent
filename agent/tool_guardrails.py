@@ -443,7 +443,12 @@ class ToolCallGuardrailController:
             # Skill reminders recur across productive batches. Count them between
             # distinct successful steps, not across the turn. Replaying the same
             # command between reminders must not keep a stalled loop alive.
-            if signature not in self._successful_work:
+            # A rejected terminal request can be classified non-failing with no exit code.
+            data = safe_json_loads(result or "") if tool_name == "terminal" else None
+            completed = tool_name != "terminal" or (
+                isinstance(data, dict) and data.get("exit_code") == 0 and not data.get("error")
+            )
+            if completed and signature not in self._successful_work:
                 self._successful_work.add(signature)
                 for key in tuple(self._no_progress):
                     if key.tool_name == "skill_view":
