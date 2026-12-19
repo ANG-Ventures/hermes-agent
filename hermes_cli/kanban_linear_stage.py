@@ -41,6 +41,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 from hermes_cli import kanban_linear_edges as le
 from hermes_cli import kanban_linear_identity as lid
 from hermes_cli import kanban_linear_intake as li
+from hermes_cli import sqlite_safe_read as ssr
 
 SCHEMA_VERSION = 1
 STAGED_STATUS = "blocked"
@@ -200,7 +201,7 @@ def stage_file(path, enrollment, issues, bindings, records, texts, *, details):
     """Create a private stage candidate. Never open an existing file, even if it is empty."""
     with open(path, "xb", opener=_private_file):
         pass
-    with contextlib.closing(sqlite3.connect(path)) as conn:
+    with contextlib.closing(ssr.connect_tracked(path, tracking_path=path)) as conn:
         return stage_batch(conn, enrollment, issues, bindings, records, texts, details=details)
 
 

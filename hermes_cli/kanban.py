@@ -377,22 +377,16 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     # with the next command. The resolved slug is the context board for the whole verb, so library
     # callers see the board the connection is on.
     try:
-        resolved = kbsel.resolve(args)
-    except kbsel.BoardRequired as exc:
-        return _err(str(exc), 2)
-    except kb.KanbanCardNotFound as exc:
-        if action != "show" or not kb.linear_backend_configured():
-            return _err(str(exc), 2)
-        from hermes_cli import kanban_linear_recovery as recovery
+        if action == "show" and kb.linear_backend_configured():
+            from hermes_cli import kanban_linear_recovery as recovery
 
-        try:
-            found = recovery.board_for_staged_task(args.task_id)
-            if found is not None:
-                rc = _show_recovered(args, found)
-                if rc is not None:
-                    return rc
-        except ValueError as bad:
-            return _err(f"kanban show: {bad}", 2)
+            resolved, staged_only = recovery.resolve_show(getattr(args, "board", None), args.task_id)
+            if staged_only:
+                rc = _show_recovered(args, resolved)
+                return rc if rc is not None else _err(f"no such task: {args.task_id}")
+        else:
+            resolved = kbsel.resolve(args)
+    except (kbsel.BoardRequired, kb.KanbanCardNotFound) as exc:
         return _err(str(exc), 2)
     except kbsel.BoardNotFound as exc:
         # A config-only recovery has no board marker or execution DB yet. Permit only the two
@@ -404,6 +398,9 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             resolved = kbsel.resolve_selector(args.board)
             if not resolved or kbs.linear_enrollment(resolved) is None:
                 return _err(str(exc))
+            if action == "show":
+                rc = _show_recovered(args, resolved)
+                return rc if rc is not None else _err(str(exc))
         else:
             return _err(str(exc))
     except (ValueError, kb.KanbanPinDivergenceError) as exc:
@@ -1698,7 +1695,9 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         task = kb.SqliteRecordStore(conn).get_task(args.task_id)
         if not task:
             recovered = _show_recovered(args, kb.get_current_board())
-            return recovered if recovered is not None else _err(f"no such task: {args.task_id}")
+            if recovered is not None:
+                return recovered
+            return _err(f"no such task: {args.task_id}")
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
         parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
@@ -5721,12 +5720,13 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
             return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
         transport = lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
-        result, comments, removals = recovery.rebuild(path, enrollment, transport)
+        result, comments, removals, unscoped = recovery.rebuild(path, enrollment, transport)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} completeness=unknown; visible records only, not dispatchable")
+          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          "completeness=unknown; visible records only, not dispatchable")
     return 0
 
 

@@ -54,6 +54,23 @@ def show_reader(board):
     return None
 
 
+def resolve_show(board, task_id):
+    """Keep explicit selectors and pins authoritative; try stages before the bare-verb default."""
+    from hermes_cli import kanban_board_select as kbsel, kanban_db as kb
+
+    if not kb.linear_backend_configured() or kbsel.resolve_selector(board) is not None or kb.raw_db_pin():
+        return kbsel.resolve_slug(board, verb="show", card_ids=(task_id,)), False
+    try:
+        return kb.board_of_task(task_id), False
+    except kb.KanbanCardNotFound:
+        staged = board_for_staged_task(task_id)
+        if staged is not None:
+            return staged, True
+        if kbsel.bare_verb_policy() == kbsel.BARE_VERB_DEFAULT:
+            return kb.DEFAULT_BOARD, False
+        raise
+
+
 def board_for_staged_task(task_id):
     """Derive a board only after the normal card lookup found no operational row."""
     from hermes_cli import kanban_db as kb
@@ -86,6 +103,7 @@ def _inventory(transport, enrollment):
     issues, bindings, texts, details, relations = [], [], {}, {}, []
     seen_issues, seen_tasks, seen_comments, seen_remote_comments = set(), {}, set(), set()
     pending_links = []
+    unscoped = 0
     app = getattr(transport, "me", None)
     _checked(isinstance(app, str) and app, "viewer actor is missing or malformed")
     for node in transport.recovery_issues():
@@ -93,15 +111,16 @@ def _inventory(transport, enrollment):
         _checked(isinstance(iid, str) and intake._UUID_RE.fullmatch(iid) and iid not in seen_issues,
                  "malformed or repeated issue ID in inventory")
         seen_issues.add(iid)
-        actor = _actor(node, "creator")
         attachments = list(transport.recovery_children(node, "attachments"))
         _checked(all(isinstance(a.get("url"), str) for a in attachments), f"issue {iid}: unreadable attachments")
         candidates = [a for a in attachments if a["url"].startswith(prefix)]
         if not candidates:
-            _checked(actor and (actor != app or any(a["url"].startswith(lt.URL_ROOT) for a in attachments)),
-                     f"issue {iid}: missing integration attachment or creator")
-            continue  # native admission and other namespaces are not recovery
-        _checked(len(candidates) == 1 and actor == app, f"issue {iid}: ambiguous attachment provenance")
+            # V1 has no independent namespace binding. This issue is unscoped, not known to be unrelated:
+            # the same view could be an unrelated issue or a migrated issue that lost its only attachment.
+            unscoped += 1
+            continue
+        _checked(len(candidates) == 1 and _actor(node, "creator") == app,
+                 f"issue {iid}: ambiguous attachment provenance")
         raw = candidates[0].get("metadata")
         _checked(isinstance(raw, dict), f"issue {iid}: unreadable attachment metadata")
         tid = raw.get("task_id")
@@ -163,17 +182,39 @@ def _inventory(transport, enrollment):
             # A single snapshot at position 1, NOT a reconstruction of provider revision history.
             relations.append(edges.RelationRecord(*scope[1:], seen_tasks[parent], iid, state.get("kind"), 1, True))
         details[iid]["removed_parents"].sort()
-    _checked(issues, "no recoverable records found")
-    return issues, bindings, relations, texts, details
+    _checked(issues, f"no recoverable records found (unscoped_issues={unscoped})")
+    return issues, bindings, relations, texts, details, unscoped
+
+
+def _verify_destination(path, enrollment):
+    from hermes_cli.kanban_linear_stage_read import StageReadError, StageTaskNotFound, read_stage_show
+
+    _checked(not path.is_symlink(), "recovery destination is not a recovery cache (symlink)")
+    try:
+        # The reader validates the entire file and scope before looking up the impossible task ID.
+        read_stage_show(path, enrollment, "", recovery=True)
+    except StageTaskNotFound:
+        return
+    except (StageReadError, FileNotFoundError) as exc:
+        raise RecoveryRefused("recovery destination is not a recovery cache for this enrollment") from exc
+    raise RecoveryRefused("recovery destination is not a recovery cache")
 
 
 def rebuild(path, enrollment, transport):
-    """Publish one complete local stage atomically; errors leave any previous stage intact."""
+    """Publish a validated visible stage atomically; errors leave any previous stage intact."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with locks.board_sync_lock(str(path)):
-        issues, bindings, relations, texts, details = _inventory(transport, enrollment)
+        replacing = os.path.lexists(path)
+        if replacing:
+            _verify_destination(path, enrollment)
+        issues, bindings, relations, texts, details, unscoped = _inventory(transport, enrollment)
         with tempfile.TemporaryDirectory(prefix=".linear-rebuild-", dir=path.parent) as scratch:
             candidate = Path(scratch) / "records.db"
             result = stage.stage_file(candidate, enrollment, issues, bindings, relations, texts, details=details)
-            os.replace(candidate, path)
-    return result, sum(len(d["comments"]) for d in details.values()), sum(len(d["removed_parents"]) for d in details.values())
+            if replacing:
+                _verify_destination(path, enrollment)
+                os.replace(candidate, path)
+            else:
+                os.link(candidate, path)  # atomically publish without clobbering a newly created destination
+    return (result, sum(len(d["comments"]) for d in details.values()),
+            sum(len(d["removed_parents"]) for d in details.values()), unscoped)

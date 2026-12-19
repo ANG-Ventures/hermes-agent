@@ -9,7 +9,6 @@
    "hermes_cli.kanban_db_capture.enrollment",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
-   "hermes_cli.kanban_linear_in.rebuild",
    "hermes_cli.kanban_linear_out.clear_conflict",
    "hermes_cli.kanban_linear_out.conflict_hold",
    "hermes_cli.kanban_linear_out.disposition",
@@ -305,7 +304,6 @@
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
-  "hermes_cli.kanban_linear_in.rebuild": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
   "hermes_cli.kanban_linear_out.conflict_hold": "admin",
   "hermes_cli.kanban_linear_out.disposition": "admin",
@@ -2095,12 +2093,6 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_in.poll",
-     "count": 1,
-     "kind": "handle",
-     "mode": "positional"
-    },
-    {
-     "callee": "hermes_cli.kanban_linear_in.rebuild",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
