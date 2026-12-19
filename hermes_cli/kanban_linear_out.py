@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol
 
-from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -122,21 +122,24 @@ REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # Active first (t_e5c02eab): the link kinds that make a parent REQUIRED by its child, the kernel's
 # ``kanban_db.GATING_LINK_KINDS`` (NULL kind = ``blocks``). Inclusion walks child -> parent over these only: a closed
 # descendant, or a ``derived-from`` link alone, never admits a card.
-REQUIRED_LINK_KINDS = ("blocks", "after-merge")
+REQUIRED_LINK_KINDS = kb.GATING_LINK_KINDS
 _INACTIVE_SQL = ", ".join(repr(s) for s in INACTIVE)
 _REQUIRED_SQL = ", ".join(repr(s) for s in REQUIRED_LINK_KINDS)
-# P2: a card in the excluded table that is still inactive and the required parent of no included card (a child is
-# included when it is not in the table or is active). One hop here; the transitive closure is
-# :func:`refresh_excluded`'s, run before every send decision. Cycle-safe: rows are only ever removed.
+# The same cycle-safe closure for point reads (including the inbound transaction guard) and persistent refresh.
+# Seeds include earlier cohort members even when terminal. UNION, not UNION ALL: each reached id is visited once.
 _EXCLUDED = (
-    "SELECT x.card FROM kanban_linear_out_excluded x JOIN tasks t ON t.id = x.card "
-    f"WHERE t.status IN ({_INACTIVE_SQL}) AND NOT EXISTS (SELECT 1 FROM task_links l JOIN tasks c ON c.id = l.child_id"
-    f" WHERE l.parent_id = x.card AND COALESCE(l.kind, 'blocks') IN ({_REQUIRED_SQL})"
-    f" AND (c.status NOT IN ({_INACTIVE_SQL}) OR l.child_id NOT IN (SELECT card FROM kanban_linear_out_excluded)))")
+    "WITH RECURSIVE board_cards AS (SELECT id, status FROM tasks), cohort(id) AS ("
+    f" SELECT id FROM board_cards WHERE status NOT IN ({_INACTIVE_SQL})"
+    " OR id NOT IN (SELECT card FROM kanban_linear_out_excluded)"
+    " UNION SELECT l.parent_id FROM task_links l JOIN cohort ON l.child_id = cohort.id"
+    f" WHERE COALESCE(l.kind, {kb.DEFAULT_LINK_KIND!r}) IN ({_REQUIRED_SQL})"
+    " AND l.parent_id IN (SELECT id FROM board_cards))"
+    " SELECT x.card FROM kanban_linear_out_excluded x WHERE x.card NOT IN (SELECT id FROM cohort)")
 # A link with one end out of scope: never sent and never acknowledged (it goes once both ends are in), counted by
-# :func:`withheld_links`. A REQUIRED link of an included child whose parent card does not exist is refused instead.
+# :func:`disposition`. A REQUIRED link of an included child whose parent card does not exist is refused instead.
 LINK_WITHHELD = "link_withheld_cross_scope"
 LINK_PARENT_MISSING = "link_parent_missing"
+LINK_CHILD_MISSING = "link_child_missing"
 
 
 def _has_excluded(conn: sqlite3.Connection) -> bool:
@@ -148,15 +151,17 @@ def included(conn: sqlite3.Connection, card: str) -> bool:
     """P2, THE inclusion predicate: is ``card`` synced on this enrollment. Outbound flush, the link send, the
     transport's implicit issue create, inbound's pending check and the disposition count all ask here. An excluded
     card is never pending, never sent, never blocks a claim; its local verbs work as on any board. Read only."""
-    return not (_has_excluded(conn) and conn.execute(_EXCLUDED + " AND x.card = ?", (card,)).fetchone())
+    # Most reads follow a refresh: if the card is not in the exclusion table there is no graph to walk.
+    return not (_has_excluded(conn) and conn.execute(
+        "SELECT 1 FROM kanban_linear_out_excluded WHERE card = ?", (card,)).fetchone()
+        and conn.execute(_EXCLUDED + " AND x.card = ?", (card,)).fetchone())
 
 
 def refresh_excluded(conn: sqlite3.Connection) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
     included card (a reopen, a new prerequisite). Inside the caller's write transaction."""
     if _has_excluded(conn):
-        while conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_EXCLUDED})").rowcount:
-            pass
+        conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({_EXCLUDED})")
 
 
 def _exclude_inactive(conn: sqlite3.Connection) -> None:
@@ -167,19 +172,19 @@ def _exclude_inactive(conn: sqlite3.Connection) -> None:
     refresh_excluded(conn)
 
 
-def disposition(conn: sqlite3.Connection) -> tuple[int, dict]:
-    """``(included, {status: excluded count})`` of the board's cards, by :func:`included`. Read only."""
+def disposition(conn: sqlite3.Connection) -> tuple[int, dict, dict]:
+    """``(included count, excluded counts by status, withheld link counts by kind)``. Read only."""
+    cards = kb.list_tasks(conn, include_archived=True)
+    cohort = {card.id for card in cards if included(conn, card.id)}
     by_status: dict = {}
-    total = 0
-    for card, status in conn.execute("SELECT id, status FROM tasks").fetchall():
-        total += 1
-        if not included(conn, card):
-            by_status[status] = by_status.get(status, 0) + 1
-    return total - sum(by_status.values()), dict(sorted(by_status.items()))
-
-
-def _card_exists(conn: sqlite3.Connection, card: str) -> bool:
-    return conn.execute("SELECT 1 FROM tasks WHERE id = ?", (card,)).fetchone() is not None
+    withheld: dict = {}
+    for card in cards:
+        if card.id not in cohort:
+            by_status[card.status] = by_status.get(card.status, 0) + 1
+        for parent, kind in kb.parent_links(conn, card.id):
+            if link_scope(conn, f"{parent}>{card.id}") == LINK_WITHHELD:
+                withheld[kind] = withheld.get(kind, 0) + 1
+    return len(cohort), dict(sorted(by_status.items())), dict(sorted(withheld.items()))
 
 
 def link_scope(conn: sqlite3.Connection, key: str) -> str:
@@ -187,23 +192,15 @@ def link_scope(conn: sqlite3.Connection, key: str) -> str:
     when an end is out of scope (sending it would name excluded work); :data:`LINK_PARENT_MISSING` for a required
     link of an included child whose parent card does not exist. Read only; the same answer for every caller."""
     parent, _, child = key.partition(">")
-    if not (_card_exists(conn, child) and included(conn, child)):
+    if not included(conn, child) or not included(conn, parent):
         return LINK_WITHHELD
-    if not _card_exists(conn, parent):
-        row = conn.execute("SELECT COALESCE(kind, 'blocks') FROM task_links WHERE parent_id = ? AND child_id = ?",
-                           (parent, child)).fetchone()
-        return LINK_PARENT_MISSING if row and row[0] in REQUIRED_LINK_KINDS else LINK_WITHHELD
-    return "" if included(conn, parent) else LINK_WITHHELD
-
-
-def withheld_links(conn: sqlite3.Connection) -> dict:
-    """``{kind: count}`` of the board's links :func:`link_scope` withholds: the explicit account of what an
-    enrollment does not send. Read only."""
-    out: dict = {}
-    for parent, child, kind in conn.execute("SELECT parent_id, child_id, COALESCE(kind, 'blocks') FROM task_links"):
-        if link_scope(conn, f"{parent}>{child}") == LINK_WITHHELD:
-            out[kind] = out.get(kind, 0) + 1
-    return dict(sorted(out.items()))
+    has_child = cap._state(conn, "card", child) is not None
+    has_parent = cap._state(conn, "card", parent) is not None
+    if has_child and has_parent:
+        return ""
+    if has_child != has_parent and parent in _gating_parents(conn, child):
+        return LINK_PARENT_MISSING if has_child else LINK_CHILD_MISSING
+    return LINK_WITHHELD
 
 
 def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
