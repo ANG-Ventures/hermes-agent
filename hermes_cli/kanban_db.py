@@ -14427,9 +14427,12 @@ def _live_owners_of_path(
                         cwd_in_path = _process_cwd_within(resolved)
                     if not cwd_in_path:
                         continue
-                elif path_in and not stored_in:
-                    # Strictly above the candidate: decided below, once every
-                    # board's direct owners are known.
+                elif (path_in and not stored_in
+                        and not _is_managed_scratch_path(stored)):
+                    # Strictly above the candidate and outside managed scratch
+                    # (a repo root): decided below, once every board's direct
+                    # owners are known. A managed scratch row (a live card's
+                    # own workspace) keeps owning what is below it.
                     ancestors.append((c, row["id"]))
                     continue
                 ids.add(row["id"])

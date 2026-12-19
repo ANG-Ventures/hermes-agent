@@ -962,3 +962,41 @@ def test_two_exact_owners_of_a_worktree_stay_ambiguous(kanban_home, tmp_path):
     _set(other, status="done", workspace_kind="worktree", workspace_path=str(wt))
     assert kb._live_owners_of_path(wt) == [
         "<ambiguous-owner>", *sorted([own, other])]
+
+
+# Prism 9ed2aec75df4 on #1132: the repo-root exemption is for enclosing rows
+# OUTSIDE managed scratch storage. A live card whose workspace is itself a
+# managed scratch dir keeps owning everything below it, even when a done card
+# names a nested path and no process cwd sits inside that path.
+
+
+def test_live_continuing_card_still_owns_a_nested_path_in_its_scratch(
+        kanban_home, tmp_path, monkeypatch):
+    src = _mktask("done source card")
+    ws = _scratch(src, "done")
+    live = _mktask("live --continues card working in the source's dir")
+    _set(live, status="running", workspace_kind="scratch", workspace_path=str(ws),
+         claim_expires=int(time.time()) + 3600)
+    nested = ws / "sub"
+    nested.mkdir()
+    (nested / "work.txt").write_text("unretained\n", encoding="utf-8")
+    other = _mktask("done card naming the nested dir")
+    _set(other, status="done", workspace_kind="dir", workspace_path=str(nested))
+    _fake_lsof(monkeypatch, _listing(str(ws)))
+    assert live in kb._live_owners_of_path(nested)
+
+
+def test_live_custom_scratch_dir_owns_a_nested_path_with_a_done_owner(
+        kanban_home, monkeypatch):
+    root = kb.workspaces_root()
+    root.mkdir(parents=True, exist_ok=True)
+    custom = root / "custom"
+    (custom / "repo").mkdir(parents=True)
+    live = _mktask("live custom-dir card")
+    _set(live, status="running", workspace_kind="dir", workspace_path=str(custom),
+         claim_expires=int(time.time()) + 3600)
+    done = _mktask("done card naming the nested repo")
+    _set(done, status="done", workspace_kind="dir",
+         workspace_path=str(custom / "repo"))
+    _fake_lsof(monkeypatch, _listing(str(custom)))
+    assert kb._live_owners_of_path(custom / "repo") == [live]
