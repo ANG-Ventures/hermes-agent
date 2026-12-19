@@ -477,7 +477,37 @@ def _valid_url(url) -> bool:
     return isinstance(url, str) and url.startswith(("http://", "https://"))
 
 
-def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: bool):
+# Fable-class model families when the relay /health does not state them (a relay older than
+# claude-pool t_7aee352b). The relay's ``fable_reserve.fable_class_families`` is the source.
+_DEFAULT_FABLE_CLASS_FAMILIES = ("claude-fable", "claude-mythos")
+
+
+def _is_fable_class(model, data: dict | None) -> bool:
+    """Whether ``model`` (a slot or id) is Fable-class by the relay's own list (R2: Mythos too)."""
+    fams = ((data or {}).get("fable_reserve") or {}).get("fable_class_families")
+    if not (isinstance(fams, list) and fams and all(isinstance(f, str) and f for f in fams)):
+        fams = _DEFAULT_FABLE_CLASS_FAMILIES
+    try:
+        from hermes_cli.model_registry import slot_resolve
+        resolved = str(slot_resolve(str(model or "").strip())[0] or model or "")
+    except Exception:
+        resolved = str(model or "")
+    return resolved.startswith(tuple(fams))
+
+
+def _worker_model(task):
+    """The model the worker RUNS for the card's stored pin: resolved through the assignee
+    profile's own aliases, as worker startup does (Prism 64500228eca7)."""
+    pin = getattr(task, "model_override", None)
+    if not pin:
+        return None
+    from hermes_cli.model_policy import assignee_pinned_model
+
+    return assignee_pinned_model(getattr(task, "assignee", None), pin) or pin
+
+
+def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: bool,
+                       model=None):
     """Held only on positive evidence that THIS sub is out of quota.
 
     1. its family relay lists it ``exhausted`` / ``capped_quota``;
@@ -485,9 +515,19 @@ def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: b
     The relays track only the subs they pool (live 2026-09-24: 82.8% of
     pinned-lane closes were on subs no relay lists), so (2) is what covers
     most pinned lanes (Argus r2 G2). Every probe failure fails OPEN.
+
+    t_7aee352b R1: a sub the relay withholds for its Fable reservation
+    (``fable_enforced_keys``) answers ``fable_reserved`` for a non-Fable
+    ``model``; the dispatcher never waits on it (the card moves on).
     """
     data = _fetch(relay_url, cache, provider) if _valid_url(relay_url) else None
     if data is not None:
+        if (model and isinstance(data.get("fable_enforced_keys"), list)
+                and sub in data["fable_enforced_keys"] and not _is_fable_class(model, data)):
+            _note_probe_state(relay_url, provider, "capped",
+                              f"{sub} in fable_enforced_keys", scope=sub)
+            return {"reason": "fable_reserved", "provider": provider, "sub": sub,
+                    "reset_at": None}
         listed = [f for f in _SUB_EXHAUSTED_FIELDS
                   if isinstance(data.get(f), list) and sub in data[f]]
         if listed:
@@ -528,7 +568,8 @@ def capped_provider(
         if route is not None:
             if route[1] is not None:
                 return _pinned_sub_capped(
-                    provider, route[1], pool_urls.get(route[0]), cache, box_health)
+                    provider, route[1], pool_urls.get(route[0]), cache, box_health,
+                    model=_worker_model(task))
             url = pool_urls.get(route[0])
     if not _valid_url(url):
         return None

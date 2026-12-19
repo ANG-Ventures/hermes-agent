@@ -496,6 +496,7 @@
   "hermes_cli/kanban_worker_policy.py::find_ruled_parent": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_comments": 1, "read:task_events": 1, "read:tasks": 1}},
   "hermes_cli/kanban_worker_pool.py::running_by_host": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 1, "read:tasks": 1}},
   "hermes_cli/kanban_worker_route.py::_append_run_event": {"approved": "legacy-baseline", "findings": {"connect:connect": 1, "escape:_append_event": 1}},
+  "hermes_cli/kanban_worker_route.py::_fallback_flagship_unauthorized": {"approved": "hermes-agent#1129 t_7aee352b: R1 runtime move reads the dispatcher's flagship override reader (Prism 01fb733b86d9)", "findings": {"connect:connect": 1, "escape:_card_flagship_authorized": 1}},
   "hermes_cli/kanban_worker_route.py::_write_live_unsupported_marker": {"approved": "legacy-baseline", "findings": {"connect:connect": 1, "escape:_append_event": 2, "exec": 2, "read:task_events": 2}},
   "hermes_cli/kanban_worker_route.py::apply_pending_live_route": {"approved": "legacy-baseline", "findings": {"connect:connect": 1, "escape:_live_route_gate_error": 1, "exec": 1, "read:task_events": 1}},
   "hermes_cli/kanban_worker_route.py::card_pinned_route": {"approved": "legacy-baseline", "findings": {"connect:connect": 1}},

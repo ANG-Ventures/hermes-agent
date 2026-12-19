@@ -8236,7 +8236,7 @@ def _dispatch_once_locked(
             budget_available=lambda provider: pool_budget(provider) is None,
             skip_providers=frozenset(cooling), skipped=skipped, non_pool_only=True,
         )
-        if fallback is None or fallback_flagship_banned(task.id, fallback[0]):
+        if fallback is None or fallback_flagship_banned(task.id, fallback[0], task.assignee):
             return None
         payload = {"reason": "pool_shed", "provider": route_provider, "pool": route[0],
                    "eligible": eligible, "max_priority": max_prio,
@@ -8288,13 +8288,18 @@ def _dispatch_once_locked(
             return False, None
         from hermes_cli.model_policy import is_sub_pin_route, sub_pin_family_pool
 
+        # t_7aee352b R1 (Ace 2026-12-19): a pinned sub held for its Fable reservation (a non-Fable
+        # card) is not out of quota: the card works "as if the seat was in the pool". It rides its
+        # family pool when that pool is admissible, else the profile ladder below; it never waits.
+        fable_reserved = payload.get("reason") == "fable_reserved"
         if task.pin_sub_reason and is_sub_pin_route(task.model_override, route_provider):
             # A deliberate pin (t_957ca870) bypasses the pool, not the
             # governors: a capped / cooling / circuit-open pinned sub WAITS. It
             # never drifts onto the profile ladder; only --pin-sub-fallback lets
             # it ride its family pool (claude-bpr / claude-apr), and only while
             # that pool is itself admissible.
-            pool = sub_pin_family_pool(route_provider) if task.pin_sub_fallback else None
+            pool = (sub_pin_family_pool(route_provider)
+                    if task.pin_sub_fallback or fable_reserved else None)
             if pool is not None:
                 from dataclasses import replace as _dc_replace
 
@@ -8311,17 +8316,21 @@ def _dispatch_once_locked(
                 if not pool_blocked:
                     admitted_routes[task_id] = pool_key(pool)
                     return False, ((task.model_override, pool), payload)
-            payload = {**payload, "pin": route_provider,
-                       "pin_fallback": pool if task.pin_sub_fallback else "wait"}
-            result.respawn_guarded.append((task_id, payload["reason"]))
-            _kb._log.info(
-                "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
-                task_id, route_provider, payload["reason"], payload["pin_fallback"],
-            )
-            if not dry_run:
-                with _kbc.write_txn(conn):
-                    _kb._append_deferred_event_once(conn, task_id, payload)
-            return True, None
+            if fable_reserved:
+                # R1: the family pool is not admissible either: take the profile ladder below.
+                payload = {**payload, "pin": route_provider, "pin_fallback": "profile"}
+            else:
+                payload = {**payload, "pin": route_provider,
+                           "pin_fallback": pool if task.pin_sub_fallback else "wait"}
+                result.respawn_guarded.append((task_id, payload["reason"]))
+                _kb._log.info(
+                    "PHASE=kanban_dispatch_pin_held task=%s pin=%s reason=%s fallback=%s",
+                    task_id, route_provider, payload["reason"], payload["pin_fallback"],
+                )
+                if not dry_run:
+                    with _kbc.write_txn(conn):
+                        _kb._append_deferred_event_once(conn, task_id, payload)
+                return True, None
         skipped: list = []
         fallback = available_profile_fallback(
             task, health_probes, health_cache, min_eligible=min_eligible,
@@ -8331,7 +8340,7 @@ def _dispatch_once_locked(
         )
         if skipped:
             payload = {**payload, "fallback_skipped": skipped}
-        if fallback is not None and fallback_flagship_banned(task_id, fallback[0]):
+        if fallback is not None and fallback_flagship_banned(task_id, fallback[0], task.assignee):
             # The flagship gate covers the post-fallback route too: a capped
             # pool must not become a side door onto a banned model. Defer
             # instead, exactly as if no healthy rung existed.
@@ -8401,13 +8410,21 @@ def _dispatch_once_locked(
     except Exception:
         _model_policy_config = {}
 
-    def fallback_flagship_banned(task_id: str, model: Optional[str]) -> bool:
+    def fallback_flagship_banned(task_id: str, model: Optional[str],
+                                 assignee: Optional[str] = None) -> bool:
         """Whether a capped-pool fallback rung would put ``task_id`` on a
         flagship model this tick's policy bans (alias-aware), with no
-        ``flagship override:`` comment on the card to authorize it."""
-        from hermes_cli.model_policy import is_firepower_model
+        ``flagship override:`` comment on the card to authorize it. The rung
+        is judged as the ASSIGNEE runs it too: ``-m <rung>`` resolves through
+        the assignee's own aliases at startup (Prism 25ab7b0858e4; an
+        unreadable profile fails closed, as for a pin)."""
+        from hermes_cli.model_policy import (
+            assignee_pinned_model, assignee_route_gated, is_firepower_model,
+        )
 
-        if not is_firepower_model(model, _model_policy_config):
+        if not is_firepower_model(model, _model_policy_config) and not (
+                assignee and assignee_route_gated(
+                    assignee_pinned_model(assignee, model), _model_policy_config)):
             return False
         return not _kb._card_flagship_authorized(conn, task_id)
 
