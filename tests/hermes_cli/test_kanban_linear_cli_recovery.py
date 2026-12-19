@@ -10,14 +10,18 @@ import pytest
 
 from hermes_cli import kanban as kc, kanban_db as kb
 from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_transport as lt
-from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, NS, _cli_board
+from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, ME, NS, PERSON, _cli_board
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 from tools import kanban_tools
 
 
 class RecoveryLinear(FakeLinear):
+    attachment_page = 50
+
     def post(self, url, body, headers, timeout):
         request = json.loads(body)
+        if request["operationName"] in {"RecoveryIssues", "RecoveryAttachments"}:
+            assert "nodes { id url metadata creator { id } }" in request["query"]
         if request["operationName"] == "RecoveryIssues":
             assert "includeArchived: true" in request["query"]
         return super().post(url, body, headers, timeout)
@@ -28,11 +32,26 @@ class RecoveryLinear(FakeLinear):
             node["creator"] = None
         return node
 
+    def _AttachmentCreate(self, variables):
+        result = super()._AttachmentCreate(variables)
+        inp = variables["input"]
+        self.issues[inp["issueId"]]["attachments"][inp["url"]]["creator"] = {"id": ME}
+        return result
+
     def _RecoveryIssues(self, variables):
         result, err = self._Issues({**variables, "since": ""})
         for node in result["issues"]["nodes"]:
-            node["attachments"]["pageInfo"] = {"hasNextPage": False, "endCursor": None}
+            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
         return result, err
+
+    def _RecoveryAttachments(self, variables):
+        issue = self.issues[variables["id"]]
+        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
+            list(issue["attachments"].values()), int(variables["after"]))}}, None
+
+    def _attachment_page(self, nodes, start):
+        end = start + self.attachment_page
+        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
 
 
 def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -119,8 +138,31 @@ def test_config_only_named_show_never_falls_back_to_default(tmp_path, monkeypatc
     assert not kb.board_exists("named")
     parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
     assert kc.kanban_command(parser.parse_args(["--board", "named", "show", tid, "--json"])) == 1
+    assert kc.kanban_command(parser.parse_args(["show", tid, "--board", "named", "--json"])) == 1
     result = json.loads(kanban_tools._handle_show({"board": "named", "task_id": tid}))
     assert "does not exist" in result["error"]
+
+
+def test_rebuild_refuses_symlink_into_protected_board_before_io(tmp_path, monkeypatch, capsys):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("default:", "named:"))
+    protected_root = tmp_path / "protected"
+    protected_board = protected_root / "kanban" / "boards" / "named"
+    protected_board.mkdir(parents=True)
+    monkeypatch.setattr(kb, "_production_kanban_roots", lambda: [protected_root])
+    monkeypatch.setenv("HERMES_KANBAN_DRILL", "fixture")
+    link = kb.board_dir("named")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(protected_board, target_is_directory=True)
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    rc = kc.kanban_command(parser.parse_args(["linear-sync", "--board", "named", "--rebuild"]))
+    assert rc == 3
+    assert "live-system guard" in capsys.readouterr().err
+    assert fake.http == []
+    assert list(protected_board.iterdir()) == []
 
 
 def test_rebuild_refuses_to_replace_an_operational_database(tmp_path, monkeypatch):
@@ -201,7 +243,8 @@ def test_config_only_rebuild_refuses_missing_referenced_record(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("fault", ["empty", "missing_comment", "missing_attachment", "missing_issue", "duplicate",
-                                   "cursor", "foreign", "missing_creator", "ambiguous_attachment"])
+                                   "cursor", "foreign", "missing_creator", "ambiguous_attachment",
+                                   "foreign_attachment_creator", "missing_attachment_creator"])
 def test_bad_inventory_refuses_without_replacing_the_stage(tmp_path, monkeypatch, fault):
     fake = RecoveryLinear()
     _inject(monkeypatch, fake)
@@ -226,6 +269,16 @@ def test_bad_inventory_refuses_without_replacing_the_stage(tmp_path, monkeypatch
     elif fault == "ambiguous_attachment":
         attachments = next(iter(fake.issues.values()))["attachments"]
         attachments["duplicate"] = next(iter(attachments.values())).copy()
+    elif fault in {"foreign_attachment_creator", "missing_attachment_creator"}:
+        attachments = next(iter(fake.issues.values()))["attachments"]
+        next(iter(attachments.values()))["creator"] = {"id": PERSON} if fault.startswith("foreign") else None
+        if fault.startswith("foreign"):
+            # Put the scoped attachment on the continuation page, behind an unrelated URL.
+            att = attachments.pop(next(iter(attachments)))
+            url = "https://example.invalid/unrelated"
+            attachments[url] = {"url": url}
+            attachments[att["url"]] = att
+            fake.attachment_page = 1
     else:
         prior = fake._RecoveryIssues
 
@@ -243,4 +296,8 @@ def test_bad_inventory_refuses_without_replacing_the_stage(tmp_path, monkeypatch
         fake._RecoveryIssues = broken
     step = cli("linear-sync", "--rebuild")
     assert step["exit"] == 3 and "completeness=unknown" in step["stderr"], step
+    if fault.endswith("attachment_creator"):
+        assert "missing or mismatched attachment creator" in step["stderr"]
+    if fault == "foreign_attachment_creator":
+        assert "RecoveryAttachments" in fake.http
     assert stage_path.read_bytes() == before

@@ -121,7 +121,9 @@ def _inventory(transport, enrollment):
             continue
         _checked(len(candidates) == 1 and _actor(node, "creator") == app,
                  f"issue {iid}: ambiguous attachment provenance")
-        raw = candidates[0].get("metadata")
+        attachment = candidates[0]
+        _checked(_actor(attachment, "creator") == app, f"issue {iid}: missing or mismatched attachment creator")
+        raw = attachment.get("metadata")
         _checked(isinstance(raw, dict), f"issue {iid}: unreadable attachment metadata")
         tid = raw.get("task_id")
         card = raw.get("card")

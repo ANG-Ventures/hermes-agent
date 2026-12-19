@@ -70,7 +70,7 @@ _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once p
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name }"
           " attachments(first: 50) { nodes { id url metadata } }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
-_ATTACHMENTS = "nodes { id url metadata } pageInfo { hasNextPage endCursor }"
+_ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
                     " after: $after, includeArchived: true, filter: { team: { id: { eq: $team } } }) {"
                     f" nodes {{ id title description team {{ id }} creator {{ id }} attachments(first: 50)"

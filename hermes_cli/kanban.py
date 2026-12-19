@@ -5719,10 +5719,11 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         path, enrollment, settings = target
         if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
             return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
+        kb._assert_live_board_tree_write_allowed(path.parent)
         transport = lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
         result, comments, removals, unscoped = recovery.rebuild(path, enrollment, transport)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
-            stage.StageStateError, sqlite3.Error) as exc:
+            kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
           f"removed_pairs={removals} unscoped_issues={unscoped} "
