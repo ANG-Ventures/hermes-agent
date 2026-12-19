@@ -327,7 +327,7 @@ def _history_board(tmp_path, monkeypatch):
     for i, h in enumerate(hist[70:90]):
         kb.link_tasks(conn, hist[30 + i], h)                       # 20 grandchildren
     for i, h in enumerate(hist[90:113]):
-        kb.link_tasks(conn, hist[90 + (i + 1) % 23], h)            # 23 closed cards in a ring
+        _raw_link(conn, hist[90 + (i + 1) % 23], h, "blocks")      # 23 closed cards in a ring
     _done(conn, *hist)
     conn.close()
     return a, hist
@@ -347,7 +347,7 @@ def test_one_active_card_and_113_incidental_history_cards_send_exactly_one_card(
     assert step["exit"] == 0, step
     lines = step["stdout"].splitlines()
     assert "cards: included=1 excluded=113 (done=113)" in lines, step
-    assert "links: withheld=70 (after-merge=10, blocks=30, derived-from=30)" in lines, step
+    assert "links: withheld=113 (after-merge=10, blocks=73, derived-from=30)" in lines, step
     with contextlib.closing(kb.connect()) as conn:
         rid = lt.linear_id(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                                         (a,)).fetchone()[0])

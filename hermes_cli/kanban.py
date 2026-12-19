@@ -5857,7 +5857,12 @@ def _linear_disposition(conn) -> str:
     from hermes_cli import kanban_linear_out as lo
     included, excluded = lo.disposition(conn)
     per = ", ".join(f"{status}={n}" for status, n in excluded.items())
-    return f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
+    line = f"cards: included={included} excluded={sum(excluded.values())}" + (f" ({per})" if per else "")
+    withheld = lo.withheld_links(conn)   # active first: the links not sent because one end is out of scope
+    if withheld:
+        line += (f"\nlinks: withheld={sum(withheld.values())} ("
+                 + ", ".join(f"{kind}={n}" for kind, n in withheld.items()) + ")")
+    return line
 
 
 def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, *, post=None,
