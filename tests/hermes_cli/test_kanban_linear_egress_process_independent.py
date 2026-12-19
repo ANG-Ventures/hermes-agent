@@ -1,83 +1,98 @@
-"""t_6bc68fc2: the Linear egress decision for a text is the same in every process.
+"""t_6bc68fc2 (E1): a secret_pattern refusal does not depend on which process flushes.
 
-An operator shell (a session that op-cached-read served a value to) refused a card body that the sync cron (no
-session) sent a minute later: the check masked values served to the CURRENT session. The check now uses only the
-pattern list and the whole-vault values. Every value here is made up.
+Process A knows a value is a credential (it registered it), process B does not. A refuses the card or comment text
+and writes a row on the board file; B then refuses that same text with the same code and sends nothing, whatever its
+own redactor says. An edit that drops the value lets B send it. A pattern-list secret is refused in both with no row.
+Offline: Linear is W1's recorded fake. Every value here is made up.
 """
+from __future__ import annotations
 
-import json
-import os
-import time
+import contextlib
+import re
+import sys
 
 import pytest
 
-from agent.redact import redact_for_egress
+import agent.redact as redact
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, FAKE_SECRET, _board
+from tests.hermes_cli.test_kanban_linear_transport import FakeLinear
+from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
-SID = "20261218_182100_abcdef"
-SERVED = "Marigoldia"  # made up: a first name used as a label, served to the operator session
-BODY = f"Profile tile label: {SERVED} (the one on the left)."
-PATTERN_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"  # made up, GitHub-token shaped
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 
-
-def _ss():
-    from agent import secret_served
-    return secret_served
+KNOWN = "TestOnlyOpaqueValue"   # made up: a credential only process A has registered, no pattern matches it
+REAL = f'{{approved_ref: "{APPROVED}"}}'
 
 
-@pytest.fixture
-def fleet(tmp_path, monkeypatch):
-    root = tmp_path / "fleet"
-    (root / "state" / "secret-served").mkdir(parents=True)
-    (root / "secrets" / "op-cache").mkdir(parents=True)
-    (root / "profiles" / "worker").mkdir(parents=True)
-    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "worker"))
-    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    monkeypatch.delenv("HERMES_SESSION_KEY", raising=False)
-    monkeypatch.delenv("OP_CACHE_DIR", raising=False)
-    rec = root / "secrets" / "op-cache" / "aaa.json"
-    rec.write_text(json.dumps({"ref": "op://v/i/f", "value": SERVED, "fetched_at": time.time()}))
-    os.chmod(rec, 0o600)
-    lst = root / "state" / "secret-served" / f"{SID}.jsonl"
-    lst.write_text(json.dumps({"cache_file": "aaa.json", "class": "recovery", "ts": int(time.time())}) + "\n")
-    os.chmod(lst, 0o600)
-    _ss().clear_served_values()
-    yield root
-    _ss().clear_served_values()
+def _process(monkeypatch, *, knows: bool) -> None:
+    """A fresh process: Viewer/Team memo empty; ``knows``: the credential is registered in it."""
+    monkeypatch.setattr(lt, "_MEMO", {})
+    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    if knows:
+        redact.register_credential_redaction_value("mcp:demo.token", KNOWN)
+    assert (redact.redact_for_egress(f"x {KNOWN} y") != f"x {KNOWN} y") is knows
 
 
-def _decide(field, text):
-    try:
-        lt._project(field, text, real_text=True)
-        return ""
-    except lt.TransportRefused as refused:
-        return refused.code
+def _rows() -> list:
+    with contextlib.closing(kb.connect()) as conn:
+        return [tuple(r) for r in conn.execute("SELECT kind, field FROM kanban_linear_out_secret ORDER BY kind, field")]
 
 
-def _in_operator_session(monkeypatch):
-    monkeypatch.setenv("HERMES_SESSION_ID", SID)
-    _ss().clear_served_values()
+def test_a_refusal_by_the_process_that_knows_the_value_holds_in_one_that_does_not(
+        tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch, real_text=REAL)
+    card = kb.create_task(conn, title="Tile labels", body=f"Label for the left tile: {KNOWN}.")
+    other = kb.create_task(conn, title="Clean card", body="Nothing to hide here.")
+    kb.add_comment(conn, other, "lane-a", f"the token is {KNOWN}")
+    conn.close()
+
+    _process(monkeypatch, knows=True)                                    # A: refuses, writes the rows
+    step = cli("linear-sync")
+    assert step["exit"] == 3, step
+    want_card = f"pending {card}: card {card}: egress:{lt.SECRET_PATTERN}:body"
+    want_comment = rf"pending {other}: comment \d+: egress:{lt.SECRET_PATTERN}:comment"
+    assert want_card in step["stdout"] and re.search(want_comment, step["stdout"]), step
+    assert _rows() == [("card", "body"), ("comment", "comment")]
+    assert KNOWN not in fake.sent_text()
+
+    _process(monkeypatch, knows=False)                                   # B: its redactor passes the text
+    n = len(fake.requests)
+    step = cli("linear-sync")
+    assert step["exit"] == 3, step
+    assert want_card in step["stdout"] and re.search(want_comment, step["stdout"]), step   # same code
+    assert KNOWN not in fake.sent_text()
+    assert not any(op in ("IssueCreate", "IssueUpdate", "CommentCreate") for op, _ in fake.requests[n:])
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+
+    with contextlib.closing(kb.connect()) as conn:                       # the text is edited to drop the value
+        kb.edit_task(conn, card, body="Label for the left tile: Margot.")
+    step = cli("linear-sync")                                            # still B
+    assert want_card not in step["stdout"], step
+    assert any(i["description"] == "Label for the left tile: Margot." for i in fake.issues.values())
+    assert _rows() == [("comment", "comment")]                       # the card's row went with its text
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
-def _in_cron(monkeypatch):
-    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    _ss().clear_served_values()
-
-
-def test_served_word_decides_the_same_with_and_without_the_session(fleet, monkeypatch):
-    _in_operator_session(monkeypatch)
-    assert SERVED not in redact_for_egress(BODY)  # the session really holds the value: the old check refused
-    operator = {f: _decide(f, BODY) for f in ("title", "body", "comment")}
-    _in_cron(monkeypatch)
-    assert redact_for_egress(BODY) == BODY
-    cron = {f: _decide(f, BODY) for f in ("title", "body", "comment")}
-    assert operator == cron == {"title": "", "body": "", "comment": ""}
-
-
-def test_pattern_secret_is_refused_in_both(fleet, monkeypatch):
-    text = f"{BODY} token {PATTERN_SECRET}"
-    _in_operator_session(monkeypatch)
-    operator = _decide("body", text)
-    _in_cron(monkeypatch)
-    cron = _decide("body", text)
-    assert operator == cron == f"egress:{lt.SECRET_PATTERN}:body"
+def test_a_pattern_list_secret_is_refused_in_both_with_no_row_needed(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch, real_text=REAL)
+    card = kb.create_task(conn, title="Build box deploy", body=f"Deploy with token {FAKE_SECRET}.")
+    conn.close()
+    want = f"pending {card}: card {card}: egress:{lt.SECRET_PATTERN}:body"
+    for knows in (False, True):
+        _process(monkeypatch, knows=knows)
+        with contextlib.closing(kb.connect()) as conn:                   # no remembered refusal: decided afresh
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_secret'").fetchone():
+                conn.execute("DELETE FROM kanban_linear_out_secret")
+                conn.commit()
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and want in step["stdout"], (knows, step)
+    assert FAKE_SECRET not in fake.sent_text() and "ghp_" not in fake.sent_text()
