@@ -1,0 +1,380 @@
+"""Linear enrollment, active first (t_e5c02eab): the nonterminal cards and, recursively, their REQUIRED parents.
+
+A fresh enrollment seeds every nonterminal card, then walks child -> parent over ``blocks`` and ``after-merge`` only
+(cycle-safe). A closed descendant does not admit history, nor does a ``derived-from`` link alone. A link with one end
+out of scope is withheld: never sent, never acknowledged, counted on the ``links: withheld=`` line, and sent once both
+ends are in (a reopen, a new prerequisite). Inclusion only ever grows; an enrolled cohort is never trimmed.
+
+Offline: the real ``linear-sync`` verb against W1's recorded GraphQL fake (``FakeLinear``); boards in ``tmp_path``;
+synthetic text only. Every check reads the requests the fake recorded, not local counts alone.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.test_kanban_linear_real_board import MUTATING, _board, _counts, _ops
+from tests.hermes_cli.test_kanban_linear_transport import NS, ORG, TEAM, FakeLinear
+from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+
+def _done(conn, *cards: str) -> None:
+    with kb.write_txn(conn):
+        conn.executemany("UPDATE tasks SET status = 'done' WHERE id = ?", [(c,) for c in cards])
+
+
+def _raw_link(conn, parent: str, child: str, kind: str) -> None:
+    """A link written as a row (the verb refuses cycles); the capture triggers record it like any other."""
+    with kb.write_txn(conn):
+        conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)", (parent, child, kind))
+
+
+def _sent_cards(fake) -> set:
+    """The task ids of every issue record the fake holds (one per card ever sent)."""
+    return {a["metadata"]["task_id"] for i in fake.issues.values() for a in i["attachments"].values()}
+
+
+def _sent_links(fake) -> dict:
+    """``{link key: payload}`` over every issue record the fake holds."""
+    out: dict = {}
+    for i in fake.issues.values():
+        for a in i["attachments"].values():
+            out.update(a["metadata"].get("links") or {})
+    return out
+
+
+def _named(fake, n: int, *ids: str) -> list:
+    """The ids of ``ids`` that appear anywhere in the requests from ``n`` on (ids, text, link keys)."""
+    text = json.dumps(fake.requests[n:])
+    return [c for c in ids if c in text]
+
+
+def _sync(*argv: str) -> dict:
+    step = cli("linear-sync", *argv)
+    return step
+
+
+# --- seeding and the required-parent walk ------------------------------------------------------------------------------
+
+def test_a_closed_required_parent_is_included_and_its_link_is_sent(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    child = kb.create_task(conn, title="alpha card", body="")
+    parent = kb.create_task(conn, title="bravo card", body="")
+    kb.link_tasks(conn, parent, child)
+    _done(conn, parent)
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=2 excluded=0" in step["stdout"].splitlines(), step
+    assert _sent_cards(fake) == {child, parent}
+    assert set(_sent_links(fake)) == {f"{parent}>{child}"}
+    assert _sent_links(fake)[f"{parent}>{child}"]["state"]["kind"] == "blocks"
+
+
+def test_a_closed_descendant_is_not_admitted_and_its_link_is_withheld(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    parent = kb.create_task(conn, title="alpha card", body="")
+    child = kb.create_task(conn, title="oscar record", body="")
+    kb.link_tasks(conn, parent, child)
+    _done(conn, child)
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 0, step
+    lines = step["stdout"].splitlines()
+    assert "cards: included=1 excluded=1 (done=1)" in lines, step
+    assert "links: withheld=1 (blocks=1)" in lines, step
+    assert _sent_cards(fake) == {parent} and _sent_links(fake) == {}
+    assert _named(fake, 0, child) == [] and "oscar" not in fake.sent_text()
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, parent) == lo.CONFIRMED        # the withheld link does not hold the card pending
+        assert lo.Gate(lo._Unavailable("offline")).claim_refusal(conn, parent) is None   # the gate: same policy
+        # never acknowledged: it goes the moment both ends are in
+        assert conn.execute("SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'link'").fetchone() is None
+
+
+def test_derived_from_alone_admits_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    child = kb.create_task(conn, title="alpha card", body="")
+    origin = kb.create_task(conn, title="oscar record", body="")
+    kb.link_tasks(conn, origin, child, kind="derived-from")
+    _done(conn, origin)
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=1 excluded=1 (done=1)" in step["stdout"].splitlines(), step
+    assert "links: withheld=1 (derived-from=1)" in step["stdout"].splitlines(), step
+    assert _sent_cards(fake) == {child} and _sent_links(fake) == {}
+    assert _named(fake, 0, origin) == []                          # not even as a link key in the child's record
+
+
+def test_a_multi_hop_chain_of_required_parents_is_followed(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    a = kb.create_task(conn, title="alpha card", body="")
+    b, c, d = (kb.create_task(conn, title=f"{w} card", body="") for w in ("bravo", "charlie", "delta"))
+    e = kb.create_task(conn, title="oscar record", body="")
+    kb.link_tasks(conn, b, a)                                     # a <- b (blocks)
+    kb.link_tasks(conn, c, b, kind="after-merge")                 # b <- c (after-merge)
+    kb.link_tasks(conn, d, c)                                     # c <- d (blocks)
+    kb.link_tasks(conn, e, d, kind="derived-from")                # d <- e (provenance only)
+    _done(conn, b, c, d, e)
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=4 excluded=1 (done=1)" in step["stdout"].splitlines(), step
+    assert _sent_cards(fake) == {a, b, c, d}
+    assert set(_sent_links(fake)) == {f"{b}>{a}", f"{c}>{b}", f"{d}>{c}"}
+    assert _named(fake, 0, e) == []
+
+
+def test_a_cycle_of_required_parents_terminates_and_an_unreached_cycle_stays_out(tmp_path, monkeypatch,
+                                                                                 all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    a = kb.create_task(conn, title="alpha card", body="")
+    x, y = (kb.create_task(conn, title=f"{w} card", body="") for w in ("bravo", "charlie"))
+    p, q = (kb.create_task(conn, title=f"oscar record {w}", body="") for w in ("papa", "quebec"))
+    kb.link_tasks(conn, x, a)
+    _raw_link(conn, x, y, "blocks")
+    _raw_link(conn, y, x, "blocks")                               # x <-> y
+    _raw_link(conn, p, q, "blocks")
+    _raw_link(conn, q, p, "after-merge")                          # p <-> q, joined to nothing active
+    _done(conn, x, y, p, q)
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=3 excluded=2 (done=2)" in step["stdout"].splitlines(), step
+    assert _sent_cards(fake) == {a, x, y}
+    assert set(_sent_links(fake)) == {f"{x}>{a}", f"{x}>{y}", f"{y}>{x}"}
+    assert _named(fake, 0, p, q) == []
+
+
+# --- growth after enrollment: monotonic, nothing already sent touched ---------------------------------------------------
+
+def _rids(conn) -> dict:
+    return {(k, key): rid for k, key, rid in conn.execute("SELECT kind, key, remote_id FROM kanban_linear_out_sent")}
+
+
+def test_a_revised_prerequisite_admits_the_new_parent_and_leaves_sent_records_alone(tmp_path, monkeypatch,
+                                                                                    all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    a = kb.create_task(conn, title="alpha card", body="")
+    old = kb.create_task(conn, title="bravo card", body="")
+    later = kb.create_task(conn, title="charlie card", body="")
+    kb.link_tasks(conn, old, a)
+    _done(conn, old, later)
+    conn.close()
+    assert _sync()["exit"] == 0
+    assert _sent_cards(fake) == {a, old}
+    with contextlib.closing(kb.connect()) as conn:
+        before = _rids(conn)
+        kb.link_tasks(conn, later, a)                              # a new prerequisite, already closed
+    n = len(fake.requests)
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=3 excluded=0" in step["stdout"].splitlines(), step
+    creates = [v["input"]["title"] for op, v in fake.requests[n:] if op == "IssueCreate"]
+    assert creates == ["charlie card"]                             # only the new parent; nothing re-created
+    assert set(_sent_links(fake)) == {f"{old}>{a}", f"{later}>{a}"}
+    with contextlib.closing(kb.connect()) as conn:
+        after = _rids(conn)
+    assert {k: v for k, v in after.items() if k in before} == before   # the identity map is untouched
+
+
+def test_a_reopened_descendant_is_admitted_and_its_withheld_link_goes(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    parent = kb.create_task(conn, title="alpha card", body="")
+    child = kb.create_task(conn, title="bravo card", body="")
+    kb.link_tasks(conn, parent, child)
+    _done(conn, child)
+    conn.close()
+    assert _sync()["exit"] == 0
+    assert _sent_cards(fake) == {parent} and _sent_links(fake) == {}
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (child,))
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=2 excluded=0" in step["stdout"].splitlines(), step
+    assert "links: withheld" not in step["stdout"], step
+    assert _sent_cards(fake) == {parent, child}
+    assert set(_sent_links(fake)) == {f"{parent}>{child}"}         # no silent loss of the link withheld before
+    with contextlib.closing(kb.connect()) as conn:
+        _done(conn, child)                                         # closed again: it stays in (never trimmed)
+    step = _sync()
+    assert step["exit"] == 0 and "cards: included=2 excluded=0" in step["stdout"].splitlines(), step
+
+
+def test_an_already_sent_endpoint_left_out_by_a_re_enrolment_is_never_named(tmp_path, monkeypatch,
+                                                                            all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    old = kb.create_task(conn, title="bravo card", body="")
+    conn.close()
+    assert _sync()["exit"] == 0
+    (iid,) = fake.issues
+    with contextlib.closing(kb.connect()) as conn:
+        _done(conn, old)
+    assert _sync()["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        a = kb.create_task(conn, title="alpha card", body="")
+        kb.link_tasks(conn, old, a, kind="derived-from")           # sent once, out now: provenance only
+    n = len(fake.requests)
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "links: withheld=1 (derived-from=1)" in step["stdout"].splitlines(), step
+    assert _named(fake, n, old) == [] and _sent_links(fake) == {}
+    assert not [v for op, v in fake.requests[n:] if op in MUTATING and iid in json.dumps(v)]
+    with contextlib.closing(kb.connect()) as conn:
+        assert not lo.included(conn, old) and lo.card_state(conn, a) == lo.CONFIRMED
+
+
+def test_an_enrolled_cohort_is_never_trimmed(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A board enrolled under the old all-edge closure holds a closed descendant as included (not in the excluded
+    table). The new rule only ever removes rows from that table: the card and its link keep going."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    parent = kb.create_task(conn, title="alpha card", body="")
+    child = kb.create_task(conn, title="bravo card", body="")
+    kb.link_tasks(conn, parent, child)
+    _done(conn, child)
+    conn.close()
+    assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):   # the old closure's disposition
+        conn.execute("DELETE FROM kanban_linear_out_excluded WHERE card = ?", (child,))
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert "cards: included=2 excluded=0" in step["stdout"].splitlines(), step
+    assert _sent_cards(fake) == {parent, child} and set(_sent_links(fake)) == {f"{parent}>{child}"}
+
+
+# --- refusals and the one policy ----------------------------------------------------------------------------------------
+
+def test_a_missing_required_parent_refuses_visibly_and_names_nothing(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    a = kb.create_task(conn, title="alpha card", body="")
+    ghost = "t_0ddba11e"
+    _raw_link(conn, ghost, a, "blocks")
+    conn.close()
+    step = _sync()
+    assert step["exit"] == 3, step
+    assert f"pending {a}: link {ghost}>{a}: {lo.LINK_PARENT_MISSING}" in step["stdout"].splitlines(), step
+    assert _named(fake, 0, ghost) == [] and _sent_links(fake) == {}
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, a) == lo.PENDING
+        assert lo.Gate(lo._Unavailable("offline")).claim_refusal(conn, a) == lo.REFUSE_PENDING   # the gate holds it
+
+
+def test_the_transport_never_sends_a_link_with_an_excluded_parent(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A retry or any caller that reaches the transport directly: the link is refused before a request."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    conn = _board(tmp_path, monkeypatch)
+    child = kb.create_task(conn, title="alpha card", body="")
+    origin = kb.create_task(conn, title="oscar record", body="")
+    kb.link_tasks(conn, origin, child, kind="derived-from")
+    _done(conn, origin)
+    conn.close()
+    assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        tr = lt.LinearTransport(conn, TEAM, NS, lambda: "token-synthetic", ORG, post=fake.post, sleep=lambda s: None)
+        key = f"{origin}>{child}"
+        rev = lo.Revision("link", key, 1, lo._remote_id(conn, lo.cap.enrollment(conn).enrollment_id, "link", key),
+                          lo._payload("link", key, lo.cap._state(conn, "link", key)))
+        n = len(fake.requests)
+        with pytest.raises(lt.TransportRefused) as exc:
+            tr.send(rev)
+        assert exc.value.code == lo.LINK_WITHHELD
+        assert fake.requests[n:] == []
+
+
+def _history_board(tmp_path, monkeypatch):
+    """1 active card and 113 closed ones joined to it every way that must NOT admit history: derived-from parents,
+    closed descendants (blocks and after-merge) and their descendants, plus a closed cluster linked among itself."""
+    conn = _board(tmp_path, monkeypatch)
+    a = kb.create_task(conn, title="alpha card", body="")
+    hist = [kb.create_task(conn, title="oscar record", body="") for _ in range(113)]
+    for h in hist[:30]:
+        kb.link_tasks(conn, h, a, kind="derived-from")             # 30 provenance parents
+    for h in hist[30:60]:
+        kb.link_tasks(conn, a, h)                                  # 30 closed blocks children
+    for h in hist[60:70]:
+        kb.link_tasks(conn, a, h, kind="after-merge")              # 10 closed after-merge children
+    for i, h in enumerate(hist[70:90]):
+        kb.link_tasks(conn, hist[30 + i], h)                       # 20 grandchildren
+    for i, h in enumerate(hist[90:113]):
+        kb.link_tasks(conn, hist[90 + (i + 1) % 23], h)            # 23 closed cards in a ring
+    _done(conn, *hist)
+    conn.close()
+    return a, hist
+
+
+def test_one_active_card_and_113_incidental_history_cards_send_exactly_one_card(tmp_path, monkeypatch,
+                                                                                all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    a, hist = _history_board(tmp_path, monkeypatch)
+    dry = _sync("--dry-run")
+    assert dry["exit"] == 0, dry
+    assert _counts(dry["stdout"]) == {"cards": 1, "comments": 0, "links": 0}, dry
+    assert not set(_ops(fake)) & set(MUTATING)
+    n = len(fake.requests)
+    step = _sync()
+    assert step["exit"] == 0, step
+    lines = step["stdout"].splitlines()
+    assert "cards: included=1 excluded=113 (done=113)" in lines, step
+    assert "links: withheld=70 (after-merge=10, blocks=30, derived-from=30)" in lines, step
+    with contextlib.closing(kb.connect()) as conn:
+        rid = lt.linear_id(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
+                                        (a,)).fetchone()[0])
+        state = kb.get_task(conn, a).status
+    mutations = [(op, v) for op, v in fake.requests[n:] if op in MUTATING]
+    assert mutations == [
+        ("IssueCreate", {"input": {"id": rid, "teamId": TEAM, "title": "alpha card", "description": "",
+                                   "priority": mutations[0][1]["input"]["priority"], "stateId": f"state-{state}"}}),
+        ("AttachmentCreate", {"input": {"issueId": rid, "url": f"{lt.URL_ROOT}{NS}/{a}", "title": "kanban card",
+                                        "metadata": mutations[1][1]["input"]["metadata"]}}),
+    ], mutations
+    meta = mutations[1][1]["input"]["metadata"]
+    assert meta["task_id"] == a and meta["links"] == {} and meta["comments"] == {}
+    assert _named(fake, 0, *hist) == [] and "oscar" not in fake.sent_text()
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, a) == lo.CONFIRMED
+
+
+def test_the_enrol_size_cap_counts_only_the_active_first_closure(tmp_path, monkeypatch, all_assignees_spawnable):
+    _a, _hist = _history_board(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn:
+        from hermes_cli import kanban_mirror_egress as eg
+        monkeypatch.setattr(eg, "MAX_CARDS", 1)
+        assert lo._size_refusal(conn) is None                      # 1 card, not 114
+        monkeypatch.setattr(eg, "MAX_CARDS", 0)
+        assert "1 active card(s)" in lo._size_refusal(conn)
+
+
+def test_the_required_kinds_are_the_kernels_gating_kinds():
+    assert lo.REQUIRED_LINK_KINDS == tuple(kb.GATING_LINK_KINDS)
