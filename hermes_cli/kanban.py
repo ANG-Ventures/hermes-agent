@@ -377,11 +377,32 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
     # with the next command. The resolved slug is the context board for the whole verb, so library
     # callers see the board the connection is on.
     try:
-        resolved = kbsel.resolve(args)
-    except kbsel.BoardRequired as exc:
+        if action == "show" and kb.linear_backend_configured():
+            from hermes_cli import kanban_linear_recovery as recovery
+
+            resolved, staged_only = recovery.resolve_show(getattr(args, "board", None), args.task_id)
+            if staged_only:
+                rc = _show_recovered(args, resolved)
+                return rc if rc is not None else _err(f"no such task: {args.task_id}")
+        else:
+            resolved = kbsel.resolve(args)
+    except (kbsel.BoardRequired, kb.KanbanCardNotFound) as exc:
         return _err(str(exc), 2)
     except kbsel.BoardNotFound as exc:
-        return _err(str(exc))
+        # A config-only recovery has no board marker or execution DB yet. Permit only the two
+        # recovery verbs, with an explicit named enrollment and no DB pin to bypass.
+        if ((action == "show" or (action == "linear-sync" and getattr(args, "rebuild", False)))
+                and not kb.raw_db_pin() and str(getattr(args, "board", "")).strip().lower() != kb.PINNED_SLUG):
+            from hermes_cli import kanban_backend_setting as kbs
+
+            resolved = kbsel.resolve_selector(args.board)
+            if not resolved or kbs.linear_enrollment(resolved) is None:
+                return _err(str(exc))
+            if action == "show":
+                rc = _show_recovered(args, resolved)
+                return rc if rc is not None else _err(str(exc))
+        else:
+            return _err(str(exc))
     except (ValueError, kb.KanbanPinDivergenceError) as exc:
         msg = str(exc)
         return _err(msg if msg.startswith("kanban") else f"kanban: {msg}", 2)
@@ -411,6 +432,13 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_branch_base import run as _base_check
 
             return _base_check(args)
+        # Recovery owns only a sidecar. Do not auto-init the execution database or flush any pending writes.
+        if action == "linear-sync" and getattr(args, "rebuild", False):
+            return _cmd_linear_sync(args, recovery_board=resolved)
+        if action == "show" and not kb.kanban_db_path(resolved).exists():
+            recovered = _show_recovered(args, resolved)
+            if recovered is not None:
+                return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
         try:   # linear-sync --dry-run opens its board read-only itself: no init or migration here
@@ -1639,6 +1667,20 @@ def _cmd_locate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[int]:
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_show as kls
+
+    try:
+        reader = recovery.show_reader(board)
+    except ValueError as exc:
+        return _err(f"kanban show: {exc}", 2)
+    if reader is None:
+        return None
+    # The caller already resolved the board. The stage reader must still refuse run-state flags.
+    staged = argparse.Namespace(**{**vars(args), "board": None, "verb_board": None})
+    return kls.cli_show(staged, reader)
+
+
 def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if stage_reader is not None:  # offline Linear stage (t_97c5d175): returns before any board open
         from hermes_cli import kanban_linear_show as kls
@@ -1652,6 +1694,9 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     with kbc.connect_closing() as conn:
         task = kb.SqliteRecordStore(conn).get_task(args.task_id)
         if not task:
+            recovered = _show_recovered(args, kb.get_current_board())
+            if recovered is not None:
+                return recovered
             return _err(f"no such task: {args.task_id}")
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
@@ -5660,15 +5705,42 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
     return cmd_obligation(args)
 
 
-def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None) -> int:
-    """One inbound poll (``--rebuild``: from cursor zero), then a flush of every :func:`kanban_linear_out.sendable`
-    card; the poll and each flush hold the board sync lock. An enrolled file syncs as its STORED board, with that
-    board's settings (the gate's own check); the selected slug's entry is used only to enrol a file the first time.
-    Exit 0 = nothing pending, 3 = a card is pending or in conflict (or the poll failed). ``post`` / ``token_source``:
-    the tests' recorded GraphQL fake and token (no network)."""
+def _linear_recover(board: str, *, post=None, token_source=None) -> int:
+    import sqlite3
+
+    from agent.delegation_context import kanban_path_is_fenced
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_stage as stage
+    from hermes_cli import kanban_linear_transport as lt, linear_client as lc
+
+    try:
+        target = recovery.location(board)
+        if target is None:
+            return _err("kanban: recovery refused: this board is not configured for Linear", 2)
+        path, enrollment, settings = target
+        if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
+            return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
+        kb._assert_live_board_tree_write_allowed(path.parent)
+        transport = lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
+        result, comments, removals, unscoped = recovery.rebuild(path, enrollment, transport)
+    except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
+            kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
+        return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
+    print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          "completeness=unknown; visible records only, not dispatchable")
+    return 0
+
+
+def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
+    """One inbound poll, then flush sendable cards. Explicit --rebuild instead stages a read-only
+    remote inventory, never opens an execution database and never sends to Linear."""
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)
+    if getattr(args, "rebuild", False):
+        if getattr(args, "dry_run", False):
+            return _err("kanban: --rebuild and --dry-run are separate operations", 2)
+        return _linear_recover(recovery_board or kb.get_current_board(), post=post, token_source=token_source)
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run and not kb.kanban_db_path().exists():   # a dry run never creates the board it would read
@@ -5738,7 +5810,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]))
     held = 0
     try:
-        rep = li.rebuild(conn, inbound, tr) if args.rebuild else li.poll(conn, inbound, tr)
+        rep = li.poll(conn, inbound, tr)
         print(f"poll: pages={rep.pages} applied={len(rep.applied)} intake={len(rep.intake)} "
               f"comments={len(rep.comments)} rejected={len(rep.rejected)} out_of_scope={len(rep.out_of_scope)}")
     except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError, li.LinearInError) as exc:

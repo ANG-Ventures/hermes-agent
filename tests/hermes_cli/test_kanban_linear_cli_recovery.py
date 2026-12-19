@@ -1,0 +1,303 @@
+"""Runtime recovery through the actual kanban parser and the recorded GraphQL transport."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import uuid
+
+import pytest
+
+from hermes_cli import kanban as kc, kanban_db as kb
+from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_transport as lt
+from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, ME, NS, PERSON, _cli_board
+from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
+from tools import kanban_tools
+
+
+class RecoveryLinear(FakeLinear):
+    attachment_page = 50
+
+    def post(self, url, body, headers, timeout):
+        request = json.loads(body)
+        if request["operationName"] in {"RecoveryIssues", "RecoveryAttachments"}:
+            assert "nodes { id url metadata creator { id } }" in request["query"]
+        if request["operationName"] == "RecoveryIssues":
+            assert "includeArchived: true" in request["query"]
+        return super().post(url, body, headers, timeout)
+
+    def _node(self, issue):
+        node = super()._node(issue)
+        if issue["creator"] is None:
+            node["creator"] = None
+        return node
+
+    def _AttachmentCreate(self, variables):
+        result = super()._AttachmentCreate(variables)
+        inp = variables["input"]
+        self.issues[inp["issueId"]]["attachments"][inp["url"]]["creator"] = {"id": ME}
+        return result
+
+    def _RecoveryIssues(self, variables):
+        result, err = self._Issues({**variables, "since": ""})
+        for node in result["issues"]["nodes"]:
+            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
+        return result, err
+
+    def _RecoveryAttachments(self, variables):
+        issue = self.issues[variables["id"]]
+        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
+            list(issue["attachments"].values()), int(variables["after"]))}}, None
+
+    def _attachment_page(self, nodes, start):
+        end = start + self.attachment_page
+        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
+
+
+def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    source = _cli_board(tmp_path, monkeypatch)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+    title, body = "alpha card", "synthetic fixture note  \r\nalpha card"
+    parent = kb.create_task(source, title="parent card")
+    card = kb.create_task(source, title=title, body=body)
+    removed = kb.create_task(source, title="removed parent")
+    kb.link_tasks(source, parent, card, kind="derived-from")
+    kb.link_tasks(source, removed, card, kind="blocks")
+    a = kb.add_comment(source, card, "synthetic", "alpha comment")
+    b = kb.add_comment(source, card, "synthetic", "alpha comment")
+    source.close()
+    sent = cli("linear-sync")
+    assert sent["exit"] == 0, sent
+    with contextlib.closing(kb.connect()) as source:
+        assert kb.unlink_tasks(source, removed, card)
+    sent = cli("linear-sync")
+    assert sent["exit"] == 0, sent
+
+    with contextlib.closing(kb.connect()) as source:
+        claimed = kb.claim_task(source, card, claimer="original")
+        assert claimed is not None
+    assert cli("linear-sync")["exit"] == 0
+    original_db = kb.kanban_db_path()
+    original_bytes = original_db.read_bytes()
+    original_rebuild = cli("linear-sync", "--rebuild")
+    assert original_rebuild["exit"] == 0, original_rebuild
+    assert original_db.read_bytes() == original_bytes
+    with contextlib.closing(kb.connect()) as source:
+        assert kb.heartbeat_claim(source, card, claimer="original")
+        assert kb.claim_task(source, card, claimer="duplicate") is None
+        assert kb.latest_run(source, card).id == claimed.current_run_id
+    source_after_heartbeat = original_db.read_bytes()
+
+    config = (kb.kanban_home() / "config.yaml").read_bytes()
+    fresh = tmp_path / "recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(config)
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    fake.comment_page = 1
+    n = len(fake.http)
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0, step
+    assert set(fake.http[n:]) == {"RecoveryIssues", "Comments"}
+    show = cli("show", card, "--json")
+    assert show["exit"] == 0, (step, show)
+    got = json.loads(show["stdout"])
+    assert got["task"] == {"id": card, "title": title, "body": body, "status": "blocked", "assignee": None}
+    assert got["parent_links"] == [{"id": parent, "kind": "derived-from"}]
+    assert [(c["id"], c["body"]) for c in got["comments"]] == [(a, "alpha comment"), (b, "alpha comment")]
+    assert json.loads(kanban_tools._handle_show({"board": "default", "task_id": card})) == got
+    assert "completeness=unknown" in step["stdout"]
+    assert not kb.kanban_db_path().exists()
+    assert got["recovery"]["removed_parents"] == [removed]
+    assert got["recovery"]["removed_link_kind"] == "unavailable"
+    assert {c["remote_id"] for c in got["comments"]} == set(fake.comments)
+    again = cli("linear-sync", "--rebuild")
+    assert again == step
+    assert json.loads(cli("show", card, "--json")["stdout"]) == got
+    assert cli("claim", card)["exit"] == 1
+    assert json.loads(cli("list", "--json")["stdout"]) == []  # execution queue, not staged records
+    assert json.loads(cli("show", card, "--json")["stdout"]) == got  # still readable once an empty DB exists
+    assert original_db.read_bytes() == source_after_heartbeat
+    cfg = fresh / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("default:", "named:").replace("kanban:\n", "kanban:\n  bare_verb: default\n"))
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    assert kc.kanban_command(parser.parse_args(["linear-sync", "--board", "named", "--rebuild"])) == 0
+    assert not kb.board_exists("named")  # still just a stage, not an operational board
+    assert kc.kanban_command(parser.parse_args(["show", card, "--json"])) == 0
+    assert json.loads(kanban_tools._handle_show({"task_id": card})) == got
+    assert json.loads(kanban_tools._handle_show({"board": "named", "task_id": card})) == got
+
+
+def test_config_only_named_show_never_falls_back_to_default(tmp_path, monkeypatch):
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        tid = kb.create_task(source, title="default-only card")
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("default:", "named:"))
+    assert not kb.board_exists("named")
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    assert kc.kanban_command(parser.parse_args(["--board", "named", "show", tid, "--json"])) == 1
+    assert kc.kanban_command(parser.parse_args(["show", tid, "--board", "named", "--json"])) == 1
+    result = json.loads(kanban_tools._handle_show({"board": "named", "task_id": tid}))
+    assert "does not exist" in result["error"]
+
+
+def test_rebuild_refuses_symlink_into_protected_board_before_io(tmp_path, monkeypatch, capsys):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("default:", "named:"))
+    protected_root = tmp_path / "protected"
+    protected_board = protected_root / "kanban" / "boards" / "named"
+    protected_board.mkdir(parents=True)
+    monkeypatch.setattr(kb, "_production_kanban_roots", lambda: [protected_root])
+    monkeypatch.setenv("HERMES_KANBAN_DRILL", "fixture")
+    link = kb.board_dir("named")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(protected_board, target_is_directory=True)
+    parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
+    rc = kc.kanban_command(parser.parse_args(["linear-sync", "--board", "named", "--rebuild"]))
+    assert rc == 3
+    assert "live-system guard" in capsys.readouterr().err
+    assert fake.http == []
+    assert list(protected_board.iterdir()) == []
+
+
+def test_rebuild_refuses_to_replace_an_operational_database(tmp_path, monkeypatch):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        kb.create_task(source, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    path = recovery.location("default")[0]
+    with contextlib.closing(kb.connect(db_path=path)) as other:
+        tid = kb.create_task(other, title="untouched record")
+    before = path.read_bytes()
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "not a recovery cache" in step["stderr"], step
+    assert path.read_bytes() == before
+    with contextlib.closing(kb.connect(db_path=path)) as other:
+        assert kb.get_task(other, tid).title == "untouched record"
+
+
+@pytest.mark.parametrize("unbound", ["archived_same_app", "null_creator", "other_namespace"])
+def test_config_only_rebuild_scopes_shared_team_by_attachment(tmp_path, monkeypatch, unbound):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        tid = kb.create_task(source, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    target = next(iter(fake.issues.values()))
+    unrelated_id = str(uuid.uuid4())
+    unrelated = {**target, "id": unrelated_id, "title": "Other board", "attachments": {}, "history": [],
+                 "archived": unbound == "archived_same_app"}
+    if unbound == "null_creator":
+        unrelated["creator"] = None
+    elif unbound == "other_namespace":
+        url = f"{lt.URL_ROOT}{NS}-other/{tid}"
+        unrelated["attachments"][url] = {"id": str(uuid.uuid4()), "url": url}
+    fake.issues[unrelated_id] = unrelated
+
+    fresh = tmp_path / "shared-recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes((kb.kanban_home() / "config.yaml").read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0, step
+    assert "staged=1" in step["stdout"] and "unscoped_issues=1" in step["stdout"]
+    assert "completeness=unknown" in step["stdout"]
+    result = json.loads(cli("show", tid, "--json")["stdout"])
+    assert result["stage"]["issue_id"] == target["id"]
+    assert result["recovery"]["completeness"] == "unknown"
+    assert not kb.kanban_db_path().exists()
+
+
+@pytest.mark.parametrize("unavailable", ["issue", "attachment"])
+def test_config_only_rebuild_refuses_missing_referenced_record(tmp_path, monkeypatch, unavailable):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        parent = kb.create_task(source, title="parent card")
+        child = kb.create_task(source, title="child card")
+        kb.link_tasks(source, parent, child, kind="derived-from")
+    sent = cli("linear-sync")
+    assert sent["exit"] == 0, sent
+    iid = next(iid for iid, issue in fake.issues.items() if issue["title"] == "parent card")
+    if unavailable == "issue":
+        del fake.issues[iid]
+    else:
+        fake.issues[iid]["attachments"].clear()
+    fresh = tmp_path / "missing-recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes((kb.kanban_home() / "config.yaml").read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "completeness=unknown" in step["stderr"], step
+    assert "missing endpoint" in step["stderr"]
+    assert not recovery.location("default")[0].exists()
+    assert not kb.kanban_db_path().exists()
+
+
+@pytest.mark.parametrize("fault", ["empty", "missing_comment", "missing_attachment", "missing_issue", "duplicate",
+                                   "cursor", "foreign", "missing_creator", "ambiguous_attachment",
+                                   "foreign_attachment_creator", "missing_attachment_creator"])
+def test_bad_inventory_refuses_without_replacing_the_stage(tmp_path, monkeypatch, fault):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        tid = kb.create_task(source, title="alpha card")
+        kb.add_comment(source, tid, "synthetic", "alpha comment")
+    assert cli("linear-sync")["exit"] == 0
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0, step
+    stage_path, _, _ = recovery.location("default")
+    before = stage_path.read_bytes()
+    if fault == "empty":
+        fake.issues.clear()
+    elif fault == "missing_comment":
+        fake.comments.clear()
+    elif fault == "missing_attachment":
+        next(iter(fake.issues.values()))["attachments"].clear()
+    elif fault == "missing_issue":
+        fake.issues.popitem()
+    elif fault == "missing_creator":
+        next(iter(fake.issues.values()))["creator"] = None
+    elif fault == "ambiguous_attachment":
+        attachments = next(iter(fake.issues.values()))["attachments"]
+        attachments["duplicate"] = next(iter(attachments.values())).copy()
+    elif fault in {"foreign_attachment_creator", "missing_attachment_creator"}:
+        attachments = next(iter(fake.issues.values()))["attachments"]
+        next(iter(attachments.values()))["creator"] = {"id": PERSON} if fault.startswith("foreign") else None
+        if fault.startswith("foreign"):
+            # Put the scoped attachment on the continuation page, behind an unrelated URL.
+            att = attachments.pop(next(iter(attachments)))
+            url = "https://example.invalid/unrelated"
+            attachments[url] = {"url": url}
+            attachments[att["url"]] = att
+            fake.attachment_page = 1
+    else:
+        prior = fake._RecoveryIssues
+
+        def broken(variables):
+            result, err = prior(variables)
+            page = result["issues"]
+            if fault == "duplicate":
+                page["nodes"] *= 2
+            elif fault == "cursor":
+                page["pageInfo"] = {"hasNextPage": True, "endCursor": None}
+            else:
+                page["nodes"][0]["team"] = {"id": "foreign"}
+            return result, err
+
+        fake._RecoveryIssues = broken
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "completeness=unknown" in step["stderr"], step
+    if fault.endswith("attachment_creator"):
+        assert "missing or mismatched attachment creator" in step["stderr"]
+    if fault == "foreign_attachment_creator":
+        assert "RecoveryAttachments" in fake.http
+    assert stage_path.read_bytes() == before

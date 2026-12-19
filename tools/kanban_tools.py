@@ -891,18 +891,65 @@ def _bounded_show(out: dict[str, Any], spans: Optional[dict] = None) -> dict[str
     return out
 
 
+def _recovered_show(args: dict, tid: str, *, missing_row=False):
+    from hermes_cli import kanban_board_select as kbsel, kanban_db as kb
+
+    if not kb.linear_backend_configured():
+        return None
+    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_show as kls
+
+    try:
+        slug, staged_only = recovery.resolve_show(args.get("board"), tid)
+    except kbsel.BoardNotFound:
+        slug = kbsel.resolve_selector(args.get("board"))
+        if not slug or kb.raw_db_pin():
+            raise
+        reader = recovery.show_reader(slug)
+        if reader is None:
+            raise
+        return kls.worker_show({**args, "board": None}, tid, reader)
+    if not (missing_row or staged_only) and kb.kanban_db_path(slug).exists():
+        return None
+    reader = recovery.show_reader(slug)
+    if reader is not None:
+        return kls.worker_show({**args, "board": None}, tid, reader)
+    if staged_only:
+        _check(False, f"task {tid} not found in recovery cache")
+    return None
+
+
+def _with_recovery_show(show):
+    @functools.wraps(show)
+    def handle(args, *, stage_reader=None, **kw):
+        tid = _require_task_id(args)
+        if stage_reader is not None:
+            from hermes_cli import kanban_linear_show as kls
+
+            return kls.worker_show(args, tid, stage_reader)
+        recovered = _recovered_show(args, tid)
+        if recovered is not None:
+            return recovered
+        try:
+            return show(args, **kw)
+        except _Reject:
+            recovered = _recovered_show(args, tid, missing_row=True)
+            if recovered is not None:
+                return recovered
+            raise
+
+    return handle
+
+
 @_kanban_handler("kanban_show")
-def _handle_show(args: dict, *, stage_reader=None, **kw) -> str:
+@_with_recovery_show
+def _handle_show(args: dict, **kw) -> str:
     """Task state, bounded: newest review first, then the row, links, the newest comments, events
     and runs (newest first), and the worker context. Full history via ``hermes kanban show``.
     ``stage_reader`` (in-process callers only, never a tool argument) serves the card from a Linear
     stage and returns before any board, archive or run-context access: ``kanban_linear_show``."""
     from hermes_cli.kanban_artifact_pointer import read as _read_pointer
-    tid = _require_task_id(args)
-    if stage_reader is not None:
-        from hermes_cli import kanban_linear_show as kls
 
-        return kls.worker_show(args, tid, stage_reader)
+    tid = _require_task_id(args)
     with _board(args.get("board"), verb="show", card_ids=(tid,)) as (kb, conn):
         store = kb.SqliteRecordStore(conn)
         task = _existing_task(kb, conn, tid)

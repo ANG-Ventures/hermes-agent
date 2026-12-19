@@ -218,9 +218,12 @@ def _worker(world, args, **kw):
 # --- the injection point itself -----------------------------------------------------------------------------------
 
 def test_injection_is_keyword_only_with_none_default():
-    for fn in (kc.kanban_command, kc._cmd_show, inspect.unwrap(kt._handle_show)):
-        param = inspect.signature(fn).parameters["stage_reader"]
+    # The worker injection belongs to the recovery wrapper, not its SQLite handler.
+    worker_recovery = kt._handle_show.__wrapped__
+    for fn in (kc.kanban_command, kc._cmd_show, worker_recovery):
+        param = inspect.signature(fn, follow_wrapped=False).parameters["stage_reader"]
         assert param.kind is inspect.Parameter.KEYWORD_ONLY and param.default is None
+    assert "stage_reader" not in inspect.signature(inspect.unwrap(kt._handle_show)).parameters
 
 
 # --- CLI: ordinary parser, real kanban_command, injected reader ---------------------------------------------------
@@ -369,7 +372,8 @@ def test_worker_board_argument_refused_and_stage_not_selectable_by_args(world):
     assert "not supported for a staged card" in json.loads(out)["error"] and "board" in json.loads(out)["error"]
     assert not [e for e, _ in events if e == "sqlite3.connect"]
     for key in ("stage_reader", "stage", "stage_path"):
-        out, events = _worker(world, {"task_id": LEGACY, key: str(world["stage"])})
+        with recording() as events:
+            out = kt.registry.dispatch("kanban_show", {"task_id": LEGACY, key: str(world["stage"])})
         assert "unknown parameter(s)" in json.loads(out)["error"]
         assert not [e for e, _ in events if e == "sqlite3.connect"]
 

@@ -1,10 +1,8 @@
 """Linear cold recovery: the ONE staged ``show`` projection behind CLI ``show`` and worker ``kanban_show`` (t_97c5d175).
 
-OFFLINE, opt-in by in-process dependency injection only. A trusted caller builds a :class:`StageShowReader`
-(one existing stage file written by :func:`~hermes_cli.kanban_linear_stage.stage_batch` plus its enrollment) and
-passes it as the keyword-only ``stage_reader`` argument of ``hermes_cli.kanban.kanban_command`` /
-``hermes_cli.kanban._cmd_show`` or ``tools.kanban_tools._handle_show``. No CLI flag, tool argument, environment
-variable or config setting can name a stage; with no reader every handler behaves exactly as before.
+Built-in recovery readers resolve a fixed sidecar from the selected Linear board. A trusted in-process caller may
+also pass a :class:`StageShowReader` directly; no CLI flag or tool argument accepts an arbitrary stage path.
+Ordinary shows prefer operational rows; stages never provide execution state.
 
 With a reader the handler returns from here BEFORE it opens an operational board, the archive, notify subscriptions,
 diagnostics, the run context or placement: the only file read is the stage, read-only, by
@@ -38,6 +36,7 @@ class StageShowReader:
 
     path: str
     enrollment: Enrollment
+    recovery: bool = False
 
     def __post_init__(self) -> None:
         path = os.fspath(self.path)
@@ -57,7 +56,7 @@ def staged_view(reader: StageShowReader, task_id: str) -> Dict[str, Any]:
     if not isinstance(reader, StageShowReader):
         raise TypeError("linear stage show: stage_reader must be a StageShowReader")
     try:
-        return read_stage_show(reader.path, reader.enrollment, task_id)
+        return read_stage_show(reader.path, reader.enrollment, task_id, recovery=reader.recovery)
     except StageTaskNotFound as exc:
         raise StagedShowRefused(f"no such task in the stage: {task_id} ({exc}); nothing else was read") from exc
     except (StageReadError, FileNotFoundError) as exc:
@@ -124,6 +123,12 @@ def format_text(view: Dict[str, Any]) -> str:
         parts = body.split("\n")
         lines.append(f"Body ({len(parts)} line{'s' if len(parts) != 1 else ''}, escaped; '|' starts each line):")
         lines.extend(f"  |{_safe(part)}" for part in parts)
+    if "recovery" in view:
+        rec = view["recovery"]
+        lines += ["", "Recovery completeness: unknown", "  Body: " + rec["card_body"],
+                  f"  Comments: {rec['comment_text']} ({rec['unbound_comments']} unbound, not imported)"]
+        lines.extend(f"    {c['id']} ({c['remote_id']}): {_quoted(c['body'])}" for c in view["comments"])
+        lines.append("  Removed parent pairs (kind unavailable): " + (", ".join(rec["removed_parents"]) or "(none)"))
     lines += ["", "Unavailable (not held by a stage; not shown, not inferred):",
               "  " + ", ".join(view["unavailable"])]
     return "\n".join(lines)
