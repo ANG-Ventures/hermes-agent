@@ -55,6 +55,9 @@ def _call(receipt=..., output_tokens=3, provider="claude-duet", model="duet"):
     (_headers(spent="NaN"), _rid(), "spent_invalid"),
     (_headers(spent="-0.5"), _rid(), "spent_negative"),
     (_headers(spent="0.0000"), _rid(), "spent_zero"),
+    (_headers(spent="1e1000000"), _rid(), "spent_out_of_range"),   # Prism dd14040c5ab4: overflowed the sum
+    (_headers(spent="1000.01"), _rid(), "spent_out_of_range"),
+    (_headers(spent="1e-400"), _rid(), "spent_out_of_range"),      # float() is 0.0: would store $0
     (_headers(message="cmsg_other"), _rid(), "identity_mismatch"),   # headers of another body
     (_headers(channel="room-1"), _rid(), "identity_invalid"),
     (_headers(seat=""), _rid(), "identity_invalid"),
@@ -91,7 +94,11 @@ def test_duet_turns_are_priced_from_receipt_dollars_counted_once_and_never_zero(
     assert cost(one, replay)[:2] == (pytest.approx(1.1737), "actual")
     # a replay alone may be counted elsewhere; conflicting amounts for one identity are ambiguous
     assert cost(replay)[:2] == (None, "unknown")
-    assert cost(one, dr.parse(_headers(spent="2.5"), _rid()))[:2] == (pytest.approx(1.1737), "partial")
+    # a disputed identity adds nothing, in either call order (Prism 2b895743f3e9)
+    clash = dr.parse(_headers(spent="2.5"), _rid())
+    assert cost(one, clash)[:2] == cost(clash, one)[:2] == (None, "unknown")
+    assert cost(one, clash, replay)[:2] == (None, "unknown")
+    assert cost(other, one, clash)[:2] == cost(clash, other, one)[:2] == (pytest.approx(1.1127), "partial")
     assert cost(one, dr.parse({}, _rid(MSG2)))[:2] == (pytest.approx(1.1737), "partial")
 
 

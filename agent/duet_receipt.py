@@ -26,6 +26,9 @@ SOURCE = "x-duet-spent-usd"
 SPENT, SEAT, CHANNEL, MESSAGE, REPEAT = (
     "x-duet-spent-usd", "x-duet-seat", "x-duet-channel", "x-duet-message", "x-duet-repeat")
 HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT)
+# One Duet turn spends about $1 of seat credit (shim done rows: $1.11-$1.17). A receipt above this is
+# not a turn's spend, and huge values (1e1000000) overflow the turn sum and SQLite REAL.
+MAX_SPENT_USD = Decimal("1000")
 # duet-box.py CHAN_RE / MSG_RE; the seat is a lane seat name (sub-vps-14, local)
 _CHAN_RE = re.compile(r"chan_[A-Za-z0-9]+")
 _MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+")
@@ -116,6 +119,10 @@ def parse(headers: Any, response_id: Any) -> dict[str, Any]:
         # a seat credit delta of 0 cannot be told apart from a usage read that had not moved yet
         rec["reason"] = "spent_zero"
         return rec
+    if amount > MAX_SPENT_USD or float(amount) == 0.0:
+        # past what one turn can spend, or too small for the turn total and SQLite REAL: never stored
+        rec["reason"] = "spent_out_of_range"
+        return rec
     rec["spent_usd"] = str(amount)
     if rec["repeat"]:
         # the shim's cached answer of a turn it already answered: that turn's spend, not new spend
@@ -136,27 +143,31 @@ def price_receipt_calls(calls: list[dict]) -> tuple[Decimal, int, int]:
     """Sum the dollar receipts of a turn's duet calls -> ``(total, known_calls, unknown_calls)``.
 
     A receipt identity counts once: a second call with the same (seat, channel, message) and the same
-    amount adds nothing; with a different amount the turn is ambiguous (unknown). A replay
-    (``x-duet-repeat``) is counted only as such a duplicate of a receipt seen in this turn; alone it
-    may already be counted elsewhere, so it is unknown. Any refused or absent receipt is unknown."""
+    amount adds nothing. When valid receipts of one identity disagree, that whole identity is unknown
+    and adds nothing, whatever the call order. A replay (``x-duet-repeat``) is counted only as a
+    duplicate of an undisputed receipt seen in this turn; alone it may already be counted elsewhere, so
+    it is unknown. Any refused or absent receipt is unknown."""
     total = Decimal("0")
     known = unknown = 0
-    seen: dict[tuple, Decimal] = {}
-    ok, rest = [], []
+    amounts: dict[tuple, set] = {}
+    counts: dict[tuple, int] = {}
+    rest = []
     for c in calls:
-        (ok if isinstance(c.get("duet_receipt"), dict) and c["duet_receipt"].get("ok") else rest).append(c)
-    for call in ok:
-        r = call["duet_receipt"]
-        key, amount = (r["seat"], r["channel"], r["message"]), Decimal(r["spent_usd"])
-        if key in seen:
-            if seen[key] == amount:
-                known += 1
-            else:
-                unknown += 1
-            continue
-        seen[key] = amount
-        total += amount
-        known += 1
+        r = c.get("duet_receipt")
+        if isinstance(r, dict) and r.get("ok"):
+            key = (r["seat"], r["channel"], r["message"])
+            amounts.setdefault(key, set()).add(Decimal(r["spent_usd"]))
+            counts[key] = counts.get(key, 0) + 1
+        else:
+            rest.append(c)
+    seen: dict[tuple, Decimal] = {}
+    for key, values in amounts.items():
+        if len(values) == 1:
+            seen[key] = next(iter(values))
+            total += seen[key]
+            known += counts[key]
+        else:
+            unknown += counts[key]   # disputed identity: none of its amounts is trusted
     for call in rest:
         r = call.get("duet_receipt")
         if isinstance(r, dict) and r.get("reason") == "repeat" and r.get("spent_usd") is not None:
