@@ -771,8 +771,9 @@ class LinearTransport:
         """A link record must be on its own scoped, app-authored attachment, uniquely visible."""
         if not self._complete_attachments(issue):
             raise TransportRefused("link_attachment_unproven")
-        nodes = [n for n in issue["attachments"]["nodes"] if n.get("url") == self._url(child)]
-        if len(nodes) != 1:
+        prefix = f"{URL_ROOT}{self.namespace}/"
+        nodes = [n for n in issue["attachments"]["nodes"] if n["url"].startswith(prefix)]
+        if len(nodes) != 1 or nodes[0]["url"] != self._url(child):
             raise TransportRefused("link_attachment_unproven")
         node = nodes[0]
         raw = node.get("metadata")
