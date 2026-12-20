@@ -306,6 +306,19 @@ def test_pre_stamp_enrollment_requires_independent_exact_comparison(tmp_path, mo
     refused('inventory does not match checkpoint')
 
 
+@pytest.mark.parametrize('reverse', [False, True])
+def test_unsent_crossing_blocks_bootstrap(tmp_path, monkeypatch, reverse):
+    fake, _, b, x, _ = pilot(tmp_path, monkeypatch)
+    parent, child = (b, x) if reverse else (x, b)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.link_tasks(conn, parent, child, kind='derived-from')
+        assert conn.execute('SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?', (parent, child)).fetchone()
+    before = len(fake.requests)
+    step = cli('linear-sync', '--checkpoint-bootstrap')
+    assert step['exit'] == 3, step
+    assert _mutations(fake, before) == [] and _proofs() == 0
+
+
 def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):
     fake, a, *_ = pilot(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:

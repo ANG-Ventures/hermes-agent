@@ -545,6 +545,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None):
         f"SELECT * FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
     carried_removals = {key: (kind, value) for key, kind, value in conn.execute(
         f"SELECT key, kind, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
+    # Check before filtering: withheld links may never have entered the sent map.
+    _require(all((p in excluded) == (c in excluded) for p, c, _ in source.links),
+             "active link crosses the excluded identity set")
     active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
               if parent in cards and child in cards}
     _require(all(("link", key) in sent for key in active), "active link has no confirmed identity")
