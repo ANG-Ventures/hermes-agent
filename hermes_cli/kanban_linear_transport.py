@@ -90,7 +90,7 @@ NATIVE_OBSERVATION_OP = "IssueNativeObservation"
 NATIVE_RELATIONS_FIRST = 50
 _NATIVE_OBSERVATION = ("query IssueNativeObservation($id: String!) { issue(id: $id) { id archivedAt team { id }"
                        f" state {{ id name }} inverseRelations(first: {NATIVE_RELATIONS_FIRST}) {{ nodes {{ id type"
-                       " issue { id team { id } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
+                       " issue { id team { id } state { type } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
 NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
@@ -417,6 +417,7 @@ class NativeBlock:
     blocker_id: str
     blocker_team_id: str
     blocked_id: str
+    completed: bool = False
 
 
 @dataclass(frozen=True)
@@ -1803,6 +1804,7 @@ class LinearTransport:
             valid = False
         if not valid:
             raise TransportRefused("native_observation:issue_id_invalid")
+        issue_id = issue_id.lower()
         data, err, _ = self._request(NATIVE_OBSERVATION_OP, _NATIVE_OBSERVATION, {"id": issue_id})
 
         def incomplete(reason: str) -> NativeObservation:
@@ -1866,7 +1868,9 @@ class LinearTransport:
             if src_id in parents:
                 return incomplete("relation_ambiguous")
             parents.add(src_id)
-            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id))
+            workflow = src.get("state")
+            completed = isinstance(workflow, dict) and workflow.get("type") == "completed"
+            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, completed))
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------

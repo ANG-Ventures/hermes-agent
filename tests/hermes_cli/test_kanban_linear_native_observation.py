@@ -355,6 +355,33 @@ def test_claim_observes_native_before_execution(tmp_path, monkeypatch, all_assig
         assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == int(case == "clear")
 
 
+@pytest.mark.parametrize("local_done,remote_done", [(True, True), (False, True), (True, False)])
+def test_native_edge_requires_both_completion_signals(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                     fake, local_done, remote_done):
+    from hermes_cli import kanban_db as kb
+    from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
+    from tests.hermes_cli.test_kanban_linear_transport import _rid
+    from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+    _linear_home(tmp_path, monkeypatch, fake)
+    parent, child = [_id(cli("create", t, "--assignee", "lane-a", "--json")) for t in ("alpha card", "bravo card")]
+    with kb.connect_closing() as conn:
+        pid, cid = [_rid(conn, "card", t) for t in (parent, child)]
+    if local_done:
+        fake.native[pid] = _issue(iid=pid)
+        assert cli("claim", parent)["exit"] == 0
+        assert cli("complete", parent, "--summary", "alpha bravo")["exit"] == 0
+    edge = _rel("rel-a", "blocks", pid, cid)
+    edge["issue"]["state"] = {"type": "completed" if remote_done else "started"}
+    fake.native[cid] = _issue([edge], iid=cid)
+    assert (cli("claim", child)["exit"] == 0) == (local_done and remote_done)
+
+
+def test_uppercase_input_uses_canonical_linear_uuid(fake):
+    fake.native[ISSUE] = _issue()
+    assert _tr(fake).observe_native(ISSUE.upper()).complete
+
+
 def test_operation_is_a_query_outside_docs():
     assert not lt.is_mutation(lt._NATIVE_OBSERVATION)
     assert lt.NATIVE_OBSERVATION_OP not in lt.DOCS

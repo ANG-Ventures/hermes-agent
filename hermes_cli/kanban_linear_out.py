@@ -1279,6 +1279,7 @@ class Gate:
     deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
 
     claim_snapshot: Optional[tuple] = None
+    completed_blockers: tuple = ()
     claim_denied: Optional[str] = None
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
@@ -1293,6 +1294,8 @@ class Gate:
         self._enrollment(conn)
         if self.claim_denied:
             return self.claim_denied
+        if self.completed_blockers and not _locally_completed(conn, self.completed_blockers):
+            return "linear_native_blocked"
         if self.claim_snapshot is not None and self.claim_snapshot != _claim_snapshot(conn, task_id):
             return "linear_observation_stale"
         held = conflict_hold(conn, task_id)
@@ -1479,6 +1482,20 @@ def _claim_snapshot(conn, task_id):
     ).fetchone()
 
 
+def _locally_completed(conn, blockers):
+    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction."""
+    for iid in blockers:
+        projected = str(uuid.UUID(iid, version=5))
+        rows = conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='card' AND remote_id IN (?, ?)",
+                            (iid, projected)).fetchall()
+        if len(rows) != 1:
+            return False
+        parent = rows[0][0]
+        if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or unconfirmed(conn, parent):
+            return False
+    return True
+
+
 def _observe_claim(conn, task_id, gate):
     """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
     from hermes_cli.kanban_linear_transport import linear_id
@@ -1492,12 +1509,12 @@ def _observe_claim(conn, task_id, gate):
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown") from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
-    if obs.blocked_by:
+    if any(not block.completed for block in obs.blocked_by):
         raise LinearOutRefused("linear_native_blocked", "linear_native_blocked")
     local = cap._state(conn, "card", task_id)
     if not local or obs.state_name != local["status"].capitalize():
         raise LinearOutRefused("linear_status_request", "linear_status_request")
-    return replace(gate, claim_snapshot=snapshot)
+    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by))
 
 
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:
