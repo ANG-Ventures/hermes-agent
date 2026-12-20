@@ -93,7 +93,7 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
             if kind == "card":
                 cards = {key}
             elif kind == "link":
-                if link_scope(conn, key, excluded=excluded) == LINK_WITHHELD:
+                if link_scope(conn, key, excluded=excluded, allow_removed=True) == LINK_WITHHELD:
                     if not (check_sent and conn.execute(
                             "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)
                     ).fetchone()):

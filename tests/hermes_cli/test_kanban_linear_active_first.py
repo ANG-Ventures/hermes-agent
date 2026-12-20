@@ -475,6 +475,54 @@ def test_unenrol_requires_acknowledgement_of_withheld_sent_removal(tmp_path, mon
     assert cli("linear-unenrol")["exit"] == 0
 
 
+@pytest.mark.parametrize("purged_while_enrolled", [False, True])
+def test_purged_parent_live_link_is_retired_without_holding_survivor(tmp_path, monkeypatch,
+                                                                    all_assignees_spawnable, purged_while_enrolled):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
+        child = kb.create_task(conn, title="alpha card", body="")
+        parent = kb.create_task(conn, title="bravo card", body="")
+        kb.link_tasks(conn, parent, child, kind="derived-from")
+    key = f"{parent}>{child}"
+    assert _sync()["exit"] == 0 and "state" in _sent_links(fake)[key]
+    if purged_while_enrolled:
+        # The public purge forbids hard deletion while enrolled; capture also covers direct SQLite writers.
+        with contextlib.closing(kb.connect()) as conn:
+            kb.unlink_tasks(conn, parent, child)
+            with kb.write_txn(conn):
+                conn.execute("DELETE FROM tasks WHERE id = ?", (parent,))
+            assert ("link", key) in {(kind, k) for kind, k, _ in lo.unconfirmed(conn, child)}
+    else:
+        assert cli("archive", parent)["exit"] == 0
+        assert _sync()["exit"] == 0
+        assert cli("linear-unenrol")["exit"] == 0
+        assert cli("archive", "--rm", parent)["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, child, title="charlie card")
+    n = len(fake.requests)
+    step = _sync()
+    if purged_while_enrolled:
+        # The direct delete of the card is still refused. Its separate link removal must reach the survivor.
+        assert step["exit"] == 3 and "card_deleted" in step["stdout"], step
+    else:
+        assert step["exit"] == 0, step
+    tombstone = {"kind": "link", "key": key, "deleted": True}
+    assert _sent_links(fake)[key] == tombstone
+    if purged_while_enrolled:
+        # A retained orphan row is not a removed edge, even when the ID has a saved mapping.
+        with contextlib.closing(kb.connect()) as conn:
+            _raw_link(conn, parent, child, "derived-from")
+            assert lo.link_scope(conn, key, allow_removed=True) == lo.LINK_WITHHELD
+    assert any(v["input"].get("title") == "charlie card" for op, v in fake.requests[n:] if op == "IssueUpdate")
+    for op, variables in fake.requests[n:]:
+        if parent in json.dumps(variables):
+            assert op == "AttachmentCreate"
+            assert variables["input"]["metadata"]["links"] == {key: tombstone}
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, child) == lo.CONFIRMED
+
+
 def test_purged_parent_tombstone_preserved_without_holding_survivor(tmp_path, monkeypatch,
                                                                  all_assignees_spawnable):
     fake = FakeLinear()
