@@ -28,11 +28,12 @@ replay recorded GraphQL replies and never touch the network.
   its intake-encoded local text has the decoded person's text as its Linear form (:meth:`LinearTransport._wire`).
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
-* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions in three requests:
+* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions; by default three requests:
   :meth:`LinearTransport.prefetch` (one aliased read of every issue and comment they touch), :meth:`send_batch` (the
   same ``send`` code run against a local copy of what the writes would leave, every mutation queued, then one aliased
   mutation request: objects in order, each issue's metadata record last) and a second ``prefetch`` as the read-back.
-  Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
+  With ``enrollment_profile: large`` the write splits at the measured JSON request budget. Each revision is
+  decided and confirmed on its own; a reply is never trusted, only the read-back.
 * **Stored form (W7).** IssueCreate / IssueUpdate ask for ``issue { id description }`` and CommentCreate for
   ``comment { id body }`` (each alias of a batch too). A successful reply to a write that CARRIED the text records
   ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored`` (the stored hash, and a card's
@@ -54,6 +55,7 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 
+from hermes_cli import kanban_backend_setting as settings
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
@@ -122,6 +124,7 @@ _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
 _RETURNS = {"IssueCreate": "success issue { id description }", "IssueUpdate": "success issue { id description }",
             "CommentCreate": "success comment { id body }"}
+_ISSUE_ACK_RETURNS = "success issue { id title description priority state { name } team { id } }"
 
 
 def is_mutation(doc: str) -> bool:
@@ -134,6 +137,26 @@ def _signature(doc: str) -> tuple[str, dict]:
     head, _, body = doc.partition(")")
     types = dict(re.findall(r"\$(\w+):\s*([\w!\[\]]+)", head))
     return re.search(r"\{\s*(\w+)\s*\(", body).group(1), types
+
+
+def _mutation_order(queued: list, *, large: bool = False) -> list:
+    objects, last, commented = [], {}, set()
+    for n, (op, v) in enumerate(queued):
+        if op == "AttachmentCreate":
+            last[(v["input"]["issueId"], v["input"]["url"])] = n
+        else:
+            if large and op == "CommentCreate":
+                iid = v["input"]["issueId"]
+                if iid not in commented:
+                    # A comment may depend on a binding created in simulation. Send that full record first,
+                    # even if the size limit puts the comment in the next request.
+                    for key in [key for key in last if key[0] == iid]:
+                        objects.append(last.pop(key))
+                commented.add(iid)
+            elif large and op == "IssueUpdate":
+                commented.discard(v["id"])
+            objects.append(n)
+    return objects + sorted(last.values())
 
 
 class TransportRefused(RuntimeError):
@@ -156,9 +179,20 @@ def linear_id(remote_id: str) -> str:
 SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
 # B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
 REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
+LARGE_BODY_CHARS = 62_616
+# Measured synthetic KAN envelope, not an advertised provider limit or quota guarantee.
+LARGE_METADATA_BYTES, LARGE_REQUEST_BYTES = 261_077, 261_457
+REQUEST_TOO_LARGE = "request_bytes_exceeded"
+METADATA_TOO_LARGE = "attachment_metadata_bytes_exceeded"
+COMMENT_INDEX_TOO_LARGE = "attachment_comment_index_exceeded"
 
 
-def _project(field: str, text: Any, real_text: bool = False) -> str:
+def _request_size(op: str, doc: str, variables: dict) -> int:
+    # Keep the preflight in the GraphQL client's JSON format. _post also checks the actual bytes.
+    return len(json.dumps({"query": doc, "variables": variables, "operationName": op}).encode())
+
+
+def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
     :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
@@ -168,7 +202,7 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
         raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
-        caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
+        caps = {**caps, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
@@ -182,7 +216,7 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
-def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False) -> str:
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
     ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
     :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
@@ -193,7 +227,7 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
         if rev.kind == "card":
             if texts:
                 _project("title", st.get("title"), real_text)
-                _project("body", st.get("body"), real_text)
+                _project("body", st.get("body"), real_text, large=large)
             if st.get("status") not in eg.STATUSES:
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
@@ -209,13 +243,13 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
     return ""
 
 
-def _native_egress(title: Any, description: Any, *, real_text: bool) -> Optional[str]:
+def _native_egress(title: Any, description: Any, *, real_text: bool, large: bool = False) -> Optional[str]:
     """Check the full provider fields before native admission (and before any record refresh)."""
     if isinstance(description, str) and lo.origin_led(description):
         return lo.ORIGIN_LINE_EGRESS
     try:
         _project("title", title, real_text)
-        _project("body", description, real_text)
+        _project("body", description, real_text, large=large)
     except TransportRefused as exc:
         return exc.code
     return None
@@ -240,11 +274,24 @@ class Unbound:
         e = self.enrollment
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-            real_text=bool(e.get("real_text")), intake="intake_creators" in e)
+            real_text=bool(e.get("real_text")), intake="intake_creators" in e,
+            large=self._large())
+
+    def _large(self) -> bool:
+        e = self.enrollment
+        if settings.ENROLLMENT_PROFILE_KEY not in e:
+            return False
+        if (e[settings.ENROLLMENT_PROFILE_KEY] != settings.LARGE_ENROLLMENT
+                or e.get("real_text") is not True or not settings.send_deferred(e)):
+            raise TransportRefused("invalid_enrollment_profile")
+        return True
+
     def bind_recovery(self) -> "LinearTransport":
         """Open a viewer-verified inventory reader without access to any SQLite connection."""
         e = self.enrollment
-        return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post)
+        large = self._large()
+        return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
+                               real_text=large, large=large)
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -347,13 +394,16 @@ def comment_hash(text: Optional[str]) -> str:
 
 
 class LinearTransport:
-    def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
+    def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
-                 real_text: bool = False, intake: bool = False) -> None:
+                 real_text: bool = False, intake: bool = False, large: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
+        if large and not real_text:
+            raise TransportRefused("large_enrollment_requires_real_text")
+        self.large = large
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.token: Optional[str] = None
@@ -365,6 +415,7 @@ class LinearTransport:
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
         self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
+        self._before_update = {}
         self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
         viewer = self._memo("viewer", "Viewer", {}).get("viewer") or {}  # before any write is possible
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
@@ -387,9 +438,17 @@ class LinearTransport:
             return data
         return _MEMO[key]
 
+    def _mutation_doc(self, op: str) -> str:
+        doc = DOCS[op]
+        return (doc.replace(_RETURNS[op], _ISSUE_ACK_RETURNS)
+                if self.large and op in ("IssueCreate", "IssueUpdate") else doc)
+
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if is_mutation(DOCS[op]):
+        doc = self._mutation_doc(op)
+        if is_mutation(doc):
             lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))
+            if self.large:
+                self._check_request_size(op, doc, variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
                 data, err = self._simulate(op, variables)
                 if not err:   # a write the copy refuses (an existing id) would fail the same way: not queued
@@ -399,7 +458,22 @@ class LinearTransport:
             served = self._served(op, variables)
             if served is not None:
                 return served
-        return self._request(op, DOCS[op], variables)[:2]
+        return self._request(op, doc, variables)[:2]
+
+    @staticmethod
+    def size_refused(reason: str) -> bool:
+        code = reason.partition(": ")[2] or reason
+        return code.startswith((REQUEST_TOO_LARGE, METADATA_TOO_LARGE, COMMENT_INDEX_TOO_LARGE))
+
+    @staticmethod
+    def _check_request_size(op: str, doc: str, variables: dict) -> None:
+        if _request_size(op, doc, variables) > LARGE_REQUEST_BYTES:
+            raise TransportRefused(f"{REQUEST_TOO_LARGE}:{op} (cap {LARGE_REQUEST_BYTES})")
+
+    def _post(self, url, body, headers, timeout):
+        if len(body) > LARGE_REQUEST_BYTES:
+            raise TransportRefused(f"{REQUEST_TOO_LARGE} (cap {LARGE_REQUEST_BYTES})")
+        return self.post(url, body, headers, timeout)
 
     def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
@@ -407,7 +481,10 @@ class LinearTransport:
             if self.token is None:
                 self.token = self.token_source()
             try:
-                r = lc.graphql(self.post, LINEAR_API_URL, self.token, op, doc, variables, 30.0)
+                r = lc.graphql(self._post if self.large else self.post, LINEAR_API_URL, self.token,
+                               op, doc, variables, 30.0)
+            except TransportRefused:
+                raise
             except Exception as exc:
                 raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
             if 300 <= r.status < 400:
@@ -514,57 +591,96 @@ class LinearTransport:
         return len(READ_DELAYS)
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
-        """Put ``revs`` together through :meth:`send` against a copy (reads from the last :meth:`prefetch`, no
-        request), then send every queued mutation in ONE aliased request: objects in the order queued (a card's issue
-        before its comments), then one metadata record per issue (the last one built: it holds all of them).
+        """Put ``revs`` together through :meth:`send` against the prefetch copy, then send the queued mutations:
+        objects in order (issue before comments), then the last metadata record for each issue. The large profile
+        splits that ordered stream into byte-bounded requests; an uncertain chunk stops the stream.
         ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
         the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
         uncertain; resent next time under the same ids)."""
-        failed: dict = {}
-        owners: list = []   # queued mutation index -> revision index
         self._collect, self._sim_issues, self._sim_comments = [], {}, {}
         try:
-            for i, rev in enumerate(revs):
-                start = len(self._collect)
-                self.last_refusal = ""
-                try:
-                    if not self._written(rev):
-                        self.send(rev)
-                except Exception as exc:
-                    failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
-                owners += [i] * (len(self._collect) - start)
+            failed, owners = self._collect_revisions(revs)
             queued = self._collect
         finally:
             self._collect, self._sim_issues, self._sim_comments = None, {}, {}
         if not queued:
             return failed, False
-        order = [n for n, (op, _) in enumerate(queued) if op != "AttachmentCreate"]
-        last: dict = {}
-        for n, (op, v) in enumerate(queued):
-            if op == "AttachmentCreate":
-                last[(v["input"]["issueId"], v["input"]["url"])] = n
-        order += sorted(last.values())
+        order = _mutation_order(queued, large=self.large)
+        for op, doc, variables, alias_of in self._write_requests(queued, order):
+            data, err, paths = self._request(op, doc, variables)
+            if self.large:
+                if not err:
+                    # Missing/unsuccessful results cannot be prerequisites for a later chunk.
+                    unsuccessful = {a for a in alias_of
+                                    if not isinstance(data.get(a), dict) or data[a].get("success") is not True}
+                    if unsuccessful:
+                        err, paths = "mutation not applied", unsuccessful
+                elif op != "WriteBatch":
+                    paths = set(alias_of)
+            for alias, n in alias_of.items():
+                if not err:   # W7: any error may have rolled back this request
+                    self._keep_stored(*queued[n], (data or {}).get(alias))
+                if alias in paths:
+                    for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
+                              {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
+                               and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
+                        failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
+            if err:
+                # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
+                return failed, True
+        return failed, False
+
+    def _collect_revisions(self, revs: list) -> tuple[dict, list]:
+        failed, owners = {}, []
+        for i, rev in enumerate(revs):
+            start = len(self._collect)
+            owned = self.owned.copy() if self.large else None
+            self.last_refusal = ""
+            try:
+                if not self._written(rev):
+                    self.send(rev)
+            except Exception as exc:
+                failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+                if self.large:
+                    # A revision may have simulated an issue/comment before its attachment was refused.
+                    # Discard its entire write set and reconstitute only the prior successful simulation.
+                    self.owned = owned
+                    self._expect.pop((rev.kind, rev.remote_id), None)
+                    if len(self._collect) > start:
+                        del self._collect[start:]
+                        self._sim_issues, self._sim_comments = {}, {}
+                        for op, variables in self._collect:
+                            self._simulate(op, variables)
+            owners += [i] * (len(self._collect) - start)
+        return failed, owners
+
+    def _write_requests(self, queued: list, order: list):
+        doc, variables, aliases = self._batch_document(queued, order)
+        if not self.large or _request_size("WriteBatch", doc, variables) <= LARGE_REQUEST_BYTES:
+            yield "WriteBatch", doc, variables, aliases
+        elif len(order) == 1:
+            # Aliasing itself adds bytes. Each unaliased operation passed preflight before simulation.
+            n = order[0]
+            op, variables = queued[n]
+            yield op, self._mutation_doc(op), variables, {_signature(DOCS[op])[0]: n}
+        else:
+            mid = len(order) // 2
+            yield from self._write_requests(queued, order[:mid])
+            yield from self._write_requests(queued, order[mid:])
+
+    def _batch_document(self, queued: list, order: list) -> tuple[str, dict, dict]:
         heads, fields, variables, alias_of = [], [], {}, {}
         for a, n in enumerate(order):
             op, v = queued[n]
             field, types = _signature(DOCS[op])
             args = ", ".join(f"{k}: $m{a}_{k}" for k in types)
-            fields.append(f"m{a}: {field}({args}) {{ {_RETURNS.get(op, 'success')} }}")
+            returns = (_ISSUE_ACK_RETURNS if self.large and op in ("IssueCreate", "IssueUpdate")
+                       else _RETURNS.get(op, "success"))
+            fields.append(f"m{a}: {field}({args}) {{ {returns} }}")
             heads += [f"$m{a}_{k}: {t}" for k, t in types.items()]
             variables.update({f"m{a}_{k}": v[k] for k in types})
             alias_of[f"m{a}"] = n
-        data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
-                                          + " ".join(fields) + " }", variables)
-        for alias, n in alias_of.items():
-            if not err:   # W7: each alias's reply carries the stored form of what it wrote; any error: maybe undone
-                self._keep_stored(*queued[n], (data or {}).get(alias))
-            if alias in paths:
-                for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
-                          {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
-                           and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
-                    failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
-        # an error naming no alias (the whole document refused) may have applied nothing: every revision uncertain
-        return failed, bool(paths & set(alias_of)) or bool(err and not paths & set(alias_of))
+        return f"mutation WriteBatch({', '.join(heads)}) {{ " + " ".join(fields) + " }", variables, alias_of
 
     def _written(self, rev: lo.Revision) -> bool:
         """An earlier revision of this batch already wrote ``rev`` as it is (a link's implicit create of its child's
@@ -664,6 +780,29 @@ class LinearTransport:
         if not isinstance(reply, dict) or not reply.get("success"):
             return
         inp = variables.get("input") or {}
+        if self.large and op in ("IssueCreate", "IssueUpdate"):
+            oid = inp.get("id") if op == "IssueCreate" else variables.get("id")
+            node = reply.get("issue")
+            if oid and isinstance(node, dict) and node.get("id") == oid and (node.get("team") or {}).get("id") == self.team_id:
+                acknowledged = self._issue_tuple(node)
+                if acknowledged is not None and op == "IssueUpdate":
+                    before = self._before_update.get(oid)
+                    if before is None:
+                        raise TransportRefused("missing_update_baseline")
+                    # An omitted field is never ours. A concurrent edit must still differ at readback.
+                    acknowledged = tuple(new if field in inp else old for field, new, old in zip(
+                        ("title", "description", "stateId", "priority"), acknowledged, before))
+                if acknowledged is not None:
+                    with lo._txn(self.conn):
+                        self.conn.execute(lo.ISSUE_ACK_SCHEMA)
+                        prior = lo.issue_ack(self.conn, oid)
+                        written = set(prior[4].split()) if prior else set()
+                        written.update(set(inp) & {"title", "description", "stateId", "priority"})
+                        self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_issue_ack VALUES (?, ?, ?, ?, ?, ?)",
+                                          (oid, *acknowledged, " ".join(sorted(written))))
+                        if "description" in inp:
+                            self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
+                    return
         if op in ("IssueCreate", "IssueUpdate") and "description" in inp:
             kind, oid, sent, node, field = ("card", inp.get("id") if op == "IssueCreate" else variables.get("id"),
                                             inp["description"], reply.get("issue"), "description")
@@ -674,10 +813,25 @@ class LinearTransport:
         if not oid or not isinstance(node, dict) or node.get("id") != oid or not isinstance(node.get(field), str):
             return
         with lo._txn(self.conn):
-            self.conn.execute(lo.STORED_SCHEMA)   # a board enrolled before W7 gets the table on first use
-            self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_stored (kind, linear_id, sent_hash, "
-                              "stored_hash) VALUES (?, ?, ?, ?)",
-                              (kind, oid, self._hash(kind, sent), self._exact(node[field])))
+            self._save_stored(kind, oid, self._hash(kind, sent), self._exact(node[field]))
+
+    def _save_stored(self, kind: str, oid: str, sent: str, stored: str) -> None:
+        self.conn.execute(lo.STORED_SCHEMA)   # a board enrolled before W7 gets the table on first use
+        self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_stored (kind, linear_id, sent_hash, "
+                          "stored_hash) VALUES (?, ?, ?, ?)", (kind, oid, sent, stored))
+
+    def _issue_tuple(self, node: dict) -> Optional[tuple]:
+        status, priority = self._native_values(node)
+        title, body = node.get("title"), node.get("description")
+        if (isinstance(title, str) and isinstance(body, str) and isinstance(status, str)
+                and type(priority) is int and priority in _PRIORITY_IN):
+            return self._exact(title), self._exact(body), status, priority
+        return None
+
+    def _issue_ack(self, iid: str):
+        if not self.large or iid in self._sim_issues:
+            return None
+        return lo.issue_ack(self.conn, iid)
 
     def _stored_is(self, kind: str, oid: Optional[str], sent_hash: str, live_text: Optional[str]) -> bool:
         """The stored-form row of ``oid`` says Linear returned exactly ``live_text`` for our write of ``sent_hash``."""
@@ -834,6 +988,11 @@ class LinearTransport:
         c = meta.get("card")
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
+        if self.large:
+            if len(meta.get("comments", {})) > lo.LARGE_MAX_COMMENTS:
+                raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {lo.LARGE_MAX_COMMENTS})")
+            if len(json.dumps(meta).encode()) > LARGE_METADATA_BYTES:
+                raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
         self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
                                                     "title": "kanban card", "metadata": meta}})
 
@@ -900,6 +1059,27 @@ class LinearTransport:
             return head + encoded[i]
         return value
 
+    def _card_record(self, issue: dict, task: Optional[str]) -> Optional[dict]:
+        """A scoped binding needs the card entry, not just an index with a matching schema/URL."""
+        meta = self._meta(issue)
+        card = (meta or {}).get("card")
+        if (task is None or issue.get("id") != self._card_iid(task) or not isinstance(card, dict)
+                or meta.get("task_id") != task or card.get("id") != task
+                or ("native" in meta and meta["native"] != issue["id"])
+                or not isinstance(card.get("title"), str) or not isinstance(card.get("body"), str)
+                or card.get("status") not in eg.STATUSES or type(card.get("priority")) is not int
+                or any(not isinstance(meta.get(k), dict) for k in ("comments", "links"))):
+            return None
+        return meta
+
+    def pending_issue_ack(self, card: str) -> bool:
+        iid = self._card_iid(card) if self.large else None
+        return iid is not None and lo.issue_ack(self.conn, iid) is not None
+
+    def _require_card_record(self, issue: dict, task: str) -> None:
+        if self.large and (self._card_record(issue, task) is None or self._issue_ack(issue["id"]) is not None):
+            raise TransportRefused(f"card_record_unverified:{task}")
+
     def _card_issue(self, card: str) -> dict:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
         can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
@@ -913,6 +1093,7 @@ class LinearTransport:
                 # t_4cc00b6b: a comment or link waits for the intaken card's own record (a record without the card
                 # would make the next card send an update over the person's text)
                 raise TransportRefused(f"native_card_unsent:{card}")
+            self._require_card_record(issue, card)
             return issue
         state = cap._state(self.conn, "card", card)
         if state is None:
@@ -926,6 +1107,7 @@ class LinearTransport:
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:
             raise LinearError(f"card {card}: issue not readable yet")
+        self._require_card_record(issue, card)
         return issue
 
     # --- kanban_linear_out.Transport -------------------------------------------------------------------------
@@ -933,7 +1115,7 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text)
+        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large)
         if not self.last_refusal:
             if rev.kind == "link":
                 reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
@@ -954,6 +1136,11 @@ class LinearTransport:
                            {**rev.payload, "state": {**st, "title": title, "body": body}})
 
     def send(self, rev: lo.Revision) -> None:
+        if self.large and self._collect is None:
+            failed, alias_error = self.send_batch([rev])
+            if failed or alias_error:
+                raise LinearError(failed.get(0, "mutation not applied"))
+            return
         if self.refusal(rev):
             raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
         self._expect[(rev.kind, rev.remote_id)] = (rev.payload, lo._loose(self.conn, rev))
@@ -969,15 +1156,24 @@ class LinearTransport:
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
-        title, body = _project("title", wt, self.real_text), _project("body", wb, self.real_text)
+        title = _project("title", wt, self.real_text)
+        body = _project("body", wb, self.real_text, large=self.large)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
+        if self.large and issue is not None:
+            self._before_update[iid] = self._issue_tuple(issue)
         native = self._native_issue(rev.key) == iid
         previous = self._writable_meta(issue)
+        if self.large and previous is not None and self._card_record(issue, rev.key) is None:
+            raise TransportRefused("card_record_unverified")
+        ack = self._issue_ack(iid)
+        if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
+            raise TransportRefused("acknowledged_issue_changed")
         if native and issue is not None:
-            refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text)
+            refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
+                                     large=self.large)
             if refused:
                 raise TransportRefused(refused)
         if native and previous is not None and (previous.get("native") != iid or previous.get("task_id") != rev.key):
@@ -1015,7 +1211,24 @@ class LinearTransport:
                 if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                         and issue.get("priority") == fields["priority"]):
                     raise TransportRefused("unconfirmed_create_differs")
+        elif ack is not None and previous is None:
+            if not self._complete_attachments(issue) or self._foreign_record(issue):
+                raise TransportRefused("card_attachments_unproven")
+            # A scoped create receipt proves this is our issue even when the matching record never landed.
+            update = dict(fields)
+            if issue.get("title") == title:
+                update.pop("title")
+            if self._ours("card", iid, issue.get("description"), body):
+                update.pop("description")
+            for field, current in zip(("stateId", "priority"), (self._states.get(ack[2]), ack[3])):
+                if fields[field] == current:
+                    update.pop(field)
+            if update:
+                self._mutate("IssueUpdate", {"id": iid, "input": update})
         elif previous is None:
+            if self.large and (issue.get("title") != title or self._native_values(issue) != (
+                    str(st["status"]).capitalize(), fields["priority"])):
+                raise TransportRefused("unconfirmed_create_differs")
             if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                     and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
                 # our create landed without its record and the text has changed since: never update over it
@@ -1035,11 +1248,18 @@ class LinearTransport:
                     continue
                 if st[field] == previous["card"][field] or (
                         field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):
-                    fields.pop(wire)
-                    if field == "priority" and live == target and live != kept[field]:
-                        del kept[field]   # the provider moved onto the unchanged local bucket
+                    if ack is None or wire not in ack[4].split() or live == kept[field]:
+                        fields.pop(wire)
+                        if field == "priority" and live == target and live != kept[field]:
+                            del kept[field]   # the provider moved onto the unchanged local bucket
+                        continue
+                    keep_wire = self._states.get(kept[field]) if field == "status" else kept[field]
+                    if keep_wire is None:
+                        raise TransportRefused(f"native_{field}_changed")
+                    fields[wire] = keep_wire
+                    unsent.discard(field)
                     continue
-                if live not in (kept[field], target) and not (
+                if ack is None and live not in (kept[field], target) and not (
                         field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
@@ -1048,6 +1268,19 @@ class LinearTransport:
                     raise TransportRefused(f"workflow_state_missing:{st['status']}")
                 del kept[field]
             update = {k: v for k, v in fields.items() if {"description": "body"}.get(k, k) not in unsent}
+            if self.large:
+                if issue.get("title") == title:
+                    update.pop("title", None)
+                elif ack is not None and "title" in ack[4].split():
+                    update["title"] = title
+                if self._ours("card", iid, issue.get("description"), body):
+                    update.pop("description", None)
+                elif ack is not None and "description" in ack[4].split():
+                    update["description"] = body
+                if fields.get("stateId") == self._states.get(self._native_values(issue)[0]):
+                    update.pop("stateId", None)
+                if ack is not None and "priority" in ack[4].split() and "priority" in fields and ack[3] != fields["priority"]:
+                    update["priority"] = fields["priority"]
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         self.owned.add(iid)
@@ -1078,6 +1311,7 @@ class LinearTransport:
             issue = self._issue(linear_id(rid)) if rid else None
             if issue is None:
                 raise TransportRefused("link_removal_child_unreadable")
+            self._require_card_record(issue, child)
             self._verify_link_source(issue, child)
             previous = self._meta(issue)["links"].get(rev.key)
             if previous is not None:
@@ -1143,10 +1377,16 @@ class LinearTransport:
                 issue = self._issue(linear_id(child)) if child else None
         except TransportRefused:
             return None  # not ours to read: skipped
-        meta = self._meta(issue)
-        if issue is None or meta is None:
-            return None
         local = cap._state(self.conn, kind, key) or {}
+        if self.large and issue is not None:
+            target = local.get("task_id") if kind == "comment" else key.rpartition(">")[2]
+            meta = self._card_record(issue, target)
+        else:
+            meta = self._meta(issue)
+        ack = self._issue_ack(issue["id"]) if issue is not None and kind == "card" else None
+        if issue is None or (meta is None and ack is None):
+            return None
+        meta = meta or {}
         if kind == "link":
             self._verify_link_source(issue, key.partition(">")[2])
             record = meta["links"].get(key)
@@ -1155,13 +1395,18 @@ class LinearTransport:
             return record
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
+            if self.large and (not got or got.get("id") != node.get("id") or "h" not in got):
+                return None  # the object alone is not a recoverable record after a split write
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
                 live = comment_hash(node.get("body"))   # W7: or the form Linear returned for that very write
                 same = got.get("id") == node.get("id") and (got["h"] == live or self._stored_is(
                     "comment", node.get("id"), got["h"], node.get("body")))
                 # ... and the sent body must be the CURRENT local body's projection, or the local value never went
-                state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
+                matches = same and got["h"] == self._local_hash(local)
+                if self.large and not matches:
+                    return None
+                state["body"] = local.get("body") if matches else node.get("body")
             else:            # a record written before W6 keeps the body itself
                 state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
             return {"kind": "comment", "key": key, "state": state}
@@ -1173,11 +1418,15 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
+        if self.large or native:
+            text_stale = issue.get("title") != card.get("title") or not self._ours(
+                "card", issue["id"], issue.get("description") or "", card.get("body"))
+            facts["record_priority"] = card.get("priority")
+        if self.large:
+            # Check the exact recovery record separately from the live values used for collision detection.
+            facts.update(record_status=card.get("status"), partial_record=text_stale)
         if native:
-            facts = {"record_stale": (issue.get("title") != card.get("title") or
-                                     not self._ours("card", issue["id"], issue.get("description") or "",
-                                                    card.get("body"))),
-                     "record_priority": card.get("priority")}
+            facts["record_stale"] = text_stale
         if isinstance(kept, dict):
             if "status" in kept:
                 status = card.get("status")
@@ -1186,10 +1435,31 @@ class LinearTransport:
                 facts["initial_priority"] = str(initial)
                 if lin != initial and lin == out_priority(card.get("priority")):
                     facts["record_stale"] = True   # the old initial-bucket exception must be retired
+        live_title = issue.get("title") if self.large else self._live_title(issue, card, native)
+        body = self._body(issue, card, local.get("body"))
+        if ack is not None:
+            actual = self._issue_tuple(issue)
+            changes = [f for f, got, expected in zip(("title", "body", "status", "priority"),
+                                                     actual or (None,) * 4, ack) if got != expected]
+            facts.update(ack_issue=issue["id"], ack_changes=changes, ack_observed=actual)
+            if "priority" in ack[4].split():
+                facts["ack_priority"] = True
+            if "description" in ack[4].split() and card and not self._stored_is(
+                    "card", issue["id"], self._exact(card.get("body")), issue.get("description")):
+                facts["partial_record"] = True
+            if not changes:
+                # Use the exact wire baseline (not today’s draft) to recognise an older acknowledged revision.
+                # Only decode the current source if the stored-form receipt also proves that exact source.
+                status = ack[2].lower() if "status" not in (kept or {}) else status
+        if self.large and text_stale and not facts.get("ack_changes"):
+            source = eg.strip_origin_stamp(self._wire(key, None, local.get("body"))[1])
+            live = issue.get("description") or ""
+            if source is not None and self._stored_is("card", issue["id"], self._exact(source), live):
+                body = _prefix(local.get("body")) + source
         return {"kind": "card", "key": key, **facts, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
-            "title": self._unwire(key, local, "title", self._live_title(issue, card, native)),
-            "body": self._unwire(key, local, "body", self._body(issue, card, local.get("body")))}}
+            "title": self._unwire(key, local, "title", live_title),
+            "body": self._unwire(key, local, "body", body)}}
 
     def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
@@ -1311,7 +1581,8 @@ class LinearTransport:
             if not intake.valid_revision(revision):
                 hold = hold or "revision_unproven"   # never EPOCH: it would name no real revision
                 revision = ""
-            hold = hold or _native_egress(n.get("title"), n.get("description"), real_text=self.real_text)
+            hold = hold or _native_egress(n.get("title"), n.get("description"), real_text=self.real_text,
+                                          large=self.large)
             comments = () if hold else tuple(
                 li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                 for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
@@ -1325,7 +1596,8 @@ class LinearTransport:
         if "native" in meta and meta["native"] != n["id"]:
             return None   # copied native record, even on a board with no local mapping yet
         native = meta.get("native") == n["id"]
-        hold = _native_egress(n.get("title"), n.get("description"), real_text=self.real_text) if native else None
+        hold = (_native_egress(n.get("title"), n.get("description"), real_text=self.real_text, large=self.large)
+                if native else None)
         rid = self._sent("card", key=task)
         if rid is not None and linear_id(rid) != n["id"]:
             return None  # a metadata record copied onto another issue: not this card
@@ -1412,7 +1684,7 @@ class DryRunTransport(LinearTransport):
         self.counts["link"] += 1
 
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if is_mutation(DOCS[op]):
+        if not self.large and is_mutation(DOCS[op]):
             self.recorded.append(op)
         return super()._call(op, variables)
 
@@ -1423,12 +1695,11 @@ class DryRunTransport(LinearTransport):
         return super()._request(op, doc, variables)
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
-        failed: dict = {}
-        for i, rev in enumerate(revs):
-            self.last_refusal = ""
-            try:
-                if not self._written(rev):
-                    self.send(rev)
-            except Exception as exc:
-                failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+        start = len(self._collect)
+        failed, _ = self._collect_revisions(revs)
+        if self.large:
+            queued = self._collect[start:]
+            order = _mutation_order(queued, large=self.large)
+            if order:
+                self.recorded.extend(op for op, *_ in self._write_requests(queued, order))
         return failed, False

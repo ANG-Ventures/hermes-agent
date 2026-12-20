@@ -79,6 +79,11 @@ RELEASE_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_agent_release (ca
 ORIGIN_LINE_EGRESS = "egress:origin_line:body"   # H1: a local text part led by ``origin:`` never leaves
 STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
                  " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
+# Large enrollment: a successful issue mutation can precede its recoverable attachment. Keep the exact
+# acknowledged provider tuple separately from the latest draft and the last fully confirmed revision.
+ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (linear_id TEXT PRIMARY KEY,"
+                    " title_hash TEXT NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL,"
+                    " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
 # Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
 # text with the same code before judging it. A different text for the field drops the row; unenrol archives it.
@@ -119,7 +124,7 @@ _SCHEMA = (
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
-              "kanban_linear_out_link_kind")
+              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind")
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
 _EXCLUDED = cap.LINEAR_EXCLUDED_SELECT
@@ -164,9 +169,12 @@ def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str
     return LINK_WITHHELD
 
 
-def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
-    """A fresh enrollment whose included cards exceed the egress caps (``MAX_CARDS`` cards, ``MAX_COMMENTS``
-    comments on one card) is refused whole, never truncated. Computed in a transaction that is rolled back."""
+LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
+
+
+def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[str]:
+    """Refuse a fresh enrollment over its profile's active-first count limits, never truncate.
+    The tentative exclusion rows used to count the cohort are rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -175,9 +183,10 @@ def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
         cards, most = cap.linear_enrollment_size(conn)
     finally:
         conn.execute("ROLLBACK")
-    if cards > eg.MAX_CARDS or most > eg.MAX_COMMENTS:
-        return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {eg.MAX_CARDS}) and up to {most} "
-                f"comment(s) on one of them (cap {eg.MAX_COMMENTS}); nothing enrolled, nothing sent")
+    card_cap, comment_cap = (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS)
+    if cards > card_cap or most > comment_cap:
+        return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
+                f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
     return None
 
 
@@ -307,7 +316,8 @@ def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
     return boards
 
 
-def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None) -> cap.Enrollment:
+def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
+           large: bool = False) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
     the slug written in the owner row (default: the board owning the file). A file whose owner row names another
     board, or another enrollment, is refused."""
@@ -327,7 +337,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         if kept and kept != {board}:   # the remote id map unenrol kept is adopted only by the board that sent it
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
                                    f"{sorted(kept)!r}, not {board!r}; nothing changed")
-        too_large = _size_refusal(conn) if current is None else None
+        too_large = _size_refusal(conn, large=large) if current is None else None
         if too_large:
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):
@@ -443,19 +453,29 @@ def _guard(field: str, value: Any) -> str:
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
     """Guarded fields equal by :func:`_guard`, everything else exactly. ``loose``: guarded fields not compared (see
     :func:`_loose`)."""
-    if remote is None or _texts(sent) is None or _texts(remote) is None:
+    if remote is None or remote.get("ack_changes") or _texts(sent) is None or _texts(remote) is None:
         return remote == sent
     # A native record must confirm its attachment as well as the live fields. The remote-only baseline is
     # used for collision detection, never as a substitute for the local routing value in the payload.
-    if remote.get("record_stale") or ("record_priority" in remote and
+    if remote.get("record_stale") or _incomplete_record(remote, sent) or ("record_priority" in remote and
             remote["record_priority"] != sent["state"]["priority"]):
         return False
+    if remote.get("ack_priority"):
+        loose = ()
     if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
         loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
-    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "initial_priority", "record_priority")}
+    wire = {k: v for k, v in remote.items()
+            if k not in ("record_stale", "partial_record", "record_status", "initial_priority", "record_priority",
+                         "ack_issue", "ack_changes", "ack_observed", "ack_priority")}
     return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
+
+
+def _incomplete_record(remote: dict, sent: dict) -> bool:
+    return remote.get("partial_record", False) or ("record_status" in remote and (
+        remote["record_status"] != sent["state"]["status"] or
+        remote["record_priority"] != sent["state"]["priority"]))
 
 
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
@@ -497,7 +517,20 @@ def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -
                      (card, field, _guard(field, value)))
 
 
-def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
+def issue_ack(conn: sqlite3.Connection, iid: str) -> Optional[tuple]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_issue_ack'").fetchone():
+        return None
+    row = conn.execute("SELECT title_hash, body_hash, status, priority, written FROM kanban_linear_out_issue_ack "
+                       "WHERE linear_id = ?", (iid,)).fetchone()
+    return tuple(row) if row is not None else None
+
+
+def _drop_issue_ack(conn: sqlite3.Connection, iid: Optional[str]) -> None:
+    if iid is not None and issue_ack(conn, iid) is not None:
+        conn.execute("DELETE FROM kanban_linear_out_issue_ack WHERE linear_id = ?", (iid,))
+
+
+def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = None) -> None:
     """Linear holds ``rev``: record it and, in the same transaction, clear its capture row if that generation is still
     current (capture's delivery contract). Every reader of ``kanban_capture_dirty`` (inbound's pending skip, rebuild's
     unenrol drain) then agrees with :func:`card_state`; a newer local write keeps its own, newer row."""
@@ -512,6 +545,7 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
         if guarded is not None:   # H1: the text part is the baseline
             _set_texts(conn, rev.key, _text_values(guarded), "hash")
         if rev.kind == "card":   # H1: an agent release over an origin: line is spent by the confirm that follows
+            _drop_issue_ack(conn, (remote or {}).get("ack_issue"))
             conn.execute("DELETE FROM kanban_linear_out_agent_release WHERE card = ?", (rev.key,))
         enr = cap.enrollment(conn)
         if enr is not None:
@@ -539,6 +573,8 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     local one, and only when the local priority moved off the confirmed one (unmoved, nothing of it is sent and
     inbound imports Linear's). On a collision every field Linear holds off the confirmed tuple is named. Cards with a
     confirmed pair only."""
+    if rev.kind == "card" and (remote or {}).get("ack_issue"):
+        return remote["ack_changes"]  # a split receipt supersedes the draft and old record for collision checks
     found = _guarded(remote)
     if found is None or rev.kind != "card":
         return []
@@ -649,7 +685,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        _confirm(conn, rev)
+        _confirm(conn, rev, remote)
         return CONFIRMED, ""
     if rev.kind == "comment" and conn.execute(
             "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ? AND generation < ?",
@@ -691,9 +727,12 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
     reason = "send_uncertain" if raised else "readback_absent"
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        _confirm(conn, rev)
+        _confirm(conn, rev, remote)
         return CONFIRMED, ""
-    if remote is None or (raised and remote == before):
+    if remote and remote.get("ack_changes"):
+        _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
+        return CONFLICT, "person_edit"
+    if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card":
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
@@ -845,6 +884,14 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     return "send", rev
 
 
+def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
+    keys = unconfirmed(conn, card)
+    if getattr(transport, "pending_issue_ack", lambda _: False)(card):
+        # Repair the issue/attachment pair before an older comment can write the same attachment.
+        keys.sort(key=lambda item: item[0] != "card")
+    return [(kind, key) for kind, key, _ in keys]
+
+
 def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments: Any = None,
           enrollment_id: Optional[str] = None) -> Outcome:
     """Send ``card``'s unconfirmed revisions, oldest key first, under the board sync lock; stop at the first one not
@@ -863,7 +910,7 @@ def flush(conn: sqlite3.Connection, card: str, transport: Transport, *, comments
             return Outcome(PENDING, "enrollment_changed")
         if _conflicted(conn, card):
             return Outcome(CONFLICT, "conflict_recorded")
-        for kind, key, _ in unconfirmed(conn, card):
+        for kind, key in _flush_keys(conn, card, transport):
             what, got = _next(conn, enr, transport, card, kind, key)
             if what == "stop":
                 return Outcome(*got, sent, done)
@@ -918,11 +965,14 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                 break
             if first:
                 first = False
+                pending_ack = getattr(transport, "pending_issue_ack", None)
+                if pending_ack and getattr(transport, "large", False):
+                    cards.sort(key=lambda key: not pending_ack(key))
                 for card in cards:
                     if _conflicted(conn, card):
                         out[card] = Outcome(CONFLICT, "conflict_recorded")
                     else:
-                        todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card)]
+                        todo[card] = _flush_keys(conn, card, transport)
                         tally[card] = [0, 0, "", set(), False]
             batch: list = []   # (card, Revision)
             # A rolled-back retry drains in batches of its own, never behind untried work whose own failed alias
@@ -933,6 +983,15 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                     kind, key = queue.pop(0)
                     if any(rev.kind == kind and rev.key == key for _, rev in batch):
                         continue   # a link is a key of both its cards: once per batch (settled by the read-back)
+                    if kind != "card" and getattr(transport, "pending_issue_ack", lambda _: False)(
+                            key.partition(">")[2] if kind == "link" else card):
+                        if batch:
+                            queue.insert(0, (kind, key))
+                            break   # read back the card before a dependent write can use its refreshed record
+                        dest = key.partition(">")[2] if kind == "link" else card
+                        tally[card][2] = tally[card][2] or f"card_record_unverified:{dest}"
+                        tally[card][3].add(key)
+                        continue
                     what, got = _next(conn, enr, transport, card, kind, key)
                     if what == "stop":
                         stop(card, *got)
@@ -950,7 +1009,8 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                         and tally[card][4] and card not in tally[card][3]):
                     again.add(card)   # stopped behind another revision's failed alias: once more
                     del out[card]
-                    todo[card] = [(k, key) for k, key, _ in unconfirmed(conn, card) if key not in tally[card][3]]
+                    todo[card] = [(k, key) for k, key in _flush_keys(conn, card, transport)
+                                  if key not in tally[card][3]]
             for card in [c for c in todo if not todo[c]]:   # after the read-back: a link it shares is settled
                 stop(card, *_settled(conn, card, tally[card][2]))
     return out
@@ -1039,6 +1099,13 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if not waiting:
                 break
         for i, (card, rev, before) in enumerate(to_send):
+            if i in own and getattr(transport, "size_refused", lambda _: False)(raised[i]):
+                if rev.kind == "card":
+                    stop(card, PENDING, raised[i])
+                else:
+                    tally[card][2] = tally[card][2] or raised[i]
+                    tally[card][3].add(rev.key)
+                continue
             if i not in after:
                 stop(card, PENDING, "read_failed")
                 continue
@@ -1095,6 +1162,12 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
+            if first.get("ack_issue"):
+                observed = first.get("ack_observed")
+                if not observed:
+                    raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
+                conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
+                             "WHERE linear_id=?", (*observed, first["ack_issue"]))
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
@@ -1245,7 +1318,10 @@ def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.E
     enr = cap.enrollment(conn)
     if not enrollment_id or enr is None or enr.enrollment_id != enrollment_id:
         raise repair("its outbound state belongs to no live enrollment of this file")
-    settings = linear_enrollment(board) if board else None
+    try:
+        settings = linear_enrollment(board, strict=True) if board else None
+    except ValueError as exc:
+        raise LinearOutRefused(REFUSE_REPAIR, f"refused: kanban.linear.boards.{board}.{exc}") from exc
     if settings is None:
         raise repair(f"kanban.backend.boards.{board or '<none>'} is not linear with a complete kanban.linear entry")
     if settings["namespace"] != enr.namespace:

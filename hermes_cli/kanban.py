@@ -396,7 +396,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli import kanban_backend_setting as kbs
 
             resolved = kbsel.resolve_selector(args.board)
-            if not resolved or kbs.linear_enrollment(resolved) is None:
+            try:
+                configured = resolved and kbs.linear_enrollment(resolved, strict=action == "linear-sync")
+            except ValueError as invalid:
+                return _err(f"kanban: refused: kanban.linear.boards.{resolved}.{invalid}", 2)
+            if not configured:
                 return _err(str(exc))
             if action == "show":
                 rc = _show_recovered(args, resolved)
@@ -432,9 +436,18 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_branch_base import run as _base_check
 
             return _base_check(args)
-        # Recovery owns only a sidecar. Do not auto-init the execution database or flush any pending writes.
-        if action == "linear-sync" and getattr(args, "rebuild", False):
-            return _cmd_linear_sync(args, recovery_board=resolved)
+        if action == "linear-sync":
+            from hermes_cli import kanban_backend_setting as kbs
+
+            board = resolved or kb.get_current_board()
+            try:
+                section = kbs._board_owner_kanban_section()
+                kbs.large_enrollment(kbs.linear_board_entry(section, board))
+            except ValueError as exc:
+                return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
+            # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
+            if getattr(args, "rebuild", False):
+                return _cmd_linear_sync(args, recovery_board=resolved)
         if action == "show" and not kb.kanban_db_path(resolved).exists():
             recovered = _show_recovered(args, resolved)
             if recovered is not None:
@@ -5765,17 +5778,22 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             status, requested = kbs._entry(section, board)
             if requested != "linear" or status not in (kbs.SET, kbs.UNKNOWN):
                 return _err(f"kanban: refused: board {board!r} is not kanban.backend.boards.{board}: linear", 2)
-            enr = ((section.get("linear") or {}).get("boards") or {}).get(board)
+            enr = kbs.linear_board_entry(section, board)
+            try:
+                large = kbs.large_enrollment(enr)
+            except ValueError as exc:
+                return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             if (not isinstance(enr, dict)
-                    or sorted(set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
+                    or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
+                        - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set()))
-                    != list(keys) or not all(isinstance(enr[k], str) for k in keys)
+                    != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
                     or (scope and enr[kbs.INTAKE_SCOPE_KEY] != kbs.DEDICATED_TEAM)):
@@ -5783,10 +5801,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                             "(strings)" + (f", send one of {', '.join(kbs.SEND_MODES)}" if send else "")
                             + (f", {kbs.INTAKE_KEY} a list of Linear user ids" if intake_on else "")
                             + (f", {kbs.INTAKE_SCOPE_KEY}: {kbs.DEDICATED_TEAM}" if scope else ""), 2)
-            enr = ({k: enr[k] for k in keys} | ({"real_text": True} if real else {})
-                   | ({"send": kbs.SEND_DEFERRED} if kbs.send_deferred(enr) else {})
-                   | ({kbs.INTAKE_KEY: kbs.intake_creators(enr)} if intake_on else {})
-                   | ({kbs.INTAKE_SCOPE_KEY: kbs.DEDICATED_TEAM} if scope else {}))
+            enr = kbs._linear_entry(section, board)
+            if enr is None:
+                return _err(f"kanban: refused: kanban.linear.boards.{board} requires non-empty {', '.join(keys)}", 2)
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
@@ -5819,7 +5836,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None
     try:
-        lo.enroll(conn, enr["namespace"], board=board)  # idempotent for the same namespace and board
+        lo.enroll(conn, enr["namespace"], board=board, large=tr.large)  # idempotent for the same namespace and board
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
