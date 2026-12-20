@@ -159,6 +159,8 @@ def _verify_details(rows, task_ids, active_pairs):
         for tid, raw in rows:
             d = json.loads(raw)
             count, comments = d["unbound_comments"], d["comments"]
+            if "record" in d:  # Derived for display only; never a persisted field.
+                raise ValueError
             record = _RECORD_PAIR & set(d)
             if record and record != _RECORD_PAIR:   # partial pair
                 raise ValueError

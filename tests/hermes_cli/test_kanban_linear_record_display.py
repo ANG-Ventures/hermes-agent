@@ -126,6 +126,8 @@ def test_non_recovery_stage_unchanged(tmp_path):
 RAW = "RAW-SENTINEL-7f3a"
 
 BAD = {
+    "disk_record_legacy": {"record": {"status": RAW}},
+    "disk_record_with_pair": {**pair("todo", 1), "record": None},
     "status_only": {"record_status": "todo"},
     "priority_only": {"record_priority": 2},
     "unknown_status": pair(RAW, 1),
