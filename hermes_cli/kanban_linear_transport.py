@@ -729,8 +729,7 @@ class LinearTransport:
                 # The old attachment may predate a purge while unenrolled. Only a mapped, locally removed
                 # link already on this child can be retired here; never copy its former live state.
                 if (child == meta.get("task_id")
-                        and cap.linear_purged_parent_removal(self.conn, parent, child)
-                        and lo.included(self.conn, child)
+                        and not lo.link_scope(self.conn, key, allow_removed=True)
                         and ((record == tombstone and record["deleted"] is True)
                              or (isinstance(state, dict) and state.get("parent_id") == parent
                                  and state.get("child_id") == child
