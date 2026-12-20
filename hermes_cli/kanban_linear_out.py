@@ -122,19 +122,26 @@ REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # Active first (t_e5c02eab): the link kinds that make a parent REQUIRED by its child, the kernel's
 # ``kanban_db.GATING_LINK_KINDS`` (NULL kind = ``blocks``). Inclusion walks child -> parent over these only: a closed
 # descendant, or a ``derived-from`` link alone, never admits a card.
-REQUIRED_LINK_KINDS = kb.GATING_LINK_KINDS
 _INACTIVE_SQL = ", ".join(repr(s) for s in INACTIVE)
-_REQUIRED_SQL = ", ".join(repr(s) for s in REQUIRED_LINK_KINDS)
-# The same cycle-safe closure for point reads (including the inbound transaction guard) and persistent refresh.
-# Seeds include earlier cohort members even when terminal. UNION, not UNION ALL: each reached id is visited once.
-_EXCLUDED = (
-    "WITH RECURSIVE board_cards AS (SELECT id, status FROM tasks), cohort(id) AS ("
-    f" SELECT id FROM board_cards WHERE status NOT IN ({_INACTIVE_SQL})"
-    " OR id NOT IN (SELECT card FROM kanban_linear_out_excluded)"
+_REQUIRED_SQL = ", ".join(repr(s) for s in kb.GATING_LINK_KINDS)
+_SEED = (f"status NOT IN ({_INACTIVE_SQL})"
+         " OR id NOT IN (SELECT card FROM kanban_linear_out_excluded)")
+_REQUIRED_EDGE = f"COALESCE(l.kind, {kb.DEFAULT_LINK_KIND!r}) IN ({_REQUIRED_SQL})"
+# Seeds include earlier cohort members even when terminal. UNION, not UNION ALL: each id is visited once.
+_COHORT = (
+    "WITH RECURSIVE cohort(id) AS ("
+    f" SELECT id FROM tasks WHERE {_SEED}"
     " UNION SELECT l.parent_id FROM task_links l JOIN cohort ON l.child_id = cohort.id"
-    f" WHERE COALESCE(l.kind, {kb.DEFAULT_LINK_KIND!r}) IN ({_REQUIRED_SQL})"
-    " AND l.parent_id IN (SELECT id FROM board_cards))"
-    " SELECT x.card FROM kanban_linear_out_excluded x WHERE x.card NOT IN (SELECT id FROM cohort)")
+    f" WHERE {_REQUIRED_EDGE} AND EXISTS (SELECT 1 FROM tasks WHERE id = l.parent_id))")
+_EXCLUDED = _COHORT + " SELECT x.card FROM kanban_linear_out_excluded x WHERE x.card NOT IN (SELECT id FROM cohort)"
+# The point query asks the inverse question: can this candidate reach a seed over required parent -> child edges?
+# This uses the parent index instead of expanding the whole board from its seeds for each point decision.
+_POINT_INCLUDED = (
+    "WITH RECURSIVE reachable(id) AS (SELECT ?"
+    " UNION SELECT l.child_id FROM task_links l JOIN reachable ON l.parent_id = reachable.id"
+    f" WHERE {_REQUIRED_EDGE} AND EXISTS (SELECT 1 FROM tasks WHERE id = l.child_id))"
+    " SELECT 1 FROM reachable JOIN tasks USING (id)"
+    f" WHERE ({_SEED}) LIMIT 1")
 # A link with one end out of scope: never sent and never acknowledged (it goes once both ends are in), counted by
 # :func:`disposition`. A required link with an included endpoint and a missing endpoint is refused instead.
 LINK_WITHHELD = "link_withheld_cross_scope"
@@ -154,7 +161,12 @@ def included(conn: sqlite3.Connection, card: str) -> bool:
     # Most reads follow a refresh: if the card is not in the exclusion table there is no graph to walk.
     return not (_has_excluded(conn) and conn.execute(
         "SELECT 1 FROM kanban_linear_out_excluded WHERE card = ?", (card,)).fetchone()
-        and conn.execute(_EXCLUDED + " AND x.card = ?", (card,)).fetchone())
+        and not conn.execute(_POINT_INCLUDED, (card,)).fetchone())
+
+
+def excluded_cards(conn: sqlite3.Connection) -> set[str]:
+    """ID-only exclusion snapshot for one bulk selection; never retained across operations."""
+    return {r[0] for r in conn.execute(_EXCLUDED)} if _has_excluded(conn) else set()
 
 
 def refresh_excluded(conn: sqlite3.Connection) -> None:
@@ -172,30 +184,53 @@ def _exclude_inactive(conn: sqlite3.Connection) -> None:
     refresh_excluded(conn)
 
 
-def disposition(conn: sqlite3.Connection) -> tuple[int, dict, dict]:
-    """``(included count, excluded counts by status, withheld link counts by kind)``. Read only."""
-    cards = kb.list_tasks(conn, include_archived=True)
-    cohort = {card.id for card in cards if included(conn, card.id)}
+def disposition(conn: sqlite3.Connection) -> tuple[int, dict, dict, dict]:
+    """Included count, excluded by status, cross-scope links and excluded-only links (both by kind)."""
+    cohort = _COHORT if _has_excluded(conn) else "WITH cohort(id) AS (SELECT id FROM tasks)"
+    rows = conn.execute(cohort + """,
+        card_counts AS (
+            SELECT c.id IS NOT NULL AS admitted, t.status, COUNT(*) AS n
+            FROM tasks t LEFT JOIN cohort c ON c.id = t.id GROUP BY admitted, t.status
+        ), link_counts AS (
+            SELECT (cp.id IS NOT NULL) + (cc.id IS NOT NULL) AS admitted,
+                   COALESCE(l.kind, ?) AS kind, COUNT(*) AS n
+            FROM task_links l JOIN tasks p ON p.id = l.parent_id JOIN tasks c ON c.id = l.child_id
+            LEFT JOIN cohort cp ON cp.id = p.id LEFT JOIN cohort cc ON cc.id = c.id
+            WHERE cp.id IS NULL OR cc.id IS NULL GROUP BY admitted, COALESCE(l.kind, ?)
+        )
+        SELECT 'card', admitted, status, n FROM card_counts
+        UNION ALL SELECT 'link', admitted, kind, n FROM link_counts
+        ORDER BY 3
+    """, (kb.DEFAULT_LINK_KIND, kb.DEFAULT_LINK_KIND))
+    included_count = 0
     by_status: dict = {}
     withheld: dict = {}
-    for card in cards:
-        if card.id not in cohort:
-            by_status[card.status] = by_status.get(card.status, 0) + 1
-        for parent, kind in kb.parent_links(conn, card.id):
-            if link_scope(conn, f"{parent}>{card.id}") == LINK_WITHHELD:
-                withheld[kind] = withheld.get(kind, 0) + 1
-    return len(cohort), dict(sorted(by_status.items())), dict(sorted(withheld.items()))
+    excluded_only: dict = {}
+    for entity, admitted, kind, count in rows:
+        if entity == "card" and admitted:
+            included_count += count
+        else:
+            counts = by_status if entity == "card" else withheld if admitted else excluded_only
+            counts[kind] = count
+    return included_count, by_status, withheld, excluded_only
 
 
-def link_scope(conn: sqlite3.Connection, key: str) -> str:
+def link_endpoints(conn: sqlite3.Connection, parent: str, child: str) -> tuple[bool, bool]:
+    row = conn.execute("SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?), "
+                       "EXISTS (SELECT 1 FROM tasks WHERE id = ?)", (parent, child)).fetchone()
+    return bool(row[0]), bool(row[1])
+
+
+def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str]] = None) -> str:
     """'' when the link ``parent>child`` may be sent (both ends exist and are :func:`included`); :data:`LINK_WITHHELD`
     when an end is out of scope (sending it would name excluded work); a missing-endpoint reason for a required
     link with one existing included endpoint. Read only; the same answer for every caller."""
     parent, _, child = key.partition(">")
-    if not included(conn, child) or not included(conn, parent):
+    out_of_scope = (not included(conn, child) or not included(conn, parent)) if excluded is None else (
+        child in excluded or parent in excluded)
+    if out_of_scope:
         return LINK_WITHHELD
-    has_child = cap._state(conn, "card", child) is not None
-    has_parent = cap._state(conn, "card", parent) is not None
+    has_parent, has_child = link_endpoints(conn, parent, child)
     if has_child and has_parent:
         return ""
     if has_child != has_parent and parent in _gating_parents(conn, child):
@@ -392,15 +427,17 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
 
 
 _CARD_KEYS = (
-    "SELECT d.kind, d.key, d.generation FROM kanban_capture_dirty d "
-    "LEFT JOIN kanban_linear_out_confirmed c ON c.kind = d.kind AND c.key = d.key "
-    "WHERE (c.generation IS NULL OR c.generation < d.generation) AND ("
-    " (d.kind = 'card' AND d.key = :id)"
-    " OR (d.kind = 'comment' AND d.key IN (SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id"
-    "  UNION SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = :id))"
-    " OR (d.kind = 'link' AND (substr(d.key, 1, length(:id) + 1) = :id || '>'"
-    "  OR substr(d.key, -length(:id) - 1) = '>' || :id))) "
-    "ORDER BY d.generation, d.kind, d.key"
+    "WITH card_keys(kind, key, generation) AS ("
+    " SELECT kind, key, generation FROM kanban_capture_dirty WHERE kind = 'card' AND key = :id"
+    " UNION ALL SELECT kind, key, generation FROM kanban_capture_dirty WHERE kind = 'comment' AND key IN ("
+    "  SELECT CAST(id AS TEXT) FROM task_comments WHERE task_id = :id"
+    "  UNION SELECT CAST(comment_id AS TEXT) FROM kanban_capture_retained WHERE task_id = :id)"
+    " UNION ALL SELECT kind, key, generation FROM kanban_capture_dirty WHERE kind = 'link'"
+    "  AND (substr(key, 1, length(:id) + 1) = :id || '>' OR substr(key, -length(:id) - 1) = '>' || :id))"
+    " SELECT d.kind, d.key, d.generation FROM card_keys d"
+    " LEFT JOIN kanban_linear_out_confirmed c ON c.kind = d.kind AND c.key = d.key"
+    " WHERE c.generation IS NULL OR c.generation < d.generation"
+    " ORDER BY d.generation, d.kind, d.key"
 )
 
 
