@@ -5859,10 +5859,14 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             return _fail(f"kanban: checkpoint refused: {exc}", 3)
     if getattr(args, "checkpoint_bootstrap", False) and not dry_run:
         # Explicit operator request: one provider read, never on an ordinary tick. Refusals leave it pending.
+        # By design it never polls or flushes (Prism 2092405c6b18): pending local writes need an ordinary
+        # linear-sync first, so the only provider traffic of a bootstrap is the read.
         try:
             got = checkpoint.bootstrap(conn, board, enr, capture, tr)
         except (checkpoint.CheckpointError, klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
             print(f"checkpoint: bootstrap refused: {exc}")
+            if "local changes" in str(exc):
+                print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")
             return 3, tr
         if got["already_clean"]:
             print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")

@@ -68,6 +68,12 @@ def _excluded_ok(pairs):
             and len({p[0] for p in pairs}) == len({p[1] for p in pairs}) == len(pairs))
 
 
+# Version 2 digests bind the informational record rows (status/priority). A version 1 witness, written before them,
+# is read but never confirmed, published or rebuilt from: only an explicit bootstrap recertifies it as version 2.
+FORMAT = 2
+LEGACY_FORMAT = "checkpoint predates record rows (version 1); recertify with linear-sync --checkpoint-bootstrap"
+
+
 def excluded_pairs(obj):
     return {tuple(p) for p in (obj or {}).get("excluded", ())}
 
@@ -97,7 +103,7 @@ def read(path):
              and ("excluded" not in obj or _excluded_ok(obj["excluded"]))
              and set(obj) - {"previous", "excluded"} == {"version", "scope", "incarnation", "file", "generation",
                                                          "state", "digest", "serial"}
-             and obj["version"] == 1 and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
+             and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
              and isinstance(obj["incarnation"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["incarnation"])
              and isinstance(obj["serial"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["serial"])
@@ -303,7 +309,7 @@ def prepare(conn, board, settings, enrollment):
                 _require(_archived_owner(conn, {"incarnation": old, "scope": expected_scope}),
                          "missing previous enrollment")
             if obj is None or obj["state"] == "retired":
-                _changed(path, {"version": 1, "scope": expected_scope, "incarnation": now.enrollment_id,
+                _changed(path, {"version": FORMAT, "scope": expected_scope, "incarnation": now.enrollment_id,
                                 "file": opened, "generation": now.revision,
                                 **({"previous": old} if old else {})}, "pending")
             conn.execute(f"CREATE TABLE {TABLE} (incarnation TEXT PRIMARY KEY, scope TEXT NOT NULL)")
@@ -546,10 +552,10 @@ def _rows(conn, tr, carried=frozenset(), unproven=None):
         if kind != "link":
             continue
         parent, _, child = key.partition(">")
+        # Before active or deleted handling: exactly one excluded endpoint, in either direction, is refused.
+        _require((parent in allowed) == (child in allowed), f"link {key}: crosses the excluded identity set")
         if child in allowed:
-            # Its record lives on the excluded issue. Only an edge wholly inside the excluded set is left out.
-            _require(parent in allowed, f"link {key}: crosses the excluded identity set")
-            continue
+            continue   # its record lives on the excluded issue; the edge is wholly inside the excluded set
         if key not in stamps and key in carried_removals and key not in active:
             # A typed removal proven by a retired same-scope incarnation.
             link_kind, value = carried_removals[key]
@@ -594,6 +600,9 @@ def publish(conn, board, settings, enrollment, tr):
         db, _ = _bound(conn)
         with _lock(_path(db)):
             now, path, obj = _ready(conn, board, settings, enrollment)
+            if obj["version"] != FORMAT:
+                _mark_pending(path, obj)   # never confirm or republish an old-format digest on an ordinary tick
+                raise CheckpointError(LEGACY_FORMAT)
             # A stable idle sync does not scan the provider or re-hash the board.
             if obj["state"] == "clean":
                 if now.revision != obj["generation"]:
@@ -634,9 +643,11 @@ def bootstrap(conn, board, settings, enrollment, tr):
         db, _ = _bound(conn)
         with kb.write_txn(conn), _lock(_path(db)):
             now, path, obj = _ready(conn, board, settings, enrollment)
-            if obj["state"] == "clean" and now.revision == obj["generation"]:
+            if obj["state"] == "clean" and obj["version"] == FORMAT and now.revision == obj["generation"]:
                 return {"generation": now.revision, "already_clean": True}
-            _require(obj["state"] == "pending", f"checkpoint is {obj['state']}")
+            # A version 1 witness, clean or pending, is recertified by the full comparison below.
+            _require(obj["state"] == "pending" or (obj["state"] == "clean" and obj["version"] != FORMAT),
+                     f"checkpoint is {obj['state']}")
             pairs = _local_excluded(conn)
             _require(len(pairs) <= EXCLUDED_MAX,
                      f"{len(pairs)} mapped excluded cards exceed the bound of {EXCLUDED_MAX}; operator decision needed")
@@ -661,7 +672,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
             for kind, key, generation, record in unproven:
                 conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
                              (kind, key, generation, projection_proof(record)))
-            next_obj = {**obj, "generation": now.revision}
+            next_obj = {**obj, "version": FORMAT, "generation": now.revision}
             next_obj.pop("excluded", None)
             if pairs:
                 next_obj["excluded"] = pairs

@@ -212,6 +212,8 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             _checked(sep and child == tid and edges._TASK_ID_RE.fullmatch(parent) and parent != child
                      and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
                      f"issue {iid}: malformed link or missing endpoint")
+            # Before active or deleted handling: an edge from an excluded record onto an included one crosses.
+            _checked(parent not in excluded_tasks, f"issue {iid}: link crosses the excluded identity set")
             if "deleted" in entry:
                 # Only a surviving child is needed for a removal; it never enters the active graph.
                 try:
@@ -296,6 +298,7 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
         if witness is not None:
             _checked(witness["scope"] == cp.scope(board, settings), "checkpoint scope mismatch")
             _checked(witness["state"] == "clean", f"checkpoint is {witness['state']}")
+            _checked(witness["version"] == cp.FORMAT, cp.LEGACY_FORMAT)
         if bind is not None:
             transport = bind()
         excluded = cp.excluded_pairs(witness)

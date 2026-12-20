@@ -61,8 +61,12 @@ def _mutations(fake, start):
     return [op for op in fake.ops()[start:] if op.endswith(("Create", "Update", "Delete", "Archive"))]
 
 
-def pilot(tmp_path, monkeypatch):
-    """Legacy enrollment, then opt-in: the witness is pending and ordinary publication cannot certify it."""
+def pilot(tmp_path, monkeypatch, cross=None, deleted=False):
+    """Legacy enrollment, then opt-in: the witness is pending and ordinary publication cannot certify it.
+
+    ``cross``: also link the terminal card with an included one, ``"from_excluded"`` (x>b) or ``"into_excluded"``
+    (b>x); ``deleted`` removes that link (a confirmed typed tombstone) before the card is archived.
+    """
     fake = PilotLinear()
     _inject(monkeypatch, fake)
     with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
@@ -74,7 +78,14 @@ def pilot(tmp_path, monkeypatch):
         kb.link_tasks(conn, a, b, kind="derived-from")
         ca = kb.add_comment(conn, a, "synthetic", LEGACY_COMMENT)
         kb.add_comment(conn, x, "synthetic", "terminal comment")
+        edge = {"from_excluded": (x, b), "into_excluded": (b, x)}.get(cross)
+        if edge:
+            kb.link_tasks(conn, *edge, kind="derived-from")
     assert cli("linear-sync")["exit"] == 0
+    if edge and deleted:
+        with contextlib.closing(kb.connect()) as conn:
+            assert kb.unlink_tasks(conn, *edge)
+        assert cli("linear-sync")["exit"] == 0
     with contextlib.closing(kb.connect()) as conn:
         assert kb.archive_task(conn, x)
     assert cli("linear-sync")["exit"] == 0
@@ -188,6 +199,12 @@ def _cross(fake, task, other):
                           "state": {"parent_id": other, "child_id": task, "kind": "derived-from"}}
 
 
+def _cross_deleted(fake, task, other):
+    # A confirmed typed tombstone on an included record whose other endpoint is the excluded card.
+    key = f"{other}>{task}"
+    _meta(fake, task)["links"][key] = {"key": key, "kind": "link", "deleted": True, "removed_kind": "derived-from"}
+
+
 def _description(fake, task):
     fake.issues[_iid(fake, task)]["description"] += "\nperson change"
 
@@ -202,8 +219,10 @@ CASES = {
     "changed_description": (lambda f, a, b, x: _description(f, a), "does not match local source"),
     "changed_status": (lambda f, a, b, x: _status(f, b), "does not match local source"),
     "changed_priority": (lambda f, a, b, x: _priority(f, a), "does not match local source"),
-    "cross_link": (lambda f, a, b, x: _cross(f, b, x), "missing endpoint"),
+    "cross_link": (lambda f, a, b, x: _cross(f, b, x), "crosses the excluded identity set"),
     "cross_into_excluded": (lambda f, a, b, x: _cross(f, x, b), "missing endpoint"),
+    "cross_deleted_from_excluded": (lambda f, a, b, x: _cross_deleted(f, b, x), "crosses the excluded identity set"),
+    "cross_deleted_into_excluded": (lambda f, a, b, x: _cross_deleted(f, x, b), "missing endpoint in excluded set"),
 }
 
 
@@ -248,7 +267,12 @@ def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):
     step = cli('linear-sync', '--checkpoint-bootstrap')
     assert _mutations(fake, n) == []
     assert step['exit'] == 3 and _execution_dump() == before
+    assert 'run an ordinary linear-sync first' in step['stdout'], step
     assert cp.read(_witness())['state'] == 'pending'
+    # The documented order: an ordinary sync sends the write, then the explicit bootstrap certifies.
+    assert cli('linear-sync')['exit'] == 0
+    step = cli('linear-sync', '--checkpoint-bootstrap')
+    assert step['exit'] == 0 and 'checkpoint: bootstrapped' in step['stdout'], step
 
 
 def test_bootstrap_scope_refusals(tmp_path, monkeypatch):
@@ -287,3 +311,75 @@ def test_witness_rejects_malformed_or_oversized_exclusions(tmp_path):
             cp.read(path)
     path.write_bytes(json.dumps({**base, "excluded": [["t_0000000a", iid]]}).encode())
     assert cp.read(path)["excluded"] == [["t_0000000a", iid]]
+
+
+@pytest.mark.parametrize("cross", ["from_excluded", "into_excluded"])
+def test_crossing_tombstone_refused_by_remote_recovery_and_local_projection(tmp_path, monkeypatch, cross):
+    # Prism cb5a9855ca1d: exactly one excluded endpoint refuses before active or deleted handling, both directions.
+    # A confirmed tombstone is the reachable case: an ACTIVE edge onto an archived card never settles (local changes
+    # remain), and its remote form is covered by the cross_link / cross_into_excluded cases above.
+    fake, a, b, x, _ = pilot(tmp_path, monkeypatch, cross=cross, deleted=True)
+    parent, child = (x, b) if cross == "from_excluded" else (b, x)
+    key = f"{parent}>{child}"
+    pending, before = _witness().read_bytes(), _execution_dump()
+    n = len(fake.requests)
+    # Remote recovery: the provider record of the edge is read first and refused.
+    assert key in _meta(fake, child)["links"]
+    step = cli("linear-sync", "--checkpoint-bootstrap")
+    assert step["exit"] == 3 and "bootstrap refused" in step["stdout"], step
+    assert ("crosses the excluded identity set" in step["stdout"] or "missing endpoint" in step["stdout"]), step
+    # Local projection: with the provider record gone, the local mapped edge alone still refuses.
+    _meta(fake, child)["links"].pop(key)
+    step = cli("linear-sync", "--checkpoint-bootstrap")
+    assert step["exit"] == 3 and f"link {key}: crosses the excluded identity set" in step["stdout"], step
+    assert _witness().read_bytes() == pending and _proofs() == 0 and _execution_dump() == before
+    assert _mutations(fake, n) == []
+    refused("checkpoint is pending")
+
+
+def _as_version_1():
+    # A clean witness written by #1144 (deployed 8c6284df): same digest bytes, version 1. Digest equality alone must
+    # never promote it.
+    obj = cp.read(_witness())
+    assert obj["state"] == "clean" and obj["version"] == cp.FORMAT
+    cp._store(_witness(), {**obj, "version": 1})
+    return _witness().read_bytes()
+
+
+def test_old_format_clean_witness_needs_explicit_recertification(tmp_path, monkeypatch):
+    # Prism 094d17871468: neither the bootstrap shortcut nor the ordinary idle shortcut confirms a version 1 witness.
+    fake, a, b, x, ca = pilot(tmp_path, monkeypatch)
+    assert cli("linear-sync", "--checkpoint-bootstrap")["exit"] == 0
+    old = _as_version_1()
+    with monkeypatch.context() as ctx:   # unchanged revision, cold: refused, not "inventory does not match"
+        (tmp_path / "v1").mkdir()
+        cold(tmp_path / "v1", ctx)
+        refused("predates record rows")
+    n = len(fake.http)
+    for _ in range(2):   # ordinary sync never confirms or republishes it, on this tick or the next
+        step = cli("linear-sync")
+        assert "checkpoint: confirmed" not in step["stdout"] and "predates record rows" in step["stdout"], step
+        assert cp.read(_witness())["state"] == "pending" and cp.read(_witness())["version"] == 1
+    assert "RecoveryIssues" not in fake.http[n:]
+    refused("checkpoint is pending")
+    # Explicit recertification reads the provider and publishes version 2; then the cold rebuild matches.
+    step = cli("linear-sync", "--checkpoint-bootstrap")
+    assert step["exit"] == 0 and "checkpoint: bootstrapped" in step["stdout"] and "excluded=1" in step["stdout"], step
+    assert cp.read(_witness())["version"] == cp.FORMAT and cp.read(_witness())["state"] == "clean"
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    with monkeypatch.context() as ctx:
+        cold(tmp_path, ctx)
+        matched()
+    assert old != _witness().read_bytes()
+
+
+def test_old_format_clean_witness_with_altered_provider_refuses(tmp_path, monkeypatch):
+    fake, a, b, x, _ = pilot(tmp_path, monkeypatch)
+    assert cli("linear-sync", "--checkpoint-bootstrap")["exit"] == 0
+    old = _as_version_1()
+    _status(fake, b)
+    n, before = len(fake.requests), _execution_dump()
+    step = cli("linear-sync", "--checkpoint-bootstrap")   # on the clean version 1 witness: no shortcut
+    assert step["exit"] == 3 and "does not match local source" in step["stdout"], step
+    assert "already clean" not in step["stdout"]
+    assert _witness().read_bytes() == old and _execution_dump() == before and _mutations(fake, n) == []
