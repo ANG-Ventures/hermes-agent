@@ -54,6 +54,7 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 
+from hermes_cli import kanban_backend_setting as settings
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
@@ -136,6 +137,16 @@ def _signature(doc: str) -> tuple[str, dict]:
     return re.search(r"\{\s*(\w+)\s*\(", body).group(1), types
 
 
+def _mutation_order(queued: list) -> list:
+    objects, last = [], {}
+    for n, (op, v) in enumerate(queued):
+        if op == "AttachmentCreate":
+            last[(v["input"]["issueId"], v["input"]["url"])] = n
+        else:
+            objects.append(n)
+    return objects + sorted(last.values())
+
+
 class TransportRefused(RuntimeError):
     """Refused before any write; ``code`` is the reason the caller reports as pending."""
 
@@ -156,9 +167,20 @@ def linear_id(remote_id: str) -> str:
 SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
 # B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
 REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
+LARGE_BODY_CHARS = 62_616
+# Measured synthetic KAN envelope, not an advertised provider limit or quota guarantee.
+LARGE_METADATA_BYTES, LARGE_REQUEST_BYTES = 261_077, 261_457
+REQUEST_TOO_LARGE = "request_bytes_exceeded"
+METADATA_TOO_LARGE = "attachment_metadata_bytes_exceeded"
+COMMENT_INDEX_TOO_LARGE = "attachment_comment_index_exceeded"
 
 
-def _project(field: str, text: Any, real_text: bool = False) -> str:
+def _request_size(op: str, doc: str, variables: dict) -> int:
+    # Keep the preflight in the GraphQL client's JSON format. _post also checks the actual bytes.
+    return len(json.dumps({"query": doc, "variables": variables, "operationName": op}).encode())
+
+
+def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
     :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
@@ -168,7 +190,7 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
         raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
-        caps = {**caps, "body": REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
+        caps = {**caps, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY, "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
@@ -182,7 +204,7 @@ def _project(field: str, text: Any, real_text: bool = False) -> str:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
-def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False) -> str:
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
     ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
     :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
@@ -193,7 +215,7 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
         if rev.kind == "card":
             if texts:
                 _project("title", st.get("title"), real_text)
-                _project("body", st.get("body"), real_text)
+                _project("body", st.get("body"), real_text, large=large)
             if st.get("status") not in eg.STATUSES:
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
@@ -240,11 +262,14 @@ class Unbound:
         e = self.enrollment
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-            real_text=bool(e.get("real_text")), intake="intake_creators" in e)
+            real_text=bool(e.get("real_text")), intake="intake_creators" in e,
+            large=e.get(settings.ENROLLMENT_PROFILE_KEY) == settings.LARGE_ENROLLMENT)
     def bind_recovery(self) -> "LinearTransport":
         """Open a viewer-verified inventory reader without access to any SQLite connection."""
         e = self.enrollment
-        return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post)
+        return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
+                               real_text=bool(e.get("real_text")),
+                               large=e.get(settings.ENROLLMENT_PROFILE_KEY) == settings.LARGE_ENROLLMENT)
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -349,11 +374,14 @@ def comment_hash(text: Optional[str]) -> str:
 class LinearTransport:
     def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
-                 real_text: bool = False, intake: bool = False) -> None:
+                 real_text: bool = False, intake: bool = False, large: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
+        if large and not real_text:
+            raise TransportRefused("large_enrollment_requires_real_text")
+        self.large = large
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.token: Optional[str] = None
@@ -390,6 +418,8 @@ class LinearTransport:
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
         if is_mutation(DOCS[op]):
             lc.check_team_pin(op, variables, self.team_id, self.owned, ("IssueUpdate",))
+            if self.large:
+                self._check_request_size(op, DOCS[op], variables)
             if self._collect is not None:   # a batch is being put together: simulate, queue, never send here
                 data, err = self._simulate(op, variables)
                 if not err:   # a write the copy refuses (an existing id) would fail the same way: not queued
@@ -401,13 +431,26 @@ class LinearTransport:
                 return served
         return self._request(op, DOCS[op], variables)[:2]
 
+    @staticmethod
+    def _check_request_size(op: str, doc: str, variables: dict) -> None:
+        if _request_size(op, doc, variables) > LARGE_REQUEST_BYTES:
+            raise TransportRefused(f"{REQUEST_TOO_LARGE}:{op} (cap {LARGE_REQUEST_BYTES})")
+
+    def _post(self, url, body, headers, timeout):
+        if len(body) > LARGE_REQUEST_BYTES:
+            raise TransportRefused(f"{REQUEST_TOO_LARGE} (cap {LARGE_REQUEST_BYTES})")
+        return self.post(url, body, headers, timeout)
+
     def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
         for _ in range(3):
             if self.token is None:
                 self.token = self.token_source()
             try:
-                r = lc.graphql(self.post, LINEAR_API_URL, self.token, op, doc, variables, 30.0)
+                r = lc.graphql(self._post if self.large else self.post, LINEAR_API_URL, self.token,
+                               op, doc, variables, 30.0)
+            except TransportRefused:
+                raise
             except Exception as exc:
                 raise LinearError(f"{op}: no reply ({type(exc).__name__})") from None
             if 300 <= r.status < 400:
@@ -520,30 +563,69 @@ class LinearTransport:
         ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
         the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
         uncertain; resent next time under the same ids)."""
-        failed: dict = {}
-        owners: list = []   # queued mutation index -> revision index
         self._collect, self._sim_issues, self._sim_comments = [], {}, {}
         try:
-            for i, rev in enumerate(revs):
-                start = len(self._collect)
-                self.last_refusal = ""
-                try:
-                    if not self._written(rev):
-                        self.send(rev)
-                except Exception as exc:
-                    failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
-                owners += [i] * (len(self._collect) - start)
+            failed, owners = self._collect_revisions(revs)
             queued = self._collect
         finally:
             self._collect, self._sim_issues, self._sim_comments = None, {}, {}
         if not queued:
             return failed, False
-        order = [n for n, (op, _) in enumerate(queued) if op != "AttachmentCreate"]
-        last: dict = {}
-        for n, (op, v) in enumerate(queued):
-            if op == "AttachmentCreate":
-                last[(v["input"]["issueId"], v["input"]["url"])] = n
-        order += sorted(last.values())
+        order = _mutation_order(queued)
+        for op, doc, variables, alias_of in self._write_requests(queued, order):
+            data, err, paths = self._request(op, doc, variables)
+            for alias, n in alias_of.items():
+                if not err:   # W7: any error may have rolled back this request
+                    self._keep_stored(*queued[n], (data or {}).get(alias))
+                if alias in paths:
+                    for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
+                              {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
+                               and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
+                        failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
+            if err:
+                # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
+                return failed, True
+        return failed, False
+
+    def _collect_revisions(self, revs: list) -> tuple[dict, list]:
+        failed, owners = {}, []
+        for i, rev in enumerate(revs):
+            start = len(self._collect)
+            owned = self.owned.copy() if self.large else None
+            self.last_refusal = ""
+            try:
+                if not self._written(rev):
+                    self.send(rev)
+            except Exception as exc:
+                failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+                if self.large:
+                    # A revision may have simulated an issue/comment before its attachment was refused.
+                    # Discard its entire write set and reconstitute only the prior successful simulation.
+                    self.owned = owned
+                    if len(self._collect) > start:
+                        del self._collect[start:]
+                        self._sim_issues, self._sim_comments = {}, {}
+                        for op, variables in self._collect:
+                            self._simulate(op, variables)
+            owners += [i] * (len(self._collect) - start)
+        return failed, owners
+
+    def _write_requests(self, queued: list, order: list):
+        doc, variables, aliases = self._batch_document(queued, order)
+        if not self.large or _request_size("WriteBatch", doc, variables) <= LARGE_REQUEST_BYTES:
+            yield "WriteBatch", doc, variables, aliases
+        elif len(order) == 1:
+            # Aliasing itself adds bytes. Each unaliased operation passed preflight before simulation.
+            n = order[0]
+            op, variables = queued[n]
+            yield op, DOCS[op], variables, {_signature(DOCS[op])[0]: n}
+        else:
+            mid = len(order) // 2
+            yield from self._write_requests(queued, order[:mid])
+            yield from self._write_requests(queued, order[mid:])
+
+    @staticmethod
+    def _batch_document(queued: list, order: list) -> tuple[str, dict, dict]:
         heads, fields, variables, alias_of = [], [], {}, {}
         for a, n in enumerate(order):
             op, v = queued[n]
@@ -553,18 +635,7 @@ class LinearTransport:
             heads += [f"$m{a}_{k}: {t}" for k, t in types.items()]
             variables.update({f"m{a}_{k}": v[k] for k in types})
             alias_of[f"m{a}"] = n
-        data, err, paths = self._request("WriteBatch", f"mutation WriteBatch({', '.join(heads)}) {{ "
-                                          + " ".join(fields) + " }", variables)
-        for alias, n in alias_of.items():
-            if not err:   # W7: each alias's reply carries the stored form of what it wrote; any error: maybe undone
-                self._keep_stored(*queued[n], (data or {}).get(alias))
-            if alias in paths:
-                for i in ({owners[n]} if queued[n][0] != "AttachmentCreate" else
-                          {owners[m] for m, (op, v) in enumerate(queued) if op == "AttachmentCreate"
-                           and v["input"]["issueId"] == queued[n][1]["input"]["issueId"]}):
-                    failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
-        # an error naming no alias (the whole document refused) may have applied nothing: every revision uncertain
-        return failed, bool(paths & set(alias_of)) or bool(err and not paths & set(alias_of))
+        return f"mutation WriteBatch({', '.join(heads)}) {{ " + " ".join(fields) + " }", variables, alias_of
 
     def _written(self, rev: lo.Revision) -> bool:
         """An earlier revision of this batch already wrote ``rev`` as it is (a link's implicit create of its child's
@@ -834,6 +905,11 @@ class LinearTransport:
         c = meta.get("card")
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
+        if self.large:
+            if len(meta.get("comments", {})) > lo.LARGE_MAX_COMMENTS:
+                raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {lo.LARGE_MAX_COMMENTS})")
+            if len(json.dumps(meta).encode()) > LARGE_METADATA_BYTES:
+                raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
         self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
                                                     "title": "kanban card", "metadata": meta}})
 
@@ -933,7 +1009,7 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text)
+        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large)
         if not self.last_refusal:
             if rev.kind == "link":
                 reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
@@ -954,6 +1030,11 @@ class LinearTransport:
                            {**rev.payload, "state": {**st, "title": title, "body": body}})
 
     def send(self, rev: lo.Revision) -> None:
+        if self.large and self._collect is None:
+            failed, alias_error = self.send_batch([rev])
+            if failed or alias_error:
+                raise LinearError(failed.get(0, "mutation not applied"))
+            return
         if self.refusal(rev):
             raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
         self._expect[(rev.kind, rev.remote_id)] = (rev.payload, lo._loose(self.conn, rev))
@@ -969,7 +1050,8 @@ class LinearTransport:
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
-        title, body = _project("title", wt, self.real_text), _project("body", wb, self.real_text)
+        title = _project("title", wt, self.real_text)
+        body = _project("body", wb, self.real_text, large=self.large)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         iid = linear_id(rev.remote_id)
@@ -1155,6 +1237,8 @@ class LinearTransport:
             return record
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
+            if self.large and not got:
+                return None  # the object alone is not a recoverable record after a split write
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
                 live = comment_hash(node.get("body"))   # W7: or the form Linear returned for that very write
@@ -1173,6 +1257,10 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
+        if self.large:
+            # The issue can land in one chunk and its updated recovery record in a later chunk.
+            facts["record_stale"] = (not _same(issue.get("title"), card.get("title")) or not self._ours(
+                "card", issue["id"], issue.get("description") or "", card.get("body")))
         if native:
             facts = {"record_stale": (issue.get("title") != card.get("title") or
                                      not self._ours("card", issue["id"], issue.get("description") or "",
@@ -1412,7 +1500,7 @@ class DryRunTransport(LinearTransport):
         self.counts["link"] += 1
 
     def _call(self, op: str, variables: dict) -> tuple[dict, str]:
-        if is_mutation(DOCS[op]):
+        if not self.large and is_mutation(DOCS[op]):
             self.recorded.append(op)
         return super()._call(op, variables)
 
@@ -1423,12 +1511,11 @@ class DryRunTransport(LinearTransport):
         return super()._request(op, doc, variables)
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
-        failed: dict = {}
-        for i, rev in enumerate(revs):
-            self.last_refusal = ""
-            try:
-                if not self._written(rev):
-                    self.send(rev)
-            except Exception as exc:
-                failed[i] = self.last_refusal or f"{type(exc).__name__}: {exc}"
+        start = len(self._collect)
+        failed, owners = self._collect_revisions(revs)
+        if self.large:
+            queued = self._collect[start:]
+            order = _mutation_order(queued)
+            if order:
+                self.recorded.extend(op for op, *_ in self._write_requests(queued, order))
         return failed, False

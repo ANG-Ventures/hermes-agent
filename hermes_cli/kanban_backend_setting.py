@@ -144,6 +144,27 @@ def send_deferred(entry: Any) -> bool:
     return isinstance(entry, dict) and entry.get("send") == SEND_DEFERRED
 
 
+ENROLLMENT_PROFILE_KEY = "enrollment_profile"
+LARGE_ENROLLMENT = "large"
+
+
+def large_enrollment(entry: Any) -> bool:
+    """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
+    if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
+        return False
+    if entry[ENROLLMENT_PROFILE_KEY] != LARGE_ENROLLMENT:
+        raise ValueError(f"{ENROLLMENT_PROFILE_KEY} must be exactly {LARGE_ENROLLMENT!r}")
+    if not real_text_approved(entry) or not send_deferred(entry):
+        raise ValueError(f"{ENROLLMENT_PROFILE_KEY}: {LARGE_ENROLLMENT} requires approved real_text and send: deferred")
+    return True
+
+
+def linear_board_entry(section: dict, board: str) -> Any:
+    linear = section.get("linear")
+    boards = linear.get("boards") if isinstance(linear, dict) else None
+    return boards.get(board) if isinstance(boards, dict) else None
+
+
 INTAKE_KEY = "intake_creators"
 _LINEAR_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
@@ -180,21 +201,26 @@ def intake_scope_hold(board: str, entry: Any, section: Any = None) -> Optional[s
     return f"team_shared: team also configured for board(s) {', '.join(others)}" if others else None
 
 
-def _linear_entry(section: dict, board: str) -> Optional[dict]:
-    linear = section.get("linear")
-    boards = linear.get("boards") if isinstance(linear, dict) else None
-    entry = boards.get(board) if isinstance(boards, dict) else None
+def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optional[dict]:
+    entry = linear_board_entry(section, board)
+    try:
+        large = large_enrollment(entry)
+    except ValueError:
+        if strict:
+            raise
+        return None
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
     creators = intake_creators(entry)
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
+            | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 
 
-def linear_enrollment(board: Optional[str]) -> Optional[dict]:
-    """``kanban.linear.boards.<board>`` when the board's effective backend is ``linear``, else None. Never raises;
+def linear_enrollment(board: Optional[str], *, strict: bool = False) -> Optional[dict]:
+    """``kanban.linear.boards.<board>`` when the board's effective backend is ``linear``, else None. Invalid opt-ins raise only with ``strict``;
     skips :func:`resolve_backend`'s profile-file diagnosis (a verb or tick calls this)."""
     from hermes_cli import kanban_db as kb
 
@@ -203,7 +229,7 @@ def linear_enrollment(board: Optional[str]) -> Optional[dict]:
         section = _board_owner_kanban_section()
     except Exception:
         return None
-    return _linear_entry(section, slug) if _entry(section, slug) == (SET, LINEAR) else None
+    return _linear_entry(section, slug, strict=strict) if _entry(section, slug) == (SET, LINEAR) else None
 
 
 def resolve_backend(board: Optional[str]) -> BackendSetting:

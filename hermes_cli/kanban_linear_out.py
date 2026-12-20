@@ -164,7 +164,10 @@ def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str
     return LINK_WITHHELD
 
 
-def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
+LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
+
+
+def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[str]:
     """A fresh enrollment whose included cards exceed the egress caps (``MAX_CARDS`` cards, ``MAX_COMMENTS``
     comments on one card) is refused whole, never truncated. Computed in a transaction that is rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
@@ -175,9 +178,10 @@ def _size_refusal(conn: sqlite3.Connection) -> Optional[str]:
         cards, most = cap.linear_enrollment_size(conn)
     finally:
         conn.execute("ROLLBACK")
-    if cards > eg.MAX_CARDS or most > eg.MAX_COMMENTS:
-        return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {eg.MAX_CARDS}) and up to {most} "
-                f"comment(s) on one of them (cap {eg.MAX_COMMENTS}); nothing enrolled, nothing sent")
+    card_cap, comment_cap = (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS)
+    if cards > card_cap or most > comment_cap:
+        return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
+                f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
     return None
 
 
@@ -307,7 +311,8 @@ def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
     return boards
 
 
-def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None) -> cap.Enrollment:
+def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
+           large: bool = False) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
     the slug written in the owner row (default: the board owning the file). A file whose owner row names another
     board, or another enrollment, is refused."""
@@ -327,7 +332,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         if kept and kept != {board}:   # the remote id map unenrol kept is adopted only by the board that sent it
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
                                    f"{sorted(kept)!r}, not {board!r}; nothing changed")
-        too_large = _size_refusal(conn) if current is None else None
+        too_large = _size_refusal(conn, large=large) if current is None else None
         if too_large:
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):
@@ -1245,7 +1250,10 @@ def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.E
     enr = cap.enrollment(conn)
     if not enrollment_id or enr is None or enr.enrollment_id != enrollment_id:
         raise repair("its outbound state belongs to no live enrollment of this file")
-    settings = linear_enrollment(board) if board else None
+    try:
+        settings = linear_enrollment(board, strict=True) if board else None
+    except ValueError as exc:
+        raise LinearOutRefused(REFUSE_REPAIR, f"refused: kanban.linear.boards.{board}.{exc}") from exc
     if settings is None:
         raise repair(f"kanban.backend.boards.{board or '<none>'} is not linear with a complete kanban.linear entry")
     if settings["namespace"] != enr.namespace:
