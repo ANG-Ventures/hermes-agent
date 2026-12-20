@@ -126,8 +126,10 @@ def format_text(view: Dict[str, Any]) -> str:
     if "recovery" in view:
         rec = view["recovery"]
         lines += ["", "Recovery completeness: unknown", "  Body: " + rec["card_body"],
-                  f"  Comments: {rec['comment_text']} ({rec['unbound_comments']} unbound, not imported)"]
-        lines.extend(f"    {c['id']} ({c['remote_id']}): {_quoted(c['body'])}" for c in view["comments"])
+                  f"  Comments [{rec['comment_coverage']}]: {rec['comment_text']} "
+                  f"({rec['unbound_comments']} unbound, not imported)"]
+        lines.extend(f"    {c['id']} ({c['remote_id']}, {c['body_verification']}): {_quoted(c['body'])}"
+                     for c in view["comments"])
         removed = [{"id": link["id"], "kind": link["kind"] or "kind unavailable"} for link in rec["removed_links"]]
         lines.append("  Removed parents: " + _links(removed))
     lines += ["", "Unavailable (not held by a stage; not shown, not inferred):",

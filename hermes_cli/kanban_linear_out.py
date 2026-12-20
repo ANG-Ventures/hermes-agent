@@ -674,7 +674,7 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     except Exception:
         return PENDING, "read_failed", 1
     status, reason = _after_send(conn, rev, remote, after, raised, comments)
-    if raised and status == PENDING and rev.kind == "link":
+    if raised and status == PENDING and rev.kind in ("comment", "link"):
         reason = getattr(transport, "last_refusal", "") or reason
     return status, reason, 1
 
@@ -694,6 +694,8 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         # Leave capture dirty so a later matching read can settle it; do not use the card-text release workflow.
         return CONFLICT, (f"comment {rev.key}: comment_edit_append_only; preserve the revision as a new comment "
                           "and restore the original locally before syncing again")
+    if rev.kind == "comment" and remote and remote.get("comment_refusal"):
+        return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
     found = _texts(remote)
     if rev.kind == "card" and found is not None and origin_in_linear(
             found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):
@@ -729,6 +731,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
+    if rev.kind == "comment" and remote and remote.get("comment_refusal"):
+        return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"

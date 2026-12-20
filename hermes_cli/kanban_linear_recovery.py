@@ -161,12 +161,17 @@ def _inventory(transport, enrollment):
             _checked(isinstance(cid, str) and cid in live and cid not in bound,
                      f"issue {iid}: missing or multiply bound comment")
             comment = live[cid]
-            _checked(_actor(comment, "user") == app
-                     and entry.get("h") == lt.comment_hash(comment["body"]),
-                     f"issue {iid}: migrated comment differs or cannot be verified")
+            _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
+            body = comment["body"]
+            if lt.COMMENT_EXACT_V1 in entry:
+                _checked(entry == lt.comment_entry(cid, body), f"issue {iid}: exact comment body or index differs")
+            else:
+                _checked(entry == {"id": cid, "h": lt.comment_hash(body)},
+                         f"issue {iid}: legacy comment differs or cannot be read")
             seen_comments.add(key)
             bound.add(cid)
-            comments.append({"id": int(key), "remote_id": cid, "body": comment["body"]})
+            exact = {lt.COMMENT_EXACT_V1: entry[lt.COMMENT_EXACT_V1]} if lt.COMMENT_EXACT_V1 in entry else {}
+            comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
         details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
         pending_links.append((iid, tid, links))
