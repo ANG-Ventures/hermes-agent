@@ -158,14 +158,39 @@ def test_typed_removal_survives_lost_reply_purge_and_two_cold_starts(tmp_path, m
         pid, cid = (_rid(source, "card", t) for t in (p, c))
         assert kb.unlink_tasks(source, p, c)
         fake.lose.add("AttachmentCreate")
-        if batched:
-            step = cli("linear-sync")
-            assert step["exit"] == 0, step
-            assert "WriteBatch" in fake.http
-        else:
+        post = fake.post
+        failed_read = False
+
+        def lose_readback(*args):
+            nonlocal failed_read
+            op = json.loads(args[1])["operationName"]
+            if not fake.lose and not failed_read and op == ("ReadBatch" if batched else "Issue"):
+                failed_read = True
+                raise TimeoutError("synthetic first readback unavailable")
+            return post(*args)
+
+        with monkeypatch.context() as m:
+            m.setattr(fake, "post", lose_readback)
+            if batched:
+                step = cli("linear-sync")
+                assert step["exit"] == 3 and "read_failed" in step["stdout"], step
+                assert "WriteBatch" in fake.http
+            else:
+                tr = _transport(source, fake, real_text=True)
+                assert lo.flush(source, c, tr).reason == "read_failed"
+        assert failed_read and not fake.lose
+    # A fresh single-send transport confirms the link itself without an attachment mutation.
+    # Flush the separate status revision afterwards (unlink can re-promote the child).
+    n = len(fake.requests)
+    if batched:
+        assert cli("linear-sync")["exit"] == 0
+    else:
+        with contextlib.closing(kb.connect()) as source:
             tr = _transport(source, fake, real_text=True)
-            assert lo.flush(source, c, tr).status == lo.CONFIRMED
-        assert not fake.lose
+            assert lo.flush(source, p, tr).status == lo.CONFIRMED
+    assert not [v for op, v in fake.requests[n:] if op == "AttachmentCreate"]
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
         kb.edit_task(source, c, title="updated child")
     assert cli("linear-sync")["exit"] == 0
     remote = next(iter(fake.issues[cid]["attachments"].values()))
