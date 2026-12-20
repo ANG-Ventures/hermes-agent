@@ -2,7 +2,7 @@
 
 P1 real text only on a board whose ``kanban.linear.boards.<slug>`` carries ``real_text: {approved_ref: ...}``, and
 there only text the runtime's secret redactor (``agent.redact.redact_for_egress``) leaves unchanged. P2 enrolment
-takes the active cards and their link closure; the rest are never sent and never pending. P3 a dry run makes no
+takes the active cards and their required parents; the rest are never sent and never pending. P3 a dry run makes no
 request and no local change, and its counts are what the next real run sends.
 
 Offline: Linear is W1's recorded GraphQL fake (``FakeLinear``); boards and text in ``tmp_path``; no network, no
@@ -121,11 +121,11 @@ def _p2_board(tmp_path, monkeypatch):
     conn = _board(tmp_path, monkeypatch)
     active = [kb.create_task(conn, title=f"alpha card {n}", body="") for n in ("one", "two", "three")]
     linked = kb.create_task(conn, title="bravo card", body="")
-    kb.link_tasks(conn, active[0], linked)
     excluded = [kb.create_task(conn, title=f"oscar record {n}", body="") for n in ("one", "two", "three", "four",
                                                                                    "five")]
     with kb.write_txn(conn):                                          # finished before the board was ever enrolled
         conn.executemany("UPDATE tasks SET status = 'done' WHERE id = ?", [(c,) for c in (linked, *excluded)])
+    kb.link_tasks(conn, linked, active[0])                            # a closed prerequisite of an active card
     conn.close()
     return active, linked, excluded
 

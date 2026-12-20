@@ -73,24 +73,43 @@ def board_sync_lock(path: str) -> Iterator[None]:
         os.close(fd)   # releases the flock
 
 
-def unconfirmed(conn: sqlite3.Connection, *, since: int = 0) -> Dict[str, FrozenSet[str]]:
-    """Every captured revision not yet confirmed (generation > ``since``): ``<kind>:<key>`` -> the card ids it
-    touches (may be empty). A revision touching only cards the enrollment excludes is not one (never sent)."""
-    from hermes_cli.kanban_linear_out import included
-    out: Dict[str, FrozenSet[str]] = {}
-    for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
-                                  "ORDER BY kind, key", (since,)).fetchall():
-        if kind == "card":
-            cards = {key}
-        elif kind == "link":
-            cards = set(key.split(">", 1))
-        else:   # comment: its card, if a hot or retained row still names it
-            cards = {r[0] for r in conn.execute(
-                "SELECT task_id FROM task_comments WHERE id = CAST(? AS INTEGER) UNION "
-                "SELECT task_id FROM kanban_capture_retained WHERE comment_id = CAST(? AS INTEGER)", (key, key))}
-        if not cards or any(included(conn, c) for c in cards):
-            out[f"{kind}:{key}"] = frozenset(cards)
-    return out
+def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
+                draining: bool = False) -> Dict[str, FrozenSet[str]]:
+    """Captured revisions eligible for sync, plus withheld, previously sent links when draining for unenrol.
+
+    A withheld removal must not be silently archived: a fresh enrollment snapshots only live links.
+    """
+    from hermes_cli.kanban_linear_out import LINK_WITHHELD, excluded_cards, link_scope
+
+    # Scope and dirty keys must describe the same SQLite read, but never hold a snapshot during network I/O.
+    conn.execute("SAVEPOINT linear_pending_scope")
+    try:
+        check_sent = draining and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                               "AND name = 'kanban_linear_out_sent'").fetchone()
+        excluded = excluded_cards(conn)
+        out: Dict[str, FrozenSet[str]] = {}
+        for kind, key in conn.execute("SELECT kind, key FROM kanban_capture_dirty WHERE generation > ? "
+                                      "ORDER BY kind, key", (since,)):
+            if kind == "card":
+                cards = {key}
+            elif kind == "link":
+                if link_scope(conn, key, excluded=excluded, allow_removed=True) == LINK_WITHHELD:
+                    if not (check_sent and conn.execute(
+                            "SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'link' AND key = ?", (key,)
+                    ).fetchone()):
+                        continue
+                    out[f"{kind}:{key}"] = frozenset(key.split(">", 1))
+                    continue
+                cards = set(key.split(">", 1))
+            else:   # comment: its card, if a hot or retained row still names it
+                cards = {r[0] for r in conn.execute(
+                    "SELECT task_id FROM task_comments WHERE id = CAST(? AS INTEGER) UNION "
+                    "SELECT task_id FROM kanban_capture_retained WHERE comment_id = CAST(? AS INTEGER)", (key, key))}
+            if not cards or cards - excluded:
+                out[f"{kind}:{key}"] = frozenset(cards)
+        return out
+    finally:
+        conn.execute("RELEASE linear_pending_scope")
 
 
 def _require_enrolled(conn: sqlite3.Connection) -> cap.Enrollment:
@@ -130,7 +149,8 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                 "SELECT 1 FROM kanban_linear_out_meta WHERE enrollment_id = ?", (meta.enrollment_id,)).fetchone()
             open_conflicts = frozenset(r[0] for r in conn.execute(
                 "SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")) if mine else frozenset()
-            held = sorted([raw for raw, cards in unconfirmed(conn).items() if raw not in named and not cards & named]
+            held = sorted([raw for raw, cards in unconfirmed(conn, draining=True).items()
+                           if raw not in named and not cards & named]
                           + [f"conflict:{c}" for c in open_conflicts - named])
             if held:
                 raise SyncError(f"linear unenrol: unconfirmed or in conflict and not named: {held}; refused")
