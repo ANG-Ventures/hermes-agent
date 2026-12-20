@@ -6,6 +6,7 @@ import contextlib
 import os
 import json
 import uuid
+from copy import deepcopy
 
 import pytest
 
@@ -130,6 +131,117 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert kc.kanban_command(parser.parse_args(["show", card, "--json"])) == 0
     assert json.loads(kanban_tools._handle_show({"task_id": card})) == got
     assert json.loads(kanban_tools._handle_show({"board": "named", "task_id": card})) == got
+
+
+@pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_typed_removal_survives_lost_reply_purge_and_two_cold_starts(tmp_path, monkeypatch, kind, batched):
+    from hermes_cli import kanban_linear_out as lo
+    from tests.hermes_cli.test_kanban_linear_transport import _transport, _rid
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        config = cfg.read_bytes()
+        p = kb.create_task(source, title="parent card")
+        c = kb.create_task(source, title="child card")
+        kb.link_tasks(source, p, c, kind="blocks" if kind != "blocks" else "derived-from")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind=kind)
+    assert cli("linear-sync")["exit"] == 0
+    key = f"{p}>{c}"
+    with contextlib.closing(kb.connect()) as source:
+        pid, cid = (_rid(source, "card", t) for t in (p, c))
+        assert kb.unlink_tasks(source, p, c)
+        fake.lose.add("AttachmentCreate")
+        if batched:
+            step = cli("linear-sync")
+            assert step["exit"] == 0, step
+            assert "WriteBatch" in fake.http
+        else:
+            tr = _transport(source, fake, real_text=True)
+            assert lo.flush(source, c, tr).status == lo.CONFIRMED
+        assert not fake.lose
+        kb.edit_task(source, c, title="updated child")
+    assert cli("linear-sync")["exit"] == 0
+    remote = next(iter(fake.issues[cid]["attachments"].values()))
+    assert remote["metadata"]["links"][key] == {"kind": "link", "key": key, "deleted": True, "removed_kind": kind}
+    del fake.issues[pid]
+    views = []
+    for i in range(2):
+        fresh = tmp_path / f"cold-{i}"
+        fresh.mkdir()
+        (fresh / "config.yaml").write_bytes(config)
+        monkeypatch.setenv("HERMES_HOME", str(fresh))
+        n = len(fake.http)
+        assert cli("linear-sync", "--rebuild")["exit"] == 0
+        assert set(fake.http[n:]) == {"RecoveryIssues"}
+        got = json.loads(cli("show", c, "--json")["stdout"])
+        assert got == json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": c}))
+        assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+        assert not got["parents"] and not got["parent_links"] and not kb.kanban_db_path().exists()
+        views.append(got)
+    assert views[0] == views[1]
+    cache = recovery.location("default")[0]
+    before = cache.read_bytes()
+    saved = deepcopy(remote)
+    for bad in ({"removed_kind": "invalid"}, {"state": {"kind": kind}}):
+        remote["metadata"]["links"][key].update(bad)
+        assert cli("linear-sync", "--rebuild")["exit"] == 3
+        assert cache.read_bytes() == before
+        remote.update(deepcopy(saved))
+    remote["creator"] = {"id": PERSON}
+    assert cli("linear-sync", "--rebuild")["exit"] == 3
+    assert cache.read_bytes() == before
+    remote.update(saved)
+    del remote["metadata"]["links"][key]["removed_kind"]
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    assert json.loads(cli("show", c, "--json")["stdout"])["recovery"]["removed_links"] == [{"id": p, "kind": None}]
+
+
+@pytest.mark.parametrize("coalesced", [True, False])
+def test_readded_link_replaces_tombstone_and_unproved_removal_is_unknown(tmp_path, monkeypatch, coalesced):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        p = kb.create_task(source, title="alpha card")
+        c = kb.create_task(source, title="bravo card")
+        kb.link_tasks(source, p, c, kind="after-merge")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
+        if coalesced:
+            kb.link_tasks(source, p, c, kind="derived-from")
+        assert kb.unlink_tasks(source, p, c)
+    key = f"{p}>{c}"
+    remote = next(a for issue in fake.issues.values() for a in issue["attachments"].values()
+                  if a["metadata"]["task_id"] == c)
+    if not coalesced:
+        # The prior local kind is proved, but the app record says something else: no overwrite.
+        remote["metadata"]["links"][key]["state"]["kind"] = "blocks"
+        n = len(fake.requests)
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and "link_removal_kind_conflict" in step["stdout"], step
+        assert not [v for op, v in fake.requests[n:] if op == "AttachmentCreate"
+                    and v["input"]["metadata"].get("links", {}).get(key, {}).get("deleted")]
+        remote = next(a for issue in fake.issues.values() for a in issue["attachments"].values()
+                      if a["metadata"]["task_id"] == c)
+        remote["metadata"]["links"][key]["state"]["kind"] = "after-merge"
+    assert cli("linear-sync")["exit"] == 0
+
+    def record():
+        return next(a["metadata"]["links"][key] for issue in fake.issues.values()
+                    for a in issue["attachments"].values() if a["metadata"]["task_id"] == c)
+
+    assert record().get("removed_kind") == (None if coalesced else "after-merge")
+    assert record()["deleted"] is True
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind="blocks")
+    assert cli("linear-sync")["exit"] == 0
+    assert record() == {"kind": "link", "key": key, "state": {"parent_id": p, "child_id": c, "kind": "blocks"}}
 
 
 def test_config_only_named_show_never_falls_back_to_default(tmp_path, monkeypatch):

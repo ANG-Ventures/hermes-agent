@@ -74,7 +74,8 @@ _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once p
 # t_4cc00b6b: the attachment listing carries its pageInfo (a record on a later page is never read as "no record") and
 # the state its type (a person's issue in a completed/canceled state is never admitted to active triage).
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name type }"
-          " attachments(first: 50) { nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor } }")
+          " attachments(first: 50) { nodes { id url metadata } pageInfo { hasNextPage endCursor } }")
+_ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
@@ -88,7 +89,7 @@ _RECOVERY_MAX_PAGES = 200  # bounded even if a provider never ends the listing
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
     "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
-    "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE} }} }}",
+    "Issue": f"query Issue($id: String!) {{ issue(id: $id) {{ {_ISSUE_WITH_LINK_SOURCE} }} }}",
     "Comment": f"query Comment($id: String!) {{ comment(id: $id) {{ id body issue {{ {_ISSUE} }} }} }}",
     "Issues": ("query Issues($team: ID!, $since: DateTimeOrDuration!, $first: Int!, $after: String) { issues(first:"
                " $first, after: $after, orderBy: updatedAt, filter: { team: { id: { eq: $team } }, updatedAt: { gte:"
@@ -113,7 +114,7 @@ ISSUES_WITH_TEAM = DOCS["Issues"].replace(
 # One aliased read of many issues and comments by id: a missing id is simply absent (a by-id field would error).
 READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc: Int!) {"
               " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
-              f" nodes {{ {_ISSUE} }} }}"
+              f" nodes {{ {_ISSUE_WITH_LINK_SOURCE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
               " nodes { id body issue { id } } } }")
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
@@ -598,7 +599,8 @@ class LinearTransport:
         self._sim_issues[inp["id"]] = {
             "id": inp["id"], "title": inp["title"], "description": inp["description"], "priority": inp["priority"],
             "state": {"name": self._state_name(inp["stateId"])}, "team": {"id": inp["teamId"]},
-            "creator": {"id": self.me}, "updatedAt": "", "attachments": {"nodes": []}}
+            "creator": {"id": self.me}, "updatedAt": "",
+            "attachments": {"nodes": [], "pageInfo": {"hasNextPage": False}}}
         return {"issueCreate": {"success": True}}, ""
 
     def _sim_IssueUpdate(self, v: dict) -> tuple[dict, str]:
@@ -621,10 +623,11 @@ class LinearTransport:
         issue = self._sim_issue(inp["issueId"])
         if issue is None:
             return {"attachmentCreate": None}, "entity not found: issue"
-        nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
+        attachments = issue.get("attachments") or {}
+        nodes = [n for n in (attachments.get("nodes") or []) if n.get("url") != inp["url"]]
         nodes.append({"id": f"pending:{inp['url']}", "url": inp["url"], "creator": {"id": self.me},
                       "metadata": copy.deepcopy(inp["metadata"])})
-        issue["attachments"] = {"nodes": nodes, "pageInfo": {"hasNextPage": False}}
+        issue["attachments"] = {**attachments, "nodes": nodes}
         return {"attachmentCreate": {"success": True}}, ""
 
     def _mutate(self, op: str, variables: dict) -> bool:

@@ -196,6 +196,7 @@ class Revision:
     generation: int
     remote_id: str
     payload: dict  # exact source bytes; normalization is only ever applied to compare
+    observed_at: Optional[int] = None  # board revision of the same snapshot as the active link state
 
 
 @dataclass(frozen=True)
@@ -507,9 +508,9 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
         if rev.kind == "link":
             conn.execute(_LINK_BASELINE)
             kind = (rev.payload.get("state") or {}).get("kind")
-            if isinstance(kind, str) and kind in kb.VALID_LINK_KINDS:
+            if rev.observed_at is not None and isinstance(kind, str) and kind in kb.VALID_LINK_KINDS:
                 conn.execute("INSERT OR REPLACE INTO kanban_linear_out_link_kind VALUES (?, ?, ?)",
-                             (rev.key, rev.generation, kind))
+                             (rev.key, rev.observed_at, kind))
             else:
                 conn.execute("DELETE FROM kanban_linear_out_link_kind WHERE key = ?", (rev.key,))
         guarded = _guarded(rev.payload)
@@ -641,7 +642,10 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
         after = transport.read(rev.kind, rev.remote_id)
     except Exception:
         return PENDING, "read_failed", 1
-    return (*_after_send(conn, rev, remote, after, raised, comments), 1)
+    status, reason = _after_send(conn, rev, remote, after, raised, comments)
+    if raised and status == PENDING and rev.kind == "link":
+        reason = getattr(transport, "last_refusal", "") or reason
+    return status, reason, 1
 
 
 def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict],
@@ -770,11 +774,11 @@ def pending_removed_kind(conn: sqlite3.Connection, key: str, generation: Optiona
     return row[0] if row and row[0] in kb.VALID_LINK_KINDS else None
 
 
-def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict]]:
-    """The key's newest captured generation and the state it carries, read together; None once confirmed."""
+def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict, int]]:
+    """The key's newest unconfirmed generation, state and board revision, read together."""
     conn.execute("BEGIN")
     try:
-        cap._verify(conn, enr.namespace, enr.enrollment_id)
+        observed_at = cap._verify(conn, enr.namespace, enr.enrollment_id).revision
         row = conn.execute(
             "SELECT d.generation FROM kanban_capture_dirty d LEFT JOIN kanban_linear_out_confirmed c "
             "ON c.kind = d.kind AND c.key = d.key WHERE d.kind = ? AND d.key = ? "
@@ -787,7 +791,7 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
             prior = pending_removed_kind(conn, key, generation)
             if prior is not None:
                 payload["removed_kind"] = prior
-        return generation, payload
+        return generation, payload, observed_at
     finally:
         if conn.in_transaction:
             conn.execute("COMMIT")
@@ -835,7 +839,7 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
         # a tombstone for a link never sent has nothing in Linear to remove: acknowledged here, with no request
         _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
         return "done", None
-    rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
+    rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1], snap[2])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
         # a refused card revision stops the card; a comment or link is independent of the card's own fields

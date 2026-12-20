@@ -196,7 +196,7 @@ def test_a_revised_prerequisite_admits_the_new_parent_and_leaves_sent_records_al
     creates = [v["input"]["title"] for op, v in fake.requests[n:] if op == "IssueCreate"]
     assert creates == ["charlie card"]                             # only the new parent; nothing re-created
     assert _sent_links(fake) == {
-        f"{old}>{a}": {"kind": "link", "key": f"{old}>{a}", "deleted": True},
+        f"{old}>{a}": {"kind": "link", "key": f"{old}>{a}", "deleted": True, "removed_kind": "blocks"},
         f"{later}>{a}": {"kind": "link", "key": f"{later}>{a}",
                         "state": {"parent_id": later, "child_id": a, "kind": "after-merge"}},
     }
@@ -530,6 +530,8 @@ def test_purged_parent_live_link_is_retired_without_holding_survivor(tmp_path, m
     else:
         assert step["exit"] == 0, step
     tombstone = {"kind": "link", "key": key, "deleted": True}
+    if purged_while_enrolled:
+        tombstone["removed_kind"] = "derived-from"
     assert _sent_links(fake)[key] == tombstone
     if purged_while_enrolled:
         # A retained orphan row is not a removed edge, even when the ID has a saved mapping.
