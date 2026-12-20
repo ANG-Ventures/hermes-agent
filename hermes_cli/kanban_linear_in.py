@@ -438,10 +438,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         if lo.included(conn, task.id):
             if it.status_request:
                 lo.status_request(conn, task.id, task.status, it.status_request)
-            elif it.observed_status == task.status.capitalize():
-                with kb.write_txn(conn):
-                    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
-                                 "AND reason GLOB 'status_request *'", (task.id,))
+
     try:
         if _pending(conn, task.id):
             raise _Pending()

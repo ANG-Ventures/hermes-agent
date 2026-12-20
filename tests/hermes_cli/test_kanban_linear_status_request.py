@@ -153,6 +153,23 @@ def test_invariant_no_status_verb_or_run_on_any_person_status(tmp_path, monkeypa
 
 
 
+@pytest.mark.parametrize("local", [False, True])
+def test_reconcile_status_hold_without_another_person_edit(tmp_path, monkeypatch, all_assignees_spawnable, local):
+    fake = FakeLinear()
+    tid, iid = _bound_card(tmp_path, monkeypatch, fake, send="deferred")
+    fake.person_edit(iid, state="state-blocked")
+    assert _sync()["exit"] == 3
+    if local:
+        with kb.connect_closing() as conn:
+            assert kb.block_task(conn, tid, reason="alpha bravo", kind="needs_input")
+        monkeypatch.setattr(lt.LinearTransport, "list_issues", lambda self, cursor: li.Page((), cursor))
+    else:
+        fake.issues[iid]["state"] = "state-ready"
+        fake._touch(iid)  # integration account
+    assert _sync()["exit"] == 0
+    assert _snap(fake, tid, 0)["out_state"] == lo.CONFIRMED
+
+
 def test_person_reverts_request_without_local_execution(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
     tid, iid = _bound_card(tmp_path, monkeypatch, fake)

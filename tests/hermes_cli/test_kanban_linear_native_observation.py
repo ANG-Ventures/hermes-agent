@@ -310,7 +310,10 @@ def test_incomplete_native_graph(fake, case):
         nodes.append(_rel("rel-b", "blocks", "not-a-uuid"))
     fake.native[ISSUE] = issue
     obs = _tr(fake).observe_native(ISSUE)
-    assert not obs.complete and obs.blocked_by is None
+    if case == "related_foreign":
+        assert obs.complete and len(obs.blocked_by) == 1 and obs.blocked_by[0].blocker_id == BLOCKER
+    else:
+        assert not obs.complete and obs.blocked_by is None
 
 
 @pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])

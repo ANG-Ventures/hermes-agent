@@ -1253,6 +1253,10 @@ class LinearTransport:
         live = self._native_values(issue)[0]
         prior = (meta.get("card") or {}).get("status")
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        if kept and "status" in kept and local == prior:
+            # Native intake retains the person's workflow. Text-only updates omit stateId;
+            # the claim door still requires the actual state to match local execution.
+            return None
         baseline = (kept or {}).get("status", str(prior).capitalize())
         if not isinstance(live, str) or not live.strip():
             return "unknown"
@@ -1842,7 +1846,7 @@ class LinearTransport:
                     return incomplete("relation_ambiguous")
             except ValueError:
                 return incomplete("blocker_missing")
-            for endpoint in (src, dst):
+            for endpoint in ((dst,) if rel["type"] in NATIVE_NON_BLOCK_TYPES else (src, dst)):
                 team = endpoint.get("team")
                 if not isinstance(team, dict) or team.get("id") != self.team_id:
                     return incomplete("blocker_outside_team")

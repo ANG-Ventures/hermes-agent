@@ -635,8 +635,28 @@ def status_request(conn, card, local, live):
     with _txn(conn):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
                      "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
-                     "WHERE reason GLOB 'status_request *' AND reason != excluded.reason", (card, reason))
+                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
     return reason
+
+
+def reconcile_status_requests(conn, transport):
+    """The cursor cannot signal local convergence. Recheck just the held cards under the sync lock."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    with board_sync_lock(conn):
+        rows = conn.execute(
+            "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c "
+            "JOIN kanban_linear_out_sent s ON s.kind=c.kind AND s.key=c.key "
+            "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
+        ).fetchall()
+        for card, rid in rows:
+            obs = transport.observe_native(linear_id(rid))
+            if not obs.complete:
+                continue
+            with _txn(conn):
+                state = cap._state(conn, "card", card)
+                if state and state["status"].capitalize() == obs.state_name:
+                    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
+                                 "AND instr(reason, 'status_request ') = 1", (card,))
 
 
 def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
