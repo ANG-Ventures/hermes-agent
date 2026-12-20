@@ -98,7 +98,7 @@ def _actor(node, field):
     return value.get("id") if isinstance(value, dict) and isinstance(value.get("id"), str) else None
 
 
-def _inventory(transport, enrollment):
+def _inventory(transport, enrollment, checkpoint=False):
     scope = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id)
     prefix = f"{lt.URL_ROOT}{transport.namespace}/"
     issues, bindings, texts, details, relations = [], [], {}, {}, []
@@ -138,7 +138,8 @@ def _inventory(transport, enrollment):
         _checked(isinstance(card.get("title"), str) and isinstance(card.get("src"), str)
                  and isinstance(node.get("title"), str) and node["title"] == card["title"]
                  and "description" in node and (node["description"] is None or isinstance(node["description"], str))
-                 and lt._same(node["description"], card["src"]), f"issue {iid}: source text missing or differs")
+                 and (checkpoint or lt._same(node["description"], card["src"])),
+                 f"issue {iid}: source text missing or differs")
         seen_tasks[tid] = iid
         issues.append(identity.ScopedIssue(*scope, iid, identity.MIGRATED))
         bindings.append(identity.MigrationBinding(*scope, iid, tid))
@@ -174,6 +175,8 @@ def _inventory(transport, enrollment):
             comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
         details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
+        if checkpoint:
+            details[iid]["checkpoint_stored_description"] = node["description"]
         pending_links.append((iid, tid, links))
 
     for iid, tid, links in pending_links:
@@ -237,24 +240,57 @@ def guard_destination(path):
     return parent / path.name
 
 
-def rebuild(path, enrollment, transport=None, *, bind=None):
+def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings=None):
     """Publish a validated visible stage atomically; errors leave any previous stage intact."""
+    cache_parent = path.parent
     path = guard_destination(path)
+    operational = cache_parent / path.name.removesuffix(".linear-records.db")
     path.parent.mkdir(parents=True, exist_ok=True)
     with locks.board_sync_lock(str(path)):
         replacing = os.path.lexists(path)
         if replacing:
             _verify_destination(path, enrollment)
+        from hermes_cli import kanban_linear_checkpoint as cp
+        canonical = cp.operational_path(operational) if board is not None else operational
+        witness_path = cp._path(canonical)
+        witness = cp.read(witness_path) if board is not None else None
+        if board is not None and witness is None and canonical != operational.absolute():
+            _checked(not os.path.lexists(cp._path(path.with_name(operational.name)))
+                     and not settings.get(cp.KEY), "checkpoint missing at canonical operational path")
+        if board is not None:
+            # The stage stays beside the configured board name. Its witness lock
+            # may be in a different directory, which must pass the same guard,
+            # including when no witness exists yet (the fence creates the lock).
+            from hermes_cli import kanban_db as kb
+            kb._assert_live_board_tree_write_allowed(canonical.parent)
+            kb._assert_live_board_write_allowed(canonical)
+        if witness is not None:
+            _checked(witness["scope"] == cp.scope(board, settings), "checkpoint scope mismatch")
+            _checked(witness["state"] == "clean", f"checkpoint is {witness['state']}")
         if bind is not None:
             transport = bind()
-        issues, bindings, relations, texts, details, unscoped = _inventory(transport, enrollment)
+        issues, bindings, relations, texts, details, unscoped = _inventory(transport, enrollment, witness is not None)
         with tempfile.TemporaryDirectory(prefix=".linear-rebuild-", dir=path.parent) as scratch:
             candidate = Path(scratch) / "records.db"
+            if witness is not None:
+                rows = cp.visible_rows(bindings, relations, texts, details)
+                _checked(cp.digest(witness, rows) == witness["digest"], "inventory does not match checkpoint")
+                for detail in details.values():
+                    del detail["checkpoint_stored_description"]
             result = stage.stage_file(candidate, enrollment, issues, bindings, relations, texts, details=details)
-            if replacing:
-                _verify_destination(path, enrollment)
-                os.replace(candidate, path)
-            else:
-                os.link(candidate, path)  # atomically publish without clobbering a newly created destination
+            # Serialize final comparison and stage publication with pre-commit
+            # invalidation, including the absent-to-opted-in transition.
+            import contextlib
+            fence = locks.board_sync_lock(str(witness_path)) if board is not None else contextlib.nullcontext()
+            with fence:
+                if board is not None:
+                    _checked(cp.operational_path(operational) == canonical, "operational path changed during recovery")
+                    _checked(cp.read(witness_path) == witness, "checkpoint changed during recovery")
+                if replacing:
+                    _verify_destination(path, enrollment)
+                    os.replace(candidate, path)
+                else:
+                    os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
-            sum(len(d["removed_links"]) for d in details.values()), unscoped)
+            sum(len(d["removed_links"]) for d in details.values()), unscoped,
+            "matched-to-checkpoint" if witness is not None else "unknown")

@@ -154,6 +154,11 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                           + [f"conflict:{c}" for c in open_conflicts - named])
             if held:
                 raise SyncError(f"linear unenrol: unconfirmed or in conflict and not named: {held}; refused")
+            from hermes_cli.kanban_linear_checkpoint import CheckpointError, retire
+            try:
+                retire(conn, meta)
+            except (CheckpointError, OSError) as exc:
+                raise SyncError(f"linear unenrol: checkpoint refused: {exc}") from exc
             for name in cap.CAPTURE_TRIGGERS:
                 conn.execute(f'DROP TRIGGER "{name}"')
             archived = []

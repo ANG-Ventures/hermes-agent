@@ -32,6 +32,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from hermes_cli.kanban_linear_checkpoint import KEY as CHECKPOINT_KEY
+
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
 BUILT_BACKENDS: tuple[str, ...] = (DEFAULT_BACKEND, LINEAR)
@@ -152,6 +154,16 @@ ENROLLMENT_PROFILE_KEY = "enrollment_profile"
 LARGE_ENROLLMENT = "large"
 
 
+def recovery_checkpoint(entry: Any) -> bool:
+    """Only an explicit board-owner boolean true opts in."""
+    if not isinstance(entry, dict) or CHECKPOINT_KEY not in entry:
+        return False
+    value = entry[CHECKPOINT_KEY]
+    if type(value) is not bool:
+        raise ValueError(f"{CHECKPOINT_KEY} must be a boolean")
+    return value
+
+
 def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
@@ -209,6 +221,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     entry = linear_board_entry(section, board)
     try:
         large = large_enrollment(entry)
+        checkpoint = recovery_checkpoint(entry)
     except ValueError:
         if strict:
             raise
@@ -218,6 +231,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     creators = intake_creators(entry)
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
+            | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
