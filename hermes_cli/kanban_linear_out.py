@@ -384,7 +384,7 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
-    """Only a card's title/description can be in conflict; comment and link mismatches stay pending."""
+    """Card field and workflow conflicts hold claims; comment and link mismatches stay pending."""
     return conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                         (card,)).fetchone() is not None
 
@@ -629,6 +629,16 @@ def agent_released(conn: sqlite3.Connection, card: str) -> bool:
         return False
 
 
+def status_request(conn, card, local, live):
+    """Record observed drift without applying a workflow transition or clearing a text hold."""
+    reason = f"status_request local={local} linear={live}"
+    with _txn(conn):
+        conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
+                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
+                     "WHERE reason GLOB 'status_request *' AND reason != excluded.reason", (card, reason))
+    return reason
+
+
 def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
     """H1, inbound: ``card``'s Linear description is led by ``origin:``; it is not imported and the card is held
     :data:`ORIGIN_LINE` (an existing hold is kept as it is). Inside the caller's write transaction. No-op on a board
@@ -699,6 +709,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
+    if rev.kind == "card" and remote and remote.get("status_request"):
+        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -743,6 +756,9 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
                 raised: bool, comments: Any) -> tuple[str, str]:
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
     reason = "send_uncertain" if raised else "readback_absent"
+    if rev.kind == "card" and remote and remote.get("status_request"):
+        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -1165,6 +1181,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
+        if reason.startswith("status_request ") or first.get("status_request"):
+            raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now

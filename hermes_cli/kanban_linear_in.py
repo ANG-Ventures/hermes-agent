@@ -23,8 +23,8 @@ merged code paths only:
 * a local rule's refusal (``ValueError``, as every kanban verb raises) of one card is reported in ``rejected``,
   consumed, and never aborts the others. Any other error consumes nothing: it is reported and holds the cursor.
 
-NOT read from Linear (operator cut, 2026-12-16 07:14): status and relations. A status drag or a relation edit made in
-Linear has no local effect here and is overwritten by the next outbound send.
+Workflow drift is a request, never a transition. A matching native state retires only a status hold.
+Native incoming blockers are checked at claim, not imported as local edges by this poll.
 
 A PENDING card (a ``card`` row in ``kanban_capture_dirty``) is skipped and reported, watermarks unchanged, and the
 stored cursor stops before its page so the next poll re-reads it.
@@ -107,6 +107,8 @@ class RemoteIssue:
     hold: Optional[str] = None      # native only: the read's evidence is incomplete (why); held, never minted
     state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
+    status_request: Optional[str] = None
+    observed_status: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -431,6 +433,15 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
     if task is None:
         _intake(conn, enr, it, iid, report)
         return False
+    if it.observed_status:
+        from hermes_cli import kanban_linear_out as lo
+        if lo.included(conn, task.id):
+            if it.status_request:
+                lo.status_request(conn, task.id, task.status, it.status_request)
+            elif it.observed_status == task.status.capitalize():
+                with kb.write_txn(conn):
+                    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
+                                 "AND reason GLOB 'status_request *'", (task.id,))
     try:
         if _pending(conn, task.id):
             raise _Pending()

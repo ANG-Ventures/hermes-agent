@@ -1248,6 +1248,21 @@ class LinearTransport:
             self.last_refusal = f"{rev.kind} {rev.key}: {type(exc).__name__}: {exc}"
             raise
 
+    def _status_request(self, issue, meta, local):
+        """A native state off both the last projection and the local target is a request."""
+        live = self._native_values(issue)[0]
+        prior = (meta.get("card") or {}).get("status")
+        kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        baseline = (kept or {}).get("status", str(prior).capitalize())
+        if not isinstance(live, str) or not live.strip():
+            return "unknown"
+        if live in (baseline, str(local).capitalize()):
+            return None
+        ack = self._issue_ack(issue["id"]) if self.large else None
+        if ack and "stateId" in ack[4].split() and live == ack[2]:
+            return None  # our own prior split write, before attachment publication
+        return live
+
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
@@ -1363,6 +1378,8 @@ class LinearTransport:
                     raise TransportRefused(f"workflow_state_missing:{st['status']}")
                 del kept[field]
             update = {k: v for k, v in fields.items() if {"description": "body"}.get(k, k) not in unsent}
+            if self._native_values(issue)[0] == str(st["status"]).capitalize():
+                update.pop("stateId", None)
             if self.large:
                 if issue.get("title") == title:
                     update.pop("title", None)
@@ -1570,6 +1587,9 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
+        request = self._status_request(issue, meta, local.get("status"))
+        if request:
+            facts["status_request"] = request
         from hermes_cli import kanban_linear_checkpoint as cp
         checkpoint = self.conn is not None and cp._present(self.conn)
         if self.large or native or checkpoint:
@@ -1930,7 +1950,8 @@ class LinearTransport:
         moved = (bool(card) and type(lin) is int and lin in _PRIORITY_IN and str(lin) != confirmed
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
-        if not native and not by_other and not comments and not kept:
+        request = self._status_request(n, meta, local.get("status")) if rid and local else None
+        if not native and not by_other and not comments and not kept and not request:
             return None  # a native record also rechecks its staged admission and local identity
         title = description = priority = None
         if kept:
@@ -1950,6 +1971,7 @@ class LinearTransport:
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
+                              status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
     def _all_comments(self, n: dict) -> list:
