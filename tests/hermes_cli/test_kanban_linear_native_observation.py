@@ -292,6 +292,27 @@ def test_dry_run_transport_reads_it_and_records_no_mutation(fake):
     assert _observed(fake) == 1
 
 
+@pytest.mark.parametrize("case", ["archive", "destination", "related_missing", "related_foreign", "repeat", "invalid"])
+def test_incomplete_native_graph(fake, case):
+    issue = _issue([_rel("rel-a", "blocks", BLOCKER)])
+    nodes = issue["inverseRelations"]["nodes"]
+    if case == "archive":
+        del issue["archivedAt"]
+    elif case == "destination":
+        nodes[0]["relatedIssue"] = _ref(ISSUE, OTHER_TEAM)
+    elif case == "related_missing":
+        nodes.append(_rel("rel-b", "related", None))
+    elif case == "related_foreign":
+        nodes.append(_rel("rel-b", "related", PEER, src_team=OTHER_TEAM))
+    elif case == "repeat":
+        nodes.append(_rel("rel-b", "blocks", BLOCKER))
+    else:
+        nodes.append(_rel("rel-b", "blocks", "not-a-uuid"))
+    fake.native[ISSUE] = issue
+    obs = _tr(fake).observe_native(ISSUE)
+    assert not obs.complete and obs.blocked_by is None
+
+
 def test_operation_is_a_query_outside_docs():
     assert not lt.is_mutation(lt._NATIVE_OBSERVATION)
     assert lt.NATIVE_OBSERVATION_OP not in lt.DOCS

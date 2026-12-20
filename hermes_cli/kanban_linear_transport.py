@@ -1787,7 +1787,9 @@ class LinearTransport:
         self._scoped(node)
         if node.get("id") != issue_id:
             return incomplete("issue_id_mismatch")
-        if node.get("archivedAt") is not None:
+        if "archivedAt" not in node:
+            return incomplete("archive_unknown")
+        if node["archivedAt"] is not None:
             return incomplete("issue_archived")
         state = node.get("state")
         if not (isinstance(state, dict) and isinstance(state.get("id"), str) and state["id"]
@@ -1801,7 +1803,7 @@ class LinearTransport:
             return incomplete("relations_malformed")
         if info["hasNextPage"]:
             return incomplete("relations_truncated")
-        blocks, seen = [], set()
+        blocks, seen, parents = [], set(), set()
         for rel in nodes:
             if not (isinstance(rel, dict) and isinstance(rel.get("id"), str) and rel["id"]
                     and isinstance(rel.get("type"), str) and rel["type"]):
@@ -1813,16 +1815,25 @@ class LinearTransport:
             src_id = src.get("id") if isinstance(src, dict) else None
             if not isinstance(dst, dict) or dst.get("id") != issue_id or src_id == issue_id:
                 return incomplete("relation_wrong_direction")
+            if not isinstance(src_id, str) or not src_id:
+                return incomplete("blocker_missing")
+            try:
+                if str(uuid.UUID(src_id)) != src_id or src_id == issue_id.lower():
+                    return incomplete("relation_ambiguous")
+            except ValueError:
+                return incomplete("blocker_missing")
+            for endpoint in (src, dst):
+                team = endpoint.get("team")
+                if not isinstance(team, dict) or team.get("id") != self.team_id:
+                    return incomplete("blocker_outside_team")
             if rel["type"] in NATIVE_NON_BLOCK_TYPES:
                 continue
             if rel["type"] != NATIVE_BLOCKS:
                 return incomplete("relation_type_unknown")
-            if not isinstance(src_id, str) or not src_id:
-                return incomplete("blocker_missing")
-            src_team = (src.get("team") or {}).get("id") if isinstance(src.get("team"), dict) else None
-            if src_team != self.team_id:
-                return incomplete("blocker_outside_team")
-            blocks.append(NativeBlock(rel["id"], src_id, src_team, issue_id))
+            if src_id in parents:
+                return incomplete("relation_ambiguous")
+            parents.add(src_id)
+            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id))
         return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
 
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
