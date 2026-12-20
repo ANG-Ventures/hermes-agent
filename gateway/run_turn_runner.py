@@ -2338,6 +2338,13 @@ class TurnRunner:
         ctx.result_holder[0] = result
         if stream_consumer is None:
             return
+        # A turn the shutdown drain interrupted is resumed at the next boot, which owns its reply:
+        # the stream publishes nothing either (no buffered partial, no WeCom "✅" placeholder).
+        if (isinstance(result, dict) and result.get("interrupted")
+                and getattr(self._runner, "_draining", False) is True
+                and callable(getattr(stream_consumer, "withdraw", None))):
+            stream_consumer.withdraw()
+            return
         # Pass final_response as the authoritative finalize payload: it includes post-stream
         # augmentation (verifier footer, explainer) the accumulator never saw. Adopt ONLY a genuinely
         # completed final: interrupt paths return {interrupted: True, completed: False} with a
