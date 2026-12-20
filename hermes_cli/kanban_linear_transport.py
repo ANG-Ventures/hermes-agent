@@ -74,7 +74,7 @@ _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once p
 # t_4cc00b6b: the attachment listing carries its pageInfo (a record on a later page is never read as "no record") and
 # the state its type (a person's issue in a completed/canceled state is never admitted to active triage).
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name type }"
-          " attachments(first: 50) { nodes { id url metadata } pageInfo { hasNextPage endCursor } }")
+          " attachments(first: 50) { nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor } }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
 _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: String) { issues(first: $first,"
@@ -197,8 +197,12 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
             _project("comment", st.get("body"), real_text)
-        elif not rev.payload.get("deleted") and st.get("kind") not in eg.LINK_KINDS:
+        elif rev.payload.get("deleted") is True:
+            lo.removed_kind(rev.key, rev.payload)
+        elif "deleted" in rev.payload or st.get("kind") not in eg.LINK_KINDS:
             raise TransportRefused("egress:link_kind_unapproved")
+    except ValueError:
+        return f"{rev.kind} {rev.key}: egress:invalid_link_tombstone"
     except TransportRefused as exc:
         return f"{rev.kind} {rev.key}: {exc.code}"
     return ""
@@ -618,8 +622,9 @@ class LinearTransport:
         if issue is None:
             return {"attachmentCreate": None}, "entity not found: issue"
         nodes = [n for n in ((issue.get("attachments") or {}).get("nodes") or []) if n.get("url") != inp["url"]]
-        nodes.append({"id": f"pending:{inp['url']}", "url": inp["url"], "metadata": copy.deepcopy(inp["metadata"])})
-        issue["attachments"] = {"nodes": nodes}
+        nodes.append({"id": f"pending:{inp['url']}", "url": inp["url"], "creator": {"id": self.me},
+                      "metadata": copy.deepcopy(inp["metadata"])})
+        issue["attachments"] = {"nodes": nodes, "pageInfo": {"hasNextPage": False}}
         return {"attachmentCreate": {"success": True}}, ""
 
     def _mutate(self, op: str, variables: dict) -> bool:
@@ -759,27 +764,63 @@ class LinearTransport:
                 return meta
         return None
 
+    def _verify_link_source(self, issue: dict, child: str) -> None:
+        """A link record must be on its own scoped, app-authored attachment, uniquely visible."""
+        if not self._complete_attachments(issue):
+            raise TransportRefused("link_attachment_unproven")
+        nodes = [n for n in issue["attachments"]["nodes"] if n.get("url") == self._url(child)]
+        if len(nodes) != 1:
+            raise TransportRefused("link_attachment_unproven")
+        node = nodes[0]
+        raw = node.get("metadata")
+        if (not isinstance(node.get("creator"), dict) or node["creator"].get("id") != self.me
+                or not isinstance(raw, dict) or raw.get("schema") != SCHEMA or raw.get("task_id") != child
+                or not isinstance(raw.get("links"), dict)
+                or ((issue.get("creator") or {}).get("id") != self.me and raw.get("native") != issue["id"])):
+            raise TransportRefused("link_attachment_unproven")
+
+    @staticmethod
+    def _link_kind(key: str, record: Any) -> Optional[str]:
+        """Validate a complete remote record before echoing or replacing it."""
+        if isinstance(record, dict) and "deleted" in record:
+            try:
+                return lo.removed_kind(key, record)
+            except ValueError as exc:
+                raise TransportRefused("invalid_link_tombstone") from exc
+        parent, _, child = key.partition(">")
+        state = record.get("state") if isinstance(record, dict) else None
+        kind = state.get("kind") if isinstance(state, dict) else None
+        if not (isinstance(kind, str) and kind in eg.LINK_KINDS
+                and record == lo._payload("link", key, {"kind": kind, "parent_id": parent, "child_id": child})):
+            raise TransportRefused("invalid_link_state")
+        return kind
+
     def _writable_meta(self, issue: Optional[dict]) -> Optional[dict]:
-        """Withhold existing excluded endpoints; retire a mapped link to a purged parent on the next write."""
+        """Withhold excluded endpoints and retire mapped links to purged parents without copying a live edge."""
         meta = self._meta(issue)
-        if meta:
-            for key, record in (meta.get("links") or {}).items():
+        if meta and meta.get("links"):
+            child = meta.get("task_id")
+            self._verify_link_source(issue, child)
+            # Don't mutate the pre-read (or the fake provider's response) when repairing a record.
+            meta = {**meta, "links": dict(meta["links"])}
+            for key, record in meta["links"].items():
+                parent, sep, dest = key.partition(">")
+                if not sep or dest != child or parent == child:
+                    raise TransportRefused("invalid_link_key")
+                kind = self._link_kind(key, record)
                 if not lo.link_scope(self.conn, key):
                     continue
-                parent, _, child = key.partition(">")
-                tombstone = {"kind": "link", "key": key, "deleted": True}
-                state = (record or {}).get("state") if isinstance(record, dict) else None
-                # The old attachment may predate a purge while unenrolled. Only a mapped, locally removed
-                # link already on this child can be retired here; never copy its former live state.
-                if (child == meta.get("task_id")
-                        and not lo.link_scope(self.conn, key, allow_removed=True)
-                        and ((record == tombstone and record["deleted"] is True)
-                             or (isinstance(state, dict) and state.get("parent_id") == parent
-                                 and state.get("child_id") == child
-                                 and record.get("kind") == "link" and record.get("key") == key))):
-                    meta["links"][key] = tombstone
-                    continue
-                raise TransportRefused("attachment_has_out_of_scope_links")
+                if lo.link_scope(self.conn, key, allow_removed=True):
+                    raise TransportRefused("attachment_has_out_of_scope_links")
+                if record.get("deleted") is True:
+                    continue   # never rewrite an existing tombstone on an unrelated update
+                prior = lo.pending_removed_kind(self.conn, key)
+                if prior is not None and kind != prior:
+                    raise TransportRefused("link_removal_kind_conflict")
+                removal = lo._payload("link", key, None)
+                if prior is not None:
+                    removal["removed_kind"] = prior
+                meta["links"][key] = removal
         return meta
 
     def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
@@ -1028,11 +1069,25 @@ class LinearTransport:
 
     def _send_link(self, rev: lo.Revision) -> None:
         child = rev.key.partition(">")[2]
-        if not rev.payload.get("deleted") and (rev.payload.get("state") or {}).get("kind") not in eg.LINK_KINDS:
-            raise TransportRefused("egress:link_kind_unapproved")
-        issue = self._card_issue(child)  # the link lives only in the child's metadata record: no native relation
+        if rev.payload.get("deleted") is True:
+            rid = self._sent("card", key=child)
+            issue = self._issue(linear_id(rid)) if rid else None
+            if issue is None:
+                raise TransportRefused("link_removal_child_unreadable")
+            self._verify_link_source(issue, child)
+            previous = self._meta(issue)["links"].get(rev.key)
+            if previous is not None:
+                kind = self._link_kind(rev.key, previous)
+                prior = lo.removed_kind(rev.key, rev.payload)
+                if (previous.get("deleted") is True and kind is not None and previous != rev.payload
+                        or prior is not None and kind is not None and kind != prior):
+                    raise TransportRefused("link_removal_kind_conflict")
+            elif rev.payload.get("removed_kind") is not None:
+                raise TransportRefused("link_removal_evidence_missing")
+        else:
+            issue = self._card_issue(child)  # no native relation; the link lives only on the child's attachment
         meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
-        meta.setdefault("links", {})[rev.key] = rev.payload  # exact kind; a removed link reads back deleted
+        meta.setdefault("links", {})[rev.key] = rev.payload
         self._put_meta(issue["id"], child, meta)
 
     def _read_retry(self, fetch: Callable[[], Any], ok: Callable[[Any], bool] = lambda v: v is not None) -> Any:
@@ -1086,7 +1141,11 @@ class LinearTransport:
             return None
         local = cap._state(self.conn, kind, key) or {}
         if kind == "link":
-            return meta.get("links", {}).get(key)
+            self._verify_link_source(issue, key.partition(">")[2])
+            record = meta["links"].get(key)
+            if record is not None:
+                self._link_kind(key, record)
+            return record
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values

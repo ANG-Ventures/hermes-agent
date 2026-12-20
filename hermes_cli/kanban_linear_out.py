@@ -85,6 +85,8 @@ STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT
 SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
                  " field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (kind, key, field))")
 SECRET_PATTERN_EGRESS = "egress:secret_pattern:"   # + field: kanban_linear_transport's SECRET_PATTERN refusal code
+_LINK_BASELINE = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_link_kind "
+                  "(key TEXT PRIMARY KEY, generation INTEGER NOT NULL, kind TEXT NOT NULL)")
 _SCHEMA = (
     # The remote id of a key, written before its first send and never changed.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_sent ("
@@ -116,7 +118,8 @@ _SCHEMA = (
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
-              "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret")
+              "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
+              "kanban_linear_out_link_kind")
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
 _EXCLUDED = cap.LINEAR_EXCLUDED_SELECT
@@ -389,6 +392,18 @@ def _payload(kind: str, key: str, state: Optional[dict]) -> dict:
     return {"kind": kind, "key": key, "state": json.loads(json.dumps(state, sort_keys=True))}
 
 
+def removed_kind(key: str, record: Any) -> Optional[str]:
+    """Validate a link tombstone, including the legacy pair-only shape (unknown kind)."""
+    base = {"kind": "link", "key": key, "deleted": True}
+    if isinstance(record, dict) and record.get("deleted") is True:
+        if record == base:
+            return None
+        kind = record.get("removed_kind")
+        if isinstance(kind, str) and kind in kb.VALID_LINK_KINDS and record == {**base, "removed_kind": kind}:
+            return kind
+    raise ValueError("invalid link tombstone")
+
+
 def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str) -> str:
     """The key's remote id: stored before its first send, reused for every later send."""
     rid = str(uuid.uuid5(_ID_NS, f"{enrollment_id}:{kind}:{key}"))
@@ -489,6 +504,14 @@ def _confirm(conn: sqlite3.Connection, rev: Revision) -> None:
     with _txn(conn):
         conn.execute("INSERT OR REPLACE INTO kanban_linear_out_confirmed (kind, key, generation) VALUES (?, ?, ?)",
                      (rev.kind, rev.key, rev.generation))
+        if rev.kind == "link":
+            conn.execute(_LINK_BASELINE)
+            kind = (rev.payload.get("state") or {}).get("kind")
+            if isinstance(kind, str) and kind in kb.VALID_LINK_KINDS:
+                conn.execute("INSERT OR REPLACE INTO kanban_linear_out_link_kind VALUES (?, ?, ?)",
+                             (rev.key, rev.generation, kind))
+            else:
+                conn.execute("DELETE FROM kanban_linear_out_link_kind WHERE key = ?", (rev.key,))
         guarded = _guarded(rev.payload)
         if guarded is not None:   # H1: the text part is the baseline
             _set_texts(conn, rev.key, _text_values(guarded), "hash")
@@ -731,6 +754,22 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
     return refused
 
 
+def pending_removed_kind(conn: sqlite3.Connection, key: str, generation: Optional[int] = None) -> Optional[str]:
+    """Only the immediate next capture revision can prove that no intervening link change was coalesced.
+
+    The capture queue stores only the latest generation, not OLD.kind. With missing evidence (including
+    old enrollments, an unenrolled purge, or an intervening revision), keep the pair explicitly untyped.
+    """
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_link_kind' "
+                        "AND type = 'table'").fetchone():
+        return None
+    row = conn.execute(
+        "SELECT b.kind FROM kanban_linear_out_link_kind b JOIN kanban_capture_dirty d "
+        "ON d.kind = 'link' AND d.key = b.key AND d.generation = b.generation + 1 "
+        "WHERE b.key = ? AND (? IS NULL OR d.generation = ?)", (key, generation, generation)).fetchone()
+    return row[0] if row and row[0] in kb.VALID_LINK_KINDS else None
+
+
 def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str) -> Optional[tuple[int, dict]]:
     """The key's newest captured generation and the state it carries, read together; None once confirmed."""
     conn.execute("BEGIN")
@@ -740,7 +779,15 @@ def _snapshot(conn: sqlite3.Connection, enr: cap.Enrollment, kind: str, key: str
             "SELECT d.generation FROM kanban_capture_dirty d LEFT JOIN kanban_linear_out_confirmed c "
             "ON c.kind = d.kind AND c.key = d.key WHERE d.kind = ? AND d.key = ? "
             "AND (c.generation IS NULL OR c.generation < d.generation)", (kind, key)).fetchone()
-        return None if row is None else (int(row[0]), _payload(kind, key, cap._state(conn, kind, key)))
+        if row is None:
+            return None
+        generation = int(row[0])
+        payload = _payload(kind, key, cap._state(conn, kind, key))
+        if kind == "link" and payload.get("deleted"):
+            prior = pending_removed_kind(conn, key, generation)
+            if prior is not None:
+                payload["removed_kind"] = prior
+        return generation, payload
     finally:
         if conn.in_transaction:
             conn.execute("COMMIT")

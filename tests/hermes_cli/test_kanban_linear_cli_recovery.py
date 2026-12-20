@@ -112,7 +112,8 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert "completeness=unknown" in step["stdout"]
     assert not kb.kanban_db_path().exists()
     assert got["recovery"]["removed_parents"] == [removed]
-    assert got["recovery"]["removed_link_kind"] == "unavailable"
+    assert got["recovery"]["removed_links"] == [{"id": removed, "kind": "blocks"}]
+    assert got["recovery"]["removed_link_kind"] == "exact"
     assert {c["remote_id"] for c in got["comments"]} == set(fake.comments)
     again = cli("linear-sync", "--rebuild")
     assert again == step

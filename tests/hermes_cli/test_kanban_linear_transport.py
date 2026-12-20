@@ -69,7 +69,7 @@ class FakeLinear:
             nodes = [*nodes, data.get("issue"), (data.get("comment") or {}).get("issue")]
             for node in nodes:
                 if node and "attachments" in node and not re.search(
-                        r"attachments\([^)]*\)\s*\{\s*nodes\s*\{[^}]*\}\s*pageInfo\s*\{\s*hasNextPage", req["query"]):
+                        r"attachments\([^)]*\)\s*\{\s*nodes\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*pageInfo\s*\{\s*hasNextPage", req["query"]):
                     node["attachments"].pop("pageInfo", None)
         if op in self.lose:
             self.lose.discard(op)
@@ -222,7 +222,7 @@ class FakeLinear:
         inp = v["input"]
         att = self.issues[inp["issueId"]]["attachments"]
         att[inp["url"]] = {"id": att.get(inp["url"], {}).get("id") or str(uuid.uuid4()), "url": inp["url"],
-                           "metadata": json.loads(json.dumps(inp["metadata"]))}
+                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME}}
         self._touch(inp["issueId"])
         return {"attachmentCreate": {"success": True}}, None
 
