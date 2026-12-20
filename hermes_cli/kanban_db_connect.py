@@ -5,6 +5,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
 """
 from __future__ import annotations
+from collections.abc import Iterator
 from contextvars import ContextVar
 import contextlib
 import functools
@@ -17,6 +18,7 @@ import secrets
 import shutil
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 import socket
@@ -102,6 +104,9 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
         # Explicit PRAGMA (besides connect(timeout=)) so it is observable and
         # survives wrapper changes; PRAGMA assignments can't bind parameters.
         conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        # Register on every supported writer, including connections already open at opt-in.
+        from hermes_cli.kanban_linear_checkpoint import bind_writer, operational_path
+        bind_writer(conn, operational_path(path))
     except BaseException:
         # A half-open connection would leak its fd AND leave a stale entry in the
         # connect_tracked registry (cleared only on close), permanently blocking
@@ -110,6 +115,26 @@ def _sqlite_connect(path: Path) -> sqlite3.Connection:
             conn.close()
         raise
     return conn
+
+
+@contextlib.contextmanager
+def linear_dry_run_copy(source: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Yield a disposable board clone without the live checkpoint wiring.
+
+    Own the destination here so cleanup cannot be applied to a caller's board.
+    Keep capture and enrollment data to exercise the ordinary sync logic.
+    """
+    from hermes_cli.kanban_linear_checkpoint import detach
+    from hermes_cli.sqlite_safe_read import connect_tracked
+
+    with tempfile.TemporaryDirectory(prefix="kanban-linear-dry-run-") as tmp:
+        path = Path(tmp) / "kanban.db"
+        with contextlib.closing(connect_tracked(path)) as dst:
+            source.backup(dst)
+        with contextlib.closing(connect(path)) as copy:
+            with write_txn(copy):
+                detach(copy)
+            yield copy
 
 
 def _try_lock_nb(handle) -> bool:

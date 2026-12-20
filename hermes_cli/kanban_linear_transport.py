@@ -399,6 +399,14 @@ def comment_entry(remote_id: str, body: str) -> dict:
     return {"id": remote_id, COMMENT_EXACT_V1: _comment_digest(body)}
 
 
+class _CheckpointReadback(dict):
+    """Local-only proof alongside normal matching fields, not part of the wire payload."""
+
+    def __init__(self, payload, record):
+        super().__init__(payload)
+        self.checkpoint_record = record
+
+
 class LinearTransport:
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
@@ -1512,7 +1520,11 @@ class LinearTransport:
             self._verify_link_source(issue, key.partition(">")[2])
             record = meta["links"].get(key)
             if record is not None:
-                self._link_kind(key, record)
+                link_kind = self._link_kind(key, record)
+                if link_kind is not None:
+                    parent, _, child = key.partition(">")
+                    mode = "removed" if record.get("deleted") else "active"
+                    return _CheckpointReadback(record, [mode, parent, child, link_kind])
             return record
 
         card = meta.get("card") or {}
@@ -1523,14 +1535,16 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
-        if self.large or native:
+        from hermes_cli import kanban_linear_checkpoint as cp
+        checkpoint = self.conn is not None and cp._present(self.conn)
+        if self.large or native or checkpoint:
             text_stale = issue.get("title") != card.get("title") or not self._ours(
                 "card", issue["id"], issue.get("description") or "", card.get("body"))
             facts["record_priority"] = card.get("priority")
         if self.large:
             # Check the exact recovery record separately from the live values used for collision detection.
             facts.update(record_status=card.get("status"), partial_record=text_stale)
-        if native:
+        if native or checkpoint:
             facts["record_stale"] = text_stale
         if isinstance(kept, dict):
             if "status" in kept:
@@ -1561,10 +1575,29 @@ class LinearTransport:
             live = issue.get("description") or ""
             if source is not None and self._stored_is("card", issue["id"], self._exact(source), live):
                 body = _prefix(local.get("body")) + source
-        return {"kind": "card", "key": key, **facts, "state": {
+        payload = {"kind": "card", "key": key, **facts, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
             "title": self._unwire(key, local, "title", live_title),
             "body": self._unwire(key, local, "body", body)}}
+        proof = self._checkpoint_card(issue, key)
+        return _CheckpointReadback(payload, proof) if proof else payload
+
+    def _checkpoint_card(self, issue, key):
+        # A normal confirmation can compare only live text. For a checkpoint
+        # also require the exact source-form attachment and its provenance.
+        try:
+            self._verify_link_source(issue, key)
+        except TransportRefused:
+            return None
+        raw = next(a["metadata"] for a in issue["attachments"]["nodes"] if a["url"] == self._url(key))
+        card = raw.get("card")
+        if (isinstance(card, dict) and card.get("id") == key and isinstance(card.get(_WIRE_BODY), str)
+                and isinstance(card.get("title"), str) and card["title"] == issue.get("title")
+                and self._ours("card", issue["id"], issue.get("description") or "", card[_WIRE_BODY])):
+            # _ours: the live description is the exact source or the W7 stored form of exactly that source.
+            # Bind both, so a later person edit or a rewritten attachment source cannot match.
+            return ["card", key, issue["id"], card["title"], card[_WIRE_BODY],
+                    self._exact(issue.get("description") or "")]
 
     def _read_comment(self, key: str, cid: str) -> Optional[dict]:
         node = self._comment(cid)
@@ -1588,7 +1621,10 @@ class LinearTransport:
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
             return {"comment_refusal": exc.code}
-        return lo._payload("comment", key, local)  # operational ack only; legacy evidence stays unchanged in Linear
+        payload = lo._payload("comment", key, local)
+        if entry != comment_entry(cid, body):
+            return payload  # retained legacy index: operational acknowledgement only
+        return _CheckpointReadback(payload, ["comment", card, int(key), cid, body])
 
     def _comment_binding(self, issue: dict, card: str) -> dict:
         if not self._comment_attachment(issue, card):

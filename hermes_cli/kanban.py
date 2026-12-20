@@ -443,6 +443,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             try:
                 section = kbs._board_owner_kanban_section()
                 kbs.large_enrollment(kbs.linear_board_entry(section, board))
+                kbs.recovery_checkpoint(kbs.linear_board_entry(section, board))
             except ValueError as exc:
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
@@ -5736,13 +5737,14 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped = recovery.rebuild(path, enrollment, bind=bind)
+        result, comments, removals, unscoped, completeness = recovery.rebuild(
+            path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
           f"removed_pairs={removals} unscoped_issues={unscoped} "
-          "completeness=unknown; visible records only, not dispatchable")
+          f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
     return 0
 
 
@@ -5792,7 +5794,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
-                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set()))
+                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set()) - {kbs.CHECKPOINT_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5843,7 +5845,13 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
-    from hermes_cli import kanban_backend_setting as kbs
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_checkpoint as checkpoint
+    checkpoint_on = False
+    if not dry_run:
+        try:
+            checkpoint_on = checkpoint.prepare(conn, board, enr, capture)
+        except (checkpoint.CheckpointError, OSError) as exc:
+            return _fail(f"kanban: checkpoint refused: {exc}", 3)
     creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
@@ -5892,6 +5900,12 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if out.status != lo.CONFIRMED:
             held += 1
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
+    if checkpoint_on and not held:
+        try:
+            generation = checkpoint.publish(conn, board, enr, capture, tr)
+            print(f"checkpoint: confirmed generation={generation}; projected records only")
+        except (checkpoint.CheckpointError, OSError) as exc:
+            print(f"checkpoint: unavailable: {exc}")
     return (3 if held else 0), tr
 
 
@@ -5917,16 +5931,12 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
     copy with :class:`DryRunTransport`, which lets reads through to Linear and records every mutation in place of
     sending it. Counts, refusals, held conflicts and the exit code are the real run's by construction; the copy is
     deleted after. Nothing is written to Linear or to the board."""
-    import tempfile
-    from hermes_cli.sqlite_safe_read import connect_tracked
-
-    with tempfile.TemporaryDirectory(prefix="kanban-linear-dry-run-") as tmp:
-        path = Path(tmp) / "kanban.db"
-        with contextlib.closing(connect_tracked(path)) as dst:   # the scratch copy; the board is only read
-            conn.backup(dst)
-        with contextlib.closing(kbc.connect(path)) as copy:
-            rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
-                                      dry_run=True)
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
+    if not settings.get(checkpoint.KEY) and checkpoint._present(conn):
+        return _err("kanban: checkpoint is already active; unenrol before disabling it", 3)
+    with kbc.linear_dry_run_copy(conn) as copy:
+        rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
+                                  dry_run=True)
     if tr is not None:
         n = tr.counts
         print(f"dry run: would send cards={n['card']} comments={n['comment']} links={n['link']} "

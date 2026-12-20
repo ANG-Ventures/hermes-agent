@@ -1,0 +1,559 @@
+"""Independent expected inventory for explicitly opted-in Linear boards.
+
+Lock order: board sync lock (when needed), SQLite write transaction, then
+witness flock. Recovery takes only its stage lock and the witness flock, never
+an execution DB lock. The witness is replaced and fsynced before a covered
+SQLite statement can finish. Rollbacks may leave a conservative pending state.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import uuid
+from pathlib import Path
+
+
+def _lock(path):
+    from hermes_cli.kanban_linear_rebuild import board_sync_lock
+
+    return board_sync_lock(str(path))
+
+KEY = "recovery_checkpoint"
+SUFFIX = ".linear-checkpoint.json"
+TABLE = "kanban_linear_checkpoint_local"
+PROOF = "kanban_linear_checkpoint_proof"
+REMOVALS = "kanban_linear_checkpoint_retired_removals"
+LINK_STAMPS = "kanban_linear_out_link_kind"
+DOMAIN = "hermes.linear.recovery-checkpoint.v1"
+
+
+class CheckpointError(ValueError):
+    pass
+
+
+def _require(ok, why):
+    if not ok:
+        raise CheckpointError(why)
+
+
+def _json(obj):
+    return json.dumps(obj, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("ascii")
+
+
+def scope(board, settings):
+    return [board, *(settings[k] for k in ("workspace_id", "team_id", "namespace"))]
+
+
+def _secure_io():
+    return all(hasattr(os, flag) for flag in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_DIRECTORY'))
+
+
+def read(path):
+    if not _secure_io():
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        raise CheckpointError('secure checkpoint I/O unsupported')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        _require(stat.S_ISREG(os.fstat(f.fileno()).st_mode), "checkpoint is not a regular file")
+        data = f.read(4097)
+    _require(len(data) <= 4096, "checkpoint exceeds its size bound")
+    try:
+        obj = json.loads(data)
+    except (ValueError, UnicodeError) as exc:
+        raise CheckpointError("invalid checkpoint") from exc
+    _require(isinstance(obj, dict) and ("previous" not in obj or (
+                 obj.get("state") == "pending" and isinstance(obj["previous"], str)
+                 and re.fullmatch(r"[0-9a-f]{32}", obj["previous"])))
+             and set(obj) - {"previous"} == {"version", "scope", "incarnation", "file", "generation",
+                                                   "state", "digest", "serial"}
+             and obj["version"] == 1 and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
+             and all(isinstance(x, str) and x for x in obj["scope"])
+             and isinstance(obj["incarnation"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["incarnation"])
+             and isinstance(obj["serial"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["serial"])
+             and isinstance(obj["file"], list) and len(obj["file"]) == 2 and all(type(x) is int for x in obj["file"])
+             and type(obj["generation"]) is int and obj["generation"] >= 1
+             and obj["state"] in ("pending", "clean", "retired")
+             and (isinstance(obj["digest"], str) and re.fullmatch(r"[0-9a-f]{64}", obj["digest"])
+                  if obj["state"] == "clean" else obj["digest"] is None), "invalid checkpoint")
+    return obj
+
+
+def _store(path, obj):
+    _require(_secure_io(), 'secure checkpoint I/O unsupported')
+    data = _json(obj)
+    _require(len(data) <= 4096, "checkpoint exceeds its size bound")
+    fd, tmp = tempfile.mkstemp(prefix=".linear-checkpoint-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def _changed(path, obj, state, **fields):
+    new = {**obj, **fields, "state": state, "serial": uuid.uuid4().hex}
+    if state != "clean":
+        new["digest"] = None
+    if state != "pending":
+        new.pop("previous", None)
+    _store(path, new)
+    return new
+
+
+def _mark_pending(path, obj):
+    if obj["state"] != "pending":
+        _changed(path, obj, "pending")
+    else:
+        # A previous writer may have died after rename but before directory fsync.
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+# Separate persistent triggers, not a change to the legacy capture wire/SQL.
+# UPDATE OF deliberately leaves heartbeat/run pointers untouched. A raw writer
+# lacks the UDF and SQLite refuses the covered statement at prepare time.
+_GUARDED = {
+    "tasks": "id,title,body,status,assignee,priority",
+    "task_comments": "id,task_id,author,body",
+    "task_links": "parent_id,child_id,kind",
+    "kanban_capture_retained": "comment_id,task_id,author,body",
+    "kanban_linear_out_excluded": "card",
+    "kanban_linear_out_conflict": "kind,key,generation,reason,comment_handle",
+    "kanban_capture_meta": "enrollment_id,namespace,paused",
+    "kanban_capture_dirty": "kind,key,generation,removed_kind",
+    "kanban_linear_out_sent": "kind,key,remote_id",
+    "kanban_linear_out_confirmed": "kind,key,generation",
+}
+TRIGGERS = {}
+for _table, _columns in _GUARDED.items():
+    # On comment tables an integer primary key can also be named rowid.
+    _update = f"UPDATE OF {_columns}" if _table in ("tasks", "kanban_capture_meta") else "UPDATE"
+    for _event in ("INSERT", _update, "DELETE"):
+        _name = f"kanban_checkpoint_{_table}_{_event.split()[0].lower()}"
+        _when = (" WHEN " + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _columns.split(","))
+                 if _event.startswith("UPDATE") else "")
+        TRIGGERS[_name] = (
+            f"CREATE TRIGGER {_name} BEFORE {_event} ON {_table}{_when} BEGIN "
+            f"SELECT hermes_linear_checkpoint_dirty(incarnation, scope) FROM {TABLE}; END"
+        )
+
+
+def _has_table(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (name,)).fetchone()
+
+
+def _present(conn):
+    return _has_table(conn, TABLE)
+
+
+def _archived_owner(conn, obj):
+    incarnation = obj["incarnation"]  # read() already validated the hex identifier
+    name = f"kanban_capture_unenrolled_{incarnation}_meta"
+    return _has_table(conn, name) and conn.execute(
+        f"SELECT 1 FROM {name} WHERE enrollment_id=? AND namespace=?",
+        (incarnation, obj["scope"][3])).fetchone()
+
+
+def _file(db):
+    s = db.stat()
+    _require(s.st_nlink == 1, "checkpoint board file must not have hard links")
+    return [s.st_dev, s.st_ino]
+
+
+def operational_path(db):
+    """The writer and the cold reader name the witness by the same DB target, even when absent."""
+    try:
+        return db.resolve(strict=False)
+    except RuntimeError as exc:
+        raise CheckpointError("cannot resolve checkpoint operational path") from exc
+
+
+def _path(db):
+    return db.with_name(db.name + SUFFIX)
+
+
+def _bound(conn):
+    db = getattr(conn, "_hermes_checkpoint_path", None)
+    opened = getattr(conn, "_hermes_open_identity", None)
+    _require(db is not None and opened is not None and _file(db) == list(opened),
+             "checkpoint board file changed or writer is unbound")
+    return db, list(opened)
+
+
+def _check_owner(obj, incarnation, expected_scope, file):
+    _require(obj is not None and obj["incarnation"] == incarnation and obj["scope"] == expected_scope
+             and obj["file"] == file, "checkpoint owner or board file does not match (missing, moved, or restored)")
+
+
+def bind_writer(conn, db):
+    # Bound by the connection factory, never by a SQL argument. The trigger's
+    # parameters only attest to the enrollment of the already-open file.
+    conn._hermes_checkpoint_path = db
+    opened = getattr(conn, "_hermes_open_identity", None)
+
+    def dirty(incarnation, scoped):
+        _require(opened is not None and _file(db) == list(opened), "checkpoint board file changed or writer is unbound")
+        path = _path(db)
+        with _lock(path):
+            obj = read(path)
+            _check_owner(obj, incarnation, json.loads(scoped), list(opened))
+            _require(obj["state"] != "retired", "checkpoint enrollment is retired")
+            _mark_pending(path, obj)
+        return 1
+
+    conn.create_function("hermes_linear_checkpoint_dirty", 2, dirty)
+
+
+def _guard_intact(conn):
+    have = dict(conn.execute("SELECT name,sql FROM sqlite_master WHERE type='trigger'"))
+    _require(all(have.get(n) == sql for n, sql in TRIGGERS.items()), "checkpoint writer triggers missing or changed")
+
+
+def prepare(conn, board, settings, enrollment):
+    """Called before any poll or flush. The activation commit comes after durable pending."""
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+
+    configured = operational_path(kb.kanban_db_path(board))
+    if not settings.get(KEY) and not _present(conn) and not os.path.lexists(_path(configured)):
+        return False  # default-off, including ordinary legacy syncs
+    _require(_secure_io(), 'secure checkpoint I/O unsupported')
+    db, opened = _bound(conn)
+    _require(configured == db, "checkpoint operational path changed")
+    path, expected_scope = _path(db), scope(board, settings)
+    with lo.board_sync_lock(conn), kb.write_txn(conn):
+        now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
+        with _lock(path):
+            obj = read(path)
+            if (obj is not None and obj["state"] == "clean" and obj["scope"] == expected_scope
+                    and (obj["file"] != opened or obj["incarnation"] != now.enrollment_id
+                         or obj["generation"] != now.revision or not _present(conn))):
+                # A restored/replaced operational file cannot republish the
+                # old generation; once observed, cold recovery must refuse it too.
+                _mark_pending(path, obj)
+                raise CheckpointError("checkpoint owner or board file does not match (missing, moved, or restored)")
+            if _present(conn):
+                _guard_intact(conn)
+                _require(settings.get(KEY), "checkpoint is already active; unenrol before disabling it")
+                _require(tuple(conn.execute(f"SELECT incarnation, scope FROM {TABLE}").fetchone() or ()) ==
+                         (now.enrollment_id, _json(expected_scope).decode()), "checkpoint scope or incarnation changed")
+                _check_owner(obj, now.enrollment_id, expected_scope, opened)
+                _require(obj["state"] != "retired" and now.revision >= obj["generation"],
+                         "checkpoint enrollment retired or local generation went backwards")
+                _require(obj["state"] != "clean" or now.revision == obj["generation"],
+                         "clean checkpoint and local generation disagree")
+                return True
+            if obj is not None and obj["state"] == "retired":
+                _require(obj["scope"] == expected_scope and obj["incarnation"] != now.enrollment_id
+                         and obj["file"] == opened and _archived_owner(conn, obj),
+                         "checkpoint re-enrollment scope or file changed")
+            if not settings.get(KEY) and (obj is None or obj["state"] == "retired"):
+                return False
+            _require(settings.get(KEY), "checkpoint opt-in is required for this board file")
+            if obj is not None and obj["state"] != "retired":
+                _check_owner(obj, now.enrollment_id, expected_scope, opened)
+                _require(obj["state"] == "pending" and now.revision >= obj["generation"],
+                         "checkpoint activation cannot adopt a clean or newer witness")
+                _mark_pending(path, obj)
+            # Keep the archive pointer across a crash before SQLite commits.
+            old = obj["incarnation"] if obj and obj["state"] == "retired" else (obj or {}).get("previous")
+            if old:
+                _require(_archived_owner(conn, {"incarnation": old, "scope": expected_scope}),
+                         "missing previous enrollment")
+            if obj is None or obj["state"] == "retired":
+                _changed(path, {"version": 1, "scope": expected_scope, "incarnation": now.enrollment_id,
+                                "file": opened, "generation": now.revision,
+                                **({"previous": old} if old else {})}, "pending")
+            conn.execute(f"CREATE TABLE {TABLE} (incarnation TEXT PRIMARY KEY, scope TEXT NOT NULL)")
+            conn.execute(f"INSERT INTO {TABLE} VALUES (?, ?)", (now.enrollment_id, _json(expected_scope).decode()))
+            conn.execute(f"CREATE TABLE {PROOF} (kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL,"
+                         " digest TEXT NOT NULL, PRIMARY KEY (kind,key))")
+            conn.execute(f"CREATE TABLE {REMOVALS} (key TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL)")
+            if old:
+                conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, old))
+                # Requeue mapped retained comments for actual provider readback, not inherited proof.
+                conn.execute(f"INSERT INTO kanban_capture_retained SELECT r.* "
+                             f"FROM kanban_capture_unenrolled_{old}_retained r "
+                             "JOIN kanban_linear_out_sent s ON s.kind='comment' AND s.key=CAST(r.comment_id AS TEXT) "
+                             "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d "
+                             "WHERE d.kind='comment' AND d.key=s.key)")
+                conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
+                             "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
+            for sql in TRIGGERS.values():
+                conn.execute(sql)
+    return True
+
+
+def _drop_guard(conn):
+    for name in TRIGGERS:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute(f"DROP TABLE {TABLE}")
+
+
+def detach(conn):
+    """Only the explicitly detached dry-run SQLite backup, never the board."""
+    if _present(conn):
+        _drop_guard(conn)
+        conn.execute(f"DROP TABLE {PROOF}")
+        conn.execute(f"DROP TABLE IF EXISTS {REMOVALS}")
+
+
+def _removal(key, kind):
+    parent, _, child = key.partition(">")
+    return ["removed", parent, child, kind]
+
+
+def _proven_removals(conn, old):
+    """Typed tombstones the retired same-scope incarnation proved by exact readback; never invented.
+
+    A removal qualifies only if its archived typed stamp, confirmed generation and exact proof agree,
+    its remote id is still mapped, and no local link of that key exists now. Unknown history stays out.
+    """
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap
+
+    stamps_t, confirmed_t = (f"kanban_linear_out_unenrolled_{old}_{x}" for x in ("link_kind", "confirmed"))
+    proof_t, carried_t = f"{PROOF}_{old}", f"{REMOVALS}_{old}"
+    mapped = {key for (key,) in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='link'")}
+    live = {f"{p}>{c}" for p, c, _ in cap.checkpoint_projection(conn).links}
+    found = {}
+    if _has_table(conn, carried_t):
+        for key, kind, value in conn.execute(f"SELECT key, kind, digest FROM {carried_t}"):
+            if kind in kb.VALID_LINK_KINDS and value == projection_proof(_removal(key, kind)):
+                found[key] = (kind, value)
+    if _has_table(conn, stamps_t):
+        proofs = dict(((key), (gen, value)) for key, gen, value in conn.execute(
+            f"SELECT key, generation, digest FROM {proof_t} WHERE kind='link'")) if _has_table(conn, proof_t) else {}
+        confirmed = dict(conn.execute(f"SELECT key, generation FROM {confirmed_t} WHERE kind='link'")) \
+            if _has_table(conn, confirmed_t) else {}
+        for key, gen, stamp in conn.execute(f"SELECT key, generation, kind FROM {stamps_t}"):
+            found.pop(key, None)  # the newer incarnation's record supersedes a carried one
+            mode, _, kind = stamp.partition(":")
+            value = projection_proof(_removal(key, kind))
+            if (mode == "deleted" and kind in kb.VALID_LINK_KINDS and confirmed.get(key) == gen
+                    and proofs.get(key) == (gen, value)):
+                found[key] = (kind, value)
+    return sorted((key, kind, value) for key, (kind, value) in found.items() if key in mapped and key not in live)
+
+
+def retire(conn, enrollment):
+    """Caller owns the SQLite write lock and board sync lock; never delete the witness."""
+    if not _present(conn):
+        # Activation persisted pending but the guard transaction rolled back.
+        db = getattr(conn, "_hermes_checkpoint_path", None)
+        if db is None or not os.path.lexists(_path(db)):
+            return
+        db, opened = _bound(conn)
+        path = _path(db)
+        with _lock(path):
+            obj = read(path)
+            if obj is None or obj["state"] == "retired":
+                return
+            _require(obj["state"] == "pending" and obj["incarnation"] == enrollment.enrollment_id
+                     and obj["file"] == opened and obj["scope"][3] == enrollment.namespace,
+                     "cannot retire an unrelated activation")
+            if "previous" in obj:
+                # Restore the last committed archive pointer, not the aborted enrollment.
+                obj["incarnation"] = obj["previous"]
+                _require(_archived_owner(conn, obj), "missing previous enrollment")
+            _changed(path, obj, "retired")
+        return
+    db, opened = _bound(conn)
+    path = _path(db)
+    with _lock(path):
+        obj = read(path)
+        row = conn.execute(f"SELECT scope FROM {TABLE} WHERE incarnation=?", (enrollment.enrollment_id,)).fetchone()
+        _require(row is not None, "checkpoint incarnation changed")
+        _check_owner(obj, enrollment.enrollment_id, json.loads(row[0]), opened)
+        # Retire before SQLite commits. If that commit fails, recovery
+        # continues to refuse and the operator can retry unenrol.
+        _changed(path, obj, "retired")
+        # Archive the exact proofs with the outbound tables so a same-scope
+        # re-enrollment can revalidate proven typed removals; cold recovery
+        # never reads these archives.
+        _drop_guard(conn)
+        conn.execute(f"ALTER TABLE {PROOF} RENAME TO {PROOF}_{enrollment.enrollment_id}")
+        if _has_table(conn, REMOVALS):
+            conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{enrollment.enrollment_id}")
+
+
+def projection_proof(record):
+    return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
+
+
+def confirm(conn, kind, key, generation, record):
+    """Only called by outbound confirmation, and atomically with its generation CAS."""
+    if _present(conn):
+        conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
+                     (kind, key, generation, projection_proof(record)))
+
+
+def _stored_form(conn, iid, body):
+    """sha256 of the description form Linear returned for our exact write (W7), else of the exact source.
+
+    The confirmation proof was written only when the provider held exactly this form for this source.
+    """
+    from hermes_cli import kanban_linear_out as lo
+
+    sent = lo.text_hash(body)
+    row = conn.execute("SELECT sent_hash, stored_hash FROM kanban_linear_out_stored WHERE kind='card' AND linear_id=?",
+                       (iid,)).fetchone() if _has_table(conn, "kanban_linear_out_stored") else None
+    return row[1] if row is not None and row[0] == sent else sent
+
+
+def visible_rows(bindings, relations, texts, details):
+    from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1
+
+    by_issue = {b.issue_id: b.task_id for b in bindings}
+    for iid, tid in by_issue.items():
+        stored = details[iid]["checkpoint_stored_description"]
+        yield ["card", tid, iid, *texts[iid], hashlib.sha256((stored or "").encode("utf-8")).hexdigest()]
+        for comment in details[iid]["comments"]:
+            _require(COMMENT_EXACT_V1 in comment, "legacy normalized comment is not checkpoint evidence")
+            yield ["comment", tid, comment["id"], comment["remote_id"], comment["body"]]
+        for link in details[iid]["removed_links"]:
+            _require(link["kind"] is not None, "untyped link removal is not checkpoint evidence")
+            yield ["removed", link["id"], tid, link["kind"]]
+    for r in relations:
+        yield ["active", by_issue[r.parent_issue_id], by_issue[r.child_issue_id], r.kind]
+
+
+def _rows(conn, tr):
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap
+    from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
+
+    # Read all supported projections from this exact SQLite snapshot. The
+    # outbound observations are receipts, not a source for building the rows.
+    source = cap.checkpoint_projection(conn)
+    evidence = {(kind, key): (rev, value) for kind, key, rev, value in conn.execute(
+        f"SELECT kind,key,generation,digest FROM {PROOF}")}
+    sent = {(kind, key): rid for kind, key, rid in conn.execute("SELECT * FROM kanban_linear_out_sent")}
+    confirmed = {(kind, key): rev for kind, key, rev in conn.execute("SELECT * FROM kanban_linear_out_confirmed")}
+    excluded = lo.excluded_cards(conn)
+    cards = set()
+    comments = set()
+
+    def exact(record, kind, key):
+        _require(evidence.get((kind, key)) == (confirmed.get((kind, key)), projection_proof(record)),
+                 f"{kind} {key}: missing exact outbound readback (legacy or unconfirmed projection)")
+        return record
+
+    for tid, title, body in source.cards:
+        if tid in excluded:
+            continue
+        cards.add(tid)
+        rid = sent.get(("card", tid))
+        _require(rid, f"card {tid}: missing confirmed issue identity")
+        try:
+            title, body = tr._wire(tid, title, body)
+            title = lt._project("title", title, tr.real_text, large=tr.large)
+            body = lt._project("body", body, tr.real_text, large=tr.large)
+        except lt.TransportRefused as exc:
+            raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
+        iid = lt.linear_id(rid)
+        yield exact(["card", tid, iid, title, body, _stored_form(conn, iid, body)], "card", tid)
+    _require(cards, "no supported cards")
+    _require(all(kind != "card" or key in cards for kind, key in sent),
+             "a mapped card is missing or excluded")
+
+    for cid, tid, body in source.comments:
+        key = str(cid)
+        rid = sent.get(("comment", key))
+        if tid not in cards or (rid is None and conn.execute(
+            "SELECT 1 FROM linear_in_comments WHERE local_id=? AND external=1", (cid,)
+        ).fetchone()):
+            continue  # provider-native comments have no migrated identity/index
+        _require(rid, f"comment {key}: missing confirmed identity")
+        try:
+            body = lt._project("comment", body, tr.real_text)
+        except lt.TransportRefused as exc:
+            raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
+        comments.add(key)
+        yield exact(["comment", tid, cid, lt.linear_id(rid), body], "comment", key)
+    _require(all(kind != "comment" or key in comments for kind, key in sent),
+             "a mapped comment is missing or excluded")
+
+    stamps = dict((key, (generation, stamp)) for key, generation, stamp in conn.execute(
+        f"SELECT * FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
+    carried = {key: (kind, value) for key, kind, value in conn.execute(
+        f"SELECT key, kind, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
+    active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
+              if parent in cards and child in cards}
+    _require(all(("link", key) in sent for key in active), "active link has no confirmed identity")
+    for kind, key in sent:
+        if kind != "link":
+            continue
+        if key not in stamps and key in carried and key not in active:
+            # A typed removal proven by a retired same-scope incarnation.
+            link_kind, value = carried[key]
+            record = _removal(key, link_kind)
+            _require(record[2] in cards and link_kind in kb.VALID_LINK_KINDS and value == projection_proof(record),
+                     f"link {key}: unsupported or changed link projection")
+            yield record
+            continue
+        generation, stamp = stamps.get(key, (None, ""))
+        _require(generation is not None and generation == confirmed.get(("link", key)),
+                 f"link {key}: missing confirmed typed record")
+        mode, _, link_kind = stamp.partition(":")
+        parent, _, child = key.partition(">")
+        _require(child in cards and link_kind in kb.VALID_LINK_KINDS and (
+            (mode == "active" and active.get(key) == (parent, child, link_kind))
+            or (mode == "deleted" and key not in active)), f"link {key}: unsupported or changed link projection")
+        yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
+
+
+def publish(conn, board, settings, enrollment, tr):
+    from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+    from hermes_cli.kanban_linear_rebuild import unconfirmed
+
+    with lo.board_sync_lock(conn), kb.write_txn(conn):
+        now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
+        _guard_intact(conn)
+        db, opened = _bound(conn)
+        path, expected_scope = _path(db), scope(board, settings)
+        with _lock(path):
+            obj = read(path)
+            _check_owner(obj, now.enrollment_id, expected_scope, opened)
+            _require(now.revision >= obj["generation"] and obj["state"] != "retired",
+                     "checkpoint enrollment retired or local generation went backwards")
+            _require(not now.paused and not unconfirmed(conn, draining=True)
+                     and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
+                     "local changes, pause or conflicts remain")
+            # A stable idle sync does not scan the provider or re-hash the board.
+            if obj["state"] == "clean":
+                if now.revision != obj["generation"]:
+                    _mark_pending(path, obj)
+                    raise CheckpointError("clean checkpoint and local generation disagree")
+                return now.revision
+            next_obj = {**obj, "generation": now.revision}
+            value = digest(next_obj, _rows(conn, tr))
+            _changed(path, next_obj, "clean", digest=value)
+            return now.revision
+
+
+def digest(witness, rows):
+    h = hashlib.sha256()
+    h.update(_json([DOMAIN, witness["scope"], witness["incarnation"], witness["generation"]]) + b"\n")
+    for row in sorted(_json(r) for r in rows):
+        h.update(row + b"\n")
+    return h.hexdigest()

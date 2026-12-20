@@ -7,6 +7,10 @@
    "hermes_cli.kanban_create_placement.preview_line",
    "hermes_cli.kanban_db.write_txn",
    "hermes_cli.kanban_db_capture.enrollment",
+   "hermes_cli.kanban_db_connect.linear_dry_run_copy",
+   "hermes_cli.kanban_linear_checkpoint._present",
+   "hermes_cli.kanban_linear_checkpoint.prepare",
+   "hermes_cli.kanban_linear_checkpoint.publish",
    "hermes_cli.kanban_linear_in._run",
    "hermes_cli.kanban_linear_in.poll",
    "hermes_cli.kanban_linear_out.clear_conflict",
@@ -292,6 +296,7 @@
   "hermes_cli.kanban_db.workspace_refusal_state": "local_only",
   "hermes_cli.kanban_db.write_txn": "admin",
   "hermes_cli.kanban_db_capture.enrollment": "admin",
+  "hermes_cli.kanban_db_connect.linear_dry_run_copy": "admin",
   "hermes_cli.kanban_db_dispatch.adopt_worker_pid": "claim_liveness",
   "hermes_cli.kanban_db_dispatch.heartbeat_worker": "claim_liveness",
   "hermes_cli.kanban_db_notify.add_notify_sub": "local_only",
@@ -302,6 +307,9 @@
   "hermes_cli.kanban_db_workspace.set_workspace_path": "local_only",
   "hermes_cli.kanban_handback_new_head.bounce_receipt": "local_policy",
   "hermes_cli.kanban_handback_new_head.bounced_note": "local_policy",
+  "hermes_cli.kanban_linear_checkpoint._present": "admin",
+  "hermes_cli.kanban_linear_checkpoint.prepare": "admin",
+  "hermes_cli.kanban_linear_checkpoint.publish": "admin",
   "hermes_cli.kanban_linear_in._run": "admin",
   "hermes_cli.kanban_linear_in.poll": "admin",
   "hermes_cli.kanban_linear_out.clear_conflict": "admin",
@@ -2047,9 +2055,16 @@
    ],
    "_linear_dry_run": [
     {
-     "callee": "hermes_cli.kanban_db_connect.connect",
+     "callee": "hermes_cli.kanban_db_connect.linear_dry_run_copy",
      "count": 1,
-     "kind": "open"
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_checkpoint._present",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
     }
    ],
    "_linear_out": [
@@ -2093,6 +2108,18 @@
     },
     {
      "callee": "hermes_cli.kanban_db_capture.enrollment",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_checkpoint.prepare",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_checkpoint.publish",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

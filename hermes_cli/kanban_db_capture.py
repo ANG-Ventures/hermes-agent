@@ -84,6 +84,30 @@ class Item:
     state: Optional[dict]  # None = tombstone (the logical record is gone)
 
 
+@dataclass(frozen=True)
+class CheckpointProjection:
+    """Local source rows only; no outbound identities or confirmation receipts."""
+
+    cards: list[tuple[str, str, str | None]]
+    comments: list[tuple[int, str, str]]
+    links: list[tuple[str, str, str]]
+
+
+def checkpoint_projection(conn: sqlite3.Connection) -> CheckpointProjection:
+    """Read the source rows in bulk on the publisher's existing transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("checkpoint projection requires an open transaction")
+    return CheckpointProjection(
+        cards=[tuple(row) for row in conn.execute("SELECT id,title,body FROM tasks")],
+        comments=[tuple(row) for row in conn.execute(
+            "SELECT id,task_id,body FROM task_comments UNION ALL "
+            "SELECT comment_id,task_id,body FROM kanban_capture_retained r WHERE NOT EXISTS "
+            "(SELECT 1 FROM task_comments c WHERE c.id=r.comment_id)"
+        )],
+        links=[tuple(row) for row in conn.execute("SELECT parent_id,child_id,kind FROM task_links")],
+    )
+
+
 _SCHEMA = (
     "CREATE TABLE kanban_capture_meta ("
     " singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"

@@ -177,8 +177,13 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unenrol")
 # linear-sync P2 (t_a5c7df35): the enrolment's active-card disposition, refreshed in one write txn and printed
 _cls("admin", "hermes_cli.kanban_linear_out.", "disposition", "refresh_excluded")
 _cls("admin", _KB, "write_txn")
-# linear-sync --dry-run: the scratch copy's own capture enrollment (the live file passed linear_settings first)
+# linear-sync --dry-run: read the source into a disposable board, then detach checkpoint wiring only on the copy.
+_cls("admin", "hermes_cli.kanban_db_connect.", "linear_dry_run_copy")
+# The scratch copy's own capture enrollment (the live file passed linear_settings first).
 _cls("admin", "hermes_cli.kanban_db_capture.", "enrollment")
+# Board-wide checkpoint administration: prepare installs writer guards and marks the witness pending;
+# publish verifies one confirmed local snapshot and writes the independent witness.
+_cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "_present")
 
 
 def classify(callee: str) -> str:
