@@ -5775,6 +5775,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             found = lo.linear_settings(conn)
         except lo.LinearOutRefused as exc:
             return _err(f"kanban: {exc}", 2)
+        if getattr(args, "checkpoint_bootstrap", False) and (found is None or not found[1].get("recovery_checkpoint")):
+            return _err("kanban: checkpoint bootstrap requires an existing opted-in enrollment", 3)
         if found is not None:
             board, enr, _capture = found
         else:   # first enrolment: the selected board's own named entry, never a default
@@ -5855,6 +5857,20 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             checkpoint_on = checkpoint.prepare(conn, board, enr, capture)
         except (checkpoint.CheckpointError, OSError) as exc:
             return _fail(f"kanban: checkpoint refused: {exc}", 3)
+    if getattr(args, "checkpoint_bootstrap", False) and not dry_run:
+        # Explicit operator request: one provider read, never on an ordinary tick. Refusals leave it pending.
+        try:
+            got = checkpoint.bootstrap(conn, board, enr, capture, tr)
+        except (checkpoint.CheckpointError, klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+            print(f"checkpoint: bootstrap refused: {exc}")
+            return 3, tr
+        if got["already_clean"]:
+            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
+        else:
+            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
+                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
+                  f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
+        return 0, tr
     creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
@@ -5903,25 +5919,6 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if out.status != lo.CONFIRMED:
             held += 1
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
-    if getattr(args, "checkpoint_bootstrap", False) and not dry_run:
-        # Explicit operator request: one provider read, never on an ordinary tick. Refusals leave it pending.
-        if not checkpoint_on or held:
-            print("checkpoint: bootstrap refused: "
-                  + ("checkpoint opt-in is required for this board file" if not checkpoint_on
-                     else "local changes, pause or conflicts remain"))
-            return 3, tr
-        try:
-            got = checkpoint.bootstrap(conn, board, enr, capture, tr)
-        except (checkpoint.CheckpointError, klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
-            print(f"checkpoint: bootstrap refused: {exc}")
-            return 3, tr
-        if got["already_clean"]:
-            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
-        else:
-            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
-                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
-        return 0, tr
     if checkpoint_on and not held:
         try:
             generation = checkpoint.publish(conn, board, enr, capture, tr)

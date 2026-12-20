@@ -240,6 +240,17 @@ def test_cold_rebuild_refusals_preserve_previous_stage(tmp_path, monkeypatch, ca
     assert stage.read_bytes() == saved and not kb.kanban_db_path().exists()
 
 
+def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):
+    fake, a, *_ = pilot(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.add_comment(conn, a, 'synthetic', 'synthetic pending comment')
+    before, n = _execution_dump(), len(fake.requests)
+    step = cli('linear-sync', '--checkpoint-bootstrap')
+    assert _mutations(fake, n) == []
+    assert step['exit'] == 3 and _execution_dump() == before
+    assert cp.read(_witness())['state'] == 'pending'
+
+
 def test_bootstrap_scope_refusals(tmp_path, monkeypatch):
     fake, a, b, x, _ = pilot(tmp_path, monkeypatch)
     assert cli("linear-sync", "--checkpoint-bootstrap", "--dry-run")["exit"] == 2
