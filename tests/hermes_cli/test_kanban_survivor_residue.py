@@ -6,6 +6,7 @@ rmtree'd with the tree (never preserved); tracked edits, non-residue untracked f
 commits and skip-worktree / assume-unchanged flags still hold, locally and in the remote ssh proof.
 """
 import ast
+import os
 import re
 import shlex
 import sqlite3
@@ -395,3 +396,88 @@ def test_remote_proof_stays_small():
     # Shipped as one argv over ssh. The kernel cap is MAX_ARG_STRLEN (128 KiB per argv string); a 64 KB argv ran
     # on ace-media, ci-box and fleet-nas (t_f47e4e3f). 8 KB keeps the proof one screen a reviewer can read.
     assert len(ks._REMOTE_PROOF.encode()) < 8192
+
+
+# ------------------------------------------------------------------ one walk per residue root (t_2bf18272)
+
+def _plain_repo(tmp_path):
+    ws = tmp_path / "walkws"
+    ws.mkdir()
+    git(ws, "init", "-q", "-b", "main")
+    (ws / "code.py").write_text("value = 1\n")
+    git(ws, "add", ".")
+    git(ws, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "base")
+    return ws
+
+
+def _many_files(root, n):
+    for i in range(n):
+        d = root / f"pkg{i % 50}"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"f{i}.js").write_text("1\n")
+
+
+def _count_walks(monkeypatch):
+    calls = []
+    real = ks.os.walk
+
+    def counting(top, *a, **kw):
+        calls.append(Path(top))
+        return real(top, *a, **kw)
+    monkeypatch.setattr(ks.os, "walk", counting)
+    return calls
+
+
+def test_residue_scan_walks_each_root_once(tmp_path, monkeypatch):
+    """A node_modules of 3,000 untracked files is listed file by file; the scan walks it once, not 3,000 times."""
+    ws = _plain_repo(tmp_path)
+    _many_files(ws / "node_modules", 3000)
+    _many_files(ws / ".venv" / "lib", 20)
+    ks._STATUS_CACHE.clear()
+    assert len(ks._status_records(ws)) >= 3020  # one record per file: the quadratic case
+    calls = _count_walks(monkeypatch)
+    assert ks._residue_nested_repo(ws) is None
+    assert sorted(calls) == sorted([ws / "node_modules", ws / ".venv"]), len(calls)
+    calls.clear()
+    assert ks._residue_only(ws)
+    assert sorted(calls) == sorted([ws / "node_modules", ws / ".venv"]), len(calls)
+    ks._STATUS_CACHE.clear()
+
+
+@pytest.mark.parametrize("kind", ["dir", "gitfile", "bare"])
+def test_residue_scan_finds_a_deep_repository_among_many_files(tmp_path, kind):
+    ws = _plain_repo(tmp_path)
+    _many_files(ws / "node_modules", 500)
+    deep = ws / "node_modules" / "pkg7" / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    if kind == "dir":
+        git(deep, "init", "-q")
+    elif kind == "gitfile":
+        (deep / ".git").write_text("gitdir: /elsewhere\n")
+    else:
+        git(ws, "init", "-q", "--bare", str(deep / "x.git"))
+    ks._STATUS_CACHE.clear()
+    assert ks._residue_nested_repo(ws) is not None
+    assert not ks._residue_only(ws)
+    ks._STATUS_CACHE.clear()
+
+
+def test_residue_scan_unreadable_directory_still_raises(tmp_path):
+    ws = _plain_repo(tmp_path)
+    _many_files(ws / "node_modules", 200)
+    locked = ws / "node_modules" / "locked"
+    locked.mkdir()
+    (locked / "x.js").write_text("1\n")
+    ks._STATUS_CACHE.clear()
+    ks._status_records(ws)  # read status while readable, so the record list matches a real listing
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.R_OK):
+            pytest.skip("running as root: chmod 0 does not deny reads")
+        with pytest.raises(PermissionError):
+            ks._residue_nested_repo(ws)
+        with pytest.raises(PermissionError):
+            ks._residue_only(ws)
+    finally:
+        locked.chmod(0o755)
+        ks._STATUS_CACHE.clear()

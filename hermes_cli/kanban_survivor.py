@@ -427,23 +427,35 @@ def _is_residue(path):
         not path.endswith("/") and any(fnmatch.fnmatchcase(parts[-1], f) for f in _RESIDUE_FILES)))
 
 
-def _holds_repo(d):
+def _holds_repo(d, seen=None):
     """A `dir/` status record is collapsed: git does not descend into a nested repository (a vendored
     checkout or editable install under .venv/node_modules), so its unpushed work is invisible. Walk it
-    (no symlinks) and treat any `.git`, dir or file, as work."""
+    (no symlinks) and treat any `.git`, dir or file, as work.
+
+    `seen` ({root: verdict}) is shared across ONE status-record scan: every record under the same
+    residue root has the same verdict, and re-walking the root once per record was quadratic (a
+    25,947-file node_modules listed file by file took the remover past its 900 s limit, t_2bf18272).
+    The remote proof's `h()` keeps the same per-root memo."""
     # --untracked-files=all can enumerate individual files inside a bare repo.
     # Inspect the entire residue ancestor, not just collapsed dir/ records.
     d = Path(d)
     roots = [p for p in (d, *d.parents) if p.name in _RESIDUE_DIRS]
     if not roots:
         return False
+    root = roots[-1]
+    if seen is not None and root in seen:
+        return seen[root]
     def unreadable(error):
-        raise error  # an incomplete walk is not proof of absence
-    for _here, dirs, files in os.walk(roots[-1], onerror=unreadable):
+        raise error  # an incomplete walk is not proof of absence; nothing is memoised
+    verdict = False
+    for _here, dirs, files in os.walk(root, onerror=unreadable):
         if (".git" in dirs or (".git" in files and _gitfile_or_unreadable(Path(_here) / ".git"))
                 or ("HEAD" in files and "objects" in dirs and "refs" in dirs)):
-            return True
-    return False
+            verdict = True
+            break
+    if seen is not None:
+        seen[root] = verdict
+    return verdict
 
 
 def _gitfile_or_unreadable(path):
@@ -503,15 +515,17 @@ def _residue_only(repo):
     flags = _git(repo, "ls-files", "-v", "-z").stdout.decode("utf-8", "surrogateescape")
     if any(rec[:1] == "S" or rec[:1].islower() for rec in flags.split("\0") if len(rec) > 2):
         return False
-    return not any(_holds_repo(Path(repo) / rec[3:]) for rec in recs)
+    seen = {}
+    return not any(_holds_repo(Path(repo) / rec[3:], seen) for rec in recs)
 
 
 def _residue_nested_repo(repo):
     """The first untracked/ignored residue path of `repo` that holds a nested repository, or None.
     `_repos` prunes residue dirs, so such a repository is in no capture; reclamation must refuse
     (Prism 324b848c219b)."""
+    seen = {}
     return next((rec[3:] for rec in _status_records(repo) if rec[:2] in ("??", "!!")
-                 and _is_residue(rec[3:]) and _holds_repo(Path(repo) / rec[3:])), None)
+                 and _is_residue(rec[3:]) and _holds_repo(Path(repo) / rec[3:], seen)), None)
 
 # Hard ceiling on directories inspected by one enumeration. A gate that cannot
 # finish must SAY so rather than hang: unbounded, this walk visited 850,853
