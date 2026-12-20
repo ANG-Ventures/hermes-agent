@@ -918,6 +918,7 @@ gateway:
     timeout_stuck_tool: "Az ügynök úgy tűnik, elakadt a `{tool}` eszköznél ({seconds} s az utolsó aktivitás óta, {progress})."
     timeout_last_activity: "Utolsó aktivitás: {activity} ({seconds} s-mal ezelőtt, {progress}). Az ügynök valószínűleg API-válaszra várt."
     timeout_hint: "A limit növeléséhez állítsd be az agent.gateway_timeout értékét a config.yaml fájlban (másodpercben, 0 = nincs limit), és indítsd újra az átjárót.\nPróbáld újra, vagy kezdj tisztán a /reset paranccsal."
+    watchdog_stopped: "⏱️ Ez a kör {minutes} perc előrehaladás nélküli várakozás után leállt. Küldd el újra az üzenetet."
     working_heartbeat: "⏳ Dolgozom — {minutes} perc{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"

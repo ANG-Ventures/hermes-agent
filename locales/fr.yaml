@@ -1055,6 +1055,7 @@ gateway:
     timeout_hint: |-
       Pour augmenter la limite, définissez agent.gateway_timeout dans config.yaml (valeur en secondes, 0 = aucune limite) et redémarrez le gateway.
       Réessayez, ou utilisez /reset pour repartir de zéro.
+    watchdog_stopped: "⏱️ Ce tour a été arrêté après {minutes} min sans progrès. Renvoyez votre message."
     working_heartbeat: "⏳ En cours — {minutes} min{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"

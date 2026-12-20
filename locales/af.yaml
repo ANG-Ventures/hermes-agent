@@ -906,6 +906,7 @@ gateway:
     timeout_stuck_tool: "Die agent lyk vasgeval op gereedskap `{tool}` ({seconds}s sedert laaste aktiwiteit, {progress})."
     timeout_last_activity: "Laaste aktiwiteit: {activity} ({seconds}s gelede, {progress}). Die agent het moontlik op 'n API-antwoord gewag."
     timeout_hint: "Om die limiet te verhoog, stel agent.gateway_timeout in config.yaml (waarde in sekondes, 0 = geen limiet) en herbegin die gateway.\nProbeer weer, of gebruik /reset om van voor te begin."
+    watchdog_stopped: "⏱️ Hierdie beurt is gestop ná {minutes} min sonder vordering. Stuur jou boodskap weer."
     working_heartbeat: "⏳ Werk — {minutes} min{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"

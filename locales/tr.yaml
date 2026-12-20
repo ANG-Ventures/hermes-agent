@@ -906,6 +906,7 @@ gateway:
     timeout_stuck_tool: "Ajan `{tool}` aracında takılmış görünüyor (son etkinlikten bu yana {seconds} sn, {progress})."
     timeout_last_activity: "Son etkinlik: {activity} ({seconds} sn önce, {progress}). Ajan bir API yanıtı bekliyor olabilir."
     timeout_hint: "Sınırı yükseltmek için config.yaml içinde agent.gateway_timeout ayarlayın (saniye cinsinden, 0 = sınırsız) ve gateway'i yeniden başlatın.\nYeniden deneyin veya temiz bir başlangıç için /reset kullanın."
+    watchdog_stopped: "⏱️ Bu tur {minutes} dk ilerleme olmadığı için durduruldu. Mesajınızı yeniden gönderin."
     working_heartbeat: "⏳ Çalışıyor — {minutes} dk{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"
