@@ -28,11 +28,12 @@ replay recorded GraphQL replies and never touch the network.
   its intake-encoded local text has the decoded person's text as its Linear form (:meth:`LinearTransport._wire`).
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
-* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions in three requests:
+* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions; by default three requests:
   :meth:`LinearTransport.prefetch` (one aliased read of every issue and comment they touch), :meth:`send_batch` (the
   same ``send`` code run against a local copy of what the writes would leave, every mutation queued, then one aliased
   mutation request: objects in order, each issue's metadata record last) and a second ``prefetch`` as the read-back.
-  Each revision is decided and confirmed on its own; a reply is never trusted, only the read-back.
+  With ``enrollment_profile: large`` the write splits at the measured JSON request budget. Each revision is
+  decided and confirmed on its own; a reply is never trusted, only the read-back.
 * **Stored form (W7).** IssueCreate / IssueUpdate ask for ``issue { id description }`` and CommentCreate for
   ``comment { id body }`` (each alias of a batch too). A successful reply to a write that CARRIED the text records
   ``(sent hash, stored hash)`` for that Linear object in ``kanban_linear_out_stored`` (the stored hash, and a card's
@@ -263,13 +264,23 @@ class Unbound:
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
-            large=e.get(settings.ENROLLMENT_PROFILE_KEY) == settings.LARGE_ENROLLMENT)
+            large=self._large())
+
+    def _large(self) -> bool:
+        e = self.enrollment
+        if settings.ENROLLMENT_PROFILE_KEY not in e:
+            return False
+        if (e[settings.ENROLLMENT_PROFILE_KEY] != settings.LARGE_ENROLLMENT
+                or e.get("real_text") is not True or not settings.send_deferred(e)):
+            raise TransportRefused("invalid_enrollment_profile")
+        return True
+
     def bind_recovery(self) -> "LinearTransport":
         """Open a viewer-verified inventory reader without access to any SQLite connection."""
         e = self.enrollment
+        large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=bool(e.get("real_text")),
-                               large=e.get(settings.ENROLLMENT_PROFILE_KEY) == settings.LARGE_ENROLLMENT)
+                               real_text=large, large=large)
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -372,7 +383,7 @@ def comment_hash(text: Optional[str]) -> str:
 
 
 class LinearTransport:
-    def __init__(self, conn: sqlite3.Connection, team_id: str, namespace: str, token_source: Callable[[], str],
+    def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False) -> None:
         if not team_id:
@@ -430,6 +441,11 @@ class LinearTransport:
             if served is not None:
                 return served
         return self._request(op, DOCS[op], variables)[:2]
+
+    @staticmethod
+    def size_refused(reason: str) -> bool:
+        code = reason.partition(": ")[2] or reason
+        return code.startswith((REQUEST_TOO_LARGE, METADATA_TOO_LARGE, COMMENT_INDEX_TOO_LARGE))
 
     @staticmethod
     def _check_request_size(op: str, doc: str, variables: dict) -> None:
@@ -557,9 +573,9 @@ class LinearTransport:
         return len(READ_DELAYS)
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
-        """Put ``revs`` together through :meth:`send` against a copy (reads from the last :meth:`prefetch`, no
-        request), then send every queued mutation in ONE aliased request: objects in the order queued (a card's issue
-        before its comments), then one metadata record per issue (the last one built: it holds all of them).
+        """Put ``revs`` together through :meth:`send` against the prefetch copy, then send the queued mutations:
+        objects in order (issue before comments), then the last metadata record for each issue. The large profile
+        splits that ordered stream into byte-bounded requests; an uncertain chunk stops the stream.
         ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
         the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
         uncertain; resent next time under the same ids)."""
@@ -574,6 +590,15 @@ class LinearTransport:
         order = _mutation_order(queued)
         for op, doc, variables, alias_of in self._write_requests(queued, order):
             data, err, paths = self._request(op, doc, variables)
+            if self.large:
+                if not err:
+                    # Missing/unsuccessful results cannot be prerequisites for a later chunk.
+                    unsuccessful = {a for a in alias_of
+                                    if not isinstance(data.get(a), dict) or data[a].get("success") is not True}
+                    if unsuccessful:
+                        err, paths = "mutation not applied", unsuccessful
+                elif op != "WriteBatch":
+                    paths = set(alias_of)
             for alias, n in alias_of.items():
                 if not err:   # W7: any error may have rolled back this request
                     self._keep_stored(*queued[n], (data or {}).get(alias))
@@ -602,6 +627,7 @@ class LinearTransport:
                     # A revision may have simulated an issue/comment before its attachment was refused.
                     # Discard its entire write set and reconstitute only the prior successful simulation.
                     self.owned = owned
+                    self._expect.pop((rev.kind, rev.remote_id), None)
                     if len(self._collect) > start:
                         del self._collect[start:]
                         self._sim_issues, self._sim_comments = {}, {}
@@ -1237,7 +1263,7 @@ class LinearTransport:
             return record
         if kind == "comment":
             got = meta.get("comments", {}).get(key) or {}
-            if self.large and not got:
+            if self.large and (not got or got.get("id") != node.get("id") or "h" not in got):
                 return None  # the object alone is not a recoverable record after a split write
             state = {k: v for k, v in local.items() if k != "body"}  # never sent: the local row's own values
             if "h" in got:   # W6 F4 record: the live body's hash against the sent body's hash, the id against the id
@@ -1245,7 +1271,10 @@ class LinearTransport:
                 same = got.get("id") == node.get("id") and (got["h"] == live or self._stored_is(
                     "comment", node.get("id"), got["h"], node.get("body")))
                 # ... and the sent body must be the CURRENT local body's projection, or the local value never went
-                state["body"] = local.get("body") if same and got["h"] == self._local_hash(local) else node.get("body")
+                matches = same and got["h"] == self._local_hash(local)
+                if self.large and not matches:
+                    return None
+                state["body"] = local.get("body") if matches else node.get("body")
             else:            # a record written before W6 keeps the body itself
                 state["body"] = got["body"] if _same(node.get("body"), got.get("body")) else node.get("body")
             return {"kind": "comment", "key": key, "state": state}
@@ -1257,9 +1286,9 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
-        if self.large:
+        if self.large and not native:
             # The issue can land in one chunk and its updated recovery record in a later chunk.
-            facts["record_stale"] = (not _same(issue.get("title"), card.get("title")) or not self._ours(
+            facts["partial_record"] = (not _same(issue.get("title"), card.get("title")) or not self._ours(
                 "card", issue["id"], issue.get("description") or "", card.get("body")))
         if native:
             facts = {"record_stale": (issue.get("title") != card.get("title") or
@@ -1512,7 +1541,7 @@ class DryRunTransport(LinearTransport):
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
         start = len(self._collect)
-        failed, owners = self._collect_revisions(revs)
+        failed, _ = self._collect_revisions(revs)
         if self.large:
             queued = self._collect[start:]
             order = _mutation_order(queued)

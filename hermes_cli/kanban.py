@@ -396,7 +396,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli import kanban_backend_setting as kbs
 
             resolved = kbsel.resolve_selector(args.board)
-            if not resolved or kbs.linear_enrollment(resolved) is None:
+            try:
+                configured = resolved and kbs.linear_enrollment(resolved, strict=action == "linear-sync")
+            except ValueError as invalid:
+                return _err(f"kanban: refused: kanban.linear.boards.{resolved}.{invalid}", 2)
+            if not configured:
                 return _err(str(exc))
             if action == "show":
                 rc = _show_recovered(args, resolved)
@@ -432,9 +436,18 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_branch_base import run as _base_check
 
             return _base_check(args)
-        # Recovery owns only a sidecar. Do not auto-init the execution database or flush any pending writes.
-        if action == "linear-sync" and getattr(args, "rebuild", False):
-            return _cmd_linear_sync(args, recovery_board=resolved)
+        if action == "linear-sync":
+            from hermes_cli import kanban_backend_setting as kbs
+
+            board = resolved or kb.get_current_board()
+            try:
+                section = kbs._board_owner_kanban_section()
+                kbs.large_enrollment(kbs.linear_board_entry(section, board))
+            except ValueError as exc:
+                return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
+            # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
+            if getattr(args, "rebuild", False):
+                return _cmd_linear_sync(args, recovery_board=resolved)
         if action == "show" and not kb.kanban_db_path(resolved).exists():
             recovered = _show_recovered(args, resolved)
             if recovered is not None:

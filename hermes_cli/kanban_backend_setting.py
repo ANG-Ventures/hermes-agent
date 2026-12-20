@@ -19,6 +19,10 @@ entry, a malformed or wrong-typed section, an unknown or unbuilt value, a defaul
 resolves to ``hermes`` and is reported in ``BackendSetting.status``; nothing is raised, logged,
 written or sent.
 
+For new enrollments, ``kanban.linear.boards.<slug>.enrollment_profile: large`` opts into the
+bounded larger cohort. It requires ``real_text: {approved_ref: "<message id>"}`` and ``send: deferred``.
+Without the opt-in the stock limits apply. The profile is not a Linear quota guarantee.
+
 A verb path imports this module only after its own config pre-check saw a board written
 ``linear``; on every other board the verbs run with no resolver work.
 """

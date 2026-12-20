@@ -168,8 +168,8 @@ LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[str]:
-    """A fresh enrollment whose included cards exceed the egress caps (``MAX_CARDS`` cards, ``MAX_COMMENTS``
-    comments on one card) is refused whole, never truncated. Computed in a transaction that is rolled back."""
+    """Refuse a fresh enrollment over its profile's active-first count limits, never truncate.
+    The tentative exclusion rows used to count the cohort are rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
     try:
@@ -452,13 +452,13 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
         return remote == sent
     # A native record must confirm its attachment as well as the live fields. The remote-only baseline is
     # used for collision detection, never as a substitute for the local routing value in the payload.
-    if remote.get("record_stale") or ("record_priority" in remote and
+    if remote.get("record_stale") or remote.get("partial_record") or ("record_priority" in remote and
             remote["record_priority"] != sent["state"]["priority"]):
         return False
     if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
         loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
-    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "initial_priority", "record_priority")}
+    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "partial_record", "initial_priority", "record_priority")}
     return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
 
@@ -698,7 +698,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
-    if remote is None or (raised and remote == before):
+    if remote is None or (raised and (remote == before or remote.get("partial_record"))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card":
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
@@ -1044,6 +1044,9 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
             if not waiting:
                 break
         for i, (card, rev, before) in enumerate(to_send):
+            if i in own and getattr(transport, "size_refused", lambda _: False)(raised[i]):
+                stop(card, PENDING, raised[i])
+                continue
             if i not in after:
                 stop(card, PENDING, "read_failed")
                 continue
