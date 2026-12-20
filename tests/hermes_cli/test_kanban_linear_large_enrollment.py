@@ -46,7 +46,8 @@ def _configured(tmp_path, monkeypatch, *, extra=DEFERRED + PROFILE, approval=APP
 
 @pytest.mark.parametrize("large,cards,comments,rc", [
     (False, 200, 200, 0), (False, 201, 200, 2), (False, 200, 201, 2),
-    (True, 336, 1492, 0), (True, 337, 1492, 2), (True, 336, 1493, 2),
+    pytest.param(True, 336, 1492, 0, marks=pytest.mark.slow_test(
+        180, reason="Full 336-card dry run with 1492 exact comment readbacks and a 62616-character body")), (True, 337, 1492, 2), (True, 336, 1493, 2),
 ])
 def test_cli_count_boundary(tmp_path, monkeypatch, all_assignees_spawnable, large, cards, comments, rc):
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + (PROFILE if large else ""))

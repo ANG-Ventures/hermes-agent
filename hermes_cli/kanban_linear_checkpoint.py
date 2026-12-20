@@ -71,7 +71,10 @@ def read(path):
         obj = json.loads(data)
     except (ValueError, UnicodeError) as exc:
         raise CheckpointError("invalid checkpoint") from exc
-    _require(isinstance(obj, dict) and set(obj) == {"version", "scope", "incarnation", "file", "generation",
+    _require(isinstance(obj, dict) and ("previous" not in obj or (
+                 obj.get("state") == "pending" and isinstance(obj["previous"], str)
+                 and re.fullmatch(r"[0-9a-f]{32}", obj["previous"])))
+             and set(obj) - {"previous"} == {"version", "scope", "incarnation", "file", "generation",
                                                    "state", "digest", "serial"}
              and obj["version"] == 1 and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
@@ -110,6 +113,8 @@ def _changed(path, obj, state, **fields):
     new = {**obj, **fields, "state": state, "serial": uuid.uuid4().hex}
     if state != "clean":
         new["digest"] = None
+    if state != "pending":
+        new.pop("previous", None)
     _store(path, new)
     return new
 
@@ -271,16 +276,30 @@ def prepare(conn, board, settings, enrollment):
                 _require(obj["state"] == "pending" and now.revision >= obj["generation"],
                          "checkpoint activation cannot adopt a clean or newer witness")
                 _mark_pending(path, obj)
+            # Keep the archive pointer across a crash before SQLite commits.
+            old = obj["incarnation"] if obj and obj["state"] == "retired" else (obj or {}).get("previous")
+            if old:
+                _require(_archived_owner(conn, {"incarnation": old, "scope": expected_scope}),
+                         "missing previous enrollment")
             if obj is None or obj["state"] == "retired":
                 _changed(path, {"version": 1, "scope": expected_scope, "incarnation": now.enrollment_id,
-                                "file": opened, "generation": now.revision}, "pending")
+                                "file": opened, "generation": now.revision,
+                                **({"previous": old} if old else {})}, "pending")
             conn.execute(f"CREATE TABLE {TABLE} (incarnation TEXT PRIMARY KEY, scope TEXT NOT NULL)")
             conn.execute(f"INSERT INTO {TABLE} VALUES (?, ?)", (now.enrollment_id, _json(expected_scope).decode()))
             conn.execute(f"CREATE TABLE {PROOF} (kind TEXT NOT NULL, key TEXT NOT NULL, generation INTEGER NOT NULL,"
                          " digest TEXT NOT NULL, PRIMARY KEY (kind,key))")
             conn.execute(f"CREATE TABLE {REMOVALS} (key TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL)")
-            if obj is not None and obj["state"] == "retired":
-                conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, obj["incarnation"]))
+            if old:
+                conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, old))
+                # Requeue mapped retained comments for actual provider readback, not inherited proof.
+                conn.execute(f"INSERT INTO kanban_capture_retained SELECT r.* "
+                             f"FROM kanban_capture_unenrolled_{old}_retained r "
+                             "JOIN kanban_linear_out_sent s ON s.kind='comment' AND s.key=CAST(r.comment_id AS TEXT) "
+                             "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d "
+                             "WHERE d.kind='comment' AND d.key=s.key)")
+                conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
+                             "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
             for sql in TRIGGERS.values():
                 conn.execute(sql)
     return True
@@ -340,6 +359,24 @@ def _proven_removals(conn, old):
 def retire(conn, enrollment):
     """Caller owns the SQLite write lock and board sync lock; never delete the witness."""
     if not _present(conn):
+        # Activation persisted pending but the guard transaction rolled back.
+        db = getattr(conn, "_hermes_checkpoint_path", None)
+        if db is None or not os.path.lexists(_path(db)):
+            return
+        db, opened = _bound(conn)
+        path = _path(db)
+        with _lock(path):
+            obj = read(path)
+            if obj is None or obj["state"] == "retired":
+                return
+            _require(obj["state"] == "pending" and obj["incarnation"] == enrollment.enrollment_id
+                     and obj["file"] == opened and obj["scope"][3] == enrollment.namespace,
+                     "cannot retire an unrelated activation")
+            if "previous" in obj:
+                # Restore the last committed archive pointer, not the aborted enrollment.
+                obj["incarnation"] = obj["previous"]
+                _require(_archived_owner(conn, obj), "missing previous enrollment")
+            _changed(path, obj, "retired")
         return
     db, opened = _bound(conn)
     path = _path(db)

@@ -1535,14 +1535,16 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
-        if self.large or native:
+        from hermes_cli import kanban_linear_checkpoint as cp
+        checkpoint = self.conn is not None and cp._present(self.conn)
+        if self.large or native or checkpoint:
             text_stale = issue.get("title") != card.get("title") or not self._ours(
                 "card", issue["id"], issue.get("description") or "", card.get("body"))
             facts["record_priority"] = card.get("priority")
         if self.large:
             # Check the exact recovery record separately from the live values used for collision detection.
             facts.update(record_status=card.get("status"), partial_record=text_stale)
-        if native:
+        if native or checkpoint:
             facts["record_stale"] = text_stale
         if isinstance(kept, dict):
             if "status" in kept:

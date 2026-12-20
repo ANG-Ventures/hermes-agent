@@ -5931,6 +5931,9 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
     copy with :class:`DryRunTransport`, which lets reads through to Linear and records every mutation in place of
     sending it. Counts, refusals, held conflicts and the exit code are the real run's by construction; the copy is
     deleted after. Nothing is written to Linear or to the board."""
+    from hermes_cli import kanban_linear_checkpoint as checkpoint
+    if not settings.get(checkpoint.KEY) and checkpoint._present(conn):
+        return _err("kanban: checkpoint is already active; unenrol before disabling it", 3)
     with kbc.linear_dry_run_copy(conn) as copy:
         rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
                                   dry_run=True)

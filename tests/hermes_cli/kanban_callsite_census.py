@@ -183,7 +183,7 @@ _cls("admin", "hermes_cli.kanban_db_connect.", "linear_dry_run_copy")
 _cls("admin", "hermes_cli.kanban_db_capture.", "enrollment")
 # Board-wide checkpoint administration: prepare installs writer guards and marks the witness pending;
 # publish verifies one confirmed local snapshot and writes the independent witness.
-_cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish")
+_cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "_present")
 
 
 def classify(callee: str) -> str:

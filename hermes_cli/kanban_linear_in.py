@@ -264,7 +264,8 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
     # Native edits retain the dirty generation: live fields alone cannot confirm the recovery attachment.
     from hermes_cli.kanban_linear_out import accept_inbound
     with kb.write_txn(conn):
-        if not it.native_record:
+        from hermes_cli import kanban_linear_checkpoint as cp
+        if not it.native_record and not cp._present(conn):
             cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text

@@ -189,6 +189,71 @@ def test_wrong_scope_and_legacy_no_checkpoint(tmp_path, monkeypatch):
     assert 'completeness=unknown' in cli('linear-sync', '--rebuild')['stdout']
 
 
+@pytest.mark.parametrize('retry', [True, False])
+def test_interrupted_activation(tmp_path, monkeypatch, retry):
+    fake, a, _, c, _ = setup(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.unlink_tasks(conn, a, c)
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    assert cli('linear-unenrol')['exit'] == 0
+    path = cp._path(kb.kanban_db_path())
+    original = cp._store
+    def interrupt(path, obj):
+        original(path, obj)
+        raise OSError('simulated activation interrupt')
+    with monkeypatch.context() as m:
+        m.setattr(cp, '_store', interrupt)
+        step = cli('linear-sync')
+        assert step['exit'] == 3 and 'activation interrupt' in step['stderr'], step
+    assert cp.read(path)['state'] == 'pending'
+    if not retry:
+        with contextlib.closing(kb.connect()) as conn:
+            names = [r[0] for r in conn.execute('SELECT id FROM tasks')]
+        step = cli('linear-unenrol', *(arg for n in names for arg in ('--name', n)))
+        assert step['exit'] == 0, step
+        assert cp.read(path)['state'] == 'retired'
+    step = cli('linear-sync')
+    assert 'checkpoint: confirmed' in step['stdout'], step
+    matched()
+
+
+def test_checkpoint_person_refresh(tmp_path, monkeypatch):
+    fake, a, _, _, _ = setup(tmp_path, monkeypatch)
+    iid = next(i for i, node in fake.issues.items() if node['title'] == 'alpha card')
+    fake.person_edit(iid, description='synthetic record green', title='alpha charlie card')
+    step = cli('linear-sync')
+    assert 'checkpoint: confirmed' in step['stdout'], step
+    assert fake.issues[iid]['description'] == 'synthetic record green'
+    assert fake.issues[iid]['title'] == 'alpha charlie card'
+    cold(tmp_path, monkeypatch)
+    matched()
+
+
+def test_checkpoint_retained_rotation(tmp_path, monkeypatch):
+    fake, a, _, _, cid = setup(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute('DELETE FROM task_comments WHERE id=?', (cid,))
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    old = set(fake.comments)
+    assert cli('linear-unenrol')['exit'] == 0
+    step = cli('linear-sync')
+    assert 'checkpoint: confirmed' in step['stdout'], step
+    assert old == set(fake.comments)
+    cold(tmp_path, monkeypatch)
+    matched()
+
+
+def test_checkpoint_dry_optout(tmp_path, monkeypatch):
+    setup(tmp_path, monkeypatch)
+    cfg = kb.kanban_home() / 'config.yaml'
+    cfg.write_text(cfg.read_text().replace('recovery_checkpoint: true', 'recovery_checkpoint: false'))
+    path = cp._path(kb.kanban_db_path())
+    before = path.read_bytes()
+    step = cli('linear-sync', '--dry-run')
+    assert step['exit'] == 3 and 'unenrol' in step['stderr'], step
+    assert before == path.read_bytes()
+
+
 def test_default_off_keeps_raw_writes(tmp_path, monkeypatch):
     setup(tmp_path, monkeypatch, opt=False)
     assert not cp._path(kb.kanban_db_path()).exists()
