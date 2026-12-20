@@ -435,7 +435,9 @@ def _holds_repo(d, seen=None):
     `seen` ({root: verdict}) is shared across ONE status-record scan: every record under the same
     residue root has the same verdict, and re-walking the root once per record was quadratic (a
     25,947-file node_modules listed file by file took the remover past its 900 s limit, t_2bf18272).
-    The remote proof's `h()` keeps the same per-root memo."""
+    The remote proof's `h()` keeps the same per-root memo. The key is the case-preserving path
+    string: a Windows `Path` compares case-insensitively, so `A/node_modules` and `a/node_modules`
+    on a case-sensitive directory would share one verdict."""
     # --untracked-files=all can enumerate individual files inside a bare repo.
     # Inspect the entire residue ancestor, not just collapsed dir/ records.
     d = Path(d)
@@ -443,8 +445,9 @@ def _holds_repo(d, seen=None):
     if not roots:
         return False
     root = roots[-1]
-    if seen is not None and root in seen:
-        return seen[root]
+    key = os.fspath(root)
+    if seen is not None and key in seen:
+        return seen[key]
     def unreadable(error):
         raise error  # an incomplete walk is not proof of absence; nothing is memoised
     verdict = False
@@ -454,7 +457,7 @@ def _holds_repo(d, seen=None):
             verdict = True
             break
     if seen is not None:
-        seen[root] = verdict
+        seen[key] = verdict
     return verdict
 
 

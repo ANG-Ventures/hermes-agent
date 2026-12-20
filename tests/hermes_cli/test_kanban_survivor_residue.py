@@ -444,6 +444,29 @@ def test_residue_scan_walks_each_root_once(tmp_path, monkeypatch):
     ks._STATUS_CACHE.clear()
 
 
+def test_residue_memo_keys_keep_case(tmp_path, monkeypatch):
+    """A Windows Path compares case-insensitively; the memo must not let `A/node_modules` (no repo)
+    answer for `a/node_modules` (a repo) on a case-sensitive directory. Emulated with a case-folding
+    Path, since this host's PosixPath is case-sensitive."""
+    class _FoldPath(type(Path())):
+        def __eq__(self, other):
+            return str(self).casefold() == str(other).casefold()
+
+        def __hash__(self):
+            return hash(str(self).casefold())
+
+    (tmp_path / "A" / "node_modules").mkdir(parents=True)
+    (tmp_path / "A" / "node_modules" / "cache.js").write_text("1\n")
+    private = tmp_path / "a" / "node_modules" / "private"
+    private.mkdir(parents=True)
+    git(private, "init", "-q")
+    monkeypatch.setattr(ks, "Path", _FoldPath)
+    seen = {}
+    assert ks._holds_repo(tmp_path / "A" / "node_modules" / "cache.js", seen) is False
+    assert ks._holds_repo(private, seen) is True
+    assert len(seen) == 2
+
+
 @pytest.mark.parametrize("kind", ["dir", "gitfile", "bare"])
 def test_residue_scan_finds_a_deep_repository_among_many_files(tmp_path, kind):
     ws = _plain_repo(tmp_path)
