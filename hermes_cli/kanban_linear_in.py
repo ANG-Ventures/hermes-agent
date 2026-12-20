@@ -327,8 +327,10 @@ def _bind_native(iid: str):
     ``linear_id`` keeps it), written in the intake transaction, so the normal flush writes the record onto that
     issue and never creates a second one."""
     def bind(conn, task_id: str) -> None:
-        if conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'card' AND remote_id = ?",
-                        (iid,)).fetchone():
+        import uuid
+        reserved = str(uuid.UUID(iid, version=5))
+        if conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'card' AND remote_id IN (?, ?)",
+                        (iid, reserved)).fetchone():
             raise intake.IntakeIdentityError(f"linear intake: issue {iid} is already mapped to a card; refused")
         conn.execute("INSERT INTO kanban_linear_out_sent (kind, key, remote_id) VALUES ('card', ?, ?)",
                      (task_id, iid))

@@ -579,6 +579,65 @@ def test_native_priority_uses_observed_bucket(tmp_path, monkeypatch, local_prior
     assert fake.issues[NATIVE]["priority"] == provider_bucket and "IssueUpdate" not in fake.ops()
 
 
+@pytest.mark.parametrize('case', ['denied', 'reenrol', 'text', 'priority', 'person', 'agent', 'reservation'])
+def test_operator_native_lifecycle(tmp_path, monkeypatch, case):
+    import uuid
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[] if case == 'denied' else [PERSON])
+    _native(fake)
+    if case == 'agent':
+        fake.issues[NATIVE]['priority'] = 3
+    assert cli('linear-sync')['exit'] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        if case == 'denied':
+            parent = kb.create_task(conn, title='alpha card')
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+            kb.link_tasks(conn, parent, card, kind='blocks')
+            kb.recompute_ready(conn)
+            assert kb.get_task(conn, card).status == 'blocked'
+            return
+        if case == 'reservation':
+            with kb.write_txn(conn):
+                conn.execute("UPDATE kanban_linear_out_sent SET remote_id=? WHERE key=?",
+                             (str(uuid.UUID(NATIVE, version=5)), card))
+                with pytest.raises(kli.IntakeIdentityError):
+                    li._bind_native(NATIVE)(conn, 't_00000000')
+            return
+        if case == 'priority':
+            kb.edit_task(conn, card, priority=1)
+            assert cli('linear-sync')['exit'] == 0
+            kb.edit_task(conn, card, priority=2)
+        if case == 'agent':
+            kb.edit_task(conn, card, priority=70)
+            fake.person_edit(NATIVE, priority=1)
+        if case == 'person':
+            kb.edit_task(conn, card, title='bravo card')
+            fake.person_edit(NATIVE, title='charlie card')
+    if case == 'reenrol':
+        assert cli('linear-unenrol')['exit'] == 0
+    if case == 'text':
+        fake.person_edit(NATIVE, description='synthetic record green')
+        assert cli('comment', card, '--author', 'lane-a', '--body', 'synthetic comment one')['exit'] == 0
+    if case in ('person', 'agent'):
+        assert cli('linear-sync')['exit'] == 3
+        assert cli('linear-release', card, '--stands', case)['exit'] == 0
+    step = cli('linear-sync')
+    assert step['exit'] == 0, step
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+        if case == 'person':
+            assert kb.get_task(conn, card).priority == 0
+        if case == 'text':
+            assert 'synthetic record green' in kb.get_task(conn, card).body
+    if case == 'agent':
+        assert fake.issues[NATIVE]['priority'] == 2
+    if case == 'priority':
+        assert _record(fake)['card']['priority'] == 2
+
+
 def test_native_mint_pause_holds_cursor_and_retries_both_issues(tmp_path, monkeypatch):
     fake = FakeLinear()
     _inject(monkeypatch, fake)

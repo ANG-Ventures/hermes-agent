@@ -795,7 +795,13 @@ class LinearTransport:
         iid = self._native_issue(card)
         if iid is None:
             return None
-        enr = intake.Enrollment(cap.enrollment(self.conn).enrollment_id, self.workspace, self.team_id)
+        receipt = self.conn.execute(
+            "SELECT enrollment_id FROM linear_intake_receipts WHERE task_id = ? AND workspace_id = ? "
+            "AND team_id = ? AND issue_id = ? AND purged_at IS NULL", (card, self.workspace, self.team_id, iid)
+        ).fetchone()
+        if receipt is None:
+            raise TransportRefused("native_receipt_missing")
+        enr = intake.Enrollment(receipt[0], self.workspace, self.team_id)
         original = intake.original_text(self.conn, enr, iid)
         if original is None:
             return None
@@ -947,12 +953,14 @@ class LinearTransport:
                     (str(st["status"]).capitalize(), fields["priority"])):
                 if field not in kept:
                     continue
-                if st[field] == previous["card"][field]:
+                if st[field] == previous["card"][field] or (
+                        field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):
                     fields.pop(wire)
                     if field == "priority" and live == target and live != kept[field]:
                         del kept[field]   # the provider moved onto the unchanged local bucket
                     continue
-                if live not in (kept[field], target):
+                if live not in (kept[field], target) and not (
+                        field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
                     fields.pop(wire)
@@ -1248,7 +1256,8 @@ class LinearTransport:
             actor = next((h["actor"]["id"] for h in sorted(history, key=lambda h: h.get("createdAt") or "",
                                                             reverse=True)
                           if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
-        if by_other:
+        if by_other or (native and (n.get("title") != card.get("title") or not self._ours(
+                "card", n["id"], n.get("description") or "", card.get("body")))):
             title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
             desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
             description = self._unwire(task, local or {}, "body", desc)

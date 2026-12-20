@@ -363,7 +363,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
                 "linear intake: the stored card does not reproduce the issue text exactly; refused, nothing kept")
         _insert_receipt(conn, enrollment, issue_id, task_id, event)
         if hold_reason:   # the visible block reason; the creation hold's source stays sticky
-            kb._append_event(conn, task_id, "blocked", {"reason": hold_reason, "source": "initial_status"})
+            kb._append_event(conn, task_id, "blocked", {"reason": hold_reason, "source": "linear_admission"})
         if bind is not None:
             bind(conn, task_id)
         if evidence is not None:
@@ -372,7 +372,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
                 why = _promote_in_txn(conn, key, admitted, evidence.revision)
                 if why is not None:   # never expected on a fresh mint: the card stays staged, saying why
                     kb._append_event(conn, task_id, "blocked",
-                                     {"reason": f"linear intake: promotion held: {why}", "source": "initial_status"})
+                                     {"reason": f"linear intake: promotion held: {why}", "source": "linear_admission"})
     return IntakeResult(CREATED, task_id)
 
 
