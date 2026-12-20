@@ -420,7 +420,7 @@ class LinearTransport:
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
-        self._planned_comments: Optional[dict] = None  # live batch preflight only; never merges into simulated metadata
+        self._planned_comments: Optional[dict] = None  # by issue: initial wire metadata and planned index additions
         self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
         self._before_update = {}
         self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
@@ -614,6 +614,11 @@ class LinearTransport:
             failed, owners = self._collect_revisions(revs)
             queued = self._collect
             comments = [i for i, rev in enumerate(revs) if rev.kind == "comment" and i not in failed]
+            # Expect the entire first-phase record, including carried comments and the last queued link/card write.
+            expected_meta = {iid: baseline for iid, (baseline, _) in self._planned_comments.items()}
+            for op, variables in queued:
+                if op == "AttachmentCreate" and variables["input"]["issueId"] in expected_meta:
+                    expected_meta[variables["input"]["issueId"]] = variables["input"]["metadata"]
         finally:
             self._planned_comments = None
             self._collect, self._sim_issues, self._sim_comments = None, {}, {}
@@ -634,7 +639,7 @@ class LinearTransport:
                 for i in comments:
                     start = len(self._collect)
                     try:
-                        self._publish_comment(revs[i])
+                        self._publish_comment(revs[i], expected_meta)
                     except TransportRefused as exc:
                         failed.setdefault(i, f"comment {revs[i].key}: {exc.code}")
                     owners.extend([i] * (len(self._collect) - start))
@@ -1356,17 +1361,17 @@ class LinearTransport:
             self._verify_comment(node, cid, iid, body)
         if self._planned_comments is not None:
             # Keep preflight cumulative without treating the simulated create as provider proof.
-            planned = self._planned_comments.get(iid, {})
-            index = {**index, **planned, rev.key: expected}
-            self._put_meta(iid, card, {**meta, "comments": index}, check_only=True)
+            baseline, planned = self._planned_comments.get(iid, (self._comment_record_metadata(issue, card), {}))
+            planned = {**planned, rev.key: expected}
+            self._put_meta(iid, card, {**meta, "comments": {**index, **planned}}, check_only=True)
         elif rev.key not in index:
             self._put_meta(iid, card, {**meta, "comments": {**index, rev.key: expected}}, check_only=True)
         if node is None and not self._mutate("CommentCreate", {"input": {"id": cid, "issueId": iid, "body": body}}):
             raise LinearError("CommentCreate: id appeared after read; retry with a fresh read")
         if self._planned_comments is not None:
-            self._planned_comments[iid] = {**planned, rev.key: expected}
+            self._planned_comments[iid] = (baseline, planned)
         else:
-            self._publish_comment(rev)  # reads the actual comment, or the dry-run copy (no writes leave dry run)
+            self._publish_comment(rev, {iid: self._comment_record_metadata(issue, card)})
 
     def _verified_comment_card(self, issue: dict, card: str) -> dict:
         """With a same-batch issue ack, require the exact matching card record as well as the live issue.
@@ -1389,7 +1394,7 @@ class LinearTransport:
                 raise TransportRefused(f"card_record_unverified:{card}")
         return meta
 
-    def _publish_comment(self, rev: lo.Revision) -> None:
+    def _publish_comment(self, rev: lo.Revision, expected_meta: dict) -> None:
         st = rev.payload["state"]
         card, cid = st["task_id"], linear_id(rev.remote_id)
         body = _project("comment", st["body"], self.real_text)
@@ -1398,9 +1403,13 @@ class LinearTransport:
             return  # no proof yet; final read/retry will leave it pending, not create a second id
         issue = self._verify_comment(node, cid, self._card_iid(card), body)
         meta = self._comment_meta(issue, card)
+        iid = issue["id"]
         index, expected = meta["comments"], comment_entry(cid, body)
         if rev.key not in index:
-            self._put_meta(issue["id"], card, {**meta, "comments": {**index, rev.key: expected}})
+            # A simulated index write on this issue already checked the provider base in this phase.
+            if iid not in self._sim_issues and self._comment_record_metadata(issue, card) != expected_meta[iid]:
+                raise TransportRefused("comment_attachment_changed")
+            self._put_meta(iid, card, {**meta, "comments": {**index, rev.key: expected}})
         elif index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")
 
@@ -1588,6 +1597,11 @@ class LinearTransport:
         if not isinstance(meta.get("comments"), dict):
             raise TransportRefused("comment_index_mismatch")
         return meta
+
+    def _comment_record_metadata(self, issue: dict, card: str) -> Optional[dict]:
+        # Compare the unmodified wire record, not _writable_meta's link repairs or _meta's body decoding.
+        return next((node["metadata"] for node in issue["attachments"]["nodes"]
+                     if node["url"] == self._url(card)), None)
 
     def _comment_attachment(self, issue: dict, card: str) -> bool:
         """Only an absent record or this card's uniquely visible app-authored record can receive an index."""
