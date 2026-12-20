@@ -177,7 +177,7 @@ def _mark_sql(iid: str, fields, at: str) -> str:
                    " ON CONFLICT (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at; " for f in fields)
 
 
-def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
+def _guarded(conn, task_id: str, iid: str, fields, at: str, verb, *, metadata_only: bool = False):
     """Run ``verb`` with a pending re-check + watermark advance inside the verb's own transaction.
 
     Returns ``(verb result, capture revision before the first card write or None if the card was not written)``.
@@ -190,11 +190,12 @@ def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
     from hermes_cli import kanban_linear_out as lo
     # the same predicate as :func:`_pending`: a card the enrollment excludes is never pending (Prism ea0c568515e4)
     excluded = f" AND NOT EXISTS ({lo._EXCLUDED} AND x.card = OLD.id)" if lo._has_excluded(conn) else ""
+    refresh = cap._mark("card", "OLD.id") if metadata_only else ""
     conn.execute(
         f"CREATE TEMP TRIGGER linear_in_guard_t BEFORE UPDATE ON main.tasks WHEN OLD.id = '{task_id}' AND NOT EXISTS"
         " (SELECT 1 FROM linear_in_guard) BEGIN SELECT RAISE(ABORT, 'linear_in_pending') WHERE EXISTS (SELECT 1 FROM"
         f" kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id){excluded}; INSERT INTO linear_in_guard SELECT"
-        f" revision FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
+        f" revision FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}{refresh}END")
     try:
         try:
             ok = verb()
@@ -236,15 +237,18 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_origin_line(conn, task.id)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
-    changes = {k: v for k, v in given.items() if getattr(task, k) != v}
+    # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
+    # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
+    changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):
             raise _Pending()
         return
     try:
+        metadata_only = it.native_record and all(getattr(task, k) == v for k, v in changes.items())
         with kb.event_actor(f"linear:{it.actor}"):
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
-                               lambda: kb.edit_task(conn, task.id, **changes))
+                               lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
         report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
         _advance(conn, task.id, iid, given, it.updated_at)
@@ -257,10 +261,12 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
     # In the same transaction the imported text becomes OUT's confirmed baseline (else its next send holds falsely).
     # B3: the values Linear gave (passed to edit_task, or equal to the card already), never a re-read of the task: a
     # local write committed after edit_task is not what Linear holds.
+    # Native edits retain the dirty generation: live fields alone cannot confirm the recovery attachment.
     from hermes_cli.kanban_linear_out import accept_inbound
     with kb.write_txn(conn):
-        cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
-                       enrollment_id=enr.capture_enrollment_id)
+        if not it.native_record:
+            cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
+                           enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
     report.applied.append((task.id, sorted(changes)))
 
@@ -352,10 +358,17 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
                                                 else CREATOR_UNKNOWN)
     if why is None and it.state_type not in ACTIVE_STATE_TYPES:
         why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
-    res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
-        workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
-        description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
-        admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid))
+    try:
+        res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
+            workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
+            description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
+            admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid))
+    except (kb.MintMoratoriumError, kb.MintBreakerError, kb.MintCapError) as exc:
+        # The mint door rolled back both the card and its receipt. Do not consume this delivery.
+        report.intake_held.append((iid, {kb.MintMoratoriumError: "mint_moratorium",
+                                         kb.MintBreakerError: "mint_breaker",
+                                         kb.MintCapError: "mint_cap"}[type(exc)], None))
+        return True
     report.intake.append((iid, res.outcome, res.task_id, res.reason))
     if res.outcome == intake.HELD:
         report.intake_held.append((iid, res.reason, res.candidate or res.task_id))
@@ -391,6 +404,9 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             # The record is already bound to the old card. In particular, re-enrolment must not mint a new
             # candidate id after a purge; the read-only rebuild is the recovery path for such records.
             report.intake_held.append((iid, "native_card_missing", it.task_id))
+            return True
+        if it.hold:
+            report.intake_held.append((iid, it.hold, task.id))
             return True
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
             bound = intake.admission(conn, enr.intake, iid)

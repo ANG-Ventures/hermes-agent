@@ -436,8 +436,16 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
     :func:`_loose`)."""
     if remote is None or _texts(sent) is None or _texts(remote) is None:
         return remote == sent
+    # A native record must confirm its attachment as well as the live fields. The remote-only baseline is
+    # used for collision detection, never as a substitute for the local routing value in the payload.
+    if remote.get("record_stale") or ("record_priority" in remote and
+            _guard("priority", remote["record_priority"]) != _guard("priority", sent["state"]["priority"])):
+        return False
+    if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
+        loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
-    return strip(remote) == strip(sent) and all(
+    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "initial_priority", "record_priority")}
+    return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
 
 
@@ -531,8 +539,9 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
+    priority_base = remote.get("initial_priority", conf["priority"])
     prio = conf["priority"] is not None and mine != conf["priority"] and live["priority"] not in (
-        conf["priority"], sent["priority"], mine)
+        priority_base, sent["priority"], mine)
     if not (text or prio):
         return []
     return [f for f in GUARDED if conf[f] is not None and live[f] != conf[f]
@@ -650,7 +659,11 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
                     "AND hash IS NOT NULL", (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
-                _set_texts(conn, rev.key, _text_values(found, local, remote=True), "hash")
+                baseline = _text_values(found, local, remote=True)
+                if "initial_priority" in remote:
+                    # The native record owns the provider's initial bucket; keep the distinct local guard.
+                    baseline.pop("priority", None)
+                _set_texts(conn, rev.key, baseline, "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
     return None
 

@@ -204,6 +204,18 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
     return ""
 
 
+def _native_egress(title: Any, description: Any, *, real_text: bool) -> Optional[str]:
+    """Check the full provider fields before native admission (and before any record refresh)."""
+    if isinstance(description, str) and lo.origin_led(description):
+        return lo.ORIGIN_LINE_EGRESS
+    try:
+        _project("title", title, real_text)
+        _project("body", description, real_text)
+    except TransportRefused as exc:
+        return exc.code
+    return None
+
+
 def _prefix(body: Optional[str]) -> str:
     """The ``origin:`` header the projection strips from ``body`` (exact bytes), '' when none."""
     body = body or ""
@@ -778,57 +790,41 @@ class LinearTransport:
             return None
         return str(row[0])
 
-    def _wire(self, card: str, title: Any, body: Any) -> tuple:
-        """The (title, body) Linear holds for the card's local (title, body). An intaken card's text is stored
-        locally in the intake encoding (``kanban_linear_intake``); while a field is still EXACTLY that encoding its
-        Linear form is the decoded person's text (the body keeps its local header, which egress takes off). Any other
-        text, and every other card, is its own Linear form."""
+    def _native_text(self, card: str) -> Optional[tuple]:
+        """The exact staged fields and original provider text, reconstructed from this card's receipt."""
         iid = self._native_issue(card)
         if iid is None:
-            return title, body
-        if isinstance(title, str) and title.startswith(intake.TITLE_PREFIX):
-            try:
-                text = json.loads(title[len(intake.TITLE_PREFIX):])
-            except ValueError:
-                text = None
-            if isinstance(text, str) and intake._title(intake.IssueCreated("", "", iid, text)) == title:
-                title = text
-        head, rest = lo.split_body(body)
-        lines = rest.split("\n")
-        if len(lines) >= 2 and lines[0].startswith(f"Linear issue {iid} ("):
-            try:
-                _t, text = intake.decode_card(intake.TITLE_PREFIX + '""', rest)
-            except intake.IntakeRepresentationError:
-                text = None
-            parts = text.split("\n") if text else []
-            if text is not None and "\n".join([lines[0], intake._DESC_HEADER.format(n=len(parts))]
-                                              + ["> " + intake._js(p) for p in parts]) == rest:
-                body = head + text
-        return title, body
-
-    def _unwire(self, card: Optional[str], local: dict, field: str, value: Any) -> Any:
-        """A text read from Linear as the local value when it is exactly the local value's Linear form
-        (:meth:`_wire`); ``field``: title or body (a body's local header is already on ``value``)."""
-        if not card or not local:
-            return value
-        wt, wb = self._wire(card, local.get("title"), local.get("body"))
-        if value == (wt if field == "title" else wb):
-            return local.get(field)
-        iid = self._native_issue(card)
-        if iid is None or lo.confirmed_guard(self.conn, card, field) is None:
-            return value
-        # A local draft may have replaced the intake encoding. Map the unchanged provider text back to the
-        # original encoded value only when that encoding is still the confirmed baseline for this field.
+            return None
         enr = intake.Enrollment(cap.enrollment(self.conn).enrollment_id, self.workspace, self.team_id)
         original = intake.original_text(self.conn, enr, iid)
         if original is None:
+            return None
+        event = intake.IssueCreated(self.workspace, self.team_id, iid, *original)
+        return (intake._title(event), intake._body(enr, event, iid)), original
+
+    def _wire(self, card: str, title: Any, body: Any) -> tuple:
+        """Decode only the exact receipt-bound staged values, not strings that resemble the encoding."""
+        bound = self._native_text(card)
+        if bound is None:
+            return title, body
+        (staged_title, staged_body), (plain_title, plain_body) = bound
+        head, rest = lo.split_body(body)
+        return (plain_title if title == staged_title else title,
+                head + plain_body if rest == staged_body else body)
+
+    def _unwire(self, card: str, local: dict, field: str, value: Any) -> Any:
+        """Map the receipt's original provider text back only while its encoding is the local/confirmed value."""
+        bound = self._native_text(card)
+        if bound is None:
             return value
-        title, body = original
-        event = intake.IssueCreated(self.workspace, self.team_id, iid, title, body)
-        plain, encoded = (title, intake._title(event)) if field == "title" else (body, intake._body(enr, event, iid))
+        encoded, plain = bound
+        i = 0 if field == "title" else 1
         head = "" if field == "title" else _prefix(local.get("body"))
-        return head + encoded if (value == head + plain and lo.confirmed_guard(self.conn, card, field)
-                                  == lo.text_hash(encoded)) else value
+        confirmed = lo.confirmed_guard(self.conn, card, field)
+        if value == head + plain[i] and (local.get(field) == head + encoded[i]
+                                       or confirmed == lo.text_hash(encoded[i])):
+            return head + encoded[i]
+        return value
 
     def _card_issue(self, card: str) -> dict:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
@@ -898,6 +894,10 @@ class LinearTransport:
         issue = self._issue(iid)
         native = self._native_issue(rev.key) == iid
         previous = self._meta(issue)
+        if native and issue is not None:
+            refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text)
+            if refused:
+                raise TransportRefused(refused)
         if native and previous is not None and (previous.get("native") != iid or previous.get("task_id") != rev.key):
             raise TransportRefused("native_record_changed")
         if native and previous is None:
@@ -907,7 +907,7 @@ class LinearTransport:
                 raise TransportRefused("native_issue_unreadable")
             if not self._complete_attachments(issue) or self._foreign_record(issue):
                 raise TransportRefused("native_attachments_unproven")
-            if not (_same(issue.get("title"), title)
+            if not (issue.get("title") == title
                     and self._ours("card", iid, issue.get("description") or "", body)):
                 raise TransportRefused("native_text_differs")
             live_status, live_priority = self._native_values(issue)
@@ -949,6 +949,8 @@ class LinearTransport:
                     continue
                 if st[field] == previous["card"][field]:
                     fields.pop(wire)
+                    if field == "priority" and live == target and live != kept[field]:
+                        del kept[field]   # the provider moved onto the unchanged local bucket
                     continue
                 if live not in (kept[field], target):
                     raise TransportRefused(f"native_{field}_changed")
@@ -1061,17 +1063,25 @@ class LinearTransport:
         status = card.get("status") if live_state == str(card.get("status")).capitalize() else f"linear:{live_state}"
         lin = issue.get("priority")   # B3: a bucket equal to the local value's holds the exact local value
         priority = local.get("priority") if lin == out_priority(local.get("priority")) else _PRIORITY_IN.get(lin, lin)
-        kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        native = meta.get("native") == issue.get("id")
+        kept = meta.get("native_kept") if native else None
+        facts = {}
+        if native:
+            facts = {"record_stale": (issue.get("title") != card.get("title") or
+                                     not self._ours("card", issue["id"], issue.get("description") or "",
+                                                    card.get("body"))),
+                     "record_priority": card.get("priority")}
         if isinstance(kept, dict):
-            # For an intentionally unsent field the record confirms only the local baseline, not a provider write.
             if "status" in kept:
                 status = card.get("status")
-            if "priority" in kept:
-                priority = card.get("priority")
-        return {"kind": "card", "key": key, "state": {
+            if type(kept.get("priority")) is int:
+                initial = kept["priority"]
+                facts["initial_priority"] = str(initial)
+                if lin != initial and lin == out_priority(card.get("priority")):
+                    facts["record_stale"] = True   # the old initial-bucket exception must be retired
+        return {"kind": "card", "key": key, **facts, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
-            "title": self._unwire(key, local, "title", card["title"] if _same(issue.get("title"), card.get("title"))
-                                  else issue.get("title")),
+            "title": self._unwire(key, local, "title", self._live_title(issue, card, native)),
             "body": self._unwire(key, local, "body", self._body(issue, card, local.get("body")))}}
 
     def _local_hash(self, local: dict) -> Optional[str]:
@@ -1080,6 +1090,11 @@ class LinearTransport:
             return comment_hash(_project("comment", local.get("body"), self.real_text))
         except TransportRefused:
             return None
+
+    @staticmethod
+    def _live_title(issue: dict, card: dict, native: bool) -> Optional[str]:
+        live, stored = issue.get("title"), card.get("title")
+        return stored if not native and _same(live, stored) else live
 
     def _body(self, issue: dict, card: dict, local_body: Optional[str]) -> str:
         """Linear's description (the stored source when it still reads equal, or reads as the form Linear returned
@@ -1189,6 +1204,7 @@ class LinearTransport:
             if not intake.valid_revision(revision):
                 hold = hold or "revision_unproven"   # never EPOCH: it would name no real revision
                 revision = ""
+            hold = hold or _native_egress(n.get("title"), n.get("description"), real_text=self.real_text)
             comments = () if hold else tuple(
                 li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                 for c in self._all_comments(n) if (c.get("user") or {}).get("id") not in (None, self.me))
@@ -1201,6 +1217,8 @@ class LinearTransport:
         task = str(meta["task_id"])
         if "native" in meta and meta["native"] != n["id"]:
             return None   # copied native record, even on a board with no local mapping yet
+        native = meta.get("native") == n["id"]
+        hold = _native_egress(n.get("title"), n.get("description"), real_text=self.real_text) if native else None
         rid = self._sent("card", key=task)
         if rid is not None and linear_id(rid) != n["id"]:
             return None  # a metadata record copied onto another issue: not this card
@@ -1215,11 +1233,12 @@ class LinearTransport:
         lin = n.get("priority")
         # B3: a bucket off the confirmed one is a person's even when this app wrote the issue last (a send that left
         # Linear's priority alone), unless it is the local value's bucket (the exact local value stands)
-        confirmed = lo.confirmed_guard(self.conn, task, "priority") if task else None
-        native = meta.get("native") == n["id"]
-        kept_priority = native and isinstance(meta.get("native_kept"), dict) and "priority" in meta["native_kept"]
-        moved = (not kept_priority and bool(card) and isinstance(lin, int) and str(lin) != confirmed
-                 and lin != out_priority((local or {}).get("priority")))
+        kept = meta.get("native_kept") if native else None
+        initial_priority = kept.get("priority") if isinstance(kept, dict) else None
+        confirmed = (str(initial_priority) if type(initial_priority) is int else
+                     lo.confirmed_guard(self.conn, task, "priority"))
+        moved = (bool(card) and type(lin) is int and lin in _PRIORITY_IN and str(lin) != confirmed
+                 and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
         if not native and not by_other and not comments and not kept:
             return None  # a native record also rechecks its staged admission and local identity
@@ -1230,17 +1249,16 @@ class LinearTransport:
                                                             reverse=True)
                           if (h.get("actor") or {}).get("id") not in (None, self.me)), None)
         if by_other:
-            title = self._unwire(task, local, "title", card["title"] if _same(n.get("title"), card.get("title"))
-                                 else n.get("title"))
-            description = self._unwire(task, local, "body", self._body(n, card, (local or {}).get("body"))
-                                       if card else (n.get("description") or ""))
+            title = self._unwire(task, local or {}, "title", self._live_title(n, card, native))
+            desc = (self._body(n, card, (local or {}).get("body")) if card else (n.get("description") or ""))
+            description = self._unwire(task, local or {}, "body", desc)
             if moved:
                 priority = _PRIORITY_IN.get(lin)
         revision = n.get("updatedAt")
         return li.RemoteIssue(issue_id=n["id"], workspace_id=self.workspace or "", team_id=self.team_id,
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
-                              priority=priority, comments=comments, native_record=native, creator=creator,
+                              priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
     def _all_comments(self, n: dict) -> list:

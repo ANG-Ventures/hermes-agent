@@ -182,7 +182,8 @@ def test_our_own_unrecorded_create_and_an_unreadable_issue_are_never_minted(tmp_
     _native(fake, creator=ME)                      # this app's create whose record never landed
     _native(fake, iid=NATIVE_B, title=None)        # a person's issue with no readable title
     step = cli("linear-sync")
-    assert "native: skipped 1 issue(s)" in step["stdout"] and "rejected=1" in step["stdout"], step
+    assert step["exit"] == 3 and "native: skipped 1 issue(s)" in step["stdout"], step
+    assert f"intake: held issue {NATIVE_B}: egress:field_unapproved:title" in step["stdout"], step
     with contextlib.closing(kb.connect()) as conn:
         assert _cards(conn) == []
 
@@ -548,6 +549,148 @@ def test_rebuild_mints_nothing_and_a_fresh_home_recovers_the_same_id(tmp_path, m
     assert got["task"]["id"] == card and (got["task"]["title"], got["task"]["body"]) == (TITLE, DESC)
 
 
+@pytest.mark.parametrize(("local_priority", "provider_bucket", "expected"),
+                         [(None, 1, 90), (None, 0, 0), (70, 1, 70)])
+def test_native_priority_uses_observed_bucket(tmp_path, monkeypatch, local_priority, provider_bucket, expected):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    fake.issues[NATIVE]["priority"] = 3
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        assert kb.get_task(conn, card).priority == 0
+        if local_priority is not None:
+            kb.edit_task(conn, card, priority=local_priority)
+    fake.person_edit(NATIVE, priority=provider_bucket)
+    step = cli("linear-sync")
+    with contextlib.closing(kb.connect()) as conn:
+        if local_priority is None:
+            assert step["exit"] == 0, step
+            assert lo.card_state(conn, card) == lo.CONFIRMED
+            assert "priority" not in _record(fake)["native_kept"]
+        else:
+            assert step["exit"] == 3 and "person_edit" in step["stdout"], step
+            reason = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key = ?", (card,)).fetchone()
+            assert reason[0] == "person_edit priority local=70 linear=1"
+        assert kb.get_task(conn, card).priority == expected
+    assert fake.issues[NATIVE]["priority"] == provider_bucket and "IssueUpdate" not in fake.ops()
+
+
+def test_native_mint_pause_holds_cursor_and_retries_both_issues(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake)
+    _native(fake, NATIVE_B)
+    assert fake.issues[NATIVE]["updatedAt"] < fake.issues[NATIVE_B]["updatedAt"]
+    flag = kb.mint_moratorium_flag()
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.touch()
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and step["stdout"].count("mint_moratorium") == 2, step
+    with contextlib.closing(kb.connect()) as conn:
+        assert not _cards(conn)
+        assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] is None
+    flag.unlink()
+    assert cli("linear-sync")["stdout"].count("intake: created") == 2
+    assert "intake: created" not in cli("linear-sync")["stdout"]
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == sorted((_candidate(conn), _candidate(conn, NATIVE_B)))
+    assert fake.ops().count("AttachmentCreate") == 2
+
+
+def test_native_egress_preflight_refuses_real_text_before_mint(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(fake, title="Follow up with sales about next year's forecasting")
+    _native(fake, NATIVE_B)
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and f"intake: held issue {NATIVE}: egress:" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == [_candidate(conn, NATIVE_B)]
+        assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] is None
+    assert _record(fake) is None and _record(fake, NATIVE_B)
+    assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
+
+
+def test_native_egress_checks_a_staged_card_before_late_promotion(tmp_path, monkeypatch):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[])
+    cfg = kb.kanban_home() / "config.yaml"
+    base = cfg.read_text()
+    cfg.write_text(base + '        real_text: {approved_ref: "12345678901234567"}\n')
+    _native(fake, title="Follow up with sales about next year's forecasting")
+    assert cli("linear-sync")["exit"] == 0
+    cfg.write_text(base.replace("intake_creators: []", f"intake_creators: [{PERSON}]"))
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        before = conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0]
+    fake.requests.clear()
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and "egress:field_unapproved:title" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).status == "blocked"
+        assert conn.execute("SELECT cursor FROM linear_in_state").fetchone()[0] == before
+    assert not {"IssueCreate", "IssueUpdate", "AttachmentCreate"} & set(fake.ops())
+
+
+def test_native_literal_edits_refresh_metadata_and_rebuild(tmp_path, monkeypatch):
+    class FailedRefresh(RecoveryLinear):
+        refuse_refresh = False
+
+        def _AttachmentCreate(self, variables):
+            if self.refuse_refresh:
+                return {"attachmentCreate": None}, "synthetic attachment write failure"
+            return super()._AttachmentCreate(variables)
+
+    fake = FailedRefresh()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+    _native(fake)
+    _native(fake, NATIVE_B)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        card, untouched = _candidate(conn), _candidate(conn, NATIVE_B)
+        scope = kli.Enrollment(cap.enrollment(conn).enrollment_id, ORG, TEAM)
+    event = kli.IssueCreated(ORG, TEAM, NATIVE, "a literal title", "a literal description")
+    title, body = kli._title(event), kli._body(scope, event, NATIVE)
+    fake.person_edit(NATIVE, title=title, description=body)
+    fake.refuse_refresh = True
+    pending = cli("linear-sync")
+    assert pending["exit"] == 3 and "pending" in pending["stdout"], pending
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+        assert lo.Gate(None).claim_refusal(conn, card) == lo.REFUSE_PENDING
+    assert _record(fake)["card"]["title"] == TITLE
+    fake.refuse_refresh = False
+    step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    with contextlib.closing(kb.connect()) as conn:
+        task = kb.get_task(conn, card)
+        assert (task.title, lo.split_body(task.body)[1]) == (title, body)
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    record = _record(fake)["card"]
+    assert (record["title"], record["src"]) == (title, body)
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["description"]) == (title, body)
+    assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
+    fresh = tmp_path / "recovery-home"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0 and "staged=2" in step["stdout"], step
+    for tid, expected in ((card, (title, body)), (untouched, (TITLE, DESC))):
+        task = json.loads(cli("show", tid, "--json")["stdout"])["task"]
+        assert (task["title"], task["body"]) == expected
+
+
 def test_recovery_still_refuses_a_record_on_a_persons_issue_that_names_no_native_claim(
         tmp_path, monkeypatch, all_assignees_spawnable):
     """The relaxed provenance check is the record's own ``native`` claim for THIS issue, not any person's issue."""
@@ -560,4 +703,3 @@ def test_recovery_still_refuses_a_record_on_a_persons_issue_that_names_no_native
     att["metadata"]["native"] = NATIVE_B
     step = cli("linear-sync", "--rebuild")
     assert step["exit"] == 3 and "ambiguous attachment provenance" in step["stderr"], step
-
