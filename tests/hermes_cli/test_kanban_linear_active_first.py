@@ -552,9 +552,9 @@ def test_purged_parent_tombstone_preserved_without_holding_survivor(tmp_path, mo
     assert all(parent not in json.dumps(v) for op, v in fake.requests[n:] if op != "AttachmentCreate")
 
 
-@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("removed, purge_excluded", [(False, False), (True, False), (False, True)])
 def test_old_remote_link_to_excluded_parent_is_neither_echoed_nor_erased(tmp_path, monkeypatch,
-                                                                         all_assignees_spawnable, removed):
+                                                                         all_assignees_spawnable, removed, purge_excluded):
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
@@ -580,6 +580,17 @@ def test_old_remote_link_to_excluded_parent_is_neither_echoed_nor_erased(tmp_pat
         assert step["exit"] == 3 and "attachment_has_out_of_scope_links" in step["stdout"], step
     assert not set(_ops(fake, n)) & set(MUTATING)
     assert _named(fake, n, parent) == [] and _sent_links(fake) == before
+    if purge_excluded:
+        with contextlib.closing(kb.connect()) as conn:
+            kb.unlink_tasks(conn, parent, child)
+            with kb.write_txn(conn):
+                conn.execute("DELETE FROM tasks WHERE id = ?", (parent,))
+            assert lo.link_scope(conn, key, allow_removed=True) == lo.LINK_WITHHELD
+            kb.edit_task(conn, child, title="delta card")
+        n = len(fake.requests)
+        assert _sync()["exit"] == 3
+        assert _sent_links(fake) == before and not _named(fake, n, parent)
+        return
     with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (parent,))
     step = _sync()
