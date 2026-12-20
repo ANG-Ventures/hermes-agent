@@ -48,7 +48,17 @@ def scope(board, settings):
     return [board, *(settings[k] for k in ("workspace_id", "team_id", "namespace"))]
 
 
+def _secure_io():
+    return all(hasattr(os, flag) for flag in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_DIRECTORY'))
+
+
 def read(path):
+    if not _secure_io():
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        raise CheckpointError('secure checkpoint I/O unsupported')
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -76,6 +86,7 @@ def read(path):
 
 
 def _store(path, obj):
+    _require(_secure_io(), 'secure checkpoint I/O unsupported')
     data = _json(obj)
     _require(len(data) <= 4096, "checkpoint exceeds its size bound")
     fd, tmp = tempfile.mkstemp(prefix=".linear-checkpoint-", dir=path.parent)
@@ -222,6 +233,7 @@ def prepare(conn, board, settings, enrollment):
     configured = operational_path(kb.kanban_db_path(board))
     if not settings.get(KEY) and not _present(conn) and not os.path.lexists(_path(configured)):
         return False  # default-off, including ordinary legacy syncs
+    _require(_secure_io(), 'secure checkpoint I/O unsupported')
     db, opened = _bound(conn)
     _require(configured == db, "checkpoint operational path changed")
     path, expected_scope = _path(db), scope(board, settings)

@@ -56,12 +56,16 @@ def board_path(conn: sqlite3.Connection) -> str:
 @contextlib.contextmanager
 def board_sync_lock(path: str) -> Iterator[None]:
     """Hold the board's one exclusive sync lock. Blocks until granted; released on exit or process death."""
-    import fcntl   # POSIX-only; imported here so the module still imports on Windows
+    try:
+        import fcntl
+        nofollow = os.O_NOFOLLOW
+    except (ImportError, AttributeError) as exc:
+        raise SyncLockRefused('linear sync: secure board locking unsupported') from exc
 
     # O_NOFOLLOW: a planted lock symlink (dangling or not) raises ELOOP instead of opening or creating its target.
     lock = os.fspath(path) + LOCK_SUFFIX
     try:
-        fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
     except OSError as exc:
         if exc.errno != errno.ELOOP:
             raise

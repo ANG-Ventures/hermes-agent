@@ -85,6 +85,24 @@ def refused(reason):
     assert result['exit'] == 3 and reason in result['stderr'], result
 
 
+def test_missing_secure_io_does_not_open_or_create_witness(tmp_path, monkeypatch):
+    path = tmp_path / 'witness'
+    monkeypatch.delattr(os, 'O_NONBLOCK', raising=False)
+    assert cp.read(path) is None
+    with pytest.raises(cp.CheckpointError, match='unsupported'):
+        cp._store(path, {})
+    assert not path.exists()
+    path.write_bytes(b'not a witness')
+    with pytest.raises(cp.CheckpointError, match='unsupported'):
+        cp.read(path)
+
+
+def test_rebuild_refuses_without_secure_lock(tmp_path, monkeypatch):
+    setup(tmp_path, monkeypatch, opt=False)
+    monkeypatch.delattr(os, 'O_NOFOLLOW', raising=False)
+    refused('unsupported')
+
+
 def test_actual_cli_detects_omission_and_coherent_alterations(tmp_path, monkeypatch):
     fake, a, b, c, cid = setup(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:
