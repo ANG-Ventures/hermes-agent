@@ -614,6 +614,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     await asyncio.sleep(0.05)
                     continue
                 tick = self._drain_queue()
+                # Before anything that can publish: _drain_queue() stops at a commentary or
+                # segment boundary queued ahead of withdraw()'s _DONE (Prism 7ba620b2eecb).
+                if self._withdraw_requested:
+                    self._internal_held = []
+                    await self._suppress_silence_marker()
+                    logger.info("Withdrew streamed reply of a drain-interrupted turn (chat=%s)", self.chat_id)
+                    return
                 if tick.got_human_engagement:
                     self.cfg.internal_event = False
                     await self._release_internal_held()
@@ -633,11 +640,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     await self._eager_reopen_seed()
                     continue
 
-                if tick.got_done and self._withdraw_requested:
-                    self._internal_held = []
-                    await self._suppress_silence_marker()
-                    logger.info("Withdrew streamed reply of a drain-interrupted turn (chat=%s)", self.chat_id)
-                    return
                 if tick.got_done:
                     self._flush_think_buffer()
                     # A bare intentional-silence marker (NO_REPLY / [SILENT]): the

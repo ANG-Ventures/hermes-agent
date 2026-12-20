@@ -118,3 +118,17 @@ async def test_wecom_drain_interrupted_stream_emits_no_check_mark():
         assert not consumer.final_response_sent
     finally:
         await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_drain_interrupted_stream_sends_no_queued_commentary():
+    """Prism 7ba620b2eecb: commentary queued before withdraw() must not go out. _drain_queue()
+    stops at a commentary boundary before it reaches _DONE, so the withdrawal is checked first."""
+    adapter = _edit_adapter()
+    consumer = GatewayStreamConsumer(adapter, "chat-1", StreamConsumerConfig())
+    consumer.on_commentary("Checking the build logs now")
+    consumer.on_delta("Let me check the build log for the failing ")
+    _finish(consumer, draining=True)
+    await asyncio.wait_for(consumer.run(), 5)
+    assert _visible_texts(adapter) == []
+    assert not consumer.final_response_sent
