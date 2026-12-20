@@ -220,6 +220,10 @@ LARGE_SOURCE = '\\"é' * 18000  # 162000 serialized source bytes; two copies do 
 
 
 class SplitLinear(RecordingLinear):
+    def _stored(self, iid):
+        issue = self._node(self.issues[iid])
+        return {k: issue[k] for k in ("id", "title", "description", "priority", "state", "team")}
+
     def _IssueUpdate(self, variables):
         inp = variables["input"]
         if self.rewrite and "description" in inp:
@@ -353,6 +357,95 @@ def test_split_revision_repairs_only_the_matching_record(tmp_path, monkeypatch, 
         else:
             assert _record(repaired)["card"] == {"id": card, "title": local.title, "src": lo.split_body(local.body)[1],
                                                   "status": local.status, "priority": local.priority}
+
+
+@pytest.mark.parametrize("change", ["status", "markdown", "person", "create"])
+def test_split_acknowledged_revision_survives_newer_draft(tmp_path, monkeypatch, all_assignees_spawnable, change):
+    conn, _ = _configured(tmp_path, monkeypatch)
+    first_body = "+ first\n" + LARGE_SOURCE
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="first card", body=first_body if change == "create" else LARGE_SOURCE)
+        other = kb.create_task(conn, title="second card", body=LARGE_SOURCE)
+    store = _split_process(tmp_path)
+    if change != "create":
+        _split_sync(tmp_path, store, 0)
+        with contextlib.closing(kb.connect()) as conn:
+            assert kb.edit_task(conn, card, body=first_body)
+            assert kb.block_task(conn, card, reason="older status", kind="needs_input")
+            assert kb.edit_task(conn, other, title="second revision")
+    first = _split_sync(tmp_path, _split_process(tmp_path, reject="first card", rewrite=True), 3)
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    iid = next(i for i, issue in first["issues"].items() if issue["title"] == "first card")
+    issue = first["issues"][iid]
+    if change == "create":
+        assert not issue["attachments"] and issue["description"] == first_body
+    else:
+        assert _record(issue)["card"]["src"] == LARGE_SOURCE
+        assert issue["description"] == first_body.replace("+ ", "- ", 1)
+        assert issue["state"] == "state-blocked"
+    latest = "+ newer\n" + LARGE_SOURCE if change in {"markdown", "person", "create"} else first_body
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+        kb.add_comment(conn, card, "lane-a", "dependent before newest draft")
+        if change != "create":
+            assert kb.unblock_task(conn, card)
+        assert kb.edit_task(conn, card, body=latest, title="latest title")
+    if change == "person":
+        # Reverting to the old confirmed text is still an intervening human edit, not our acknowledged split.
+        issue["description"] = LARGE_SOURCE
+        store.write_text(json.dumps(first))
+    result = _split_sync(tmp_path, _split_process(tmp_path, rewrite=True), 3 if change == "person" else 0)
+    updated = result["issues"][iid]
+    with contextlib.closing(kb.connect()) as conn:
+        local = kb.get_task(conn, card)
+        assert local.body == latest and local.title == "latest title"
+        assert lo.card_state(conn, card) == (lo.CONFLICT if change == "person" else lo.CONFIRMED)
+    if change == "person":
+        assert updated == issue and not result["comments"]
+        assert not [op for op, _ in result["requests"] if op in {"IssueUpdate", "AttachmentCreate", "CommentCreate"}]
+        assert _child(tmp_path, store, "verb", "claim", card).returncode != 0
+    else:
+        assert len(result["issues"]) == 2 and len(result["comments"]) == 1
+        assert updated["description"] == latest.replace("+ ", "- ", 1)
+        assert _record(updated)["card"] == {"id": card, "title": local.title, "src": latest,
+                                             "status": local.status, "priority": local.priority}
+        assert updated["state"] == f"state-{local.status}"
+        if change == "status":
+            assert all("description" not in v["input"] for op, v in result["requests"] if op == "IssueUpdate")
+
+
+@pytest.mark.parametrize("mode", ["large", "stock", "secret"])
+def test_native_large_body_binds_and_accepts_shorter_edit(tmp_path, monkeypatch, all_assignees_spawnable, mode):
+    extra = DEFERRED + ("" if mode == "stock" else PROFILE)
+    conn, fake = _configured(tmp_path, monkeypatch, extra=extra +
+                             f'        intake_creators: ["{PERSON}"]\n        intake_scope: dedicated-team\n')
+    conn.close()
+    body = "x" * 50001
+    if mode == "secret":
+        body = ("ghp_" + "x" * 36 + " " + body)[:50001]  # synthetic shape, not a credential
+    _native(fake, title="native card", description=body)
+    store = _split_process(tmp_path)
+    state = _store(store)
+    state.update(issues=fake.issues, _tick=fake._tick)
+    store.write_text(json.dumps(state))
+    initial = _split_sync(tmp_path, store, 0 if mode == "large" else 3)
+    issue = initial["issues"][NATIVE]
+    assert issue["description"] == body
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        if mode != "large":
+            assert kb.get_task(conn, card) is None and not issue["attachments"]
+            assert not [op for op, _ in initial["requests"] if op in MUTATING]
+            return
+        assert _record(issue)["card"]["src"] == body
+        kb.add_comment(conn, card, "lane-a", "after native binding")
+        assert kb.edit_task(conn, card, body="shorter native body")
+    result = _split_sync(tmp_path, _split_process(tmp_path), 0)
+    issue = result["issues"][NATIVE]
+    assert issue["description"] == _record(issue)["card"]["src"] == "shorter native body"
+    assert len(result["issues"]) == 1 and len(result["comments"]) == 1
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
 @pytest.mark.parametrize("priority,bucket", [(73, 2), (43, 3)])
