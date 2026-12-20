@@ -145,6 +145,38 @@ def test_reprice_never_zeroes_or_token_prices_a_duet_row(store):
     assert store.get_turn("d0")["cost_usd"] is None and store.get_turn("d3")["cost_usd"] is None
 
 
+@pytest.mark.parametrize("apply", [False, True])
+def test_reprice_skips_a_mixed_turn_with_duet_evidence_whatever_its_outer_label(store, apply):
+    """Prism 0b3e17558824: a turn whose outer route is not duet but which made a duet call (receipt refused
+    or missing) is unknown because of that call; its stored tokens must not price it, nor zero it."""
+    refused = [dr.parse({}, _rid())]
+    missing = [{"ok": False, "reason": "no_receipt", "source": dr.SOURCE}]
+    _seed(store, "m1", "anthropic", "claude-haiku-5-5", o=1000, cost_receipts=refused)  # priceable outer
+    _seed(store, "m0", "copilot-acp", "claude-opus-4-8", cost_receipts=missing)        # zero-token outer
+    _seed(store, "p1", "anthropic", "claude-haiku-5-5", o=1000)               # controls: no duet evidence
+    _seed(store, "z1", "copilot-acp", "claude-opus-4-8")
+    res = store.reprice_unpriced(_pricing, apply=apply)
+    assert res == {"scanned": 4, "repriced": 1, "zeroed": 1, "still_unknown": 2}
+    assert store.get_turn("m1")["cost_usd"] is None and store.get_turn("m0")["cost_usd"] is None
+    healed = {t: store.get_turn(t)["cost_status"] for t in ("p1", "z1")}
+    assert healed == ({"p1": "estimated", "z1": "priced_zero"} if apply else {"p1": "unknown", "z1": "unknown"})
+
+
+def test_reprice_apply_does_not_overwrite_a_row_whose_duet_evidence_arrived_after_the_read(store):
+    import sqlite3
+
+    _seed(store, "race", "anthropic", "claude-haiku-5-5", o=1000)
+
+    def pricing_and_late_evidence(model, provider, tok):
+        with sqlite3.connect(str(store._db_path())) as c:
+            c.execute("UPDATE turns SET cost_receipts_json=? WHERE turn_id='race'",
+                      (json.dumps([dr.parse({}, _rid())]),))
+        return _pricing(model, provider, tok)
+
+    store.reprice_unpriced(pricing_and_late_evidence, apply=True)
+    assert store.get_turn("race")["cost_usd"] is None
+
+
 def test_turn_row_carries_the_price_and_its_receipts(store):
     """The Blackbox record a duet turn writes: priced from the receipt, receipts persisted (refusals too)."""
     import plugins.blackbox as bb

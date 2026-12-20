@@ -1909,7 +1909,8 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
             "COALESCE(input_tokens_unknown,0) AS iu, "
             "COALESCE(cache_read_tokens_unknown,0) AS cru, "
             "COALESCE(cache_write_tokens_unknown,0) AS cwu, "
-            "COALESCE(usage_unknown,0) AS uu "
+            "COALESCE(usage_unknown,0) AS uu, "
+            "cost_receipts_json IS NOT NULL AS duet_evidence "
             "FROM turns WHERE cost_usd IS NULL "
             "AND cost_uncached_usd IS NULL AND cost_cache_read_usd IS NULL "
             "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL"
@@ -1922,9 +1923,10 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
         # (turn_id, cost, status, perclass, is_zero)
         candidates: list[tuple[str, float, str, dict, bool]] = []
         for r in rows:
-            if is_duet_route(r["provider"], r["model"]):
+            if r["duet_evidence"] or is_duet_route(r["provider"], r["model"]):
                 # claude-duet/duet (t_2fd76742): estimated tokens, dollar billing. Only the turn's own
-                # x-duet-spent-usd receipt prices it; never a token price, never priced_zero.
+                # x-duet-spent-usd receipt prices it; never a token price, never priced_zero. A stored
+                # receipt marks a turn that made a duet call whatever its outer route (Prism 0b3e17558824).
                 continue
             usage_unknown = any(bool(r[key]) for key in ("ou", "iu", "cru", "cwu", "uu"))
             if _unresolved_slot_row(r["model"], r["model_slot"]):
@@ -2002,7 +2004,8 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
                         "cost_cache_write_usd = ?, cost_output_usd = ? "
                         "WHERE turn_id = ? AND cost_usd IS NULL "
                         "AND cost_uncached_usd IS NULL AND cost_cache_read_usd IS NULL "
-                        "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL",
+                        "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL "
+                        "AND cost_receipts_json IS NULL",
                         (
                             cost,
                             status,
