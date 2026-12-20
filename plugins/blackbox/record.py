@@ -138,6 +138,9 @@ class TurnRecord:
     inherit_route_requested: Optional[str] = None
     # A fork child's parent call at the fork (fork_floor.parent_facts), persisted as turns.fork_parent_json.
     fork_parent: Optional[Dict[str, Any]] = None
+    # Dollar receipts of the turn's claude-duet/duet calls (agent/duet_receipt.py, t_2fd76742), persisted as
+    # turns.cost_receipts_json; None for every other route.
+    cost_receipts: Optional[List[Dict[str, Any]]] = None
     # Not persisted on the main row — written to the side table:
     tool_calls: List[Dict[str, Any]] = field(default_factory=list)  # {name,args_preview,result_preview}
 

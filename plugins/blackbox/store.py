@@ -13,6 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from agent.duet_receipt import is_duet_route
 from agent.redact import redact_sensitive_text
 from agent.usage_pricing import CanonicalUsage, get_pricing_entry, resolve_billing_route
 from hermes_constants import get_hermes_home
@@ -185,7 +186,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             model_slot TEXT,
             inherit_route TEXT,
             inherit_route_requested TEXT,
-            fork_parent_json TEXT
+            fork_parent_json TEXT,
+            cost_receipts_json TEXT
         );
 
         CREATE TABLE IF NOT EXISTS turn_tool_calls (
@@ -565,8 +567,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # the removed fold routes, t_cbd87e59); NULL otherwise and on older rows. Its first call is turn_api_calls seq 0.
     # `inherit_route_requested` (t_81c46ea5): the route the child asked for, fork | none; NULL as above.
     # `fork_parent_json` (t_81c46ea5): a fork child's parent call at the fork (fork_floor.parent_facts); NULL otherwise.
+    # `cost_receipts_json` (t_2fd76742): the dollar receipt of each claude-duet/duet call (agent/duet_receipt.py:
+    # spend, seat/channel/message, or why it was refused); NULL for every other route and on older rows.
     for _col in ("served_subs_json", "attribution", "terminal_error", "reasoning_effort",
-                 "placement_host", "model_slot", "inherit_route", "inherit_route_requested", "fork_parent_json"):
+                 "placement_host", "model_slot", "inherit_route", "inherit_route_requested", "fork_parent_json",
+                 "cost_receipts_json"):
         if _col not in _existing:
             try:
                 conn.execute(f"ALTER TABLE turns ADD COLUMN {_col} TEXT")
@@ -940,6 +945,7 @@ _INSERT_TURN_COLUMNS = (
     "inherit_route",
     "inherit_route_requested",
     "fork_parent_json",
+    "cost_receipts_json",
 )
 
 _INSERT_TURN_SQL = (
@@ -1167,6 +1173,7 @@ def insert_turn(
                     (str(record.inherit_route_requested).strip() or None)
                     if record.inherit_route_requested is not None else None,
                     json.dumps(record.fork_parent, sort_keys=True) if isinstance(record.fork_parent, dict) else None,
+                    json.dumps(record.cost_receipts, sort_keys=True) if record.cost_receipts else None,
                 ),
             )
             if provisional and cur.rowcount == 0:
@@ -1902,7 +1909,8 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
             "COALESCE(input_tokens_unknown,0) AS iu, "
             "COALESCE(cache_read_tokens_unknown,0) AS cru, "
             "COALESCE(cache_write_tokens_unknown,0) AS cwu, "
-            "COALESCE(usage_unknown,0) AS uu "
+            "COALESCE(usage_unknown,0) AS uu, "
+            "cost_receipts_json IS NOT NULL AS duet_evidence "
             "FROM turns WHERE cost_usd IS NULL "
             "AND cost_uncached_usd IS NULL AND cost_cache_read_usd IS NULL "
             "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL"
@@ -1915,6 +1923,11 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
         # (turn_id, cost, status, perclass, is_zero)
         candidates: list[tuple[str, float, str, dict, bool]] = []
         for r in rows:
+            if r["duet_evidence"] or is_duet_route(r["provider"], r["model"]):
+                # claude-duet/duet (t_2fd76742): estimated tokens, dollar billing. Only the turn's own
+                # x-duet-spent-usd receipt prices it; never a token price, never priced_zero. A stored
+                # receipt marks a turn that made a duet call whatever its outer route (Prism 0b3e17558824).
+                continue
             usage_unknown = any(bool(r[key]) for key in ("ou", "iu", "cru", "cwu", "uu"))
             if _unresolved_slot_row(r["model"], r["model_slot"]):
                 # A row written with the model_slot column holds the id the turn ran on; when it
@@ -1991,7 +2004,8 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
                         "cost_cache_write_usd = ?, cost_output_usd = ? "
                         "WHERE turn_id = ? AND cost_usd IS NULL "
                         "AND cost_uncached_usd IS NULL AND cost_cache_read_usd IS NULL "
-                        "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL",
+                        "AND cost_cache_write_usd IS NULL AND cost_output_usd IS NULL "
+                        "AND cost_receipts_json IS NULL",
                         (
                             cost,
                             status,
