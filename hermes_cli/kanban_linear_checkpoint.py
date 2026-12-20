@@ -52,6 +52,26 @@ def _secure_io():
     return all(hasattr(os, flag) for flag in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_DIRECTORY'))
 
 
+# A bootstrap names the mapped cards it left out by identity only: [task id, issue id], sorted, at most
+# EXCLUDED_MAX, no text and no execution data. A cold reader has no map, and a record's own status cannot say
+# which cards are excluded (a card archived after its last send keeps an active status in its record).
+EXCLUDED_MAX = 32
+_TASK = re.compile(r"t_[0-9a-f]{4,64}")
+_ISSUE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _excluded_ok(pairs):
+    return (isinstance(pairs, list) and 1 <= len(pairs) <= EXCLUDED_MAX
+            and all(isinstance(p, list) and len(p) == 2 and all(isinstance(x, str) for x in p)
+                    and _TASK.fullmatch(p[0]) and _ISSUE.fullmatch(p[1]) for p in pairs)
+            and all(a < b for a, b in zip(pairs, pairs[1:]))
+            and len({p[0] for p in pairs}) == len({p[1] for p in pairs}) == len(pairs))
+
+
+def excluded_pairs(obj):
+    return {tuple(p) for p in (obj or {}).get("excluded", ())}
+
+
 def read(path):
     if not _secure_io():
         try:
@@ -74,8 +94,9 @@ def read(path):
     _require(isinstance(obj, dict) and ("previous" not in obj or (
                  obj.get("state") == "pending" and isinstance(obj["previous"], str)
                  and re.fullmatch(r"[0-9a-f]{32}", obj["previous"])))
-             and set(obj) - {"previous"} == {"version", "scope", "incarnation", "file", "generation",
-                                                   "state", "digest", "serial"}
+             and ("excluded" not in obj or _excluded_ok(obj["excluded"]))
+             and set(obj) - {"previous", "excluded"} == {"version", "scope", "incarnation", "file", "generation",
+                                                         "state", "digest", "serial"}
              and obj["version"] == 1 and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
              and isinstance(obj["incarnation"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["incarnation"])
@@ -422,14 +443,14 @@ def _stored_form(conn, iid, body):
 
 
 def visible_rows(bindings, relations, texts, details):
-    from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1
-
     by_issue = {b.issue_id: b.task_id for b in bindings}
     for iid, tid in by_issue.items():
         stored = details[iid]["checkpoint_stored_description"]
         yield ["card", tid, iid, *texts[iid], hashlib.sha256((stored or "").encode("utf-8")).hexdigest()]
+        yield ["record", tid, details[iid]["record_status"], details[iid]["record_priority"]]
         for comment in details[iid]["comments"]:
-            _require(COMMENT_EXACT_V1 in comment, "legacy normalized comment is not checkpoint evidence")
+            # The provider's exact body bytes. A legacy {id, h} index only located the comment: the bytes are
+            # certified by the digest (exact local source or exact bootstrap comparison), never by the index.
             yield ["comment", tid, comment["id"], comment["remote_id"], comment["body"]]
         for link in details[iid]["removed_links"]:
             _require(link["kind"] is not None, "untyped link removal is not checkpoint evidence")
@@ -438,7 +459,13 @@ def visible_rows(bindings, relations, texts, details):
         yield ["active", by_issue[r.parent_issue_id], by_issue[r.child_issue_id], r.kind]
 
 
-def _rows(conn, tr):
+def _rows(conn, tr, carried=frozenset(), unproven=None):
+    """The projected rows of this exact SQLite snapshot.
+
+    ``carried``: the witness's excluded identity set; the mapped excluded cards must be exactly that set.
+    ``unproven``: bootstrap only. A record without an exact receipt is collected for the caller's provider
+    comparison instead of refused; its confirmed identity and generation are still required.
+    """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
     from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
 
@@ -454,9 +481,19 @@ def _rows(conn, tr):
     comments = set()
 
     def exact(record, kind, key):
+        if unproven is not None and evidence.get((kind, key)) != (confirmed.get((kind, key)), projection_proof(record)):
+            _require(confirmed.get((kind, key)) is not None, f"{kind} {key}: unconfirmed projection")
+            unproven.append((kind, key, confirmed[(kind, key)], record))
+            return record
         _require(evidence.get((kind, key)) == (confirmed.get((kind, key)), projection_proof(record)),
                  f"{kind} {key}: missing exact outbound readback (legacy or unconfirmed projection)")
         return record
+
+    mapped_out = {key: lt.linear_id(rid) for (kind, key), rid in sent.items() if kind == "card" and key in excluded}
+    allowed = dict(carried)
+    if allowed:
+        _require(mapped_out == allowed and all(key in source.records for key in allowed),
+                 "excluded identities changed since the checkpoint bootstrap; bootstrap again")
 
     for tid, title, body in source.cards:
         if tid in excluded:
@@ -472,13 +509,18 @@ def _rows(conn, tr):
             raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
         iid = lt.linear_id(rid)
         yield exact(["card", tid, iid, title, body, _stored_form(conn, iid, body)], "card", tid)
+        # Informational status/priority as the record names them; bound by the digest only, never an execution state.
+        yield ["record", tid, *source.records[tid]]
     _require(cards, "no supported cards")
-    _require(all(kind != "card" or key in cards for kind, key in sent),
+    _require(all(kind != "card" or key in cards or key in allowed for kind, key in sent),
              "a mapped card is missing or excluded")
 
     for cid, tid, body in source.comments:
         key = str(cid)
         rid = sent.get(("comment", key))
+        if tid in allowed:
+            comments.add(key)   # on an excluded record: identity-skipped with it, never staged
+            continue
         if tid not in cards or (rid is None and conn.execute(
             "SELECT 1 FROM linear_in_comments WHERE local_id=? AND external=1", (cid,)
         ).fetchone()):
@@ -495,7 +537,7 @@ def _rows(conn, tr):
 
     stamps = dict((key, (generation, stamp)) for key, generation, stamp in conn.execute(
         f"SELECT * FROM {LINK_STAMPS}")) if _has_table(conn, LINK_STAMPS) else {}
-    carried = {key: (kind, value) for key, kind, value in conn.execute(
+    carried_removals = {key: (kind, value) for key, kind, value in conn.execute(
         f"SELECT key, kind, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
     active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
               if parent in cards and child in cards}
@@ -503,9 +545,14 @@ def _rows(conn, tr):
     for kind, key in sent:
         if kind != "link":
             continue
-        if key not in stamps and key in carried and key not in active:
+        parent, _, child = key.partition(">")
+        if child in allowed:
+            # Its record lives on the excluded issue. Only an edge wholly inside the excluded set is left out.
+            _require(parent in allowed, f"link {key}: crosses the excluded identity set")
+            continue
+        if key not in stamps and key in carried_removals and key not in active:
             # A typed removal proven by a retired same-scope incarnation.
-            link_kind, value = carried[key]
+            link_kind, value = carried_removals[key]
             record = _removal(key, link_kind)
             _require(record[2] in cards and link_kind in kb.VALID_LINK_KINDS and value == projection_proof(record),
                      f"link {key}: unsupported or changed link projection")
@@ -515,30 +562,38 @@ def _rows(conn, tr):
         _require(generation is not None and generation == confirmed.get(("link", key)),
                  f"link {key}: missing confirmed typed record")
         mode, _, link_kind = stamp.partition(":")
-        parent, _, child = key.partition(">")
         _require(child in cards and link_kind in kb.VALID_LINK_KINDS and (
             (mode == "active" and active.get(key) == (parent, child, link_kind))
             or (mode == "deleted" and key not in active)), f"link {key}: unsupported or changed link projection")
         yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
 
 
-def publish(conn, board, settings, enrollment, tr):
-    from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+def _ready(conn, board, settings, enrollment):
+    """Inside the board sync lock and a write transaction: (capture, witness path, witness)."""
+    from hermes_cli import kanban_db_capture as cap
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
+    now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
+    _guard_intact(conn)
+    db, opened = _bound(conn)
+    path, expected_scope = _path(db), scope(board, settings)
+    obj = read(path)
+    _check_owner(obj, now.enrollment_id, expected_scope, opened)
+    _require(now.revision >= obj["generation"] and obj["state"] != "retired",
+             "checkpoint enrollment retired or local generation went backwards")
+    _require(not now.paused and not unconfirmed(conn, draining=True)
+             and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
+             "local changes, pause or conflicts remain")
+    return now, path, obj
+
+
+def publish(conn, board, settings, enrollment, tr):
+    from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+
     with lo.board_sync_lock(conn), kb.write_txn(conn):
-        now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
-        _guard_intact(conn)
-        db, opened = _bound(conn)
-        path, expected_scope = _path(db), scope(board, settings)
-        with _lock(path):
-            obj = read(path)
-            _check_owner(obj, now.enrollment_id, expected_scope, opened)
-            _require(now.revision >= obj["generation"] and obj["state"] != "retired",
-                     "checkpoint enrollment retired or local generation went backwards")
-            _require(not now.paused and not unconfirmed(conn, draining=True)
-                     and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
-                     "local changes, pause or conflicts remain")
+        db, _ = _bound(conn)
+        with _lock(_path(db)):
+            now, path, obj = _ready(conn, board, settings, enrollment)
             # A stable idle sync does not scan the provider or re-hash the board.
             if obj["state"] == "clean":
                 if now.revision != obj["generation"]:
@@ -546,14 +601,85 @@ def publish(conn, board, settings, enrollment, tr):
                     raise CheckpointError("clean checkpoint and local generation disagree")
                 return now.revision
             next_obj = {**obj, "generation": now.revision}
-            value = digest(next_obj, _rows(conn, tr))
+            value = digest(next_obj, _rows(conn, tr, excluded_pairs(obj)))
             _changed(path, next_obj, "clean", digest=value)
             return now.revision
 
 
+def _local_excluded(conn):
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as lt
+
+    excluded = lo.excluded_cards(conn)
+    return sorted([key, lt.linear_id(rid)] for kind, key, rid in conn.execute("SELECT * FROM kanban_linear_out_sent")
+                  if kind == "card" and key in excluded)
+
+
+def bootstrap(conn, board, settings, enrollment, tr):
+    """Explicit, operator-run certification of an existing enrollment's pending witness.
+
+    One paged provider read (never on an ordinary tick), compared row by row against the exact local projection:
+    expected issue identities, exact src, stored description (W7 pair or byte-identical), title, record status and
+    priority, actual comment remote ids and exact bytes, typed edges and removals. Mapped excluded cards are
+    committed by identity only and must be read back as exactly that set. On any difference nothing is written:
+    the witness stays pending and no receipt is added. On agreement the exact receipts are added to the checkpoint's
+    own proof table (no execution, mapping or provider write) and the witness is published clean.
+    Returns a dict of counts.
+    """
+    from collections import Counter
+    from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_intake as intake, kanban_linear_recovery as recovery
+
+    _require(settings.get(KEY), "checkpoint opt-in is required for this board file")
+    with lo.board_sync_lock(conn):
+        db, _ = _bound(conn)
+        with kb.write_txn(conn), _lock(_path(db)):
+            now, path, obj = _ready(conn, board, settings, enrollment)
+            if obj["state"] == "clean" and now.revision == obj["generation"]:
+                return {"generation": now.revision, "already_clean": True}
+            _require(obj["state"] == "pending", f"checkpoint is {obj['state']}")
+            pairs = _local_excluded(conn)
+            _require(len(pairs) <= EXCLUDED_MAX,
+                     f"{len(pairs)} mapped excluded cards exceed the bound of {EXCLUDED_MAX}; operator decision needed")
+            base, revision = obj, now.revision
+        # The provider read holds the board sync lock (no sync of ours can write) but not the SQLite write lock.
+        inventory = intake.Enrollment(settings["namespace"], settings["workspace_id"], settings["team_id"])
+        try:
+            _, bindings, relations, texts, details, unscoped = recovery._inventory(
+                tr, inventory, True, {tuple(p) for p in pairs})
+        except recovery.RecoveryRefused as exc:
+            raise CheckpointError(str(exc)) from exc
+        remote = Counter(_json(r) for r in visible_rows(bindings, relations, texts, details))
+        with kb.write_txn(conn), _lock(_path(db)):
+            now, path, obj = _ready(conn, board, settings, enrollment)
+            _require(now.revision == revision and obj == base, "local board or checkpoint changed during bootstrap")
+            unproven = []
+            local = Counter(_json(r) for r in _rows(conn, tr, {tuple(p) for p in pairs}, unproven))
+            missing, extra = local - remote, remote - local
+            _require(not missing and not extra,
+                     f"provider inventory does not match local source (missing={sum(missing.values())} "
+                     f"extra={sum(extra.values())}); nothing certified")
+            for kind, key, generation, record in unproven:
+                conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
+                             (kind, key, generation, projection_proof(record)))
+            next_obj = {**obj, "generation": now.revision}
+            next_obj.pop("excluded", None)
+            if pairs:
+                next_obj["excluded"] = pairs
+            # The ordinary strict projection now holds on its own receipts.
+            value = digest(next_obj, _rows(conn, tr, {tuple(p) for p in pairs}))
+            _changed(path, next_obj, "clean", digest=value)
+            kinds = Counter(json.loads(r)[0] for r in local.elements())
+            return {"generation": now.revision, "already_clean": False, "cards": kinds["card"],
+                    "comments": kinds["comment"], "links": kinds["active"] + kinds["removed"],
+                    "receipts": len(unproven), "excluded": len(pairs), "unscoped": unscoped}
+
+
 def digest(witness, rows):
     h = hashlib.sha256()
-    h.update(_json([DOMAIN, witness["scope"], witness["incarnation"], witness["generation"]]) + b"\n")
+    head = [DOMAIN, witness["scope"], witness["incarnation"], witness["generation"]]
+    if "excluded" in witness:   # the excluded identity set is committed with the rows, separately from them
+        head += ["excluded", len(witness["excluded"]), witness["excluded"]]
+    h.update(_json(head) + b"\n")
     for row in sorted(_json(r) for r in rows):
         h.update(row + b"\n")
     return h.hexdigest()

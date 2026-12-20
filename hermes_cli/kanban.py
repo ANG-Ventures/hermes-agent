@@ -5737,13 +5737,13 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
     return 0
 
@@ -5756,6 +5756,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)
+    if getattr(args, "checkpoint_bootstrap", False) and (getattr(args, "rebuild", False)
+                                                          or getattr(args, "dry_run", False)):
+        return _err("kanban: --checkpoint-bootstrap is a separate operation from --rebuild and --dry-run", 2)
     if getattr(args, "rebuild", False):
         if getattr(args, "dry_run", False):
             return _err("kanban: --rebuild and --dry-run are separate operations", 2)
@@ -5900,6 +5903,25 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if out.status != lo.CONFIRMED:
             held += 1
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
+    if getattr(args, "checkpoint_bootstrap", False) and not dry_run:
+        # Explicit operator request: one provider read, never on an ordinary tick. Refusals leave it pending.
+        if not checkpoint_on or held:
+            print("checkpoint: bootstrap refused: "
+                  + ("checkpoint opt-in is required for this board file" if not checkpoint_on
+                     else "local changes, pause or conflicts remain"))
+            return 3, tr
+        try:
+            got = checkpoint.bootstrap(conn, board, enr, capture, tr)
+        except (checkpoint.CheckpointError, klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+            print(f"checkpoint: bootstrap refused: {exc}")
+            return 3, tr
+        if got["already_clean"]:
+            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
+        else:
+            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
+                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
+                  f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
+        return 0, tr
     if checkpoint_on and not held:
         try:
             generation = checkpoint.publish(conn, board, enr, capture, tr)
