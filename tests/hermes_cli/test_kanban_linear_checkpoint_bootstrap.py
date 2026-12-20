@@ -203,6 +203,7 @@ CASES = {
     "changed_status": (lambda f, a, b, x: _status(f, b), "does not match local source"),
     "changed_priority": (lambda f, a, b, x: _priority(f, a), "does not match local source"),
     "cross_link": (lambda f, a, b, x: _cross(f, b, x), "missing endpoint"),
+    "cross_into_excluded": (lambda f, a, b, x: _cross(f, x, b), "missing endpoint"),
 }
 
 

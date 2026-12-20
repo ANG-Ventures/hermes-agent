@@ -141,6 +141,18 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
                  f"issue {iid}: inconsistent or duplicate migrated identity")
         if tid in excluded_tasks:
             _checked((tid, iid) in excluded, f"issue {iid}: excluded identity bound to another issue")
+            # The child owns the edge. Skipping its text must not hide an included parent.
+            skipped = raw.get("links")
+            _checked(isinstance(skipped, dict), f"issue {iid}: missing excluded link index")
+            for key, entry in skipped.items():
+                parent, _, child = key.partition(">")
+                _checked(parent in excluded_tasks and child == tid and parent != tid
+                         and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
+                         f"issue {iid}: missing endpoint in excluded set")
+                if "deleted" not in entry:
+                    state = entry.get("state")
+                    _checked(isinstance(state, dict) and (state.get("parent_id"), state.get("child_id")) == (parent, tid),
+                             f"issue {iid}: malformed excluded link state")
             seen_excluded.add((tid, iid))
             continue
         # A legacy `body` field could have been rewritten by Linear; only `src` preserves source bytes.
@@ -186,9 +198,10 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
         if checkpoint:
             details[iid]["checkpoint_stored_description"] = node["description"]
-            # The record's informational status and priority (metadata only: a string and an exact int), compared
-            # to the source by the checkpoint and not staged here; execution status stays blocked.
-            _checked(isinstance(card.get("status"), str) and type(card.get("priority")) is int,
+        if checkpoint or "status" in card or "priority" in card:
+            from hermes_cli.kanban_db import VALID_STATUSES
+            _checked(type(card.get("status")) is str and card["status"] in VALID_STATUSES
+                     and type(card.get("priority")) is int,
                      f"issue {iid}: record status or priority unreadable")
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
         pending_links.append((iid, tid, links))
@@ -294,9 +307,7 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 rows = cp.visible_rows(bindings, relations, texts, details)
                 _checked(cp.digest(witness, rows) == witness["digest"], "inventory does not match checkpoint")
                 for detail in details.values():
-                    # Checkpoint evidence only: the stage schema does not carry these (the reader is separate).
-                    for key in ("checkpoint_stored_description", "record_status", "record_priority"):
-                        del detail[key]
+                    del detail["checkpoint_stored_description"]
             result = stage.stage_file(candidate, enrollment, issues, bindings, relations, texts, details=details)
             # Serialize final comparison and stage publication with pre-commit
             # invalidation, including the absent-to-opted-in transition.
