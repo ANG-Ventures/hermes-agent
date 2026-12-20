@@ -170,6 +170,32 @@ def test_reconcile_status_hold_without_another_person_edit(tmp_path, monkeypatch
     assert _snap(fake, tid, 0)["out_state"] == lo.CONFIRMED
 
 
+@pytest.mark.parametrize("origin", [False, True])
+def test_workflow_reversion_independent_of_description_and_relations(tmp_path, monkeypatch,
+                                                                     all_assignees_spawnable, origin):
+    fake = FakeLinear()
+    tid, iid = _bound_card(tmp_path, monkeypatch, fake)
+    fake.person_edit(iid, state="state-done")
+    assert _sync()["exit"] == 3
+    if origin:
+        fake.person_edit(iid, state="state-ready", description="origin: vendor notes\n\nPlan A")
+    else:
+        original = fake._IssueNativeObservation
+
+        def truncated(v):
+            result, error = original(v)
+            result["issue"]["inverseRelations"]["pageInfo"]["hasNextPage"] = True
+            return result, error
+
+        monkeypatch.setattr(fake, "_IssueNativeObservation", truncated)
+        fake.person_edit(iid, state="state-ready")
+    assert _sync()["exit"] == (3 if origin else 0)
+    with kb.connect_closing() as conn:
+        assert _durable(conn, tid)["conflict"] == ([lo.ORIGIN_LINE] if origin else [])
+    assert cli("claim", tid)["exit"] != 0
+    assert _snap(fake, tid, 0)["runs"] == 0
+
+
 def test_person_reverts_request_without_local_execution(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
     tid, iid = _bound_card(tmp_path, monkeypatch, fake)

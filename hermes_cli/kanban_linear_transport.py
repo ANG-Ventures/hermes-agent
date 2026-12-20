@@ -422,7 +422,7 @@ class NativeBlock:
 @dataclass(frozen=True)
 class NativeObservation:
     """What :meth:`LinearTransport.observe_native` saw, nothing decided. ``complete`` False: ``reason`` names why and
-    every other field except ``issue_id`` is None (``blocked_by`` is never an empty tuple standing in for unknown).
+    ``blocked_by`` is None; a private workflow-only read can still retain the validated state name.
     ``complete`` True: ``blocked_by`` is the full set of incoming native blocks (empty only when Linear reported
     none on a single, untruncated page)."""
     issue_id: str
@@ -1790,6 +1790,13 @@ class LinearTransport:
         unknown relation type, an edge that does not point INTO this issue, a missing blocker, or a blocker
         outside the team. ``related``/``duplicate``/``similar`` relations are checked for direction and then left
         out; only ``blocks`` is reported, and it stays a block."""
+        return self._observe(issue_id, workflow_only=False)
+
+    def workflow_state(self, issue_id: str) -> Optional[str]:
+        """For hold reconciliation only. This is not a claim observation."""
+        return self._observe(issue_id, workflow_only=True).state_name
+
+    def _observe(self, issue_id: str, *, workflow_only: bool) -> NativeObservation:
         try:
             valid = isinstance(issue_id, str) and str(uuid.UUID(issue_id)) == issue_id.lower()
         except ValueError:
@@ -1819,6 +1826,8 @@ class LinearTransport:
         if not (isinstance(state, dict) and isinstance(state.get("id"), str) and state["id"]
                 and isinstance(state.get("name"), str) and state["name"]):
             return incomplete("state_missing")
+        if workflow_only:
+            return NativeObservation(issue_id, False, "workflow_only", state_name=state["name"])
         conn = node.get("inverseRelations")
         nodes = conn.get("nodes") if isinstance(conn, dict) else None
         info = conn.get("pageInfo") if isinstance(conn, dict) else None

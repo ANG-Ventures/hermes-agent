@@ -649,24 +649,26 @@ def reconcile_status_requests(conn, transport):
             "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
         ).fetchall()
         for card, rid in rows:
-            obs = transport.observe_native(linear_id(rid))
-            if not obs.complete:
+            live = transport.workflow_state(linear_id(rid))
+            if not live:
                 continue
             with _txn(conn):
                 state = cap._state(conn, "card", card)
-                if state and state["status"].capitalize() == obs.state_name:
+                if state and state["status"].capitalize() == live:
                     conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
                                  "AND instr(reason, 'status_request ') = 1", (card,))
 
 
 def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
     """H1, inbound: ``card``'s Linear description is led by ``origin:``; it is not imported and the card is held
-    :data:`ORIGIN_LINE` (an existing hold is kept as it is). Inside the caller's write transaction. No-op on a board
+    :data:`ORIGIN_LINE` (an existing text hold is kept as it is). Inside the caller's write transaction. No-op on a board
     with no outbound tables."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_conflict'"
                     ).fetchone():
-        conn.execute("INSERT OR IGNORE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
-                     "VALUES ('card', ?, 0, ?)", (card, ORIGIN_LINE))
+        # A workflow hold can clear on convergence; it must never mask a rejected description.
+        conn.execute("INSERT INTO kanban_linear_out_conflict (kind, key, generation, reason) "
+                     "VALUES ('card', ?, 0, ?) ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
+                     "WHERE instr(reason, 'status_request ') = 1", (card, ORIGIN_LINE))
 
 
 def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:

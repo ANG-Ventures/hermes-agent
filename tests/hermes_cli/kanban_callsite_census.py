@@ -163,7 +163,8 @@ _cls("admin", "hermes_cli.kanban_placement_view.", "task_block")
 _cls("admin", "hermes_cli.kanban_create_placement.", "preview_line")
 # linear-sync (t_54d540be): board-wide Linear backend sync, under the board sync lock
 _cls("admin", "hermes_cli.kanban_linear_in.", "ack_from_linear", "poll", "rebuild")
-_cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", "flush_cards")
+_cls("admin", "hermes_cli.kanban_linear_out.", "card_state", "enroll", "flush", "flush_cards",
+     "reconcile_status_requests")
 # the one local send decision linear-sync filters its cards through, read only (t_c373b737 round 1)
 _cls("admin", "hermes_cli.kanban_linear_out.", "conflict_hold", "sendable")
 _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
