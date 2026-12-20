@@ -36,6 +36,12 @@ Result schema (``"schema": "linear-stage-show/1"``)::
      "child_links": [{"id": str, "kind": str}, ...],
      "unavailable": [field, ...]}                # UNAVAILABLE: operational fields a stage does not hold
 
+A recovery stage also returns ``recovery.record``: the optional details pair ``record_status`` (a known kanban
+status) and ``record_priority`` (an int, not a bool), shown as ``{"availability": "recorded", ...}``, or
+``"unknown"`` with both values ``None`` when a legacy stage lacks the pair. It is informational provider metadata
+only: never ``task.status`` / ``task.priority``, not a freshness claim, never execution or authorization. A partial,
+mistyped or unknown pair, or any other extra details key, fails the whole stage as malformed.
+
 Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
 diagnostics, worker context, notifications, approval, home or boomerang state).
 
@@ -52,7 +58,7 @@ import urllib.parse
 from typing import Any, Dict, List, Tuple
 
 from hermes_cli import sqlite_safe_read as _ssr
-from hermes_cli.kanban_db import VALID_LINK_KINDS
+from hermes_cli.kanban_db import VALID_LINK_KINDS, VALID_STATUSES
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
@@ -67,6 +73,11 @@ UNAVAILABLE = tuple(sorted((
     "task.priority", "task.provider_override", "task.reasoning_effort", "task.result", "task.started_at",
     "task.tenant", "task.workspace_kind", "task.workspace_path",
 )))
+
+# Optional paired recovery-details keys: provider record metadata, display only (t_836ecca6).
+_RECORD_PAIR = frozenset({"record_status", "record_priority"})
+RECORD_NOTE = ("informational: provider record metadata captured at recovery; not current, not operational, "
+               "not used for execution, scheduling or authorization")
 
 _EXPECTED_MASTER = frozenset(
     [("table", ddl.split()[2][len("main."):], ddl.split()[2][len("main."):], ddl.replace("main.", "", 1))
@@ -148,7 +159,16 @@ def _verify_details(rows, task_ids, active_pairs):
         for tid, raw in rows:
             d = json.loads(raw)
             count, comments = d["unbound_comments"], d["comments"]
-            fields = set(d) - {"comments", "unbound_comments"}
+            record = _RECORD_PAIR & set(d)
+            if record and record != _RECORD_PAIR:   # partial pair
+                raise ValueError
+            status, priority = d.pop("record_status", None), d.pop("record_priority", None)
+            if record and (type(status) is not str or status not in VALID_STATUSES or type(priority) is not int):
+                raise ValueError
+            d["record"] = ({"availability": "recorded", "status": status, "priority": priority, "note": RECORD_NOTE}
+                           if record else
+                           {"availability": "unknown", "status": None, "priority": None, "note": RECORD_NOTE})
+            fields = set(d) - {"comments", "unbound_comments", "record"}
             if fields == {"removed_parents"}:  # cache written by the pair-only reader
                 removed = [{"id": p, "kind": None} for p in d.pop("removed_parents")]
                 d["removed_links"] = removed
@@ -295,6 +315,7 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
             "removed_parents": [link["id"] for link in removed], "removed_links": removed,
             "removed_link_kind": ("unavailable" if all(link["kind"] is None for link in removed) else
                                   "partial" if any(link["kind"] is None for link in removed) else "exact"),
+            "record": details[task_id]["record"],
         }}
     return {
         "schema": RESULT_SCHEMA,
