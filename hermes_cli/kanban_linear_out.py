@@ -659,16 +659,14 @@ def reconcile_status_requests(conn, transport):
                                  "AND instr(reason, 'status_request ') = 1", (card,))
 
 
-def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
-    """H1, inbound: ``card``'s Linear description is led by ``origin:``; it is not imported and the card is held
-    :data:`ORIGIN_LINE` (an existing text hold is kept as it is). Inside the caller's write transaction. No-op on a board
-    with no outbound tables."""
+def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None:
+    """Keep the first text refusal, replacing only workflow holds. Caller owns the transaction."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_conflict'"
                     ).fetchone():
         # A workflow hold can clear on convergence; it must never mask a rejected description.
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind, key, generation, reason) "
                      "VALUES ('card', ?, 0, ?) ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
-                     "WHERE instr(reason, 'status_request ') = 1", (card, ORIGIN_LINE))
+                     "WHERE instr(reason, 'status_request ') = 1", (card, reason))
 
 
 def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:

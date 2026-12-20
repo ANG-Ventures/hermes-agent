@@ -370,6 +370,42 @@ def test_first_bind_preserves_an_edit_between_poll_and_write(tmp_path, monkeypat
     assert not {"IssueCreate", "IssueUpdate"} & set(fake.ops())
 
 
+@pytest.mark.parametrize("description,reason", [("origin: vendor notes\n\nPlan B", lo.ORIGIN_LINE),
+                                                 ("x" * 50001, "native_text_rejected")], ids=["origin", "oversize"])
+def test_bound_native_rejected_description_survives_status_revert(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                 description, reason):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    _board(tmp_path, monkeypatch, creators=[PERSON])
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+    _native(fake)
+    assert cli("linear-sync")["exit"] == 0
+    with kb.connect_closing() as conn:
+        card = _candidate(conn)
+    for args in [("assign", card, "lane-a"), ("triage-resolve", card, "--to", "todo", "--reason", "alpha bravo")]:
+        step = cli(*args)
+        assert step["exit"] == 0, step
+    step = cli("linear-sync")
+    assert step["exit"] == 0, step
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, card).status == "ready"
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+    fake.person_edit(NATIVE, state="state-done")
+    assert cli("linear-sync")["exit"] == 3
+    with kb.connect_closing() as conn:
+        assert lo.conflict_hold(conn, card)
+    fake.person_edit(NATIVE, state="state-ready", description=description)
+    for _ in range(2):
+        assert cli("linear-sync")["exit"] == 3
+        step = cli("claim", card)
+        assert step["exit"] != 0 and "linear_conflict" in step["stderr"], step
+        with kb.connect_closing() as conn:
+            assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == 0
+            row = conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE key=?", (card,)).fetchone()
+            assert row[0] == reason
+
+
 def test_local_rewrite_after_intake_does_not_conflict_or_overwrite_workflow(tmp_path, monkeypatch):
     fake = FakeLinear()
     _inject(monkeypatch, fake)

@@ -236,7 +236,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             if _pending(conn, task.id):
                 raise _Pending()
             if not lo.agent_released(conn, task.id):
-                lo.hold_origin_line(conn, task.id)
+                lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
@@ -411,6 +411,12 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             report.intake_held.append((iid, "native_card_missing", it.task_id))
             return True
         if it.hold:
+            # Bound native records return before _apply_text. Persist the same refusal
+            # before workflow reconciliation can retire a previous status-only hold.
+            from hermes_cli import kanban_linear_out as lo
+            reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
+            with kb.write_txn(conn):
+                lo.hold_rejected_text(conn, task.id, reason)
             report.intake_held.append((iid, it.hold, task.id))
             return True
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
