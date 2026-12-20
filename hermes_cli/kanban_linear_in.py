@@ -23,8 +23,8 @@ merged code paths only:
 * a local rule's refusal (``ValueError``, as every kanban verb raises) of one card is reported in ``rejected``,
   consumed, and never aborts the others. Any other error consumes nothing: it is reported and holds the cursor.
 
-NOT read from Linear (operator cut, 2026-12-16 07:14): status and relations. A status drag or a relation edit made in
-Linear has no local effect here and is overwritten by the next outbound send.
+Workflow drift is a request, never a transition. A matching native state retires only a status hold.
+Native incoming blockers are checked at claim, not imported as local edges by this poll.
 
 A PENDING card (a ``card`` row in ``kanban_capture_dirty``) is skipped and reported, watermarks unchanged, and the
 stored cursor stops before its page so the next poll re-reads it.
@@ -107,6 +107,8 @@ class RemoteIssue:
     hold: Optional[str] = None      # native only: the read's evidence is incomplete (why); held, never minted
     state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
+    status_request: Optional[str] = None
+    observed_status: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -234,7 +236,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             if _pending(conn, task.id):
                 raise _Pending()
             if not lo.agent_released(conn, task.id):
-                lo.hold_origin_line(conn, task.id)
+                lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
@@ -409,6 +411,12 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             report.intake_held.append((iid, "native_card_missing", it.task_id))
             return True
         if it.hold:
+            # Bound native records return before _apply_text. Persist the same refusal
+            # before workflow reconciliation can retire a previous status-only hold.
+            from hermes_cli import kanban_linear_out as lo
+            reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
+            with kb.write_txn(conn):
+                lo.hold_rejected_text(conn, task.id, reason)
             report.intake_held.append((iid, it.hold, task.id))
             return True
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
@@ -431,6 +439,12 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
     if task is None:
         _intake(conn, enr, it, iid, report)
         return False
+    if it.observed_status:
+        from hermes_cli import kanban_linear_out as lo
+        if lo.included(conn, task.id):
+            if it.status_request:
+                lo.status_request(conn, task.id, task.status, it.status_request)
+
     try:
         if _pending(conn, task.id):
             raise _Pending()

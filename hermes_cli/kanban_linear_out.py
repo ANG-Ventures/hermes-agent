@@ -55,7 +55,7 @@ import json
 import re
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap
@@ -384,7 +384,7 @@ def unconfirmed(conn: sqlite3.Connection, card: str) -> list[tuple[str, str, int
 
 
 def _conflicted(conn: sqlite3.Connection, card: str) -> bool:
-    """Only a card's title/description can be in conflict; comment and link mismatches stay pending."""
+    """Card field and workflow conflicts hold claims; comment and link mismatches stay pending."""
     return conn.execute("SELECT 1 FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                         (card,)).fetchone() is not None
 
@@ -629,14 +629,44 @@ def agent_released(conn: sqlite3.Connection, card: str) -> bool:
         return False
 
 
-def hold_origin_line(conn: sqlite3.Connection, card: str) -> None:
-    """H1, inbound: ``card``'s Linear description is led by ``origin:``; it is not imported and the card is held
-    :data:`ORIGIN_LINE` (an existing hold is kept as it is). Inside the caller's write transaction. No-op on a board
-    with no outbound tables."""
+def status_request(conn, card, local, live):
+    """Record observed drift without applying a workflow transition or clearing a text hold."""
+    reason = f"status_request local={local} linear={live}"
+    with _txn(conn):
+        conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
+                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
+                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
+    return reason
+
+
+def reconcile_status_requests(conn, transport):
+    """The cursor cannot signal local convergence. Recheck just the held cards under the sync lock."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    with board_sync_lock(conn):
+        rows = conn.execute(
+            "SELECT c.key, s.remote_id FROM kanban_linear_out_conflict c "
+            "JOIN kanban_linear_out_sent s ON s.kind=c.kind AND s.key=c.key "
+            "WHERE c.kind='card' AND instr(c.reason, 'status_request ') = 1"
+        ).fetchall()
+        for card, rid in rows:
+            live = transport.workflow_state(linear_id(rid))
+            if not live:
+                continue
+            with _txn(conn):
+                state = cap._state(conn, "card", card)
+                if state and state["status"].capitalize() == live:
+                    conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind='card' AND key=? "
+                                 "AND instr(reason, 'status_request ') = 1", (card,))
+
+
+def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None:
+    """Keep the first text refusal, replacing only workflow holds. Caller owns the transaction."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_conflict'"
                     ).fetchone():
-        conn.execute("INSERT OR IGNORE INTO kanban_linear_out_conflict (kind, key, generation, reason) "
-                     "VALUES ('card', ?, 0, ?)", (card, ORIGIN_LINE))
+        # A workflow hold can clear on convergence; it must never mask a rejected description.
+        conn.execute("INSERT INTO kanban_linear_out_conflict (kind, key, generation, reason) "
+                     "VALUES ('card', ?, 0, ?) ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason "
+                     "WHERE instr(reason, 'status_request ') = 1", (card, reason))
 
 
 def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
@@ -699,6 +729,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). :func:`_deliver` and every batch of :func:`flush_cards` decide here."""
+    if rev.kind == "card" and remote and remote.get("status_request"):
+        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -743,6 +776,9 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
                 raised: bool, comments: Any) -> tuple[str, str]:
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown)."""
     reason = "send_uncertain" if raised else "readback_absent"
+    if rev.kind == "card" and remote and remote.get("status_request"):
+        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
@@ -1165,6 +1201,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
+        if reason.startswith("status_request ") or first.get("status_request"):
+            raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1238,6 +1276,10 @@ class Gate:
     enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
     deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
 
+    claim_snapshot: Optional[tuple] = None
+    completed_blockers: tuple = ()
+    claim_denied: Optional[str] = None
+
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
         if enr is None:
@@ -1248,6 +1290,12 @@ class Gate:
         """The fixed reason ``task_id`` may not be claimed, or None. Runs inside the claim's write txn. Conflicts come
         first (the card's, then a gating parent's), so a caller never flushes on a card it could not claim anyway."""
         self._enrollment(conn)
+        if self.claim_denied:
+            return self.claim_denied
+        if self.completed_blockers and not _locally_completed(conn, self.completed_blockers):
+            return "linear_native_blocked"
+        if self.claim_snapshot is not None and self.claim_snapshot != _claim_snapshot(conn, task_id):
+            return "linear_observation_stale"
         held = conflict_hold(conn, task_id)
         if held:
             return held
@@ -1424,6 +1472,49 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
     return found
 
 
+def _claim_snapshot(conn, task_id):
+    return conn.execute(
+        "SELECT m.enrollment_id, s.key, s.remote_id, c.generation FROM kanban_linear_out_meta m "
+        "JOIN kanban_linear_out_sent s ON s.kind='card' AND s.key=? "
+        "JOIN kanban_linear_out_confirmed c ON c.kind=s.kind AND c.key=s.key", (task_id,)
+    ).fetchone()
+
+
+def _locally_completed(conn, blockers):
+    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction."""
+    for iid in blockers:
+        projected = str(uuid.UUID(iid, version=5))
+        rows = conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='card' AND remote_id IN (?, ?)",
+                            (iid, projected)).fetchall()
+        if len(rows) != 1:
+            return False
+        parent = rows[0][0]
+        if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or unconfirmed(conn, parent):
+            return False
+    return True
+
+
+def _observe_claim(conn, task_id, gate):
+    """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    snapshot = _claim_snapshot(conn, task_id)
+    if not snapshot or snapshot[0] != gate.enrollment_id:
+        raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
+    try:
+        tr = gate.transport.bind(conn)
+        obs = tr.observe_native(linear_id(snapshot[2]))
+    except Exception as exc:
+        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown") from exc
+    if not obs.complete or obs.blocked_by is None:
+        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
+    if any(not block.completed for block in obs.blocked_by):
+        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked")
+    local = cap._state(conn, "card", task_id)
+    if not local or obs.state_name != local["status"].capitalize():
+        raise LinearOutRefused("linear_status_request", "linear_status_request")
+    return replace(gate, claim_snapshot=snapshot, completed_blockers=tuple(b.blocker_id for b in obs.blocked_by))
+
+
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:
     """The one claim door on a linear board (reached through ``kanban_db.gated_claim``). In order: a recorded conflict
     on the card, then on a gating parent, refuses with no flush started; unconfirmed revisions (the card's, a gating
@@ -1432,11 +1523,19 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     gate = linear_gate(conn, build=build)
     if gate is None:
         return claim(conn, task_id, **kw)
-    if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):   # never on a conflict
-        from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
-        _assert_not_delegated_child_mutation(board_path(conn))   # a fenced caller's claim fails: no pre-claim I/O
+    from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
+    _assert_not_delegated_child_mutation(board_path(conn))  # no pre-claim I/O from a fenced caller
+    if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         _flush_bounded(board_path(conn), gate, cards)
+    refusal = gate.claim_refusal(conn, task_id)
+    if not refusal:
+        try:
+            gate = _observe_claim(conn, task_id, gate)
+        except LinearOutRefused as exc:
+            refusal = exc.code
+    if refusal:  # keep the rejection event in the normal atomic claim, even if a concurrent sync settles
+        gate = replace(gate, claim_denied=refusal)
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:

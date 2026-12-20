@@ -48,6 +48,7 @@ import re
 import sqlite3
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_backend_setting as settings
@@ -83,6 +84,15 @@ _RECOVERY_ISSUES = ("query RecoveryIssues($team: ID!, $first: Int!, $after: Stri
 _RECOVERY_ATTACHMENTS = ("query RecoveryAttachments($id: String!, $after: String) { issue(id: $id)"
                          f" {{ id team {{ id }} attachments(first: 50, after: $after) {{ {_ATTACHMENTS} }} }} }}")
 _RECOVERY_MAX_PAGES = 200  # bounded even if a provider never ends the listing
+# t_e97fdbfa: one fresh read of an issue's native state and incoming relations (see observe_native). Not in DOCS, so
+# no batch, prefetch or memo path can alias or serve it; no updatedAt, history or cache field is selected.
+NATIVE_OBSERVATION_OP = "IssueNativeObservation"
+NATIVE_RELATIONS_FIRST = 50
+_NATIVE_OBSERVATION = ("query IssueNativeObservation($id: String!) { issue(id: $id) { id archivedAt team { id }"
+                       f" state {{ id name }} inverseRelations(first: {NATIVE_RELATIONS_FIRST}) {{ nodes {{ id type"
+                       " issue { id team { id } state { type } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
+NATIVE_BLOCKS = "blocks"
+NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
     "Viewer": "query Viewer { viewer { id organization { id } } }",
     "Team": "query Team($id: String!) { team(id: $id) { id states(first: 100) { nodes { id name } } } }",
@@ -397,6 +407,32 @@ def _comment_digest(text: str) -> str:
 
 def comment_entry(remote_id: str, body: str) -> dict:
     return {"id": remote_id, COMMENT_EXACT_V1: _comment_digest(body)}
+
+
+@dataclass(frozen=True)
+class NativeBlock:
+    """One native ``blocks`` relation INTO the observed issue: ``blocker_id`` blocks ``blocked_id`` (the observed
+    issue). Directed as Linear holds it: the relation's ``issue`` is the blocker, its ``relatedIssue`` the blocked."""
+    relation_id: str
+    blocker_id: str
+    blocker_team_id: str
+    blocked_id: str
+    completed: bool = False
+
+
+@dataclass(frozen=True)
+class NativeObservation:
+    """What :meth:`LinearTransport.observe_native` saw, nothing decided. ``complete`` False: ``reason`` names why and
+    ``blocked_by`` is None; a private workflow-only read can still retain the validated state name.
+    ``complete`` True: ``blocked_by`` is the full set of incoming native blocks (empty only when Linear reported
+    none on a single, untruncated page)."""
+    issue_id: str
+    complete: bool
+    reason: str = ""
+    team_id: Optional[str] = None
+    state_id: Optional[str] = None
+    state_name: Optional[str] = None
+    blocked_by: Optional[tuple] = None
 
 
 class _CheckpointReadback(dict):
@@ -1213,6 +1249,25 @@ class LinearTransport:
             self.last_refusal = f"{rev.kind} {rev.key}: {type(exc).__name__}: {exc}"
             raise
 
+    def _status_request(self, issue, meta, local):
+        """A native state off both the last projection and the local target is a request."""
+        live = self._native_values(issue)[0]
+        prior = (meta.get("card") or {}).get("status")
+        kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        if kept and "status" in kept and local == prior:
+            # Native intake retains the person's workflow. Text-only updates omit stateId;
+            # the claim door still requires the actual state to match local execution.
+            return None
+        baseline = (kept or {}).get("status", str(prior).capitalize())
+        if not isinstance(live, str) or not live.strip():
+            return "unknown"
+        if live in (baseline, str(local).capitalize()):
+            return None
+        ack = self._issue_ack(issue["id"]) if self.large else None
+        if ack and "stateId" in ack[4].split() and live == ack[2]:
+            return None  # our own prior split write, before attachment publication
+        return live
+
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
@@ -1328,6 +1383,8 @@ class LinearTransport:
                     raise TransportRefused(f"workflow_state_missing:{st['status']}")
                 del kept[field]
             update = {k: v for k, v in fields.items() if {"description": "body"}.get(k, k) not in unsent}
+            if self._native_values(issue)[0] == str(st["status"]).capitalize():
+                update.pop("stateId", None)
             if self.large:
                 if issue.get("title") == title:
                     update.pop("title", None)
@@ -1535,6 +1592,9 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
+        request = self._status_request(issue, meta, local.get("status"))
+        if request:
+            facts["status_request"] = request
         from hermes_cli import kanban_linear_checkpoint as cp
         checkpoint = self.conn is not None and cp._present(self.conn)
         if self.large or native or checkpoint:
@@ -1713,6 +1773,106 @@ class LinearTransport:
 
         return self._recovery_page(fetch)
 
+    # --- native state and incoming blocks, read fresh right before a claim (t_e97fdbfa) ------------------------
+    def observe_native(self, issue_id: str) -> NativeObservation:
+        """One fresh, uncached read of the issue ``issue_id`` (its immutable UUID, not an identifier like ``KAN-12``):
+        its workflow state and every native ``blocks`` relation INTO it, as a :class:`NativeObservation`.
+
+        Exactly one ``IssueNativeObservation`` request per call. It goes straight to :meth:`_request`, so no batch
+        copy, prefetch or memo answers it, and no ``updatedAt``, history or cache field is read. It writes nothing,
+        does not add the issue to ``owned`` and decides nothing. The caller owns any approval or claim policy.
+
+        Raises :class:`TransportRefused` for an id that is not a UUID (``native_observation:issue_id_invalid``, before
+        any request) and for an issue outside the pinned team or with no team (``team_pin:issue_outside_team``).
+        Raises :class:`LinearError` when there is no usable reply (as every read here does). Every other doubt is
+        an incomplete observation (``complete=False``, ``blocked_by=None``), never an empty blocker set: a missing
+        or archived issue, any GraphQL error (even next to data), a reply for another issue, missing state, a
+        malformed relations connection, more than one page (``hasNextPage`` true), a repeated relation id, an
+        unknown relation type, an edge that does not point INTO this issue, a missing blocker, or a blocker
+        outside the team. ``related``/``duplicate``/``similar`` relations are checked for direction and then left
+        out; only ``blocks`` is reported, and it stays a block."""
+        return self._observe(issue_id, workflow_only=False)
+
+    def workflow_state(self, issue_id: str) -> Optional[str]:
+        """For hold reconciliation only. This is not a claim observation."""
+        return self._observe(issue_id, workflow_only=True).state_name
+
+    def _observe(self, issue_id: str, *, workflow_only: bool) -> NativeObservation:
+        try:
+            valid = isinstance(issue_id, str) and str(uuid.UUID(issue_id)) == issue_id.lower()
+        except ValueError:
+            valid = False
+        if not valid:
+            raise TransportRefused("native_observation:issue_id_invalid")
+        issue_id = issue_id.lower()
+        data, err, _ = self._request(NATIVE_OBSERVATION_OP, _NATIVE_OBSERVATION, {"id": issue_id})
+
+        def incomplete(reason: str) -> NativeObservation:
+            return NativeObservation(issue_id, False, reason)
+
+        node = data.get("issue")
+        if node is None:
+            return incomplete("issue_missing" if not err or "not found" in err else "read_errors")
+        if err:
+            return incomplete("read_errors")
+        if not isinstance(node, dict):
+            return incomplete("issue_missing")
+        self._scoped(node)
+        if node.get("id") != issue_id:
+            return incomplete("issue_id_mismatch")
+        if "archivedAt" not in node:
+            return incomplete("archive_unknown")
+        if node["archivedAt"] is not None:
+            return incomplete("issue_archived")
+        state = node.get("state")
+        if not (isinstance(state, dict) and isinstance(state.get("id"), str) and state["id"]
+                and isinstance(state.get("name"), str) and state["name"]):
+            return incomplete("state_missing")
+        if workflow_only:
+            return NativeObservation(issue_id, False, "workflow_only", state_name=state["name"])
+        conn = node.get("inverseRelations")
+        nodes = conn.get("nodes") if isinstance(conn, dict) else None
+        info = conn.get("pageInfo") if isinstance(conn, dict) else None
+        if (not isinstance(nodes, list) or not isinstance(info, dict) or type(info.get("hasNextPage")) is not bool
+                or len(nodes) > NATIVE_RELATIONS_FIRST):
+            return incomplete("relations_malformed")
+        if info["hasNextPage"]:
+            return incomplete("relations_truncated")
+        blocks, seen, parents = [], set(), set()
+        for rel in nodes:
+            if not (isinstance(rel, dict) and isinstance(rel.get("id"), str) and rel["id"]
+                    and isinstance(rel.get("type"), str) and rel["type"]):
+                return incomplete("relations_malformed")
+            if rel["id"] in seen:
+                return incomplete("relation_ambiguous")
+            seen.add(rel["id"])
+            src, dst = rel.get("issue"), rel.get("relatedIssue")
+            src_id = src.get("id") if isinstance(src, dict) else None
+            if not isinstance(dst, dict) or dst.get("id") != issue_id or src_id == issue_id:
+                return incomplete("relation_wrong_direction")
+            if not isinstance(src_id, str) or not src_id:
+                return incomplete("blocker_missing")
+            try:
+                if str(uuid.UUID(src_id)) != src_id or src_id == issue_id.lower():
+                    return incomplete("relation_ambiguous")
+            except ValueError:
+                return incomplete("blocker_missing")
+            for endpoint in ((dst,) if rel["type"] in NATIVE_NON_BLOCK_TYPES else (src, dst)):
+                team = endpoint.get("team")
+                if not isinstance(team, dict) or team.get("id") != self.team_id:
+                    return incomplete("blocker_outside_team")
+            if rel["type"] in NATIVE_NON_BLOCK_TYPES:
+                continue
+            if rel["type"] != NATIVE_BLOCKS:
+                return incomplete("relation_type_unknown")
+            if src_id in parents:
+                return incomplete("relation_ambiguous")
+            parents.add(src_id)
+            workflow = src.get("state")
+            completed = isinstance(workflow, dict) and workflow.get("type") == "completed"
+            blocks.append(NativeBlock(rel["id"], src_id, self.team_id, issue_id, completed))
+        return NativeObservation(issue_id, True, "", node["team"]["id"], state["id"], state["name"], tuple(blocks))
+
     # --- kanban_linear_in.Transport --------------------------------------------------------------------------
     def list_issues(self, cursor: Optional[str]) -> li.Page:
         """One page of the team's issues updated at or after the cursor's ``since``; the next cursor moves
@@ -1807,7 +1967,8 @@ class LinearTransport:
         moved = (bool(card) and type(lin) is int and lin in _PRIORITY_IN and str(lin) != confirmed
                  and (type(initial_priority) is int or lin != out_priority((local or {}).get("priority"))))
         kept = moved and not by_other
-        if not native and not by_other and not comments and not kept:
+        request = self._status_request(n, meta, local.get("status")) if rid and local else None
+        if not native and not by_other and not comments and not kept and not request:
             return None  # a native record also rechecks its staged admission and local identity
         title = description = priority = None
         if kept:
@@ -1827,6 +1988,7 @@ class LinearTransport:
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
+                              status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
     def _all_comments(self, n: dict) -> list:
