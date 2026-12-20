@@ -188,7 +188,11 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             if lt.COMMENT_EXACT_V1 in entry:
                 _checked(entry == lt.comment_entry(cid, body), f"issue {iid}: exact comment body or index differs")
             else:
-                _checked(entry == {"id": cid, "h": lt.comment_hash(body)},
+                # With a witness, the independent comparison covers IDs and every body byte.
+                # A legacy normalized digest is then a locator only, never the proof.
+                _checked(set(entry) == {"id", "h"} and isinstance(entry["h"], str)
+                         and re.fullmatch(r"[A-Za-z0-9_-]{43}", entry["h"])
+                         and (checkpoint or entry["h"] == lt.comment_hash(body)),
                          f"issue {iid}: legacy comment differs or cannot be read")
             seen_comments.add(key)
             bound.add(cid)

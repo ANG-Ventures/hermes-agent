@@ -286,6 +286,26 @@ def test_bootstrap_transport_refusal(tmp_path, monkeypatch):
     assert _proofs() == 0 and cp.read(_witness())['state'] == 'pending'
 
 
+@pytest.mark.parametrize('legacy', ['index', 'stamp'])
+def test_pre_stamp_enrollment_requires_independent_exact_comparison(tmp_path, monkeypatch, legacy):
+    fake, a, b, x, _ = pilot(tmp_path, monkeypatch)
+    entry = next(iter(_meta(fake, a)['comments'].values()))
+    if legacy == 'index':
+        entry['h'] = lt.comment_hash('stale legacy digest')
+    else:
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute(f'DROP TABLE {cp.LINK_STAMPS}')
+    step = cli('linear-sync', '--checkpoint-bootstrap')
+    assert step['exit'] == 0, step
+    cold(tmp_path, monkeypatch)
+    matched()
+    if legacy == 'index':
+        fake.comments[entry['id']]['body'] += ' '
+    else:
+        _meta(fake, b)['links'][f'{a}>{b}']['state']['kind'] = 'blocks'
+    refused('inventory does not match checkpoint')
+
+
 def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):
     fake, a, *_ = pilot(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:

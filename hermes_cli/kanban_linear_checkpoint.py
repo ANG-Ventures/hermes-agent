@@ -564,6 +564,12 @@ def _rows(conn, tr, carried=frozenset(), unproven=None):
                      f"link {key}: unsupported or changed link projection")
             yield record
             continue
+        if key not in stamps and key in active:
+            # Pre-stamp enrollment: only an active typed source row can be compared.
+            # exact() requires a generation-bound proof or a full bootstrap comparison.
+            _require(active[key][2] in kb.VALID_LINK_KINDS, "invalid active link kind")
+            yield exact(["active", *active[key]], "link", key)
+            continue
         generation, stamp = stamps.get(key, (None, ""))
         _require(generation is not None and generation == confirmed.get(("link", key)),
                  f"link {key}: missing confirmed typed record")
