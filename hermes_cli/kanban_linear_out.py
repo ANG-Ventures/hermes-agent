@@ -143,9 +143,15 @@ def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str
     parent, _, child = key.partition(">")
     out_of_scope = (not included(conn, child) or not included(conn, parent)) if excluded is None else (
         child in excluded or parent in excluded)
-    if out_of_scope:
-        return LINK_WITHHELD
     has_parent, has_child = link_endpoints(conn, parent, child)
+    if not has_child and allow_removed and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_sent WHERE kind='link' AND key=?", (key,)).fetchone():
+        return LINK_CHILD_MISSING
+    if out_of_scope:
+        if has_child and not has_parent and (child not in excluded if excluded is not None else included(conn, child)):
+            if parent in _gating_parents(conn, child):
+                return LINK_PARENT_MISSING
+        return LINK_WITHHELD
     if has_child and has_parent:
         return ""
     if allow_removed and has_child and not has_parent and cap.linear_purged_parent_removal(conn, parent, child):

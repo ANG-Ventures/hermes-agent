@@ -296,6 +296,28 @@ def test_a_missing_required_parent_refuses_visibly_and_names_nothing(tmp_path, m
         assert lo.Gate(lo._Unavailable("offline")).claim_refusal(conn, a) == lo.REFUSE_PENDING   # the gate holds it
 
 
+def test_removed_child_and_stale_parent_exclusion_are_reported(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
+        a = kb.create_task(conn, title="alpha card", body="")
+        b = kb.create_task(conn, title="bravo card", body="")
+        kb.link_tasks(conn, a, b, kind="derived-from")
+    assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.unlink_tasks(conn, a, b)
+        with kb.write_txn(conn):
+            conn.execute("DELETE FROM tasks WHERE id = ?", (b,))
+            conn.execute("INSERT INTO kanban_linear_out_excluded(card) VALUES (?)", (b,))
+        _raw_link(conn, b, a, "blocks")
+        for excluded in (None, {b}):
+            assert lo.link_scope(conn, f"{b}>{a}", excluded=excluded) == lo.LINK_PARENT_MISSING
+            assert lo.link_scope(conn, f"{a}>{b}", excluded=excluded, allow_removed=True) == lo.LINK_CHILD_MISSING
+    before = _sent_links(fake)
+    assert _sync()["exit"] == 3
+    assert _sent_links(fake) == before
+
+
 def test_the_transport_never_sends_a_link_with_an_excluded_parent(tmp_path, monkeypatch, all_assignees_spawnable):
     """A retry or any caller that reaches the transport directly: the link is refused before a request."""
     fake = FakeLinear()
