@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Optional
 
+from agent.duet_receipt import is_duet_route, price_receipt_calls
 from agent.usage_pricing import USAGE_UNKNOWN_FIELDS, CanonicalUsage, estimate_usage_cost
 
 
@@ -65,6 +66,16 @@ def compute_turn_cost(
     if not pricing_calls:
         return 0.0, "included", dict(_PERCLASS_NONE)
 
+    # claude-duet/duet (t_2fd76742): its tokens are a len//4 estimate and the vendor bills dollars, so
+    # those calls are priced only from their x-duet-spent-usd receipt, before the zero-token fast path
+    # (an estimated 0 is not a $0 turn). Every other route is untouched.
+    receipt_calls = [
+        call for call in pricing_calls
+        if is_duet_route(call.get("provider") or provider, call.get("model") or model)
+    ]
+    if receipt_calls:
+        pricing_calls = [call for call in pricing_calls if not any(call is r for r in receipt_calls)]
+
     # M3 (SPEC §5D / INV-7): a turn whose every billed token class is zero is
     # costless, not unpriced. Return a concrete $0 split so the dashboard treats
     # it as priced; ANY nonzero class falls through to normal pricing.
@@ -83,7 +94,7 @@ def compute_turn_cost(
         from agent.usage_pricing import USAGE_UNKNOWN_FIELDS
         return any(bool(call.get(key)) for key in USAGE_UNKNOWN_FIELDS)
 
-    if all(
+    if not receipt_calls and all(
         _billed_tokens(call) == 0 and not _usage_unknown(call)
         for call in pricing_calls
     ):
@@ -113,6 +124,12 @@ def compute_turn_cost(
     acc_output = Decimal("0")
     acc_cache_read = Decimal("0")
     acc_cache_write = Decimal("0")
+    receipt_known = 0
+    if receipt_calls:
+        receipt_total, receipt_known, receipt_unknown = price_receipt_calls(receipt_calls)
+        known_total += receipt_total
+        known_count += receipt_known
+        unknown_count += receipt_unknown
 
     for call in pricing_calls:
         try:
@@ -183,7 +200,12 @@ def compute_turn_cost(
     if unknown_count:
         return None, "unknown", dict(_PERCLASS_NONE)
 
+    if receipt_known:
+        # a receipt is one dollar figure per call: there is no per-class split to report
+        known_statuses.append("actual")   # last, so a mixed turn's estimate wins the tie
     worst = max(known_statuses or ["included"], key=lambda s: _STATUS_RANK.get(s, 3))
+    if receipt_known:
+        return float(known_total), worst, dict(_PERCLASS_NONE)
     perclass: dict[str, float | None] = {
         "uncached": float(acc_input),
         "cache_read": float(acc_cache_read),

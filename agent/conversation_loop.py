@@ -47,6 +47,7 @@ from agent.turn_api_request import build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
 from agent.turn_finalizer import finalize_turn
+from agent.duet_receipt import receipt_for_response
 from agent.usage_anchor import capture_usage_anchor
 from agent.usage_pricing import (
     USAGE_UNKNOWN_FIELDS,
@@ -1811,6 +1812,9 @@ def _account_unaccepted_billed_call(
             "model": model,
             "base_url": base_url or "",
             "accepted": False,
+            # claude-duet/duet only (t_2fd76742): a rejected response was still billed; keep its receipt.
+            **({"duet_receipt": _receipt} if (_receipt := receipt_for_response(
+                entry.get("response"), provider, model)) is not None else {}),
         })
     cost_result = estimate_usage_cost(
         model, usage, provider=provider, base_url=base_url

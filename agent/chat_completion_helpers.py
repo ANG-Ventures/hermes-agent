@@ -26,6 +26,7 @@ from typing import Any, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
+from agent import duet_receipt
 from agent.error_classifier import (
     FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
     _extract_status_code, is_read_phase_stall)
@@ -1577,6 +1578,10 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
         response = raw_response.parse()
         return _stamp_pool_headers(response, _snapshot_pool_headers(raw_response))
+    if duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
+        # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
+        raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
+        return duet_receipt.stamp(raw_response.parse(), duet_receipt.snapshot(raw_response))
     return request_client.chat.completions.create(**api_kwargs)
 
 
@@ -5418,6 +5423,8 @@ class _StreamingCall(StreamingWaitMonitor):
     def _chat_stream_created(self, raw_stream: Any) -> None:
         response = self._attempt_stream_response = getattr(raw_stream, "response", None)
         self._attempt_pool_headers.update(_snapshot_pool_headers(response))
+        if duet_receipt.is_duet_provider(getattr(self.agent, "provider", "")):
+            self._attempt_duet_headers = duet_receipt.snapshot(response)   # t_2fd76742: this attempt's receipt
         self.agent._capture_rate_limits(response)
         self.agent._capture_credits(response)
         self.agent._capture_nous_model_switch(response)
@@ -5504,6 +5511,7 @@ class _StreamingCall(StreamingWaitMonitor):
         response_id = upstream_provider = None  # the provider's own id / serving upstream, from the chunks
         role = "assistant"
         self._attempt_pool_headers = {}
+        self._attempt_duet_headers = None
         # Out-of-band confab notice (see agent/confab_notice.py). Rides the final usage
         # chunk. The validation contract is one notice per response: a SECOND valid notice
         # invalidates the accumulator and the whole response extension is forwarded as absent.
@@ -5831,6 +5839,8 @@ class _StreamingCall(StreamingWaitMonitor):
         # releasing its text here would show the provider failure as assistant output.
         if not is_router_timeout_shim(response):
             flush_pending()
+        if getattr(self, "_attempt_duet_headers", None) is not None:
+            duet_receipt.stamp(response, self._attempt_duet_headers)
         # getattr: callers may build a bare __new__ _StreamingCall (upstream tests) without __init__.
         return _stamp_pool_headers(response, getattr(self, "_attempt_pool_headers", None) or {})
 

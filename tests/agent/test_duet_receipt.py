@@ -1,0 +1,307 @@
+"""Claude Duet dollar receipts for Blackbox (t_2fd76742).
+
+The duet-provider shim (ANG-Ventures/claude-pool duet_provider.py ``_answer`` / ``sse``) reports
+``usage`` as ``len(content) // 4`` with ``prompt_tokens`` 0, and the turn's real spend as the
+``x-duet-spent-usd`` header next to the receipt identity ``x-duet-seat`` / ``x-duet-channel`` /
+``x-duet-message`` (``id`` = ``chatcmpl-<message>``), plus ``x-duet-repeat: 1`` on a cached replay.
+
+Contract: the exact pair claude-duet/duet is priced from a valid receipt only (status ``actual``, no
+per-class split); a missing / malformed / zero / negative / unbound / replayed receipt leaves the call
+UNKNOWN (never $0); one receipt identity is counted once; every other route prices as before.
+Offline: the transport tests run the real openai SDK against a loopback stand-in of the shim.
+"""
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+
+import pytest
+
+from agent import duet_receipt as dr
+from plugins.blackbox.cost import compute_turn_cost
+
+MSG = "cmsg_01WutQRCXPuYyJQPRvCVaVi1QsdfoT1Ti2LZTuKbocdcu1"
+CHAN = "chan_01WutQRCXPuYyJQPRvCVaVi1"
+MSG2 = "cmsg_01TTZZPMakK88bqqMvYA8eeDALhzBXsFeopKkb1FVpoXrG"
+CHAN2 = "chan_01TTZZPMakK88bqqMvYA8eeD"
+
+
+def _headers(spent="1.1737", seat="sub-vps-14", channel=CHAN, message=MSG, repeat=None):
+    h = {dr.SPENT: spent, dr.SEAT: seat, dr.CHANNEL: channel, dr.MESSAGE: message}
+    if repeat is not None:
+        h[dr.REPEAT] = repeat
+    return {k: v for k, v in h.items() if v is not None}
+
+
+def _rid(message=MSG):
+    return "chatcmpl-" + message
+
+
+def _call(receipt=..., output_tokens=3, provider="claude-duet", model="duet"):
+    """A Blackbox turn call as the loop records it for a duet response (prompt 0, output len//4)."""
+    c = {"provider": provider, "model": model, "base_url": "http://127.0.0.1:18824/v1",
+         "input_tokens": 0, "output_tokens": output_tokens, "cache_read_tokens": 0,
+         "cache_write_tokens": 0, "reasoning_tokens": 0}
+    if receipt is not ...:
+        c["duet_receipt"] = receipt
+    return c
+
+
+# ----------------------------------------------------------------------------------------- parse
+@pytest.mark.parametrize("headers,rid,reason", [
+    (None, _rid(), "no_headers"),
+    (_headers(spent=""), _rid(), "spent_missing"),          # the shim sends "" when spentUsd is None
+    (_headers(spent="abc"), _rid(), "spent_invalid"),
+    (_headers(spent="NaN"), _rid(), "spent_invalid"),
+    (_headers(spent="-0.5"), _rid(), "spent_negative"),
+    (_headers(spent="0.0000"), _rid(), "spent_zero"),
+    (_headers(message="cmsg_other"), _rid(), "identity_mismatch"),   # headers of another body
+    (_headers(channel="room-1"), _rid(), "identity_invalid"),
+    (_headers(seat=""), _rid(), "identity_invalid"),
+    (_headers(repeat="yes"), _rid(), "repeat_invalid"),
+    (_headers(repeat="1"), _rid(), "repeat"),
+])
+def test_only_a_well_formed_bound_positive_receipt_is_accepted(headers, rid, reason):
+    good = dr.parse(_headers(), _rid())
+    assert good["ok"] and (good["spent_usd"], good["seat"], good["channel"], good["message"]) == (
+        "1.1737", "sub-vps-14", CHAN, MSG) and good["source"] == "x-duet-spent-usd"
+    r = dr.parse(headers, rid)
+    assert r["ok"] is False and r["reason"] == reason
+
+
+# ----------------------------------------------------------------------------------------- pricing
+def test_duet_turns_are_priced_from_receipt_dollars_counted_once_and_never_zero():
+    none4 = {"uncached": None, "cache_read": None, "cache_write": None, "output": None}
+    one = dr.parse(_headers(), _rid())
+    other = dr.parse(_headers(spent="1.1127", seat="sub-vps-3", channel=CHAN2, message=MSG2), _rid(MSG2))
+    replay = dr.parse(_headers(repeat="1"), _rid())
+
+    def cost(*receipts, out=3):
+        return compute_turn_cost("duet", "claude-duet", None, [_call(r, output_tokens=out) for r in receipts])
+
+    # dollars, not tokens; no per-class split
+    assert cost(one) == (pytest.approx(1.1737), "actual", none4)
+    # no / refused receipt: unknown, also when the len//4 estimate is 0 (base priced that $0)
+    for bad in (..., None, dr.parse(_headers(spent=""), _rid()), dr.parse(_headers(spent="0"), _rid())):
+        for out in (0, 3):
+            assert cost(bad, out=out) == (None, "unknown", none4)
+    # several calls: distinct receipts sum; one identity (or its replay) counts once
+    assert cost(one, other)[:2] == (pytest.approx(2.2864), "actual")
+    assert cost(one, dict(one))[:2] == (pytest.approx(1.1737), "actual")
+    assert cost(one, replay)[:2] == (pytest.approx(1.1737), "actual")
+    # a replay alone may be counted elsewhere; conflicting amounts for one identity are ambiguous
+    assert cost(replay)[:2] == (None, "unknown")
+    assert cost(one, dr.parse(_headers(spent="2.5"), _rid()))[:2] == (pytest.approx(1.1737), "partial")
+    assert cost(one, dr.parse({}, _rid(MSG2)))[:2] == (pytest.approx(1.1737), "partial")
+
+
+def test_other_routes_price_exactly_as_before():
+    stray = dr.parse(_headers(), _rid())
+    for provider, model, out in [("claude-duet", "duet-2", 0), ("duet", "duet", 0),
+                                 ("anthropic", "claude-haiku-5-5", 1000)]:
+        plain = _call(output_tokens=out, provider=provider, model=model)
+        tagged = dict(plain, duet_receipt=stray)
+        assert compute_turn_cost(model, provider, None, [tagged]) == compute_turn_cost(
+            model, provider, None, [plain])
+    # the zero-token fast path still holds off the duet pair
+    assert compute_turn_cost("duet-2", "claude-duet", None, [_call(output_tokens=0, model="duet-2")])[1] == (
+        "priced_zero")
+
+
+# ----------------------------------------------------------------------------------------- reprice
+@pytest.fixture
+def store(tmp_path, monkeypatch):
+    import importlib
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    import plugins.blackbox.store as store_mod
+    importlib.reload(store_mod)
+    return store_mod
+
+
+def _seed(store, turn_id, provider, model, o=0, **kw):
+    from plugins.blackbox.record import TurnRecord
+
+    store.insert_turn(TurnRecord(turn_id=turn_id, provider=provider, model=model, output_tokens=o, **kw))
+
+
+def _pricing(model, provider, tok):
+    return compute_turn_cost(model, provider, None, [dict(tok)])
+
+
+def test_reprice_never_zeroes_or_token_prices_a_duet_row(store):
+    _seed(store, "d0", "claude-duet", "duet")             # 0 estimated tokens: not a $0 turn
+    _seed(store, "d3", "claude-duet", "duet", o=3)
+    _seed(store, "z1", "copilot-acp", "claude-opus-4-8")  # control: still healed to priced_zero
+    res = store.reprice_unpriced(_pricing, apply=True)
+    assert res == {"scanned": 3, "repriced": 0, "zeroed": 1, "still_unknown": 2}
+    assert store.get_turn("d0")["cost_usd"] is None and store.get_turn("d3")["cost_usd"] is None
+
+
+def test_turn_row_carries_the_price_and_its_receipts(store):
+    """The Blackbox record a duet turn writes: priced from the receipt, receipts persisted (refusals too)."""
+    import plugins.blackbox as bb
+
+    good, refused = dr.parse(_headers(), _rid()), dr.parse({}, _rid(MSG2))
+    for tid, provider, model, calls in [
+            ("r1", "claude-duet", "duet", [_call(good)]),
+            ("r2", "claude-duet", "duet", [_call(good), _call(refused)]),
+            ("r3", "anthropic", "claude-haiku-5-5", [_call(output_tokens=9, provider="anthropic",
+                                                          model="claude-haiku-5-5")])]:
+        rec = bb._build_record(session_id="s-" + tid, interrupted=False, model=model, platform="cli",
+                               provider=provider, user_message="", final_response="",
+                               turn_usage={"calls": calls}, cfg={}, kwargs={"turn_id": tid})
+        store.insert_turn(rec)
+    r1, r2, r3 = (store.get_turn(t) for t in ("r1", "r2", "r3"))
+    assert (r1["cost_status"], r1["cost_usd"]) == ("actual", pytest.approx(1.1737))
+    assert json.loads(r1["cost_receipts_json"]) == [good]
+    assert (r2["cost_status"], r2["cost_usd"]) == ("partial", pytest.approx(1.1737))
+    assert [r["reason"] for r in json.loads(r2["cost_receipts_json"])] == [None, "no_headers"]
+    assert r3["cost_receipts_json"] is None and r3["cost_status"] == "estimated"
+
+
+# ----------------------------------------------------------------------------------------- accounting
+def _agent(tmp_path, monkeypatch, provider="claude-duet", model="duet"):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from run_agent import AIAgent
+
+    a = AIAgent(api_key="k", base_url="http://127.0.0.1:18824/v1", provider=provider,
+                api_mode="chat_completions", model=model, session_id="t", platform="cli", quiet_mode=True,
+                skip_context_files=True, skip_memory=True, save_trajectories=False, enabled_toolsets=["file"])
+    a.context_compressor.context_length = 64_000
+    return a
+
+
+def _completion(message=MSG, content="ok."):
+    from openai._models import construct_type
+    from openai.types.chat import ChatCompletion
+
+    return construct_type(type_=ChatCompletion, value={
+        "id": "chatcmpl-" + message, "object": "chat.completion", "created": 1, "model": "duet",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+        "usage": {"prompt_tokens": 0, "completion_tokens": len(content) // 4,
+                  "total_tokens": len(content) // 4}})
+
+
+def test_accepted_and_rejected_responses_carry_their_receipts(tmp_path, monkeypatch):
+    from agent import conversation_loop, turn_usage
+
+    a = _agent(tmp_path, monkeypatch)
+    try:
+        calls: list = []
+        rejected = dr.stamp(_completion(MSG2), _headers(spent="1.1127", seat="sub-vps-3", channel=CHAN2,
+                                                        message=MSG2))
+        conversation_loop._account_unaccepted_billed_call(
+            a, {"response": rejected, "provider": "claude-duet", "model": "duet", "base_url": "",
+                "api_mode": "chat_completions", "turn_id": "T"}, calls, "T")
+        accepted = dr.stamp(_completion(), _headers())
+        turn_usage.record_response_usage(a, accepted, messages=[{"role": "user", "content": "go"}],
+                                         api_call_count=1, api_duration=1.0, compression_attempts=0,
+                                         max_compression_attempts=3, turn_calls=calls)
+    finally:
+        a.close()
+    assert [c["duet_receipt"]["message"] for c in calls] == [MSG2, MSG]
+    assert all(c["duet_receipt"]["ok"] for c in calls)
+    assert compute_turn_cost("duet", "claude-duet", None, calls)[:2] == (pytest.approx(2.2864), "actual")
+
+
+def test_other_provider_calls_carry_no_receipt_key(tmp_path, monkeypatch):
+    from agent import turn_usage
+
+    a = _agent(tmp_path, monkeypatch, provider="anthropic", model="claude-haiku-5-5")
+    try:
+        calls: list = []
+        turn_usage.record_response_usage(a, dr.stamp(_completion(), _headers()),
+                                         messages=[{"role": "user", "content": "go"}], api_call_count=1,
+                                         api_duration=1.0, compression_attempts=0, max_compression_attempts=3,
+                                         turn_calls=calls)
+    finally:
+        a.close()
+    assert "duet_receipt" not in calls[0]
+
+
+# ----------------------------------------------------------------------------------------- transport
+class _Shim(BaseHTTPRequestHandler):
+    """Loopback stand-in for duet_provider.py: same body, SSE framing and x-duet-* headers."""
+    spent = "1.1737"
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content = "ok."
+        doc = {"id": "chatcmpl-" + MSG, "object": "chat.completion", "created": 1, "model": body["model"],
+               "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop"}],
+               "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
+        hdr = {"x-duet-seat": "sub-vps-14", "x-duet-channel": CHAN, "x-duet-message": MSG,
+               "x-duet-spent-usd": self.spent}
+        if body.get("stream"):
+            base = {"id": doc["id"], "object": "chat.completion.chunk", "created": 1, "model": doc["model"]}
+            events = [dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "content": content},
+                                           "finish_reason": None}]),
+                      dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                      dict(base, choices=[], usage=doc["usage"])]
+            out = "".join("data: %s\n\n" % json.dumps(e) for e in events).encode() + b"data: [DONE]\n\n"
+            ctype = "text/event-stream"
+        else:
+            out, ctype = json.dumps(doc).encode(), "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(out)))
+        for k, v in hdr.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(out)
+
+
+@pytest.fixture
+def shim():
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Shim)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield "http://127.0.0.1:%d/v1" % srv.server_address[1]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def _client(url):
+    import openai
+
+    return openai.OpenAI(base_url=url, api_key="placeholder", max_retries=0, timeout=10)
+
+
+@pytest.mark.parametrize("provider,expect", [("claude-duet", True), ("openrouter", False)])
+def test_nonstreaming_response_keeps_the_receipt_headers(shim, provider, expect):
+    from agent import chat_completion_helpers as cch
+
+    agent = SimpleNamespace(provider=provider, api_mode="chat_completions")
+    resp = cch._dispatch_nonstreaming_api_request(
+        agent, {"model": "duet", "messages": [{"role": "user", "content": "hi"}]},
+        make_client=lambda *a, **k: _client(shim))
+    assert hasattr(resp, "duet_headers") is expect
+    if expect:
+        r = dr.receipt_for_response(resp, provider, "duet")
+        assert r["ok"] and r["spent_usd"] == "1.1737" and r["message"] == MSG
+
+
+@pytest.mark.parametrize("provider,expect", [("claude-duet", True), ("openrouter", False)])
+def test_streaming_response_keeps_the_receipt_headers(shim, tmp_path, monkeypatch, provider, expect):
+    from unittest.mock import patch
+
+    a = _agent(tmp_path, monkeypatch, provider=provider)
+    try:
+        with patch("run_agent.AIAgent._create_request_openai_client", return_value=_client(shim)), \
+                patch("run_agent.AIAgent._close_request_openai_client"):
+            resp = a._interruptible_streaming_api_call(
+                {"model": "duet", "messages": [{"role": "user", "content": "hi"}]})
+    finally:
+        a.close()
+    assert resp.id == "chatcmpl-" + MSG
+    assert hasattr(resp, "duet_headers") is expect
+    if expect:
+        r = dr.receipt_for_response(resp, provider, "duet")
+        assert r["ok"] and r["spent_usd"] == "1.1737"

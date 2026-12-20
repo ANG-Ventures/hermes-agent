@@ -31,6 +31,7 @@ def _preview(value: Any) -> str:
     return text[:_PREVIEW_CHARS]
 
 from plugins.blackbox.card import render_card
+from agent.duet_receipt import turn_receipts
 from plugins.blackbox.cost import compute_turn_cost
 from plugins.blackbox.fork_floor import check_route_pair
 from plugins.blackbox.record import TurnRecord
@@ -809,6 +810,7 @@ def _build_record(
         cost_cache_read_usd=cost_perclass.get("cache_read"),
         cost_cache_write_usd=cost_perclass.get("cache_write"),
         cost_output_usd=cost_perclass.get("output"),
+        cost_receipts=turn_receipts(usage.get("calls") or [], model, provider) or None,
         interrupted=bool(interrupted),
         user_text=str(user_message or "") if store_text else "",
         final_text=str(final_response or "") if store_text else "",
