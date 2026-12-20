@@ -323,6 +323,21 @@ def test_create_answered_duplicate_is_read_and_compared_never_updated_over(board
     assert fake.issues[iid]["title"] == "person bravo card"
 
 
+def test_duplicate_create_retry_preserves_existing_attachment(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    kb.add_comment(board, a, "operator", "bravo comment")
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    iid = _rid(board, "card", a)
+    before = tr._meta(fake._node(fake.issues[iid]))
+    assert before["comments"]
+    fake.hide[iid] = 1
+    state = lo.cap._state(board, "card", a)
+    tr.send(lo.Revision("card", a, 1, tr._sent("card", key=a), lo._payload("card", a, state)))
+    assert tr._meta(fake._node(fake.issues[iid])) == before
+
+
 def test_create_answered_duplicate_with_the_same_text_confirms(board):
     fake = FakeLinear()
     tr = _transport(board, fake)

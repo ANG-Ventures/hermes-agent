@@ -719,8 +719,19 @@ class LinearTransport:
     def _writable_meta(self, issue: Optional[dict]) -> Optional[dict]:
         """Do not echo an out-of-scope link from an older enrollment, or drop it when replacing the attachment."""
         meta = self._meta(issue)
-        if meta and any(lo.link_scope(self.conn, key) for key in (meta.get("links") or {})):
-            raise TransportRefused("attachment_has_out_of_scope_links")
+        if meta:
+            for key, record in (meta.get("links") or {}).items():
+                if not lo.link_scope(self.conn, key):
+                    continue
+                parent, _, child = key.partition(">")
+                has_parent, has_child = lo.link_endpoints(self.conn, parent, child)
+                # A confirmed removal of a purged parent isn't an edge to excluded work. Keep the identical
+                # tombstone already in this issue, but never synthesize one or send a live orphan edge.
+                if (not has_parent and has_child and child == meta.get("task_id")
+                        and record == {"kind": "link", "key": key, "deleted": True}
+                        and record["deleted"] is True and self._sent("link", key=key)):
+                    continue
+                raise TransportRefused("attachment_has_out_of_scope_links")
         return meta
 
     def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
@@ -811,6 +822,10 @@ class LinearTransport:
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
+                meta = self._writable_meta(issue)
+                if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
+                        and issue.get("priority") == fields["priority"]):
+                    raise TransportRefused("unconfirmed_create_differs")
         elif meta is None:
             if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                     and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline

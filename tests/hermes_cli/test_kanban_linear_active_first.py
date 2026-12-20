@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+from time import perf_counter
 
 import pytest
 
@@ -354,7 +355,8 @@ def test_one_active_card_and_113_incidental_history_cards_send_exactly_one_card(
     assert step["exit"] == 0, step
     lines = step["stdout"].splitlines()
     assert "cards: included=1 excluded=113 (done=113)" in lines, step
-    assert "links: withheld=113 (after-merge=10, blocks=73, derived-from=30)" in lines, step
+    assert "links: withheld=70 (after-merge=10, blocks=30, derived-from=30)" in lines, step
+    assert "links: excluded-only=43 (blocks=43)" in lines, step
     with contextlib.closing(kb.connect()) as conn:
         rid = lt.linear_id(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                                         (a,)).fetchone()[0])
@@ -373,6 +375,69 @@ def test_one_active_card_and_113_incidental_history_cards_send_exactly_one_card(
         assert lo.card_state(conn, a) == lo.CONFIRMED
 
 
+def test_default_sized_disposition_uses_one_closure(tmp_path, monkeypatch):
+    from hermes_cli import kanban_linear_rebuild as rebuild
+    from hermes_cli import kanban_mirror_egress as eg
+
+    monkeypatch.setattr(eg, "MAX_CARDS", 334)  # measure the graph, not the separate enrollment cap
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn, kb.write_txn(conn):
+        conn.executemany("INSERT INTO tasks (id, title, status, created_at) VALUES (?, 'synthetic', ?, 0)",
+                         ((f"t_{i:08x}", "ready" if i < 267 else "done") for i in range(41_263)))
+        def card(i):
+            return f"t_{i:08x}"
+
+        conn.executemany("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)", [
+            *((card(i), card(0), "after-merge") for i in range(267, 334)),
+            *((card(i), card(1), "derived-from") for i in range(334, 447)),
+            (card(1), card(447), "blocks"),
+            (card(334), card(335), "blocks"),
+            (card(335), card(336), "derived-from"),
+        ])
+    with contextlib.closing(kb.connect()) as conn:
+        lo.enroll(conn, NS)
+        queries = []
+
+        def trace(sql):
+            if "WITH RECURSIVE" in sql.upper():
+                queries.append(sql)
+                if len(queries) > 1:
+                    conn.interrupt()  # fail promptly on the old per-card traversal
+
+        conn.set_trace_callback(trace)
+        started = perf_counter()
+        try:
+            result = lo.disposition(conn)
+        finally:
+            conn.set_trace_callback(None)
+        print(f"41,263-card disposition: {perf_counter() - started:.4f}s, {len(queries)} recursive query")
+        assert len(queries) == 1
+        assert result == (334, {"done": 40_929}, {"blocks": 1, "derived-from": 113},
+                          {"blocks": 1, "derived-from": 1})
+
+        queries.clear()
+        conn.set_trace_callback(trace)
+        started = perf_counter()
+        try:
+            pending = rebuild.unconfirmed(conn)
+        finally:
+            conn.set_trace_callback(None)
+        print(f"41,263-card pending selection: {perf_counter() - started:.4f}s, {len(queries)} recursive query")
+        assert len(queries) == 1
+        assert set(pending) == ({f"card:{card(i)}" for i in range(334)}
+                                | {f"link:{card(i)}>{card(0)}" for i in range(267, 334)})
+
+        # Neither the aggregate nor point decisions may retain a snapshot across local edits or rollback.
+        conn.execute("BEGIN")
+        try:
+            conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card(334),))
+            assert lo.included(conn, card(334)) and lo.sendable(conn, card(334))
+            assert lo.disposition(conn)[0] == 335
+        finally:
+            conn.rollback()
+        assert not lo.included(conn, card(334)) and not lo.sendable(conn, card(334))
+        assert lo.disposition(conn) == result
+
+
 def test_the_enrol_size_cap_counts_only_the_active_first_closure(tmp_path, monkeypatch, all_assignees_spawnable):
     _a, _hist = _history_board(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:
@@ -381,6 +446,62 @@ def test_the_enrol_size_cap_counts_only_the_active_first_closure(tmp_path, monke
         assert lo._size_refusal(conn) is None                      # 1 card, not 114
         monkeypatch.setattr(eg, "MAX_CARDS", 0)
         assert "1 active card(s)" in lo._size_refusal(conn)
+
+
+def test_unenrol_requires_acknowledgement_of_withheld_sent_removal(tmp_path, monkeypatch,
+                                                                  all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
+        child = kb.create_task(conn, title="alpha card", body="")
+        parent = kb.create_task(conn, title="bravo card", body="")
+        kb.link_tasks(conn, parent, child, kind="derived-from")
+    key = f"{parent}>{child}"
+    assert _sync()["exit"] == 0 and key in _sent_links(fake)
+    with contextlib.closing(kb.connect()) as conn:
+        _done(conn, parent)
+    assert _sync()["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.unlink_tasks(conn, parent, child)
+    n = len(fake.requests)
+    assert _sync()["exit"] == 0 and not set(_ops(fake, n)) & set(MUTATING)
+    step = cli("linear-unenrol")
+    assert step["exit"] != 0 and f"link:{key}" in step["stderr"], step
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (parent,))
+    assert _sync()["exit"] == 0 and _sent_links(fake)[key]["deleted"] is True
+    assert cli("linear-unenrol")["exit"] == 0
+
+
+def test_purged_parent_tombstone_preserved_without_holding_survivor(tmp_path, monkeypatch,
+                                                                 all_assignees_spawnable):
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_board(tmp_path, monkeypatch)) as conn:
+        child = kb.create_task(conn, title="alpha card", body="")
+        parent = kb.create_task(conn, title="bravo card", body="")
+        kb.link_tasks(conn, parent, child, kind="derived-from")
+    assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.unlink_tasks(conn, parent, child)
+    assert cli("archive", parent)["exit"] == 0
+    assert _sync()["exit"] == 0
+    before = _sent_links(fake)
+    assert before[f"{parent}>{child}"]["deleted"] is True
+    assert cli("linear-unenrol")["exit"] == 0
+    assert cli("archive", "--rm", parent)["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, child, title="charlie card")
+        kb.add_comment(conn, child, "lane-a", "charlie delta")
+    n = len(fake.requests)
+    step = _sync()
+    assert step["exit"] == 0, step
+    assert _sent_links(fake) == before
+    assert any(v["input"].get("title") == "charlie card" for op, v in fake.requests[n:] if op == "IssueUpdate")
+    assert [c["body"] for c in fake.comments.values()] == ["charlie delta"]
+    assert all(parent not in json.dumps(v) for op, v in fake.requests[n:] if op != "AttachmentCreate")
 
 
 @pytest.mark.parametrize("removed", [False, True])
