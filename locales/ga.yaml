@@ -906,6 +906,7 @@ gateway:
     timeout_stuck_tool: "Is cosúil go bhfuil an gníomhaire i sáinn ar an uirlis `{tool}` ({seconds}s ón ngníomhaíocht is déanaí, {progress})."
     timeout_last_activity: "Gníomhaíocht is déanaí: {activity} ({seconds}s ó shin, {progress}). Seans go raibh an gníomhaire ag fanacht le freagra API."
     timeout_hint: "Chun an teorainn a ardú, socraigh agent.gateway_timeout i config.yaml (luach i soicindí, 0 = gan teorainn) agus atosaigh an gateway.\nBain triail eile as, nó úsáid /reset chun tosú as an nua."
+    watchdog_stopped: "⏱️ Stopadh an seal seo tar éis {minutes} nóim gan dul chun cinn. Seol do theachtaireacht arís."
     working_heartbeat: "⏳ Ag obair — {minutes} nóim{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"

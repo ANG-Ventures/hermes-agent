@@ -1825,6 +1825,10 @@ class GatewayTurnMixin:
         _interrupted = bool(agent_result.get("interrupted"))
         if _interrupted and is_interrupt_placeholder(response):
             response = ""
+        # The inactivity watchdog cut the turn and nothing will resume it: one plain line, not silence.
+        # A drain still blanks it below (the next boot owns that turn's reply).
+        if _interrupted and not response.strip() and agent_result.get("watchdog_timeout_minutes"):
+            response = t("gateway.progress.watchdog_stopped", minutes=agent_result["watchdog_timeout_minutes"])
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
         # opened the chain: an internal follow-up, or a message not addressed to the bot, may go
         # silent; any other human one must not.
@@ -4294,7 +4298,12 @@ class GatewayTurnMixin:
             if done:
                 # Prefer the real result even if the watchdog fired in the same window (the run already
                 # persisted its reply).
-                return worker.executor_task.result()
+                result = worker.executor_task.result()
+                if worker.timeout_fired.is_set() and isinstance(result, dict) and result.get("interrupted"):
+                    # The watchdog's interrupt freed the agent: its reply is the loop's placeholder, which
+                    # shaping blanks, so the person is told instead (_hmwa_shape_agent_response).
+                    result["watchdog_timeout_minutes"] = int((worker.agent_timeout or 0) // 60) or 1
+                return result
             if worker.agent_timeout is not None:
                 if worker.timeout_fired.is_set():
                     break

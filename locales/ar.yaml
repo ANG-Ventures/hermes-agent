@@ -906,6 +906,7 @@ gateway:
     timeout_stuck_tool: "يبدو أن الوكيل متعطّل عند الأداة `{tool}` ({seconds} ثانية منذ آخر نشاط، {progress})."
     timeout_last_activity: "آخر نشاط: {activity} (قبل {seconds} ثانية، {progress}). ربما كان الوكيل ينتظر استجابة من الـ API."
     timeout_hint: "لزيادة الحد، اضبط agent.gateway_timeout في config.yaml (القيمة بالثواني، 0 = بلا حد) ثم أعد تشغيل البوّابة.\nحاول مرة أخرى، أو استخدم /reset للبدء من جديد."
+    watchdog_stopped: "⏱️ تم إيقاف هذه الجولة بعد {minutes} دقيقة دون تقدم. أرسل رسالتك مرة أخرى."
     working_heartbeat: "⏳ يعمل — {minutes} دقيقة{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"

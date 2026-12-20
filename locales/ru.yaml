@@ -906,6 +906,7 @@ gateway:
     timeout_stuck_tool: "Похоже, агент завис на инструменте `{tool}` ({seconds} с с момента последней активности, {progress})."
     timeout_last_activity: "Последняя активность: {activity} ({seconds} с назад, {progress}). Возможно, агент ждал ответа API."
     timeout_hint: "Чтобы увеличить лимит, задайте agent.gateway_timeout в config.yaml (значение в секундах, 0 = без лимита) и перезапустите шлюз.\nПопробуйте ещё раз или используйте /reset, чтобы начать заново."
+    watchdog_stopped: "⏱️ Этот ход остановлен после {minutes} мин без прогресса. Отправьте сообщение ещё раз."
     working_heartbeat: "⏳ Работаю — {minutes} мин{detail}"
     thinking_prefix: "💬 {text}"
     tool_head: "{emoji} {tool}"
