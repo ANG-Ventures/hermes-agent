@@ -170,23 +170,20 @@ async def test_withdrawal_cancelled_mid_delete_publishes_nothing():
 
 
 @pytest.mark.asyncio
-async def test_withdrawal_seals_relay_slack_draft_stream():
-    """Prism (7ba620b2eecb comment): a successful relay Slack draft frame arms an open stream with
-    no preview id; withdrawal must close it through the draft-abandon path."""
+async def test_withdrawal_does_not_touch_relay_draft_streams():
+    """Named limit (withdraw() docstring): withdrawal never calls the relay draft-abandon path. For a
+    turn with no message or reply id that path falls back to the only open draft in the chat, which
+    can belong to another thread (Prism 2fd3bc247bcb), and its seal can outlast the stream wait
+    (Prism e24eb2e8eddf)."""
     from tests.gateway.test_stream_abandon_on_turn_death import _consumer
 
     consumer, adapter, transport = _consumer()
-    task = asyncio.create_task(consumer.run())
-    try:
-        consumer.on_delta("partial answer on screen")
-        for _ in range(100):
-            if adapter._open_draft_by_chat:
-                break
-            await asyncio.sleep(0.02)
-        assert adapter._open_draft_by_chat, "one successful draft frame should arm the stream"
-        consumer.withdraw()
-        await asyncio.wait_for(task, 5)
-    finally:
-        task.cancel()
-    assert not adapter._open_draft_by_chat, "withdrawal left the draft stream open"
+    other = {"draft_id": "draft-of-thread-A"}
+    adapter._open_draft_by_chat[consumer.chat_id] = other  # another thread's open draft
+    abandon = AsyncMock()
+    adapter.abandon_open_draft = abandon
+    consumer.withdraw()  # this turn never sent a frame
+    await asyncio.wait_for(consumer.run(), 5)
+    abandon.assert_not_awaited()
+    assert adapter._open_draft_by_chat.get(consumer.chat_id) is other
     assert not consumer.final_response_sent

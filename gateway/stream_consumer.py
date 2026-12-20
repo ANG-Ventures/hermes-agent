@@ -592,7 +592,12 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
     def withdraw(self) -> None:
         """End the stream publishing nothing: no buffered text, no placeholder, and any preview
         already on screen is retracted (an open native bubble is closed empty). For a turn the
-        shutdown drain interrupted: the next boot resumes it and owns its reply."""
+        shutdown drain interrupted: the next boot resumes it and owns its reply.
+
+        Named limit: a relay draft stream (no preview id) is left as it stands. Sealing it here
+        (#1147) could seal another thread's draft for an anchorless turn and hold the turn join
+        ~65 s on an unacknowledged seal, inside a shutdown; the process is exiting and the
+        resumed turn opens its own stream."""
         self._withdraw_requested = True
         self.finish()
 
@@ -618,8 +623,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 # segment boundary queued ahead of withdraw()'s _DONE (Prism 7ba620b2eecb).
                 if self._withdraw_requested:
                     self._internal_held = []
-                    # A relay draft stream has no preview id to delete: seal it in place.
-                    await self._abandon_native_stream()
                     await self._suppress_silence_marker()
                     logger.info("Withdrew streamed reply of a drain-interrupted turn (chat=%s)", self.chat_id)
                     return
@@ -1078,7 +1081,6 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         search…", not the answer.  A withdrawn turn publishes nothing, even when the cancel
         lands mid-withdrawal (a slow preview delete outlasting the gateway's stream wait)."""
         if self._withdraw_requested:
-            await self._abandon_native_stream()
             return
         best_effort_ok = False
         if self._accumulated and self._message_id:
