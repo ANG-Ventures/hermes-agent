@@ -18,39 +18,34 @@ from tools import interrupt as ti
 
 
 def _on_reused_id(target, make_fn, *, batches=50, width=16):
-    """Start ``width`` threads together, ``batches`` times, until one gets thread id ``target`` (the
-    child's freed id, handed to a later thread). That thread waits while ``make_fn()`` builds the call
-    (so building it cannot take the id), then runs it. Returns ``(found, call result)``."""
+    """Start ``width`` threads behind a gate, ``batches`` times, until one gets thread id ``target`` (the
+    child's freed id, handed to a later thread). The id is read while every thread still waits at the gate,
+    so the call is built (and cannot take the id) before the gate opens. Returns ``(found, call result)``."""
     deadline = time.monotonic() + 10   # the child's pool worker exits after the executor's shutdown
     while any(t.ident == target for t in threading.enumerate()) and time.monotonic() < deadline:
         time.sleep(0.05)
     gc.collect()
     time.sleep(0.5)                    # the exited thread's stack returns to the cache after it unwinds
     box: dict = {}
-    ready, go = threading.Event(), threading.Event()
     for _ in range(batches):
         gate = threading.Event()
 
         def body():
             gate.wait()
-            if threading.get_ident() == target and not ready.is_set():
-                ready.set()
-                go.wait(30)
+            if threading.get_ident() == target:
                 box["r"] = box["fn"]()
 
         ts = [threading.Thread(target=body) for _ in range(width)]
         for t in ts:
-            t.start()
-        gate.set()
-        time.sleep(0.05)
-        if ready.is_set():
+            t.start()                  # start() returns once the thread runs, so ident is set
+        found = any(t.ident == target for t in ts)
+        if found:
             box["fn"] = make_fn()
-            go.set()
-            for t in ts:
-                t.join()
-            return True, box.get("r")
+        gate.set()
         for t in ts:
             t.join()
+        if found:
+            return True, box.get("r")
     return False, None
 
 
@@ -89,3 +84,84 @@ def test_stop_of_a_finished_child_is_deferred_to_its_next_turn():
     child.hard_interrupt()
     assert child._interrupt_requested and child._interrupt_thread_signal_pending
     assert threading.get_ident() not in ti._interrupted_threads   # not the caller's thread either
+
+
+def _forget(*tids):
+    for tid in tids:
+        ti.set_interrupt(False, tid)
+
+
+def test_stop_racing_the_release_does_not_mark_the_callers_thread():
+    """Send-back 1: the id reads bound at the check and unbound at the delivery (the child's turn ended in
+    between). A second read of None aimed ``set_interrupt(True, None)`` at the stop caller's own thread."""
+    from agent.interrupt_control import InterruptControlMixin
+
+    dead = 0x7FFF0001                  # never a live thread id here
+
+    class Racing(InterruptControlMixin):
+        _active_children_lock = threading.Lock()
+        _active_children: list = []
+        quiet_mode = True
+        _reads = 0
+
+        @property
+        def _execution_thread_id(self):
+            self._reads += 1
+            return dead if self._reads == 1 else None
+
+    agent, caller = Racing(), {}
+
+    def stop():
+        caller["tid"] = threading.get_ident()
+        agent.hard_interrupt()
+        caller["marked"] = ti.is_thread_interrupted(caller["tid"])
+
+    t = threading.Thread(target=stop)
+    t.start()
+    t.join()
+    _forget(caller["tid"], dead)
+    assert not caller["marked"], "the stop marked its caller's thread"
+
+
+def test_stop_that_read_the_id_cannot_write_it_back_after_the_release(monkeypatch):
+    """Send-back 1, other half: the stop read the bound id, the child's turn released the thread and cleared
+    its bit, then the stop wrote the bit back on the finished thread's id. The release now waits for it."""
+    import agent.interrupt_control as icm
+    from tools.delegate_tool import _release_child_thread
+
+    _, _, child = _run(_bridge_refuses("fork_seed_refused"))
+    child.clear_interrupt()
+    released, go, hold = threading.Event(), threading.Event(), threading.Event()
+    box: dict = {}
+
+    def child_thread():                # stands in for the child's turn thread; kept alive so its id is not reused
+        box["tid"] = threading.get_ident()
+        go.wait(10)
+        _release_child_thread(child)
+        released.set()
+        hold.wait(10)
+
+    ct = threading.Thread(target=child_thread)
+    ct.start()
+    while "tid" not in box:
+        time.sleep(0.01)
+    child._execution_thread_id = box["tid"]
+
+    real = icm._set_interrupt
+
+    def racing_set(active, tid=None, **kw):
+        if active and tid == box["tid"]:
+            go.set()                   # the turn ends now, after the stop read the id
+            released.wait(0.5)         # on the old head the release finishes here, before the write
+        return real(active, tid, **kw)
+
+    monkeypatch.setattr(icm, "_set_interrupt", racing_set)
+    child.hard_interrupt()
+    released.wait(10)
+    left = ti.is_thread_interrupted(box["tid"])
+    hold.set()
+    ct.join()
+    _forget(box["tid"])
+    assert released.is_set()
+    assert child._execution_thread_id is None
+    assert not left, "the stop wrote its bit back on the released thread's id"
