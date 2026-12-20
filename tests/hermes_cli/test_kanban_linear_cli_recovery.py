@@ -134,6 +134,93 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
+def test_deferred_cli_unlink_after_two_comments(tmp_path, monkeypatch, kind):
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + '        send: deferred\n'
+                   '        real_text: {approved_ref: "12345678901234567"}\n')
+    config = cfg.read_bytes()
+
+    def create(*args):
+        step = cli("create", *args)
+        assert step["exit"] == 0, step
+        return step["stdout"].split()[1]
+
+    p = create("alpha card")
+    c = create("bravo card", "--parent", p, "--parent-kind", kind)
+    assert cli("linear-sync")["exit"] == 0
+    for _ in range(2):
+        assert cli("comment", c, "synthetic identical note")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("unlink", p, c)["exit"] == 0
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0, step
+
+    fresh = tmp_path / "cold"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(config)
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    got = json.loads(cli("show", c, "--json")["stdout"])
+    assert got == json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": c}))
+    assert [comment["body"] for comment in got["comments"]] == ["synthetic identical note"] * 2
+    assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+    assert not got["parents"] and not got["parent_links"] and not kb.kanban_db_path().exists()
+
+
+def test_cli_upgrades_enrolled_link_capture_without_retyping_legacy_removal(tmp_path, monkeypatch):
+    from hermes_cli import kanban_db_capture as cap
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + "        send: deferred\n")
+        p = kb.create_task(conn, title="alpha card")
+        legacy = kb.create_task(conn, title="bravo card")
+        upgraded = kb.create_task(conn, title="charlie card")
+        kb.link_tasks(conn, p, legacy, kind="derived-from")
+        kb.link_tasks(conn, p, upgraded, kind="after-merge")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        for name, sql in cap._LEGACY_TRIGGERS.items():
+            conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute(sql)
+        conn.execute("ALTER TABLE kanban_capture_dirty DROP COLUMN removed_kind")
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.unlink_tasks(conn, p, legacy)
+        before = cap.enrollment(conn)
+    # The first upgraded CLI verb installs capture before performing its local write, without sync.
+    n = len(fake.requests)
+    assert cli("unlink", p, upgraded)["exit"] == 0
+    assert len(fake.requests) == n
+    with contextlib.closing(kb.connect()) as conn:
+        assert cap.enrollment(conn).enrollment_id == before.enrollment_id
+        assert cap.pending_removed_kind(conn, f"{p}>{upgraded}") == "after-merge"
+        assert cap.pending_removed_kind(conn, f"{p}>{legacy}") is None
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert cap.enrollment(conn).enrollment_id != before.enrollment_id
+        assert cap.pending_removed_kind(conn, f"{p}>{upgraded}") is None
+    fresh = tmp_path / "cold"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    for card, kind in ((legacy, None), (upgraded, "after-merge")):
+        got = json.loads(cli("show", card, "--json")["stdout"])
+        assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+        assert not got["parent_links"]
+
+
+@pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
 @pytest.mark.parametrize("batched", [False, True])
 def test_typed_removal_survives_lost_reply_purge_and_two_cold_starts(tmp_path, monkeypatch, kind, batched):
     from hermes_cli import kanban_linear_out as lo
@@ -229,7 +316,7 @@ def test_typed_removal_survives_lost_reply_purge_and_two_cold_starts(tmp_path, m
 
 
 @pytest.mark.parametrize("coalesced", [True, False])
-def test_readded_link_replaces_tombstone_and_unproved_removal_is_unknown(tmp_path, monkeypatch, coalesced):
+def test_readded_link_replaces_tombstone_after_exact_removal(tmp_path, monkeypatch, coalesced):
     fake = RecoveryLinear()
     _inject(monkeypatch, fake)
     with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
@@ -261,8 +348,14 @@ def test_readded_link_replaces_tombstone_and_unproved_removal_is_unknown(tmp_pat
         return next(a["metadata"]["links"][key] for issue in fake.issues.values()
                     for a in issue["attachments"].values() if a["metadata"]["task_id"] == c)
 
-    assert record().get("removed_kind") == (None if coalesced else "after-merge")
+    assert record().get("removed_kind") == ("derived-from" if coalesced else "after-merge")
     assert record()["deleted"] is True
+    # The confirmed older tombstone is not a conflict with a newer removal of the same pair.
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind="blocks")
+        assert kb.unlink_tasks(source, p, c)
+    assert cli("linear-sync")["exit"] == 0
+    assert record() == {"kind": "link", "key": key, "deleted": True, "removed_kind": "blocks"}
     with contextlib.closing(kb.connect()) as source:
         kb.link_tasks(source, p, c, kind="blocks")
     assert cli("linear-sync")["exit"] == 0

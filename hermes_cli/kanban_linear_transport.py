@@ -819,7 +819,7 @@ class LinearTransport:
                 if record.get("deleted") is True:
                     continue   # never rewrite an existing tombstone on an unrelated update
                 prior = lo.pending_removed_kind(self.conn, key)
-                if prior is not None and kind != prior:
+                if prior is not None and kind != prior and not lo.matches_confirmed_link(self.conn, key, record):
                     raise TransportRefused("link_removal_kind_conflict")
                 removal = lo._payload("link", key, None)
                 if prior is not None:
@@ -1083,8 +1083,11 @@ class LinearTransport:
             if previous is not None:
                 kind = self._link_kind(rev.key, previous)
                 prior = lo.removed_kind(rev.key, rev.payload)
-                if (previous.get("deleted") is True and kind is not None and previous != rev.payload
-                        or prior is not None and kind is not None and kind != prior):
+                # A new local removal may supersede a confirmed older edge or tombstone,
+                # e.g. a re-add/change and unlink collapsed into one captured generation.
+                if (kind is not None and previous != rev.payload
+                        and (previous.get("deleted") is True or (prior is not None and kind != prior))
+                        and not lo.matches_confirmed_link(self.conn, rev.key, previous)):
                     raise TransportRefused("link_removal_kind_conflict")
             elif rev.payload.get("removed_kind") is not None:
                 raise TransportRefused("link_removal_evidence_missing")
