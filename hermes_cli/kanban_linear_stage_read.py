@@ -141,16 +141,30 @@ def _read(conn: sqlite3.Connection) -> Tuple[list, list, list, Any]:
             _rows(conn, "linear_stage_edges", _EDGE_COLS), details)
 
 
-def _verify_details(rows, task_ids):
+def _verify_details(rows, task_ids, active_pairs):
     out, seen_local, seen_remote = {}, set(), set()
     try:
         for tid, raw in rows:
             d = json.loads(raw)
-            count, comments, removed = d["unbound_comments"], d["comments"], d["removed_parents"]
-            if (set(d) != {"comments", "unbound_comments", "removed_parents"}
-                    or type(count) is not int or count < 0 or not isinstance(comments, list)
-                    or not isinstance(removed, list) or removed != sorted(set(removed))
-                    or not set(removed) <= task_ids - {tid}):
+            count, comments = d["unbound_comments"], d["comments"]
+            fields = set(d) - {"comments", "unbound_comments"}
+            if fields == {"removed_parents"}:  # cache written by the pair-only reader
+                removed = [{"id": p, "kind": None} for p in d.pop("removed_parents")]
+                d["removed_links"] = removed
+            elif fields == {"removed_links"}:
+                removed = d["removed_links"]
+            else:
+                raise ValueError
+            if type(count) is not int or count < 0 or not isinstance(comments, list) or not isinstance(removed, list):
+                raise ValueError
+            ids = []
+            for link in removed:
+                parent, kind = link["id"], link["kind"]
+                if (set(link) != {"id", "kind"} or not _TASK_ID_RE.fullmatch(parent) or parent == tid
+                        or (parent, tid) in active_pairs or (kind is not None and kind not in VALID_LINK_KINDS)):
+                    raise ValueError
+                ids.append(parent)
+            if ids != sorted(set(ids)):
                 raise ValueError
             for c in comments:
                 cid, remote = c["id"], c["remote_id"]
@@ -248,12 +262,13 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
     _verify(enrollment, batch, cards, edges)
     if recovery and rows is None:
         raise StageInvalidError("linear stage read: recovery details missing")
-    details = _verify_details(rows, {c[0] for c in cards}) if rows is not None else None
+    active = [(p, c, k) for p, c, k, _rev, present in edges if present == 1]
+    details = _verify_details(rows, {c[0] for c in cards}, {(p, c) for p, c, _ in active}) if rows is not None else None
     card = next((c for c in cards if c[0] == task_id), None)
     if card is None:
         raise StageTaskNotFound(f"linear stage read: task {task_id!r} is not in this stage")
     _, issue_id, origin, title, description, status, _assignee, _execution = card
-    active = [(p, c, k) for p, c, k, _rev, present in edges if present == 1]
+    removed = details[task_id]["removed_links"] if details is not None else []
     parent_links = sorted((p, k) for p, c, k in active if c == task_id)
     child_links = sorted((c, k) for p, c, k in active if p == task_id)
     return {
@@ -271,6 +286,8 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
             "completeness": "unknown", "comment_text": "Linear stored form; exact source bytes unavailable",
             "card_body": "source projection; origin header and original nullness unavailable",
             "unbound_comments": details[task_id]["unbound_comments"],
-            "removed_parents": details[task_id]["removed_parents"], "removed_link_kind": "unavailable",
+            "removed_parents": [link["id"] for link in removed], "removed_links": removed,
+            "removed_link_kind": ("unavailable" if all(link["kind"] is None for link in removed) else
+                                  "partial" if any(link["kind"] is None for link in removed) else "exact"),
         }} if details is not None else {}),
     }

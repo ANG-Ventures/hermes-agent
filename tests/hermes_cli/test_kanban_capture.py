@@ -20,6 +20,7 @@ trigger, generation from the future) refuse. All boards are synthetic and local;
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
 import sqlite3
@@ -129,6 +130,33 @@ def _kill_child(path: Path, body: str, enrollment: cap.Enrollment) -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="kills child processes with SIGKILL at commit cuts")
+def test_link_tombstone_evidence_rolls_back_and_cas_never_clears_a_newer_kind(tmp_path):
+    path = tmp_path / "board.db"
+    with contextlib.closing(kb.connect(path)) as conn:
+        p = kb.create_task(conn, title="parent")
+        c = kb.create_task(conn, title="child")
+        kb.link_tasks(conn, p, c, kind="after-merge")
+        enr = cap.enroll(conn, NS)
+        key = f"{p}>{c}"
+        with contextlib.closing(_raw(path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (p, c))
+            assert cap.pending_removed_kind(writer, key) == "after-merge"
+            writer.execute("ROLLBACK")
+        assert cap.enrollment(conn) == enr
+        assert cap.pending_removed_kind(conn, key) is None
+        assert kb.unlink_tasks(conn, p, c)
+        _, items = cap.read_batch(conn, namespace=NS, enrollment_id=enr.enrollment_id)
+        old = next(i for i in items if i.key == key)
+        assert old.state is None and cap.pending_removed_kind(conn, key, old.generation) == "after-merge"
+        kb.link_tasks(conn, p, c, kind="derived-from")
+        assert cap.pending_removed_kind(conn, key) is None
+        assert kb.unlink_tasks(conn, p, c)
+        assert cap.ack(conn, [old], namespace=NS, enrollment_id=enr.enrollment_id) == 0
+        assert cap.pending_removed_kind(conn, key, old.generation) is None
+        assert cap.pending_removed_kind(conn, key) == "derived-from"
+
+
 def test_capture_writer_commit_and_ack_matrix(tmp_path, monkeypatch, all_assignees_spawnable):
     enrolled_path, plain_path, fresh_path = tmp_path / "enrolled.db", tmp_path / "plain.db", tmp_path / "fresh.db"
     with kb.connect_closing(fresh_path):

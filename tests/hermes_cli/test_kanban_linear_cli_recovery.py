@@ -6,6 +6,7 @@ import contextlib
 import os
 import json
 import uuid
+from copy import deepcopy
 
 import pytest
 
@@ -112,7 +113,8 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert "completeness=unknown" in step["stdout"]
     assert not kb.kanban_db_path().exists()
     assert got["recovery"]["removed_parents"] == [removed]
-    assert got["recovery"]["removed_link_kind"] == "unavailable"
+    assert got["recovery"]["removed_links"] == [{"id": removed, "kind": "blocks"}]
+    assert got["recovery"]["removed_link_kind"] == "exact"
     assert {c["remote_id"] for c in got["comments"]} == set(fake.comments)
     again = cli("linear-sync", "--rebuild")
     assert again == step
@@ -129,6 +131,235 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert kc.kanban_command(parser.parse_args(["show", card, "--json"])) == 0
     assert json.loads(kanban_tools._handle_show({"task_id": card})) == got
     assert json.loads(kanban_tools._handle_show({"board": "named", "task_id": card})) == got
+
+
+@pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
+def test_deferred_cli_unlink_after_two_comments(tmp_path, monkeypatch, kind):
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    _cli_board(tmp_path, monkeypatch).close()
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + '        send: deferred\n'
+                   '        real_text: {approved_ref: "12345678901234567"}\n')
+    config = cfg.read_bytes()
+
+    def create(*args):
+        step = cli("create", *args)
+        assert step["exit"] == 0, step
+        return step["stdout"].split()[1]
+
+    p = create("alpha card")
+    c = create("bravo card", "--parent", p, "--parent-kind", kind)
+    assert cli("linear-sync")["exit"] == 0
+    for _ in range(2):
+        assert cli("comment", c, "synthetic identical note")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("unlink", p, c)["exit"] == 0
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0, step
+
+    fresh = tmp_path / "cold"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(config)
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    got = json.loads(cli("show", c, "--json")["stdout"])
+    assert got == json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": c}))
+    assert [comment["body"] for comment in got["comments"]] == ["synthetic identical note"] * 2
+    assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+    assert not got["parents"] and not got["parent_links"] and not kb.kanban_db_path().exists()
+
+
+def test_cli_upgrades_enrolled_link_capture_without_retyping_legacy_removal(tmp_path, monkeypatch):
+    from hermes_cli import kanban_db_capture as cap
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + "        send: deferred\n")
+        p = kb.create_task(conn, title="alpha card")
+        legacy = kb.create_task(conn, title="bravo card")
+        upgraded = kb.create_task(conn, title="charlie card")
+        kb.link_tasks(conn, p, legacy, kind="derived-from")
+        kb.link_tasks(conn, p, upgraded, kind="after-merge")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        for name, sql in cap._LEGACY_TRIGGERS.items():
+            conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute(sql)
+        conn.execute("ALTER TABLE kanban_capture_dirty DROP COLUMN removed_kind")
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.unlink_tasks(conn, p, legacy)
+        before = cap.enrollment(conn)
+    # The first upgraded CLI verb installs capture before performing its local write, without sync.
+    n = len(fake.requests)
+    assert cli("unlink", p, upgraded)["exit"] == 0
+    assert len(fake.requests) == n
+    with contextlib.closing(kb.connect()) as conn:
+        assert cap.enrollment(conn).enrollment_id == before.enrollment_id
+        assert cap.pending_removed_kind(conn, f"{p}>{upgraded}") == "after-merge"
+        assert cap.pending_removed_kind(conn, f"{p}>{legacy}") is None
+    assert cli("linear-sync")["exit"] == 0
+    assert cli("linear-unenrol")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert cap.enrollment(conn).enrollment_id != before.enrollment_id
+        assert cap.pending_removed_kind(conn, f"{p}>{upgraded}") is None
+    fresh = tmp_path / "cold"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    for card, kind in ((legacy, None), (upgraded, "after-merge")):
+        got = json.loads(cli("show", card, "--json")["stdout"])
+        assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+        assert not got["parent_links"]
+
+
+@pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_typed_removal_survives_lost_reply_purge_and_two_cold_starts(tmp_path, monkeypatch, kind, batched):
+    from hermes_cli import kanban_linear_out as lo
+    from tests.hermes_cli.test_kanban_linear_transport import _transport, _rid
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        config = cfg.read_bytes()
+        p = kb.create_task(source, title="parent card")
+        c = kb.create_task(source, title="child card")
+        kb.link_tasks(source, p, c, kind="blocks" if kind != "blocks" else "derived-from")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind=kind)
+    assert cli("linear-sync")["exit"] == 0
+    key = f"{p}>{c}"
+    with contextlib.closing(kb.connect()) as source:
+        pid, cid = (_rid(source, "card", t) for t in (p, c))
+        assert kb.unlink_tasks(source, p, c)
+        fake.lose.add("AttachmentCreate")
+        post = fake.post
+        failed_read = False
+
+        def lose_readback(*args):
+            nonlocal failed_read
+            op = json.loads(args[1])["operationName"]
+            if not fake.lose and not failed_read and op == ("ReadBatch" if batched else "Issue"):
+                failed_read = True
+                raise TimeoutError("synthetic first readback unavailable")
+            return post(*args)
+
+        with monkeypatch.context() as m:
+            m.setattr(fake, "post", lose_readback)
+            if batched:
+                step = cli("linear-sync")
+                assert step["exit"] == 3 and "read_failed" in step["stdout"], step
+                assert "WriteBatch" in fake.http
+            else:
+                tr = _transport(source, fake, real_text=True)
+                assert lo.flush(source, c, tr).reason == "read_failed"
+        assert failed_read and not fake.lose
+    # A fresh single-send transport confirms the link itself without an attachment mutation.
+    # Flush the separate status revision afterwards (unlink can re-promote the child).
+    n = len(fake.requests)
+    if batched:
+        assert cli("linear-sync")["exit"] == 0
+    else:
+        with contextlib.closing(kb.connect()) as source:
+            tr = _transport(source, fake, real_text=True)
+            assert lo.flush(source, p, tr).status == lo.CONFIRMED
+    assert not [v for op, v in fake.requests[n:] if op == "AttachmentCreate"]
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
+        kb.edit_task(source, c, title="updated child")
+    assert cli("linear-sync")["exit"] == 0
+    remote = next(iter(fake.issues[cid]["attachments"].values()))
+    assert remote["metadata"]["links"][key] == {"kind": "link", "key": key, "deleted": True, "removed_kind": kind}
+    del fake.issues[pid]
+    views = []
+    for i in range(2):
+        fresh = tmp_path / f"cold-{i}"
+        fresh.mkdir()
+        (fresh / "config.yaml").write_bytes(config)
+        monkeypatch.setenv("HERMES_HOME", str(fresh))
+        n = len(fake.http)
+        assert cli("linear-sync", "--rebuild")["exit"] == 0
+        assert set(fake.http[n:]) == {"RecoveryIssues"}
+        got = json.loads(cli("show", c, "--json")["stdout"])
+        assert got == json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": c}))
+        assert got["recovery"]["removed_links"] == [{"id": p, "kind": kind}]
+        assert not got["parents"] and not got["parent_links"] and not kb.kanban_db_path().exists()
+        views.append(got)
+    assert views[0] == views[1]
+    cache = recovery.location("default")[0]
+    before = cache.read_bytes()
+    saved = deepcopy(remote)
+    for bad in ({"removed_kind": "invalid"}, {"state": {"kind": kind}}):
+        remote["metadata"]["links"][key].update(bad)
+        assert cli("linear-sync", "--rebuild")["exit"] == 3
+        assert cache.read_bytes() == before
+        remote.update(deepcopy(saved))
+    remote["creator"] = {"id": PERSON}
+    assert cli("linear-sync", "--rebuild")["exit"] == 3
+    assert cache.read_bytes() == before
+    remote.update(saved)
+    del remote["metadata"]["links"][key]["removed_kind"]
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    assert json.loads(cli("show", c, "--json")["stdout"])["recovery"]["removed_links"] == [{"id": p, "kind": None}]
+
+
+@pytest.mark.parametrize("coalesced", [True, False])
+def test_readded_link_replaces_tombstone_after_exact_removal(tmp_path, monkeypatch, coalesced):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        p = kb.create_task(source, title="alpha card")
+        c = kb.create_task(source, title="bravo card")
+        kb.link_tasks(source, p, c, kind="after-merge")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as source:
+        if coalesced:
+            kb.link_tasks(source, p, c, kind="derived-from")
+        assert kb.unlink_tasks(source, p, c)
+    key = f"{p}>{c}"
+    remote = next(a for issue in fake.issues.values() for a in issue["attachments"].values()
+                  if a["metadata"]["task_id"] == c)
+    if not coalesced:
+        # The prior local kind is proved, but the app record says something else: no overwrite.
+        remote["metadata"]["links"][key]["state"]["kind"] = "blocks"
+        n = len(fake.requests)
+        step = cli("linear-sync")
+        assert step["exit"] == 3 and "link_removal_kind_conflict" in step["stdout"], step
+        assert not [v for op, v in fake.requests[n:] if op == "AttachmentCreate"
+                    and v["input"]["metadata"].get("links", {}).get(key, {}).get("deleted")]
+        remote = next(a for issue in fake.issues.values() for a in issue["attachments"].values()
+                      if a["metadata"]["task_id"] == c)
+        remote["metadata"]["links"][key]["state"]["kind"] = "after-merge"
+    assert cli("linear-sync")["exit"] == 0
+
+    def record():
+        return next(a["metadata"]["links"][key] for issue in fake.issues.values()
+                    for a in issue["attachments"].values() if a["metadata"]["task_id"] == c)
+
+    assert record().get("removed_kind") == ("derived-from" if coalesced else "after-merge")
+    assert record()["deleted"] is True
+    # The confirmed older tombstone is not a conflict with a newer removal of the same pair.
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind="blocks")
+        assert kb.unlink_tasks(source, p, c)
+    assert cli("linear-sync")["exit"] == 0
+    assert record() == {"kind": "link", "key": key, "deleted": True, "removed_kind": "blocks"}
+    with contextlib.closing(kb.connect()) as source:
+        kb.link_tasks(source, p, c, kind="blocks")
+    assert cli("linear-sync")["exit"] == 0
+    assert record() == {"kind": "link", "key": key, "state": {"parent_id": p, "child_id": c, "kind": "blocks"}}
 
 
 def test_config_only_named_show_never_falls_back_to_default(tmp_path, monkeypatch):

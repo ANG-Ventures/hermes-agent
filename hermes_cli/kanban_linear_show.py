@@ -128,7 +128,8 @@ def format_text(view: Dict[str, Any]) -> str:
         lines += ["", "Recovery completeness: unknown", "  Body: " + rec["card_body"],
                   f"  Comments: {rec['comment_text']} ({rec['unbound_comments']} unbound, not imported)"]
         lines.extend(f"    {c['id']} ({c['remote_id']}): {_quoted(c['body'])}" for c in view["comments"])
-        lines.append("  Removed parent pairs (kind unavailable): " + (", ".join(rec["removed_parents"]) or "(none)"))
+        removed = [{"id": link["id"], "kind": link["kind"] or "kind unavailable"} for link in rec["removed_links"]]
+        lines.append("  Removed parents: " + _links(removed))
     lines += ["", "Unavailable (not held by a stage; not shown, not inferred):",
               "  " + ", ".join(view["unavailable"])]
     return "\n".join(lines)

@@ -18,6 +18,7 @@ from hermes_cli import kanban_linear_identity as identity
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_stage as stage
 from hermes_cli import kanban_linear_transport as lt
+from hermes_cli.kanban_linear_out import removed_kind
 
 
 class RecoveryRefused(ValueError):
@@ -167,26 +168,31 @@ def _inventory(transport, enrollment):
             bound.add(cid)
             comments.append({"id": int(key), "remote_id": cid, "body": comment["body"]})
         details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
-                        "unbound_comments": len(live) - len(bound), "removed_parents": []}
+                        "unbound_comments": len(live) - len(bound), "removed_links": []}
         pending_links.append((iid, tid, links))
 
     for iid, tid, links in pending_links:
         for key, entry in links.items():
             parent, sep, child = key.partition(">")
-            _checked(sep and child == tid and parent in seen_tasks and parent != child and isinstance(entry, dict)
-                     and entry.get("key") == key and entry.get("kind") == "link",
+            _checked(sep and child == tid and edges._TASK_ID_RE.fullmatch(parent) and parent != child
+                     and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
                      f"issue {iid}: malformed link or missing endpoint")
-            if entry == {"kind": "link", "key": key, "deleted": True} and entry["deleted"] is True:
-                # V1 says the pair is absent, but no surviving field tells us its previous kind.
-                details[iid]["removed_parents"].append(parent)
+            if "deleted" in entry:
+                # Only a surviving child is needed for a removal; it never enters the active graph.
+                try:
+                    kind = removed_kind(key, entry)
+                except ValueError as exc:
+                    raise RecoveryRefused(f"issue {iid}: invalid link tombstone") from exc
+                details[iid]["removed_links"].append({"id": parent, "kind": kind})
                 continue
             state = entry.get("state")
+            _checked(parent in seen_tasks, f"issue {iid}: missing endpoint")
             _checked(isinstance(state, dict) and set(entry) == {"key", "kind", "state"}
                      and (state.get("parent_id"), state.get("child_id")) == (parent, tid),
                      f"issue {iid}: malformed link state")
             # A single snapshot at position 1, NOT a reconstruction of provider revision history.
             relations.append(edges.RelationRecord(*scope[1:], seen_tasks[parent], iid, state.get("kind"), 1, True))
-        details[iid]["removed_parents"].sort()
+        details[iid]["removed_links"].sort(key=lambda link: link["id"])
     _checked(issues, f"no recoverable records found (unscoped_issues={unscoped})")
     return issues, bindings, relations, texts, details, unscoped
 
@@ -246,4 +252,4 @@ def rebuild(path, enrollment, transport=None, *, bind=None):
             else:
                 os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
-            sum(len(d["removed_parents"]) for d in details.values()), unscoped)
+            sum(len(d["removed_links"]) for d in details.values()), unscoped)

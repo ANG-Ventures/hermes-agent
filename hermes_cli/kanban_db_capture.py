@@ -12,7 +12,8 @@ crash leaves either a fully enrolled board or an untouched one):
   a random ``enrollment_id``, the board ``revision`` counter and a ``paused`` flag.
 * ``kanban_capture_dirty``     one row per logical key with changes not yet acknowledged:
   ``(kind, key, generation)``; ``kind`` is ``card`` (``tasks.id``), ``comment``
-  (``task_comments.id``) or ``link`` (``<parent_id>><child_id>``).
+  (``task_comments.id``) or ``link`` (``<parent_id>><child_id>``). A link deletion also
+  stores the removed kind on that exact dirty generation; legacy rows have no such evidence.
 * ``kanban_capture_retained``  comment rows a same-source retention move took out of
   ``task_comments`` while their card still exists. A retention move is not a delete: the logical
   comment is kept here and its key is not marked dirty.
@@ -90,7 +91,7 @@ _SCHEMA = (
     " revision INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0, enrolled_at INTEGER NOT NULL)",
     "CREATE TABLE kanban_capture_dirty ("
     " kind TEXT NOT NULL CHECK (kind IN ('card','comment','link')),"
-    " key TEXT NOT NULL, generation INTEGER NOT NULL, PRIMARY KEY (kind, key))",
+    " key TEXT NOT NULL, generation INTEGER NOT NULL, removed_kind TEXT, PRIMARY KEY (kind, key))",
     "CREATE TABLE kanban_capture_retained ("
     " comment_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, author TEXT NOT NULL,"
     " body TEXT NOT NULL, created_at INTEGER NOT NULL)",
@@ -230,7 +231,7 @@ _CARD_CHANGED = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in CARD_COLUMNS)
 _LINK_KEY_NEW = "NEW.parent_id || '>' || NEW.child_id"
 _LINK_KEY_OLD = "OLD.parent_id || '>' || OLD.child_id"
 
-CAPTURE_TRIGGERS: dict[str, str] = {
+_LEGACY_TRIGGERS: dict[str, str] = {
     "kanban_capture_card_insert": (
         "CREATE TRIGGER kanban_capture_card_insert AFTER INSERT ON tasks BEGIN "
         + _mark("card", "NEW.id") + "END"
@@ -301,6 +302,38 @@ CAPTURE_TRIGGERS: dict[str, str] = {
     ),
 }
 
+
+def _mark_link(key_sql: str, removed_kind: str = "NULL", *, when: str = "1") -> str:
+    # Re-adding (including changing a kind in place) clears any prior removal on the same dirty key.
+    return (
+        "UPDATE kanban_capture_meta SET revision = revision + 1; "
+        "INSERT INTO kanban_capture_dirty (kind, key, generation, removed_kind) "
+        f"SELECT 'link', {key_sql}, revision, {removed_kind} FROM kanban_capture_meta WHERE {when} "
+        "ON CONFLICT (kind, key) DO UPDATE SET generation = excluded.generation, "
+        "removed_kind = excluded.removed_kind; "
+    )
+
+
+# Keep the exact former SQL above so only an intact legacy enrollment is eligible for upgrade.
+CAPTURE_TRIGGERS = {
+    **_LEGACY_TRIGGERS,
+    "kanban_capture_link_insert": (
+        "CREATE TRIGGER kanban_capture_link_insert AFTER INSERT ON task_links BEGIN "
+        + _mark_link(_LINK_KEY_NEW) + "END"
+    ),
+    "kanban_capture_link_update": (
+        "CREATE TRIGGER kanban_capture_link_update AFTER UPDATE ON task_links "
+        "WHEN OLD.kind IS NOT NEW.kind OR OLD.parent_id IS NOT NEW.parent_id "
+        "OR OLD.child_id IS NOT NEW.child_id BEGIN "
+        + _mark_link(_LINK_KEY_OLD, "OLD.kind", when="OLD.parent_id IS NOT NEW.parent_id OR OLD.child_id IS NOT NEW.child_id")
+        + _mark_link(_LINK_KEY_NEW) + "END"
+    ),
+    "kanban_capture_link_delete": (
+        "CREATE TRIGGER kanban_capture_link_delete AFTER DELETE ON task_links BEGIN "
+        + _mark_link(_LINK_KEY_OLD, "OLD.kind") + "END"
+    ),
+}
+
 _SNAPSHOT = (
     "INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', id, 1 FROM tasks",
     "INSERT INTO kanban_capture_dirty (kind, key, generation) "
@@ -324,10 +357,53 @@ def _meta(conn: sqlite3.Connection) -> Optional[Enrollment]:
     return Enrollment(str(row[0]), str(row[1]), int(row[2]), bool(row[3]))
 
 
+def _has_removed_kind(conn: sqlite3.Connection) -> bool:
+    return any(r[1] == "removed_kind" for r in conn.execute("PRAGMA table_info(kanban_capture_dirty)"))
+
+
+def _capture_triggers(conn: sqlite3.Connection) -> dict[str, str]:
+    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+
+
 def _triggers_intact(conn: sqlite3.Connection) -> list[str]:
-    """Names of capture triggers that are missing or whose SQL is not the canonical text."""
-    have = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
-    return sorted(n for n, sql in CAPTURE_TRIGGERS.items() if have.get(n) != sql)
+    """Accept intact pre-upgrade capture on read; it has no removal-kind evidence."""
+    have = _capture_triggers(conn)
+    expected = CAPTURE_TRIGGERS if _has_removed_kind(conn) else _LEGACY_TRIGGERS
+    return sorted(n for n, sql in expected.items() if have.get(n) != sql)
+
+
+def upgrade_link_capture(conn: sqlite3.Connection, *, namespace: str, enrollment_id: str) -> None:
+    """Install link evidence on an existing enrollment before new writes. No backfill or epoch reset."""
+    if _has_removed_kind(conn):
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        _verify(conn, namespace, enrollment_id)
+        _upgrade_link_capture_in_txn(conn)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _upgrade_link_capture_in_txn(conn: sqlite3.Connection) -> None:
+    if _has_removed_kind(conn):
+        return
+    conn.execute("ALTER TABLE kanban_capture_dirty ADD COLUMN removed_kind TEXT")
+    for name, sql in CAPTURE_TRIGGERS.items():
+        if sql != _LEGACY_TRIGGERS[name]:
+            conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute(sql)
+
+
+def pending_removed_kind(conn: sqlite3.Connection, key: str, generation: Optional[int] = None) -> Optional[str]:
+    """Read evidence from the current dirty link row, optionally for an exact snapshot generation."""
+    if not _has_removed_kind(conn):
+        return None
+    row = conn.execute("SELECT removed_kind FROM kanban_capture_dirty WHERE kind = 'link' AND key = ? "
+                       "AND (? IS NULL OR generation = ?)", (key, generation, generation)).fetchone()
+    return row[0] if row and row[0] in kb.VALID_LINK_KINDS else None
 
 
 def enrollment(conn: sqlite3.Connection) -> Optional[Enrollment]:
@@ -338,9 +414,8 @@ def enrollment(conn: sqlite3.Connection) -> Optional[Enrollment]:
 def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
     """Enroll the board under ``namespace``: schema, triggers and snapshot in one transaction.
 
-    Re-enrolling under the same namespace returns the existing enrollment with no write (the
-    triggers must be intact; otherwise :class:`CaptureUnsupported`). A different namespace is
-    refused: one board, one stable namespace.
+    Re-enrolling under the same namespace preserves the existing enrollment and upgrades intact
+    legacy link capture in place. A different namespace is refused: one board, one stable namespace.
     """
     if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
         raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
@@ -350,14 +425,13 @@ def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
     try:
         existing = _meta(conn)
         if existing is not None:
-            conn.execute("ROLLBACK")
             if existing.namespace != namespace:
                 raise CaptureError(
                     f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
                 )
-            broken = _triggers_intact(conn)
-            if broken:
-                raise CaptureUnsupported(f"capture triggers missing or altered: {', '.join(broken)}")
+            _verify(conn, namespace, existing.enrollment_id)
+            _upgrade_link_capture_in_txn(conn)
+            conn.execute("COMMIT")
             return existing
         for sql in _SCHEMA:
             conn.execute(sql)
