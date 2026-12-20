@@ -213,3 +213,27 @@ def test_actual_serialized_request_at_limit_and_one_byte_over():
     with pytest.raises(lt.TransportRefused, match="request_bytes_exceeded"):
         tr._request(op, doc, payload(text + "x"))
     assert fake.wire == before
+
+
+def test_split_issue_edit_waits_for_its_metadata(tmp_path, monkeypatch, all_assignees_spawnable):
+    conn, fake = _configured(tmp_path, monkeypatch)
+    body = "x" * 62616
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="alpha card", body=body)
+    assert cli("linear-sync")["exit"] == 0
+    (issue,) = fake.issues.values()
+    (record,) = issue["attachments"].values()
+    body = '"é' * 25000  # each copy fits, the issue and metadata together do not
+    with contextlib.closing(kb.connect()) as original:
+        assert kb.edit_task(original, card, body=body)
+    fake.fail_alias["AttachmentCreate"] = "synthetic rejected attachment"
+    first = cli("linear-sync")
+    assert first["exit"] == 3 and "AttachmentCreate not applied" in first["stdout"], first
+    assert issue["description"] == body and record["metadata"]["card"]["src"] != body
+    with contextlib.closing(kb.connect()) as original:
+        assert lo.card_state(original, card) == lo.PENDING
+    assert cli("linear-sync")["exit"] == 0
+    (record,) = issue["attachments"].values()
+    assert record["metadata"]["card"]["src"] == body
+    with contextlib.closing(kb.connect()) as original:
+        assert lo.card_state(original, card) == lo.CONFIRMED
