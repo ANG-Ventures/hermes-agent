@@ -98,11 +98,15 @@ def _actor(node, field):
     return value.get("id") if isinstance(value, dict) and isinstance(value.get("id"), str) else None
 
 
-def _inventory(transport, enrollment, checkpoint=False):
+def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
+    """``excluded``: (task id, issue id) pairs a clean checkpoint committed by identity. Each must be read exactly
+    once, as that exact pair, and is then skipped before its text is looked at (it is never staged)."""
     scope = (enrollment.enrollment_id, enrollment.workspace_id, enrollment.team_id)
     prefix = f"{lt.URL_ROOT}{transport.namespace}/"
     issues, bindings, texts, details, relations = [], [], {}, {}, []
     seen_issues, seen_tasks, seen_comments, seen_remote_comments = set(), {}, set(), set()
+    seen_excluded = set()
+    excluded_tasks = {tid for tid, _ in excluded}
     pending_links = []
     unscoped = 0
     app = getattr(transport, "me", None)
@@ -132,8 +136,25 @@ def _inventory(transport, enrollment, checkpoint=False):
         tid = raw.get("task_id")
         card = raw.get("card")
         _checked(raw.get("schema") == lt.SCHEMA and isinstance(tid, str) and candidates[0]["url"] == prefix + tid
-                 and isinstance(card, dict) and card.get("id") == tid and tid not in seen_tasks,
+                 and isinstance(card, dict) and card.get("id") == tid and tid not in seen_tasks
+                 and not any(tid == t for t, _ in seen_excluded),
                  f"issue {iid}: inconsistent or duplicate migrated identity")
+        if tid in excluded_tasks:
+            _checked((tid, iid) in excluded, f"issue {iid}: excluded identity bound to another issue")
+            # The child owns the edge. Skipping its text must not hide an included parent.
+            skipped = raw.get("links")
+            _checked(isinstance(skipped, dict), f"issue {iid}: missing excluded link index")
+            for key, entry in skipped.items():
+                parent, _, child = key.partition(">")
+                _checked(parent in excluded_tasks and child == tid and parent != tid
+                         and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
+                         f"issue {iid}: missing endpoint in excluded set")
+                if "deleted" not in entry:
+                    state = entry.get("state")
+                    _checked(isinstance(state, dict) and (state.get("parent_id"), state.get("child_id")) == (parent, tid),
+                             f"issue {iid}: malformed excluded link state")
+            seen_excluded.add((tid, iid))
+            continue
         # A legacy `body` field could have been rewritten by Linear; only `src` preserves source bytes.
         _checked(isinstance(card.get("title"), str) and isinstance(card.get("src"), str)
                  and isinstance(node.get("title"), str) and node["title"] == card["title"]
@@ -167,7 +188,11 @@ def _inventory(transport, enrollment, checkpoint=False):
             if lt.COMMENT_EXACT_V1 in entry:
                 _checked(entry == lt.comment_entry(cid, body), f"issue {iid}: exact comment body or index differs")
             else:
-                _checked(entry == {"id": cid, "h": lt.comment_hash(body)},
+                # With a witness, the independent comparison covers IDs and every body byte.
+                # A legacy normalized digest is then a locator only, never the proof.
+                _checked(set(entry) == {"id", "h"} and isinstance(entry["h"], str)
+                         and re.fullmatch(r"[A-Za-z0-9_-]{43}", entry["h"])
+                         and (checkpoint or entry["h"] == lt.comment_hash(body)),
                          f"issue {iid}: legacy comment differs or cannot be read")
             seen_comments.add(key)
             bound.add(cid)
@@ -177,6 +202,12 @@ def _inventory(transport, enrollment, checkpoint=False):
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
         if checkpoint:
             details[iid]["checkpoint_stored_description"] = node["description"]
+        if checkpoint or "status" in card or "priority" in card:
+            from hermes_cli.kanban_db import VALID_STATUSES
+            _checked(type(card.get("status")) is str and card["status"] in VALID_STATUSES
+                     and type(card.get("priority")) is int,
+                     f"issue {iid}: record status or priority unreadable")
+            details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
         pending_links.append((iid, tid, links))
 
     for iid, tid, links in pending_links:
@@ -185,6 +216,8 @@ def _inventory(transport, enrollment, checkpoint=False):
             _checked(sep and child == tid and edges._TASK_ID_RE.fullmatch(parent) and parent != child
                      and isinstance(entry, dict) and entry.get("key") == key and entry.get("kind") == "link",
                      f"issue {iid}: malformed link or missing endpoint")
+            # Before active or deleted handling: an edge from an excluded record onto an included one crosses.
+            _checked(parent not in excluded_tasks, f"issue {iid}: link crosses the excluded identity set")
             if "deleted" in entry:
                 # Only a surviving child is needed for a removal; it never enters the active graph.
                 try:
@@ -201,6 +234,8 @@ def _inventory(transport, enrollment, checkpoint=False):
             # A single snapshot at position 1, NOT a reconstruction of provider revision history.
             relations.append(edges.RelationRecord(*scope[1:], seen_tasks[parent], iid, state.get("kind"), 1, True))
         details[iid]["removed_links"].sort(key=lambda link: link["id"])
+    _checked(seen_excluded == set(excluded),
+             f"excluded record missing (expected={len(excluded)} read={len(seen_excluded)})")
     _checked(issues, f"no recoverable records found (unscoped_issues={unscoped})")
     return issues, bindings, relations, texts, details, unscoped
 
@@ -267,9 +302,12 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
         if witness is not None:
             _checked(witness["scope"] == cp.scope(board, settings), "checkpoint scope mismatch")
             _checked(witness["state"] == "clean", f"checkpoint is {witness['state']}")
+            _checked(witness["version"] == cp.FORMAT, cp.LEGACY_FORMAT)
         if bind is not None:
             transport = bind()
-        issues, bindings, relations, texts, details, unscoped = _inventory(transport, enrollment, witness is not None)
+        excluded = cp.excluded_pairs(witness)
+        issues, bindings, relations, texts, details, unscoped = _inventory(
+            transport, enrollment, witness is not None, excluded)
         with tempfile.TemporaryDirectory(prefix=".linear-rebuild-", dir=path.parent) as scratch:
             candidate = Path(scratch) / "records.db"
             if witness is not None:
@@ -293,4 +331,4 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                     os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
-            "matched-to-checkpoint" if witness is not None else "unknown")
+            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded))

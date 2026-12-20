@@ -1082,7 +1082,12 @@ _SPECS = [
     _cmd("stats", [_json_flag()], help="Per-status + per-assignee counts + oldest-ready age"),
     _cmd("linear-sync", [_arg("--rebuild", action="store_true", help="Run the inbound poll from cursor zero"),
                          _arg("--dry-run", action="store_true",
-                              help="No request, no local change: print what a real run would send and refuse")],
+                              help="No request, no local change: print what a real run would send and refuse"),
+                         _arg("--checkpoint-bootstrap", action="store_true",
+                              help="Opt-in recovery checkpoint of an existing enrollment, or recertify a version 1 witness: "
+                                   "one provider read, exact comparison with the local source, then the witness is "
+                                   "published or stays pending. Never polls or flushes: run an ordinary linear-sync "
+                                   "first so no local change is pending")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",

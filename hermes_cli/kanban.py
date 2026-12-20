@@ -5737,13 +5737,13 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
     return 0
 
@@ -5756,6 +5756,9 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
     refusal = _web_chat_child_refusal("linear-sync")   # a browser cli.exec child, as dispatch-pause
     if refusal:
         return _err(refusal)
+    if getattr(args, "checkpoint_bootstrap", False) and (getattr(args, "rebuild", False)
+                                                          or getattr(args, "dry_run", False)):
+        return _err("kanban: --checkpoint-bootstrap is a separate operation from --rebuild and --dry-run", 2)
     if getattr(args, "rebuild", False):
         if getattr(args, "dry_run", False):
             return _err("kanban: --rebuild and --dry-run are separate operations", 2)
@@ -5772,6 +5775,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             found = lo.linear_settings(conn)
         except lo.LinearOutRefused as exc:
             return _err(f"kanban: {exc}", 2)
+        if getattr(args, "checkpoint_bootstrap", False) and (found is None or not found[1].get("recovery_checkpoint")):
+            return _err("kanban: checkpoint bootstrap requires an existing opted-in enrollment", 3)
         if found is not None:
             board, enr, _capture = found
         else:   # first enrolment: the selected board's own named entry, never a default
@@ -5819,6 +5824,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     """linear-sync on the opened board ``conn``: bind, enrol, one inbound poll, then the flush loop. ``(rc, transport)``
     (transport None when it was never bound). ``dry_run``: the same run with :class:`DryRunTransport` (reads go to
     Linear, mutations are recorded, not sent); the caller passes a scratch copy of the board."""
+    import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
@@ -5852,6 +5858,25 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
             checkpoint_on = checkpoint.prepare(conn, board, enr, capture)
         except (checkpoint.CheckpointError, OSError) as exc:
             return _fail(f"kanban: checkpoint refused: {exc}", 3)
+    if getattr(args, "checkpoint_bootstrap", False) and not dry_run:
+        # Explicit operator request: one provider read, never on an ordinary tick. Refusals leave it pending.
+        # By design it never polls or flushes (Prism 2092405c6b18): pending local writes need an ordinary
+        # linear-sync first, so the only provider traffic of a bootstrap is the read.
+        try:
+            got = checkpoint.bootstrap(conn, board, enr, capture, tr)
+        except (checkpoint.CheckpointError, klt.LinearError, klt.TransportRefused, lc.TokenRefused,
+                lc.TokenPaced, OSError, ValueError, sqlite3.Error) as exc:
+            print(f"checkpoint: bootstrap refused: {exc}")
+            if "local changes" in str(exc):
+                print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")
+            return 3, tr
+        if got["already_clean"]:
+            print(f"checkpoint: confirmed generation={got['generation']}; already clean, nothing read")
+        else:
+            print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
+                  f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
+                  f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
+        return 0, tr
     creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
