@@ -424,8 +424,16 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
     :func:`_loose`)."""
     if remote is None or _texts(sent) is None or _texts(remote) is None:
         return remote == sent
+    # A native record must confirm its attachment as well as the live fields. The remote-only baseline is
+    # used for collision detection, never as a substitute for the local routing value in the payload.
+    if remote.get("record_stale") or ("record_priority" in remote and
+            remote["record_priority"] != sent["state"]["priority"]):
+        return False
+    if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
+        loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
-    return strip(remote) == strip(sent) and all(
+    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "initial_priority", "record_priority")}
+    return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
 
 
@@ -519,11 +527,14 @@ def _person_edits(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict
     mine = _guard("priority", rev.payload["state"].get("priority"))
     pair = tuple(live[f] for f in TEXT_FIELDS)
     text = pair not in (tuple(conf[f] for f in TEXT_FIELDS), tuple(sent[f] for f in TEXT_FIELDS))
+    priority_base = remote.get("initial_priority", conf["priority"])
+    if "initial_priority" in remote and conf["priority"] != _guard("priority", remote["record_priority"]):
+        priority_base = conf["priority"]
     prio = conf["priority"] is not None and mine != conf["priority"] and live["priority"] not in (
-        conf["priority"], sent["priority"], mine)
+        priority_base, sent["priority"], mine)
     if not (text or prio):
         return []
-    return [f for f in GUARDED if conf[f] is not None and live[f] != conf[f]
+    return [f for f in GUARDED if conf[f] is not None and live[f] != (priority_base if f == "priority" else conf[f])
             and not (f == "priority" and live[f] == mine)]
 
 
@@ -638,7 +649,11 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
                     "AND hash IS NOT NULL", (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
-                _set_texts(conn, rev.key, _text_values(found, local, remote=True), "hash")
+                baseline = _text_values(found, local, remote=True)
+                if "initial_priority" in remote:
+                    # The native record owns the provider's initial bucket; keep the distinct local guard.
+                    baseline.pop("priority", None)
+                _set_texts(conn, rev.key, baseline, "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
     return None
 
@@ -1014,6 +1029,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
         # equals), ``agent`` sends the local one over it. Otherwise the local priority stands either way.
         prior = _rows(conn, card).get("priority", (None,))[0]
+        prior = first.get("initial_priority", prior)
         held_priority = " priority " in f"{reason} " or (
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
@@ -1024,7 +1040,10 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
-            _set_texts(conn, card, _text_values(live, local, remote=True), "hash")
+            baseline = _text_values(live, local, remote=True)
+            if not held_priority and "initial_priority" in first:
+                baseline.pop("priority", None)
+            _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
             if stands == "agent" and cap.enrollment(conn) is not None:

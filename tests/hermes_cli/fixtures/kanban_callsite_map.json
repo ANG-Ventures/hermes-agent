@@ -2080,6 +2080,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 2,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db.write_txn",
      "count": 1,
      "kind": "handle",
