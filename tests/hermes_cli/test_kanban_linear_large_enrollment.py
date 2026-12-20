@@ -10,9 +10,10 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
+from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _candidate, _native
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, MUTATING, _board
-from tests.hermes_cli.test_kanban_linear_transport import NS, ORG, TEAM
-from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
+from tests.hermes_cli.test_kanban_linear_transport import NS, ORG, PERSON, TEAM
+from tests.hermes_cli.test_kanban_linear_w5 import _CHILD, _child, _inject, _store, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 PROFILE = "        enrollment_profile: large\n"
@@ -213,6 +214,184 @@ def test_actual_serialized_request_at_limit_and_one_byte_over():
     with pytest.raises(lt.TransportRefused, match="request_bytes_exceeded"):
         tr._request(op, doc, payload(text + "x"))
     assert fake.wire == before
+
+
+LARGE_SOURCE = '\\"é' * 18000  # 162000 serialized source bytes; two copies do not fit a request
+
+
+class SplitLinear(RecordingLinear):
+    def _IssueUpdate(self, variables):
+        inp = variables["input"]
+        if self.rewrite and "description" in inp:
+            variables = {**variables, "input": {**inp, "description": inp["description"].replace("+ ", "- ", 1)}}
+        return super()._IssueUpdate(variables)
+
+    def _AttachmentCreate(self, variables):
+        if self.issues[variables["input"]["issueId"]]["title"] == self.reject:
+            return {"attachmentCreate": None}, "synthetic rejected attachment"
+        return super()._AttachmentCreate(variables)
+
+
+def _split_process(tmp_path, *, reject=None, rewrite=False):
+    # Reuse the file-backed CLI harness: each attempt gets a new interpreter, SQLite connection and transport.
+    script = tmp_path / "w5_child.py"
+    script.write_text(_CHILD.replace(
+        "from tests.hermes_cli.test_kanban_linear_transport import FakeLinear",
+        "from tests.hermes_cli.test_kanban_linear_large_enrollment import SplitLinear as FakeLinear"))
+    store = tmp_path / "linear.json"
+    state = _store(store) if store.exists() else {}
+    state.update(reject=reject, rewrite=rewrite, atomic=True, wire=[], requests=[])
+    store.write_text(json.dumps(state))
+    return store
+
+
+def _split_sync(tmp_path, store, rc, *args):
+    result = _child(tmp_path, store, "verb", "linear-sync", *args)
+    assert result.returncode == rc, result.stdout + result.stderr
+    state = _store(store)
+    assert all(size <= 261457 for _, size in state["wire"])
+    return state
+
+
+def _record(issue):
+    return next(iter(issue["attachments"].values()))["metadata"]
+
+
+@pytest.mark.parametrize("dependent", ["comment", "link"])
+def test_split_unbound_issue_cannot_gain_a_dependent_record(tmp_path, monkeypatch, all_assignees_spawnable, dependent):
+    conn, _ = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="first card", body=LARGE_SOURCE, assignee="lane-a")
+        other = kb.create_task(conn, title="second card", body=LARGE_SOURCE)
+    # Reject the first record after the issue-create chunk landed.
+    store = _split_process(tmp_path, reject="first card")
+    first = _split_sync(tmp_path, store, 3)
+    iid = next(i for i, issue in first["issues"].items() if issue["title"] == "first card")
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    assert first["issues"][iid]["title"] == "first card" and not first["issues"][iid]["attachments"]
+    first["issues"][iid]["title"] = "person title"
+    store.write_text(json.dumps(first))
+    with contextlib.closing(kb.connect()) as conn:
+        if dependent == "comment":
+            kb.add_comment(conn, card, "lane-a", "comment before edit")
+        else:
+            kb.link_tasks(conn, other, card, kind="derived-from")
+        kb.edit_task(conn, card, title="later local title")
+        assert lo.unconfirmed(conn, card)[0][0] == dependent
+    state = _split_sync(tmp_path, _split_process(tmp_path), 3)
+    issue = state["issues"][iid]
+    assert issue["title"] == "person title" and not issue["attachments"]
+    assert not state["comments"]
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, card).title == "later local title"
+        assert lo.linear_gate(conn).claim_refusal(conn, card) is not None
+    assert _child(tmp_path, store, "verb", "claim", card).returncode != 0
+
+
+def test_split_comment_waits_for_the_simulated_card_binding(tmp_path, monkeypatch, all_assignees_spawnable):
+    conn, _ = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        # Each write fits alone; the first attachment and comment cannot share a request.
+        card = kb.create_task(conn, title="first card", body='é' * 33000)
+        kb.create_task(conn, title="second card", body=LARGE_SOURCE)
+        kb.add_comment(conn, card, "lane-a", 'é' * 15000)
+    store = _split_process(tmp_path, reject="first card")
+    first = _split_sync(tmp_path, store, 3)
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    assert any(issue["title"] == "first card" and not issue["attachments"] for issue in first["issues"].values())
+    assert not first["comments"] and "CommentCreate" not in [op for op, _ in first["requests"]]
+    # With the outage gone, the card binds before its dependent comment can deliver under the same ids.
+    state = _split_sync(tmp_path, _split_process(tmp_path), 0)
+    assert len(state["issues"]) == 2 and len(state["comments"]) == 1
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+
+
+@pytest.mark.parametrize("change", ["status", "priority", "same-bucket", "markdown", "person-after-markdown"])
+def test_split_revision_repairs_only_the_matching_record(tmp_path, monkeypatch, all_assignees_spawnable, change):
+    conn, _ = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="first card", body=LARGE_SOURCE, priority=42)
+        other = kb.create_task(conn, title="second card", body=LARGE_SOURCE)
+    store = _split_process(tmp_path)
+    initial = _split_sync(tmp_path, store, 0)
+    iid = next(i for i, issue in initial["issues"].items() if issue["title"] == "first card")
+    body = "+ item\n" + LARGE_SOURCE
+    markdown = change in {"markdown", "person-after-markdown"}
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, other, title="second revision")
+        if change == "status":
+            assert kb.block_task(conn, card, reason="fixture block", kind="needs_input")
+        elif markdown:
+            assert kb.edit_task(conn, card, body=body)
+        else:
+            assert kb.edit_task(conn, card, priority=73 if change == "priority" else 43)
+    first = _split_sync(tmp_path, _split_process(tmp_path, reject="first card", rewrite=markdown), 3)
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    issue = first["issues"][iid]
+    assert _record(issue)["card"] == _record(initial["issues"][iid])["card"]
+    if change == "status":
+        assert issue["state"] == "state-blocked"
+    elif markdown:
+        assert issue["description"] == body.replace("+ ", "- ", 1)
+    else:
+        assert issue["priority"] == (2 if change == "priority" else 3)
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+    if change == "person-after-markdown":
+        issue["description"] = body.replace("+ ", "* ", 1)
+        store.write_text(json.dumps(first))
+    person = change == "person-after-markdown"
+    result = _split_sync(tmp_path, _split_process(tmp_path, rewrite=markdown), 3 if person else 0)
+    assert not [v for op, v in result["requests"] if op == "IssueUpdate" and v["id"] == iid]
+    repaired = result["issues"][iid]
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == (lo.CONFLICT if person else lo.CONFIRMED)
+        local = kb.get_task(conn, card)
+        if person:
+            assert local.body == body and repaired["description"] == issue["description"]
+        else:
+            assert _record(repaired)["card"] == {"id": card, "title": local.title, "src": lo.split_body(local.body)[1],
+                                                  "status": local.status, "priority": local.priority}
+
+
+@pytest.mark.parametrize("priority,bucket", [(73, 2), (43, 3)])
+def test_split_native_priority_preserves_kept_workflow(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                      priority, bucket):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE +
+                             f'        intake_creators: ["{PERSON}"]\n        intake_scope: dedicated-team\n')
+    with contextlib.closing(conn):
+        cards = [kb.create_task(conn, title=f"sized card {i}", body=LARGE_SOURCE) for i in range(2)]
+    _native(fake, title="native card")
+    store = _split_process(tmp_path)
+    state = _store(store)
+    state.update(issues=fake.issues, _tick=fake._tick)
+    store.write_text(json.dumps(state))
+    _split_sync(tmp_path, store, 0)
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        # First establish a nonzero baseline for the same-bucket update case.
+        if priority == 43:
+            assert kb.edit_task(conn, card, priority=42)
+    if priority == 43:
+        _split_sync(tmp_path, _split_process(tmp_path), 0)
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.edit_task(conn, card, priority=priority)
+        for i, other in enumerate(cards):
+            kb.edit_task(conn, other, title=f"changed sized card {i}")
+    first = _split_sync(tmp_path, _split_process(tmp_path, reject="native card"), 3)
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    assert _record(first["issues"][NATIVE])["card"]["priority"] != priority
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+    result = _split_sync(tmp_path, _split_process(tmp_path), 0)
+    issue = result["issues"][NATIVE]
+    assert (issue["state"], issue["priority"]) == ("state-todo", bucket)
+    assert _record(issue)["native_kept"] == {"status": "Todo"}
+    assert _record(issue)["card"]["priority"] == priority
+    assert not [v for op, v in result["requests"] if op == "IssueUpdate" and v["id"] == NATIVE]
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
 def test_split_issue_edit_waits_for_its_metadata(tmp_path, monkeypatch, all_assignees_spawnable):

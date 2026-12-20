@@ -138,12 +138,22 @@ def _signature(doc: str) -> tuple[str, dict]:
     return re.search(r"\{\s*(\w+)\s*\(", body).group(1), types
 
 
-def _mutation_order(queued: list) -> list:
-    objects, last = [], {}
+def _mutation_order(queued: list, *, large: bool = False) -> list:
+    objects, last, commented = [], {}, set()
     for n, (op, v) in enumerate(queued):
         if op == "AttachmentCreate":
             last[(v["input"]["issueId"], v["input"]["url"])] = n
         else:
+            if large and op == "CommentCreate":
+                iid = v["input"]["issueId"]
+                if iid not in commented:
+                    # A comment may depend on a binding created in simulation. Send that full record first,
+                    # even if the size limit puts the comment in the next request.
+                    for key in [key for key in last if key[0] == iid]:
+                        objects.append(last.pop(key))
+                commented.add(iid)
+            elif large and op == "IssueUpdate":
+                commented.discard(v["id"])
             objects.append(n)
     return objects + sorted(last.values())
 
@@ -587,7 +597,7 @@ class LinearTransport:
             self._collect, self._sim_issues, self._sim_comments = None, {}, {}
         if not queued:
             return failed, False
-        order = _mutation_order(queued)
+        order = _mutation_order(queued, large=self.large)
         for op, doc, variables, alias_of in self._write_requests(queued, order):
             data, err, paths = self._request(op, doc, variables)
             if self.large:
@@ -1002,6 +1012,23 @@ class LinearTransport:
             return head + encoded[i]
         return value
 
+    def _card_record(self, issue: dict, task: Optional[str]) -> Optional[dict]:
+        """A scoped binding needs the card entry, not just an index with a matching schema/URL."""
+        meta = self._meta(issue)
+        card = (meta or {}).get("card")
+        if (task is None or issue.get("id") != self._card_iid(task) or not isinstance(card, dict)
+                or meta.get("task_id") != task or card.get("id") != task
+                or ("native" in meta and meta["native"] != issue["id"])
+                or not isinstance(card.get("title"), str) or not isinstance(card.get("body"), str)
+                or card.get("status") not in eg.STATUSES or type(card.get("priority")) is not int
+                or any(not isinstance(meta.get(k), dict) for k in ("comments", "links"))):
+            return None
+        return meta
+
+    def _require_card_record(self, issue: dict, task: str) -> None:
+        if self.large and self._card_record(issue, task) is None:
+            raise TransportRefused(f"card_record_unverified:{task}")
+
     def _card_issue(self, card: str) -> dict:
         """The issue of ``card``. A card not in Linear is sent first from its current local state (a comment or link
         can be older than the card's newest revision; flush sends oldest first and would wait forever). A reserved id
@@ -1015,6 +1042,7 @@ class LinearTransport:
                 # t_4cc00b6b: a comment or link waits for the intaken card's own record (a record without the card
                 # would make the next card send an update over the person's text)
                 raise TransportRefused(f"native_card_unsent:{card}")
+            self._require_card_record(issue, card)
             return issue
         state = cap._state(self.conn, "card", card)
         if state is None:
@@ -1028,6 +1056,7 @@ class LinearTransport:
         issue = self._read_retry(lambda: self._issue(linear_id(rid)))
         if issue is None:
             raise LinearError(f"card {card}: issue not readable yet")
+        self._require_card_record(issue, card)
         return issue
 
     # --- kanban_linear_out.Transport -------------------------------------------------------------------------
@@ -1084,6 +1113,8 @@ class LinearTransport:
         issue = self._issue(iid)
         native = self._native_issue(rev.key) == iid
         previous = self._writable_meta(issue)
+        if self.large and previous is not None and self._card_record(issue, rev.key) is None:
+            raise TransportRefused("card_record_unverified")
         if native and issue is not None:
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text)
             if refused:
@@ -1124,6 +1155,9 @@ class LinearTransport:
                         and issue.get("priority") == fields["priority"]):
                     raise TransportRefused("unconfirmed_create_differs")
         elif previous is None:
+            if self.large and (issue.get("title") != title or self._native_values(issue) != (
+                    str(st["status"]).capitalize(), fields["priority"])):
+                raise TransportRefused("unconfirmed_create_differs")
             if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
                     and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
                 # our create landed without its record and the text has changed since: never update over it
@@ -1156,6 +1190,13 @@ class LinearTransport:
                     raise TransportRefused(f"workflow_state_missing:{st['status']}")
                 del kept[field]
             update = {k: v for k, v in fields.items() if {"description": "body"}.get(k, k) not in unsent}
+            if self.large:
+                if issue.get("title") == title:
+                    update.pop("title", None)
+                if self._ours("card", iid, issue.get("description"), body):
+                    update.pop("description", None)
+                if self._native_values(issue)[0] == str(st["status"]).capitalize():
+                    update.pop("stateId", None)
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         self.owned.add(iid)
@@ -1251,10 +1292,14 @@ class LinearTransport:
                 issue = self._issue(linear_id(child)) if child else None
         except TransportRefused:
             return None  # not ours to read: skipped
-        meta = self._meta(issue)
+        local = cap._state(self.conn, kind, key) or {}
+        if self.large and issue is not None:
+            target = local.get("task_id") if kind == "comment" else key.rpartition(">")[2]
+            meta = self._card_record(issue, target)
+        else:
+            meta = self._meta(issue)
         if issue is None or meta is None:
             return None
-        local = cap._state(self.conn, kind, key) or {}
         if kind == "link":
             self._verify_link_source(issue, key.partition(">")[2])
             record = meta["links"].get(key)
@@ -1286,15 +1331,15 @@ class LinearTransport:
         native = meta.get("native") == issue.get("id")
         kept = meta.get("native_kept") if native else None
         facts = {}
-        if self.large and not native:
-            # The issue can land in one chunk and its updated recovery record in a later chunk.
-            facts["partial_record"] = (not _same(issue.get("title"), card.get("title")) or not self._ours(
-                "card", issue["id"], issue.get("description") or "", card.get("body")))
+        if self.large or native:
+            text_stale = issue.get("title") != card.get("title") or not self._ours(
+                "card", issue["id"], issue.get("description") or "", card.get("body"))
+            facts["record_priority"] = card.get("priority")
+        if self.large:
+            # Check the exact recovery record separately from the live values used for collision detection.
+            facts.update(record_status=card.get("status"), partial_record=text_stale)
         if native:
-            facts = {"record_stale": (issue.get("title") != card.get("title") or
-                                     not self._ours("card", issue["id"], issue.get("description") or "",
-                                                    card.get("body"))),
-                     "record_priority": card.get("priority")}
+            facts["record_stale"] = text_stale
         if isinstance(kept, dict):
             if "status" in kept:
                 status = card.get("status")
@@ -1303,10 +1348,19 @@ class LinearTransport:
                 facts["initial_priority"] = str(initial)
                 if lin != initial and lin == out_priority(card.get("priority")):
                     facts["record_stale"] = True   # the old initial-bucket exception must be retired
+        live_title = issue.get("title") if self.large else self._live_title(issue, card, native)
+        body = self._body(issue, card, local.get("body"))
+        if self.large and text_stale:
+            # Normalize for collision checking only when the exact pending source has a successful
+            # mutation receipt for this issue and the live bytes still match its exact returned form.
+            source = eg.strip_origin_stamp(self._wire(key, None, local.get("body"))[1])
+            live = issue.get("description") or ""
+            if source is not None and self._stored_is("card", issue["id"], self._exact(source), live):
+                body = _prefix(local.get("body")) + source
         return {"kind": "card", "key": key, **facts, "state": {
             "id": card.get("id"), "status": status, "priority": priority, "assignee": local.get("assignee"),
-            "title": self._unwire(key, local, "title", self._live_title(issue, card, native)),
-            "body": self._unwire(key, local, "body", self._body(issue, card, local.get("body")))}}
+            "title": self._unwire(key, local, "title", live_title),
+            "body": self._unwire(key, local, "body", body)}}
 
     def _local_hash(self, local: dict) -> Optional[str]:
         """The hash of the local comment body as it would be sent; None when it no longer projects."""
@@ -1544,7 +1598,7 @@ class DryRunTransport(LinearTransport):
         failed, _ = self._collect_revisions(revs)
         if self.large:
             queued = self._collect[start:]
-            order = _mutation_order(queued)
+            order = _mutation_order(queued, large=self.large)
             if order:
                 self.recorded.extend(op for op, *_ in self._write_requests(queued, order))
         return failed, False

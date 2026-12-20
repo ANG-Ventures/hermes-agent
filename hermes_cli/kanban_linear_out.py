@@ -452,15 +452,22 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
         return remote == sent
     # A native record must confirm its attachment as well as the live fields. The remote-only baseline is
     # used for collision detection, never as a substitute for the local routing value in the payload.
-    if remote.get("record_stale") or remote.get("partial_record") or ("record_priority" in remote and
+    if remote.get("record_stale") or _incomplete_record(remote, sent) or ("record_priority" in remote and
             remote["record_priority"] != sent["state"]["priority"]):
         return False
     if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
         loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
-    wire = {k: v for k, v in remote.items() if k not in ("record_stale", "partial_record", "initial_priority", "record_priority")}
+    wire = {k: v for k, v in remote.items()
+            if k not in ("record_stale", "partial_record", "record_status", "initial_priority", "record_priority")}
     return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
+
+
+def _incomplete_record(remote: dict, sent: dict) -> bool:
+    return remote.get("partial_record", False) or ("record_status" in remote and (
+        remote["record_status"] != sent["state"]["status"] or
+        remote["record_priority"] != sent["state"]["priority"]))
 
 
 def _rows(conn: sqlite3.Connection, card: str) -> dict:
@@ -698,7 +705,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev)
         return CONFIRMED, ""
-    if remote is None or (raised and (remote == before or remote.get("partial_record"))):
+    if remote is None or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card":
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
