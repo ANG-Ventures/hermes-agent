@@ -5824,6 +5824,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     """linear-sync on the opened board ``conn``: bind, enrol, one inbound poll, then the flush loop. ``(rc, transport)``
     (transport None when it was never bound). ``dry_run``: the same run with :class:`DryRunTransport` (reads go to
     Linear, mutations are recorded, not sent); the caller passes a scratch copy of the board."""
+    import sqlite3
     from hermes_cli import kanban_db_capture as cap, kanban_linear_in as li, kanban_linear_intake as kli
     from hermes_cli import kanban_linear_out as lo, kanban_linear_rebuild as klr, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
@@ -5863,7 +5864,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         # linear-sync first, so the only provider traffic of a bootstrap is the read.
         try:
             got = checkpoint.bootstrap(conn, board, enr, capture, tr)
-        except (checkpoint.CheckpointError, klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+        except (checkpoint.CheckpointError, klt.LinearError, klt.TransportRefused, lc.TokenRefused,
+                lc.TokenPaced, OSError, ValueError, sqlite3.Error) as exc:
             print(f"checkpoint: bootstrap refused: {exc}")
             if "local changes" in str(exc):
                 print("checkpoint: bootstrap never syncs; run an ordinary linear-sync first, then bootstrap again")

@@ -672,6 +672,11 @@ def bootstrap(conn, board, settings, enrollment, tr):
             for kind, key, generation, record in unproven:
                 conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
                              (kind, key, generation, projection_proof(record)))
+        # Commit receipts before publishing clean. Recheck under the same lock order:
+        # a local writer can commit between transactions even with the sync lock held.
+        with kb.write_txn(conn), _lock(_path(db)):
+            now, path, obj = _ready(conn, board, settings, enrollment)
+            _require(now.revision == revision and obj == base, "board changed before checkpoint publication")
             next_obj = {**obj, "version": FORMAT, "generation": now.revision}
             next_obj.pop("excluded", None)
             if pairs:

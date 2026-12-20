@@ -259,6 +259,33 @@ def test_cold_rebuild_refusals_preserve_previous_stage(tmp_path, monkeypatch, ca
     assert stage.read_bytes() == saved and not kb.kanban_db_path().exists()
 
 
+def test_receipts_survive_interrupted_clean_publication(tmp_path, monkeypatch):
+    pilot(tmp_path, monkeypatch)
+    original = cp._changed
+    def interrupt(path, obj, state, **fields):
+        if state == 'clean':
+            raise OSError('interrupted publication')
+        return original(path, obj, state, **fields)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(cp, '_changed', interrupt)
+        step = cli('linear-sync', '--checkpoint-bootstrap')
+        assert step['exit'] == 3 and 'interrupted publication' in step['stdout']
+    assert _proofs() > 0 and cp.read(_witness())['state'] == 'pending'
+    assert cli('linear-sync', '--checkpoint-bootstrap')['exit'] == 0
+    cold(tmp_path, monkeypatch)
+    matched()
+
+
+def test_bootstrap_transport_refusal(tmp_path, monkeypatch):
+    pilot(tmp_path, monkeypatch)
+    def refuse(self):
+        raise lt.TransportRefused('team_pin:issue_outside_team')
+    monkeypatch.setattr(lt.LinearTransport, 'recovery_issues', refuse)
+    step = cli('linear-sync', '--checkpoint-bootstrap')
+    assert step['exit'] == 3 and 'bootstrap refused' in step['stdout']
+    assert _proofs() == 0 and cp.read(_witness())['state'] == 'pending'
+
+
 def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):
     fake, a, *_ = pilot(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:
