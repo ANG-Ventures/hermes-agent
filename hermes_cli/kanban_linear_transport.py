@@ -415,6 +415,7 @@ class LinearTransport:
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
         self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
+        self._before_update = {}
         self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
         viewer = self._memo("viewer", "Viewer", {}).get("viewer") or {}  # before any write is possible
         self.me, self.workspace = viewer.get("id"), (viewer.get("organization") or {}).get("id")
@@ -784,11 +785,21 @@ class LinearTransport:
             node = reply.get("issue")
             if oid and isinstance(node, dict) and node.get("id") == oid and (node.get("team") or {}).get("id") == self.team_id:
                 acknowledged = self._issue_tuple(node)
+                if acknowledged is not None and op == "IssueUpdate":
+                    before = self._before_update.get(oid)
+                    if before is None:
+                        raise TransportRefused("missing_update_baseline")
+                    # An omitted field is never ours. A concurrent edit must still differ at readback.
+                    acknowledged = tuple(new if field in inp else old for field, new, old in zip(
+                        ("title", "description", "stateId", "priority"), acknowledged, before))
                 if acknowledged is not None:
                     with lo._txn(self.conn):
                         self.conn.execute(lo.ISSUE_ACK_SCHEMA)
-                        self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_issue_ack VALUES (?, ?, ?, ?, ?)",
-                                          (oid, *acknowledged))
+                        prior = lo.issue_ack(self.conn, oid)
+                        written = set(prior[4].split()) if prior else set()
+                        written.update(set(inp) & {"title", "description", "stateId", "priority"})
+                        self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_issue_ack VALUES (?, ?, ?, ?, ?, ?)",
+                                          (oid, *acknowledged, " ".join(sorted(written))))
                         if "description" in inp:
                             self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
                     return
@@ -1151,12 +1162,14 @@ class LinearTransport:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
+        if self.large and issue is not None:
+            self._before_update[iid] = self._issue_tuple(issue)
         native = self._native_issue(rev.key) == iid
         previous = self._writable_meta(issue)
         if self.large and previous is not None and self._card_record(issue, rev.key) is None:
             raise TransportRefused("card_record_unverified")
         ack = self._issue_ack(iid)
-        if ack is not None and (issue is None or self._issue_tuple(issue) != ack):
+        if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
             raise TransportRefused("acknowledged_issue_changed")
         if native and issue is not None:
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
@@ -1235,7 +1248,7 @@ class LinearTransport:
                     continue
                 if st[field] == previous["card"][field] or (
                         field == "priority" and out_priority(st[field]) == out_priority(previous["card"][field])):
-                    if ack is None or live == kept[field]:
+                    if ack is None or wire not in ack[4].split() or live == kept[field]:
                         fields.pop(wire)
                         if field == "priority" and live == target and live != kept[field]:
                             del kept[field]   # the provider moved onto the unchanged local bucket
@@ -1246,7 +1259,7 @@ class LinearTransport:
                     fields[wire] = keep_wire
                     unsent.discard(field)
                     continue
-                if live not in (kept[field], target) and not (
+                if ack is None and live not in (kept[field], target) and not (
                         field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
@@ -1258,15 +1271,15 @@ class LinearTransport:
             if self.large:
                 if issue.get("title") == title:
                     update.pop("title", None)
-                elif ack is not None:
+                elif ack is not None and "title" in ack[4].split():
                     update["title"] = title
                 if self._ours("card", iid, issue.get("description"), body):
                     update.pop("description", None)
-                elif ack is not None:
+                elif ack is not None and "description" in ack[4].split():
                     update["description"] = body
                 if fields.get("stateId") == self._states.get(self._native_values(issue)[0]):
                     update.pop("stateId", None)
-                if ack is not None and "priority" in fields and ack[3] != fields["priority"]:
+                if ack is not None and "priority" in ack[4].split() and "priority" in fields and ack[3] != fields["priority"]:
                     update["priority"] = fields["priority"]
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
@@ -1428,7 +1441,12 @@ class LinearTransport:
             actual = self._issue_tuple(issue)
             changes = [f for f, got, expected in zip(("title", "body", "status", "priority"),
                                                      actual or (None,) * 4, ack) if got != expected]
-            facts.update(ack_issue=issue["id"], ack_changes=changes)
+            facts.update(ack_issue=issue["id"], ack_changes=changes, ack_observed=actual)
+            if "priority" in ack[4].split():
+                facts["ack_priority"] = True
+            if "description" in ack[4].split() and card and not self._stored_is(
+                    "card", issue["id"], self._exact(card.get("body")), issue.get("description")):
+                facts["partial_record"] = True
             if not changes:
                 # Use the exact wire baseline (not today’s draft) to recognise an older acknowledged revision.
                 # Only decode the current source if the stored-form receipt also proves that exact source.

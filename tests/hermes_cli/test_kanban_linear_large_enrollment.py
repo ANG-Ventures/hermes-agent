@@ -290,6 +290,10 @@ def test_split_unbound_issue_cannot_gain_a_dependent_record(tmp_path, monkeypatc
         assert kb.get_task(conn, card).title == "later local title"
         assert lo.linear_gate(conn).claim_refusal(conn, card) is not None
     assert _child(tmp_path, store, "verb", "claim", card).returncode != 0
+    released = _child(tmp_path, store, "verb", "linear-release", card, "--stands", "agent")
+    assert released.returncode == 0, released.stderr
+    repaired = _split_sync(tmp_path, _split_process(tmp_path), 0)
+    assert repaired["issues"][iid]["title"] == "later local title"
 
 
 def test_split_comment_waits_for_the_simulated_card_binding(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -311,17 +315,17 @@ def test_split_comment_waits_for_the_simulated_card_binding(tmp_path, monkeypatc
         assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
-@pytest.mark.parametrize("change", ["status", "priority", "same-bucket", "markdown", "person-after-markdown"])
+@pytest.mark.parametrize("change", ["status", "priority", "same-bucket", "markdown", "person-after-markdown", "fold"])
 def test_split_revision_repairs_only_the_matching_record(tmp_path, monkeypatch, all_assignees_spawnable, change):
     conn, _ = _configured(tmp_path, monkeypatch)
     with contextlib.closing(conn):
-        card = kb.create_task(conn, title="first card", body=LARGE_SOURCE, priority=42)
+        card = kb.create_task(conn, title="first card", body=("- item\n" if change == "fold" else "") + LARGE_SOURCE, priority=42)
         other = kb.create_task(conn, title="second card", body=LARGE_SOURCE)
     store = _split_process(tmp_path)
     initial = _split_sync(tmp_path, store, 0)
     iid = next(i for i, issue in initial["issues"].items() if issue["title"] == "first card")
     body = "+ item\n" + LARGE_SOURCE
-    markdown = change in {"markdown", "person-after-markdown"}
+    markdown = change in {"markdown", "person-after-markdown", "fold"}
     with contextlib.closing(kb.connect()) as conn:
         kb.edit_task(conn, other, title="second revision")
         if change == "status":
@@ -448,7 +452,7 @@ def test_native_large_body_binds_and_accepts_shorter_edit(tmp_path, monkeypatch,
         assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
-@pytest.mark.parametrize("priority,bucket", [(73, 2), (43, 3)])
+@pytest.mark.parametrize("priority,bucket", [(73, 2), (43, 3), (42, 1), (42, 2)])
 def test_split_native_priority_preserves_kept_workflow(tmp_path, monkeypatch, all_assignees_spawnable,
                                                       priority, bucket):
     conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE +
@@ -477,14 +481,63 @@ def test_split_native_priority_preserves_kept_workflow(tmp_path, monkeypatch, al
     assert _record(first["issues"][NATIVE])["card"]["priority"] != priority
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, card) == lo.PENDING
+    if priority == 42:
+        priority = 90 if bucket == 1 else 0
+        with contextlib.closing(kb.connect()) as conn:
+            assert kb.edit_task(conn, card, priority=priority)
     result = _split_sync(tmp_path, _split_process(tmp_path), 0)
     issue = result["issues"][NATIVE]
     assert (issue["state"], issue["priority"]) == ("state-todo", bucket)
-    assert _record(issue)["native_kept"] == {"status": "Todo"}
+    assert _record(issue)["native_kept"] == ({"status": "Todo", "priority": 2} if priority == 0 else {"status": "Todo"})
     assert _record(issue)["card"]["priority"] == priority
-    assert not [v for op, v in result["requests"] if op == "IssueUpdate" and v["id"] == NATIVE]
+    if priority in (73, 43):
+        assert not [v for op, v in result["requests"] if op == "IssueUpdate" and v["id"] == NATIVE]
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, card) == lo.CONFIRMED
+
+
+def test_omitted_fields_are_not_acknowledged(tmp_path, monkeypatch):
+    conn, fake = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="first card", body="initial")
+    assert cli("linear-sync")["exit"] == 0
+    issue = next(iter(fake.issues.values()))
+    original = fake._IssueUpdate
+
+    def race(variables):
+        assert "title" not in variables["input"] and "priority" not in variables["input"]
+        issue.update(title="person title", priority=1)
+        return original(variables)
+
+    monkeypatch.setattr(fake, "_IssueUpdate", race)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.edit_task(conn, card, body=LARGE_SOURCE)
+    fake.fail_alias["AttachmentCreate"] = "synthetic rejected attachment"
+    assert cli("linear-sync")["exit"] == 3
+    assert cli("linear-sync")["exit"] == 3
+    assert (issue["title"], issue["priority"]) == ("person title", 1)
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFLICT
+
+
+def test_shrinking_edit_survives_full_batch_of_refusals(tmp_path, monkeypatch):
+    conn, fake = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="alpha card", body="x" * 60000)
+    assert cli("linear-sync")["exit"] == 0
+    issue = next(iter(fake.issues.values()))
+    meta = _record(issue)
+    meta["extended"] = ""
+    meta["extended"] = "x" * (261077 - len(json.dumps(meta).encode()))
+    with contextlib.closing(kb.connect()) as conn:
+        for _ in range(25):
+            kb.add_comment(conn, card, "lane-a", "alpha comment")
+        kb.edit_task(conn, card, body="short")
+    for _ in range(3):
+        if cli("linear-sync")["exit"] == 0:
+            break
+    assert issue["description"] == "short"
+    assert len(_record(issue)["comments"]) == 25
 
 
 def test_split_issue_edit_waits_for_its_metadata(tmp_path, monkeypatch, all_assignees_spawnable):

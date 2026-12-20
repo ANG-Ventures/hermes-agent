@@ -82,7 +82,8 @@ STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT
 # Large enrollment: a successful issue mutation can precede its recoverable attachment. Keep the exact
 # acknowledged provider tuple separately from the latest draft and the last fully confirmed revision.
 ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (linear_id TEXT PRIMARY KEY,"
-                    " title_hash TEXT NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL)")
+                    " title_hash TEXT NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL,"
+                    " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
 # Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
 # text with the same code before judging it. A different text for the field drops the row; unenrol archives it.
@@ -459,12 +460,14 @@ def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
     if remote.get("record_stale") or _incomplete_record(remote, sent) or ("record_priority" in remote and
             remote["record_priority"] != sent["state"]["priority"]):
         return False
+    if remote.get("ack_priority"):
+        loose = ()
     if remote.get("initial_priority") == _guard("priority", remote["state"]["priority"]):
         loose = (*loose, "priority")
     strip = lambda p: {**p, "state": {k: v for k, v in p["state"].items() if k not in GUARDED}}  # noqa: E731
     wire = {k: v for k, v in remote.items()
             if k not in ("record_stale", "partial_record", "record_status", "initial_priority", "record_priority",
-                         "ack_issue", "ack_changes")}
+                         "ack_issue", "ack_changes", "ack_observed", "ack_priority")}
     return strip(wire) == strip(sent) and all(
         _guard(f, _guarded(remote)[f]) == _guard(f, _guarded(sent)[f]) for f in GUARDED if f not in loose)
 
@@ -517,7 +520,7 @@ def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -
 def issue_ack(conn: sqlite3.Connection, iid: str) -> Optional[tuple]:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'kanban_linear_out_issue_ack'").fetchone():
         return None
-    row = conn.execute("SELECT title_hash, body_hash, status, priority FROM kanban_linear_out_issue_ack "
+    row = conn.execute("SELECT title_hash, body_hash, status, priority, written FROM kanban_linear_out_issue_ack "
                        "WHERE linear_id = ?", (iid,)).fetchone()
     return tuple(row) if row is not None else None
 
@@ -729,7 +732,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
-    if remote is None or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
+    if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card":
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
@@ -962,6 +965,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
                 break
             if first:
                 first = False
+                pending_ack = getattr(transport, "pending_issue_ack", None)
+                if pending_ack and getattr(transport, "large", False):
+                    cards.sort(key=lambda key: not pending_ack(key))
                 for card in cards:
                     if _conflicted(conn, card):
                         out[card] = Outcome(CONFLICT, "conflict_recorded")
@@ -1094,7 +1100,11 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                 break
         for i, (card, rev, before) in enumerate(to_send):
             if i in own and getattr(transport, "size_refused", lambda _: False)(raised[i]):
-                stop(card, PENDING, raised[i])
+                if rev.kind == "card":
+                    stop(card, PENDING, raised[i])
+                else:
+                    tally[card][2] = tally[card][2] or raised[i]
+                    tally[card][3].add(rev.key)
                 continue
             if i not in after:
                 stop(card, PENDING, "read_failed")
@@ -1152,7 +1162,12 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
                                    "'origin:' line; change that first line in Linear, then release again")
         with _txn(conn):
-            _drop_issue_ack(conn, first.get("ack_issue"))
+            if first.get("ack_issue"):
+                observed = first.get("ack_observed")
+                if not observed:
+                    raise LinearOutRefused("linear_conflict_unstable", "missing issue state at release")
+                conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
+                             "WHERE linear_id=?", (*observed, first["ack_issue"]))
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
