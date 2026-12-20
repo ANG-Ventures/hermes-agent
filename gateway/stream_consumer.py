@@ -618,6 +618,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                 # segment boundary queued ahead of withdraw()'s _DONE (Prism 7ba620b2eecb).
                 if self._withdraw_requested:
                     self._internal_held = []
+                    # A relay draft stream has no preview id to delete: seal it in place.
+                    await self._abandon_native_stream()
                     await self._suppress_silence_marker()
                     logger.info("Withdrew streamed reply of a drain-interrupted turn (chat=%s)", self.chat_id)
                     return
@@ -1073,7 +1075,11 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         """Best-effort final edit on task cancel: finalize=True so REQUIRES_EDIT_FINALIZE
         platforms apply formatting; is_turn_final=False because this handler owns the flags.
         Only a successful edit confirms delivery — a partial send may be just "Let me
-        search…", not the answer."""
+        search…", not the answer.  A withdrawn turn publishes nothing, even when the cancel
+        lands mid-withdrawal (a slow preview delete outlasting the gateway's stream wait)."""
+        if self._withdraw_requested:
+            await self._abandon_native_stream()
+            return
         best_effort_ok = False
         if self._accumulated and self._message_id:
             with contextlib.suppress(Exception):

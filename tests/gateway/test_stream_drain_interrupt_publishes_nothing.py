@@ -13,6 +13,7 @@ runner is draining, and drive the real ``GatewayStreamConsumer.run()``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -131,4 +132,61 @@ async def test_drain_interrupted_stream_sends_no_queued_commentary():
     _finish(consumer, draining=True)
     await asyncio.wait_for(consumer.run(), 5)
     assert _visible_texts(adapter) == []
+    assert not consumer.final_response_sent
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_cancelled_mid_delete_publishes_nothing():
+    """Prism 0fba73f8979c: the preview delete outlasts the gateway's 5 s stream wait and the task
+    is cancelled. _on_cancelled() must not finalize the partial (plus the unseen delta) by edit."""
+    adapter = _edit_adapter()
+    delete_started = asyncio.Event()
+
+    async def _blocking_delete(*_a, **_k):
+        delete_started.set()
+        await asyncio.Event().wait()  # until cancelled
+
+    adapter.delete_message = AsyncMock(side_effect=_blocking_delete)
+    consumer = GatewayStreamConsumer(adapter, "chat-1", StreamConsumerConfig(edit_interval=1000.0))
+    task = asyncio.create_task(consumer.run())
+    try:
+        consumer.on_delta("Let me check the build log for the failing ")
+        for _ in range(100):
+            if adapter.send.await_count:
+                break
+            await asyncio.sleep(0.02)
+        assert adapter.send.await_count == 1  # visible preview
+        consumer.on_delta("test, then rerun it.")  # queued, never shown (edit interval)
+        _finish(consumer, draining=True)
+        await asyncio.wait_for(delete_started.wait(), 5)
+        task.cancel()  # what _await_stream_task does after its 5 s wait
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+    edits = [c.kwargs.get("content", "") for c in adapter.edit_message.call_args_list]
+    assert not any(e.strip() for e in edits), edits
+    assert not consumer.final_response_sent
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_seals_relay_slack_draft_stream():
+    """Prism (7ba620b2eecb comment): a successful relay Slack draft frame arms an open stream with
+    no preview id; withdrawal must close it through the draft-abandon path."""
+    from tests.gateway.test_stream_abandon_on_turn_death import _consumer
+
+    consumer, adapter, transport = _consumer()
+    task = asyncio.create_task(consumer.run())
+    try:
+        consumer.on_delta("partial answer on screen")
+        for _ in range(100):
+            if adapter._open_draft_by_chat:
+                break
+            await asyncio.sleep(0.02)
+        assert adapter._open_draft_by_chat, "one successful draft frame should arm the stream"
+        consumer.withdraw()
+        await asyncio.wait_for(task, 5)
+    finally:
+        task.cancel()
+    assert not adapter._open_draft_by_chat, "withdrawal left the draft stream open"
     assert not consumer.final_response_sent
