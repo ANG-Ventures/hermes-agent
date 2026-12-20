@@ -1809,6 +1809,7 @@ class GatewayTurnMixin:
         logging, resume-pending clear, empty-response normalization, and identity-guarded
         post-compression session_id propagation. Returns
         ``(response, _intentional_silence, agent_messages)``."""
+        from agent.conversation_loop import is_interrupt_placeholder
         from gateway.run import (
             _is_gateway_hidden_reasoning_incomplete_turn, _normalize_empty_agent_response,
             _sanitize_gateway_final_response, _should_clear_resume_pending_after_turn,
@@ -1817,6 +1818,12 @@ class GatewayTurnMixin:
         # Hidden-reasoning-only retry exhaustion: the loop's sentinel text doubles as final_response
         # and would be delivered verbatim (peer agents would ingest it as a completed turn).
         if _is_gateway_hidden_reasoning_incomplete_turn(agent_result):
+            response = ""
+        # An interrupted turn has no answer. Its final_response is the loop's placeholder naming where it
+        # was cut ("Operation interrupted: retrying API call after error ..."); sent, it is also ledgered
+        # as the final reply, and the boot sweep then clears resume_pending for a turn that never finished.
+        _interrupted = bool(agent_result.get("interrupted"))
+        if _interrupted and is_interrupt_placeholder(response):
             response = ""
         # A queued (/queue) chain's TERMINAL turn owns the silence verdict, not the event that
         # opened the chain: an internal follow-up, or a message not addressed to the bot, may go
@@ -1888,6 +1895,11 @@ class GatewayTurnMixin:
                     # A long internal reply delivered despite its marker: drop the marker lines.
                     response = strip_internal_silence_marker_lines(response)
                 response = strip_trailing_silence_marker(response)
+
+        # A turn the shutdown drain interrupted is resumed at the next boot, which owns its reply:
+        # nothing it holds now (partial prose, the never-started hint) may be sent or ledgered.
+        if _interrupted and getattr(self, "_draining", False):
+            response = ""
 
         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
         # if the binding still points at the session this run was launched against.
