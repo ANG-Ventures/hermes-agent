@@ -62,6 +62,9 @@ class FakeLinear:
         data, errors = getattr(self, f"_{op}")(v)
         if op == "Issues":
             self.issue_queries.append(req["query"])
+        if op in ("ReadBatch", "Comment") and "id body user { id }" not in req["query"]:
+            for c in (data.get("comments") or {}).get("nodes", []) + ([data["comment"]] if data.get("comment") else []):
+                c.pop("user", None)
         if op in ("Issues", "ReadBatch", "Issue", "Comment"):
             # Only return attachment pagination evidence when that selection really went on the wire.
             connection = data.get("issues") or {}
@@ -117,7 +120,7 @@ class FakeLinear:
             got, _ = self._Issue({"id": iid})
             if got["issue"] is not None:
                 issues.append(got["issue"])
-        comments = [{"id": c["id"], "body": c["body"], "issue": {"id": c["issue"]}}
+        comments = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}, "issue": {"id": c["issue"]}}
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
@@ -169,7 +172,8 @@ class FakeLinear:
         c = self.comments.get(v["id"])
         if c is None:
             return {"comment": None}, "Entity not found: Comment"
-        return {"comment": {"id": c["id"], "body": c["body"], "issue": self._node(self.issues[c["issue"]])}}, None
+        return {"comment": {"id": c["id"], "body": c["body"], "user": {"id": c["user"]},
+                            "issue": self._node(self.issues[c["issue"]])}}, None
 
     def _Comments(self, v):
         i = self.issues[v["id"]]
@@ -423,6 +427,51 @@ def test_comment_and_link_are_sent_and_read_back(board):
     (comment,) = fake.comments.values()
     assert comment["body"] == "synthetic comment one" and comment["issue"] == cid
     assert uuid.UUID(comment["id"]).version == 4 and "lane-b" not in fake.sent_text()
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("torn", ["exact", "rewritten"])
+def test_comment_create_without_index_retries_without_posting_again(board, batched, torn):
+    fake = FakeLinear()
+    tr = _transport(board, fake, real_text=True)
+    card = kb.create_task(board, title="alpha card")
+    assert lo.flush(board, card, tr).status == lo.CONFIRMED
+    body = "# Heading\r\n+ café ✓  \r\nnext line"
+    key = str(kb.add_comment(board, card, "lane-a", body))
+    original = fake._CommentCreate
+
+    def lose_index(v):
+        if torn == "rewritten":
+            v = {"input": {**v["input"], "body": body.replace("\r\n", "\n")}}
+        result = original(v)
+        if not batched:
+            raise TimeoutError("crash after provider create")
+        return result
+
+    fake._CommentCreate = lose_index
+    if batched:
+        fake.fail_alias["AttachmentCreate"] = "synthetic failed index write"
+    send = (lambda t: lo.flush_cards(board, [card], t)[card]) if batched else (lambda t: lo.flush(board, card, t))
+    assert send(tr).status == lo.PENDING
+    assert lo.Gate(tr).claim_refusal(board, card) == lo.REFUSE_PENDING
+    iid, cid = _rid(board, "card", card), _rid(board, "comment", key)
+    url = tr._url(card)
+    assert key not in fake.issues[iid]["attachments"][url]["metadata"]["comments"]
+
+    del tr  # a new client, no mutation-return or in-process observation can authorize retry
+    retry = lt.LinearTransport(board, TEAM, NS, lambda: "token-synthetic", ORG, post=fake.post,
+                               sleep=lambda _: None, real_text=True)
+    out = send(retry)
+    assert fake.ops().count("CommentCreate") == 1 and set(fake.comments) == {cid}
+    index = fake.issues[iid]["attachments"][url]["metadata"]["comments"]
+    if torn == "rewritten":
+        assert (out.status, out.reason) == (lo.PENDING, f"comment {key}: comment_body_mismatch")
+        assert key not in index
+        assert lo.Gate(retry).claim_refusal(board, card) == lo.REFUSE_PENDING
+    else:
+        assert out.status == lo.CONFIRMED
+        assert index[key] == lt.comment_entry(cid, body)
+        assert lo.Gate(retry).claim_refusal(board, card) is None
 
 
 def test_link_does_not_wait_forever_on_a_reserved_but_never_created_child(board):

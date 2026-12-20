@@ -56,6 +56,7 @@ from hermes_cli.kanban_db import VALID_LINK_KINDS
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
+from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, comment_entry
 
 RESULT_SCHEMA = "linear-stage-show/1"
 UNAVAILABLE = tuple(sorted((
@@ -168,10 +169,17 @@ def _verify_details(rows, task_ids, active_pairs):
                 raise ValueError
             for c in comments:
                 cid, remote = c["id"], c["remote_id"]
-                if (set(c) != {"id", "remote_id", "body"} or type(cid) is not int or cid < 1 or cid in seen_local
+                if (set(c) - {COMMENT_EXACT_V1} != {"id", "remote_id", "body"}
+                        or type(cid) is not int or cid < 1 or cid in seen_local
                         or not _UUID_RE.fullmatch(remote) or remote in seen_remote or not isinstance(c["body"], str)):
                     raise ValueError
                 c["body"].encode("utf-8", "strict")
+                if COMMENT_EXACT_V1 in c:
+                    if c.pop(COMMENT_EXACT_V1) != comment_entry(remote, c["body"])[COMMENT_EXACT_V1]:
+                        raise ValueError
+                    c["body_verification"] = "exact"
+                else:
+                    c["body_verification"] = "stored_form"  # includes stages made before exact verification
                 seen_local.add(cid)
                 seen_remote.add(remote)
             out[tid] = d
@@ -271,6 +279,23 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
     removed = details[task_id]["removed_links"] if details is not None else []
     parent_links = sorted((p, k) for p, c, k in active if c == task_id)
     child_links = sorted((c, k) for p, c, k in active if p == task_id)
+    recovery_view = {}
+    if details is not None:
+        comments = details[task_id]["comments"]
+        unbound = details[task_id]["unbound_comments"]
+        exact = sum(c["body_verification"] == "exact" for c in comments)
+        legacy = len(comments) - exact
+        coverage = ("mixed" if exact and (legacy or unbound) else "exact" if exact else
+                    "legacy" if legacy else "unbound" if unbound else "none")
+        recovery_view = {"comments": comments, "recovery": {
+            "completeness": "unknown", "comment_coverage": coverage,
+            "comment_text": f"{exact} exact projected UTF-8, {legacy} stored form only; author/time unavailable",
+            "card_body": "source projection; origin header and original nullness unavailable",
+            "unbound_comments": unbound,
+            "removed_parents": [link["id"] for link in removed], "removed_links": removed,
+            "removed_link_kind": ("unavailable" if all(link["kind"] is None for link in removed) else
+                                  "partial" if any(link["kind"] is None for link in removed) else "exact"),
+        }}
     return {
         "schema": RESULT_SCHEMA,
         "task": {"id": task_id, "title": title, "body": description, "status": status, "assignee": None},
@@ -282,12 +307,5 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
         "parent_links": [{"id": p, "kind": k} for p, k in parent_links],
         "child_links": [{"id": c, "kind": k} for c, k in child_links],
         "unavailable": [x for x in UNAVAILABLE if details is None or x != "comments"],
-        **({"comments": details[task_id]["comments"], "recovery": {
-            "completeness": "unknown", "comment_text": "Linear stored form; exact source bytes unavailable",
-            "card_body": "source projection; origin header and original nullness unavailable",
-            "unbound_comments": details[task_id]["unbound_comments"],
-            "removed_parents": [link["id"] for link in removed], "removed_links": removed,
-            "removed_link_kind": ("unavailable" if all(link["kind"] is None for link in removed) else
-                                  "partial" if any(link["kind"] is None for link in removed) else "exact"),
-        }} if details is not None else {}),
+        **recovery_view,
     }

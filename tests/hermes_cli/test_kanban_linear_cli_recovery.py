@@ -133,6 +133,62 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert json.loads(kanban_tools._handle_show({"board": "named", "task_id": card})) == got
 
 
+@pytest.mark.parametrize("history", ["exact", "mixed", "legacy", "unbound"])
+def test_config_only_recovery_comment_byte_coverage(tmp_path, monkeypatch, history):
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        tid = kb.create_task(source, title="alpha card")
+        text = "# Heading\r\n+ café ✓  \r\nnext line"
+        keys = [kb.add_comment(source, tid, "synthetic", text) for _ in range(2)]
+    assert cli("linear-sync")["exit"] == 0
+    issue, = fake.issues.values()
+    record = next(iter(issue["attachments"].values()))["metadata"]["comments"]
+    remote_ids = [record[str(key)]["id"] for key in keys]
+    assert len(set(remote_ids)) == 2
+    legacy = {"exact": 0, "mixed": 1, "legacy": 2, "unbound": 0}[history]
+    for key, cid in zip(keys[:legacy], remote_ids):
+        record[str(key)] = {"id": cid, "h": lt.comment_hash(text)}
+        fake.comments[cid]["body"] = text.replace("\r\n", "\n")
+    if history == "unbound":
+        record.clear()
+        fake.comments.clear()
+    if history != "exact":
+        fake.person_comment(issue["id"], str(uuid.uuid4()), text)
+
+    fresh = tmp_path / "config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0, step
+    view = json.loads(cli("show", tid, "--json")["stdout"])
+    assert json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": tid})) == view
+    display = cli("show", tid)
+    assert display["exit"] == 0 and f"Comments [{history}]" in display["stdout"]
+    assert "author/time unavailable" in display["stdout"]
+    assert view["recovery"]["comment_coverage"] == history
+    assert view["recovery"]["unbound_comments"] == (history != "exact")
+    assert [c["body_verification"] for c in view["comments"]] == (
+        [] if history == "unbound" else ["stored_form"] * legacy + ["exact"] * (2 - legacy))
+    assert not kb.kanban_db_path().exists()
+    if history != "exact":
+        return
+    assert [c["body"].encode("utf-8") for c in view["comments"]] == [text.encode("utf-8")] * 2
+    path, _, _ = recovery.location("default")
+    before = path.read_bytes()
+    fake.comments[remote_ids[0]]["body"] = text.replace("\r\n", "\n")
+    assert lt.comment_hash(fake.comments[remote_ids[0]]["body"]) == lt.comment_hash(text)
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "exact comment body" in step["stderr"], step
+    assert path.read_bytes() == before
+    assert json.loads(cli("show", tid, "--json")["stdout"]) == view
+
+
 @pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
 def test_deferred_cli_unlink_after_two_comments(tmp_path, monkeypatch, kind):
     from tools.registry import registry
