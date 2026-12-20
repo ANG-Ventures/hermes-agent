@@ -120,7 +120,8 @@ class FakeLinear:
             got, _ = self._Issue({"id": iid})
             if got["issue"] is not None:
                 issues.append(got["issue"])
-        comments = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}, "issue": {"id": c["issue"]}}
+        comments = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]},
+                     "issue": {"id": c["issue"], "team": {"id": self.issues[c["issue"]]["team"]}}}
                     for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
         return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
 
@@ -474,6 +475,36 @@ def test_comment_create_without_index_retries_without_posting_again(board, batch
         assert lo.Gate(retry).claim_refusal(board, card) is None
 
 
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("fault", ["team", "parent", "actor"])
+def test_comment_refusal_does_not_return_foreign_text(board, caplog, batched, fault):
+    fake = FakeLinear()
+    tr = _transport(board, fake, real_text=True)
+    card = kb.create_task(board, title="alpha card")
+    other = kb.create_task(board, title="other card")
+    assert all(o.status == lo.CONFIRMED for o in lo.flush_cards(board, [card, other], tr).values())
+    key = str(kb.add_comment(board, card, "lane-a", "alpha comment"))
+    snap = lo._next(board, lo.cap.enrollment(board), tr, card, "comment", key)[1]
+    iid = _rid(board, "card", card)
+    cid = _rid(board, "comment", key)
+    fake._CommentCreate({"input": {"id": cid, "issueId": iid, "body": "foreign sentinel 301"}})
+    if fault == "team":
+        fake.issues[iid]["team"] = "other team"
+    elif fault == "parent":
+        fake.comments[cid]["issue"] = _rid(board, "card", other)
+    else:
+        fake.comments[cid]["user"] = PERSON
+    if batched:
+        tr.prefetch([snap])
+    expected = {"team": "team_pin:issue_outside_team", "parent": "comment_identity_mismatch",
+                "actor": "comment_actor_mismatch"}[fault]
+    assert tr.read("comment", snap.remote_id) == {"comment_refusal": expected}
+    tr.end_batch()
+    out = lo.flush_cards(board, [card], tr)[card]
+    assert (out.status, out.reason) == (lo.PENDING, f"comment {key}: {expected}")
+    assert "foreign sentinel 301" not in caplog.text
+
+
 def test_link_does_not_wait_forever_on_a_reserved_but_never_created_child(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
@@ -810,7 +841,7 @@ def test_confirmed_comment_edit_conflicts_without_recreating_it(tmp_path, monkey
         creates = [v["input"]["id"] for op, v in fake.requests[request_start:] if op == "CommentCreate"]
         expected_create = [_rid(conn, "comment", str(fresh))] if fresh is not None and attempt == 0 else []
         assert creates == expected_create
-        assert fake.http[start:].count("WriteBatch") == len(expected_create)
+        assert fake.http[start:].count("WriteBatch") == 2 * len(expected_create)
         assert fake.comments[rid]["body"] == original
         assert conn.execute("SELECT body FROM task_comments WHERE id = ?", (cid,)).fetchone()[0] == edited
         assert lo.unconfirmed(conn, card) == pending

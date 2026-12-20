@@ -321,7 +321,17 @@ def test_comment_confirmation_requires_exact_provider_readback(tmp_path, monkeyp
                 entry.clear()
                 entry.update(id=node["id"], h=lt.comment_hash(body))
 
-    fake.after_write = change_after_mutation
+    if fault in ("id", "index"):
+        attach = fake._AttachmentCreate
+
+        def corrupt_index(variables):
+            result = attach(variables)
+            change_after_mutation()
+            return result
+
+        monkeypatch.setattr(fake, "_AttachmentCreate", corrupt_index)
+    else:
+        fake.after_write = change_after_mutation
     for _ in range(2):
         step = cli("linear-sync")
         assert step["exit"] == (3 if fault else 0), step
@@ -332,6 +342,8 @@ def test_comment_confirmation_requires_exact_provider_readback(tmp_path, monkeyp
                 assert lo.Gate(None).claim_refusal(conn, card) == lo.REFUSE_PENDING
     assert _ops(fake).count("CommentCreate") == 1
     (node,) = fake.comments.values()
+    if fault in ("rewrite", "normalized", "actor"):
+        assert key not in next(iter(fake.issues[node["issue"]]["attachments"].values()))["metadata"]["comments"]
     if not fault:
         assert node["body"].encode("utf-8") == body.encode("utf-8")
 

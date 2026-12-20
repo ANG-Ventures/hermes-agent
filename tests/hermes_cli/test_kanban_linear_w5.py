@@ -371,9 +371,8 @@ def test_two_processes_race_claim_on_a_confirmed_card_twenty_times(tmp_path, mon
 
 
 def test_a_process_killed_after_the_batch_mutation_resumes_without_a_second_create(tmp_path, monkeypatch):
-    """B1: killed right after the batch's one mutation request (issue, its comments and its record all landed),
-    before the read-back and ``_confirm``: a fresh linear-sync confirms everything from its pre-read and creates
-    nothing a second time."""
+    """Killed after the create batch, before provider readback and the index write. A fresh sync publishes only
+    the verified index and creates no issue or comment a second time."""
     conn = _cli_board(tmp_path, monkeypatch)
     card = kb.create_task(conn, title="alpha card", body="synthetic fixture note")
     for n in range(3):
@@ -398,5 +397,4 @@ def test_a_process_killed_after_the_batch_mutation_resumes_without_a_second_crea
         iid = _rid(conn, "card", card)
     assert list(st["issues"]) == [iid] and len(st["comments"]) == 3
     again = [op for op, _ in st["requests"][n:]]
-    assert not {"IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate"} & set(again), again
-    assert "WriteBatch" not in st["http"][len(st["http"]) - len(again):], st["http"]   # confirmed by reads only
+    assert again.count("AttachmentCreate") == 1 and not {"IssueCreate", "IssueUpdate", "CommentCreate"} & set(again), again

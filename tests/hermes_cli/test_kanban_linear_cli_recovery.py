@@ -189,6 +189,50 @@ def test_config_only_recovery_comment_byte_coverage(tmp_path, monkeypatch, histo
     assert json.loads(cli("show", tid, "--json")["stdout"]) == view
 
 
+@pytest.mark.parametrize("lost", ["CommentCreate", "AttachmentCreate"])
+def test_rewritten_create_cannot_poison_other_exact_comments(tmp_path, monkeypatch, lost):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        card = kb.create_task(conn, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    good_body = "# Heading\r\n+ café ✓  \r\nexact"
+    bad_body = "# Heading\r\n+ café ✓  \r\nrewrite"
+    with contextlib.closing(kb.connect()) as conn:
+        good = [kb.add_comment(conn, card, "synthetic", good_body)]
+        bad = kb.add_comment(conn, card, "synthetic", bad_body)
+        good.append(kb.add_comment(conn, card, "synthetic", good_body))
+    create = fake._CommentCreate
+
+    def rewrite_one(variables):
+        inp = variables["input"]
+        if inp["body"] == bad_body:
+            variables = {"input": {**inp, "body": bad_body.replace("\r\n", "\n")}}
+        return create(variables)
+
+    monkeypatch.setattr(fake, "_CommentCreate", rewrite_one)
+    fake.lose.add(lost)
+    first = cli("linear-sync")
+    assert first["exit"] == 3, first  # lost reply may be reported as uncertain
+    retry = cli("linear-sync")
+    assert retry["exit"] == 3 and "comment_body_mismatch" in retry["stdout"], retry
+    assert fake.ops().count("CommentCreate") == len(fake.comments) == 3
+    issue, = fake.issues.values()
+    index = next(iter(issue["attachments"].values()))["metadata"]["comments"]
+    assert set(index) == set(map(str, good)) and str(bad) not in index
+    fresh = tmp_path / "mixed-config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    view = json.loads(cli("show", card, "--json")["stdout"])
+    assert [(c["id"], c["body"], c["body_verification"]) for c in view["comments"]] == [
+        (key, good_body, "exact") for key in good]
+    assert view["recovery"]["unbound_comments"]
+
+
 @pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
 def test_deferred_cli_unlink_after_two_comments(tmp_path, monkeypatch, kind):
     from tools.registry import registry

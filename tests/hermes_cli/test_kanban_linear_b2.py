@@ -49,7 +49,7 @@ def _id(step: dict) -> str:
 
 # --- P1: deferred send ----------------------------------------------------------------------------------------------
 
-def test_p1_fifty_verbs_on_a_deferred_board_make_no_request_and_the_next_sync_sends_them_in_eight(
+def test_p1_fifty_deferred_verbs_make_no_requests_then_sync_in_two_batches(
         tmp_path, monkeypatch, all_assignees_spawnable):
     fake = FakeLinear()
     _linear_home(tmp_path, monkeypatch, fake, send="deferred")
@@ -75,7 +75,8 @@ def test_p1_fifty_verbs_on_a_deferred_board_make_no_request_and_the_next_sync_se
     n = len(fake.http)
     step = cli("linear-sync")
     assert step["exit"] == 0, step
-    assert len(fake.http) - n <= 8, fake.http[n:]
+    assert fake.http[n:] == ["Viewer", "Issues"] + ["ReadBatch", "WriteBatch", "ReadBatch",
+                                                    "WriteBatch", "ReadBatch"] * 2, fake.http[n:]
     assert len(fake.issues) == 10 and len(fake.comments) == 40
     with contextlib.closing(kb.connect()) as conn:
         assert {lo.card_state(conn, c) for c in cards} == {lo.CONFIRMED}
@@ -142,8 +143,8 @@ def test_p1_a_gating_parent_pending_on_a_deferred_board_is_flushed_by_the_claim_
 
 
 @pytest.mark.parametrize("send", [None, "inline"])
-def test_p1_an_inline_board_sends_each_verb_as_on_main(tmp_path, monkeypatch, all_assignees_spawnable, send):
-    """The per-verb request sequence of main (11a5f716), each verb a fresh process; ``send: inline`` is the same."""
+def test_p1_an_inline_board_sends_each_verb_immediately(tmp_path, monkeypatch, all_assignees_spawnable, send):
+    """Both default and explicit inline send in a fresh process, with a second write phase only for comments."""
     fake = FakeLinear()
     _linear_home(tmp_path, monkeypatch, fake, send=send)
     seen = []
@@ -160,7 +161,7 @@ def test_p1_an_inline_board_sends_each_verb_as_on_main(tmp_path, monkeypatch, al
         assert step["exit"] == 0 and "linear:" not in step["stdout"], step
         seen.append(fake.http[n:])
     assert seen == [["Viewer", "ReadBatch", "Team", "WriteBatch", "ReadBatch"],
-                    ["Viewer", "ReadBatch", "WriteBatch", "ReadBatch"],
+                    ["Viewer", "ReadBatch", "WriteBatch", "ReadBatch", "WriteBatch", "ReadBatch"],
                     ["Viewer", "ReadBatch", "Team", "WriteBatch", "ReadBatch"]], seen
     with contextlib.closing(kb.connect()) as conn:
         assert lo.card_state(conn, tid) == lo.CONFIRMED

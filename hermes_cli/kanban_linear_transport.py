@@ -28,12 +28,10 @@ replay recorded GraphQL replies and never touch the network.
   its intake-encoded local text has the decoded person's text as its Linear form (:meth:`LinearTransport._wire`).
 * **The gate's transport.** :func:`build` gives ``kanban_linear_out.linear_gate`` the board's settings unbound; a
   flush binds them to the connection it runs on (this class reads and writes that board's OUT tables).
-* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions; by default three requests:
-  :meth:`LinearTransport.prefetch` (one aliased read of every issue and comment they touch), :meth:`send_batch` (the
-  same ``send`` code run against a local copy of what the writes would leave, every mutation queued, then one aliased
-  mutation request: objects in order, each issue's metadata record last) and a second ``prefetch`` as the read-back.
-  With ``enrollment_profile: large`` the write splits at the measured JSON request budget. Each revision is
-  decided and confirmed on its own; a reply is never trusted, only the read-back.
+* **Batches (B1).** ``kanban_linear_out.flush_cards`` sends up to :data:`BATCH` revisions. Card/link batches use
+  one read, one aliased mutation and one read-back. New comments add one batched provider read and one batched
+  index write: simulated creates cannot authorize an index. With ``enrollment_profile: large``, both write phases
+  split at the measured JSON request budget. Each revision confirms only on its own matching read-back.
 * **Stored form (W7, card only).** IssueCreate / IssueUpdate ask for ``issue { id description }``. Successful
   replies to writes carrying text can record a card's sent/stored hashes; see :meth:`LinearTransport._ours`.
   Comments do not use mutation replies: their index binds the projected source bytes to the remote ID, and
@@ -115,7 +113,7 @@ READ_BATCH = ("query ReadBatch($issues: [ID!], $comments: [ID!], $ni: Int!, $nc:
               " issues(first: $ni, includeArchived: true, filter: { id: { in: $issues } }) {"
               f" nodes {{ {_ISSUE_WITH_LINK_SOURCE} }} }}"
               " comments(first: $nc, includeArchived: true, filter: { id: { in: $comments } }) {"
-              " nodes { id body user { id } issue { id } } } }")
+              " nodes { id body user { id } issue { id team { id } } } } }")
 _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear holds it (see _put_meta)
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
@@ -422,6 +420,7 @@ class LinearTransport:
         self.native_skipped: set = set()  # issue ids seen without our metadata record: not taken in
         self._pre: Optional[dict] = None   # B1: {"issue": {id: node | None}, "comment": {id: node | None}} read now
         self._collect: Optional[list] = None   # B1: mutations queued, not sent, while a batch is put together
+        self._planned_comments: Optional[dict] = None  # live batch preflight only; never merges into simulated metadata
         self._sim_issues: dict = {}     # issue id -> the issue as it would read after the queued writes
         self._before_update = {}
         self._sim_comments: dict = {}   # comment id -> {"id", "body", "issue"}
@@ -534,8 +533,12 @@ class LinearTransport:
                 if node is None:
                     return {"comment": None}, "entity not found: comment"
                 iid = (node.get("issue") or {}).get("id")
+                if iid in self._sim_issues:
+                    return {"comment": {**node, "issue": copy.deepcopy(self._sim_issues[iid])}}, ""
                 if iid in self._pre["issue"] and self._pre["issue"][iid] is not None:
                     return {"comment": {**node, "issue": copy.deepcopy(self._pre["issue"][iid])}}, ""
+                # Do not chase an unexpected or unreadable parent with an individual request.
+                return {"comment": node}, ""
         return None
 
     def _card_iid(self, card: str) -> Optional[str]:
@@ -599,20 +602,56 @@ class LinearTransport:
         return len(READ_DELAYS)
 
     def send_batch(self, revs: list) -> tuple[dict, bool]:
-        """Put ``revs`` together through :meth:`send` against the prefetch copy, then send the queued mutations:
-        objects in order (issue before comments), then the last metadata record for each issue. The large profile
-        splits that ordered stream into byte-bounded requests; an uncertain chunk stops the stream.
-        ``({index: why}, alias_failed)``: ``why`` names the revision's refusal or its own alias error; ``alias_failed``:
-        the reply named a failed alias, or an error no alias owns. A request with no usable reply raises :class:`LinearError` (every revision
-        uncertain; resent next time under the same ids)."""
+        """Queue object writes, then verify comments against the provider before queuing index writes.
+
+        Both phases use byte-bounded batches on large boards. A failed or uncertain chunk stops its phase;
+        a subsequent read can still prove individual writes landed. Return per-revision failures and whether
+        a reply named an alias or request-wide error. The caller's final readback confirms delivery.
+        """
         self._collect, self._sim_issues, self._sim_comments = [], {}, {}
+        self._planned_comments = {}
         try:
             failed, owners = self._collect_revisions(revs)
             queued = self._collect
+            comments = [i for i, rev in enumerate(revs) if rev.kind == "comment" and i not in failed]
         finally:
+            self._planned_comments = None
             self._collect, self._sim_issues, self._sim_comments = None, {}, {}
+        uncertain = None
+        try:
+            alias_error = self._write_batch(revs, failed, owners, queued)
+        except LinearError as exc:
+            if not comments:
+                raise
+            # A lost create reply is not evidence either way. Only the fresh read below can authorize an index.
+            uncertain, alias_error = exc, False
+        if comments:
+            if queued or self._pre is None:
+                self.prefetch([revs[i] for i in comments])
+            self._collect, self._sim_issues, self._sim_comments = [], {}, {}
+            try:
+                owners = []
+                for i in comments:
+                    start = len(self._collect)
+                    try:
+                        self._publish_comment(revs[i])
+                    except TransportRefused as exc:
+                        failed.setdefault(i, f"comment {revs[i].key}: {exc.code}")
+                    owners.extend([i] * (len(self._collect) - start))
+                queued = self._collect
+            finally:
+                self._collect, self._sim_issues, self._sim_comments = None, {}, {}
+            try:
+                alias_error = self._write_batch(revs, failed, owners, queued) or alias_error
+            except LinearError as exc:
+                uncertain = exc
+        if uncertain is not None:
+            raise uncertain  # final readback can still confirm every visible success
+        return failed, alias_error
+
+    def _write_batch(self, revs: list, failed: dict, owners: list, queued: list) -> bool:
         if not queued:
-            return failed, False
+            return False
         order = _mutation_order(queued, large=self.large)
         for op, doc, variables, alias_of in self._write_requests(queued, order):
             data, err, paths = self._request(op, doc, variables)
@@ -635,8 +674,8 @@ class LinearTransport:
                         failed.setdefault(i, f"{revs[i].kind} {revs[i].key}: {queued[n][0]} not applied")
             if err:
                 # Don't send later chunks built on this one's possibly unapplied writes. Read back what landed.
-                return failed, True
-        return failed, False
+                return True
+        return False
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
         failed, owners = {}, []
@@ -980,7 +1019,7 @@ class LinearTransport:
                 meta["links"][key] = removal
         return meta
 
-    def _put_meta(self, issue_id: str, card: str, meta: dict) -> None:
+    def _put_meta(self, issue_id: str, card: str, meta: dict, *, check_only: bool = False) -> None:
         """Linear rewrites any metadata value under a key named ``body`` as Markdown (measured 2026-12-18: at every
         depth, and no other key), so the card's exact body travels as ``src``. :meth:`_meta` reads it back as ``body``;
         a record written before this keeps its (rewritten) ``body`` and reads as text that is not ours."""
@@ -992,8 +1031,13 @@ class LinearTransport:
                 raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {lo.LARGE_MAX_COMMENTS})")
             if len(json.dumps(meta).encode()) > LARGE_METADATA_BYTES:
                 raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
-        self._mutate("AttachmentCreate", {"input": {"issueId": issue_id, "url": self._url(card),
-                                                    "title": "kanban card", "metadata": meta}})
+        variables = {"input": {"issueId": issue_id, "url": self._url(card),
+                               "title": "kanban card", "metadata": meta}}
+        if check_only:
+            if self.large:
+                self._check_request_size("AttachmentCreate", DOCS["AttachmentCreate"], variables)
+        else:
+            self._mutate("AttachmentCreate", variables)
 
     def _sent(self, kind: str, key: Optional[str] = None, rid: Optional[str] = None) -> Optional[str]:
         """``kanban_linear_out_sent`` lookup: the remote id of (kind, key), or the key of (kind, remote id)."""
@@ -1136,9 +1180,13 @@ class LinearTransport:
 
     def send(self, rev: lo.Revision) -> None:
         if self.large and self._collect is None:
-            failed, alias_error = self.send_batch([rev])
+            try:
+                failed, alias_error = self.send_batch([rev])
+            finally:
+                self.end_batch()
             if failed or alias_error:
-                raise LinearError(failed.get(0, "mutation not applied"))
+                self.last_refusal = failed.get(0, "mutation not applied")
+                raise LinearError(self.last_refusal)
             return
         if self.refusal(rev):
             raise TransportRefused(self.last_refusal.partition(": ")[2])   # nothing sent, no read-back expected
@@ -1295,26 +1343,66 @@ class LinearTransport:
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         body = _project("comment", st["body"], self.real_text)
-        issue = self._card_issue(st["task_id"])
-        if not self._comment_attachment(issue, st["task_id"]):
-            raise TransportRefused("comment_attachment_unproven")
-        meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": st["task_id"], "comments": {}, "links": {}}
-        cid = linear_id(rev.remote_id)
+        card = st["task_id"]
+        issue = self._card_issue(card)
+        iid, cid = issue["id"], linear_id(rev.remote_id)
         expected = comment_entry(cid, body)
-        index = meta.setdefault("comments", {})
-        if not isinstance(index, dict) or (rev.key in index and index[rev.key] != expected):
+        meta = self._comment_meta(issue, card)
+        index = meta["comments"]
+        if rev.key in index and index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
         node = self._comment(cid)
         if node is not None:
-            # Partial create: repair only the index, from the persisted local projection, not from provider text.
-            refusal = self._comment_refusal(node, cid, issue["id"], body)
-            if refusal:
-                raise TransportRefused(refusal)
-        elif not self._mutate("CommentCreate", {"input": {"id": cid, "issueId": issue["id"], "body": body}}):
+            self._verify_comment(node, cid, iid, body)
+        if self._planned_comments is not None:
+            # Keep preflight cumulative without treating the simulated create as provider proof.
+            planned = self._planned_comments.get(iid, {})
+            index = {**index, **planned, rev.key: expected}
+            self._put_meta(iid, card, {**meta, "comments": index}, check_only=True)
+        elif rev.key not in index:
+            self._put_meta(iid, card, {**meta, "comments": {**index, rev.key: expected}}, check_only=True)
+        if node is None and not self._mutate("CommentCreate", {"input": {"id": cid, "issueId": iid, "body": body}}):
             raise LinearError("CommentCreate: id appeared after read; retry with a fresh read")
+        if self._planned_comments is not None:
+            self._planned_comments[iid] = {**planned, rev.key: expected}
+        else:
+            self._publish_comment(rev)  # reads the actual comment, or the dry-run copy (no writes leave dry run)
+
+    def _verified_comment_card(self, issue: dict, card: str) -> dict:
+        """With a same-batch issue ack, require the exact matching card record as well as the live issue.
+
+        Ordinary card confirmation still owns clearing the ack. A comment may not repair a partial card write.
+        """
+        meta = self._card_record(issue, card)
+        if meta is None:
+            raise TransportRefused(f"card_record_unverified:{card}")
+        ack = self._issue_ack(issue["id"])
+        if ack is not None:
+            local = cap._state(self.conn, "card", card)
+            if local is None or self._issue_tuple(issue) != ack[:4]:
+                raise TransportRefused(f"card_record_unverified:{card}")
+            title, body = self._wire(card, local["title"], local["body"])
+            expected = {"id": card, "title": _project("title", title, self.real_text),
+                        "body": _project("body", body, self.real_text, large=self.large),
+                        "status": local["status"], "priority": local["priority"]}
+            if meta["card"] != expected:
+                raise TransportRefused(f"card_record_unverified:{card}")
+        return meta
+
+    def _publish_comment(self, rev: lo.Revision) -> None:
+        st = rev.payload["state"]
+        card, cid = st["task_id"], linear_id(rev.remote_id)
+        body = _project("comment", st["body"], self.real_text)
+        node = self._comment(cid)
+        if node is None:
+            return  # no proof yet; final read/retry will leave it pending, not create a second id
+        issue = self._verify_comment(node, cid, self._card_iid(card), body)
+        meta = self._comment_meta(issue, card)
+        index, expected = meta["comments"], comment_entry(cid, body)
         if rev.key not in index:
-            index[rev.key] = expected
-            self._put_meta(issue["id"], st["task_id"], meta)
+            self._put_meta(issue["id"], card, {**meta, "comments": {**index, rev.key: expected}})
+        elif index[rev.key] != expected:
+            raise TransportRefused("comment_index_mismatch")
 
     def _comment(self, cid: str) -> Optional[dict]:
         data, err = self._call("Comment", {"id": cid})
@@ -1323,16 +1411,17 @@ class LinearTransport:
             raise LinearError("Comment: read failed")
         return node
 
-    def _comment_refusal(self, node: dict, cid: str, iid: str, body: str) -> str:
-        issue, user = node.get("issue"), node.get("user")
-        if node.get("id") != cid or not isinstance(issue, dict) or issue.get("id") != iid:
-            return "comment_identity_mismatch"
+    def _verify_comment(self, node: dict, cid: str, iid: Optional[str], body: str) -> dict:
+        issue = self._scoped(node.get("issue"))
+        user = node.get("user")
+        if node.get("id") != cid or iid is None or issue.get("id") != iid:
+            raise TransportRefused("comment_identity_mismatch")
         if not isinstance(user, dict) or user.get("id") != self.me:
-            return "comment_actor_mismatch"
+            raise TransportRefused("comment_actor_mismatch")
         # For valid UTF-8, string equality is byte equality (no normalization or case folding).
         if node.get("body") != body:
-            return "comment_body_mismatch"
-        return ""
+            raise TransportRefused("comment_body_mismatch")
+        return issue
 
     def _send_link(self, rev: lo.Revision) -> None:
         child = rev.key.partition(">")[2]
@@ -1402,7 +1491,7 @@ class LinearTransport:
             return None  # not ours to read: skipped
         local = cap._state(self.conn, kind, key) or {}
         if self.large and issue is not None:
-            target = local.get("task_id") if kind == "comment" else key.rpartition(">")[2]
+            target = key if kind == "card" else key.rpartition(">")[2]
             meta = self._card_record(issue, target)
         else:
             meta = self._meta(issue)
@@ -1475,24 +1564,30 @@ class LinearTransport:
         local = cap._state(self.conn, "comment", key)
         if local is None:
             return None
-        observed = lo._payload("comment", key, {**local, "body": node.get("body")})
         try:
-            issue = self._scoped(node.get("issue"))
+            card = local["task_id"]
             body = _project("comment", local.get("body"), self.real_text)
+            issue = self._verify_comment(node, cid, self._card_iid(card), body)
+            index = self._comment_binding(issue, card).get("comments", {})
+            if isinstance(index, dict) and key not in index:
+                return {"comment_index_missing": True}  # not confirmation; try repairing the index
+            if not isinstance(index, dict) or index[key] != comment_entry(cid, body):
+                raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
-            return {**observed, "comment_refusal": exc.code}
-        refusal = self._comment_refusal(node, cid, self._card_iid(local["task_id"]), body)
-        if refusal:
-            return {**observed, "comment_refusal": refusal}
-        if not self._comment_attachment(issue, local["task_id"]):
-            return {**observed, "comment_refusal": "comment_attachment_unproven"}
-        meta = self._meta(issue)
-        index = meta.get("comments") if meta is not None else {}
-        if isinstance(index, dict) and key not in index:
-            return {**observed, "comment_index_missing": True}  # not confirmation; try repairing the index
-        if not isinstance(index, dict) or index[key] != comment_entry(cid, body):
-            return {**observed, "comment_refusal": "comment_index_mismatch"}
+            return {"comment_refusal": exc.code}
         return lo._payload("comment", key, local)  # only exact body/actor/ID/index can stand for the local row
+
+    def _comment_binding(self, issue: dict, card: str) -> dict:
+        if not self._comment_attachment(issue, card):
+            raise TransportRefused("comment_attachment_unproven")
+        return self._verified_comment_card(issue, card) if self.large else self._meta(issue) or {}
+
+    def _comment_meta(self, issue: dict, card: str) -> dict:
+        self._comment_binding(issue, card)
+        meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": card, "comments": {}, "links": {}}
+        if not isinstance(meta.get("comments"), dict):
+            raise TransportRefused("comment_index_mismatch")
+        return meta
 
     def _comment_attachment(self, issue: dict, card: str) -> bool:
         """Only an absent record or this card's uniquely visible app-authored record can receive an index."""
