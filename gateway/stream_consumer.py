@@ -215,6 +215,7 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._use_native_streaming = False
         self._native_stream_opened = False  # seed sent: bubble open, zero content
         self._native_last_pushed_len = 0    # throttle under WeCom's 30 frames/min
+        self._withdraw_requested = False    # withdraw(): end the turn publishing nothing
         # Boundary state from close_for_approval_prompt() (boundaries are processed
         # serially).  reopen=True (clarify) keeps native enabled so post-prompt output
         # re-opens a fresh stream; approval degrades to send().
@@ -588,6 +589,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         self._queue.put(_DONE)
         self._finish_requested = True
 
+    def withdraw(self) -> None:
+        """End the stream publishing nothing: no buffered text, no placeholder, and any preview
+        already on screen is retracted (an open native bubble is closed empty). For a turn the
+        shutdown drain interrupted: the next boot resumes it and owns its reply."""
+        self._withdraw_requested = True
+        self.finish()
+
     async def run(self) -> None:
         """Async task that drains the queue and edits the platform message."""
         self._len_fn, self._safe_limit = self._resolve_length_budget()
@@ -606,6 +614,13 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
                     await asyncio.sleep(0.05)
                     continue
                 tick = self._drain_queue()
+                # Before anything that can publish: _drain_queue() stops at a commentary or
+                # segment boundary queued ahead of withdraw()'s _DONE (Prism 7ba620b2eecb).
+                if self._withdraw_requested:
+                    self._internal_held = []
+                    await self._suppress_silence_marker()
+                    logger.info("Withdrew streamed reply of a drain-interrupted turn (chat=%s)", self.chat_id)
+                    return
                 if tick.got_human_engagement:
                     self.cfg.internal_event = False
                     await self._release_internal_held()
