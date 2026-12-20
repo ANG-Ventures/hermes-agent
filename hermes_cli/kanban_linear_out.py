@@ -414,9 +414,21 @@ def removed_kind(key: str, record: Any) -> Optional[str]:
     raise ValueError("invalid link tombstone")
 
 
+def _derived_remote_id(enrollment_id: str, kind: str, key: str) -> str:
+    return str(uuid.uuid5(_ID_NS, f"{enrollment_id}:{kind}:{key}"))
+
+
+def retained_comment_id(conn: sqlite3.Connection, key: str) -> bool:
+    """A mapped comment ID carried across re-enrollment, not an ID reserved by this enrollment."""
+    enr = cap.enrollment(conn)
+    row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'comment' AND key = ?",
+                       (key,)).fetchone()
+    return enr is not None and row is not None and row[0] != _derived_remote_id(enr.enrollment_id, "comment", key)
+
+
 def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str) -> str:
     """The key's remote id: stored before its first send, reused for every later send."""
-    rid = str(uuid.uuid5(_ID_NS, f"{enrollment_id}:{kind}:{key}"))
+    rid = _derived_remote_id(enrollment_id, kind, key)
     with _txn(conn):
         conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES (?, ?, ?)",
                      (kind, key, rid))
@@ -674,7 +686,7 @@ def _deliver(conn: sqlite3.Connection, transport: Transport, rev: Revision, comm
     except Exception:
         return PENDING, "read_failed", 1
     status, reason = _after_send(conn, rev, remote, after, raised, comments)
-    if raised and status == PENDING and rev.kind == "link":
+    if raised and status == PENDING and rev.kind in ("comment", "link"):
         reason = getattr(transport, "last_refusal", "") or reason
     return status, reason, 1
 
@@ -694,6 +706,8 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
         # Leave capture dirty so a later matching read can settle it; do not use the card-text release workflow.
         return CONFLICT, (f"comment {rev.key}: comment_edit_append_only; preserve the revision as a new comment "
                           "and restore the original locally before syncing again")
+    if rev.kind == "comment" and remote and remote.get("comment_refusal"):
+        return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
     found = _texts(remote)
     if rev.kind == "card" and found is not None and origin_in_linear(
             found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):
@@ -729,6 +743,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
         return CONFIRMED, ""
+    if rev.kind == "comment" and remote and remote.get("comment_refusal"):
+        return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"

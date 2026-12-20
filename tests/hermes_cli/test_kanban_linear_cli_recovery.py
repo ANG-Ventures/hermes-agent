@@ -133,6 +133,243 @@ def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypa
     assert json.loads(kanban_tools._handle_show({"board": "named", "task_id": card})) == got
 
 
+@pytest.mark.parametrize("history", ["exact", "mixed", "legacy", "unbound"])
+def test_config_only_recovery_comment_byte_coverage(tmp_path, monkeypatch, history):
+    from tools.registry import registry
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as source:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        tid = kb.create_task(source, title="alpha card")
+        text = "# Heading\r\n+ café ✓  \r\nnext line"
+        keys = [kb.add_comment(source, tid, "synthetic", text) for _ in range(2)]
+    assert cli("linear-sync")["exit"] == 0
+    issue, = fake.issues.values()
+    record = next(iter(issue["attachments"].values()))["metadata"]["comments"]
+    remote_ids = [record[str(key)]["id"] for key in keys]
+    assert len(set(remote_ids)) == 2
+    legacy = {"exact": 0, "mixed": 1, "legacy": 2, "unbound": 0}[history]
+    for key, cid in zip(keys[:legacy], remote_ids):
+        record[str(key)] = {"id": cid, "h": lt.comment_hash(text)}
+        fake.comments[cid]["body"] = text.replace("\r\n", "\n")
+    if history == "unbound":
+        record.clear()
+        fake.comments.clear()
+    if history != "exact":
+        fake.person_comment(issue["id"], str(uuid.uuid4()), text)
+
+    fresh = tmp_path / "config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 0, step
+    view = json.loads(cli("show", tid, "--json")["stdout"])
+    assert json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": tid})) == view
+    display = cli("show", tid)
+    assert display["exit"] == 0 and f"Comments [{history}]" in display["stdout"]
+    assert "author/time unavailable" in display["stdout"]
+    assert view["recovery"]["comment_coverage"] == history
+    assert view["recovery"]["unbound_comments"] == (history != "exact")
+    assert [c["body_verification"] for c in view["comments"]] == (
+        [] if history == "unbound" else ["stored_form"] * legacy + ["exact"] * (2 - legacy))
+    assert not kb.kanban_db_path().exists()
+    if history != "exact":
+        return
+    assert [c["body"].encode("utf-8") for c in view["comments"]] == [text.encode("utf-8")] * 2
+    path, _, _ = recovery.location("default")
+    before = path.read_bytes()
+    fake.comments[remote_ids[0]]["body"] = text.replace("\r\n", "\n")
+    assert lt.comment_hash(fake.comments[remote_ids[0]]["body"]) == lt.comment_hash(text)
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "exact comment body" in step["stderr"], step
+    assert path.read_bytes() == before
+    assert json.loads(cli("show", tid, "--json")["stdout"]) == view
+
+
+@pytest.mark.parametrize("lost", ["CommentCreate", "AttachmentCreate"])
+def test_rewritten_create_cannot_poison_other_exact_comments(tmp_path, monkeypatch, lost):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        real_text: {approved_ref: "12345678901234567"}\n')
+        card = kb.create_task(conn, title="alpha card")
+    assert cli("linear-sync")["exit"] == 0
+    good_body = "# Heading\r\n+ café ✓  \r\nexact"
+    bad_body = "# Heading\r\n+ café ✓  \r\nrewrite"
+    with contextlib.closing(kb.connect()) as conn:
+        good = [kb.add_comment(conn, card, "synthetic", good_body)]
+        bad = kb.add_comment(conn, card, "synthetic", bad_body)
+        good.append(kb.add_comment(conn, card, "synthetic", good_body))
+    create = fake._CommentCreate
+
+    def rewrite_one(variables):
+        inp = variables["input"]
+        if inp["body"] == bad_body:
+            variables = {"input": {**inp, "body": bad_body.replace("\r\n", "\n")}}
+        return create(variables)
+
+    monkeypatch.setattr(fake, "_CommentCreate", rewrite_one)
+    fake.lose.add(lost)
+    first = cli("linear-sync")
+    assert first["exit"] == 3, first  # lost reply may be reported as uncertain
+    retry = cli("linear-sync")
+    assert retry["exit"] == 3 and "comment_body_mismatch" in retry["stdout"], retry
+    assert fake.ops().count("CommentCreate") == len(fake.comments) == 3
+    issue, = fake.issues.values()
+    index = next(iter(issue["attachments"].values()))["metadata"]["comments"]
+    assert set(index) == set(map(str, good)) and str(bad) not in index
+    fresh = tmp_path / "mixed-config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    view = json.loads(cli("show", card, "--json")["stdout"])
+    assert [(c["id"], c["body"], c["body_verification"]) for c in view["comments"]] == [
+        (key, good_body, "exact") for key in good]
+    assert view["recovery"]["unbound_comments"]
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["standard", "large"])
+@pytest.mark.parametrize("fault", [None, "body", "hash", "actor", "id", "parent", "current"])
+def test_reenrol_confirms_retained_legacy_comment_without_upgrading_evidence(
+        tmp_path, monkeypatch, all_assignees_spawnable, large, fault):
+    from hermes_cli import kanban_linear_out as lo
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        send: deferred\n'
+                       '        real_text: {approved_ref: "12345678901234567"}\n'
+                       + ('        enrollment_profile: large\n' if large else ''))
+        card = kb.create_task(conn, title="alpha card", assignee="lane-a")
+        kb.create_task(conn, title="other card")
+        text = "# Heading\r\n+ café ✓  \r\nlegacy comment"
+        key = kb.add_comment(conn, card, "synthetic", text)
+    assert cli("linear-sync")["exit"] == 0
+    url = f"{lt.URL_ROOT}{NS}/{card}"
+    iid = next(i for i, issue in fake.issues.items() if url in issue["attachments"])
+
+    def index():
+        return fake.issues[iid]["attachments"][url]["metadata"]["comments"]
+
+    cid = index()[str(key)]["id"]
+    # Pre-upgrade wire shape with the same confirmed mapping and persisted local body.
+    index()[str(key)] = {"id": cid, "h": lt.comment_hash(text)}
+    if fault == "current":
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("UPDATE task_comments SET body = body || ' temporary' WHERE id = ?", (key,))
+            conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", (text, key))
+            assert lo.unconfirmed(conn, card)
+    else:
+        assert cli("linear-unenrol")["exit"] == 0
+    if fault == "body":
+        fake.comments[cid]["body"] = text.replace("\r\n", "\n")
+    elif fault == "hash":
+        index()[str(key)]["h"] = lt.comment_hash("different comment")
+    elif fault == "actor":
+        fake.comments[cid]["user"] = PERSON
+    elif fault == "id":
+        index()[str(key)]["id"] = str(uuid.uuid4())
+    elif fault == "parent":
+        fake.comments[cid]["issue"] = next(i for i in fake.issues if i != iid)
+    legacy = deepcopy(index()[str(key)])
+    sync = cli("linear-sync")
+    assert fake.ops().count("CommentCreate") == len(fake.comments) == 1
+    assert index()[str(key)] == legacy
+    assert sync["exit"] == (3 if fault else 0), sync
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == (lo.PENDING if fault else lo.CONFIRMED)
+    assert cli("claim", card)["exit"] == (1 if fault else 0)
+    if fault:
+        return
+    fresh = tmp_path / "legacy-config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    rebuilt = cli("linear-sync", "--rebuild")
+    assert rebuilt["exit"] == 0, rebuilt
+    view = json.loads(cli("show", card, "--json")["stdout"])
+    assert view["recovery"]["comment_coverage"] == "legacy"
+    assert [(c["id"], c["body"], c["body_verification"]) for c in view["comments"]] == [
+        (key, text, "stored_form")]
+
+
+@pytest.mark.parametrize("large", [False, True], ids=["standard", "large"])
+@pytest.mark.parametrize("stale_field", ["card", "links", "comments"])
+def test_comment_index_does_not_replace_stale_first_phase_record(tmp_path, monkeypatch, large, stale_field):
+    from hermes_cli import kanban_linear_out as lo
+
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + '        send: deferred\n'
+                       '        real_text: {approved_ref: "12345678901234567"}\n'
+                       + ('        enrollment_profile: large\n' if large else ''))
+        card = kb.create_task(conn, title="alpha card")
+        parent = kb.create_task(conn, title="parent card")
+        prior = kb.add_comment(conn, card, "synthetic", "first comment")
+    assert cli("linear-sync")["exit"] == 0
+    url = f"{lt.URL_ROOT}{NS}/{card}"
+    iid = next(i for i, issue in fake.issues.items() if url in issue["attachments"])
+
+    def metadata():
+        return fake.issues[iid]["attachments"][url]["metadata"]
+
+    old = deepcopy(metadata())
+    assert cli("edit", card, "--title", "bravo card")["exit"] == 0
+    assert cli("link", parent, card)["exit"] == 0
+    text = "# Heading\r\n+ café ✓  \r\nsecond comment"
+    with contextlib.closing(kb.connect()) as conn:
+        added = kb.add_comment(conn, card, "synthetic", text)
+    read = fake._ReadBatch
+    injected = False
+
+    def stale_attachment(variables):
+        nonlocal injected
+        data, error = read(variables)
+        if not injected and any(row["body"] == text for row in data["comments"]["nodes"]):
+            data = deepcopy(data)
+            node = next(n for n in data["issues"]["nodes"] if n["id"] == iid)
+            record = next(n["metadata"] for n in node["attachments"]["nodes"] if n["url"] == url)
+            assert node["title"] == record["card"]["title"] == "bravo card"
+            assert f"{parent}>{card}" in record["links"]
+            assert set(record["comments"]) == {str(prior)}
+            record[stale_field] = {} if stale_field == "comments" else old[stale_field]
+            injected = True
+        return data, error
+
+    monkeypatch.setattr(fake, "_ReadBatch", stale_attachment)
+    first = cli("linear-sync")
+    assert injected, first
+    assert metadata()["card"]["title"] == "bravo card"
+    assert f"{parent}>{card}" in metadata()["links"]
+    assert set(metadata()["comments"]) == {str(prior)}
+    assert first["exit"] == 3 and "comment_attachment_changed" in first["stdout"], first
+    with contextlib.closing(kb.connect()) as conn:
+        assert [(kind, key) for kind, key, _ in lo.unconfirmed(conn, card)] == [("comment", str(added))]
+
+    retry = cli("linear-sync")
+    assert retry["exit"] == 0, retry
+    assert fake.ops().count("CommentCreate") == len(fake.comments) == 2
+    fresh = tmp_path / "stale-attachment-config-only"
+    fresh.mkdir()
+    (fresh / "config.yaml").write_bytes(cfg.read_bytes())
+    monkeypatch.setenv("HERMES_HOME", str(fresh))
+    rebuilt = cli("linear-sync", "--rebuild")
+    assert rebuilt["exit"] == 0, rebuilt
+    view = json.loads(cli("show", card, "--json")["stdout"])
+    assert view["task"]["title"] == "bravo card"
+    assert view["parent_links"] == [{"id": parent, "kind": "blocks"}]
+    assert [(c["id"], c["body"], c["body_verification"]) for c in view["comments"]] == [
+        (prior, "first comment", "exact"), (added, text, "exact")]
+
+
 @pytest.mark.parametrize("kind", ["blocks", "after-merge", "derived-from"])
 def test_deferred_cli_unlink_after_two_comments(tmp_path, monkeypatch, kind):
     from tools.registry import registry

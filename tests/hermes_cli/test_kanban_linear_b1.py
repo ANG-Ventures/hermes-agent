@@ -28,7 +28,7 @@ def _cards(conn, n: int, comments: int = 0) -> list:
     return cards
 
 
-def test_100_pending_comments_on_10_cards_cost_under_15_requests(board):
+def test_100_pending_comments_on_10_cards_use_five_requests_per_batch(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
     cards = _cards(board, 10)
@@ -40,21 +40,25 @@ def test_100_pending_comments_on_10_cards_cost_under_15_requests(board):
     out = lo.flush_cards(board, cards, tr)
     http = fake.http[start:]
     assert {o.status for o in out.values()} == {lo.CONFIRMED}
-    assert len(fake.comments) == 100 and len(http) < 15, http
-    assert http.count("WriteBatch") == 4 and set(http) == {"ReadBatch", "WriteBatch"}, http   # 100 / 25 per batch
+    assert len(fake.comments) == 100
+    # Each 25 rows: pre-read, create, verify bodies, publish index, verify index.
+    assert http == ["ReadBatch", "WriteBatch", "ReadBatch", "WriteBatch", "ReadBatch"] * 4, http
     assert all(lo.card_state(board, c) == lo.CONFIRMED for c in cards)
 
 
-def test_a_card_and_its_comments_go_in_order_and_each_issue_gets_one_record_last(board):
+def test_a_card_and_its_comments_publish_index_after_provider_readback(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
     (card,) = _cards(board, 1, comments=3)
     assert lo.flush_cards(board, [card], tr)[card].status == lo.CONFIRMED
     ops = [op for op, _ in fake.requests if op in ("IssueCreate", "CommentCreate", "AttachmentCreate")]
-    assert ops == ["IssueCreate", "CommentCreate", "CommentCreate", "CommentCreate", "AttachmentCreate"], ops
+    assert ops == ["IssueCreate", "CommentCreate", "CommentCreate", "CommentCreate",
+                   "AttachmentCreate", "AttachmentCreate"], ops
+    records = [v["input"]["metadata"] for op, v in fake.requests if op == "AttachmentCreate"]
+    assert records[0]["comments"] == {} and len(records[1]["comments"]) == 3
     meta = next(iter(fake.issues[_rid(board, "card", card)]["attachments"].values()))["metadata"]
     assert len(meta["comments"]) == 3 and meta["card"]["title"] == "alpha card 0"
-    assert fake.http == ["Viewer", "ReadBatch", "Team", "WriteBatch", "ReadBatch"], fake.http
+    assert fake.http == ["Viewer", "ReadBatch", "Team", "WriteBatch", "ReadBatch", "WriteBatch", "ReadBatch"], fake.http
 
 
 @pytest.mark.parametrize("mode", ["each", "abort", "atomic"])

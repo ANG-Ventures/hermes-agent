@@ -254,17 +254,17 @@ def test_a_card_with_300_comments_keeps_its_record_under_40kb_and_confirms_every
         assert lo._matches(got, want), key
 
 
-def test_a_comment_edited_in_linear_reads_back_as_the_live_body(board_w1):
+def test_a_comment_edited_in_linear_returns_only_a_refusal(board_w1):
     conn, fake, tr = board_w1
     a = kb.create_task(conn, title="alpha card", body="")
     kb.add_comment(conn, a, "lane-a", "alpha bravo")
     assert lo.flush(conn, a, tr).status == lo.CONFIRMED
-    (key, rid) = conn.execute("SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'comment'").fetchone()
+    (_, rid) = conn.execute("SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'comment'").fetchone()
     fake.comments[lt.linear_id(rid)]["body"] = "charlie delta"
-    assert tr.read("comment", rid)["state"]["body"] == "charlie delta"
+    assert tr.read("comment", rid) == {"comment_refusal": "comment_body_mismatch"}
 
 
-def test_a_record_written_before_w6_with_comment_bodies_still_reads_back(board_w1):
+def test_a_record_written_before_w6_with_comment_bodies_cannot_confirm(board_w1):
     conn, fake, tr = board_w1
     a = kb.create_task(conn, title="alpha card", body="")
     kb.add_comment(conn, a, "lane-a", "alpha bravo")
@@ -272,17 +272,15 @@ def test_a_record_written_before_w6_with_comment_bodies_still_reads_back(board_w
     (key, rid) = conn.execute("SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'comment'").fetchone()
     meta = _record(fake, _rid(conn, "card", a))
     meta["comments"][key] = {"body": "alpha bravo"}                    # the shape older code wrote
-    got = tr.read("comment", rid)
-    assert got["state"]["body"] == "alpha bravo"
+    assert tr.read("comment", rid) == {"comment_refusal": "comment_index_mismatch"}
     fake.comments[lt.linear_id(rid)]["body"] = "charlie delta"
-    assert tr.read("comment", rid)["state"]["body"] == "charlie delta"
+    assert tr.read("comment", rid) == {"comment_refusal": "comment_body_mismatch"}
 
 
 # --- Prism round 1 (80af143f20ee, b7ce973ae38d, 8c70cabd6708) --------------------------------------------------------
 
 def test_a_comment_record_of_an_older_body_does_not_confirm_the_current_local_body(board_w1):
-    """Prism 80af143f20ee: the record's hash and id match what Linear holds ("first"), the local body is now
-    "second": read-back must report Linear's body, not the local one it never received."""
+    """Prism 80af143f20ee: the index and live body agree, but the local body differs. Refuse confirmation."""
     conn, fake, tr = board_w1
     a = kb.create_task(conn, title="alpha card", body="")
     kb.add_comment(conn, a, "lane-a", "alpha bravo")
@@ -291,7 +289,7 @@ def test_a_comment_record_of_an_older_body_does_not_confirm_the_current_local_bo
     with kb.write_txn(conn):
         conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", ("charlie delta", int(key)))
     got = tr.read("comment", rid)
-    assert got["state"]["body"] == "alpha bravo"
+    assert got == {"comment_refusal": "comment_body_mismatch"}
     assert not lo._matches(got, lo._payload("comment", key, cap._state(conn, "comment", key)))
 
 

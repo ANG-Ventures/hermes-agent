@@ -162,6 +162,70 @@ def test_split_write_failed_readback_and_fresh_recovery(tmp_path, monkeypatch, a
     assert not kb.kanban_db_path().exists()
 
 
+@pytest.mark.parametrize("fault", ["team", "parent", "actor"])
+def test_comment_cli_refusal_omits_foreign_text(tmp_path, monkeypatch, caplog, fault):
+    conn, fake = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="alpha card")
+        kb.create_task(conn, title="other card")
+    assert cli("linear-sync")["exit"] == 0
+    create = fake._CommentCreate
+    sentinel = "foreign sentinel 301"
+
+    def foreign_readback(variables):
+        result = create(variables)
+        node = fake.comments[variables["input"]["id"]]
+        node["body"] = sentinel
+        if fault == "team":
+            fake.issues[node["issue"]]["team"] = "other team"
+        elif fault == "parent":
+            node["issue"] = next(i for i, issue in fake.issues.items() if issue["title"] == "other card")
+        else:
+            node["user"] = PERSON
+        return result
+
+    monkeypatch.setattr(fake, "_CommentCreate", foreign_readback)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.add_comment(conn, card, "lane-a", "alpha comment")
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and "pending" in step["stdout"], step
+    assert sentinel not in step["stdout"] + step["stderr"] + caplog.text
+    assert "Comment" not in fake.http  # scoped rejection uses the batch, not a read per comment
+
+
+@pytest.mark.parametrize("broken", ["missing", "malformed"])
+def test_exact_comment_index_with_bad_card_record_cannot_clear_pending(
+        tmp_path, monkeypatch, all_assignees_spawnable, broken):
+    conn, fake = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        card = kb.create_task(conn, title="alpha card", assignee="lane-a")
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        key = str(kb.add_comment(conn, card, "lane-a", "alpha comment"))
+    attach = fake._AttachmentCreate
+
+    def break_record_after_index(variables):
+        result = attach(variables)
+        meta = _record(fake.issues[variables["input"]["issueId"]])
+        if key in meta["comments"]:
+            if broken == "missing":
+                del meta["card"]
+            else:
+                meta["card"]["priority"] = "not an integer"
+        return result
+
+    monkeypatch.setattr(fake, "_AttachmentCreate", break_record_after_index)
+    result = cli("linear-sync")
+    assert result["exit"] == 3 and "card_record_unverified" in result["stdout"], result
+    assert cli("claim", card)["exit"] != 0
+    with contextlib.closing(kb.connect()) as conn:
+        tr = lt.LinearTransport(conn, TEAM, NS, lambda: "synthetic", ORG, post=fake.post,
+                                sleep=lambda _: None, real_text=True, large=True)
+        assert "card_record_unverified" in lo.flush(conn, card, tr).reason
+        assert lo.card_state(conn, card) == lo.PENDING
+    assert fake.ops().count("CommentCreate") == 1
+
+
 @pytest.mark.parametrize("over", [0, 1])
 def test_real_metadata_wire_boundary(tmp_path, monkeypatch, all_assignees_spawnable, over):
     conn, fake = _configured(tmp_path, monkeypatch)

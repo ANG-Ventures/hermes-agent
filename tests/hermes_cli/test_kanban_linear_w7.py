@@ -294,21 +294,58 @@ def test_unenrol_then_re_enrol_confirms_with_no_second_issue(tmp_path, monkeypat
     assert not set(_ops(fake, n)) & {"IssueCreate", "IssueUpdate"}, _ops(fake, n)
 
 
-@pytest.mark.parametrize("comments_too", [False, True])
-def test_a_comment_with_a_url_brackets_and_an_identifier_confirms(tmp_path, monkeypatch, all_assignees_spawnable,
-                                                                    comments_too):
-    fake = RewritingLinear(comments_too=comments_too)
+@pytest.mark.parametrize("fault", [None, "rewrite", "normalized", "actor", "id", "index"])
+def test_comment_confirmation_requires_exact_provider_readback(tmp_path, monkeypatch, fault):
+    fake = RewritingLinear(comments_too=fault == "rewrite")
     card = _setup(tmp_path, monkeypatch, fake)
-    with contextlib.closing(kb.connect()) as conn:
-        kb.add_comment(conn, card, "lane-a", COMMENT)
-    step = cli("linear-sync")
-    assert step["exit"] == 0, step
-    assert _state(card)[0] == lo.CONFIRMED
-    (stored,) = [c["body"] for c in fake.comments.values()]
-    assert stored == (linear_markdown(COMMENT) if comments_too else COMMENT)
-    n = len(fake.requests)
     assert cli("linear-sync")["exit"] == 0
-    assert "CommentCreate" not in _ops(fake, n)
+    body = COMMENT + "\r\n+ café ✓  \r\n"
+    with contextlib.closing(kb.connect()) as conn:
+        key = str(kb.add_comment(conn, card, "lane-a", body))
+        body = conn.execute("SELECT body FROM task_comments WHERE id = ?", (key,)).fetchone()[0]
+    assert "\r\n+ café ✓" in body
+
+    def change_after_mutation():
+        (node,) = fake.comments.values()
+        if fault == "normalized":
+            node["body"] = body.replace("\r\n", "\n")
+            assert lt.comment_hash(node["body"]) == lt.comment_hash(body)
+        elif fault == "actor":
+            node["user"] = "different-actor"
+        elif fault in ("id", "index"):
+            issue = fake.issues[node["issue"]]
+            entry = next(iter(issue["attachments"].values()))["metadata"]["comments"][key]
+            if fault == "id":
+                entry["id"] = "different-id"
+            else:
+                entry.clear()
+                entry.update(id=node["id"], h=lt.comment_hash(body))
+
+    if fault in ("id", "index"):
+        attach = fake._AttachmentCreate
+
+        def corrupt_index(variables):
+            result = attach(variables)
+            change_after_mutation()
+            return result
+
+        monkeypatch.setattr(fake, "_AttachmentCreate", corrupt_index)
+    else:
+        fake.after_write = change_after_mutation
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == (3 if fault else 0), step
+        assert _state(card)[0] == (lo.PENDING if fault else lo.CONFIRMED)
+        with contextlib.closing(kb.connect()) as conn:
+            if fault:
+                assert "comment" in step["stdout"]
+                assert lo.Gate(None).claim_refusal(conn, card) == lo.REFUSE_PENDING
+    assert _ops(fake).count("CommentCreate") == 1
+    (node,) = fake.comments.values()
+    if fault in ("rewrite", "normalized", "actor"):
+        assert key not in next(iter(fake.issues[node["issue"]]["attachments"].values()))["metadata"]["comments"]
+    if not fault:
+        assert node["body"].encode("utf-8") == body.encode("utf-8")
 
 
 @pytest.mark.parametrize("fake_kind", ["plain", "rewriting"])
