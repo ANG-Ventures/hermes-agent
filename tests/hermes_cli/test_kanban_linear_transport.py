@@ -46,6 +46,7 @@ class FakeLinear:
         self._tick = 0
         self.org = ORG
         self.comment_page = 100
+        self.issue_queries = []
 
     def _now(self) -> str:
         self._tick += 1
@@ -59,6 +60,17 @@ class FakeLinear:
             return self._write_batch(req["query"], v)
         self.requests.append((op, v))
         data, errors = getattr(self, f"_{op}")(v)
+        if op == "Issues":
+            self.issue_queries.append(req["query"])
+        if op in ("Issues", "ReadBatch", "Issue", "Comment"):
+            # Only return attachment pagination evidence when that selection really went on the wire.
+            connection = data.get("issues") or {}
+            nodes = connection.get("nodes", [])
+            nodes = [*nodes, data.get("issue"), (data.get("comment") or {}).get("issue")]
+            for node in nodes:
+                if node and "attachments" in node and not re.search(
+                        r"attachments\([^)]*\)\s*\{\s*nodes\s*\{[^}]*\}\s*pageInfo\s*\{\s*hasNextPage", req["query"]):
+                    node["attachments"].pop("pageInfo", None)
         if op in self.lose:
             self.lose.discard(op)
             raise TimeoutError("synthetic lost reply")
@@ -125,10 +137,12 @@ class FakeLinear:
 
     def _node(self, i: dict) -> dict:
         state = next((s for s in STATES if f"state-{s.lower()}" == i.get("state")), None)
+        kind = {"Done": "completed", "Archived": "canceled", "Triage": "triage", "Running": "started"}
+        attachments = list(i["attachments"].values())
         return {"id": i["id"], "title": i["title"], "description": i["description"], "priority": i["priority"],
                 "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},
-                "state": {"name": state} if state else None,
-                "attachments": {"nodes": list(i["attachments"].values())},
+                "state": {"name": state, "type": kind.get(state, "unstarted")} if state else None,
+                "attachments": {"nodes": attachments, "pageInfo": {"hasNextPage": False}},
                 "history": {"nodes": [{"createdAt": at, "actor": {"id": who}} for at, who in i["history"]]},
                 "comments": self._comment_page(i["id"], None)}
 

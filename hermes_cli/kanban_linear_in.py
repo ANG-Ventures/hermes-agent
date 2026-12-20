@@ -12,7 +12,9 @@ merged code paths only:
   field left out (``None``) are untouched. A temp ``BEFORE UPDATE`` trigger inside ``edit_task``'s own transaction
   re-checks pending (aborts) and writes the watermarks; the edit's own capture revision is then acked by CAS.
 * no local card (native, or a mirrored card missing locally): ``kanban_linear_intake.intake_issue`` only (staged
-  block, unassigned, deterministic id).
+  block, unassigned, deterministic id). A native issue (t_4cc00b6b, only with ``intake_creators`` set and the team
+  proven dedicated) binds its evidence to the receipt and is promoted to ``triage`` by the validated CAS when its
+  creator is listed; a collision, tombstone or unproven scope holds the cursor and is reported.
 * comments: ``add_comment`` as ``linear:<user id>`` (no run, session or grant) only when ``(card id, Linear comment
   id)`` is absent from ``linear_in_comments``; that row (``external = 1``) is written by a temp trigger in the
   insert's own transaction, and a permanent trigger deletes a card's rows in the transaction that deletes the card.
@@ -73,6 +75,12 @@ class InEnrollment:
     capture_namespace: str
     capture_enrollment_id: str
     intake: intake.Enrollment   # its workspace_id and team_id are the scope every delivery is checked against
+    # kanban.linear.boards.<slug>.intake_creators (Linear user ids), from the board owner's config. None: native
+    # intake is off (the transport skips native issues). An issue whose creator is in it is admitted (triage).
+    intake_creators: Optional[frozenset] = None
+    # Why an unmarked issue cannot be scoped to this board (no explicit ``intake_scope: dedicated-team``, or another
+    # board names the same team): every native issue is then held, never minted. None: the team is this board's.
+    intake_scope_hold: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +102,11 @@ class RemoteIssue:
     description: Optional[str] = None
     priority: Optional[int] = None
     comments: tuple = ()            # RemoteComment, oldest first
+    native: bool = False            # an issue a person created in Linear (no record of ours): native intake
+    creator: Optional[str] = None   # Linear user id of the issue's creator (native only; None = unknown)
+    hold: Optional[str] = None      # native only: the read's evidence is incomplete (why); held, never minted
+    state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
+    native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
 
 
 @dataclass(frozen=True)
@@ -114,6 +127,9 @@ class PollReport:
     applied: list = field(default_factory=list)          # (task_id, [fields])
     skipped_pending: list = field(default_factory=list)  # task ids, watermarks unchanged
     intake: list = field(default_factory=list)           # (issue_id, outcome, task_id, reason)
+    intake_held: list = field(default_factory=list)      # native: (issue_id, reason, candidate id): cursor held
+    intake_staged: list = field(default_factory=list)    # native, created not admitted: (issue_id, task_id, why)
+    intake_promotion_held: list = field(default_factory=list)   # native, staged earlier: (issue_id, task_id, why)
     rejected: list = field(default_factory=list)         # (task_id or issue_id, reason)
     out_of_scope: list = field(default_factory=list)     # (task_id or issue_id, workspace_id, team_id): untouched
     comments: list = field(default_factory=list)         # (task_id, comment_id, local comment id)
@@ -161,7 +177,7 @@ def _mark_sql(iid: str, fields, at: str) -> str:
                    " ON CONFLICT (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at; " for f in fields)
 
 
-def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
+def _guarded(conn, task_id: str, iid: str, fields, at: str, verb, *, metadata_only: bool = False):
     """Run ``verb`` with a pending re-check + watermark advance inside the verb's own transaction.
 
     Returns ``(verb result, capture revision before the first card write or None if the card was not written)``.
@@ -174,11 +190,12 @@ def _guarded(conn, task_id: str, iid: str, fields, at: str, verb):
     from hermes_cli import kanban_linear_out as lo
     # the same predicate as :func:`_pending`: a card the enrollment excludes is never pending (Prism ea0c568515e4)
     excluded = f" AND NOT EXISTS ({lo._EXCLUDED} AND x.card = OLD.id)" if lo._has_excluded(conn) else ""
+    refresh = cap._mark("card", "OLD.id") if metadata_only else ""
     conn.execute(
         f"CREATE TEMP TRIGGER linear_in_guard_t BEFORE UPDATE ON main.tasks WHEN OLD.id = '{task_id}' AND NOT EXISTS"
         " (SELECT 1 FROM linear_in_guard) BEGIN SELECT RAISE(ABORT, 'linear_in_pending') WHERE EXISTS (SELECT 1 FROM"
         f" kanban_capture_dirty WHERE kind = 'card' AND key = OLD.id){excluded}; INSERT INTO linear_in_guard SELECT"
-        f" revision FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}END")
+        f" revision FROM kanban_capture_meta; {_mark_sql(iid, fields, at)}{refresh}END")
     try:
         try:
             ok = verb()
@@ -220,15 +237,18 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_origin_line(conn, task.id)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
-    changes = {k: v for k, v in given.items() if getattr(task, k) != v}
+    # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
+    # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
+    changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
     if not changes:
         if not _advance(conn, task.id, iid, given, it.updated_at):
             raise _Pending()
         return
     try:
+        metadata_only = it.native_record and all(getattr(task, k) == v for k, v in changes.items())
         with kb.event_actor(f"linear:{it.actor}"):
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
-                               lambda: kb.edit_task(conn, task.id, **changes))
+                               lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
         report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
         _advance(conn, task.id, iid, given, it.updated_at)
@@ -241,10 +261,12 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
     # In the same transaction the imported text becomes OUT's confirmed baseline (else its next send holds falsely).
     # B3: the values Linear gave (passed to edit_task, or equal to the card already), never a re-read of the task: a
     # local write committed after edit_task is not what Linear holds.
+    # Native edits retain the dirty generation: live fields alone cannot confirm the recovery attachment.
     from hermes_cli.kanban_linear_out import accept_inbound
     with kb.write_txn(conn):
-        cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
-                       enrollment_id=enr.capture_enrollment_id)
+        if not it.native_record:
+            cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
+                           enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
     report.applied.append((task.id, sorted(changes)))
 
@@ -292,6 +314,82 @@ def _intake(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollRepo
         _apply_comments(conn, enr, it, res.task_id, report)
 
 
+NOT_ADMITTED = "linear intake: creator {who} is not on intake_creators; staged, not admitted"
+CREATOR_UNKNOWN = "linear intake: the issue's creator is unknown; staged, not admitted"
+NOT_ACTIVE = "linear intake: the issue's workflow state is {kind}; staged, not admitted"
+# Linear workflow state types an admitted issue may be in: a completed or canceled one (or an unknown type) is never
+# promoted into active triage.
+ACTIVE_STATE_TYPES = frozenset({"triage", "backlog", "unstarted", "started"})
+
+
+def _bind_native(iid: str):
+    """The intaken card IS the person's issue: its OUT remote id is the issue id itself (Linear ids are v4, so
+    ``linear_id`` keeps it), written in the intake transaction, so the normal flush writes the record onto that
+    issue and never creates a second one."""
+    def bind(conn, task_id: str) -> None:
+        import uuid
+        reserved = str(uuid.UUID(iid, version=5))
+        if conn.execute("SELECT 1 FROM kanban_linear_out_sent WHERE kind = 'card' AND remote_id IN (?, ?)",
+                        (iid, reserved)).fetchone():
+            raise intake.IntakeIdentityError(f"linear intake: issue {iid} is already mapped to a card; refused")
+        conn.execute("INSERT INTO kanban_linear_out_sent (kind, key, remote_id) VALUES ('card', ?, ?)",
+                     (task_id, iid))
+    return bind
+
+
+def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: PollReport) -> bool:
+    """Native intake (t_4cc00b6b): an issue a person created in the enrolled team becomes exactly one card (the
+    receipt wins over replays, a second process and a restart), always minted staged with its evidence (creator,
+    revision, the exact staged record) bound to the receipt in the same transaction. It is promoted to ``triage``
+    only by the validated compare-and-set (``kanban_linear_intake._promote_in_txn``) when its creator is on the
+    board owner's ``intake_creators``. True = held (no proven scope, a collision, a tombstone, a missing mapped
+    card): nothing minted, the cursor stays so the issue is reported again and taken in once the hold clears."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    if enr.intake_scope_hold:   # an unmarked issue on a team not proven dedicated to this board: never minted
+        report.intake_held.append((iid, enr.intake_scope_hold, None))
+        return True
+    if it.hold:   # the read could not prove what the issue is (attachments, revision): never minted or touched
+        report.intake_held.append((iid, it.hold, None))
+        return True
+    if not isinstance(it.title, str):
+        raise intake.IntakeInputError("linear intake: title is not a well-formed string; refused")
+    if not intake._UUID_RE.fullmatch(iid) or linear_id(iid) != iid:
+        raise intake.IntakeScopeError("linear intake: issue id is not a v4 provider UUID; refused")
+    admitted = enr.intake_creators or frozenset()
+    why = None if it.creator in admitted else (NOT_ADMITTED.format(who=it.creator) if it.creator
+                                                else CREATOR_UNKNOWN)
+    if why is None and it.state_type not in ACTIVE_STATE_TYPES:
+        why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
+    try:
+        res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
+            workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
+            description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
+            admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid))
+    except (kb.MintMoratoriumError, kb.MintBreakerError, kb.MintCapError) as exc:
+        # The mint door rolled back both the card and its receipt. Do not consume this delivery.
+        report.intake_held.append((iid, {kb.MintMoratoriumError: "mint_moratorium",
+                                         kb.MintBreakerError: "mint_breaker",
+                                         kb.MintCapError: "mint_cap"}[type(exc)], None))
+        return True
+    report.intake.append((iid, res.outcome, res.task_id, res.reason))
+    if res.outcome == intake.HELD:
+        report.intake_held.append((iid, res.reason, res.candidate or res.task_id))
+        return True
+    if res.outcome == intake.CREATED and why:
+        report.intake_staged.append((iid, res.task_id, why))
+    if res.outcome == intake.EXISTING and why is None:
+        bound = intake.admission(conn, enr.intake, iid)
+        if bound is not None and bound["promoted_at"] is None:
+            # staged earlier (creator listed since): promoted only if the bound evidence still holds exactly
+            held = ("creator_changed" if bound["creator"] != it.creator else
+                    intake.promote_staged(conn, enr.intake, iid, admitted=admitted, revision=it.updated_at))
+            if held:
+                report.intake_promotion_held.append((iid, res.task_id, held))
+    if kb.get_task(conn, res.task_id) is not None:
+        _apply_comments(conn, enr, it, res.task_id, report)
+    return False
+
+
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:
     """Handle one delivered issue. True = skipped because its card is pending (retry on a later poll)."""
     if it.workspace_id != enr.intake.workspace_id or it.team_id != enr.intake.team_id:
@@ -299,7 +397,36 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         report.out_of_scope.append((it.task_id or it.issue_id, it.workspace_id, it.team_id))
         return False
     iid = it.issue_id.strip().lower()
+    if it.native:
+        # only a board whose owner configured intake_creators is handed native issues; any other is untouched
+        return _intake_native(conn, enr, it, iid, report) if enr.intake_creators is not None else False
     task = kb.get_task(conn, it.task_id) if it.task_id is not None else None
+    if it.native_record:
+        if task is None:
+            # The record is already bound to the old card. In particular, re-enrolment must not mint a new
+            # candidate id after a purge; the read-only rebuild is the recovery path for such records.
+            report.intake_held.append((iid, "native_card_missing", it.task_id))
+            return True
+        if it.hold:
+            report.intake_held.append((iid, it.hold, task.id))
+            return True
+        if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
+            bound = intake.admission(conn, enr.intake, iid)
+            if bound is not None and bound["task_id"] == task.id and bound["promoted_at"] is None:
+                if bound["creator"] != it.creator:
+                    why = "creator_changed"
+                elif it.state_type not in ACTIVE_STATE_TYPES:
+                    why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
+                elif not intake.valid_revision(it.updated_at):
+                    why = "revision_unproven"
+                else:
+                    why = intake.promote_staged(conn, enr.intake, iid, admitted=enr.intake_creators,
+                                                revision=it.updated_at)
+                if why:
+                    report.intake_promotion_held.append((iid, task.id, why))
+        if not intake.valid_revision(it.updated_at):
+            report.intake_held.append((iid, "revision_unproven", task.id))
+            return True
     if task is None:
         _intake(conn, enr, it, iid, report)
         return False
