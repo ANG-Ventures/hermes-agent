@@ -313,6 +313,45 @@ def test_incomplete_native_graph(fake, case):
     assert not obs.complete and obs.blocked_by is None
 
 
+@pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])
+def test_claim_observes_native_before_execution(tmp_path, monkeypatch, all_assignees_spawnable, fake, case):
+    import contextlib
+    from hermes_cli import kanban_db as kb
+    from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
+    from tests.hermes_cli.test_kanban_linear_transport import _rid
+    from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+    _linear_home(tmp_path, monkeypatch, fake)
+    tid = _id(cli("create", "alpha card", "--assignee", "lane-a", "--json"))
+    with contextlib.closing(kb.connect()) as conn:
+        iid = _rid(conn, "card", tid)
+    nodes = [_rel("rel-a", "blocks", BLOCKER, iid)] if case == "block" else []
+    fake.native[iid] = _issue(nodes, iid=iid, more=case == "unknown")
+    if case == "done":
+        fake.native[iid]["state"] = {"id": "state-done", "name": "Done"}
+    if case == "offline":
+        fake.lose.add(lt.NATIVE_OBSERVATION_OP)
+    if case == "stale":
+        original = lt.LinearTransport.observe_native
+
+        def changed(self, issue_id):
+            result = original(self, issue_id)
+            with contextlib.closing(kb.connect()) as other:
+                other.execute("UPDATE kanban_linear_out_confirmed SET generation=generation+1 WHERE key=?", (tid,))
+                other.commit()
+            return result
+
+        monkeypatch.setattr(lt.LinearTransport, "observe_native", changed)
+    step = cli("claim", tid)
+    if case == "stale":
+        assert "linear_observation_stale" in step["stderr"], step
+    assert step["exit"] == (0 if case == "clear" else 1), step
+    assert lt.NATIVE_OBSERVATION_OP in fake.ops()
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, tid).status == ("running" if case == "clear" else "ready")
+        assert conn.execute("SELECT count(*) FROM task_runs").fetchone()[0] == int(case == "clear")
+
+
 def test_operation_is_a_query_outside_docs():
     assert not lt.is_mutation(lt._NATIVE_OBSERVATION)
     assert lt.NATIVE_OBSERVATION_OP not in lt.DOCS

@@ -157,6 +157,15 @@ class FakeLinear:
         return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
                                                           for s in STATES]}}}, None
 
+    def _IssueNativeObservation(self, v):
+        result, error = self._Issue(v)
+        node = result["issue"]
+        if node is not None:
+            node["archivedAt"] = None
+            node["state"]["id"] = self.issues[v["id"]]["state"]
+            node["inverseRelations"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        return result, error
+
     def _Issue(self, v):
         iid = v["id"]
         if self.hide.get(iid):

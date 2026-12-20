@@ -47,6 +47,15 @@ class FakeLinear:
         self.down = False                                             # every read raises while set
         self.cards: dict[str, str] = {}
 
+    def bind(self, conn):
+        return self
+
+    def observe_native(self, iid):
+        if self.down:
+            raise OSError("synthetic read outage")
+        return types.SimpleNamespace(complete=True, blocked_by=(),
+                                     state_name=self.store[iid]["state"]["status"].capitalize())
+
     def send(self, rev: lo.Revision):
         self.sends.append(rev)
         fault = self.faults.pop(0) if self.faults else "ok"
@@ -102,6 +111,7 @@ def fake(monkeypatch):
     transport = FakeLinear()
     module = types.ModuleType("hermes_cli.kanban_linear_transport")
     module.build = lambda enrollment: transport
+    module.linear_id = lambda rid: rid
     monkeypatch.setitem(sys.modules, "hermes_cli.kanban_linear_transport", module)
     yield transport
     transport.release.set()

@@ -55,7 +55,7 @@ import json
 import re
 import sqlite3
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap
@@ -1238,6 +1238,9 @@ class Gate:
     enrollment_id: Optional[str] = None   # set by linear_gate: a flush for this gate checks it under the sync lock
     deferred: bool = False   # B2, the board's ``send: deferred``: a verb sends nothing; linear-sync and the claim do
 
+    claim_snapshot: Optional[tuple] = None
+    claim_denied: Optional[str] = None
+
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
         if enr is None:
@@ -1248,6 +1251,10 @@ class Gate:
         """The fixed reason ``task_id`` may not be claimed, or None. Runs inside the claim's write txn. Conflicts come
         first (the card's, then a gating parent's), so a caller never flushes on a card it could not claim anyway."""
         self._enrollment(conn)
+        if self.claim_denied:
+            return self.claim_denied
+        if self.claim_snapshot is not None and self.claim_snapshot != _claim_snapshot(conn, task_id):
+            return "linear_observation_stale"
         held = conflict_hold(conn, task_id)
         if held:
             return held
@@ -1424,6 +1431,35 @@ def _flush_bounded(path: str, gate: Gate, cards: Any, limit: Optional[int] = Non
     return found
 
 
+def _claim_snapshot(conn, task_id):
+    return conn.execute(
+        "SELECT m.enrollment_id, s.key, s.remote_id, c.generation FROM kanban_linear_out_meta m "
+        "JOIN kanban_linear_out_sent s ON s.kind='card' AND s.key=? "
+        "JOIN kanban_linear_out_confirmed c ON c.kind=s.kind AND c.key=s.key", (task_id,)
+    ).fetchone()
+
+
+def _observe_claim(conn, task_id, gate):
+    """Read outside the write txn; recheck the local binding and generation in the atomic claim."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    snapshot = _claim_snapshot(conn, task_id)
+    if not snapshot or snapshot[0] != gate.enrollment_id:
+        raise LinearOutRefused(REFUSE_PENDING, f"cannot claim {task_id}: {REFUSE_PENDING}")
+    try:
+        tr = gate.transport.bind(conn)
+        obs = tr.observe_native(linear_id(snapshot[2]))
+    except Exception as exc:
+        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown") from exc
+    if not obs.complete or obs.blocked_by is None:
+        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
+    if obs.blocked_by:
+        raise LinearOutRefused("linear_native_blocked", "linear_native_blocked")
+    local = cap._state(conn, "card", task_id)
+    if not local or obs.state_name != local["status"].capitalize():
+        raise LinearOutRefused("linear_status_request", "linear_status_request")
+    return replace(gate, claim_snapshot=snapshot)
+
+
 def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: Any = None, **kw) -> Any:
     """The one claim door on a linear board (reached through ``kanban_db.gated_claim``). In order: a recorded conflict
     on the card, then on a gating parent, refuses with no flush started; unconfirmed revisions (the card's, a gating
@@ -1432,11 +1468,19 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     gate = linear_gate(conn, build=build)
     if gate is None:
         return claim(conn, task_id, **kw)
-    if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):   # never on a conflict
-        from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
-        _assert_not_delegated_child_mutation(board_path(conn))   # a fenced caller's claim fails: no pre-claim I/O
+    from hermes_cli.kanban_db import _assert_not_delegated_child_mutation
+    _assert_not_delegated_child_mutation(board_path(conn))  # no pre-claim I/O from a fenced caller
+    if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         _flush_bounded(board_path(conn), gate, cards)
+    refusal = gate.claim_refusal(conn, task_id)
+    if not refusal:
+        try:
+            gate = _observe_claim(conn, task_id, gate)
+        except LinearOutRefused as exc:
+            refusal = exc.code
+    if refusal:  # keep the rejection event in the normal atomic claim, even if a concurrent sync settles
+        gate = replace(gate, claim_denied=refusal)
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:
