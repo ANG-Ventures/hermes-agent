@@ -40,6 +40,25 @@ RELAY_CREDIT_CODES = {
     "credit_lane_cc_body": 400, "credit_lane_fable_off": 400,
 }
 
+# claude-pool openai_credit_relay.py / gemini_credit_relay.py (door source
+# 102132b3608a): every code the provider credit relays write through
+# ``self.error(...)`` and gemini's ``'credit_' + lane.reason()``. They answer
+# ``{"error": {"code": c, "type": c, "message": c}}``. credit_org_mismatch and
+# credit_lane_off are shared with the list above. Left out on purpose:
+# credit_upstream_refused, the vendor's own per-request refusal passed through
+# with its status; it is classed from the status, not from a lane state.
+PROVIDER_RELAY_CREDIT_CODES = {
+    "credit_lane_unavailable": 503, "credit_exhausted": 503,
+    "credit_unknown_credit_state": 503, "credit_billing_posture_unsafe": 503,
+    "credit_quarantined": 503, "credit_off": 503,
+    "credit_credential_unavailable": 503, "credit_config_invalid": 503,
+    "credit_rate_limited": 429, "credit_caller_unauthorized": 401,
+    "credit_route_invalid": 404, "credit_payload_invalid": 400,
+    "credit_model_denied": 400, "credit_stream_invalid": 502,
+    "credit_upstream_interrupted": 502,
+}
+ALL_CREDIT_CODES = {**RELAY_CREDIT_CODES, **PROVIDER_RELAY_CREDIT_CODES}
+
 LIVE_BODY = {"type": "error", "error": {
     "type": "credit_upstream_read_failed",
     "message": "upstream read failed after send on sub-vps-12 (TimeoutError); not retried"}}
@@ -96,13 +115,13 @@ def _credit_err(code, status, message=None, headers=None):
 # ── the table covers every relay code ──────────────────────────────────────
 
 def test_every_relay_credit_code_has_a_row():
-    missing = sorted(set(RELAY_CREDIT_CODES) - set(fbe.CREDIT_LANE_ERROR_CODES))
+    missing = sorted(set(ALL_CREDIT_CODES) - set(fbe.CREDIT_LANE_ERROR_CODES))
     assert not missing, f"credit-lane relay codes with no table row: {missing}"
-    extra = sorted(set(fbe.CREDIT_LANE_ERROR_CODES) - set(RELAY_CREDIT_CODES))
+    extra = sorted(set(fbe.CREDIT_LANE_ERROR_CODES) - set(ALL_CREDIT_CODES))
     assert not extra, f"table rows the relay does not emit: {extra}"
 
 
-@pytest.mark.parametrize("code", sorted(RELAY_CREDIT_CODES))
+@pytest.mark.parametrize("code", sorted(ALL_CREDIT_CODES))
 def test_row_shape(code):
     row = fbe.CREDIT_LANE_ERROR_CODES[code]
     assert row.trigger_class in fbe.TRIGGER_CLASSES and row.trigger_class != "unclassified"
@@ -110,7 +129,7 @@ def test_row_shape(code):
     assert fp.normalize_hop(row.hop) in fp.HOPS, row.hop
 
 
-@pytest.mark.parametrize("code,status", sorted(RELAY_CREDIT_CODES.items()))
+@pytest.mark.parametrize("code,status", sorted(ALL_CREDIT_CODES.items()))
 def test_classify_trigger_uses_the_table_class(code, status):
     # t_0acbfa66: a dry claude-elr answered 503 credit_lane_exhausted, which
     # classed "unclassified", so the sticky fallback never armed and every turn
@@ -133,6 +152,38 @@ def test_live_dry_lane_503_classes_quota_model():
     # The SDK may hand over only the inner error object.
     assert fbe.classify_trigger(text="x", http_status=503, headers={},
                                 body=DRY_BODY["error"]) == ("quota_model", "relay_code")
+
+
+# The live 503 (Studio state/fallback-unclassified.jsonl 2026-12-20 14:27:01,
+# session 9ac8ba46, err_hash 27a01a12c5): the OpenAI-shaped body, no top-level type.
+OPENAI_DRY_BODY = {"error": {"code": "credit_lane_unavailable",
+                             "type": "credit_lane_unavailable",
+                             "message": "credit_lane_unavailable"}}
+
+
+def test_live_openai_elr_dry_503_classes_quota_model():
+    got = fbe.classify_trigger(text=f"Error code: 503 - {OPENAI_DRY_BODY}", http_status=503,
+                               headers={}, body=OPENAI_DRY_BODY)
+    assert got == ("quota_model", "relay_code")
+    assert fbe.credit_lane_code(OPENAI_DRY_BODY) == "credit_lane_unavailable"
+
+
+def test_live_openai_elr_dry_503_renders_no_credit_key(_home, monkeypatch):
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    _pst(monkeypatch)
+    try:
+        _elr_failover(monkeypatch, _Err(OPENAI_DRY_BODY, 503, {}), FailoverReason.overloaded)
+        text = _rows(_home)[0]["notice_text"]
+        assert text == ("🔄 Model fallback (no credit key): claude-elr/claude-fable-5-2 → "
+                        "claude-dtlr/claude-fable-5-2 — no usable credit key at the relay "
+                        "(out of credit, balance unread or reserved), 21:28:36"), text
+        assert "unclassified" not in text
+        assert not (_home / "state" / "fallback-unclassified.jsonl").exists()
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_503_without_a_credit_code_classes_as_before():
