@@ -2353,6 +2353,25 @@ def _build_child_agent(
     return child
 
 
+def _release_child_thread(child: Any) -> None:
+    """End of one child turn, on the thread that ran it (t_f3b5dd4e): unbind the child from this
+    thread and clear the thread's interrupt bit. The thread is the child's own and exits after the
+    turn; a stop aimed at the finished child (the refused-fork teardown's ``request_hard_interrupt``)
+    otherwise left its bit on the dead thread id, which a later thread reuses: every tool call of
+    any session on that id then read ``is_interrupted()`` and ended with exit 130. Unbound, a later
+    stop only marks the child (``interrupt()`` defers the thread signal to the next bind)."""
+    from contextlib import nullcontext
+
+    from tools.interrupt import set_interrupt
+
+    tid = threading.current_thread().ident
+    # Same lock interrupt() delivers under, so a stop that already read the id cannot write it back after.
+    with getattr(child, "_pending_redirect_lock", None) or nullcontext():
+        if getattr(child, "_execution_thread_id", None) == tid:
+            child._execution_thread_id = None
+        set_interrupt(False, tid)
+
+
 # ── fork: _run_single_child supervisor (whole-function; upstream's _ChildRun path stays importable in
 #    tools/delegate_tool_child_run.py — see ledger R07-delegate POLICY-DIVERGENCE) ──
 def _run_single_child(
@@ -2831,6 +2850,7 @@ def _run_single_child(
             finally:
                 _clear_child_send_origin(_origin_tokens)
                 _clear_child_cron_session(_cron_token)
+                _release_child_thread(child)
 
         _child_context = contextvars.copy_context()
         _child_future = _submit_turn(

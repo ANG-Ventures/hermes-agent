@@ -207,13 +207,18 @@ class InterruptControlMixin:
         # is registered here so this cross-thread interrupt can still shut the sockets.
         _ic_abort_active_request(self, "interrupt_abort", "Failed to abort active inline request")
         # Scope the tool interrupt to this agent's execution thread so other in-process agents are unaffected.
-        if self._execution_thread_id is not None:
-            _set_interrupt(True, self._execution_thread_id, reason=tool_interrupt_reason)
-            self._interrupt_thread_signal_pending = False
-        else:
-            # Interrupt arrived before run_conversation bound the execution thread: defer the tool-level
-            # signal instead of targeting the caller thread.
-            self._interrupt_thread_signal_pending = True
+        # Read the id ONCE (a None re-read would mark the caller's thread) and deliver under the redirect
+        # lock, which a finished delegate child's thread release also takes (t_f3b5dd4e): a stop either
+        # lands before the release clears it, or sees the unbound child and defers.
+        with _ic_lock(self, "_pending_redirect_lock"):
+            _tid = self._execution_thread_id
+            if _tid is not None:
+                _set_interrupt(True, _tid, reason=tool_interrupt_reason)
+                self._interrupt_thread_signal_pending = False
+            else:
+                # Interrupt arrived before run_conversation bound the execution thread: defer the tool-level
+                # signal instead of targeting the caller thread.
+                self._interrupt_thread_signal_pending = True
         _ic_signal_tool_workers(self, True, reason=tool_interrupt_reason)
         # Propagate interrupt to any running child agents (subagent delegation)
         with self._active_children_lock:
