@@ -717,19 +717,25 @@ class LinearTransport:
         return None
 
     def _writable_meta(self, issue: Optional[dict]) -> Optional[dict]:
-        """Do not echo an out-of-scope link from an older enrollment, or drop it when replacing the attachment."""
+        """Withhold existing excluded endpoints; retire a mapped link to a purged parent on the next write."""
         meta = self._meta(issue)
         if meta:
             for key, record in (meta.get("links") or {}).items():
                 if not lo.link_scope(self.conn, key):
                     continue
                 parent, _, child = key.partition(">")
-                has_parent, has_child = lo.link_endpoints(self.conn, parent, child)
-                # A confirmed removal of a purged parent isn't an edge to excluded work. Keep the identical
-                # tombstone already in this issue, but never synthesize one or send a live orphan edge.
-                if (not has_parent and has_child and child == meta.get("task_id")
-                        and record == {"kind": "link", "key": key, "deleted": True}
-                        and record["deleted"] is True and self._sent("link", key=key)):
+                tombstone = {"kind": "link", "key": key, "deleted": True}
+                state = (record or {}).get("state") if isinstance(record, dict) else None
+                # The old attachment may predate a purge while unenrolled. Only a mapped, locally removed
+                # link already on this child can be retired here; never copy its former live state.
+                if (child == meta.get("task_id")
+                        and cap.linear_purged_parent_removal(self.conn, parent, child)
+                        and lo.included(self.conn, child)
+                        and ((record == tombstone and record["deleted"] is True)
+                             or (isinstance(state, dict) and state.get("parent_id") == parent
+                                 and state.get("child_id") == child
+                                 and record.get("kind") == "link" and record.get("key") == key))):
+                    meta["links"][key] = tombstone
                     continue
                 raise TransportRefused("attachment_has_out_of_scope_links")
         return meta
@@ -783,7 +789,7 @@ class LinearTransport:
         self.last_refusal = egress_refusal(rev, texts=texts, real_text=self.real_text)
         if not self.last_refusal:
             if rev.kind == "link":
-                reason = lo.link_scope(self.conn, rev.key)
+                reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
             else:
                 card = rev.key if rev.kind == "card" else rev.payload["state"]["task_id"]
                 reason = "" if lo.included(self.conn, card) else "card_excluded"
