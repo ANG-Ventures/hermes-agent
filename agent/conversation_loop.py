@@ -224,6 +224,18 @@ _COMPRESSION_TIMEOUT_FINAL_RESPONSE = (
 # Stable prefix ACP/TUI match on to treat the text as cancellation metadata, not assistant prose.
 INTERRUPT_WAITING_FOR_MODEL_PREFIX = "Operation interrupted: waiting for model response ("
 
+# Every ``final_response`` the loop returns for an INTERRUPTED turn (``interrupt_text=`` at each retry /
+# backoff / recovery wait, and the prefix above) starts with this. It names where the turn was cut; it is
+# never an answer. A chat surface that delivers it also ledgers it as the turn's final reply, and the next
+# boot then treats the turn as answered and drops its resume (2026-12-19: 7 sessions cut mid-retry by a
+# reboot each got "Operation interrupted: retrying API call after error" and none was resumed).
+INTERRUPT_PLACEHOLDER_PREFIX = "Operation interrupted"
+
+
+def is_interrupt_placeholder(text) -> bool:
+    """True when ``text`` is the loop's interrupt placeholder rather than assistant prose."""
+    return str(text or "").strip().startswith(INTERRUPT_PLACEHOLDER_PREFIX)
+
 
 def _should_rearm_compression_budget(
     compression_attempts: int, *, completed_compaction_pending: bool, prompt_tokens: int, threshold_tokens: int
