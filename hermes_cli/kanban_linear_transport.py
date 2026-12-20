@@ -1580,11 +1580,15 @@ class LinearTransport:
             index = self._comment_binding(issue, card).get("comments", {})
             if isinstance(index, dict) and key not in index:
                 return {"comment_index_missing": True}  # not confirmation; try repairing the index
-            if not isinstance(index, dict) or index[key] != comment_entry(cid, body):
+            if not isinstance(index, dict):
+                raise TransportRefused("comment_index_mismatch")
+            entry = index[key]
+            if entry != comment_entry(cid, body) and not (
+                    entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
             return {"comment_refusal": exc.code}
-        return lo._payload("comment", key, local)  # only exact body/actor/ID/index can stand for the local row
+        return lo._payload("comment", key, local)  # operational ack only; legacy evidence stays unchanged in Linear
 
     def _comment_binding(self, issue: dict, card: str) -> dict:
         if not self._comment_attachment(issue, card):
