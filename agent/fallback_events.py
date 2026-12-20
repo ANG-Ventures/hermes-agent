@@ -220,6 +220,7 @@ class CreditLaneCode(NamedTuple):
 # 21:28, dead-letter 0252b0fcf1). tests/agent/test_fallback_credit_lane_codes.py
 # pins it against the relay's list.
 _NOT_ANTHROPIC = "(ours, not Anthropic)"
+_NOT_VENDOR = "(ours, not the vendor)"
 CREDIT_LANE_ERROR_CODES: Dict[str, CreditLaneCode] = {
     # The request was SENT on a seat's key, then the read failed (timeout, reset).
     # Generation may be billed, so the relay does not re-send it.
@@ -263,6 +264,65 @@ CREDIT_LANE_ERROR_CODES: Dict[str, CreditLaneCode] = {
     "credit_lane_fable_off": CreditLaneCode(
         "lane_incapable", "Fable disabled", "relay",
         f"credit lane has Fable switched off {_NOT_ANTHROPIC}"),
+    # ── The provider credit relays (claude-pool ``openai_credit_relay.py`` /
+    # ``gemini_credit_relay.py``, faces openai-elr / gemini-elr) answer
+    # ``{"error": {"code": c, "type": c, "message": c}}`` with their own codes.
+    # 2026-12-19/20: a dry openai-elr answered 503 credit_lane_unavailable 124
+    # times and every one rendered "unclassified error", armed no credit
+    # cooldown, and was retried on the next turn.
+    # No key the relay may spend from: each is out of credit, has no fresh
+    # balance read, or is held in reserve. The body carries no per-key reason.
+    "credit_lane_unavailable": CreditLaneCode(
+        "quota_model", "no credit key", "relay",
+        "no usable credit key at the relay (out of credit, balance unread or reserved)"),
+    # The vendor said the prepaid balance is gone (gemini 402).
+    "credit_exhausted": CreditLaneCode(
+        "quota_model", "credit used up", "relay",
+        "prepaid credit used up on the relay's key"),
+    # The balance file is older than the relay's limit, so it will not spend.
+    "credit_unknown_credit_state": CreditLaneCode(
+        "pool_pressure", "credit balance unread", "relay",
+        f"relay has no fresh balance read for its key and will not spend {_NOT_VENDOR}"),
+    # Card guard: only a key seen as prepay with auto-reload off may serve.
+    "credit_billing_posture_unsafe": CreditLaneCode(
+        "pool_pressure", "billing guard tripped", "relay",
+        f"key is not prepay with auto-reload off, relay will not spend {_NOT_VENDOR}"),
+    "credit_quarantined": CreditLaneCode(
+        "pool_pressure", "credit key quarantined", "relay",
+        f"relay quarantined its credit key {_NOT_VENDOR}"),
+    # The account row is switched off (the lane switch is credit_lane_off).
+    "credit_off": CreditLaneCode(
+        "pool_pressure", "credit key off", "relay",
+        "credit key disabled at the relay"),
+    "credit_credential_unavailable": CreditLaneCode(
+        "pool_pressure", "credit key unreadable", "relay",
+        f"relay could not read its credit key {_NOT_VENDOR}"),
+    "credit_config_invalid": CreditLaneCode(
+        "pool_pressure", "credit config invalid", "relay",
+        f"credit lane config unreadable at the relay {_NOT_VENDOR}"),
+    "credit_rate_limited": CreditLaneCode(
+        "rate_upstream", "credit rate limited", "relay",
+        "vendor rate limited every usable credit key"),
+    "credit_caller_unauthorized": CreditLaneCode(
+        "auth", "relay auth failed", "client→relay",
+        f"credit relay refused our caller key {_NOT_VENDOR}"),
+    "credit_route_invalid": CreditLaneCode(
+        "lane_incapable", "route not served", "relay",
+        f"credit relay does not serve this path {_NOT_VENDOR}"),
+    "credit_payload_invalid": CreditLaneCode(
+        "lane_incapable", "lane refused request", "relay",
+        f"credit relay could not read the request {_NOT_VENDOR}"),
+    "credit_model_denied": CreditLaneCode(
+        "lane_incapable", "model not allowed", "relay",
+        f"model is not on the credit lane's list {_NOT_VENDOR}"),
+    # Sent to the vendor, then the answer was unusable. Never re-sent on
+    # another key: the request may be billed.
+    "credit_stream_invalid": CreditLaneCode(
+        "conn", "bad vendor stream", "relay",
+        "vendor's stream was malformed at the relay, not re-sent"),
+    "credit_upstream_interrupted": CreditLaneCode(
+        "conn", "vendor link dropped", "relay",
+        "relay lost the vendor connection before an answer, not re-sent"),
 }
 _CREDIT_SEAT_RE = re.compile(r"\b(?:on|for) (local|sub-vps-\d+)\b")
 _CREDIT_EXC_RE = re.compile(r"\(([A-Z]\w*(?:Error|Exception|Timeout))\)")
