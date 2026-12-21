@@ -373,7 +373,7 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
                                                 else CREATOR_UNKNOWN)
     if why is None and it.state_type not in ACTIVE_STATE_TYPES:
         why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
-    if enr.moratorium_creator is not None and intake._receipt_row(conn, enr.intake, iid) is None:
+    if enr.moratorium_creator is not None:
         # t_b4f6da79: a moratorium_intake board admits only its pinned, provider-verified person, whatever the deny
         # list says: anything else is refused BEFORE any mint and consumed, so it never holds the cursor.
         refusal = _human_refusal(enr, it, iid) or (why and "state_not_active")
@@ -465,7 +465,9 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
         if enr.intake_creators is not None and not enr.intake_scope_hold and it.creator in enr.intake_creators:
             bound = intake.admission(conn, enr.intake, iid)
             if bound is not None and bound["task_id"] == task.id and bound["promoted_at"] is None:
-                if bound["creator"] != it.creator:
+                if enr.moratorium_creator is not None and not _verified_human(enr, it, iid):
+                    why = "creator_unverified"
+                elif bound["creator"] != it.creator:
                     why = "creator_changed"
                 elif it.state_type not in ACTIVE_STATE_TYPES:
                     why = NOT_ACTIVE.format(kind=it.state_type or "unknown")

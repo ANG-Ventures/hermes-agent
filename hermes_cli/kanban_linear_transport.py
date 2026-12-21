@@ -2207,6 +2207,7 @@ class LinearTransport:
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
+                              verified_human=intake._provider_human(creator, n.get("id"), app, active) if native else None,
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 

@@ -272,6 +272,11 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         return None
     creators = intake_creators(entry)
     pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
+    if MORATORIUM_INTAKE_KEY in entry and pinned is None:
+        # Never downgrade an invalid human-only policy to ordinary native intake.
+        if strict:
+            raise ValueError("moratorium_intake must pin the dedicated board and its sole creator")
+        return None
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})

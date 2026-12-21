@@ -322,9 +322,10 @@ def verified_human(human: object, issue_id: str) -> Optional[str]:
 class _NativeGrant:
     """One native intake mint's moratorium pass: bound to its receipt key, candidate id and verified creator. Built
     only inside :func:`intake_issue`'s write transaction and consumed once by ``create_task`` (:func:`_grant_scope`)."""
-    __slots__ = ("key", "candidate", "creator", "_seal", "used")
+    __slots__ = ("key", "candidate", "creator", "_seal", "used", "connection")
 
-    def __init__(self, key: tuple, candidate: str, creator: str, seal: object) -> None:
+    def __init__(self, key: tuple, candidate: str, creator: str, seal: object, connection=None) -> None:
+        self.connection = connection
         self.key, self.candidate, self.creator, self._seal, self.used = key, candidate, creator, seal, False
 
 
@@ -335,7 +336,17 @@ def _grant_scope(conn: sqlite3.Connection, grant: object, *, created_by: str, fi
     parentless, inside a write transaction), else None (the refusal stands)."""
     if type(grant) is not _NativeGrant or grant._seal is not _SEAL or grant.used or not conn.in_transaction:
         return None
+    if grant.connection is not conn:
+        return None
+    from hermes_cli import kanban_backend_setting as settings, kanban_linear_out as out
+    bound = out.linear_settings(conn)
+    if not bound:
+        return None
+    _, config, capture = bound
     key = grant.key
+    if (key[:3] != (capture.enrollment_id, config["workspace_id"], config["team_id"])
+            or config.get(settings.MORATORIUM_INTAKE_KEY) != grant.creator):
+        return None
     if (created_by != MINTER or assignee is not None or initial_status != STAGED_STATUS or parents
             or fixed_id != grant.candidate
             or candidate_task_id(Enrollment(key[0], key[1], key[2]), key[3]) != grant.candidate):
@@ -404,7 +415,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         if occupant:
             return IntakeResult(HELD, "", f"candidate_occupied:{occupant}", candidate)
         who = verified_human(human, issue_id)
-        grant = (_NativeGrant(key, candidate, who, _SEAL)
+        grant = (_NativeGrant(key, candidate, who, _SEAL, conn)
                  if (who is not None and who == pinned and not hold_reason and evidence is not None
                      and evidence.creator == who and who in (admitted or ())) else None)
         try:
@@ -423,6 +434,9 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
             )
         except kb.FixedTaskIdOccupiedError as exc:
             return IntakeResult(HELD, "", f"candidate_occupied:{exc.where}", candidate)
+        finally:
+            if grant is not None:
+                grant.connection = None  # revoke even if create_task did not need the exception
         if task_id != candidate:
             raise IntakeIdentityError(f"linear intake: minted {task_id}, expected {candidate}; refused")
         stored = kb.get_task(conn, task_id)

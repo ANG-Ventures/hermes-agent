@@ -222,23 +222,30 @@ def test_caller_supplied_evidence_cannot_authorize_a_mint(tmp_path, monkeypatch,
         assert _cards(conn) == []
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'linear_intake_receipts'").fetchone() or \
             conn.execute("SELECT COUNT(*) FROM linear_intake_receipts").fetchone()[0] == 0
-        assert _intake(conn, kli._provider_human(PERSON, NATIVE, False, True)).outcome == kli.CREATED   # control
+        # Even valid provider evidence cannot grant an exemption on an unenrolled file.
+        with pytest.raises(kb.MintMoratoriumError):
+            _intake(conn, kli._provider_human(PERSON, NATIVE, False, True))
+        assert not _cards(conn)
 
 
 def test_grant_is_single_use_and_bound_to_the_staged_unassigned_candidate(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, approval=_approval())
-    key = ("enr-synthetic", ORG, TEAM, NATIVE)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as c:
+        key = (cap.enrollment(c).enrollment_id, ORG, TEAM, NATIVE)
     cand = kli.candidate_task_id(kli.Enrollment(*key[:3]), NATIVE)
     ok = dict(created_by=kli.MINTER, fixed_id=cand, assignee=None, initial_status=kli.STAGED_STATUS, parents=())
     with contextlib.closing(kb.connect()) as conn:
         with kb.write_txn(conn):
             for bad in (dict(created_by="pager-owner-card"), dict(fixed_id="t_0badc0de"), dict(assignee="coder"),
                         dict(initial_status="ready"), dict(parents=("t_00000001",))):
-                assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL), **(ok | bad)) is None
-            grant = kli._NativeGrant(key, cand, PERSON, kli._SEAL)
+                assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL, conn), **(ok | bad)) is None
+            with contextlib.closing(kb.connect()) as other:
+                assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL, other), **ok) is None
+            grant = kli._NativeGrant(key, cand, PERSON, kli._SEAL, conn)
             assert kli._grant_scope(conn, grant, **ok)["creator"] == PERSON
             assert kli._grant_scope(conn, grant, **ok) is None   # consumed
-        assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL), **ok) is None   # no txn
+        assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL, conn), **ok) is None   # no txn
 
 
 def test_restored_or_unsealed_issue_fields_are_not_evidence():
@@ -284,7 +291,17 @@ def _entry(**over):
 def test_approval_is_refused_unless_pinned_exactly(entry):
     section = {"linear": {"boards": {"default": entry}}}
     assert kbs.moratorium_intake_creator("default", entry, section) is None
-    assert kbs.MORATORIUM_INTAKE_KEY not in (kbs._linear_entry(section, "default") or {})
+    assert kbs._linear_entry(section, "default") is None
+    with pytest.raises(ValueError, match="moratorium_intake"):
+        kbs._linear_entry(section, "default", strict=True)
+
+
+def test_bad_pin_never_falls_back_to_ordinary_intake(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = _setup(tmp_path, monkeypatch, approval=_approval(board="other"), deny=False)
+    _person(fake)
+    assert cli("linear-sync")["exit"] != 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert not _cards(conn)
 
 
 def test_shared_team_refuses_the_approval():
@@ -351,7 +368,9 @@ def test_failure_inside_the_mint_rolls_back_and_a_restart_mints_the_same_id(
 
 def test_concurrent_replay_mints_one_card(tmp_path, monkeypatch, all_assignees_spawnable):
     _setup(tmp_path, monkeypatch, approval=_approval())
-    enr = kli.Enrollment("enr-synthetic", ORG, TEAM)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as c:
+        enr = kli.Enrollment(cap.enrollment(c).enrollment_id, ORG, TEAM)
     event = kli.IssueCreated(workspace_id=ORG, team_id=TEAM, issue_id=NATIVE, title="t", description="d")
     gate, results, errors = threading.Barrier(2), [], []
 
