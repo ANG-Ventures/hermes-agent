@@ -157,7 +157,7 @@ def _locked() -> Iterator[None]:
         fh = None
         try:
             import fcntl
-            fh = open(str(_state_path()) + ".lock", "a", encoding="utf-8")
+            fh = open(str(_state_path()) + ".lock", "a", encoding="utf-8")  # windows-footgun: ok — append-only lock handle for flock, never read or written
             fcntl.flock(fh, fcntl.LOCK_EX)
         except Exception:  # noqa: BLE001 — no fcntl (Windows) or unwritable: thread lock only
             if fh is not None:
