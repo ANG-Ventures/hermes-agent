@@ -1923,7 +1923,7 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
         # (turn_id, cost, status, perclass, is_zero)
         candidates: list[tuple[str, float, str, dict, bool]] = []
         for r in rows:
-            if r["duet_evidence"] or is_duet_route(r["provider"], r["model"]):
+            if r["duet_evidence"] or is_duet_route(r["provider"]):
                 # claude-duet/duet (t_2fd76742): estimated tokens, dollar billing. Only the turn's own
                 # x-duet-spent-usd receipt prices it; never a token price, never priced_zero. A stored
                 # receipt marks a turn that made a duet call whatever its outer route (Prism 0b3e17558824).

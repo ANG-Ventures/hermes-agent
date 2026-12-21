@@ -66,12 +66,12 @@ def compute_turn_cost(
     if not pricing_calls:
         return 0.0, "included", dict(_PERCLASS_NONE)
 
-    # claude-duet/duet (t_2fd76742): its tokens are a len//4 estimate and the vendor bills dollars, so
+    # every claude-duet model (t_2fd76742, t_6c5b3efc): its tokens are a len//4 estimate and the vendor bills dollars, so
     # those calls are priced only from their x-duet-spent-usd receipt, before the zero-token fast path
     # (an estimated 0 is not a $0 turn). Every other route is untouched.
     receipt_calls = [
         call for call in pricing_calls
-        if is_duet_route(call.get("provider") or provider, call.get("model") or model)
+        if is_duet_route(call.get("provider") or provider)
     ]
     if receipt_calls:
         pricing_calls = [call for call in pricing_calls if not any(call is r for r in receipt_calls)]

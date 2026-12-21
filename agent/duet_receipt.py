@@ -1,4 +1,4 @@
-"""Dollar receipts for Claude Duet turns (provider ``claude-duet``, model ``duet``) (t_2fd76742).
+"""Dollar receipts for Claude Duet turns (provider ``claude-duet``, every model it serves) (t_2fd76742, t_6c5b3efc).
 
 The duet-provider shim (ANG-Ventures/claude-pool ``duet_provider.py``) answers each turn with
 ``usage`` = ``len(content) // 4`` and ``prompt_tokens`` 0: an estimate, because Duet reports dollars,
@@ -10,7 +10,8 @@ not tokens. The turn's spend rides the 200 (plain and streamed) as response head
                      ``id`` is ``chatcmpl-<x-duet-message>``
   x-duet-repeat: 1   a cached replay of a turn the shim already answered (same identity, same spend)
 
-Only that exact provider/model pair is read here. Its token counts are never priced. A receipt that is
+Every call on that provider is read here, under any model id (duet, opus-t, fable-t, namespaced or not). Its
+token counts are never priced. A receipt that is
 missing, malformed, zero, negative, a replay, or not bound to the response body is refused with a reason:
 the call stays UNKNOWN, never $0.
 """
@@ -21,7 +22,6 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 PROVIDER = "claude-duet"
-MODEL = "duet"
 SOURCE = "x-duet-spent-usd"
 SPENT, SEAT, CHANNEL, MESSAGE, REPEAT = (
     "x-duet-spent-usd", "x-duet-seat", "x-duet-channel", "x-duet-message", "x-duet-repeat")
@@ -39,14 +39,14 @@ def is_duet_provider(provider: Any) -> bool:
     return str(provider or "").strip().lower() == PROVIDER
 
 
-def is_duet_route(provider: Any, model: Any) -> bool:
-    """The exact pair only: provider ``claude-duet`` serving model ``duet`` (bare or namespaced)."""
-    if not is_duet_provider(provider):
-        return False
-    m = str(model or "").strip()
-    if m.startswith(PROVIDER + "/"):
-        m = m[len(PROVIDER) + 1:]
-    return m == MODEL
+def is_duet_route(provider: Any) -> bool:
+    """Every call on provider ``claude-duet``, whatever the model (t_6c5b3efc).
+
+    The shim serves several ids (``duet``, ``opus-t``, ``fable-t``; ``DUET_PROVIDER_MODELS`` adds more) and
+    answers every one the same way: a len//4 token estimate, dollars in ``x-duet-spent-usd``. So the route is
+    the provider alone, not the provider plus a receipt header: a claude-duet call that lost its headers must
+    stay UNKNOWN, and keying on the header would hand it to the token path (priced_zero or a token price)."""
+    return is_duet_provider(provider)
 
 
 def snapshot(http_response: Any) -> dict[str, str]:
@@ -134,7 +134,7 @@ def parse(headers: Any, response_id: Any) -> dict[str, Any]:
 
 def receipt_for_response(response: Any, provider: Any, model: Any) -> Optional[dict[str, Any]]:
     """The call's receipt when it went out on the exact duet route, else None (other routes unchanged)."""
-    if not is_duet_route(provider, model):
+    if not is_duet_route(provider):
         return None
     return parse(getattr(response, "duet_headers", None), getattr(response, "id", None))
 
@@ -185,7 +185,7 @@ def turn_receipts(calls: list[dict], model: Any, provider: Any) -> list[dict[str
     for call in calls or []:
         if not isinstance(call, dict):
             continue
-        if not is_duet_route(call.get("provider") or provider, call.get("model") or model):
+        if not is_duet_route(call.get("provider") or provider):
             continue
         r = call.get("duet_receipt")
         out.append(dict(r) if isinstance(r, dict) else {"ok": False, "reason": "no_receipt", "source": SOURCE})

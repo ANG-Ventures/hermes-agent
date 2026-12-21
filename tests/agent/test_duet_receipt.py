@@ -104,15 +104,58 @@ def test_duet_turns_are_priced_from_receipt_dollars_counted_once_and_never_zero(
 
 def test_other_routes_price_exactly_as_before():
     stray = dr.parse(_headers(), _rid())
-    for provider, model, out in [("claude-duet", "duet-2", 0), ("duet", "duet", 0),
-                                 ("anthropic", "claude-haiku-5-5", 1000)]:
+    for provider, model, out in [("duet", "duet", 0), ("anthropic", "claude-haiku-5-5", 1000),
+                                 # look-alike model names on other Claude lanes (t_6c5b3efc)
+                                 ("claude-apr", "fable-t", 0), ("claude-alr", "opus-t", 0),
+                                 ("claude-apr", "claude-duet/fable-t", 0), ("claude-alr", "duet", 0)]:
         plain = _call(output_tokens=out, provider=provider, model=model)
         tagged = dict(plain, duet_receipt=stray)
+        assert not dr.is_duet_route(provider)
         assert compute_turn_cost(model, provider, None, [tagged]) == compute_turn_cost(
             model, provider, None, [plain])
-    # the zero-token fast path still holds off the duet pair
-    assert compute_turn_cost("duet-2", "claude-duet", None, [_call(output_tokens=0, model="duet-2")])[1] == (
-        "priced_zero")
+        # the zero-token fast path still holds off the claude-duet provider
+        if out == 0:
+            assert compute_turn_cost(model, provider, None, [plain])[1] == "priced_zero"
+
+
+# Every model the claude-duet provider serves (duet_provider.py DEFAULT_MODELS "duet,opus-t,fable-t", widened by
+# DUET_PROVIDER_MODELS) is dollar-billed with a len//4 token estimate: the route is the provider (t_6c5b3efc).
+DUET_MODELS = ["fable-t", "opus-t", "duet", "claude-duet/fable-t", "claude-duet/opus-t", "some-future-pick"]
+
+
+@pytest.mark.parametrize("model", DUET_MODELS)
+def test_every_claude_duet_model_takes_the_receipt_path(model):
+    none4 = {"uncached": None, "cache_read": None, "cache_write": None, "output": None}
+    assert dr.is_duet_route("claude-duet") and dr.is_duet_route("Claude-Duet")
+    resp = dr.stamp(SimpleNamespace(id=_rid()), _headers(spent="2.3462"))
+    rec = dr.receipt_for_response(resp, "claude-duet", model)
+    assert rec["ok"] and rec["spent_usd"] == "2.3462"
+
+    def cost(*receipts, out=8):
+        return compute_turn_cost(model, "claude-duet", None,
+                                 [_call(r, output_tokens=out, model=model) for r in receipts])
+
+    assert cost(rec) == (pytest.approx(2.3462), "actual", none4)
+    # a replay of the same turn is not counted twice
+    replay = dr.parse(_headers(spent="2.3462", repeat="1"), _rid())
+    assert cost(rec, replay)[:2] == (pytest.approx(2.3462), "actual")
+    assert cost(replay)[:2] == (None, "unknown")
+    # missing, empty or malformed spend, or no receipt at all: unknown, never $0, never a token price
+    for bad in (..., None, dr.parse({}, _rid()), dr.parse(_headers(spent=""), _rid()),
+                dr.parse(_headers(spent="abc"), _rid()), dr.parse(_headers(spent="0"), _rid())):
+        for out in (0, 8):
+            assert cost(bad, out=out) == (None, "unknown", none4)
+    # the turn row keeps the receipt (provenance) for every served model
+    assert dr.turn_receipts([_call(rec, model=model)], model, "claude-duet") == [rec]
+
+
+@pytest.mark.parametrize("model", DUET_MODELS)
+def test_reprice_skips_every_claude_duet_model(store, model):
+    _seed(store, "d0", "claude-duet", model)
+    _seed(store, "d8", "claude-duet", model, o=8)
+    res = store.reprice_unpriced(_pricing, apply=True)
+    assert res == {"scanned": 2, "repriced": 0, "zeroed": 0, "still_unknown": 2}
+    assert store.get_turn("d0")["cost_usd"] is None and store.get_turn("d8")["cost_usd"] is None
 
 
 # ----------------------------------------------------------------------------------------- reprice
@@ -244,10 +287,30 @@ def test_accepted_and_rejected_responses_carry_their_receipts(tmp_path, monkeypa
     assert compute_turn_cost("duet", "claude-duet", None, calls)[:2] == (pytest.approx(2.2864), "actual")
 
 
-def test_other_provider_calls_carry_no_receipt_key(tmp_path, monkeypatch):
+@pytest.mark.parametrize("model", ["fable-t", "opus-t"])
+def test_seat_pick_models_record_their_receipt(tmp_path, monkeypatch, model):
+    """t_6c5b3efc: the four 2026-12-21 fable-t / opus-t turns recorded no receipt; the call row must carry it."""
     from agent import turn_usage
 
-    a = _agent(tmp_path, monkeypatch, provider="anthropic", model="claude-haiku-5-5")
+    a = _agent(tmp_path, monkeypatch, model=model)
+    try:
+        calls: list = []
+        turn_usage.record_response_usage(a, dr.stamp(_completion(content="x" * 32), _headers(spent="2.3462")),
+                                         messages=[{"role": "user", "content": "go"}], api_call_count=1,
+                                         api_duration=1.0, compression_attempts=0, max_compression_attempts=3,
+                                         turn_calls=calls)
+    finally:
+        a.close()
+    assert calls[0]["duet_receipt"]["ok"] and calls[0]["duet_receipt"]["spent_usd"] == "2.3462"
+    assert compute_turn_cost(model, "claude-duet", None, calls)[:2] == (pytest.approx(2.3462), "actual")
+
+
+@pytest.mark.parametrize("provider,model", [("anthropic", "claude-haiku-5-5"), ("claude-apr", "fable-t"),
+                                            ("claude-alr", "opus-t")])
+def test_other_provider_calls_carry_no_receipt_key(tmp_path, monkeypatch, provider, model):
+    from agent import turn_usage
+
+    a = _agent(tmp_path, monkeypatch, provider=provider, model=model)
     try:
         calls: list = []
         turn_usage.record_response_usage(a, dr.stamp(_completion(), _headers()),

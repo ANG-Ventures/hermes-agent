@@ -245,6 +245,35 @@ def test_no_ledger_write_and_no_alert(model, provider, status, cost):
     assert store.list_unpriced_models() == []
 
 
+@pytest.mark.parametrize("model", ["fable-t", "opus-t", "duet", "claude-duet/fable-t"])
+@pytest.mark.parametrize("provider", ["claude-duet", "Claude-Duet"])
+def test_receipt_priced_route_without_receipt_never_pages(model, provider):
+    """Prism 76dd2e64f675 (t_6c5b3efc): a claude-duet turn is priced only from its x-duet-spent-usd
+    receipt. One that lacks a receipt is honestly UNKNOWN, not an unpriced model: no ledger row, no
+    rate-ingestion alert. The turn's stored cost stays unknown (the sentinel never writes it)."""
+    rec = _Recorder()
+
+    fired = sentinel.observe_turn(model, provider, "unknown", None,
+                                  alert_fn=_ok_alert, dispatch=rec)
+
+    assert fired is False
+    assert rec.calls == []
+    assert store.list_unpriced_models() == []
+
+
+@pytest.mark.parametrize("provider", ["claude-apr", "claude-alr"])
+def test_look_alike_model_on_token_routes_still_pages(provider):
+    """The exemption keys on the provider, not the model name: the same ids on a token-priced lane
+    are still unpriced models and still page."""
+    rec = _Recorder()
+
+    fired = sentinel.observe_turn("fable-t", provider, "unknown", None,
+                                  alert_fn=_ok_alert, dispatch=rec)
+
+    assert fired is True
+    assert rec.calls == [("fable-t", provider)]
+
+
 def test_unknown_status_with_a_real_cost_is_not_treated_as_unpriced():
     rec = _Recorder()
     assert sentinel.observe_turn(UNPRICED_MODEL, "anthropic", "unknown", 2.50,

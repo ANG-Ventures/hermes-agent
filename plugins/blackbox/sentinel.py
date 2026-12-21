@@ -225,6 +225,13 @@ def observe_turn(
         # composite's physical calls instead (card t_02323499).
         if provider_name.lower() in _COMPOSITE_PROVIDERS:
             return False
+        # A receipt-priced route (claude-duet, every model) is priced from its x-duet-spent-usd
+        # receipt, never a token rate; one without a receipt is honestly unknown, not a rate gap
+        # (Prism 76dd2e64f675, t_6c5b3efc).
+        from agent.duet_receipt import is_duet_route
+
+        if is_duet_route(provider_name):
+            return False
 
         from agent.usage_pricing import is_known_model
 
