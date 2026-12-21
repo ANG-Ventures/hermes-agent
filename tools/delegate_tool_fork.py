@@ -329,8 +329,8 @@ def fork_eligible(
     from types import SimpleNamespace
 
     from agent.fork_ext.relay_headers import (
-        DIRECT_API_WARM_BOUND_S, OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay,
-        _on_lane_relay, credit_pin_url, direct_api_lane, direct_lane_cache_class, fork_lane_seat_ok, fork_seat_lane,
+        OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay, _on_lane_relay,
+        credit_pin_url, direct_api_lane, direct_lane_cache_class, direct_warm_bound_s, fork_lane_seat_ok, fork_seat_lane,
     )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
@@ -382,7 +382,7 @@ def fork_eligible(
         # Owner rule: a lane with a prompt cache is never forked cold. Its cache seen or not yet known: the parent's
         # last call on it must be inside the measured bound. Measured no cache: nothing to miss, no bound.
         if direct_lane_cache_class(parent, provider) != "none" and (
-                not isinstance(served_at, (int, float)) or now - served_at >= DIRECT_API_WARM_BOUND_S):
+                not isinstance(served_at, (int, float)) or now - served_at >= direct_warm_bound_s(parent)):
             return False, "warm"
     else:
         ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)

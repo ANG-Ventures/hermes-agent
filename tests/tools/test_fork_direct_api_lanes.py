@@ -56,7 +56,7 @@ def _serve(agent, provider, cached):
     rh.note_main_turn_cache_split(agent, _usage(cached))
 
 
-def _parent(cls, *, reads=(0, 2048), idle_s=60.0):
+def _parent(cls, *, reads=(0, 2048), idle_s=10.0):
     lane, url, mode, model = _CLASSES[cls]
     with ExitStack() as stack:
         _patches(stack)
@@ -175,10 +175,28 @@ def test_recorder_reads_the_lane_cache_class():
 
 
 @pytest.mark.parametrize("reads", [(0, 2048), (0,)])   # cache seen, or not known yet: both bounded
-@pytest.mark.parametrize("idle_s,ok", [(60, True), (rh.DIRECT_API_WARM_BOUND_S + 1, False), (3600, False)])
-def test_caching_or_unmeasured_direct_lane_needs_a_warm_parent(reads, idle_s, ok):
-    parent = _parent("openai_wire_cached", reads=reads, idle_s=idle_s)
-    assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == ((True, "") if ok else (False, "warm"))
+@pytest.mark.parametrize("cls,idle_s,ok", [
+    ("openai_wire_cached", 9 * 60, True),     # refuseless: measured warm at 5 and 10 min idle
+    ("openai_wire_cached", 10 * 60 + 1, False),
+    ("lan_vllm", 20, True),                    # no measured row: the 30 s default
+    ("lan_vllm", 31, False),
+    ("anthropic_key", 3600, False),
+])
+def test_caching_or_unmeasured_direct_lane_needs_a_warm_parent(reads, cls, idle_s, ok):
+    parent = _parent(cls, reads=reads, idle_s=idle_s)
+    assert fork.fork_eligible(parent, _rt(cls), {}) == ((True, "") if ok else (False, "warm"))
+
+
+def test_bounds_are_the_measured_rows():
+    assert rh.DIRECT_LANE_WARM_BOUND_S == {"refuseless": 600, "redpill": None}
+    assert rh.DIRECT_API_WARM_BOUND_S == 30
+
+
+def test_redpill_no_affinity_cache_forks_at_any_idle_labelled_none():
+    """redpill caches with no affinity for what we send (unkeyed reads hit 10/20 s, miss 5/15 s): nothing to miss."""
+    parent = _parent("openai_wire_tee", reads=(0, 3648), idle_s=6 * 3600)
+    assert rh.direct_lane_cache_class(parent, "redpill") == "none"
+    assert fork.fork_eligible(parent, _rt("openai_wire_tee"), {}) == (True, "")
 
 
 def test_no_cache_lane_forks_at_any_idle():
@@ -213,7 +231,7 @@ def test_direct_fork_child_is_built_and_carries_the_parent_cache_scope(cls):
         assert child.provider == parent.provider and child.base_url == parent.base_url
         assert fork.request_fingerprint(child) == fork.request_fingerprint(parent)
         assert _wire(child) == (parent_sid, parent_scope)
-        assert child._fork_lane_cache == "cached"
+        assert child._fork_lane_cache == ("none" if cls == "openai_wire_tee" else "cached")
     finally:
         child.close()
         parent.close()

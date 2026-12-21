@@ -738,9 +738,14 @@ OPENAI_SEAT_AFFINITY_TTL_S = 3600
 _AGGREGATOR_PROVIDERS = frozenset({"openrouter"})
 _AGGREGATOR_HOSTS = ("openrouter.ai",)
 _DIRECT_API_MODES = frozenset({"chat_completions", "codex_responses", "anthropic_messages"})
-#: refuseless and redpill DO prompt-cache (measured t_c503c92a: a repeated 3.7k prompt read 2048 / 3648 cached
-#: tokens). Warm bound for a direct lane whose cache is seen or not yet known, from the idle probe on the card.
-DIRECT_API_WARM_BOUND_S = 5 * 60
+#: Warm bound for a direct lane that caches (or is not yet known not to) and has no measured row below: the
+#: shortest warm life measured on a direct lane (redpill with a cache key: warm at 30 s, cold at 60 s, t_c503c92a).
+DIRECT_API_WARM_BOUND_S = 30
+#: Measured per lane (t_c503c92a idle probes, 2026-12-21). A number: the parent's prefix stays warm that long for
+#: its fork (refuseless read 4096 of 4.3k cached at 5 and 10 min idle). None: the lane caches with NO affinity for
+#: what we send (redpill unkeyed read 0 at 5 s and 15 s, 4480 at 10 s and 20 s), so a hit is chance, there is
+#: nothing to miss, and the fork runs labelled "no cache on this lane" (owner rule).
+DIRECT_LANE_WARM_BOUND_S = {"refuseless": 10 * 60, "redpill": None}
 #: A follow-up call this soon after the previous one re-sends a warm prefix: if two such calls read nothing,
 #: the lane has no prompt cache (a cached lane reads it). Tool-loop follow-ups are seconds apart.
 DIRECT_COLD_FOLLOWUP_S = 120
@@ -817,8 +822,18 @@ def _note_direct_lane_cache(agent, pending, usage) -> None:
     agent._direct_lane_cache = state
 
 
+def direct_warm_bound_s(agent) -> int:
+    """The warm bound for ``agent``'s direct lane: its measured row, else :data:`DIRECT_API_WARM_BOUND_S`."""
+    bound = DIRECT_LANE_WARM_BOUND_S.get(_lane_name(agent))
+    return bound if isinstance(bound, int) else DIRECT_API_WARM_BOUND_S
+
+
 def direct_lane_cache_class(agent, provider) -> str:
-    """``"cached"`` (a call read the cache), ``"none"`` (quick follow-ups read nothing), else ``"unknown"``."""
+    """``"cached"`` (a call read the cache), ``"none"`` (a lane measured with no affinity, or quick follow-ups that
+    read nothing: no cache to miss), else ``"unknown"``."""
+    lane = _lane_name(agent)
+    if lane in DIRECT_LANE_WARM_BOUND_S and DIRECT_LANE_WARM_BOUND_S[lane] is None:
+        return "none"
     state = getattr(agent, "_direct_lane_cache", None)
     if not isinstance(state, dict) or state.get("lane") != provider:
         return "unknown"
