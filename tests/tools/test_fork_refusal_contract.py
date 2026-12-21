@@ -28,6 +28,7 @@ ROWS = {
     "cut_route_unservable": ("fork refused: the parent's last finished turn was cached on another model or lane than "
                              "the one it runs on now (a fallback in the turn), so the fork cannot read that cache" + _TAIL),
     "seat_known": "fork refused: the parent's seat is unknown, so the fork cannot read its cache" + _TAIL,
+    "credential": "fork refused: the parent sends a different key than the one the fork would be built with" + _TAIL,
     "warm": "fork refused: the parent's cache is cold" + _TAIL,
     "turn_complete": "fork refused: the parent has no complete turn to fork from" + _TAIL,
     "same_request_params": "fork refused: the fork's request parameters would differ from the parent's" + _TAIL,

@@ -272,6 +272,7 @@ def _relay_origin(url) -> str:
     try:
         u = urlsplit(str(url))
         host = (u.hostname or "").lower()
+        host = host[:-1] if host.endswith(".") else host   # root dot: same host (t_c503c92a)
         host = "127.0.0.1" if host in ("localhost", "::1") else host
         port = u.port or (443 if u.scheme == "https" else 80)
         return f"{u.scheme}://{host}:{port}" if host else ""
@@ -730,6 +731,96 @@ OPENAI_SEAT_PROVIDERS = frozenset({"cpa", "openai-codex", "openai-elr"})   # elr
 OPENAI_SEAT_AFFINITY_TTL_S = 3600
 
 
+# t_c503c92a (owner 2026-12-21: forks on every provider and model): a DIRECT API key lane (refuseless, redpill,
+# chutes, spark-glm53, xai-oauth, ...) has no seat to pin: one key, one endpoint, one model is one lane by
+# construction. Not one: any claude-* lane (relays and bridges keep their own rules, dtlx/btp rows stay with their
+# cards), the OpenAI-seat and seat lanes above, a fleet relay origin, a loopback endpoint (a local relay we cannot
+# see behind), and an aggregator whose upstream pick is not bound to the parent's (openrouter).
+_AGGREGATOR_PROVIDERS = frozenset({"openrouter"})
+_AGGREGATOR_HOSTS = ("openrouter.ai",)
+_DIRECT_API_MODES = frozenset({"chat_completions", "codex_responses", "anthropic_messages"})
+#: Warm bound for every direct lane with no measured row below (unmeasured = treated as caching): the
+#: shortest warm life measured on a direct lane (redpill with a cache key: warm at 30 s, cold at 60 s, t_c503c92a).
+DIRECT_API_WARM_BOUND_S = 30
+#: Measured per lane (t_c503c92a idle probes, 2026-12-21), on what a FORK sends (the parent's session id and cache
+#: key). A number: the parent's prefix stays warm that long for its fork (refuseless read 4096 of 4.3k cached at 5,
+#: 10 and 20 min idle: 20 min less the 5 min margin of _WARM_MARGIN_S in tools/delegate_tool_fork.py; 30 min was not
+#: measured). redpill: KEYED sends hit at 5, 15 and 30 s and missed at 60 s, so 30; live fork children read 10176 of
+#: ~10.4k cached at ~1 s idle. (Its UNKEYED probes hit at random, 0 at 5 s and 15 s, 4480 at 10 s and 20 s: that is
+#: not what a fork sends.) The row is kept explicit, not left to DIRECT_API_WARM_BOUND_S, so it records the
+#: measurement. None: a lane measured with no cache read on what the fork sends; the fork runs
+#: labelled "no cache on this lane" (owner rule). No lane is measured that way today. A lane's own zero reads never
+#: class it "none" (a prompt under the provider's minimum cacheable size reads zero on a caching lane).
+DIRECT_LANE_WARM_BOUND_S = {"refuseless": 15 * 60, "redpill": 30}
+
+
+def _lane_name(agent) -> str:
+    """The provider name; a bare ``custom`` runtime is named by its ``requested_provider`` entry. The
+    ``custom:<name>`` spelling (runtime_provider keeps it for a named custom endpoint) names lane ``<name>``."""
+    name = _provider_of(agent)
+    if name == "custom":
+        requested = getattr(agent, "requested_provider", None)
+        if isinstance(requested, str) and requested.strip():
+            name = requested.strip().lower()
+    if name.startswith("custom:"):
+        name = name[len("custom:"):].strip()
+    return name
+
+
+def _active_url(agent):
+    url = getattr(agent, "base_url", None)
+    if getattr(agent, "api_mode", None) == "anthropic_messages":
+        url = getattr(agent, "_anthropic_base_url", None) or url
+    return url if isinstance(url, str) and url.strip() else None
+
+
+def direct_api_lane(agent) -> str:
+    """The lane name when ``agent`` dials a direct API key provider (no relay seat behind it), else ``""``."""
+    import ipaddress
+
+    name = _lane_name(agent)
+    if (not name or name.startswith("claude-") or name in OPENAI_SEAT_PROVIDERS or fork_seat_lane(name)
+            or name in _POOL_CAPABILITY_PROVIDERS | _POOL_AFFINITY_PROVIDERS | _AGGREGATOR_PROVIDERS):
+        return ""
+    if getattr(agent, "api_mode", None) not in _DIRECT_API_MODES or getattr(agent, "acp_command", None):
+        return ""
+    url = _active_url(agent)
+    try:
+        parts = urlsplit(url) if url else None
+        host = (parts.hostname or "").lower() if parts else ""
+        host = host[:-1] if host.endswith(".") else host   # root dot (openrouter.ai., localhost.): same host
+        parts.port if parts else None   # an unparsable port raises: fail closed
+    except (ValueError, AttributeError):
+        return ""
+    if not parts or parts.scheme not in ("http", "https") or not host or host in _LOOPBACK_HOSTS:
+        return ""
+    try:
+        if ipaddress.ip_address(host).is_loopback:
+            return ""
+    except ValueError:
+        pass
+    if any(host == h or host.endswith("." + h) for h in _AGGREGATOR_HOSTS):
+        return ""
+    if _on_affinity_relay(agent) or _on_lane_relay(agent):
+        return ""
+    return name
+
+
+def direct_warm_bound_s(agent) -> int:
+    """The warm bound for ``agent``'s direct lane: its measured row, else :data:`DIRECT_API_WARM_BOUND_S`."""
+    bound = DIRECT_LANE_WARM_BOUND_S.get(_lane_name(agent))
+    return bound if isinstance(bound, int) else DIRECT_API_WARM_BOUND_S
+
+
+def direct_lane_cache_class(agent, provider) -> str:
+    """From the measured row only: ``"none"`` (measured no cache read), ``"cached"``, else ``"unknown"`` (bounded
+    like a caching lane)."""
+    lane = _lane_name(agent)
+    if lane in DIRECT_LANE_WARM_BOUND_S:
+        return "none" if DIRECT_LANE_WARM_BOUND_S[lane] is None else "cached"
+    return "unknown"
+
+
 def _fork_wire_binding(agent):
     """``(parent session id, parent cache scope)`` while a fork child is on its parent's OpenAI-seat
     lane, else None: off that provider NOTHING of the parent's rides a request (F91 property 3)."""
@@ -765,6 +856,11 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
 
         # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
         agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
+        return
+    if provider == _provider_of(agent) and direct_api_lane(agent):   # t_c503c92a: no seat; warm = this provider+model
+        import time
+
+        agent.last_served_on = (provider, time.time(), getattr(agent, "model", None))
         return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
     if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N),
@@ -819,9 +915,11 @@ def note_fork_first_response(agent, headers, usage) -> None:
     share = f"{read / total:.4f}" if total else "n/a"
     import logging
 
+    # t_c503c92a: a direct lane with no prompt cache has nothing to miss; the line says so instead of a cold read.
+    note = ' lane_cache=none ("no cache on this lane")' if getattr(agent, "_fork_lane_cache", None) == "none" else ""
     logging.getLogger("tools.delegate_tool").info(
-        "boomerang.fork served_by=%s read_share=%s prefix_tokens=%d child_session=%s",
-        seat or "unknown", share, total, getattr(agent, "session_id", None))
+        "boomerang.fork served_by=%s read_share=%s prefix_tokens=%d child_session=%s%s",
+        seat or "unknown", share, total, getattr(agent, "session_id", None), note)
 
 
 def consume_first_request_headers(agent) -> dict:

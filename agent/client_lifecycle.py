@@ -576,6 +576,8 @@ class ClientLifecycleMixin:
     def _try_refresh_codex_client_credentials(self, *, force: bool = True) -> bool:
         if self.api_mode != "codex_responses" or self.provider not in {"openai-codex", "xai-oauth"}:
             return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         # No silent account swap: a non-singleton credential (manual pool entry, explicit api_key=) must not be
         # replaced by the device_code singleton's tokens — the pool's reactive recovery owns that case.
         try:
@@ -614,6 +616,8 @@ class ClientLifecycleMixin:
     def _try_refresh_nous_client_credentials(self, *, force: bool = True, require_account: str | None = None) -> bool:
         # Portal serves anthropic/* on the native Messages route, so either client kind may hold the expiring JWT.
         if self.provider != "nous" or self.api_mode not in ("chat_completions", "anthropic_messages"):
+            return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
             return False
         try:
             from hermes_cli.auth import resolve_nous_runtime_credentials
@@ -762,6 +766,8 @@ class ClientLifecycleMixin:
         """
         if self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False):
             return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         resolved = self._resolve_env_credentials()
         if resolved is None:
             return False
@@ -799,6 +805,8 @@ class ClientLifecycleMixin:
         """Re-mint the Vertex OAuth2 token (~1h TTL; long sessions 401 on the expired bearer) and rebuild the client."""
         if self.api_mode != "chat_completions" or self.provider != "vertex":
             return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         try:
             from agent.vertex_adapter import get_vertex_config
             token, base_url = get_vertex_config()
@@ -813,6 +821,8 @@ class ClientLifecycleMixin:
         return ok
 
     def _apply_copilot_token(self, token: str, enterprise_base_url: Any, *, reason: str) -> bool:
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         self.api_key = token
         if enterprise_base_url:
             self.base_url = enterprise_base_url.rstrip("/")
@@ -895,6 +905,8 @@ class ClientLifecycleMixin:
             or self.provider != "anthropic" or base_url_host_matches(anthropic_base_url, "azure.com")
         ):
             return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         # Off the official hosts (a /anthropic proxy the resolver accepts, or a URL-bearing alias,
         # #28660) rotate only a credential the endpoint already holds: swapping a custom key for
         # ANTHROPIC_API_KEY / the OAuth token would leak it (#17829). Hostname match, not substring,
@@ -976,6 +988,8 @@ class ClientLifecycleMixin:
         """
         from run_agent import SwapOutcome
 
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False   # "no entry": pool rotation and the post-fallback primary restore keep the pinned key
         runtime_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
 
         # Guard: never install a keyless client. Distinguish a transient 429-exhaustion
