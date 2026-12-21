@@ -361,11 +361,9 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     if enr.intake_scope_hold:   # an unmarked issue on a team not proven dedicated to this board: never minted
         report.intake_held.append((iid, enr.intake_scope_hold, None))
         return True
-    if it.hold:   # the read could not prove what the issue is (attachments, revision): never minted or touched
+    if it.hold in ("attachments_unproven", "revision_unproven"):
         report.intake_held.append((iid, it.hold, None))
         return True
-    if not isinstance(it.title, str):
-        raise intake.IntakeInputError("linear intake: title is not a well-formed string; refused")
     if not intake._UUID_RE.fullmatch(iid) or linear_id(iid) != iid:
         raise intake.IntakeScopeError("linear intake: issue id is not a v4 provider UUID; refused")
     admitted = enr.intake_creators or frozenset()
@@ -374,12 +372,16 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     if why is None and it.state_type not in ACTIVE_STATE_TYPES:
         why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
     if enr.moratorium_creator is not None:
-        # t_b4f6da79: a moratorium_intake board admits only its pinned, provider-verified person, whatever the deny
-        # list says: anything else is refused BEFORE any mint and consumed, so it never holds the cursor.
+        # Only eligible issues can hold the cursor for a text correction.
         refusal = _human_refusal(enr, it, iid) or (why and "state_not_active")
         if refusal:
             report.rejected.append((iid, "human_only:" + refusal))
             return False
+    if it.hold:
+        report.intake_held.append((iid, it.hold, None))
+        return True
+    if not isinstance(it.title, str):
+        raise intake.IntakeInputError("linear intake: title is not a well-formed string; refused")
     try:
         res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
             workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
@@ -430,7 +432,7 @@ def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[st
     """t_b4f6da79: the pinned creator id when the transport's sealed evidence for THIS issue proves its creator is
     that exact person (``app`` exactly False, ``active`` exactly True), else None. Never from text or metadata."""
     who = intake.verified_human(it.verified_human, iid)
-    if (enr.moratorium_creator is not None and enr.intake_scope_hold is None and it.hold is None
+    if (enr.moratorium_creator is not None and enr.intake_scope_hold is None
             and who == enr.moratorium_creator and it.creator == who):
         return who
     return None
@@ -482,6 +484,9 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -
             report.intake_held.append((iid, "revision_unproven", task.id))
             return True
     if task is None:
+        if enr.moratorium_creator is not None:
+            report.rejected.append((iid, "human_only:unbound_record"))
+            return False
         _intake(conn, enr, it, iid, report)
         return False
     if it.observed_status:

@@ -2166,6 +2166,8 @@ class LinearTransport:
         hold = (_native_egress(n.get("title"), n.get("description"), real_text=self.real_text, large=self.large)
                 if native else None)
         rid = self._sent("card", key=task)
+        if self.verify_creator and rid is None and not native:
+            return None  # a record attachment alone cannot establish a local binding
         if rid is not None and linear_id(rid) != n["id"]:
             return None  # a metadata record copied onto another issue: not this card
         history = (n.get("history") or {}).get("nodes") or []

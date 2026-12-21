@@ -272,7 +272,11 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         return None
     creators = intake_creators(entry)
     pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
-    if MORATORIUM_INTAKE_KEY in entry and pinned is None:
+    if (MORATORIUM_INTAKE_KEY in entry and pinned is None
+            and moratorium_intake_creator(board, entry, {}) is not None):
+        # Valid local pins, but another board shares the team. Sync bound records only.
+        creators = None
+    elif MORATORIUM_INTAKE_KEY in entry and pinned is None:
         # Never downgrade an invalid human-only policy to ordinary native intake.
         if strict:
             raise ValueError("moratorium_intake must pin the dedicated board and its sole creator")
@@ -283,7 +287,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
-            | ({MORATORIUM_INTAKE_KEY: pinned} if pinned is not None else {})
+            | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 
 

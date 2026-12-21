@@ -304,12 +304,39 @@ def test_bad_pin_never_falls_back_to_ordinary_intake(tmp_path, monkeypatch, all_
         assert not _cards(conn)
 
 
+def test_denied_text_does_not_pin_checkpoint(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = _setup(tmp_path, monkeypatch, approval=_approval(), deny=False,
+                  extra="        recovery_checkpoint: true\n")
+    _person(fake, iid=NATIVE_B, creator=STRANGER, description="origin: synthetic")
+    _person(fake)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cursor(conn) and _cards(conn) == [_candidate(conn)]
+
+
+def test_unbound_record_never_mints(tmp_path, monkeypatch, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_in as li
+    _setup(tmp_path, monkeypatch, approval=_approval(), deny=False)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        eid = cap.enrollment(conn).enrollment_id
+        enr = li.InEnrollment(NS, eid, kli.Enrollment(eid, ORG, TEAM), frozenset({PERSON}), moratorium_creator=PERSON)
+        it = li.RemoteIssue(NATIVE, ORG, TEAM, "2026-12-21T00:00:00.000Z", STRANGER,
+                            task_id="t_00000001", title="synthetic", creator=STRANGER)
+        report = li.PollReport()
+        li._apply_issue(conn, enr, it, report)
+        assert not _cards(conn) and report.rejected
+
+
 def test_shared_team_refuses_the_approval():
     entry = _entry(**{kbs.CHECKPOINT_KEY: True})
     section = {"linear": {"boards": {"default": entry}}}
     assert kbs.moratorium_intake_creator("default", entry, section) == PERSON
     shared = {"linear": {"boards": {"default": entry, "other": {"team_id": TEAM}}}}
     assert kbs.moratorium_intake_creator("default", entry, shared) is None
+    normalized = kbs._linear_entry(shared, "default", strict=True)
+    assert normalized["namespace"] == NS and kbs.INTAKE_KEY not in normalized
 
 
 def test_checkpoint_enabled_sync_replay_and_fresh_recovery(tmp_path, monkeypatch, all_assignees_spawnable):

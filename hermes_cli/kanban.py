@@ -5964,8 +5964,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
                               intake_creators=frozenset(creators) if creators is not None else None,
                               intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
-                              moratorium_creator=(enr.get(kbs.MORATORIUM_INTAKE_KEY)
-                                                  if creators is not None else None))
+                              moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
+                                                  if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held = 0
     try:
         rep = li.poll(conn, inbound, tr)
