@@ -105,15 +105,161 @@ def test_merge_hold_sets_hold_then_ready_and_routes_to_review_hold(board, calls)
         assert "merge hold set (pr_hold ledger) and marked ready" in kb.latest_run(conn, tid).summary
 
 
-def test_keep_draft_is_todays_override(board, calls):
+def test_keep_draft_is_todays_override_for_the_operator(board, calls):
+    """The operator-only form (no worker run id): keep_draft closes done, as before."""
     log, _ = calls
     with kb.connect() as conn:
         tid, run = _claimed(conn)
-        assert _complete(conn, tid, run, draft_kind="keep_draft") is True
+        assert kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL},
+                                draft_ok=REASON, draft_kind="keep_draft", force=True) is True
         assert _row(conn, tid)["status"] == "done"
         assert log == []
         assert _events(conn, tid, "completion_draft_override") == [
             {"prs": ["o/r#5"], "reason": REASON, "kind": "keep_draft"}]
+
+
+# The three handbacks of 2026-12-21 that read `done` with their own PR still draft (board default).
+TONIGHT = [
+    ("t_c3926bf4", "ANG-Ventures/lab-gate#190",
+     "The card's done-when asks for a DRAFT PR that the operator marks ready; it is left draft on purpose."),
+    ("t_4fe3c0fe", "ANG-Ventures/lab-gate#191",
+     "Card body requires a DRAFT PR (\"keep it draft\"); operator lands in order relay seed, lab-mode, forwarder."),
+    ("t_df0f30c0", "ANG-Ventures/hermes-home#18958",
+     "The card says keep the PR draft until the operator marks it ready (landing order: relay seed, then "
+     "lab-mode, then this)."),
+]
+
+
+@pytest.mark.parametrize("card,pr,reason", TONIGHT, ids=[c for c, _, _ in TONIGHT])
+def test_worker_keep_draft_on_its_own_pr_goes_to_review_never_done(board, calls, monkeypatch, card, pr, reason):
+    """RED ON BASE: done. A worker's keep_draft on its OWN draft leaves the card in review with the human, the
+    draft named; no hold, no ready flip."""
+    repo, _, num = pr.rpartition("#")
+    url = f"https://github.com/{repo}/pull/{num}"
+    monkeypatch.setattr(op, "FLEET_OWNERS", op.FLEET_OWNERS | {"ANG-Ventures"})
+
+    def gh(*args):
+        path = args[-1] if not args[0].startswith("-") else args[2]
+        if path.endswith(f"/pulls/{num}"):
+            return {"draft": True, "head": {"sha": HEAD, "ref": "someone/branch"}, "base": {"ref": "main"},
+                    "mergeable_state": "clean"}
+        return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+    monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft PR {url}", metadata={"pr_url": url},
+                                expected_run_id=run, draft_ok=reason, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        ev = _events(conn, tid, "completion_draft_override")[0]
+        assert ev["kind"] == "keep_draft" and ev["worker_review"] == [pr]
+        assert _events(conn, tid, "completion_routed_to_review")[0]["open_prs"] == [pr]
+        assert f"still DRAFT (worker draft_ok, operator marks ready or closes): {pr}" in \
+            kb.latest_run(conn, tid).summary
+        # Prism 17461ce9ac2c: the review_requested event (what the notification reads) carries the draft line.
+        assert f"still DRAFT (worker draft_ok, operator marks ready or closes): {pr}" in \
+            _events(conn, tid, "review_requested")[0]["summary"]
+
+
+def test_worker_keep_draft_owned_by_branch_after_a_failed_first_read_goes_to_review(board, calls, monkeypatch):
+    """Prism 759df257d672. RED ON 5f784287: done. The PR is named only in prose, the first state read fails
+    (unverified, so ownership is not established there) and the freshness read returns a draft whose head branch
+    names THIS card: that second read establishes ownership, the card goes to review with the draft named."""
+    def flaky(repo, n):
+        raise RuntimeError("gh: timed out")
+
+    monkeypatch.setattr(op, "_default_query", lambda: flaky)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+
+        def gh(*args):
+            path = args[-1] if not args[0].startswith("-") else args[2]
+            if path.endswith("/pulls/5"):
+                return {"draft": True, "head": {"sha": HEAD, "ref": f"worker/{tid}-fix"}, "base": {"ref": "main"},
+                        "mergeable_state": "clean"}
+            return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+        monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft {PR_URL}", expected_run_id=run,
+                                draft_ok=REASON, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        # Prism 3fe1617ce03d: the freshness-proven draft is persisted as OWN, so archive/closed-unmerged gate on it.
+        assert kb.latest_run(conn, tid).metadata["own_prs"] == ["o/r#5"]
+        assert kb._routed_own_prs(conn, tid, routed_only=True) == ["o/r#5"]
+
+
+def test_declared_merged_pr_does_not_hide_a_prose_draft_whose_first_read_failed(board, calls, monkeypatch):
+    """Prism 3fe1617ce03d (round 3). RED ON 802ec581: done. The worker declares merged o/r#4 in pr_url and names
+    its own draft o/r#5 only in prose; the first read of #5 times out. Declared refs used to drop the unverified
+    prose ref before any ownership read. One head-branch read now proves #5 is this card's: it routes and is OWN."""
+    def query(repo, n):
+        if n == 5:
+            raise RuntimeError("gh: timed out")
+        return {"state": "MERGED"}
+
+    monkeypatch.setattr(op, "_default_query", lambda: query)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+
+        def gh(*args):
+            path = args[-1] if not args[0].startswith("-") else args[2]
+            if path.endswith("/pulls/5"):
+                return {"state": "open", "draft": True, "head": {"sha": HEAD, "ref": f"worker/{tid}-fix"},
+                        "base": {"ref": "main"}, "mergeable_state": "clean"}
+            return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+        monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft {PR_URL}", expected_run_id=run,
+                                metadata={"pr_url": "https://github.com/o/r/pull/4"},
+                                draft_ok=REASON, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        assert "o/r#5" in kb.latest_run(conn, tid).metadata["own_prs"]
+
+
+def test_declared_pr_still_drops_a_failed_prose_ref_on_another_branch(board, calls, monkeypatch):
+    """The retry only adds a ref its head branch proves: a foreign branch stays a mention, the card closes done."""
+    def query(repo, n):
+        if n == 5:
+            raise RuntimeError("gh: timed out")
+        return {"state": "MERGED"}
+
+    monkeypatch.setattr(op, "_default_query", lambda: query)
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: see {PR_URL}", expected_run_id=run,
+                                metadata={"pr_url": "https://github.com/o/r/pull/4"}) is True
+        assert _row(conn, tid)["status"] == "done"
+
+
+def test_worker_keep_draft_wins_over_an_unchanged_head_send_back(board, calls, monkeypatch):
+    """Prism 7185adfad1ae. RED ON 5f784287: back to ready with "no new head". Precedence: the worker's own
+    still-draft PR is a decision only the operator can make, so it reaches the human even when the head is the
+    one the reviewer sent back; the unchanged-head bounce (push changes) does not apply to it."""
+    from hermes_cli import kanban_handback_new_head as nh
+    monkeypatch.setattr(nh, "verdict", lambda conn, task_id, refs, **kw: {
+        "seen": HEAD, "reason": "unchanged", "prs": {"o/r#5": "unchanged"}, "heads": {"o/r#5": HEAD}})
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert _complete(conn, tid, run, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        assert _events(conn, tid, nh.EVENT) == []
+        assert kb.latest_run(conn, tid).metadata["no_new_head_superseded"] == {
+            "by": "worker_review", "prs": ["o/r#5"], "seen": HEAD}
 
 
 def test_kill_switch_restores_done(board, calls, monkeypatch):

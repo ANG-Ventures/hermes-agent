@@ -12838,6 +12838,7 @@ def complete_task(
         negative_trigger = _neg.match(_neg.handoff_texts(summary, result), metadata)
     from hermes_cli import kanban_open_pr as _open_pr
     _pr_query = None
+    worker_drafts: list = []   # t_3846fcfa: a worker's own drafts kept on the open-PR route
     merge_held: dict = {}   # t_12401145: {"o/r#n": hold/ready result} for merge-hold drafts
     if candidate.status != 'review' and not parked_review and not approve_head_sha:
         # Foreign-owner PRs (upstream / third-party repos) are mentions, not a
@@ -12877,11 +12878,23 @@ def complete_task(
         _pr_query = _open_pr.memo_query(_base_query)
         unowned_prs: list = []
         branch_owned_prs: list = []
+        pending_prs: list = []
         still_open = _open_pr.open_pr_refs(
             result, summary, metadata=metadata, survivor_pr=survivor_pr,
             query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs,
+            owned=branch_owned_prs, pending=pending_prs,
         )
+        if pending_prs and task_id:
+            # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
+            # read decides: it routes (and is OWN) only when still open on a branch naming this card.
+            from hermes_cli import kanban_pr_freshness as _fresh_probe
+            _gh = _fresh_probe._default_gh()
+            for ref in pending_prs if _gh is not None else ():
+                pr = _fresh_probe._lookup_pr(_gh, ref)
+                if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
+                        and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
+                    still_open.append(ref)
+                    branch_owned_prs.append(ref)
         if unowned_prs:
             # Prose is not provenance (t_60b39483): the handoff named open PRs whose head branch
             # belongs to another card. Keep the information, never gate on it.
@@ -13001,17 +13014,36 @@ def complete_task(
                             _repo, _, _num = _key.rpartition("#")
                             if isinstance(_held, dict) and _held.get("ok") and _num.isdigit():
                                 override.setdefault("proof", {})[_key] = proof_fn(_repo, int(_num), None)
+                # t_3846fcfa: a WORKER's override never closes its OWN draft done; the draft stays on the
+                # open-PR route and goes to the human named. The operator form (no worker run) is unchanged.
+                # Ownership also from the freshness read's head branch: a prose ref whose first lookup failed
+                # never reached branch_owned_prs (Prism 759df257d672).
+                worker_drafts = _mh.worker_review_keys(
+                    overridden, worker=expected_run_id is not None,
+                    own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs}
+                    | set(freshness.get("draft_owned") or ()),
+                    merge_held=merge_held, held=(freshness.get("draft_held") or {}).keys())
+                if worker_drafts:
+                    override["worker_review"] = worker_drafts
                 with write_txn(conn):
                     _append_event(conn, task_id, "completion_draft_override", override)
                 metadata = dict(metadata or {}, draft_override=override)
                 still_open = [
                     r for r in still_open
                     if f"{r.repo}#{r.number}" not in overridden or f"{r.repo}#{r.number}" in merge_held
+                    or f"{r.repo}#{r.number}" in worker_drafts
                 ]
+        no_new_superseded = None
         if no_new is not None:
-            # The freshness gate can update-branch after the verdict; a moved head is
-            # content the verdict never judged, so it routes (Prism 4f5d7679ba58).
-            no_new = _nh.still_holds(no_new, freshness)
+            if worker_drafts:
+                # Prism 7185adfad1ae: a worker's own still-draft PR wins over the unchanged-head bounce. Whether it
+                # stays draft is the operator's call and "push changes" cannot answer it, so the card routes.
+                no_new_superseded = {"by": "worker_review", "prs": list(worker_drafts), "seen": no_new.get("seen")}
+                no_new = None
+            else:
+                # The freshness gate can update-branch after the verdict; a moved head is
+                # content the verdict never judged, so it routes (Prism 4f5d7679ba58).
+                no_new = _nh.still_holds(no_new, freshness)
             if no_new is None and still_open and may_arm:
                 # The voided verdict routes to review like any handback, so arm it as one: the gate
                 # ran with arming off for the verdict (Prism 188c162a38e9). A PR the gate just
@@ -13020,7 +13052,8 @@ def complete_task(
                 # A PR flipped ready this handoff is not re-armed either (t_c1ee61ae): its CI
                 # starts on the ready event, its draft-skipped check-runs read green.
                 rearm = [r for r in still_open
-                         if not {"update_branch", "draft_flip"} & set(
+                         if f"{r.repo}#{r.number}" not in worker_drafts
+                         and not {"update_branch", "draft_flip"} & set(
                              gated.get(f"{r.repo}#{r.number}") or {})]
                 if rearm:
                     again = _freshness_gate(rearm, True)
@@ -13059,7 +13092,10 @@ def complete_task(
             # the route, so a later done/archive must be gated on it too.
             own_keys = {(r.repo.lower(), r.number) for r in own}
             routed_keys = {(r.repo.lower(), r.number) for r in still_open}
-            for r in branch_owned_prs:
+            # And a still-open draft the freshness read proved this card's by head branch, when the first
+            # lookup could not (Prism 3fe1617ce03d): it routes, so archive/closed-unmerged guards gate on it.
+            draft_owned = {k.lower() for k in (freshness.get("draft_owned") or ())}
+            for r in [*branch_owned_prs, *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]:
                 key = (r.repo.lower(), r.number)
                 if key in routed_keys and key not in own_keys:
                     own_keys.add(key)
@@ -13082,7 +13118,7 @@ def complete_task(
                 open_pr_reviewer = configured_review_hold_assignee()
                 if open_pr_reviewer:
                     routed_meta["review_hold"] = open_pr_reviewer
-                if any(not e.get("ok") for e in merge_held.values()):
+                if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
                     # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
                     _human = configured_review_assignee()
                     open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
@@ -13092,6 +13128,14 @@ def complete_task(
                 from hermes_cli import kanban_draft_merge_hold as _mh
                 note = "\n".join([note, *_mh.note(merge_held)])
                 routed_meta["draft_merge_hold"] = merge_held
+            if worker_drafts:
+                # On the FIRST line: review_requested (what the notification reads) keeps only that line
+                # (Prism 17461ce9ac2c).
+                first, sep, rest = note.partition("\n")
+                note = (f"{first}; still DRAFT (worker draft_ok, operator marks ready or closes): "
+                        f"{', '.join(worker_drafts)}{sep}{rest}")
+            if no_new_superseded:
+                routed_meta["no_new_head_superseded"] = no_new_superseded
             routed_summary = _neg.routed_summary(note, summary, result)
             routed_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, routed_meta, summary=summary, result=result,
