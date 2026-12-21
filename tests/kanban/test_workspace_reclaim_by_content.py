@@ -377,6 +377,94 @@ def test_mode_only_change_is_held(board, remote):
     assert not v["removable"] and "README mode 100755" in v["reason"], v
 
 
+def test_index_flag_scan_that_fails_holds(board, remote, monkeypatch):
+    """51d8268bd44b: a failed ls-files is not proof of no flags."""
+    tid, ws, repo = landed_clone(board, remote)
+    real = ks._git
+
+    def failing(cwd, *args, **kw):
+        if args[:2] == ("ls-files", "-v"):
+            return subprocess.CompletedProcess(args, 1, b"", b"")
+        return real(cwd, *args, **kw)
+    monkeypatch.setattr(ks, "_git", failing)
+    v = verdict(ws)
+    assert not v["removable"] and "index flags cannot be read" in v["reason"], v
+
+
+def test_added_then_reverted_on_an_unpushed_branch_is_held(board, remote):
+    """414ac3859ed6: the middle commit holds the only copy."""
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "checkout", "-qb", "feature")
+    (repo / "experiment.py").write_text("only here\n")
+    git(repo, "add", "experiment.py")
+    git(repo, "commit", "-qm", "try")
+    git(repo, "rm", "-q", "experiment.py")
+    git(repo, "commit", "-qm", "revert")
+    v = verdict(ws)
+    assert not v["removable"] and "experiment.py" in v["reason"], v
+
+
+def submodule_parent(board, remote, tmp_path):
+    """Parent main pins sub at A; the child remote's main is at B. Returns (ws, repo, a, b)."""
+    sub = tmp_path / "sub.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
+    sseed = clone(sub, tmp_path / "sseed")
+    for n in ("a", "b"):
+        (sseed / "f").write_text(n)
+        git(sseed, "add", "f")
+        git(sseed, "commit", "-qm", n)
+    git(sseed, "push", "-q", "origin", "HEAD:main")
+    a, b = git(sseed, "rev-parse", "HEAD~1"), git(sseed, "rev-parse", "HEAD")
+    bare, seed = remote
+    git(seed, "pull", "-q", "origin", "main")
+    git(seed, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+    git(seed / "sub", "checkout", "-q", a)
+    git(seed, "add", "sub")
+    git(seed, "commit", "-qm", "pin a")
+    git(seed, "push", "-q", "origin", "HEAD:main")
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    repo = clone(bare, ws / "repo")
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
+    return ws, repo, a, b
+
+
+def test_unstaged_submodule_pin_change_is_held(board, remote, tmp_path):
+    """4cb52a173acb: the child moved to B; only the parent's work tree records the new pin."""
+    ws, repo, a, b = submodule_parent(board, remote, tmp_path)
+    assert verdict(ws)["removable"]
+    git(repo / "sub", "checkout", "-q", b)
+    v = verdict(ws)
+    assert not v["removable"] and "repo/sub checkout is not at the pinned" in v["reason"], v
+
+
+def test_deinitialized_submodule_repository_is_held(board, remote, tmp_path):
+    """2fac4638df31: .git/modules/sub keeps refs with no checkout to judge them."""
+    ws, repo, a, b = submodule_parent(board, remote, tmp_path)
+    git(repo, "submodule", "deinit", "-q", "-f", "sub")
+    v = verdict(ws)
+    assert not v["removable"] and "repo/.git/modules/sub is a submodule repository with no checkout" in v["reason"], v
+
+
+def test_bare_detached_head_is_judged(board, remote):
+    """f02a6bc4767c."""
+    bare, _seed = remote
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "checkout", "-q", "--detach")
+    (repo / "DETACHED.md").write_text("only under HEAD\n")
+    git(repo, "add", "DETACHED.md")
+    git(repo, "commit", "-qm", "detached")
+    sha = git(repo, "rev-parse", "HEAD")
+    mirror = ws / "m.git"
+    git(ws, "clone", "-q", "--bare", str(bare), str(mirror))
+    git(mirror, "fetch", "-q", str(repo), sha)
+    git(mirror, "update-ref", "--no-deref", "HEAD", sha)
+    git(repo, "checkout", "-q", "main")
+    import shutil
+    shutil.rmtree(repo)
+    v = verdict(ws)
+    assert not v["removable"] and "DETACHED.md" in v["reason"], v
+
+
 def test_deletion_of_a_file_main_edited_is_held(board, remote):
     """16f1cdf6db38: main changed the file's bytes but never deleted it."""
     bare, seed = remote

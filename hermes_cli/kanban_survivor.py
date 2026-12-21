@@ -4814,11 +4814,10 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
             for line in stash.stdout.decode().splitlines():
                 shas = line.split()
                 refs += shas[:1] + shas[2:]
-        if kind != "bare":
-            head = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}",
-                        check=False)
-            if head.returncode == 0:
-                refs.append(head.stdout.decode().strip())
+        # HEAD too, bare included: a detached HEAD can be the only name for a commit.
+        head = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        if head.returncode == 0:
+            refs.append(head.stdout.decode().strip())
         refs = sorted(set(refs) - remote["advertised"])
         kinds = {}
         if refs:
@@ -4840,10 +4839,11 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
                        input="".join([f"{sha}\n" for sha in refs] + [f"^{a}\n" for a in negated]).encode())
             if out.returncode:
                 raise _Unlanded(f"{rel} history cannot be walked (rev-list rc={out.returncode})")
-            unreached = set(out.stdout.decode().split())
-            refs = [sha for sha in refs if sha in unreached]
+            # Every unreached commit, not only the tips: a branch that adds a file and reverts it holds the only
+            # copy in the middle commit.
+            refs = out.stdout.decode().split()
         if len(refs) > _CONTENT_MAX_REFS:
-            raise _Unlanded(f"{rel} has {len(refs)} local refs (over {_CONTENT_MAX_REFS})")
+            raise _Unlanded(f"{rel} has {len(refs)} local commits no remote ref reaches (over {_CONTENT_MAX_REFS})")
         for sha in refs:
             if (url, sha) in ctx.judged:
                 continue
@@ -4871,8 +4871,10 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
         shutil.copyfile(git_dir / "index", index)
         # assume-unchanged (lowercase tag) and skip-worktree (S) make git trust the index over the file on disk,
         # so an edit under either flag is seen by neither tree check below.
-        flagged = _git(probe, "ls-files", "-v", "-z", env=wenv, check=False, timeout=300).stdout
-        for item in flagged.split(b"\0"):
+        flagged = _git(probe, "ls-files", "-v", "-z", env=wenv, check=False, timeout=300)
+        if flagged.returncode:
+            raise _Unlanded(f"{rel} index flags cannot be read (ls-files rc={flagged.returncode})")
+        for item in flagged.stdout.split(b"\0"):
             if item[:1].islower() or item[:2] == b"S ":
                 raise _Unlanded(f"{label}{item[2:].decode('utf-8', 'surrogateescape')} has an index flag "
                                 "(assume-unchanged or skip-worktree): its work-tree bytes are not read")
@@ -4892,6 +4894,23 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
         added = _git(probe, "add", "-A", "--", ".", *excl, env=wenv, check=False, timeout=600)
         if added.returncode:
             raise _Unlanded(f"{rel} work tree cannot be read by git (add rc={added.returncode})")
+    # A nested checkout is excluded above, so its gitlink keeps the index's pin: a child moved to another commit
+    # without staging it in the parent is a pin change only the work tree records.
+    pins = _git(probe, "ls-files", "-s", "-z", "--", *[str(p.relative_to(ck)) for p in nested], env=wenv,
+                check=False, timeout=300) if nested else None
+    if pins is not None:
+        if pins.returncode:
+            raise _Unlanded(f"{rel} submodule pins cannot be read (ls-files rc={pins.returncode})")
+        for item in pins.stdout.split(b"\0"):
+            meta, _, sub = item.partition(b"\t")
+            fields = meta.split()
+            if len(fields) != 3 or fields[0] != b"160000":
+                continue
+            child = ck / sub.decode("utf-8", "surrogateescape")
+            got = _git(child, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+            if got.returncode or got.stdout.strip() != fields[1]:
+                raise _Unlanded(f"{label}{sub.decode('utf-8', 'surrogateescape')} checkout is not at the pinned "
+                                f"{fields[1].decode()[:12]} (an unstaged submodule pin change)")
     tree = _git(probe, "write-tree", env=wenv).stdout.decode().strip()
     _judge_tree(ctx, url, remote, tree, base, env, label)
     ignored = _git(probe, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
@@ -4984,6 +5003,20 @@ def content_verdict(workspace, ctx):
         dirs[:] = [d for d in dirs if not (here_p / d).is_symlink()]
     out = {"removable": False, "reason": "", "checkouts": [], "rebuildable": {}, "remainder": [],
            "remainder_bytes": 0, "total_bytes": total, "fingerprint": fingerprint}
+    # A deinitialized submodule keeps its repository (and its refs) under <git dir>/modules with no checkout to
+    # find. One no checkout here uses holds the tree.
+    used = {c[2].resolve() for c in checkouts.values() if c[2] is not None}
+    for c in checkouts.values():
+        for store in (c[1], c[2]):
+            modules = store / "modules" if store is not None else None
+            if modules is None or not modules.is_dir() or not modules.resolve().is_relative_to(workspace):
+                continue
+            for here, dirs, files in os.walk(modules, onerror=_raise_walk):
+                if "HEAD" in files and "objects" in dirs and Path(here).resolve() not in used:
+                    out["reason"] = (f"{Path(here).relative_to(workspace)} is a submodule repository with no "
+                                     "checkout (deinitialized); its refs are not judged")
+                    return out
+                dirs[:] = [d for d in dirs if d not in _BARE_GIT_DIRS - {"modules"}]
     roots = sorted(checkouts, key=lambda p: len(p.parts))
     ignored = {}    # checkout -> (ignored dirs, ignored files) as git reports them for that checkout
     with tempfile.TemporaryDirectory(prefix="kanban-content-index-") as scratch:
