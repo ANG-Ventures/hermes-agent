@@ -27,7 +27,9 @@ def test_interrupt_close_tail_is_structurally_flagged():
     _tail = {k: v for k, v in messages[-1].items() if k != "timestamp"}
     assert _tail == {
         "role": "assistant",
-        "content": "Operation interrupted.",
+        "content": "",
+        "display_kind": "hidden",
+        "api_content": "[response interrupted]",
         "_interrupt_close": True,
         "finish_reason": "interrupt_close",
     }
@@ -90,7 +92,9 @@ def test_dangling_assistant_tool_call_tail_is_removed_and_flagged():
         {"role": "user", "content": "finish the migration"},
         {
             "role": "assistant",
-            "content": "Operation interrupted.",
+            "content": "",
+            "display_kind": "hidden",
+            "api_content": "[response interrupted]",
             "_interrupt_close": True,
             "finish_reason": "interrupt_close",
         },

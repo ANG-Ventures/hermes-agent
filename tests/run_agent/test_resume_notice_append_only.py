@@ -91,5 +91,7 @@ def test_resume_notice_append_only_prefix_stable(tmp_path):
     ]
     assert violations == []
     assert append_only_breaks(sent_n[-1], sent_n1[0]) == []
-    closers = [m for m in sent_n1[0]["messages"] if m.get("role") == "assistant" and CLOSER in str(m.get("content"))]
-    assert closers and closers[0]["content"] == CLOSER  # the old assistant turn was not appended to
+    # The stored closer replays as the neutral marker, never as the placeholder prose.
+    assert CLOSER not in str(sent_n1[0]["messages"])
+    closers = [m for m in sent_n1[0]["messages"] if m.get("role") == "assistant" and m.get("content") == "[response interrupted]"]
+    assert closers  # the old assistant turn was not appended to
