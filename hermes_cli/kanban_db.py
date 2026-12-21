@@ -13004,9 +13004,12 @@ def complete_task(
                                 override.setdefault("proof", {})[_key] = proof_fn(_repo, int(_num), None)
                 # t_3846fcfa: a WORKER's override never closes its OWN draft done; the draft stays on the
                 # open-PR route and goes to the human named. The operator form (no worker run) is unchanged.
+                # Ownership also from the freshness read's head branch: a prose ref whose first lookup failed
+                # never reached branch_owned_prs (Prism 759df257d672).
                 worker_drafts = _mh.worker_review_keys(
                     overridden, worker=expected_run_id is not None,
-                    own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs},
+                    own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs}
+                    | set(freshness.get("draft_owned") or ()),
                     merge_held=merge_held, held=(freshness.get("draft_held") or {}).keys())
                 if worker_drafts:
                     override["worker_review"] = worker_drafts
@@ -13018,10 +13021,17 @@ def complete_task(
                     if f"{r.repo}#{r.number}" not in overridden or f"{r.repo}#{r.number}" in merge_held
                     or f"{r.repo}#{r.number}" in worker_drafts
                 ]
+        no_new_superseded = None
         if no_new is not None:
-            # The freshness gate can update-branch after the verdict; a moved head is
-            # content the verdict never judged, so it routes (Prism 4f5d7679ba58).
-            no_new = _nh.still_holds(no_new, freshness)
+            if worker_drafts:
+                # Prism 7185adfad1ae: a worker's own still-draft PR wins over the unchanged-head bounce. Whether it
+                # stays draft is the operator's call and "push changes" cannot answer it, so the card routes.
+                no_new_superseded = {"by": "worker_review", "prs": list(worker_drafts), "seen": no_new.get("seen")}
+                no_new = None
+            else:
+                # The freshness gate can update-branch after the verdict; a moved head is
+                # content the verdict never judged, so it routes (Prism 4f5d7679ba58).
+                no_new = _nh.still_holds(no_new, freshness)
             if no_new is None and still_open and may_arm:
                 # The voided verdict routes to review like any handback, so arm it as one: the gate
                 # ran with arming off for the verdict (Prism 188c162a38e9). A PR the gate just
@@ -13030,7 +13040,8 @@ def complete_task(
                 # A PR flipped ready this handoff is not re-armed either (t_c1ee61ae): its CI
                 # starts on the ready event, its draft-skipped check-runs read green.
                 rearm = [r for r in still_open
-                         if not {"update_branch", "draft_flip"} & set(
+                         if f"{r.repo}#{r.number}" not in worker_drafts
+                         and not {"update_branch", "draft_flip"} & set(
                              gated.get(f"{r.repo}#{r.number}") or {})]
                 if rearm:
                     again = _freshness_gate(rearm, True)
@@ -13103,8 +13114,13 @@ def complete_task(
                 note = "\n".join([note, *_mh.note(merge_held)])
                 routed_meta["draft_merge_hold"] = merge_held
             if worker_drafts:
-                note = "\n".join([note, f"still DRAFT (worker draft_ok, operator marks ready or closes): "
-                                         f"{', '.join(worker_drafts)}"])
+                # On the FIRST line: review_requested (what the notification reads) keeps only that line
+                # (Prism 17461ce9ac2c).
+                first, sep, rest = note.partition("\n")
+                note = (f"{first}; still DRAFT (worker draft_ok, operator marks ready or closes): "
+                        f"{', '.join(worker_drafts)}{sep}{rest}")
+            if no_new_superseded:
+                routed_meta["no_new_head_superseded"] = no_new_superseded
             routed_summary = _neg.routed_summary(note, summary, result)
             routed_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, routed_meta, summary=summary, result=result,

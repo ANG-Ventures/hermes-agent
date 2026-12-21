@@ -14,7 +14,8 @@ completes with ``draft_ok``. That closed the card ``done`` with nothing reviewed
   ``ace_gate.py ready`` so CI and Prism run, and (3) keeps it on the open-PR route, so the card goes to review
   through the review hold and the settle tick hands it to the operator. A PR whose hold could not be written is
   NOT flipped (an unheld ready PR merges); it stays draft and the card goes straight to the human reviewer.
-- ``keep_draft``: today's override, unchanged (a stacked/pinned PR that must stay draft; the card closes done).
+- ``keep_draft``: a stacked/pinned PR that must stay draft. The operator form closes the card done; a worker's
+  keep_draft on its OWN draft routes to review with the draft named (t_3846fcfa, :func:`worker_review_keys`).
 
 A draft the card merely mentions, or one someone else re-drafted after this card flipped it (``draft_held``), keeps
 today's override. Kill switch ``KANBAN_DRAFT_MERGE_HOLD=0``: every override behaves as ``keep_draft``.

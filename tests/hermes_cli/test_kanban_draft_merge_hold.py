@@ -159,6 +159,57 @@ def test_worker_keep_draft_on_its_own_pr_goes_to_review_never_done(board, calls,
         assert _events(conn, tid, "completion_routed_to_review")[0]["open_prs"] == [pr]
         assert f"still DRAFT (worker draft_ok, operator marks ready or closes): {pr}" in \
             kb.latest_run(conn, tid).summary
+        # Prism 17461ce9ac2c: the review_requested event (what the notification reads) carries the draft line.
+        assert f"still DRAFT (worker draft_ok, operator marks ready or closes): {pr}" in \
+            _events(conn, tid, "review_requested")[0]["summary"]
+
+
+def test_worker_keep_draft_owned_by_branch_after_a_failed_first_read_goes_to_review(board, calls, monkeypatch):
+    """Prism 759df257d672. RED ON 5f784287: done. The PR is named only in prose, the first state read fails
+    (unverified, so ownership is not established there) and the freshness read returns a draft whose head branch
+    names THIS card: that second read establishes ownership, the card goes to review with the draft named."""
+    def flaky(repo, n):
+        raise RuntimeError("gh: timed out")
+
+    monkeypatch.setattr(op, "_default_query", lambda: flaky)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+
+        def gh(*args):
+            path = args[-1] if not args[0].startswith("-") else args[2]
+            if path.endswith("/pulls/5"):
+                return {"draft": True, "head": {"sha": HEAD, "ref": f"worker/{tid}-fix"}, "base": {"ref": "main"},
+                        "mergeable_state": "clean"}
+            return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+        monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft {PR_URL}", expected_run_id=run,
+                                draft_ok=REASON, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+
+
+def test_worker_keep_draft_wins_over_an_unchanged_head_send_back(board, calls, monkeypatch):
+    """Prism 7185adfad1ae. RED ON 5f784287: back to ready with "no new head". Precedence: the worker's own
+    still-draft PR is a decision only the operator can make, so it reaches the human even when the head is the
+    one the reviewer sent back; the unchanged-head bounce (push changes) does not apply to it."""
+    from hermes_cli import kanban_handback_new_head as nh
+    monkeypatch.setattr(nh, "verdict", lambda conn, task_id, refs, **kw: {
+        "seen": HEAD, "reason": "unchanged", "prs": {"o/r#5": "unchanged"}, "heads": {"o/r#5": HEAD}})
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert _complete(conn, tid, run, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        assert _events(conn, tid, nh.EVENT) == []
+        assert kb.latest_run(conn, tid).metadata["no_new_head_superseded"] == {
+            "by": "worker_review", "prs": ["o/r#5"], "seen": HEAD}
 
 
 def test_kill_switch_restores_done(board, calls, monkeypatch):
