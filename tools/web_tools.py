@@ -338,12 +338,11 @@ def _breaker_search(provider, query: str, limit: int) -> dict:
     until = _bb.open_until(provider.name)
     if until:
         return {"success": False, "error": _bb.skip_error(provider.name, until)}
-    from tools.web_tools_rescue import _RING_KEY_VARS, _ring_vendor_keyless
-    # A ring vendor in keyless mode (e.g. Exa's free tier) bills nothing: no budget, no share.
-    if not (provider.name in _RING_KEY_VARS and _ring_vendor_keyless(provider.name)):
+    from tools.web_tools_rescue import _bills_nothing
+    # A vendor in keyless mode (Exa's or Tavily's free tier) bills nothing: no budget, no share.
+    if not _bills_nothing(provider.name):
         refusal = _budget.budget_exceeded(provider.name)
-        if refusal:
-            logger.warning(refusal)
+        if refusal:  # budget_exceeded logged it with the caller
             return {"success": False, "error": refusal}
         _budget.record_call(provider.name)
     try:

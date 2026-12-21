@@ -30,6 +30,7 @@ import contextvars
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -168,7 +169,8 @@ def _locked() -> Iterator[None]:
         fh = None
         try:
             import fcntl
-            fh = open(str(_state_path()) + ".lock", "a", encoding="utf-8")
+            lock_path = str(_state_path()) + ".lock"
+            fh = open(lock_path, "ab")  # flock only: binary, nothing is read or written
             fcntl.flock(fh, fcntl.LOCK_EX)
         except Exception:  # noqa: BLE001 — no fcntl (Windows) or unwritable: thread lock only
             if fh is not None:
@@ -314,7 +316,7 @@ def call_scope(who: Optional[Caller] = None) -> Iterator[dict]:
 def is_serp_url(url: str) -> bool:
     """True for a google / bing / duckduckgo / brave search results URL."""
     text = str(url).strip()
-    if "://" not in text:  # web_extract also takes "google.com/search?q=..."
+    if not re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*://", text):  # schemeless "google.com/search?q=..."
         text = "https://" + text
     try:
         u = urlparse(text)
@@ -418,7 +420,7 @@ def _dispatch_pager(args: list) -> None:
     def run() -> None:
         try:
             out = subprocess.run([sys.executable, str(script), *args], stdin=subprocess.DEVNULL,
-                                 capture_output=True, text=True, timeout=15)
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             logger.info("web_search budget pager %s %s: rc=%s %s", args[0], args[4], out.returncode,
                         (out.stdout or out.stderr or "").strip()[:200])
         except Exception:  # noqa: BLE001

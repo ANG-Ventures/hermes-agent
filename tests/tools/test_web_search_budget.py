@@ -42,7 +42,7 @@ def test_budget_state_resets_on_a_new_day(budget_home, monkeypatch):
     assert b.budget_exceeded("exa")
     monkeypatch.setattr(b, "_today", lambda: "2099-01-01")
     assert b.budget_exceeded("exa") is None
-    assert json.loads(b._state_path().read_text())["day"] != "2099-01-01"  # not rewritten until a call
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["day"] != "2099-01-01"  # not rewritten until a call
 
 
 def test_zero_budget_disables_the_guard(budget_home, monkeypatch):
@@ -69,10 +69,11 @@ def test_breaker_search_counts_a_paid_call(budget_home, monkeypatch):
     b = budget_home
     from tools import web_tools
     monkeypatch.setattr("tools.web_backend_breaker.open_until", lambda name: None)
+    monkeypatch.setattr("agent.web_search_provider.get_provider_env", lambda name: "tvly-test")  # keyed: keyless bills nothing
     provider = MagicMock(); provider.name = "tavily"
     provider.search.return_value = {"success": True, "data": {"web": []}}
     web_tools._breaker_search(provider, "q", 5)
-    assert json.loads(b._state_path().read_text())["counts"] == {"tavily": 1}
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["counts"] == {"tavily": 1}
 
 
 def test_firecrawl_search_caps_limit_at_ten(monkeypatch):

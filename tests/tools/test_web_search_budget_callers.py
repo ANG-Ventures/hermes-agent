@@ -164,7 +164,7 @@ def test_a_counted_search_resets_the_streak(home):
     with b.call_scope(w) as call:
         call["refused"] = True
     assert b.stopped(w) is None
-    assert json.loads(b._state_path().read_text())["callers"]["s"]["streak"] == 1
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["callers"]["s"]["streak"] == 1
 
 
 def test_an_answered_call_resets_a_stale_streak(home):
@@ -177,7 +177,7 @@ def test_an_answered_call_resets_a_stale_streak(home):
         call["success"] = True
     with b.call_scope(w) as call:
         call["refused"] = True
-    assert json.loads(b._state_path().read_text())["callers"]["s"]["streak"] == 1
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["callers"]["s"]["streak"] == 1
 
 
 def test_a_refused_call_served_by_a_keyed_fallback_does_not_extend_the_streak(home):
@@ -220,7 +220,30 @@ def test_free_tier_exa_is_not_refused_by_a_spent_budget(home, monkeypatch):
         b.record_call("tavily", who("someone-else"))  # the day is spent
     out = json.loads(web_tools.web_search_tool("acme", limit=2))
     assert out["success"] is True and exa.calls == 1
-    assert sum(json.loads(b._state_path().read_text())["counts"].values()) == 10  # not counted
+    assert sum(json.loads(b._state_path().read_text(encoding="utf-8-sig"))["counts"].values()) == 10  # not counted
+
+
+def test_free_tier_tavily_is_not_refused_by_a_spent_budget(home, monkeypatch):
+    """Prism c1cb4034033c: ``web.provider_tier.tavily: free`` sends Tavily's keyless request, even with a key."""
+    tavily = _Ok("tavily")
+    _search_rig(monkeypatch, "tavily", {"tavily": tavily}, {"TAVILY_API_KEY": "k"})
+    monkeypatch.setattr("plugins.web.keyless_mcp.provider_tier",
+                        lambda name: "free" if name == "tavily" else "auto")
+    for _ in range(10):
+        b.record_call("exa", who("someone-else"))  # the day is spent
+    out = json.loads(web_tools.web_search_tool("acme", limit=2))
+    assert out["success"] is True and tavily.calls == 1
+    assert sum(json.loads(b._state_path().read_text(encoding="utf-8-sig"))["counts"].values()) == 10  # not counted
+
+
+def test_paid_tier_tavily_is_still_refused_by_a_spent_budget(home, monkeypatch):
+    tavily = _Ok("tavily")
+    _search_rig(monkeypatch, "tavily", {"tavily": tavily}, {"TAVILY_API_KEY": "k"})
+    monkeypatch.setattr(web_tools, "_load_web_config", lambda: {"backend": "tavily", "keyless_rescue": False})
+    for _ in range(10):
+        b.record_call("exa", who("someone-else"))
+    web_tools.web_search_tool("acme", limit=2)
+    assert tavily.calls == 0
 
 
 def test_answers_from_a_keyed_fallback_never_stop_the_caller(home, monkeypatch):
@@ -246,7 +269,7 @@ def test_managed_firecrawl_fallback_is_billed_and_refused_past_the_budget(home, 
     monkeypatch.setattr(web_tools, "_managed_web_search", lambda: True)
     perplexity = type("P", (), {"name": "perplexity"})()
     assert web_tools_rescue._managed_search_fallback(perplexity, "boom", "q", 5)["success"]
-    assert json.loads(b._state_path().read_text())["counts"] == {"firecrawl": 1}
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["counts"] == {"firecrawl": 1}
     for _ in range(9):
         b.record_call("exa", who("other"))
     assert web_tools_rescue._managed_search_fallback(perplexity, "boom", "q", 5) is None
@@ -258,7 +281,7 @@ def test_a_page_is_retried_when_the_pager_script_is_missing(home, monkeypatch):
     monkeypatch.setattr(b, "_pager_script", lambda: None)
     for _ in range(8):
         b.record_call("exa", who("s"))
-    assert b.pages == [] and json.loads(b._state_path().read_text())["paged"] == []
+    assert b.pages == [] and json.loads(b._state_path().read_text(encoding="utf-8-sig"))["paged"] == []
     monkeypatch.setattr(b, "_pager_script", lambda: b.Path("/x/episode_pager.py"))
     b.record_call("exa", who("s"))
     assert len(b.pages) == 1
@@ -303,14 +326,14 @@ def test_new_utc_day_clears_yesterdays_episode(home, monkeypatch):
 def test_pager_runs_the_episode_pager_script(home, tmp_path, monkeypatch):
     out = tmp_path / "argv.json"
     script = tmp_path / "episode_pager.py"
-    script.write_text(f"import json, sys\nopen({str(out)!r}, 'w').write(json.dumps(sys.argv[1:]))\nprint('paged')\n")
+    script.write_text(f"import json, sys\nopen({str(out)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\nprint('paged')\n")
     monkeypatch.setattr(b, "_pager_script", lambda: script)
     _REAL_DISPATCH(["page", "--producer", "web-search-budget", "--key", "2026-12-21", "--text", "x"])
     for _ in range(100):
         if out.exists():
             break
         time.sleep(0.05)
-    assert json.loads(out.read_text())[:5] == ["page", "--producer", "web-search-budget", "--key", "2026-12-21"]
+    assert json.loads(out.read_text(encoding="utf-8-sig"))[:5] == ["page", "--producer", "web-search-budget", "--key", "2026-12-21"]
 
 
 # ── 5. web_extract of a search-engine results page bills the same budget ──────
@@ -325,6 +348,8 @@ def test_pager_runs_the_episode_pager_script(home, tmp_path, monkeypatch):
     ("https://search.brave.com/search?q=x", True),
     ("google.com/search?q=acme", True),  # Prism a53ed446b4c2: schemeless, and bing's other verticals
     ("www.bing.com/news/search?q=x", True),
+    ("google.com/search?q=https://example.com", True),  # Prism c0ed3e5ea9b4: a URL in the query
+    ("HTTPS://www.google.com/search?q=x", True),
     ("https://www.bing.com/images/search?q=x", True),
     ("https://www.google.com/?q=x", True),
     ("https://www.google.com/maps/place/x", False),
@@ -341,7 +366,7 @@ def test_serp_extract_is_counted_and_refused_past_the_budget(home):
     urls, idx = web_tools._bill_serp_extracts(
         ["https://www.google.com/search?q=a", "https://example.com/a"], [0, 1], refused)
     assert urls == ["https://www.google.com/search?q=a", "https://example.com/a"] and not refused
-    assert json.loads(b._state_path().read_text())["counts"] == {"serp_extract": 1}
+    assert json.loads(b._state_path().read_text(encoding="utf-8-sig"))["counts"] == {"serp_extract": 1}
     for _ in range(9):
         b.record_call("exa", who("other"))
     urls, idx = web_tools._bill_serp_extracts(
