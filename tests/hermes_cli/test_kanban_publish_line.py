@@ -55,3 +55,15 @@ def test_helper_is_idempotent():
     once = add_no_publish_line("Research X.", "athena")
     assert once == "Research X.\n\n" + NO_PUBLISH_LINE
     assert add_no_publish_line(once, "athena") == once
+
+
+def test_worker_default_assignee_remapped_to_research_gets_the_line(conn, monkeypatch):
+    """Judged on the FINAL assignee: a worker's ``default`` remapped to athena still gets the line (Prism a7ab844551c2)."""
+    from hermes_cli import kanban_worker_policy as kwp
+
+    monkeypatch.setattr(kwp, "configured_default_assignee", lambda: "athena")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_0000beef")
+    tid = kb.create_task(conn, title="Compare vendors", assignee="default", body="Attach the report.")
+    task = kb.get_task(conn, tid)
+    assert task.assignee == "athena"
+    assert (task.body or "").rstrip().endswith(NO_PUBLISH_LINE)
