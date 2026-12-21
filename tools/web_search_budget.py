@@ -1,8 +1,10 @@
-"""Daily spend guard for PAID web search (fleet-wide, per HERMES_HOME).
+"""Daily spend guard for PAID web search (one count per host: every profile on it shares it).
 
 Firecrawl/Tavily/Exa bill per call; one runaway day (2026-09-08: ~3,190 web calls from a
 5-deep delegate tree in 32 min) emptied a monthly pool. This module counts paid-provider
-search calls per UTC day in ``<hermes_home>/state/web_search_budget.json`` and refuses the
+search calls per UTC day in ``<hermes root>/state/web_search_budget.json`` (the host's root home,
+not a profile's, so the Studio's default, athena and daedalus profiles share one 300; before
+t_be4fe022 each profile had its own) and refuses the
 primary once ``web.search_daily_budget`` is reached, so the keyed fallback chain (and
 eventually the keyless ring) serves the rest of the day instead of the paid pool going to zero.
 
@@ -118,8 +120,8 @@ def _caller_cap(cap: int) -> int:
 
 
 def _state_path() -> Path:
-    from hermes_constants import get_hermes_home
-    p = Path(get_hermes_home()) / "state" / "web_search_budget.json"
+    from hermes_constants import get_default_hermes_root
+    p = Path(get_default_hermes_root()) / "state" / "web_search_budget.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -192,12 +194,9 @@ def _over_share(d: dict, who: Caller, cap: int) -> Optional[str]:
         return None
     e = d["callers"].get(who.tree or "?") or {}
     tree_used = int(e.get("count", 0))
-    sess_used = int((e.get("sessions") or {}).get(who.session or "?", 0))
-    if tree_used >= ccap:
+    if tree_used >= ccap:  # a session's count is part of its tree's, so the tree check covers both
         scope = "delegation tree" if who.tree != who.session else "session"
         return f"this {scope} used {tree_used}/{ccap}"
-    if sess_used >= ccap:
-        return f"this session used {sess_used}/{ccap}"
     return None
 
 
@@ -217,7 +216,7 @@ def budget_exceeded(provider_name: str, who: Optional[Caller] = None) -> Optiona
     if used >= cap:
         msg = (f"web_search daily budget reached ({used}/{cap} paid searches today, UTC); refusing "
                f"'{provider_name}' to protect the paid pool — set web.search_daily_budget to raise it")
-        _maybe_page(force_exhausted=True)
+        _maybe_page()
     elif share:
         msg = (f"web_search per-caller share reached ({share} of today's {cap} paid searches); refusing "
                f"'{provider_name}' for this caller until {_reset_at()} — the setting is "
@@ -291,15 +290,21 @@ def call_scope(who: Optional[Caller] = None) -> Iterator[dict]:
         yield state
     finally:
         _CALL.reset(token)
-        if state["refused"] and not state["counted"] and (state["served_by_rescue"] or not state["success"]):
+        unserved = state["refused"] and not state["counted"] and (state["served_by_rescue"] or not state["success"])
+        e = None
+        if unserved or state["success"]:
             with _locked():
                 d = _load()
                 e = _entry(d, who)
-                e["refused"] = int(e.get("refused", 0)) + 1
-                e["streak"] = int(e.get("streak", 0)) + 1
-                _save(d)
+                if unserved:
+                    e["refused"] = int(e.get("refused", 0)) + 1
+                    e["streak"] = int(e.get("streak", 0)) + 1
+                    _save(d)
+                elif e.get("streak"):  # answered by a vendor (free tier, keyed fallback): not "in a row"
+                    e["streak"] = 0
+                    _save(d)
             k = _refusal_stop()
-            if k and e["streak"] == k:
+            if unserved and k and e["streak"] == k:
                 logger.warning("web_search refusal stop: %d refused calls in a row, terminal error until %s [%s]",
                                k, _reset_at(), who.label())
 
@@ -308,36 +313,42 @@ def call_scope(who: Optional[Caller] = None) -> Iterator[dict]:
 
 def is_serp_url(url: str) -> bool:
     """True for a google / bing / duckduckgo / brave search results URL."""
+    text = str(url).strip()
+    if "://" not in text:  # web_extract also takes "google.com/search?q=..."
+        text = "https://" + text
     try:
-        u = urlparse(str(url))
+        u = urlparse(text)
     except Exception:  # noqa: BLE001
         return False
     host = (u.hostname or "").lower()
     path = u.path or "/"
     query = parse_qs(u.query)
     labels = host.split(".")
-    if "google" in labels[:-1] and path.startswith("/search"):
+    if "google" in labels[:-1] and (path.startswith("/search") or (path in ("/", "/webhp") and "q" in query)):
         return True
-    if (host == "bing.com" or host.endswith(".bing.com")) and path.startswith("/search"):
-        return True
+    if (host == "bing.com" or host.endswith(".bing.com")) and path.rstrip("/").endswith("/search"):
+        return True  # /search, /news/search, /images/search, /videos/search
     if host == "duckduckgo.com" or host.endswith(".duckduckgo.com"):
         return path.startswith(("/html", "/lite")) or "q" in query
-    if host == "search.brave.com" and path.startswith(("/search", "/news", "/images", "/videos")):
+    if host == "search.brave.com" and (path.startswith(("/search", "/news", "/images", "/videos")) or "q" in query):
         return True
     return False
 
 
 # ── #alerts at 80% and at exhaustion ─────────────────────────────────────────
 
-def _maybe_page(force_exhausted: bool = False) -> None:
+def _maybe_page() -> None:
     cap = _budget()
     if cap <= 0:
+        return
+    if _pager_script() is None:  # leave the level unpaged, so the next count retries the page
+        logger.warning("web_search budget page skipped: episode_pager.py not found")
         return
     with _locked():
         d = _load()
         used = sum(d["counts"].values())
         level = None
-        if (used >= cap or force_exhausted) and "100" not in d["paged"]:
+        if used >= cap and "100" not in d["paged"]:
             level = "100"
             d["paged"] += [x for x in ("80", "100") if x not in d["paged"]]
         elif used >= int(cap * PAGE_FRACTION + 0.999999) and "80" not in d["paged"]:

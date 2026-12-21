@@ -338,11 +338,14 @@ def _breaker_search(provider, query: str, limit: int) -> dict:
     until = _bb.open_until(provider.name)
     if until:
         return {"success": False, "error": _bb.skip_error(provider.name, until)}
-    refusal = _budget.budget_exceeded(provider.name)
-    if refusal:
-        logger.warning(refusal)
-        return {"success": False, "error": refusal}
-    _budget.record_call(provider.name)
+    from tools.web_tools_rescue import _RING_KEY_VARS, _ring_vendor_keyless
+    # A ring vendor in keyless mode (e.g. Exa's free tier) bills nothing: no budget, no share.
+    if not (provider.name in _RING_KEY_VARS and _ring_vendor_keyless(provider.name)):
+        refusal = _budget.budget_exceeded(provider.name)
+        if refusal:
+            logger.warning(refusal)
+            return {"success": False, "error": refusal}
+        _budget.record_call(provider.name)
     try:
         resp = provider.search(query, limit)
     except Exception as exc:
@@ -403,7 +406,7 @@ def web_search_tool(query: str, limit: int = 5) -> str:
                 response_data = _memoized_search(provider, query, limit)
                 data = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
                 call["success"] = bool(response_data.get("success"))
-                call["served_by_rescue"] = bool(data.get("rescued_from") or data.get("fallback_from"))
+                call["served_by_rescue"] = bool(data.get("rescued_from"))  # keyless ring, not a keyed/managed vendor
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)

@@ -58,6 +58,7 @@ def test_breaker_search_refuses_without_calling_the_provider(budget_home, monkey
     for _ in range(3):
         b.record_call("firecrawl")
     from tools import web_tools
+    monkeypatch.setattr("tools.web_tools_rescue._ring_vendor_keyless", lambda name: False)  # keyed: billed
     provider = MagicMock(); provider.name = "firecrawl"
     resp = web_tools._breaker_search(provider, "q", 5)
     assert resp["success"] is False and "daily budget" in resp["error"]

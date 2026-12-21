@@ -24,6 +24,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "_refusal_stop", lambda: 5)
     pages = []
     monkeypatch.setattr(b, "_dispatch_pager", lambda args: pages.append(args))
+    monkeypatch.setattr(b, "_pager_script", lambda: tmp_path / "episode_pager.py")
     monkeypatch.setattr(b, "_title", lambda sid: f"title of {sid}")
     b.pages = pages
     return b
@@ -47,6 +48,39 @@ def test_caller_resolves_session_tree_and_card_inside_a_delegated_child(home, mo
         with delegated_child_context("grandchild-sid"):  # nested children keep the tree root
             assert (b.caller().session, b.caller().tree) == ("grandchild-sid", "root-sid")
     assert b.caller().tree == "root-sid"
+
+
+def test_a_child_on_an_executor_thread_keeps_its_builders_tree(home, monkeypatch):
+    """Prism 0199e1a31e4b: contextvars do not cross the executor thread a child runs on."""
+    import threading
+    from agent.delegation_context import delegated_child_context, register_delegation_root
+    monkeypatch.setenv("HERMES_SESSION_ID", "root-sid")
+    register_delegation_root("child-sid")  # _build_child_agent, on the parent's thread
+    seen = {}
+
+    def grandchild():
+        with delegated_child_context("grandchild-sid"):
+            seen["grandchild"] = b.caller().tree
+
+    def child():
+        with delegated_child_context("child-sid"):
+            seen["child"] = b.caller().tree
+            register_delegation_root("grandchild-sid")  # the child builds a grandchild
+        t = threading.Thread(target=grandchild)
+        t.start()
+        t.join()
+
+    t = threading.Thread(target=child)
+    t.start()
+    t.join()
+    assert seen == {"child": "root-sid", "grandchild": "root-sid"}
+
+
+def test_state_is_one_count_per_host_shared_by_profiles(tmp_path, monkeypatch):
+    """Apollo 06:47: the Studio's default, athena and daedalus-opus homes each spent their own 300."""
+    (tmp_path / "profiles" / "athena").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "athena"))
+    assert b._state_path() == tmp_path / "state" / "web_search_budget.json"
 
 
 def test_counted_and_refused_lines_carry_session_tree_and_card(home, caplog):
@@ -133,12 +167,101 @@ def test_a_counted_search_resets_the_streak(home):
     assert json.loads(b._state_path().read_text())["callers"]["s"]["streak"] == 1
 
 
+def test_an_answered_call_resets_a_stale_streak(home):
+    """Prism 979c45ddfe89: refusals separated by a vendor answer are not "in a row"."""
+    w = who("s")
+    for _ in range(4):
+        with b.call_scope(w) as call:
+            call["refused"] = True
+    with b.call_scope(w) as call:  # answered by the free tier: nothing counted, nothing refused
+        call["success"] = True
+    with b.call_scope(w) as call:
+        call["refused"] = True
+    assert json.loads(b._state_path().read_text())["callers"]["s"]["streak"] == 1
+
+
 def test_a_refused_call_served_by_a_keyed_fallback_does_not_extend_the_streak(home):
     w = who("s")
     for _ in range(6):
         with b.call_scope(w) as call:
             call["refused"], call["success"] = True, True  # a free keyed fallback answered
     assert b.stopped(w) is None
+
+
+def _search_rig(monkeypatch, primary, providers, env):
+    monkeypatch.setattr(web_tools, "_load_web_config", lambda: {"backend": primary})
+    monkeypatch.setattr(web_tools, "_ensure_web_plugins_loaded", lambda: None)
+    monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: providers.get(name))
+    monkeypatch.setattr("agent.web_search_provider.get_provider_env", lambda name: env.get(name, ""))
+    monkeypatch.setattr("agent.web_search_registry._keyless_tier_enabled", lambda: True)
+
+
+class _Ok:
+    def __init__(self, name):
+        self.name = self.display_name = name
+        self.calls = 0
+
+    def supports_search(self):
+        return True
+
+    def is_available(self):
+        return True
+
+    def search(self, query, limit=5):
+        self.calls += 1
+        return {"success": True, "data": {"web": [{"url": f"https://{self.name}.example"}]}}
+
+
+def test_free_tier_exa_is_not_refused_by_a_spent_budget(home, monkeypatch):
+    """Prism 44b66ea4339d / c1cb4034033c: keyless Exa bills nothing, so no budget or share applies."""
+    exa = _Ok("exa")
+    _search_rig(monkeypatch, "exa", {"exa": exa}, {})  # no EXA_API_KEY: the free tier
+    for _ in range(10):
+        b.record_call("tavily", who("someone-else"))  # the day is spent
+    out = json.loads(web_tools.web_search_tool("acme", limit=2))
+    assert out["success"] is True and exa.calls == 1
+    assert sum(json.loads(b._state_path().read_text())["counts"].values()) == 10  # not counted
+
+
+def test_answers_from_a_keyed_fallback_never_stop_the_caller(home, monkeypatch):
+    """Prism 2a9478dd27e2: a free keyed fallback answering past the budget is not a rescue."""
+    searx = _Ok("searxng")
+    _search_rig(monkeypatch, "tavily", {"tavily": _ExaBoom(), "searxng": searx},
+                {"TAVILY_API_KEY": "k", "SEARXNG_URL": "http://searx"})
+    monkeypatch.setattr(web_tools, "_load_web_config",
+                        lambda: {"backend": "tavily", "search_fallbacks": ["searxng"]})
+    monkeypatch.setenv("HERMES_SESSION_ID", "keyed-sid")
+    for _ in range(10):
+        b.record_call("tavily", who("someone-else"))  # the day is spent
+    outs = [json.loads(web_tools.web_search_tool(f"q{i}", limit=2)) for i in range(8)]
+    assert all(o["success"] for o in outs) and searx.calls == 8
+
+
+def test_managed_firecrawl_fallback_is_billed_and_refused_past_the_budget(home, monkeypatch):
+    """Prism f90bb7c0cc05: the managed Firecrawl fallback is a paid search too."""
+    from tools import web_tools_rescue
+    fc = _Ok("firecrawl")
+    monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: fc)
+    monkeypatch.setattr("agent.web_search_provider.get_provider_env", lambda name: "")
+    monkeypatch.setattr(web_tools, "_managed_web_search", lambda: True)
+    perplexity = type("P", (), {"name": "perplexity"})()
+    assert web_tools_rescue._managed_search_fallback(perplexity, "boom", "q", 5)["success"]
+    assert json.loads(b._state_path().read_text())["counts"] == {"firecrawl": 1}
+    for _ in range(9):
+        b.record_call("exa", who("other"))
+    assert web_tools_rescue._managed_search_fallback(perplexity, "boom", "q", 5) is None
+    assert fc.calls == 1
+
+
+def test_a_page_is_retried_when_the_pager_script_is_missing(home, monkeypatch):
+    """Prism e0131a3c9cc1: a page that could not be sent is not marked sent."""
+    monkeypatch.setattr(b, "_pager_script", lambda: None)
+    for _ in range(8):
+        b.record_call("exa", who("s"))
+    assert b.pages == [] and json.loads(b._state_path().read_text())["paged"] == []
+    monkeypatch.setattr(b, "_pager_script", lambda: b.Path("/x/episode_pager.py"))
+    b.record_call("exa", who("s"))
+    assert len(b.pages) == 1
 
 
 # ── 4. one page at 80%, one at exhaustion, one episode per UTC day ─────────────
@@ -200,6 +323,10 @@ def test_pager_runs_the_episode_pager_script(home, tmp_path, monkeypatch):
     ("https://html.duckduckgo.com/html/?q=x", True),
     ("https://lite.duckduckgo.com/lite/?q=x", True),
     ("https://search.brave.com/search?q=x", True),
+    ("google.com/search?q=acme", True),  # Prism a53ed446b4c2: schemeless, and bing's other verticals
+    ("www.bing.com/news/search?q=x", True),
+    ("https://www.bing.com/images/search?q=x", True),
+    ("https://www.google.com/?q=x", True),
     ("https://www.google.com/maps/place/x", False),
     ("https://example.com/search?q=x", False),
     ("https://duckduckgo.com/about", False),

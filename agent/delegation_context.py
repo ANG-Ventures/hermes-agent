@@ -18,6 +18,8 @@ _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_
 _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatcher_owned_context", default=False)
 # Session id of the agent that started the delegate_task tree (set by the outermost child context).
 _DELEGATION_ROOT: ContextVar[str] = ContextVar("hermes_delegation_root", default="")
+# child session id -> tree root, written by the builder (see register_delegation_root).
+_ROOT_BY_CHILD: dict[str, str] = {}
 
 DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
@@ -132,14 +134,14 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
     """Mark child execution and isolate its task-local session identity. Even a context
     entered without an id must restore the parent's session ContextVar (child
     construction calls ``set_current_session_id``)."""
+    from gateway.session_context import resolve_current_session_id
+
     root_token = None
     if not _DELEGATION_ROOT.get():
-        # Outermost child: the session bound here is still the delegating parent's (t_be4fe022).
-        try:
-            from gateway.session_context import resolve_current_session_id
-            root_token = _DELEGATION_ROOT.set(resolve_current_session_id() or "")
-        except Exception:
-            pass
+        # A child running on an executor thread inherits no ContextVar: take the root its builder
+        # registered. Else this is the outermost child, and the bound session is still the parent's.
+        root = _ROOT_BY_CHILD.get(session_id or "") or resolve_current_session_id() or ""
+        root_token = _DELEGATION_ROOT.set(root)
     token = _DELEGATED_CHILD_CONTEXT.set(True)
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
@@ -150,6 +152,20 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
         _DELEGATED_CHILD_CONTEXT.reset(token)
         if root_token is not None:
             _DELEGATION_ROOT.reset(root_token)
+
+
+def register_delegation_root(child_session_id: str) -> None:
+    """Record, on the builder's thread, which tree a new child belongs to: contextvars do not cross
+    the executor thread the child runs on, so ``delegated_child_context`` looks it up there."""
+    if not child_session_id:
+        return
+    from gateway.session_context import resolve_current_session_id
+
+    root = _DELEGATION_ROOT.get() or resolve_current_session_id() or ""
+    if root:
+        if len(_ROOT_BY_CHILD) >= 4096:  # bounded: drop the oldest
+            _ROOT_BY_CHILD.pop(next(iter(_ROOT_BY_CHILD)), None)
+        _ROOT_BY_CHILD[child_session_id] = root
 
 
 def delegation_root_session_id() -> str:
