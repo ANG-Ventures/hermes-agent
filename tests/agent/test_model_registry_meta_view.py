@@ -61,6 +61,21 @@ def test_fresh_id_gets_registry_context_and_price(home):
     assert entry.cache_write_cost_per_million is None
 
 
+def test_registry_priced_id_is_known_without_becoming_builtin(home):
+    """A registry-priced id is a known rate to is_known_model (the fleet-variant pricing gate and
+    the Blackbox sentinel), with no _OFFICIAL_DOCS_PRICING row that would make it built-in and
+    drop its registry window for a substring family default (glm-5.3-cyber read 1,310,720)."""
+    from agent.model_identity import model_identity
+    from agent.usage_pricing import is_known_model
+
+    assert is_known_model(FRESH, provider="spark-glm53") is False
+    _meta(home, {FRESH: FRESH_ROW})
+    assert is_known_model(FRESH, provider="spark-glm53") is True
+    assert is_known_model(f"phala/{FRESH}", provider="redpill") is True
+    assert model_identity(FRESH).builtin is False
+    assert get_model_context_length(FRESH, provider="") == 777_777
+
+
 def test_slot_name_reads_its_ids_row(home):
     _meta(home, {FRESH: FRESH_ROW})
     _write(home, "model-slots.json", {"slots": {"sol": FRESH}})
