@@ -4814,23 +4814,32 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
             if head.returncode == 0:
                 refs.append(head.stdout.decode().strip())
         refs = sorted(set(refs) - remote["advertised"])
-        if refs and remote["advertised"]:
-            # Drop refs whose every commit is reachable from something the remote advertises.
-            negated = b"".join(f"^{a}\n".encode() for a in ctx.advertised_present(url))
-            refs = [sha for sha in refs if _git(
-                probe, "rev-list", "--count", "--stdin", input=f"{sha}\n".encode() + negated, env=env,
-                check=False, timeout=300).stdout.strip() != b"0"]
+        kinds = {}
+        if refs:
+            out = _git(probe, "cat-file", "--batch-check=%(objectname) %(objecttype)", env=env, check=False,
+                       input="".join(f"{sha}\n" for sha in refs).encode(), timeout=300).stdout.decode()
+            kinds = dict(line.split(" ", 1) for line in out.splitlines() if line.count(" ") == 1)
+        for sha in refs:
+            if kinds.get(sha) in {"tree", "blob"}:
+                raise _Unlanded(f"{rel} has a local ref to a {kinds[sha]} {sha[:12]} the remote does not advertise")
+            if kinds.get(sha) not in {"commit", "tag"}:
+                raise _Unlanded(f"{rel} has a ref to {sha[:12]} git cannot read")
+        # An annotated tag object is dropped: its peeled commit is in the list too. A commit is kept only when the
+        # tip or an advertised commit does not reach it; one rev-list for all of them (one per ref took minutes on a
+        # clone with hundreds of tracking refs).
+        refs = [sha for sha in refs if kinds[sha] == "commit"]
+        if refs:
+            negated = [remote["tip"]] + (ctx.advertised_present(url) if remote["advertised"] else [])
+            out = _git(probe, "rev-list", "--stdin", env=env, check=False, timeout=600,
+                       input="".join([f"{sha}\n" for sha in refs] + [f"^{a}\n" for a in negated]).encode())
+            if out.returncode:
+                raise _Unlanded(f"{rel} history cannot be walked (rev-list rc={out.returncode})")
+            unreached = set(out.stdout.decode().split())
+            refs = [sha for sha in refs if sha in unreached]
         if len(refs) > _CONTENT_MAX_REFS:
             raise _Unlanded(f"{rel} has {len(refs)} local refs (over {_CONTENT_MAX_REFS})")
         for sha in refs:
             if (url, sha) in ctx.judged:
-                continue
-            kind_of = _git(probe, "cat-file", "-t", sha, env=env, check=False).stdout.decode().strip()
-            if kind_of in {"tree", "blob"}:
-                raise _Unlanded(f"{rel} has a local ref to a {kind_of} {sha[:12]} the remote does not advertise")
-            if kind_of != "commit":
-                continue   # an annotated tag object: its peeled target is in the list too
-            if _git(probe, "merge-base", "--is-ancestor", sha, remote["tip"], env=env, check=False).returncode == 0:
                 continue
             base = _git(probe, "merge-base", sha, remote["tip"], env=env, check=False)
             base = base.stdout.decode().strip() if base.returncode == 0 else None
