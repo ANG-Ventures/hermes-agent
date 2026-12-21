@@ -505,6 +505,16 @@ DEFAULT_CONFIG = {
         # past the cap the primary is refused and the fallback chain serves. Protects a monthly
         # credit pool from one runaway day (2026-09-08: ~3,190 calls in 32 min). 0 = off.
         "search_daily_budget": 300,
+        # Max fraction of that budget ONE caller may spend: a session, and separately a whole
+        # delegate_task tree (keyed by its root session). 0.4 = 120 of 300: the largest normal tree
+        # in 14 days of Studio web_search calls used 110 (12-12); the 12-21 runaway tree used 337
+        # direct calls plus execute_code loops. 0 or >=1 = no per-caller cap. (The daily budget
+        # also counts a web_extract of a search-engine results page.)
+        "search_caller_share": 0.4,
+        # After this many web_search calls in a row refused by the budget, the caller gets one
+        # terminal error until the UTC reset and no keyless rescue (stops a retry storm at the
+        # tool: 12-21 one tree retried 1,155 times after the refusal). 0 = never stop.
+        "search_refusal_stop": 5,
         # PDFs (.pdf path or HEAD Content-Type: application/pdf) are downloaded
         # and read locally (pymupdf, else pdftotext) instead of sent to a paid
         # extract vendor that bills per page. false restores vendor dispatch.

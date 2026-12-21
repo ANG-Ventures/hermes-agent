@@ -16,6 +16,8 @@ _DELEGATED_CHILD_CONTEXT: ContextVar[bool] = ContextVar("hermes_delegated_child_
 # Any in-process execution that is NOT the dispatcher-owned worker (cron jobs). Kept separate
 # so delegate_task-specific behaviour (subprocess env scrubbing, its error strings) is unchanged.
 _NON_DISPATCHER_OWNED_CONTEXT: ContextVar[bool] = ContextVar("hermes_non_dispatcher_owned_context", default=False)
+# Session id of the agent that started the delegate_task tree (set by the outermost child context).
+_DELEGATION_ROOT: ContextVar[str] = ContextVar("hermes_delegation_root", default="")
 
 DELEGATED_CHILD_ENV_MARKER = "HERMES_DELEGATED_CHILD_CONTEXT"
 
@@ -130,6 +132,14 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
     """Mark child execution and isolate its task-local session identity. Even a context
     entered without an id must restore the parent's session ContextVar (child
     construction calls ``set_current_session_id``)."""
+    root_token = None
+    if not _DELEGATION_ROOT.get():
+        # Outermost child: the session bound here is still the delegating parent's (t_be4fe022).
+        try:
+            from gateway.session_context import resolve_current_session_id
+            root_token = _DELEGATION_ROOT.set(resolve_current_session_id() or "")
+        except Exception:
+            pass
     token = _DELEGATED_CHILD_CONTEXT.set(True)
     try:
         from gateway.session_context import scoped_current_session_id  # lazy: it calls is_delegated_child_context()
@@ -138,6 +148,14 @@ def delegated_child_context(session_id: str | None = None) -> Iterator[None]:
             yield
     finally:
         _DELEGATED_CHILD_CONTEXT.reset(token)
+        if root_token is not None:
+            _DELEGATION_ROOT.reset(root_token)
+
+
+def delegation_root_session_id() -> str:
+    """Session id of the top-level agent whose delegate_task tree this execution runs in; ``""``
+    outside a delegated child. Per-tree accounting (web_search budget) keys on it."""
+    return _DELEGATION_ROOT.get()
 
 
 def is_delegated_child_context() -> bool:

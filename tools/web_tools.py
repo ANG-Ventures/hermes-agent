@@ -391,8 +391,19 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             fallback = "No web search provider configured. Run `hermes tools` to set one up."
             response_data = {"success": False, "error": _no_provider_error("search", fallback)}
         else:
-            logger.info("Web search via %s: '%s' (limit: %d)", provider.name, query, limit)
-            response_data = _memoized_search(provider, query, limit)
+            from tools import web_search_budget as _budget
+            who = _budget.caller()
+            stop = _budget.stopped(who)
+            if stop:  # terminal for this caller until the UTC reset: no vendor, no keyless rescue
+                error_text = debug_call_data["error"] = stop
+                _finish_debug("web_search_tool", debug_call_data)
+                return json.dumps({"success": False, "error": error_text}, indent=2, ensure_ascii=False)
+            logger.info("Web search via %s: '%s' (limit: %d) [%s]", provider.name, query, limit, who.label())
+            with _budget.call_scope(who) as call:
+                response_data = _memoized_search(provider, query, limit)
+                data = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
+                call["success"] = bool(response_data.get("success"))
+                call["served_by_rescue"] = bool(data.get("rescued_from") or data.get("fallback_from"))
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
@@ -469,6 +480,28 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
     return slice_search_response(response_data, limit)
 
 
+def _bill_serp_extracts(urls: list, indices: list, refused: dict) -> tuple:
+    """A search-engine results page fetched through web_extract is a search: bill it to the paid
+    web_search budget, and refuse it (an entry in *refused*) past the budget, the caller's share or
+    the caller's refusal stop (t_be4fe022)."""
+    from tools import web_search_budget as _budget
+
+    if not any(_budget.is_serp_url(u) for u in urls):
+        return urls, indices
+    who = _budget.caller()
+    kept_urls, kept_indices = [], []
+    for index, url in zip(indices, urls):
+        if _budget.is_serp_url(url):
+            refusal = _budget.stopped(who) or _budget.budget_exceeded(_budget.SERP_EXTRACT, who)
+            if refusal:
+                refused[index] = _result_entry(url, f"Refused: search-engine results page. {refusal}")
+                continue
+            _budget.record_call(_budget.SERP_EXTRACT, who)
+        kept_urls.append(url)
+        kept_indices.append(index)
+    return kept_urls, kept_indices
+
+
 async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Optional[int] = None) -> str:
     """Extract clean page content (no LLM) from URLs via the configured backend.
 
@@ -497,6 +530,7 @@ async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Opti
                 ssrf_blocked[index] = _result_entry(
                     url, "Blocked: URL targets a private or internal network address"
                 )
+        safe_urls, safe_indices = _bill_serp_extracts(safe_urls, safe_indices, ssrf_blocked)
 
         # ── Local PDF read (tools/web_pdf_local.py, #1517) ───────────────────
         # Paid extract vendors bill PDFs per page (Firecrawl: 45–263 credits

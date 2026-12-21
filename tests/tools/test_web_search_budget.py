@@ -12,6 +12,7 @@ def budget_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     import tools.web_search_budget as b
     monkeypatch.setattr(b, "_budget", lambda: 3)
+    monkeypatch.setattr(b, "_caller_share", lambda: 0)  # the day cap alone; shares: test_web_search_budget_callers
     return b
 
 
