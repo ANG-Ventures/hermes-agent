@@ -244,3 +244,43 @@ def test_the_comment_names_the_allocation_verb_never_the_deprecated_alias():
     texts = [fix for _, fix in kps._FIXES] + [kps.comment_body(hit)]
     assert "kanban allocation t_x" in kps.comment_body(hit)
     assert not [t for t in texts if "kanban placement" in t]
+
+
+# -- (d) the POOL's host_reach refusal is the same structural hold (t_3846fcfa) --
+
+# t_a8ad5659, 2026-12-20/21 (board default, p100): `reach: read-only ssh to msa2-1, msa2-3 and msa2-4` in the body.
+# Every placement_wait row was the pool refusal, bare `host_reach` on the portable route (83 rows, 21:04 to 11:23 UTC),
+# never `not_portable:host_reach`, so fix_for() returned None and nothing was posted for 7 hours.
+A8AD_WAIT = {"code": "host_reach", "detail": None, "reason": "host_reach", "route": "portable", "host": None,
+             "since": 1797767554}
+
+
+def test_pool_host_reach_refusal_is_reported_once_with_the_fix(kanban_home, monkeypatch):
+    """RED ON BASE: fix_for('host_reach') is None, so the replayed t_a8ad5659 waits post nothing."""
+    sent = []
+    from hermes_cli import kanban_budget as _kbudget
+    monkeypatch.setattr(_kbudget, "_notify_script_path", lambda home=None: "/x/notify.py")
+    monkeypatch.setattr(_kbudget, "_run_notify", lambda argv: sent.append(argv) or True)
+    start = A8AD_WAIT["since"]
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="persistence baseline", assignee="alpha", priority=100,
+                             body="reach: read-only ssh to msa2-1, msa2-3 and msa2-4 for the checks named below")
+        waits = {tid: A8AD_WAIT["reason"]}
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "allocation_wait", A8AD_WAIT)
+        assert kps.notify_starved_holds(conn, waits, start + 15 * 60) == []   # 3 ticks: not yet
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "allocation_wait", dict(A8AD_WAIT))
+        (hit,) = kps.notify_starved_holds(conn, waits, start + kps.STARVED_WAIT_SECONDS)   # 6 ticks
+        assert hit["code"] == "host_reach"
+        (body,) = _comments(conn, tid)
+        assert "`host_reach`" in body and "ssh <host>" in body and "host: <pool host>" in body
+        # ONE #logs line naming the card, the hold, and the fix itself (not "see the card").
+        assert len(sent) == 1
+        line = sent[0][-1]
+        assert tid in line and "`host_reach`" in line and "Fix: add ONE body line" in line
+        # Latched.
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "allocation_wait", dict(A8AD_WAIT))
+        assert kps.notify_starved_holds(conn, waits, start + 3 * kps.STARVED_WAIT_SECONDS) == []
+        assert len(sent) == 1
