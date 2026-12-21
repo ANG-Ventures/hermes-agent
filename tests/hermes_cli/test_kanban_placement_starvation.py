@@ -274,13 +274,46 @@ def test_pool_host_reach_refusal_is_reported_once_with_the_fix(kanban_home, monk
         (hit,) = kps.notify_starved_holds(conn, waits, start + kps.STARVED_WAIT_SECONDS)   # 6 ticks
         assert hit["code"] == "host_reach"
         (body,) = _comments(conn, tid)
-        assert "`host_reach`" in body and "ssh <host>" in body and "host: <pool host>" in body
+        # Its own advice, not the not_portable form's (Prism 8c453c8fad73): the decision is the reach: line
+        # or the route, and the edits that change nothing are named as such.
+        assert hit["fix"] != kps.fix_for("not_portable:host_reach")
+        assert "`host_reach`" in body and "correct that line" in body and "rc 0 to EVERY target" in body
+        assert "Fix: add ONE body line" not in body and "pin `host: studio`" not in body
+        assert "Do not add `ssh <host>`" in body
         # ONE #logs line naming the card, the hold, and the fix itself (not "see the card").
         assert len(sent) == 1
         line = sent[0][-1]
-        assert tid in line and "`host_reach`" in line and "Fix: add ONE body line" in line
+        assert tid in line and "`host_reach`" in line and "correct that line" in line
         # Latched.
         with kb.write_txn(conn):
             kb._append_event(conn, tid, "allocation_wait", dict(A8AD_WAIT))
         assert kps.notify_starved_holds(conn, waits, start + 3 * kps.STARVED_WAIT_SECONDS) == []
         assert len(sent) == 1
+
+
+def test_pool_host_reach_advice_names_only_edits_that_move_the_card(tmp_path):
+    """A `reach:` card with no host-bound skill (t_a8ad5659's shape): the edits the old advice prescribed leave
+    placement unchanged, so the bare-code advice must warn against them, not prescribe them."""
+    fix = kps.fix_for("host_reach")
+    body = "reach: read-only ssh to msa2-1, msa2-3 and msa2-4 for the checks named below"
+    # msa2-2 reaches all three targets but is not a pool host: the portable route offers only=("msa2-2",),
+    # which PoolPlan.take() refuses with the bare `host_reach`.
+    row = {"msa2-1": 0, "msa2-3": 0, "msa2-4": 0, "ace-ai": 0}
+    pool = _pool(tmp_path / "fleet", rows={"msa2-2": row, "ace-ai": {**row, "msa2-1": 255}})
+    base = kwp.reach_allowed_hosts(body=body, skills=(), pool=pool)
+    assert base == ("msa2-2",) and not set(base) & set(pool.hosts)
+    assert _portable(pool, body, ()) == (True, None, "policy")
+    # `ssh <host>` prose: the targets are unchanged, so the card stays held.
+    assert kwp.reach_allowed_hosts(body=body + "\nssh ace-ai true", skills=(), pool=pool) == base
+    assert "Do not add `ssh <host>`" in fix
+    # A pin to a pool host that does not reach every target waits on host_reach.
+    assert _portable(pool, "host: ace-ai\n" + body, ()) == (False, "host_reach", None)
+    assert "a `host:` pin to a host that does not reach every" in fix
+    # A bare `host: studio` (no requires: reason the Studio serves) is dropped under the last-resort policy.
+    assert kwp.effective_pin("host: studio\n" + body, pool.hosts, None, frozenset()) == (None, None, True)
+    assert "or a bare `host: studio`" in fix
+    # What does move it: a reach: line without the unneeded target leaves a pool host that reaches the rest.
+    fixed = "reach: msa2-3 and msa2-4"
+    assert set(kwp.reach_allowed_hosts(body=fixed, skills=(), pool=pool)) == {"ace-ai", "msa2-2"}
+    assert _portable(pool, "host: ace-ai\n" + fixed, ()) == (True, None, "pin")
+    assert "correct that line" in fix
