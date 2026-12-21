@@ -166,12 +166,13 @@ def test_a_direct_fork_cannot_change_model():
 
 
 def test_recorder_reads_the_lane_cache_class():
-    cached = _parent("openai_wire_cached", reads=(0, 2048))
-    assert rh.direct_lane_cache_class(cached, "refuseless") == "cached"
-    unknown = _parent("openai_wire_cached", reads=(0,))
-    assert rh.direct_lane_cache_class(unknown, "refuseless") == "unknown"
-    none = _parent("openai_wire_cached", reads=(0, 0, 0))
-    assert rh.direct_lane_cache_class(none, "refuseless") == "none"
+    """A lane with no measured row (spark-glm53) is classed by the parent's own calls."""
+    cached = _parent("lan_vllm", reads=(0, 2048))
+    assert rh.direct_lane_cache_class(cached, "spark-glm53") == "cached"
+    unknown = _parent("lan_vllm", reads=(0,))
+    assert rh.direct_lane_cache_class(unknown, "spark-glm53") == "unknown"
+    none = _parent("lan_vllm", reads=(0, 0, 0))
+    assert rh.direct_lane_cache_class(none, "spark-glm53") == "none"
 
 
 @pytest.mark.parametrize("reads", [(0, 2048), (0,)])   # cache seen, or not known yet: both bounded
@@ -211,11 +212,11 @@ def test_parent_never_served_on_the_lane_is_cold():
 
 def test_slow_cold_calls_do_not_prove_no_cache():
     """A zero read long after the previous call is an expired cache, not a lane without one."""
-    parent = _parent("openai_wire_cached", reads=(0,))
+    parent = _parent("lan_vllm", reads=(0,))
     for _ in range(3):
-        parent.last_served_on = ("refuseless", parent.last_served_on[1] - 10 * 60)
-        _serve(parent, "refuseless", 0)
-    assert rh.direct_lane_cache_class(parent, "refuseless") == "unknown"
+        parent.last_served_on = ("spark-glm53", parent.last_served_on[1] - 10 * 60)
+        _serve(parent, "spark-glm53", 0)
+    assert rh.direct_lane_cache_class(parent, "spark-glm53") == "unknown"
 
 
 # ── the built child: parent's bytes AND the parent's cache scope ────────────
@@ -256,3 +257,54 @@ def test_cold_direct_fork_is_refused_and_builds_no_child():
         _build(parent)
     assert exc.value.reason == "warm"
     assert str(exc.value).endswith(" [lane=refuseless reason=warm]")
+
+
+# ── Prism round 1 on #1177 ──────────────────────────────────────────────────
+
+
+def test_measured_cached_lane_ignores_zero_read_followups():
+    """d706d33afd13: refuseless has a measured 15 min row; quick zero-read follow-ups must not turn it into "none"
+    (that admitted a fork an hour cold)."""
+    parent = _parent("openai_wire_cached", reads=(0, 0, 0), idle_s=3600)
+    assert rh.direct_lane_cache_class(parent, "refuseless") == "cached"
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == (False, "warm")
+
+
+@pytest.mark.parametrize("requested,bound,cls", [
+    ("custom:refuseless", 15 * 60, "cached"), ("custom:redpill", 30, "none"),
+])
+def test_custom_colon_spelling_keeps_the_measured_row(requested, bound, cls):
+    """04635a7795b4: runtime_provider keeps ``custom:<name>``; the lane is ``<name>`` and its measured row applies."""
+    agent = SimpleNamespace(provider="custom", requested_provider=requested, base_url="https://api.example.com/v1",
+                            api_mode="chat_completions", acp_command=None)
+    assert rh._lane_name(agent) == requested.split(":", 1)[1]
+    assert rh.direct_warm_bound_s(agent) == bound
+    assert rh.direct_lane_cache_class(agent, "custom") == cls
+
+
+def test_custom_colon_refuseless_parent_forks_after_a_minute_idle():
+    parent = _parent("openai_wire_cached", reads=())
+    parent.provider, parent.requested_provider = "custom", "custom:refuseless"
+    for cached in (0, 2048):
+        _serve(parent, "custom", cached)
+    parent.last_served_on = ("custom", parent.last_served_on[1] - 60.0)
+    assert rh.direct_api_lane(parent) == "refuseless"
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached", provider="custom",
+                                          requested_provider="custom:refuseless"), {}) == (True, "")
+
+
+def test_direct_fork_child_gets_no_credential_pool():
+    """71c843a7599e: the child keeps the key fork_eligible compared; no pool lease may swap in another account's."""
+    parent = _parent("openai_wire_cached")
+    pool = MagicMock(name="refuseless_pool")
+    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=pool):
+        child = _build(parent)
+        plain = _build(parent, mode=None)
+    try:
+        assert child._fork_credential_pinned is True
+        assert child._credential_pool is None and child.api_key == _KEY
+        assert plain._credential_pool is pool   # a non-fork child still shares the pool
+    finally:
+        child.close()
+        plain.close()
+        parent.close()

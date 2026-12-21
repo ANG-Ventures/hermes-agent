@@ -754,12 +754,15 @@ DIRECT_NO_CACHE_FOLLOWUPS = 2
 
 
 def _lane_name(agent) -> str:
-    """The provider name; a bare ``custom`` runtime is named by its ``requested_provider`` entry."""
+    """The provider name; a bare ``custom`` runtime is named by its ``requested_provider`` entry. The
+    ``custom:<name>`` spelling (runtime_provider keeps it for a named custom endpoint) names lane ``<name>``."""
     name = _provider_of(agent)
     if name == "custom":
         requested = getattr(agent, "requested_provider", None)
         if isinstance(requested, str) and requested.strip():
-            return requested.strip().lower()
+            name = requested.strip().lower()
+    if name.startswith("custom:"):
+        name = name[len("custom:"):].strip()
     return name
 
 
@@ -833,8 +836,8 @@ def direct_lane_cache_class(agent, provider) -> str:
     """``"cached"`` (a call read the cache), ``"none"`` (a lane measured with no affinity, or quick follow-ups that
     read nothing: no cache to miss), else ``"unknown"``."""
     lane = _lane_name(agent)
-    if lane in DIRECT_LANE_WARM_BOUND_S and DIRECT_LANE_WARM_BOUND_S[lane] is None:
-        return "none"
+    if lane in DIRECT_LANE_WARM_BOUND_S:   # a measured row outranks what the parent's own calls suggest
+        return "none" if DIRECT_LANE_WARM_BOUND_S[lane] is None else "cached"
     state = getattr(agent, "_direct_lane_cache", None)
     if not isinstance(state, dict) or state.get("lane") != provider:
         return "unknown"

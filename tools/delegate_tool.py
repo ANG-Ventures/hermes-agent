@@ -2272,7 +2272,7 @@ def _build_child_agent(
     child_pool = _resolve_child_credential_pool(
         rt["provider"], parent_agent, rt["base_url"], effective_requested_provider=rt.get("requested_provider"),
     )
-    if child_pool is not None:
+    if child_pool is not None and getattr(child, "_fork_credential_pinned", False) is not True:   # t_c503c92a: direct fork
         child._credential_pool = child_pool
 
     # I2 (fork #1595): the door goes on BEFORE the parent can see the child, so a parent

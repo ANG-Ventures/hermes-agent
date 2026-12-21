@@ -583,6 +583,10 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     direct = direct_api_lane(parent)
     if direct:   # t_c503c92a: "none" = measured no prompt cache, the fork line says "no cache on this lane"
         child._fork_lane_cache = direct_lane_cache_class(parent, provider)
+        # The key fork_eligible compared IS the lane: no credential pool may lease the child another key (the
+        # parent's prefix is cached under the parent's account). _build_child_agent reads this before its pool.
+        child._fork_credential_pinned = True
+        child._credential_pool = None
     if (provider in OPENAI_SEAT_PROVIDERS or direct) and child._fork_parent_session_id:
         # t_c503c92a: a direct lane's cache routing keys (prompt_cache_key, x-grok-conv-id, session id) are the
         # parent's too, so the child's request carries the parent's exact cache scope, not only its bytes.
