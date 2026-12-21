@@ -2996,15 +2996,20 @@ def growth_start_price(leases, hid: str, owner: str) -> float:
 
 def ci_growth_refusal(leases, hid: str, sample_at: Optional[float], now: float) -> Optional[str]:
     """Why a VM claim on CI growth host ``hid`` may not be judged (None = it may): the host's growth lease is
-    missing, its newest report older than GROWTH_MAX_AGE_S, or no kept report predates the sample."""
+    missing, its newest report older than GROWTH_MAX_AGE_S, no kept report predates the sample, or the report
+    growth_balance charges (the newest at or before the sample) is older than GROWTH_MAX_AGE_S."""
     reps = [r for le in leases if le.host == hid and le.growth for r in le.growth]
     if not reps:
         return f"closed:ci_growth missing (no live CI growth publication for {hid})"
     newest = max(r.a_hi for r in reps)
     if newest < now - GROWTH_MAX_AGE_S:
         return f"closed:ci_growth stale (newest report read {now - newest:.0f}s ago, max {GROWTH_MAX_AGE_S:g}s)"
-    if sample_at is None or not any(r.a_hi <= float(sample_at) for r in reps):
+    prior = [r.a_hi for r in reps if sample_at is not None and r.a_hi <= float(sample_at)]
+    if not prior:
         return f"closed:ci_growth no report predates the sample (sample at {sample_at}, oldest report {min(r.a_hi for r in reps):.0f})"
+    # t_91cedcc8: growth_balance charges the newest report at or before the sample, so THAT report must be fresh
+    if max(prior) < now - GROWTH_MAX_AGE_S:
+        return f"closed:ci_growth stale (report charged read {now - max(prior):.0f}s ago, max {GROWTH_MAX_AGE_S:g}s)"
     return None
 
 

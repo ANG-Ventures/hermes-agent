@@ -1,34 +1,34 @@
 {
   "_doc": "Byte copies of hermes-home files (card t_29403e19). Never edit the copies; re-vendor and update this pin. tests/hermes_cli/test_fleet_placement_vendored.py checks each sha256 and fails once vendored_at is older than max_age_days. Fork-side differences live in __init__.py (the state root), never in a copy.",
   "source_repo": "ANG-Ventures/hermes-home",
-  "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
+  "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
   "source_note": "Automated byte-equal five-file re-vendor from the named home main commit.",
   "vendored_at": "2026-12-21",
   "max_age_days": 21,
   "files": {
     "admission.py": {
       "source_path": "scripts/lib/admission.py",
-      "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
-      "sha256": "fc2fe5058c4ee8fa0be7beab2fb9c726134cd44bcf4f9af241a2d0a7c0e85219"
+      "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
+      "sha256": "a4b6c82524567b84cb13647a6e5912f74e2074890390c8e1ebc91d8bf5095fdd"
     },
     "admission_demand.py": {
       "source_path": "scripts/lib/admission_demand.py",
-      "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
+      "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
       "sha256": "0a7a131c231253e116a245c2ab6815631ca19005ec84378ca7bf5b00f9d017f7"
     },
     "alloc_client.py": {
       "source_path": "scripts/lib/alloc_client.py",
-      "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
+      "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
       "sha256": "5f7b1e598a70ff3f115c08d5f6fd02b36382c0c6b1d46fca81a1ddafd6e4ec6d"
     },
     "placement.py": {
       "source_path": "scripts/lib/placement.py",
-      "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
-      "sha256": "7d6b00f5fc4e0b5705dca927c81de04e4b87e9598fba850fe931e7f037bf7dd8"
+      "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
+      "sha256": "b53ea2cd0561e8cb1b8293cdb1346e82e7036a77c8e4a8c4c43aeee8cfd66aea"
     },
     "work_estimate.py": {
       "source_path": "scripts/lib/work_estimate.py",
-      "source_ref": "aaa6cc2150aa5abe1fe4246576ac2eff9ae6dd4d",
+      "source_ref": "feaff51371fa8198499c7f1758adbf7054ef0983",
       "sha256": "a5db6c41912b37339b03a4b94b7c87ca7e78a5b30fa59780b02ef8fe9e1f9978"
     }
   }
