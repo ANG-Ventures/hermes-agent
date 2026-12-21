@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import shutil
+import sqlite3
+import subprocess
 import sys
 from pathlib import Path
 
@@ -158,6 +161,67 @@ def test_a_held_conflict_reads_as_conflict_never_confirmed(tmp_path, monkeypatch
     assert _state(client, card) == {"status": lo.CONFLICT}
 
 
+def test_a_parent_conflict_reaches_the_write_reply_while_the_detail_reads_pending(tmp_path, monkeypatch):
+    """Prism 7ce6c0f480b0: child C of a conflicted gating parent P. The PATCH and comment replies say conflict
+    (``C: linear_parent_conflict``) while C's own detail state reads pending. The client keeps the reply apart from
+    the state (kanban_linear_receipt_probe.js); here the server side of that pair."""
+    fake = FakeLinear()
+    _inject(monkeypatch, fake)
+    parent, _iid = _conflicted_card(tmp_path, monkeypatch, fake)
+    with contextlib.closing(kb.connect()) as conn:
+        child = kb.create_task(conn, title="child card", body="", parents=[parent])
+        assert lo.conflict_hold(conn, child) == lo.REFUSE_PARENT_CONFLICT
+    client = _client()
+    n = len(fake.requests)
+    want = {"status": lo.CONFLICT, "reason": f"{child}: {lo.REFUSE_PARENT_CONFLICT}"}
+    r = client.patch(f"{API}/tasks/{child}", json={"title": "child card renamed"})
+    assert r.status_code == 200, r.text
+    assert r.json()["task"]["title"] == "child card renamed"
+    assert r.json()["linear"] == want
+    r = client.post(f"{API}/tasks/{child}/comments", json={"body": eg.synthetic_text(2, 4)})
+    assert r.json() == {"ok": True, "linear": want}
+    assert fake.requests[n:] == []
+    assert _state(client, child) == {"status": lo.PENDING}                 # the state alone would hide the conflict
+
+
+def test_an_unreadable_enrollment_before_the_write_is_never_a_silent_success(linear_board, monkeypatch):
+    """_linear_mark used to turn any read error into "not enrolled": the write then returned no receipt at all."""
+    from hermes_cli import kanban_db_capture as cap
+    client, fake, card, _real = linear_board
+    real = cap.enrollment
+    calls = []
+
+    def flaky(conn):
+        calls.append(1)
+        if len(calls) == 1:                                                  # the read before the write
+            raise sqlite3.OperationalError("synthetic: database is locked")
+        return real(conn)
+    monkeypatch.setattr(cap, "enrollment", flaky)
+    r = client.patch(f"{API}/tasks/{card}", json={"title": "alpha card renamed"})
+    assert r.status_code == 200, r.text
+    assert r.json()["task"]["title"] == "alpha card renamed"                # the SQLite save is unchanged
+    assert r.json()["linear"] == {"status": lo.PENDING, "reason": "board_unreadable: OperationalError"}
+
+
+def test_an_unreadable_enrollment_on_an_unenrolled_board_adds_nothing(tmp_path, monkeypatch):
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch, backend="hermes")) as conn:
+        card = kb.create_task(conn, title="alpha card", body="")
+    client = _client()
+    plugin = sys.modules["hermes_dashboard_plugin_kanban_provenance_test_linear"]
+    real = plugin._linear_settings
+    calls = []
+
+    def flaky(conn):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("synthetic: database is locked")
+        return real(conn)
+    monkeypatch.setattr(plugin, "_linear_settings", flaky)
+    r = client.patch(f"{API}/tasks/{card}", json={"title": "alpha card renamed"})
+    assert r.status_code == 200 and set(r.json()) == {"task"}, r.text
+    assert len(calls) == 2                                                  # decided again after the write
+
+
 def test_deferred_board_reports_deferred(tmp_path, monkeypatch):
     fake = FakeLinear()
     _inject(monkeypatch, fake)
@@ -195,11 +259,16 @@ def test_unenrolled_board_responses_are_unchanged(tmp_path, monkeypatch):
     assert _state(client, card) is None
 
 
-def test_bundle_renders_the_receipt_and_the_card_state():
-    """The client shows the receipt after a save and the card's Linear state in the drawer; it never says synced
-    unless the detail says confirmed."""
-    js = (Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "dist" / "index.js").read_text(
-        encoding="utf-8")
-    assert "function linearReceiptText(" in js
-    assert js.count("linearReceiptText(t, res)") >= 4     # move, create, drawer patch, drawer comment
-    assert "hermes-kanban-linear-state" in js
+def test_client_receipt_lifecycle_through_save_refresh_and_render():
+    """Prism 7ce6c0f480b0 / 22273f75d9fd: runs the bundle's own createTask, performMoveTask, loadBoard and the
+    drawer's load, doPatch and handleComment under node against a scripted fetch, and reads what the page renders
+    after each step: the receipt survives the board refresh, a parent conflict in the reply is shown next to the
+    card's pending (or older confirmed) state, the next save replaces it, and it is scoped by board and card."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+    bundle = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "dist" / "index.js"
+    probe = Path(__file__).parent / "fixtures" / "kanban_linear_receipt_probe.js"
+    result = subprocess.run([node, str(probe), str(bundle)], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert "PASS" in result.stdout

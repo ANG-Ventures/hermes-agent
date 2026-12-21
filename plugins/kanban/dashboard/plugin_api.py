@@ -292,14 +292,16 @@ def _linear_settings(conn: sqlite3.Connection) -> Optional[tuple[bool, str]]:
     return None if found is None else (found[1].get("send") == "deferred", "")
 
 
-def _linear_mark(conn: sqlite3.Connection) -> Optional[tuple[int, bool, str]]:
-    """Before a write: ``(capture revision, deferred, repair code)`` of an enrolled file, else None."""
+def _linear_mark(conn: sqlite3.Connection) -> Optional[tuple[Optional[int], bool, str]]:
+    """Before a write: ``(capture revision, deferred, repair code)`` of an enrolled file, else None. A read that
+    fails is not "not enrolled": it marks ``(None, False, "board_unreadable: <error>")`` so the receipt is decided
+    again after the write and never reads as a silent success."""
     from hermes_cli import kanban_db_capture as cap
     try:
         settings = _linear_settings(conn)
         enr = cap.enrollment(conn) if settings else None
-    except Exception:
-        return None   # the write's own error is the one shown; capture is never read past an unreadable file
+    except Exception as exc:
+        return None, False, f"board_unreadable: {type(exc).__name__}"
     return (enr.revision, *settings) if enr else None
 
 
@@ -311,6 +313,8 @@ def _linear_receipt(conn: sqlite3.Connection, mark: Optional[tuple[int, bool, st
     from hermes_cli import kanban_linear_out as lo
     since, deferred, repair = mark
     try:
+        if since is None:   # enrollment unreadable before the write: pending unless the file is now plainly not enrolled
+            return {"status": lo.PENDING, "reason": repair} if _linear_settings(conn) is not None else None
         enr = cap.enrollment(conn)
         if enr is None or enr.revision == since:
             return None
