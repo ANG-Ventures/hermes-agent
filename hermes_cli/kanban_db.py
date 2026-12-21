@@ -7297,6 +7297,10 @@ def create_task(
                 if assignee_err:
                     raise ValueError(assignee_err)
                 assignee = _canonical_assignee(assignee) if assignee else assignee
+                # Research / measure / review cards: no outside publish (t_20466ca9). Judged on the FINAL
+                # (post-remap) assignee and the final body (Prism a7ab844551c2).
+                from hermes_cli.kanban_publish_line import add_no_publish_line
+                body = add_no_publish_line(body, assignee)
                 if not flagship_override_reason and not no_worker:
                     # The assignee is a route choice too (t_9e7ba884): an
                     # unpinned card on a flagship-default profile needs the same
