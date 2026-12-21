@@ -1871,8 +1871,11 @@ class GatewayTurnMixin:
                 "silence marker suppressed on an unaddressed turn: platform=%s chat=%s",
                 _platform_name, source.chat_id or "unknown",
             )
-        if _model_placeholder and not silence_allowed(_silence_kind, _silence_reply_expected):
-            response = _unexpected_silence_reply()
+        if _model_placeholder:
+            if silence_allowed(_silence_kind, _silence_reply_expected):
+                _intentional_silence = True  # stays silent, like the queued path; not the empty-reply warning
+            else:
+                response = _unexpected_silence_reply()
 
         # "(empty)" = the model produced no visible content after exhausting all retries. One
         # text with the CLI explainer and the desktop (agent/turn_explainers.py) so the user

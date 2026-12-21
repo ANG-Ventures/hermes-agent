@@ -25,8 +25,9 @@ _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 
 # The WHOLE text of one of the loop's interrupt placeholders, template by template (the ``interrupt_text=``
 # sites, INTERRUPT_WAITING_FOR_MODEL_PREFIX, the bare close text). Prose that opens with the words, or
-# any other "Operation interrupted: ... (...)." sentence, does not match. Only the API-error template
-# carries free text (the provider's message, which can span lines).
+# any other "Operation interrupted: ... (...)." sentence, does not match. Every template is one line:
+# the API-error one carries ``<ErrorType>: <message>`` and ``_clean_error_message`` collapses the
+# message's whitespace, so text that runs onto a second line is a partial answer, never a placeholder.
 _COUNT = r"[^\s()/]+/[^\s()/]+"
 _EXACT_INTERRUPT_PLACEHOLDER_RE = re.compile(
     r"Operation interrupted(?:\."
@@ -34,9 +35,8 @@ _EXACT_INTERRUPT_PLACEHOLDER_RE = re.compile(
     rf"|: retrying empty response from model \(retry {_COUNT}\)\."
     rf"|: waiting for the provider to recover \(cycle {_COUNT}\)\."
     rf"|: retrying API call after error \(retry {_COUNT}\)\."
-    r"|: handling API error \(.+\)\."
-    rf"| during retry \([^\n]+, attempt {_COUNT}\)\.)",
-    re.DOTALL,
+    r"|: handling API error \(\w+: [^\n]*\)\."
+    rf"| during retry \([^\n]+, attempt {_COUNT}\)\.)"
 )
 
 

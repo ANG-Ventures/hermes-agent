@@ -7,6 +7,8 @@ visible reply (the real answer went to reasoning_content) and the gateway delive
 """
 import json
 
+import pytest
+
 from agent.message_sanitization import close_interrupted_tool_sequence, is_interrupt_close_row
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.transports.chat_completions import ChatCompletionsTransport
@@ -125,14 +127,25 @@ def test_exact_placeholder_matcher():
         "Operation interrupted during retry (empty response, attempt 1/3).",
         "Operation interrupted: waiting for the provider to recover (cycle 1/4).",
         "Operation interrupted: retrying empty response from model (retry 2/3).",
-        "Operation interrupted: handling API error (BadRequestError: line one\nline two).",
     ):
         assert is_exact_interrupt_placeholder(text), text
     for text in ("Operation interrupted is the error you saw; here is why.", "Done.", "", None,
                  "Operation interrupted.\n\nHere is the full answer anyway.",
                  "Operation interrupted: restart the app (your changes are saved).",
-                 "Operation interrupted during retry (see the log)."):
+                 "Operation interrupted during retry (see the log).",
+                 "Operation interrupted: handling API error (timeout).",
+                 "Operation interrupted: handling API error (BadRequestError: line one\nline two)."):
         assert not is_exact_interrupt_placeholder(text), text
+
+
+@pytest.mark.parametrize("text", [
+    "Operation interrupted: handling API error (TimeoutError).\n\nRetry the migration (see the runbook).",
+    "Operation interrupted: handling API error (timeout).\n\nUse the fallback (recommended).",
+])
+def test_close_row_keeps_multiline_partial_text_shaped_like_the_api_error_template(text):
+    msgs = _tool_tail()
+    assert close_interrupted_tool_sequence(msgs, text) is True
+    assert msgs[-1]["content"] == text and "display_kind" not in msgs[-1]
 
 
 def test_close_row_keeps_partial_text_that_opens_with_the_words():

@@ -68,6 +68,18 @@ async def test_finalize_path_never_delivers_a_model_authored_placeholder(caplog,
 
 
 @pytest.mark.asyncio
+async def test_finalize_path_stays_silent_on_a_silence_allowed_turn():
+    # A turn that may go silent (reply_expected False) gets silence, not the empty-reply warning.
+    source = SimpleNamespace(chat_id="c1", platform=SimpleNamespace(value="discord"))
+    response, silent, _messages = await _Runner()._hmwa_shape_agent_response(
+        dict(_result("Operation interrupted."), effective_reply_expected=False), source, history=[],
+        session_entry=SimpleNamespace(session_id="s"), session_key="sk-1", _quick_key=None, run_generation=0,
+        _run_start_session_id="s", _platform_name="discord", _msg_start_time=0.0,
+    )
+    assert silent is True and response == ""
+
+
+@pytest.mark.asyncio
 async def test_finalize_path_still_delivers_prose_that_opens_with_the_words():
     text = "Operation interrupted is the error you saw; here is why."
     assert await _shape(_result(text)) == text
