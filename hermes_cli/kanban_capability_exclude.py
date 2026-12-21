@@ -20,7 +20,6 @@ true); false = the behaviour before t_ab345afe.
 from __future__ import annotations
 
 import dataclasses
-import json
 from typing import Iterable, Mapping, Optional, Tuple
 
 from hermes_cli import kanban_placement_reasons as _pr
@@ -35,38 +34,28 @@ def enabled(kanban_cfg: Optional[Mapping]) -> bool:
     return bool(pl.get(KNOB, True)) if isinstance(pl, Mapping) else True
 
 
-def _json(raw) -> dict:
-    try:
-        v = json.loads(raw) if raw else {}
-    except (TypeError, ValueError):
-        return {}
-    return v if isinstance(v, dict) else {}
-
-
 def failed_host(conn, task_id: str) -> Optional[Tuple[str, int, str]]:
     """``(host, run_id, reason)`` when the card's latest run ended blocked kind=capability on a pool host
     (its ``worker_allocated`` event names the host); None otherwise (no run, a later run, another block
-    kind, a local run). Unreadable rows read as None: this only ever narrows a pick."""
+    kind, a local run). Read through the store verbs (``latest_run``, then ``list_events`` only for a
+    blocked run). Unreadable rows read as None: this only ever narrows a pick."""
+    from hermes_cli import kanban_db as kb
+
     try:
-        run = conn.execute("SELECT id, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1",
-                           (task_id,)).fetchone()
-        if run is None or run[1] != "blocked":
+        run = kb.latest_run(conn, task_id)
+        if run is None or run.outcome != "blocked":
             return None
-        run_id = int(run[0])
-        blk = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
-            "AND kind IN ('blocked', 'block_loop_detected') ORDER BY id DESC LIMIT 1",
-            (task_id, run_id)).fetchone()
-        payload = _json(blk[0]) if blk else {}
-        if payload.get("kind") != "capability":
-            return None
-        placed = conn.execute(
-            f"SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? "
-            f"AND kind IN ({_pr.kind_marks(_pr.WORKER_PLACED_EVENT)}) ORDER BY id DESC LIMIT 1",
-            (task_id, run_id, *_pr.kind_names(_pr.WORKER_PLACED_EVENT))).fetchone()
+        run_id = int(run.id)
+        events = [e for e in kb.list_events(conn, task_id) if e.run_id == run_id]
     except Exception:
         return None
-    host = _json(placed[0]).get("host") if placed else None
+    placed_kinds = set(_pr.kind_names(_pr.WORKER_PLACED_EVENT))
+    blk = next((e for e in reversed(events) if e.kind in ("blocked", "block_loop_detected")), None)
+    payload = blk.payload if blk is not None and isinstance(blk.payload, dict) else {}
+    if payload.get("kind") != "capability":
+        return None
+    placed = next((e for e in reversed(events) if e.kind in placed_kinds), None)
+    host = placed.payload.get("host") if placed is not None and isinstance(placed.payload, dict) else None
     if not isinstance(host, str) or not host:
         return None
     return host, run_id, str(payload.get("reason") or "")
