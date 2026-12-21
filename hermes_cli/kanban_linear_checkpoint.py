@@ -438,6 +438,15 @@ def invalidate(conn):
         _mark_pending(_path(db), obj)
 
 
+def forget(conn, kind, keys):
+    """t_d94d416c: drop the exact receipts of ``keys``, committed BEFORE a provider write that changes their record
+    (the attribution upgrade). Until a fresh scoped read-back confirms the new record no publication can certify the
+    old one: ``publish`` refuses a record with no receipt, a bootstrap compares it with the provider. Caller holds
+    the board sync lock and a write transaction."""
+    if _present(conn):
+        conn.executemany(f"DELETE FROM {PROOF} WHERE kind=? AND key=?", [(kind, key) for key in keys])
+
+
 def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
 

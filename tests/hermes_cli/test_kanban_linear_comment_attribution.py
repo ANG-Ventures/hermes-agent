@@ -219,75 +219,219 @@ def test_off_and_other_destination_send_unattributed_and_refuse_upgrade(tmp_path
 
 # --- explicit upgrade of existing comments ------------------------------------------------------------------------
 
-def _enable(fake):
-    cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text() + ATTR)
+def _witness():
+    return cp.read(cp._path(kb.kanban_db_path().resolve()))["state"]
 
 
-def test_upgrade_is_explicit_idempotent_and_scoped(tmp_path, monkeypatch):
+def _receipts():
+    with contextlib.closing(kb.connect()) as conn:
+        return {k for (k,) in conn.execute(f"SELECT key FROM {cp.PROOF} WHERE kind='comment'")}
+
+
+def test_upgrade_is_explicit_idempotent_grouped_and_covers_both_legacy_cases(tmp_path, monkeypatch):
     fake, card, other, (a, b, c) = _board(tmp_path, monkeypatch, attribution=False)
     with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
         conn.execute("DELETE FROM task_comments WHERE id=?", (b,))   # retained before the upgrade
     assert cli("linear-sync")["exit"] == 0
-    # a legacy normalized-hash entry stays legacy and unknown
-    index = _index(fake, other)
-    index[str(c)] = {"id": index[str(c)]["id"], "h": lt.comment_hash("synthetic comment two")}
-    _enable(fake)
+    # legacy {id, h}: one whose h agrees with the bytes, one whose historical h differs (same exact bytes)
+    index, other_index = _index(fake, card), _index(fake, other)
+    index[str(a)] = {"id": index[str(a)]["id"], "h": lt.comment_hash(BODY)}
+    other_index[str(c)] = {"id": other_index[str(c)]["id"], "h": "Z" * 43}
+    _config(ATTR)
     issues, comments = deepcopy({i: (x["title"], x["description"]) for i, x in fake.issues.items()}), set(fake.comments)
     plain = cli("linear-sync")   # an ordinary sync never upgrades
-    assert plain["exit"] == 0 and _index(fake, card)[str(a)] == lt.comment_entry(_index(fake, card)[str(a)]["id"], BODY)
+    assert plain["exit"] == 0 and "a" not in _index(fake, card)[str(b)]
+    fake.comment_page = 1   # the per-issue comment listing is paged
     n = len(fake.http)
     up = cli("linear-sync", "--attribution-upgrade")
-    assert up["exit"] == 3, up   # the legacy entry is refused, the others upgraded
-    assert "upgraded=2 already=0 refused=1" in up["stdout"] and "attribution_legacy_untouched" in up["stdout"], up
+    assert up["exit"] == 0 and "upgraded=3 already=0 refused=0 uncertain=0" in up["stdout"], up
     assert "checkpoint: confirmed" in up["stdout"]
     ops = fake.http[n:]
     assert "CommentCreate" not in ops and "IssueCreate" not in ops and "IssueUpdate" not in ops
-    assert ops.count("AttachmentCreate") == 2   # one record write per upgraded comment, nothing else
+    assert ops.count("AttachmentCreate") == 2   # ONE record write per card, not per comment
+    # measured request cost: a card costs 1 issue read + its comment pages, the write, then the same reads again
+    per_card = {card: 2, other: 1}   # comments per card at comment_page=1
+    assert len(ops) == sum(1 + pages + 1 + 1 + pages for pages in per_card.values()), ops
     assert {i: (x["title"], x["description"]) for i, x in fake.issues.items()} == issues
     assert set(fake.comments) == comments
-    assert _index(fake, other)[str(c)] == index[str(c)]   # untouched
-    entry = _index(fake, card)[str(b)]
-    assert (entry["a"], entry["t"]) == ("bravo/operator", T2)
+    assert (_index(fake, card)[str(a)]["a"], _index(fake, card)[str(b)]["t"]) == ("alpha-bot", T2)
+    assert _index(fake, other)[str(c)]["a"] == "charlie" and "h" not in _index(fake, other)[str(c)]
     n = len(fake.http)
     again = cli("linear-sync", "--attribution-upgrade")
-    assert "upgraded=0 already=2 refused=1" in again["stdout"], again
+    assert again["exit"] == 0 and "upgraded=0 already=3" in again["stdout"], again
     assert "AttachmentCreate" not in fake.http[n:]
     _cold(tmp_path, monkeypatch)
     step = cli("linear-sync", "--rebuild")
     assert step["exit"] == 0 and "completeness=matched-to-checkpoint" in step["stdout"], step
     assert _who(_show(card)) == [(a, "alpha-bot", T1, "matched-to-checkpoint"),
                                  (b, "bravo/operator", T2, "matched-to-checkpoint")]
-    assert _who(_show(other)) == [(c, None, None, None)]   # legacy: unknown, as before
+    assert _who(_show(other)) == [(c, "charlie", T3, "matched-to-checkpoint")]
 
 
-def test_upgrade_lost_reply_retries_without_duplicates(tmp_path, monkeypatch):
+@pytest.mark.parametrize("case", ["changed_body", "unknown_shape", "other_id", "float_time", "bool_time",
+                                  "other_author"])
+def test_upgrade_refuses_changed_body_and_unknown_shapes_untouched(tmp_path, monkeypatch, case):
     fake, card, _, (a, b, _) = _board(tmp_path, monkeypatch, attribution=False)
-    _enable(fake)
-    fake.lose.add("AttachmentCreate")
+    _config(ATTR)
+    index = _index(fake, card)
+    cid = index[str(a)]["id"]
+    if case == "changed_body":   # legacy locator, but the provider bytes are not the local bytes
+        index[str(a)] = {"id": cid, "h": lt.comment_hash(BODY)}
+        fake.comments[cid]["body"] = BODY + " (edited)"
+        want = "comment_body_mismatch"
+    elif case == "unknown_shape":
+        index[str(a)] = {"id": cid, "h": lt.comment_hash(BODY), "x": 1}
+        want = "comment_index_mismatch"
+    elif case == "other_id":
+        index[str(a)] = {"id": index[str(b)]["id"], "h": lt.comment_hash(BODY)}
+        want = "comment_index_mismatch"
+    elif case in ("float_time", "bool_time"):   # equal-valued, wrong type: never "already", never overwritten
+        index[str(a)] = {**index[str(a)], "a": "alpha-bot", "t": float(T1) if case == "float_time" else True}
+        want = "comment_index_mismatch"
+    else:
+        index[str(a)] = {**index[str(a)], "a": "mallory", "t": T1}
+        want = "comment_index_mismatch"
+    held = deepcopy(index[str(a)])
+    up = cli("linear-sync", "--attribution-upgrade")
+    assert up["exit"] == 3 and f"comment {a}: refused: {want}" in up["stdout"], up
+    assert _index(fake, card)[str(a)] == held   # untouched
+    assert _index(fake, card)[str(b)]["a"] == "bravo/operator"   # the card's other comment still upgraded
+    # nothing was written for it, so its old receipt stands; a cold rebuild never certifies the changed entry
+    _cold(tmp_path, monkeypatch)
+    cold = cli("linear-sync", "--rebuild")
+    assert cold["exit"] == 3 and "matched-to-checkpoint" not in cold["stdout"], cold
+
+
+def test_strict_parser_rejects_equal_valued_float_and_bool():
+    cid = "00000000-0000-4000-8000-000000000001"
+    good = lt.comment_entry(cid, BODY, ("alpha-bot", T1))
+    assert lt.entry_is(good, cid, BODY, ("alpha-bot", T1))
+    for t in (float(T1), True):
+        bad = {**good, "t": t}
+        assert bad == good or t is True   # plain == is fooled by the float
+        assert not lt.entry_is(bad, cid, BODY, ("alpha-bot", T1))
+    assert not lt.entry_is({**lt.comment_entry(cid, BODY), "a": "alpha-bot"}, cid, BODY, None)
+    assert not lt.entry_is({"id": cid, "h": lt.comment_hash(BODY), "a": "x", "t": T1}, cid, BODY, ("x", T1))
+    assert lt.entry_attribution(lt.comment_entry(cid, BODY)) is None
+
+
+def test_equal_valued_float_in_provider_entry_never_certifies_recovery(tmp_path, monkeypatch):
+    fake, card, _, (a, _, _) = _board(tmp_path, monkeypatch)
+    _index(fake, card)[str(a)]["t"] = float(T1)
+    _cold(tmp_path, monkeypatch)
+    step = cli("linear-sync", "--rebuild")
+    assert step["exit"] == 3 and "unsafe or malformed comment attribution" in step["stderr"], step
+
+
+def test_upgrade_lost_reply_keeps_plain_sync_pending_then_reverifies(tmp_path, monkeypatch):
+    fake, card, _, (a, b, _) = _board(tmp_path, monkeypatch, attribution=False)
+    _config(ATTR)
+    assert {str(a), str(b)} <= _receipts()
+    issue = next(i for i, x in fake.issues.items() for at in x["attachments"].values()
+                 if at["metadata"]["task_id"] == card)
+    real, armed = fake._AttachmentCreate, []
+
+    def lose_once(variables):   # the provider applies THIS card's write; its reply is lost (card order is random)
+        result = real(variables)
+        if variables["input"]["issueId"] == issue and not armed:
+            armed.append(1)
+            fake.lose.add("AttachmentCreate")
+        return result
+    fake._AttachmentCreate = lose_once
     first = cli("linear-sync", "--attribution-upgrade")
-    assert first["exit"] == 3 and "uncertain" in first["stdout"], first
-    witness = cp.read(cp._path(kb.kanban_db_path().resolve()))
-    assert witness["state"] == "pending"   # never certified while the provider write is unknown
-    n = len(fake.comments)
+    assert first["exit"] == 3 and "uncertain" in first["stdout"] and "checkpoint: pending" in first["stdout"], first
+    assert _index(fake, card)[str(a)]["a"] == "alpha-bot"   # it did land
+    assert not {str(a), str(b)} & _receipts()   # the old receipts went BEFORE the write
+    # a plain sync cannot publish the stale clean witness
+    plain = cli("linear-sync")
+    assert "checkpoint: confirmed" not in plain["stdout"] and _witness() == "pending", plain
+    n, writes = len(fake.comments), len(fake.http)
     second = cli("linear-sync", "--attribution-upgrade")
-    assert second["exit"] == 0 and "refused=0 uncertain=0" in second["stdout"], second
-    assert len(fake.comments) == n and len(_index(fake, card)) == 2
-    assert cp.read(cp._path(kb.kanban_db_path().resolve()))["state"] == "clean"
+    # the other card's write was answered on the first run; this card's lost one is read back, not rewritten
+    assert second["exit"] == 0 and "upgraded=0 already=3 refused=0 uncertain=0" in second["stdout"], second
+    assert "checkpoint: confirmed" in second["stdout"] and _witness() == "clean"
+    assert len(fake.comments) == n and "AttachmentCreate" not in fake.http[writes:] and "CommentCreate" not in \
+        fake.http[writes:]
     _cold(tmp_path, monkeypatch)
     assert cli("linear-sync", "--rebuild")["exit"] == 0
     assert [p for *_, p in _who(_show(card))] == ["matched-to-checkpoint"] * 2
 
 
-def test_upgrade_refuses_changed_index_and_pending_local_work(tmp_path, monkeypatch):
+def test_upgrade_refuses_pending_local_work(tmp_path, monkeypatch):
     fake, card, _, (a, b, _) = _board(tmp_path, monkeypatch, attribution=False)
-    _enable(fake)
-    _index(fake, card)[str(a)]["1"] = lt.comment_entry("x", "other")["1"]   # no blind overwrite
+    _config(ATTR)
     with contextlib.closing(kb.connect()) as conn:
         _comment(conn, card, "delta", T3)   # pending local change
     held = cli("linear-sync", "--attribution-upgrade")
     assert held["exit"] == 3 and "run an ordinary linear-sync first" in held["stdout"], held
-    cli("linear-sync")
-    up = cli("linear-sync", "--attribution-upgrade")
-    assert up["exit"] == 3 and f"comment {a}: refused: comment_index_mismatch" in up["stdout"], up
     assert "a" not in _index(fake, card)[str(a)]
+
+
+# --- a secret author label: the existing durable refusal (E1) ------------------------------------------------------
+
+KNOWN = "TestOnlyOpaqueValue"   # made up: a credential only process A registered; it fits the label shape
+
+
+def _process(monkeypatch, *, knows):
+    import agent.redact as redact
+    monkeypatch.setattr(lt, "_MEMO", {})
+    monkeypatch.setattr(redact, "_CREDENTIAL_REDACTION_VALUES", {})
+    if knows:
+        redact.register_credential_redaction_value("mcp:demo.token", KNOWN)
+    assert (redact.redact_for_egress(KNOWN) != KNOWN) is knows
+
+
+def _secret_rows():
+    with contextlib.closing(kb.connect()) as conn:
+        return [tuple(r) for r in conn.execute("SELECT kind, field FROM kanban_linear_out_secret")]
+
+
+def _no_label(*steps):
+    return all(KNOWN not in s["stdout"] and KNOWN not in s["stderr"] for s in steps)
+
+
+def test_secret_author_refusal_persists_across_processes_on_ordinary_sync(tmp_path, monkeypatch):
+    fake, card, _, _ = _board(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn:
+        key = _comment(conn, card, KNOWN, T3)
+    want = f"comment {key}: egress:{lt.SECRET_PATTERN}:author"
+    _process(monkeypatch, knows=True)
+    a = cli("linear-sync")
+    assert a["exit"] == 3 and want in a["stdout"], a
+    assert _secret_rows() == [("comment", "author")]
+    _process(monkeypatch, knows=False)   # B: its redactor passes the label
+    b = cli("linear-sync")
+    assert b["exit"] == 3 and want in b["stdout"], b   # unchanged label and body: still held
+    assert KNOWN not in fake.sent_text() and str(key) not in _index(fake, card) and _no_label(a, b)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):   # a changed label is judged afresh
+        conn.execute("UPDATE task_comments SET author='renamed-bot' WHERE id=?", (key,))
+    c = cli("linear-sync")
+    assert c["exit"] == 0 and _index(fake, card)[str(key)]["a"] == "renamed-bot", c
+    assert _secret_rows() == []
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_secret_author_refusal_persists_across_processes_on_upgrade(tmp_path, monkeypatch, retained):
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        _config("        recovery_checkpoint: true\n")
+        card = kb.create_task(conn, title="alpha card", body="synthetic note")
+        key = _comment(conn, card, KNOWN, T1)
+        safe = _comment(conn, card, "alpha-bot", T2)
+    assert cli("linear-sync")["exit"] == 0   # attribution off: the label never left
+    if retained:
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("DELETE FROM task_comments WHERE id=?", (key,))
+        assert cli("linear-sync")["exit"] == 0
+    _config(ATTR)
+    want = f"comment {key}: refused: egress:{lt.SECRET_PATTERN}:author"
+    _process(monkeypatch, knows=True)
+    a = cli("linear-sync", "--attribution-upgrade")
+    assert a["exit"] == 3 and want in a["stdout"], a
+    assert _secret_rows() == [("comment", "author")]
+    _process(monkeypatch, knows=False)
+    b = cli("linear-sync", "--attribution-upgrade")
+    assert b["exit"] == 3 and want in b["stdout"] and "already=1" in b["stdout"], b
+    assert "a" not in _index(fake, card)[str(key)] and _index(fake, card)[str(safe)]["a"] == "alpha-bot"
+    assert KNOWN not in fake.sent_text() and _no_label(a, b)

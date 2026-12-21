@@ -5831,52 +5831,59 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
 
 
 def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkpoint_on: bool) -> int:
-    """t_d94d416c: ``linear-sync --attribution-upgrade``. Never polls or flushes. Every confirmed, included comment
-    with an unattributed exact index entry gets its stored author label and created_at added (see
-    ``LinearTransport.upgrade_attribution``); an already attributed one is left as it is. With a recovery checkpoint the
-    witness goes pending BEFORE the first provider write (a crash leaves recovery refusing, never certifying), each
-    read-back-confirmed entry replaces its receipt, and the witness is republished once every receipt agrees.
-    rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run: idempotent)."""
+    """t_d94d416c: ``linear-sync --attribution-upgrade``. Never polls or flushes. Per included card, ONE record write
+    adds each confirmed comment's stored author label and created_at to its index entry (exact-v1 or the known legacy
+    ``{id, h}`` shape, qualified on exact local vs fresh remote bytes and confirmed identity, never on ``h``); an
+    already attributed one is left as it is (see ``LinearTransport.upgrade_attribution``). With a recovery checkpoint
+    the witness goes pending first, and the receipts of the comments about to change are dropped in a committed
+    transaction BEFORE their write, so no later sync can publish the old record (a lost reply stays pending until a
+    re-run reads it back). Each read-back-confirmed record gets a new receipt; the witness is republished once every
+    receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
+    idempotent). Prints codes and counts, never a label."""
     import sqlite3
     from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
     from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
 
-    counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0, "pending": 0}
+    counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
+    confirmed = {}
+
+    def forget(keys):
+        with kb.write_txn(conn):
+            checkpoint.forget(conn, "comment", keys)
+
     with lo.board_sync_lock(conn):
         if klr.unconfirmed(conn) or conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone():
             print("attribution: refused: local changes or conflicts remain; run an ordinary linear-sync first")
             return 3
-        confirmed = dict(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
-        keys = sorted((key for (key,) in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='comment'")),
-                      key=int)
+        confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
         if checkpoint_on:
             try:
                 checkpoint.invalidate(conn)
             except (checkpoint.CheckpointError, OSError) as exc:
                 print(f"attribution: refused: checkpoint: {exc}")
                 return 3
-        for key in keys:
-            if key not in confirmed:
-                counts["pending"] += 1
-                continue
+        for card, keys in tr.attribution_cards():
             try:
-                outcome, record = tr.upgrade_attribution(key)
+                done, refused = tr.upgrade_attribution(card, keys, forget)
             except klt.TransportRefused as exc:
-                if exc.code.startswith("card_excluded:"):
-                    continue   # an excluded card's comments are not attributed or read
-                counts["refused"] += 1
-                print(f"attribution: comment {key}: refused: {exc.code}")
+                counts["refused"] += len(keys)
+                print(f"attribution: card {card}: refused: {exc.code}")
                 continue
             except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
-                counts["uncertain"] += 1
-                print(f"attribution: comment {key}: uncertain: {type(exc).__name__}: {exc}")
+                counts["uncertain"] += len(keys)
+                print(f"attribution: card {card}: uncertain: {type(exc).__name__}")
                 continue
-            counts[outcome] += 1
-            if checkpoint_on:
-                with kb.write_txn(conn):
-                    checkpoint.confirm(conn, "comment", key, confirmed[key], record)
+            for key, code in sorted(refused.items(), key=lambda kv: int(kv[0])):
+                counts["refused"] += 1
+                print(f"attribution: comment {key}: refused: {code}")
+            for key, (outcome, record) in sorted(done.items(), key=lambda kv: int(kv[0])):
+                counts[outcome] += 1
+                if checkpoint_on:
+                    with kb.write_txn(conn):
+                        checkpoint.confirm(conn, "comment", key, confirmed[key], record)
     if checkpoint_on and counts["uncertain"]:
-        # A write whose outcome is unknown may have landed: the witness stays pending until a re-run reads it back.
+        # A write whose outcome is unknown may have landed: its receipt is gone, so the witness stays pending until
+        # a re-run reads it back.
         print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
     elif checkpoint_on:
         try:
@@ -5948,7 +5955,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
                   f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
         return 0, tr
-    if getattr(args, "attribution_upgrade", False) and not dry_run:
+    if getattr(args, "attribution_upgrade", False):
         return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr
     creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,

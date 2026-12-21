@@ -189,16 +189,17 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             comment = live[cid]
             _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
             body = comment["body"]
-            attr = None
-            if lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry:
-                # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values that pass egress again.
-                _checked(lt.COMMENT_EXACT_V1 in entry, f"issue {iid}: attribution on a legacy comment entry")
-                try:
-                    attr = lt.attribution(entry.get(lt.ATTRIBUTION_AUTHOR), entry.get(lt.ATTRIBUTION_TIME))
-                except lt.TransportRefused as exc:
-                    raise RecoveryRefused(f"issue {iid}: unsafe or malformed comment attribution") from exc
+            # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values that pass egress again
+            # (lt.entry_attribution: the same strict parser the read-back and the upgrade use).
+            _checked(lt.COMMENT_EXACT_V1 in entry
+                     or not (lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry),
+                     f"issue {iid}: attribution on a legacy comment entry")
+            try:
+                attr = lt.entry_attribution(entry)
+            except lt.TransportRefused as exc:
+                raise RecoveryRefused(f"issue {iid}: unsafe or malformed comment attribution") from exc
             if lt.COMMENT_EXACT_V1 in entry:
-                _checked(entry == lt.comment_entry(cid, body, attr),
+                _checked(lt.entry_is(entry, cid, body, attr),
                          f"issue {iid}: exact comment body or index differs")
             else:
                 # With a witness, the independent comparison covers IDs and every body byte.

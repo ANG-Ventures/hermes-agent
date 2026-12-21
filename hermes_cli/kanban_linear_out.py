@@ -815,7 +815,10 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
             return _secret_remembered(conn, rev, texts) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
-        texts = {"comment": (rev.payload.get("state") or {}).get("body")}
+        # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern
+        # refusal of it is remembered and held by its hash like the body's, whatever the board's opt-in says now.
+        st = rev.payload.get("state") or {}
+        texts = {"comment": st.get("body"), "author": st.get("author")}
     return _secret_remembered(conn, rev, texts or {}) or _secret_remember(conn, rev, texts or {}, decide(rev) or "")
 
 
