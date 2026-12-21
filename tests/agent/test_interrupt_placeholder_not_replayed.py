@@ -124,8 +124,36 @@ def test_exact_placeholder_matcher():
         "Operation interrupted: handling API error (APIConnectionError: connection refused).",
         "Operation interrupted during retry (empty response, attempt 1/3).",
         "Operation interrupted: waiting for the provider to recover (cycle 1/4).",
+        "Operation interrupted: retrying empty response from model (retry 2/3).",
+        "Operation interrupted: handling API error (BadRequestError: line one\nline two).",
     ):
         assert is_exact_interrupt_placeholder(text), text
     for text in ("Operation interrupted is the error you saw; here is why.", "Done.", "", None,
-                 "Operation interrupted.\n\nHere is the full answer anyway."):
+                 "Operation interrupted.\n\nHere is the full answer anyway.",
+                 "Operation interrupted: restart the app (your changes are saved).",
+                 "Operation interrupted during retry (see the log)."):
         assert not is_exact_interrupt_placeholder(text), text
+
+
+def test_close_row_keeps_partial_text_that_opens_with_the_words():
+    text = "Operation interrupted is the error you saw; here is why."
+    msgs = _tool_tail()
+    assert close_interrupted_tool_sequence(msgs, text) is True
+    assert msgs[-1]["content"] == text and "display_kind" not in msgs[-1]
+
+
+def test_responses_replay_does_not_send_the_placeholder_from_native_message_items():
+    from agent.codex_responses_adapter import _chat_messages_to_responses_input
+
+    keep = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "kept"}]}
+    history = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "Operation interrupted.", "codex_message_items": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Operation interrupted."}]}, keep]},
+        {"role": "user", "content": "q2"},
+    ]
+    wire = json.dumps(_chat_messages_to_responses_input(canonicalize_replay_history(history)))
+    assert "Operation interrupted" not in wire
+    assert "[response interrupted]" in wire and "kept" in wire
+    assert history[1]["codex_message_items"][0]["content"][0]["text"] == "Operation interrupted."
