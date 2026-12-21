@@ -831,6 +831,13 @@ def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> 
         return ""
     rows = conn.execute("SELECT field, hash FROM kanban_linear_out_secret WHERE kind = ? AND key = ?",
                         (rev.kind, rev.key)).fetchall()
+    # Author labels recur across comments. Keep the refusal by value even after
+    # the original comment is renamed; a different label is evaluated afresh.
+    if rev.kind == "comment" and texts.get("author") and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_secret WHERE kind='comment' AND field='author' AND hash=?",
+            (text_hash(texts["author"]),)).fetchone():
+        return f"comment {rev.key}: {SECRET_PATTERN_EGRESS}author"
+    rows = [(f, h) for f, h in rows if f != "author"]  # old per-comment rows also stay blocked by value
     stale = [f for f, h in rows if f not in texts or text_hash(texts[f]) != h]
     if stale:
         with _txn(conn):
@@ -846,8 +853,9 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
     if field in texts:
         with _txn(conn):
             conn.execute(SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
+            digest = text_hash(texts[field])
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
-                         (rev.kind, rev.key, field, text_hash(texts[field])))
+                         (rev.kind, digest if field == "author" else rev.key, field, digest))
     return refused
 
 

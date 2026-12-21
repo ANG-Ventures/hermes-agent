@@ -390,6 +390,23 @@ def _no_label(*steps):
     return all(KNOWN not in s["stdout"] and KNOWN not in s["stderr"] for s in steps)
 
 
+def test_author_refusal_follows_label_not_original_comment(tmp_path, monkeypatch):
+    fake, card, _, _ = _board(tmp_path, monkeypatch)
+    with contextlib.closing(kb.connect()) as conn:
+        first = _comment(conn, card, KNOWN, T1)
+    _process(monkeypatch, knows=True)
+    assert cli("linear-sync")["exit"] == 3
+    _process(monkeypatch, knows=False)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET author='renamed-bot' WHERE id=?", (first,))
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        second = _comment(conn, card, KNOWN, T2)
+    result = cli("linear-sync")
+    assert result["exit"] == 3 and f"comment {second}: egress:{lt.SECRET_PATTERN}:author" in result["stdout"]
+    assert KNOWN not in fake.sent_text() and _no_label(result)
+
+
 def test_secret_author_refusal_persists_across_processes_on_ordinary_sync(tmp_path, monkeypatch):
     fake, card, _, _ = _board(tmp_path, monkeypatch)
     with contextlib.closing(kb.connect()) as conn:
@@ -407,7 +424,7 @@ def test_secret_author_refusal_persists_across_processes_on_ordinary_sync(tmp_pa
         conn.execute("UPDATE task_comments SET author='renamed-bot' WHERE id=?", (key,))
     c = cli("linear-sync")
     assert c["exit"] == 0 and _index(fake, card)[str(key)]["a"] == "renamed-bot", c
-    assert _secret_rows() == []
+    assert _secret_rows() == [("comment", "author")]
 
 
 @pytest.mark.parametrize("retained", [False, True])
@@ -505,4 +522,4 @@ def test_secret_author_refusal_survives_unenrol_and_reenrol(tmp_path, monkeypatc
     assert cli("linear-sync")["exit"] == 0   # an ordinary sync never upgrades an existing entry
     d = cli("linear-sync", "--attribution-upgrade")
     assert d["exit"] == 0 and _index(fake, card)[str(key)]["a"] == "renamed-bot", d
-    assert _index(fake, card)[str(safe)]["a"] == "alpha-bot" and _secret_rows() == []
+    assert _index(fake, card)[str(safe)]["a"] == "alpha-bot" and _secret_rows() == [("comment", "author")]
