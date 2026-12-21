@@ -64,11 +64,9 @@ def _root() -> Path:
 def _budget() -> int:
     """The host's cap, from the ROOT config.yaml only (never a profile's)."""
     try:
-        import yaml
-        cfg = yaml.safe_load((_root() / "config.yaml").read_text(encoding="utf-8-sig")) or {}
+        from hermes_cli.config import read_host_root_config
+        cfg = read_host_root_config()
         return max(0, int((cfg.get("web") or {}).get("search_daily_budget", DEFAULT_DAILY_BUDGET)))
-    except FileNotFoundError:
-        return DEFAULT_DAILY_BUDGET
     except Exception:  # noqa: BLE001 — config problems must never break tools
         return DEFAULT_DAILY_BUDGET
 

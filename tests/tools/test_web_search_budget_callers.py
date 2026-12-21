@@ -93,6 +93,19 @@ def test_the_cap_is_read_from_the_root_config_only(tmp_path, monkeypatch):
     assert b._budget() == b.DEFAULT_DAILY_BUDGET
 
 
+def test_a_profile_config_value_does_not_change_the_enforced_cap(tmp_path, monkeypatch):
+    (tmp_path / "profiles" / "athena").mkdir(parents=True)
+    (tmp_path / "config.yaml").write_text("web:\n  search_daily_budget: 2\n")
+    (tmp_path / "profiles" / "athena" / "config.yaml").write_text("web:\n  search_daily_budget: 100\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "athena"))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    for tree in ("a", "b"):
+        assert b.budget_exceeded("exa", who(tree)) is None
+        b.record_call("exa", who(tree))
+    msg = b.budget_exceeded("exa", who("c"))
+    assert msg and "2/2" in msg
+
+
 def test_an_unavailable_host_lock_fails_closed_to_the_profile_ledger(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "_budget", lambda: 10)
     (tmp_path / "profiles" / "athena").mkdir(parents=True)
