@@ -6926,6 +6926,8 @@ def create_task(
     pin_notices = []
     body = prepare_body(body, pin_notices)
     assignee = _canonical_assignee(assignee)
+    from hermes_cli.kanban_publish_line import add_no_publish_line
+    body = add_no_publish_line(body, assignee)   # research / measure / review cards: no outside publish (t_20466ca9)
     if not title or not title.strip():
         raise ValueError("title is required")
     if initial_status not in VALID_INITIAL_STATUSES:
