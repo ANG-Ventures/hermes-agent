@@ -7739,6 +7739,8 @@ def _dispatch_once_locked(
     row_rules: dict = {}  # task id -> portable() rule, for the placement record
     _worktree_ports: dict = {}  # worktree card -> (repo, mirror, hosts) (t_6d9e7d90)
     _carry_rows: dict = {}  # local_files card -> True: local while the gate admits, else carried (t_e604c0f9)
+    from hermes_cli import kanban_capability_exclude as _kce
+    _cap_excl_on: Optional[bool] = None  # kanban.placement.capability_block_excludes_host, read once (t_ab345afe)
     _bg_carries: dict = {}  # card -> finished background carry Job, collected at its claim (t_f3a411c2)
     _studio_why: dict = {}  # card -> the capability that justified its local route (t_9965b8d5)
     _prose_adv: dict = {}   # card -> prose-only Studio signals recorded, not enforced (t_c82eded0)
@@ -8916,9 +8918,19 @@ def _dispatch_once_locked(
             # matrix proves (t_1e9ea7e9); None = any pool host.
             _only = None
             _job = None
+            _excluded = None
             if route == "portable":
                 _only, _job = _portable_only(conn, row, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
+                if _cap_excl_on is None:
+                    _cap_excl_on = _kce.enabled(_root_kanban_cfg())
+                if _cap_excl_on and not _forced_remote:
+                    # t_ab345afe: the host this card's last run blocked kind=capability on is not a candidate,
+                    # by policy or by continuity; a refused take then waits named, never back to that host.
+                    # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
+                    if not dry_run:
+                        _kce.note_named_host(conn, row["id"], list(spillover.hosts))
+                    _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set.
             _prefer = None
             if isinstance(_only, _ProsePreferred):
@@ -8967,6 +8979,10 @@ def _dispatch_once_locked(
                 if _forced_remote:
                     result.placement_waits[row["id"]] = (
                         f"{ADMIT_INELIGIBLE}: {force_host} is not eligible for this card ({_refusal})")
+                    continue
+                if _excluded is not None:
+                    # t_ab345afe: no other host takes it; wait named, never the last-resort spawn.
+                    result.placement_waits[row["id"]] = _kce.wait_reason(_excluded, _refusal)
                     continue
                 if not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])

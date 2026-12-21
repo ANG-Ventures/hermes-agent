@@ -1251,7 +1251,30 @@ def _site_triggers():
         ctx["measure_remote_fn"] = _remote()
         return "ace-ai", "host", None
 
+    def capability_excluded(m, ctx):
+        # t_ab345afe: each card's last run blocked kind=capability on ace-ai and only ace-ai has a slot.
+        # The tick skips ace-ai and waits capability_host_excluded; admit --host ace-ai is the operator's
+        # deliberate choice (like a pin) and places it there.
+        with kb.connect_closing() as conn:
+            for tid in ctx["tids"]:
+                assert kb.claim_task(conn, tid) is not None
+                run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+                with kb.write_txn(conn):
+                    kb._append_event(conn, tid, "worker_allocated", {"host": "ace-ai"}, run_id=run_id)
+                assert kb.block_task(conn, tid, reason="ace-ai lacks it", kind="capability")
+                assert kb.unblock_task(conn, tid)
+        real = ka._dispatcher_plan
+
+        def full():
+            plan, *_ = real({})
+            plan.slots = {"ace-ai": 1, "ace-media": 0}
+            return plan
+        ctx["plan_fn"] = full
+        ctx["measure_remote_fn"] = _remote()
+        return "ace-ai", "host", None
+
     return {
+        "continue: _excluded is not None": capability_excluded,
         "return: _kbudget.evaluate_board_budget(board, _kb.kanban_db_path(board=board), "
         "_kb.board_state_dir(board), cache=budget_cache)": budget,
         "return: running_count >= max_spawn": max_spawn,
