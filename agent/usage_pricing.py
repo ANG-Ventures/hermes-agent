@@ -656,7 +656,8 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
     ),
     # ── OpenAI GPT-5.6 series (Sol/Terra/Luna) ───────────────────────────
     # Repriced (read 2026-10-08 from the per-model docs pages and models.dev):
-    # Sol $4/$20 (promotional, "at least through November 21, 2026"), Terra
+    # Sol $4/$20 (promotional, "at least through November 21, 2026"; $5/$30 from
+    # 2026-12-01, below), Terra
     # $2/$12, Luna $0.20/$1.20 per 1M in/out. Cache read 0.1x input, cache
     # write 1.25x input. "Prompts with >272K input tokens are priced at 2x
     # input and 1.5x output for the full request."
@@ -667,6 +668,9 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
     # dict (they cost more per task by consuming more tokens, not by a
     # higher rate — verified against OpenRouter's live pricing 2026-07-09).
     # Source: https://openai.com/index/previewing-gpt-5-6-sol/
+    # Sol's promo ended: the model page archived 2026-11-29 says "promotional pricing is
+    # available until November 30, 2026"; the live page (read 2026-12-21) lists $5 / $0.50
+    # cached / $6.25 cache write / $30, same 272K 2x/1.5x tier (t_e820dfb3).
     (
         "openai",
         "gpt-5.6-sol",
@@ -683,6 +687,21 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         output_cost_per_million_above=Decimal("30.00"),
         cache_read_cost_per_million_above=Decimal("0.80"),
         cache_write_cost_per_million_above=Decimal("10.00"),
+        superseded_at=datetime(2026, 12, 1, 8, tzinfo=timezone.utc),  # 2026-12-01 00:00 PST
+        superseded_by=PricingEntry(
+            input_cost_per_million=Decimal("5.00"),
+            output_cost_per_million=Decimal("30.00"),
+            cache_read_cost_per_million=Decimal("0.50"),
+            cache_write_cost_per_million=Decimal("6.25"),
+            source="official_docs_snapshot",
+            source_url="https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+            pricing_version="openai-gpt-5.6-sol-2026-12-01",
+            tier_threshold_tokens=272_000,
+            input_cost_per_million_above=Decimal("10.00"),
+            output_cost_per_million_above=Decimal("45.00"),
+            cache_read_cost_per_million_above=Decimal("1.00"),
+            cache_write_cost_per_million_above=Decimal("12.50"),
+        ),
     ),
     (
         "openai",
@@ -1600,6 +1619,10 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
     # as every sibling Gemini row (Google bills no explicit cache write).
     # Bridge ids gemini-4-argon-{low,medium,high} resolve here via
     # _strip_gemini_effort_suffix.
+    # Intro end date (t_e820dfb3): the pricing page archived 2026-11-01 lists Argon Standard
+    # "$2.00 through November 30, 2026 / $4.00 starting December 1, 2026" ($10 -> $20 out,
+    # $0.10 -> $0.20 cached). Since 2026-12-15 the id routes to gemini-4-carbon at Carbon
+    # rates (the same $4 / $20 / $0.20; deprecations page read 2026-12-21).
     (
         "google",
         "gemini-4-argon",
@@ -1610,6 +1633,15 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/",
         pricing_version="google-gemini-4-argon-intro-2026-09-30",
+        superseded_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        superseded_by=PricingEntry(
+            input_cost_per_million=Decimal("4.00"),
+            output_cost_per_million=Decimal("20.00"),
+            cache_read_cost_per_million=Decimal("0.20"),
+            source="official_docs_snapshot",
+            source_url="https://ai.google.dev/gemini-api/docs/pricing",
+            pricing_version="google-gemini-4-argon-2026-12-01",
+        ),
     ),
     # gemini-4-carbon Standard paid tier, read 2026-11-11 from the pricing page:
     # $2 in / $10 out (thinking included) / $0.10 cached input per 1M through
@@ -1801,6 +1833,10 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",
     ),
+    # gemini-2.5-pro (t_e820dfb3): $1.25 / $10 / $0.125 cached up to 200K, $2.50 / $15 /
+    # $0.25 above (pricing page archived 2026-11-01). Since 2026-12-01 the id routes to
+    # gemini-3.8-flash "at Gemini 3.8 Flash rates" (deprecations page read 2026-12-21): the
+    # flat 3.8-flash launch rates through 2026-12-31, then its 2027 rates.
     (
         "google",
         "gemini-2.5-pro",
@@ -1811,9 +1847,28 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         tier_threshold_tokens=200_000,
         input_cost_per_million_above=Decimal("2.50"),
         output_cost_per_million_above=Decimal("15.00"),
+        cache_read_cost_per_million_above=Decimal("0.25"),
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",
+        superseded_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        superseded_by=PricingEntry(
+            input_cost_per_million=Decimal("0.75"),
+            output_cost_per_million=Decimal("3.75"),
+            cache_read_cost_per_million=Decimal("0.075"),
+            source="official_docs_snapshot",
+            source_url="https://ai.google.dev/gemini-api/docs/deprecations",
+            pricing_version="google-gemini-2.5-pro-routed-3.8-flash-2026-12-01",
+            superseded_at=datetime(2027, 1, 1, tzinfo=timezone.utc),
+            superseded_by=PricingEntry(
+                input_cost_per_million=Decimal("1.50"),
+                output_cost_per_million=Decimal("7.50"),
+                cache_read_cost_per_million=Decimal("0.15"),
+                source="official_docs_snapshot",
+                source_url="https://ai.google.dev/gemini-api/docs/pricing",
+                pricing_version="google-pricing-2027-01-01",
+            ),
+        ),
     ),
     (
         "google",
