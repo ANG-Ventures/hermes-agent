@@ -329,3 +329,58 @@ def test_direct_fork_child_ignores_the_turn_start_env_key_refresh():
         child.close()
         plain.close()
         parent.close()
+
+
+
+def test_direct_anthropic_fork_child_ignores_the_anthropic_token_refresh():
+    """e377954e8ca0: a pinned child on a direct ``anthropic`` lane keeps the compared key on a Messages call."""
+    parent = _parent("anthropic_key")
+    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+        child = _build(parent)
+        plain = _build(parent, mode=None)
+    try:
+        assert child._fork_credential_pinned is True
+        with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="sk-ant-other"), \
+                patch.object(type(child), "_build_direct_anthropic_client", lambda self, t, u: MagicMock()):
+            assert child._try_refresh_anthropic_client_credentials() is False
+            assert child._anthropic_api_key == _KEY
+            assert plain._try_refresh_anthropic_client_credentials() is True   # live for a non-fork child
+            assert plain._anthropic_api_key == "sk-ant-other"
+    finally:
+        child.close()
+        plain.close()
+        parent.close()
+
+
+@pytest.mark.parametrize("method", [
+    "_try_refresh_codex_client_credentials", "_try_refresh_nous_client_credentials",
+    "_try_refresh_vertex_client_credentials", "_try_refresh_anthropic_client_credentials",
+])
+def test_every_credential_refresh_returns_early_for_a_pinned_child(method):
+    """Every post-construction key/base_url refresh in client_lifecycle stops on the pin, before any resolver runs."""
+    agent = SimpleNamespace(_fork_credential_pinned=True, provider={
+        "_try_refresh_codex_client_credentials": "openai-codex",
+        "_try_refresh_nous_client_credentials": "nous",
+        "_try_refresh_vertex_client_credentials": "vertex",
+        "_try_refresh_anthropic_client_credentials": "anthropic",
+    }[method], api_mode={
+        "_try_refresh_codex_client_credentials": "codex_responses",
+        "_try_refresh_anthropic_client_credentials": "anthropic_messages",
+    }.get(method, "chat_completions"), api_key=_KEY, base_url="https://x.example/v1",
+        _anthropic_api_key=_KEY, _anthropic_base_url="https://api.anthropic.com", model="m")
+    fn = getattr(AIAgent, method).__wrapped__
+    resolvers = {
+        "_try_refresh_codex_client_credentials": "hermes_cli.auth.resolve_codex_runtime_credentials",
+        "_try_refresh_nous_client_credentials": "hermes_cli.auth.resolve_nous_runtime_credentials",
+        "_try_refresh_vertex_client_credentials": "agent.vertex_adapter.get_vertex_config",
+        "_try_refresh_anthropic_client_credentials": "agent.anthropic_credentials.resolve_anthropic_token",
+    }
+    with patch(resolvers[method]) as resolver:   # the methods swallow resolver errors: assert it never ran
+        assert fn(agent) is False
+    assert resolver.call_count == 0
+
+
+def test_copilot_token_apply_refuses_a_pinned_child():
+    agent = SimpleNamespace(_fork_credential_pinned=True, api_key=_KEY, base_url="https://x.example/v1")
+    assert AIAgent._apply_copilot_token(agent, "other", "https://other.example", reason="t") is False
+    assert agent.api_key == _KEY and agent.base_url == "https://x.example/v1"
