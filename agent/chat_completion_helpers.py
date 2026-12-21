@@ -4116,6 +4116,13 @@ def try_activate_fallback(
                 fb_provider, fb_model,
             )
             continue
+        # t_c503c92a: a direct-lane fork child is pinned to its parent's key; a fallback on that same
+        # provider would install another key under the parent's cached prefix. Other providers stay usable.
+        _pinned_lanes = getattr(agent, "_fork_pinned_lanes", None)
+        if (getattr(agent, "_fork_credential_pinned", False) is True and isinstance(_pinned_lanes, frozenset)
+                and (fb_provider in _pinned_lanes or fb_provider.removeprefix("custom:").strip() in _pinned_lanes)):
+            logger.warning("Fallback skip: %s/%s is the provider this fork child is pinned to", fb_provider, fb_model)
+            continue
         # t_d35beb85: an empty tool_use 200 that repeated after its same-route
         # retry is provider-wide for this turn; a model swap on the same provider
         # is never the answer (2026-09-30). Fail over to a different transport.

@@ -272,6 +272,7 @@ def _relay_origin(url) -> str:
     try:
         u = urlsplit(str(url))
         host = (u.hostname or "").lower()
+        host = host[:-1] if host.endswith(".") else host   # root dot: same host (t_c503c92a)
         host = "127.0.0.1" if host in ("localhost", "::1") else host
         port = u.port or (443 if u.scheme == "https" else 80)
         return f"{u.scheme}://{host}:{port}" if host else ""
@@ -787,6 +788,7 @@ def direct_api_lane(agent) -> str:
     try:
         parts = urlsplit(url) if url else None
         host = (parts.hostname or "").lower() if parts else ""
+        host = host[:-1] if host.endswith(".") else host   # root dot (openrouter.ai., localhost.): same host
         parts.port if parts else None   # an unparsable port raises: fail closed
     except (ValueError, AttributeError):
         return ""

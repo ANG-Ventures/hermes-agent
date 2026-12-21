@@ -407,3 +407,82 @@ def test_pool_swap_refuses_a_pinned_child_and_still_swaps_a_plain_one():
         child.close()
         plain.close()
         parent.close()
+
+
+# ── outside read 1177c (Apollo 12:20 12-21): four refusals ───────────────────
+
+
+def test_served_direct_fork_child_skips_fallback_on_its_pinned_provider():
+    """A same-provider fallback (another key) is skipped before any mutation; another provider is still tried."""
+    from agent.chat_completion_helpers import try_activate_fallback
+
+    parent = _parent("openai_wire_cached")
+    chain = [{"provider": "refuseless", "model": "other-model", "api_key": "key-B"},
+             {"provider": "custom:refuseless", "model": "other-model", "api_key": "key-B"},
+             {"provider": "redpill", "model": "phala/glm-5.3-uncensored", "api_key": "key-C"}]
+    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+        child = _build(parent)
+        plain = _build(parent, mode=None)
+    try:
+        for agent in (child, plain):
+            agent._fallback_chain, agent._fallback_index = copy.deepcopy(chain), 0
+        child._fork_first_served = True   # served: the unserved-fork refusal does not apply
+        with patch("agent.auxiliary_client.resolve_provider_client", return_value=(None, None)) as resolver:
+            assert try_activate_fallback(child) is False
+            assert [c.args[0] for c in resolver.call_args_list] == ["redpill"]
+            assert child.api_key == _KEY and child.provider == "refuseless"
+            resolver.reset_mock()
+            try_activate_fallback(plain)   # a non-fork child still tries its same-provider entries
+            assert [c.args[0] for c in resolver.call_args_list][:2] == ["refuseless", "custom:refuseless"]
+    finally:
+        child.close()
+        plain.close()
+        parent.close()
+
+
+def test_native_anthropic_parent_that_refreshed_its_key_is_refused_credential():
+    """Messages requests send _anthropic_api_key; after a parent refresh it is not the api_key the child is built on."""
+    parent = _parent("anthropic_key")
+    try:
+        assert fork.fork_eligible(parent, _rt("anthropic_key"), {}) == (True, "")
+        with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="sk-ant-other"), \
+                patch.object(type(parent), "_build_direct_anthropic_client", lambda self, t, u: MagicMock()):
+            assert parent._try_refresh_anthropic_client_credentials() is True
+        assert parent._anthropic_api_key == "sk-ant-other" and parent.api_key == _KEY
+        assert fork.fork_eligible(parent, _rt("anthropic_key"), {}) == (False, "credential")
+        assert "credential" in fork.REFUSAL_REASONS
+    finally:
+        parent.close()
+
+
+def test_parent_with_a_default_query_is_refused():
+    """A base_url query moves into default_query (agent_init); the child neither carries nor compares it."""
+    lane, url, mode, model = _CLASSES["openai_wire_cached"]
+    with ExitStack() as stack:
+        _patches(stack)
+        parent = AIAgent(api_key=_KEY, base_url=url + "?region=east", provider=lane, model=model, api_mode=mode,
+                         quiet_mode=True, skip_context_files=True, skip_memory=True, session_id=_PARENT_SID)
+    parent._cached_system_prompt = "SYS"
+    parent._session_messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+    _serve(parent, lane, 2048)
+    try:
+        assert parent.base_url == url and parent._client_kwargs["default_query"] == {"region": "east"}
+        assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == (False, "same_lane")
+    finally:
+        parent.close()
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("someproxy", "https://openrouter.ai./api/v1"),
+    ("someproxy", "https://api.openrouter.ai./api/v1"),
+    ("local-relay", "http://localhost.:18899/v1"),
+])
+def test_root_dot_host_is_still_excluded(provider, url):
+    agent = SimpleNamespace(provider=provider, base_url=url, api_mode="chat_completions")
+    assert rh.direct_api_lane(agent) == ""
+
+
+def test_root_dot_is_stripped_in_relay_origin_and_endpoint_compare():
+    assert rh._relay_origin("http://localhost.:18810/v1") == rh._relay_origin("http://127.0.0.1:18810/v1")
+    assert fork._endpoint_key("https://api.refuseless.com./v1/") == fork._endpoint_key("https://api.refuseless.com/v1")
+    assert fork._endpoint_key("https://u@api.refuseless.com.:443/v1") == "https://u@api.refuseless.com:443/v1"

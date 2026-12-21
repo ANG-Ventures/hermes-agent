@@ -78,6 +78,7 @@ REFUSAL_REASONS = {
     "cut_route_unservable": ("the parent's last finished turn was cached on another model or lane than the one "
                              "it runs on now (a fallback in the turn), so the fork cannot read that cache"),
     "seat_known": "the parent's seat is unknown, so the fork cannot read its cache",
+    "credential": "the parent sends a different key than the one the fork would be built with",
     "warm": "the parent's cache is cold",
     "turn_complete": "the parent has no complete turn to fork from",
     "same_request_params": "the fork's request parameters would differ from the parent's",
@@ -348,6 +349,16 @@ def fork_eligible(
     if direct:
         if not _same_direct_lane(parent, rt, rt_view, direct):
             return False, "same_lane"
+        # A query moved into the client's default_query (agent_init) is not carried to the child: refuse.
+        if (getattr(parent, "_client_kwargs", None) or {}).get("default_query") or any(
+                getattr(c, "default_query", None) for c in (getattr(parent, "client", None),
+                                                            getattr(parent, "_anthropic_client", None))
+                if c is not None and not callable(getattr(c, "default_query", None))):
+            return False, "same_lane"
+        # Messages requests send _anthropic_api_key; a parent refresh can move it off the compared api_key.
+        if (getattr(parent, "api_mode", None) == "anthropic_messages"
+                and getattr(parent, "_anthropic_api_key", None) != getattr(parent, "api_key", None)):
+            return False, "credential"
     else:
         origin = _active_origin(parent)
         if (rt.get("provider") or "").strip().lower() != provider or not origin or origin != _active_origin(rt_view):
@@ -477,6 +488,10 @@ def _endpoint_key(base_url: Any) -> Any:
     except ValueError:
         return base_url
     path = parts.path[:-1] if parts.path.endswith("/") else parts.path
+    userinfo, at, hostport = parts.netloc.rpartition("@")
+    host = parts.hostname or ""
+    if host.endswith(".") and hostport.lower().startswith(host):   # the root dot names the same host (t_c503c92a)
+        parts = parts._replace(netloc=userinfo + at + hostport[:len(host) - 1] + hostport[len(host):])
     return urlunsplit(parts._replace(path=path))
 
 
@@ -588,6 +603,8 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
         # parent's prefix is cached under the parent's account). _build_child_agent reads this before its pool.
         child._fork_credential_pinned = True
         child._credential_pool = None
+        # Fallback never installs another key on the pinned provider (chat_completion_helpers skips its entries).
+        child._fork_pinned_lanes = frozenset({provider, direct})
     if (provider in OPENAI_SEAT_PROVIDERS or direct) and child._fork_parent_session_id:
         # t_c503c92a: a direct lane's cache routing keys (prompt_cache_key, x-grok-conv-id, session id) are the
         # parent's too, so the child's request carries the parent's exact cache scope, not only its bytes.
