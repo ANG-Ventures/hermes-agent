@@ -189,15 +189,18 @@ def test_caching_or_unmeasured_direct_lane_needs_a_warm_parent(reads, cls, idle_
 
 
 def test_bounds_are_the_measured_rows():
-    assert rh.DIRECT_LANE_WARM_BOUND_S == {"refuseless": 900, "redpill": None}
+    assert rh.DIRECT_LANE_WARM_BOUND_S == {"refuseless": 900, "redpill": 30}
     assert rh.DIRECT_API_WARM_BOUND_S == 30
 
 
-def test_redpill_no_affinity_cache_forks_at_any_idle_labelled_none():
-    """redpill caches with no affinity for what we send (unkeyed reads hit 10/20 s, miss 5/15 s): nothing to miss."""
-    parent = _parent("openai_wire_tee", reads=(0, 3648), idle_s=6 * 3600)
-    assert rh.direct_lane_cache_class(parent, "redpill") == "none"
-    assert fork.fork_eligible(parent, _rt("openai_wire_tee"), {}) == (True, "")
+@pytest.mark.parametrize("reads", [(0, 3648), (0, 0, 0)])   # zero-read follow-ups do not outrank the measured row
+@pytest.mark.parametrize("idle_s,ok", [(20, True), (31, False), (6 * 3600, False)])
+def test_redpill_is_a_caching_lane_with_its_keyed_30s_bound(reads, idle_s, ok):
+    """redpill with the fork's cache key: warm at 5/15/30 s, cold at 60 s. Outside 30 s the fork is refused, not
+    run cold under a "no cache" label (owner rule)."""
+    parent = _parent("openai_wire_tee", reads=reads, idle_s=idle_s)
+    assert rh.direct_lane_cache_class(parent, "redpill") == "cached"
+    assert fork.fork_eligible(parent, _rt("openai_wire_tee"), {}) == ((True, "") if ok else (False, "warm"))
 
 
 def test_no_cache_lane_forks_at_any_idle():
@@ -232,7 +235,7 @@ def test_direct_fork_child_is_built_and_carries_the_parent_cache_scope(cls):
         assert child.provider == parent.provider and child.base_url == parent.base_url
         assert fork.request_fingerprint(child) == fork.request_fingerprint(parent)
         assert _wire(child) == (parent_sid, parent_scope)
-        assert child._fork_lane_cache == ("none" if cls == "openai_wire_tee" else "cached")
+        assert child._fork_lane_cache == "cached"
     finally:
         child.close()
         parent.close()
@@ -271,7 +274,7 @@ def test_measured_cached_lane_ignores_zero_read_followups():
 
 
 @pytest.mark.parametrize("requested,bound,cls", [
-    ("custom:refuseless", 15 * 60, "cached"), ("custom:redpill", 30, "none"),
+    ("custom:refuseless", 15 * 60, "cached"), ("custom:redpill", 30, "cached"),
 ])
 def test_custom_colon_spelling_keeps_the_measured_row(requested, bound, cls):
     """04635a7795b4: runtime_provider keeps ``custom:<name>``; the lane is ``<name>`` and its measured row applies."""

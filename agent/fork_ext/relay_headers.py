@@ -741,12 +741,15 @@ _DIRECT_API_MODES = frozenset({"chat_completions", "codex_responses", "anthropic
 #: Warm bound for a direct lane that caches (or is not yet known not to) and has no measured row below: the
 #: shortest warm life measured on a direct lane (redpill with a cache key: warm at 30 s, cold at 60 s, t_c503c92a).
 DIRECT_API_WARM_BOUND_S = 30
-#: Measured per lane (t_c503c92a idle probes, 2026-12-21). A number: the parent's prefix stays warm that long for
-#: its fork (refuseless read 4096 of 4.3k cached at 5, 10 and 20 min idle: 20 min less the 5 min margin of
-#: _WARM_MARGIN_S in tools/delegate_tool_fork.py; 30 min was not measured). None: the lane caches with NO affinity for
-#: what we send (redpill unkeyed read 0 at 5 s and 15 s, 4480 at 10 s and 20 s), so a hit is chance, there is
-#: nothing to miss, and the fork runs labelled "no cache on this lane" (owner rule).
-DIRECT_LANE_WARM_BOUND_S = {"refuseless": 15 * 60, "redpill": None}
+#: Measured per lane (t_c503c92a idle probes, 2026-12-21), on what a FORK sends (the parent's session id and cache
+#: key). A number: the parent's prefix stays warm that long for its fork (refuseless read 4096 of 4.3k cached at 5,
+#: 10 and 20 min idle: 20 min less the 5 min margin of _WARM_MARGIN_S in tools/delegate_tool_fork.py; 30 min was not
+#: measured). redpill: KEYED sends hit at 5, 15 and 30 s and missed at 60 s, so 30; live fork children read 10176 of
+#: ~10.4k cached at ~1 s idle. (Its UNKEYED probes hit at random, 0 at 5 s and 15 s, 4480 at 10 s and 20 s: that is
+#: not what a fork sends.) The row is kept explicit, not left to DIRECT_API_WARM_BOUND_S, so the measured class
+#: "cached" outranks zero-read follow-ups. None: a lane measured with no cache read on what the fork sends; the fork
+#: runs labelled "no cache on this lane" (owner rule). No lane is measured that way today.
+DIRECT_LANE_WARM_BOUND_S = {"refuseless": 15 * 60, "redpill": 30}
 #: A follow-up call this soon after the previous one re-sends a warm prefix: if two such calls read nothing,
 #: the lane has no prompt cache (a cached lane reads it). Tool-loop follow-ups are seconds apart.
 DIRECT_COLD_FOLLOWUP_S = 120
