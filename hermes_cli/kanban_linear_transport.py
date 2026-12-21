@@ -1820,6 +1820,8 @@ class LinearTransport:
         writes the issue's title or description. ``before_write(keys)`` runs (and must commit) before the provider
         write; the write is confirmed only by a fresh scoped read-back of the record and of every comment's bytes.
         LinearError from the write or read-back: the outcome is unknown (re-run)."""
+        if not self.attribution:   # the board's comment_attribution approval for this destination, whatever the caller
+            raise TransportRefused("attribution_not_approved")
         if not lo.included(self.conn, card):
             raise TransportRefused(f"card_excluded:{card}")
         card_rid = self._sent("card", key=card)
@@ -1871,9 +1873,10 @@ class LinearTransport:
             else:
                 refused[key] = "comment_index_mismatch"   # unknown shape, another id or other attribution
         if writes:
-            before_write(sorted(writes, key=int))
             # Rewrite the record exactly as read (wire form, card body under src), changing only these entries.
             expected = {**before, "comments": {**index, **writes}}
+            self._put_meta(iid, card, expected, check_only=True)   # size refusal BEFORE any receipt is dropped
+            before_write(sorted(writes, key=int))
             self._put_meta(iid, card, expected)
             fresh = self._read_retry(lambda: self._issue(iid))
             after = self._comment_record_metadata(fresh, card) if fresh is not None else None

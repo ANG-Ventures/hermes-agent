@@ -435,3 +435,74 @@ def test_secret_author_refusal_persists_across_processes_on_upgrade(tmp_path, mo
     assert b["exit"] == 3 and want in b["stdout"] and "already=1" in b["stdout"], b
     assert "a" not in _index(fake, card)[str(key)] and _index(fake, card)[str(safe)]["a"] == "alpha-bot"
     assert KNOWN not in fake.sent_text() and _no_label(a, b)
+
+
+# --- Prism round 2 (11449bc01222) ---------------------------------------------------------------------------------
+
+def test_upgrade_refused_by_size_keeps_receipts_and_writes_nothing(tmp_path, monkeypatch):
+    """bf0319acf8b6: the real large-board size check refuses the record BEFORE any receipt is dropped."""
+    fake, card, other, (a, b, c) = _board(tmp_path, monkeypatch, attribution=False)
+    _config(ATTR)
+    held = _receipts()
+    assert {str(a), str(b), str(c)} <= held
+    real = lt.LinearTransport._put_meta
+    monkeypatch.setattr(lt, "LARGE_METADATA_BYTES", 1)
+
+    def large(self, issue_id, card_id, meta, **kw):   # this card's record exceeds the large-board cap
+        if card_id != card:
+            return real(self, issue_id, card_id, meta, **kw)
+        was, self.large = self.large, True
+        try:
+            return real(self, issue_id, card_id, meta, **kw)
+        finally:
+            self.large = was
+    monkeypatch.setattr(lt.LinearTransport, "_put_meta", large)
+    index = deepcopy(_index(fake, card))
+    n = len(fake.http)
+    up = cli("linear-sync", "--attribution-upgrade")
+    assert up["exit"] == 3 and f"card {card}: refused: {lt.METADATA_TOO_LARGE}" in up["stdout"], up
+    assert fake.http[n:].count("AttachmentCreate") == 1   # the other card only
+    assert _index(fake, card) == index and _receipts() == held   # nothing written, no evidence dropped
+    assert "checkpoint: confirmed" in up["stdout"] and _witness() == "clean", up
+    _cold(tmp_path, monkeypatch)
+    assert cli("linear-sync", "--rebuild")["exit"] == 0
+    assert _who(_show(card)) == [(a, None, None, None), (b, None, None, None)]
+    assert _who(_show(other)) == [(c, "charlie", T3, "matched-to-checkpoint")]
+
+
+def test_transport_refuses_upgrade_without_destination_approval():
+    """db3c33f13011: the transport itself refuses, whatever the caller checked."""
+    from types import SimpleNamespace
+    with pytest.raises(lt.TransportRefused, match="attribution_not_approved"):
+        lt.LinearTransport.upgrade_attribution(SimpleNamespace(attribution=False), "t_x", ["1"], lambda keys: None)
+
+
+def test_secret_author_refusal_survives_unenrol_and_reenrol(tmp_path, monkeypatch):
+    """8e33090d6004: unenrol keeps the E1 rows live with the remote id map, so a re-enrol of the same file in a
+    process that does not know the value still refuses the unchanged label."""
+    fake = RecoveryLinear()
+    _inject(monkeypatch, fake)
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn:
+        _config("        recovery_checkpoint: true\n")
+        card = kb.create_task(conn, title="alpha card", body="synthetic note")
+        key = _comment(conn, card, KNOWN, T1)
+        safe = _comment(conn, card, "alpha-bot", T2)
+    assert cli("linear-sync")["exit"] == 0   # attribution off: the label never left
+    _config(ATTR)
+    _process(monkeypatch, knows=True)
+    a = cli("linear-sync", "--attribution-upgrade")
+    assert a["exit"] == 3 and f"comment {key}: refused: egress:{lt.SECRET_PATTERN}:author" in a["stdout"], a
+    assert cli("linear-unenrol")["exit"] == 0
+    assert _secret_rows() == [("comment", "author")]   # kept live, not archived
+    _process(monkeypatch, knows=False)   # B: its redactor passes the label
+    b = cli("linear-sync")   # re-enrols the same file
+    assert f"comment {key}: egress:{lt.SECRET_PATTERN}:author" in b["stdout"], b
+    c = cli("linear-sync", "--attribution-upgrade")
+    assert KNOWN not in fake.sent_text() and "a" not in _index(fake, card)[str(key)] and _no_label(a, b, c)
+    assert _secret_rows() == [("comment", "author")]
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):   # a changed label is judged afresh
+        conn.execute("UPDATE task_comments SET author='renamed-bot' WHERE id=?", (key,))
+    assert cli("linear-sync")["exit"] == 0   # an ordinary sync never upgrades an existing entry
+    d = cli("linear-sync", "--attribution-upgrade")
+    assert d["exit"] == 0 and _index(fake, card)[str(key)]["a"] == "renamed-bot", d
+    assert _index(fake, card)[str(safe)]["a"] == "alpha-bot" and _secret_rows() == []

@@ -86,7 +86,8 @@ ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (lin
                     " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
 # Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
-# text with the same code before judging it. A different text for the field drops the row; unenrol archives it.
+# text with the same code before judging it. A different text for the field drops the row; unenrol keeps it live (a
+# re-enrol of the same file, which keeps its remote id map, still refuses the unchanged text).
 SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
                  " field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (kind, key, field))")
 SECRET_PATTERN_EGRESS = "egress:secret_pattern:"   # + field: kanban_linear_transport's SECRET_PATTERN refusal code
