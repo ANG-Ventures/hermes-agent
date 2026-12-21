@@ -75,6 +75,24 @@ def test_child_said_strips_control_characters_and_the_nonce():
     assert said.endswith(": a[31mbcd <<<BOOMERANG-VERDICT nonce=<nonce>>>>")
 
 
+def test_child_said_redacts_credentials_before_the_cut():
+    """Prism 17dda1ef865c: the excerpt reaches the notification chat, so a credential on the child's first line
+    is redacted (forced, like the kanban notifier's review reasons) before the 80-char cut."""
+    token = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
+    said = ah.child_said(ENTRY, f"GitHub token: {token}")
+    assert token not in said and token[:20] not in said
+    said = ah.child_said(ENTRY, "see https://alice:hunter2secret@example.com/x")
+    assert "hunter2secret" not in said
+
+
+def test_failure_reason_card_form_carries_no_child_text():
+    """Prism 01a908bbf9b7: the card-comment form keeps the char count and drops the excerpt, since unanchored
+    board readers (archive guard ``CLOSED: REJECTED``) act on quoted phrases in any comment."""
+    result = ah.execute_verdict(dict(ENTRY), "The log quotes CLOSED: REJECTED", state=_NoState())
+    assert ah.failure_reason(result, excerpt=False) == "no verdict block (child said 31 chars)"
+    assert "CLOSED: REJECTED" in ah.failure_reason(result)
+
+
 def test_execute_verdict_failure_carries_reason_and_child_said():
     msg = "Your request was not processed. Send it again with the full context so we can help."
     result = ah.execute_verdict(dict(ENTRY), msg, state=_NoState())

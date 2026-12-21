@@ -962,6 +962,29 @@ def test_block_child_first(env, block_kind):
     assert len(env["dispatched"]) == 1
 
 
+def test_blocked_assess_failed_verdict_keeps_child_text_off_the_card(env):
+    """Prism 01a908bbf9b7 (t_93adb918): a blocked assessment whose child sent no verdict block. The owner hears
+    the check and the child's first line; the card's ``surfaced:`` comment carries the fixed reason and the char
+    count only, so a quoted ``CLOSED: REJECTED`` never reaches a board reader that acts on comment prose."""
+    tid = _card(env)
+    _sub(tid)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+        kb._append_event(conn, tid, "blocked", {"kind": "capability", "reason": "x"})  # noqa: SLF001
+    assert _tick(env) == []
+    entry = env["dispatched"][0]
+    assert entry["row"] == "blocked_assess"
+    _run(env, entry, "completed", "The log quotes CLOSED: REJECTED")
+    _tick(env)
+    with kb.connect_closing() as conn:
+        bodies = [c.body for c in kb.list_comments(conn, tid)]
+    surfaced = [b for b in bodies if "surfaced:" in b]
+    assert surfaced and all("CLOSED: REJECTED" not in b for b in bodies), bodies
+    assert "no verdict block (child said 31 chars)" in surfaced[0]
+    owner = list(env["adapter"].sent) + [t.text for t in env["adapter"].handled]
+    assert any("CLOSED: REJECTED" in s for s in owner), owner
+
+
 @pytest.mark.parametrize("reason", ["missing capability", "restart requires approval", "unresolved transient"])
 def test_block_unresolved_reaches_owner_once(env, reason):
     tid = _card(env)

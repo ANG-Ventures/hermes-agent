@@ -1433,25 +1433,32 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
 
 def child_said(entry: dict, final_message: Any) -> str:
     """t_93adb918: ``child said <n> chars: <first line>`` for a failed verdict's line. The first line is cut to
-    ``CHILD_SAID_MAX`` characters, control/format characters (ANSI, bidi, NUL) removed, the nonce masked."""
+    ``CHILD_SAID_MAX`` characters, control/format characters (ANSI, bidi, NUL) removed, the nonce masked and
+    credentials redacted (Prism 17dda1ef865c: the line reaches the notification chat)."""
+    from agent.redact import redact_sensitive_text
+
     text = final_message if isinstance(final_message, str) else ""
     lines = text.strip().splitlines()
     first = "".join(ch for ch in (lines[0] if lines else "") if not unicodedata.category(ch).startswith("C"))
     nonce = str(entry.get("verdict_nonce") or "")
     if nonce:
         first = first.replace(nonce, "<nonce>")
-    first = first.strip()
+    first = redact_sensitive_text(first, force=True, redact_url_credentials=True).strip()
     if len(first) > CHILD_SAID_MAX:
         first = first[:CHILD_SAID_MAX] + "..."
     return f"child said {len(text)} chars" + (f": {first}" if first else "")
 
 
-def failure_reason(result: dict) -> str:
-    """The reason a failed verdict's chat line and card comment carry: the fixed check reason, then what the
-    child said when the verdict did not parse."""
+def failure_reason(result: dict, *, excerpt: bool = True) -> str:
+    """The reason a failed verdict carries: the fixed check reason, then what the child said when the verdict
+    did not parse. ``excerpt=False`` is the card-comment form: the char count only, never child text (Prism
+    01a908bbf9b7: unanchored board readers such as the archive guard act on quoted phrases in any comment)."""
     reason = str(result.get("reason") or "")
-    said = result.get("child_said")
-    return f"{reason} ({said})" if said else reason
+    if not result.get("child_said"):
+        return reason
+    if not excerpt:
+        return f"{reason} (child said {int(result.get('child_chars') or 0)} chars)"
+    return f"{reason} ({result['child_said']})"
 
 
 def why_waits_text(entry: dict, verdict: dict) -> str:
@@ -3224,18 +3231,22 @@ async def _complete_wakes_home(runner: Any, entry: dict) -> bool:
 
 async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState,
                 text: Optional[str] = None, *, fork_died: bool = False, tried: Optional[str] = None,
-                no_fork: bool = False, outcome: Optional[str] = None) -> None:
+                no_fork: bool = False, outcome: Optional[str] = None, shown: Optional[str] = None) -> None:
     """Commit the original wake obligation before any best-effort delivery. A freshness refusal
     (the card moved under the claim) is a supersede, not a fault (t_ce8bd439): the handback keeps
     only the re-delivered wake, the origin chat gets no line, and one #logs line records it.
 
     ``fork_died``: the child died (context_length_exceeded, crash) before a verdict, so the wake it
     replaced was never handled; its ORIGINAL wake skips the "owner comment newer than handback"
-    rule at delivery (t_525de3f0). Every other stale rule still applies."""
+    rule at delivery (t_525de3f0). Every other stale rule still applies.
+
+    ``shown``: the owner-facing reason (t_93adb918: with the child's excerpt). It goes to the chat only; the card
+    comment and the claim keep ``reason``, which carries no child text."""
+    shown = shown or reason
     # t_7ad272f2 (F132 P4.1): a hook-refused wake is delivered like a refused fork's original wake (fork_died on the row).
     refused = outcome == HOOK_REFUSED
     if entry.get("row") == "blocked_assess":
-        result = {"summary": reason, "action": "surface", "detail": reason}
+        result = {"summary": shown, "action": "surface", "detail": shown}
         handback = handback_row(entry, result, turn_text=text or finding_text(entry, result, "owner assessment required"))
         if refused:
             handback[1]["fork_died"] = True
@@ -3279,7 +3290,7 @@ async def _fail(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     elif no_fork:
         pass   # t_f53b9671: a refused fork delivers the original wake; its line is the handled receipt, not a failure
     else:
-        handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {reason}"
+        handback[1]["line"] = f"⚠️ boomerang-wake failed {entry['task_id']}: {shown}"
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL,
                             outcome="superseded" if superseded else "stopped" if stopped else outcome or "failed",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=handback,
@@ -4141,7 +4152,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         text = superseded_text(live, result)   # t_d712444b: the owner gets what the child tried
     else:
         text = None
-    await _fail(runner, live, failure_reason(result), state, text, tried=result.get("action"))
+    await _fail(runner, live, failure_reason(result, excerpt=False), state, text, tried=result.get("action"),
+                shown=failure_reason(result))
 
 
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
