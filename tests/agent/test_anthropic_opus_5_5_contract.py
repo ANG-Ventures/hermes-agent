@@ -213,10 +213,13 @@ class TestFamilyVerdictHelpers:
         for model in ("minimax-m2.7", "qwen3-max", "kimi-k2.5", "glm-4.6"):
             assert _accepts_forced_tool_choice(model) is True, model
 
-    def test_unknown_future_claude_defaults_to_permissive(self) -> None:
-        """Asymmetric failure, opposite direction from the thinking disable: a
-        spurious downgrade silently removes a capability from every model that
-        still has it, while a missing one 400s loudly and names the field.  So
-        this list is opt-IN, and an unrecognized release keeps forced tools."""
+    def test_unknown_future_claude_defaults_to_strict(self, monkeypatch) -> None:
+        """Opus 5.5 and Opus/Sonnet 5.6 both shipped without forced tools while
+        this list said they had them, so an unrecognized NEWER release is refused
+        forced tools (t_64fb45ee). The kill switch restores the old default."""
+        monkeypatch.delenv("HERMES_CLAUDE_UNKNOWN_NEWER_STRICT", raising=False)
+        assert _accepts_forced_tool_choice("claude-opus-6") is False
+        assert _accepts_forced_tool_choice("anthropic/claude-sonnet-6") is False
+        monkeypatch.setenv("HERMES_CLAUDE_UNKNOWN_NEWER_STRICT", "0")
         assert _accepts_forced_tool_choice("claude-opus-6") is True
         assert _accepts_forced_tool_choice("anthropic/claude-sonnet-6") is True
