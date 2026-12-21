@@ -6196,19 +6196,24 @@ def moratorium_always_admitted(created_by: Optional[str]) -> bool:
 
 
 def mint_moratorium_denied_creators() -> tuple[str, ...]:
-    """``kanban.mint_moratorium.denied_creators`` (board home, then profile config), lower-cased. A missing key,
-    a non-list value or an unreadable config gives :data:`MINT_MORATORIUM_DEFAULT_DENIED`; an explicit ``[]``
-    denies nobody."""
+    """``kanban.mint_moratorium.denied_creators`` (board home, then profile config), lower-cased. A missing key
+    or an unreadable config gives :data:`MINT_MORATORIUM_DEFAULT_DENIED`. Any value that is not a list of strings
+    (a scalar string, a number, a mapping, a list holding a non-string) also gives the default and logs one WARNING
+    naming the key: coercing ``"x"`` to ``["x"]`` would silently admit every other default-listed mass filer. Only
+    an explicit ``[]`` denies nobody."""
     try:
         mm_cfg, _source = _kanban_review_setting("mint_moratorium", None)
     except Exception:
         mm_cfg = None
-    entries = mm_cfg.get("denied_creators") if isinstance(mm_cfg, dict) else None
-    if isinstance(entries, str):
-        entries = [entries]
-    if not isinstance(entries, (list, tuple)):
-        entries = MINT_MORATORIUM_DEFAULT_DENIED
-    return tuple(s for s in (str(e).strip().lower() for e in entries) if s)
+    if not isinstance(mm_cfg, dict) or mm_cfg.get("denied_creators") is None:
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    entries = mm_cfg["denied_creators"]
+    if not isinstance(entries, (list, tuple)) or not all(isinstance(e, str) for e in entries):
+        _log.warning("%s must be a list of strings, got %s %r; using the built-in default deny list %s",
+                     MINT_MORATORIUM_CONFIG_KEY, type(entries).__name__, entries,
+                     list(MINT_MORATORIUM_DEFAULT_DENIED))
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    return tuple(s for s in (e.strip().lower() for e in entries) if s)
 
 
 def mint_moratorium_denies(created_by: Optional[str], denied: Iterable[str]) -> bool:

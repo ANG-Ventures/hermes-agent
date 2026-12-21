@@ -15,9 +15,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from tools.delegation_live_log import (
+    RUNS_ON_WIDTH,
     LiveTranscriptWriter,
     create_live_transcripts,
     live_transcript_root,
+    set_runs_on,
     wrap_progress_callback,
 )
 
@@ -314,3 +316,43 @@ def test_benign_transcript_content_is_untouched():
     assert "src/parser.py" in body
     assert "def parse(x)" in body
     assert "refactor the parser" in body
+
+
+# ---------------------------------------------------------------------------
+# t_74e34bfc: the first line says where the child's commands run
+# ---------------------------------------------------------------------------
+
+
+def test_first_line_is_runs_on_and_is_rewritten_in_place_once_known():
+    _, writers, paths = create_live_transcripts(
+        [{"goal": "a"}, {"goal": "b"}], runs_on=["pending (pool placement requested)", None])
+    with open(paths[0], encoding="utf-8") as fh:
+        assert fh.readline().rstrip() == "runs on: pending (pool placement requested)"
+    with open(paths[1], encoding="utf-8") as fh:
+        assert fh.readline().rstrip() == "runs on: local"
+    writers[0].event("tool", "-> terminal(ls)")
+    size = len(open(paths[0], "rb").readline())
+    assert size == RUNS_ON_WIDTH + 1
+    assert set_runs_on(paths[0], "ace-ai") is True
+    text = open(paths[0], encoding="utf-8").read()
+    first, rest = text.split("\n", 1)
+    assert first.rstrip() == "runs on: ace-ai" and len(first.encode()) == RUNS_ON_WIDTH
+    assert "Hermes subagent live transcript" in rest and "-> terminal(ls)" in rest  # nothing else moved
+    assert rest.rstrip().endswith("runs on: ace-ai")  # a reader already tailing sees it too
+
+
+def test_set_runs_on_leaves_a_file_without_the_padded_line_alone(tmp_path):
+    p = tmp_path / "task-0.log"
+    p.write_text("=== old header ===\n", encoding="utf-8")
+    assert set_runs_on(p, "ace-ai") is False
+    assert p.read_text(encoding="utf-8") == "=== old header ===\n"
+    assert set_runs_on(None, "x") is False
+    assert set_runs_on(tmp_path / "missing.log", "x") is False
+
+
+def test_long_or_non_ascii_runs_on_keeps_the_fixed_width():
+    _, _, paths = create_live_transcripts([{"goal": "a"}], runs_on=["pending"])
+    assert set_runs_on(paths[0], "local (" + "é" * 400 + ")") is True
+    assert len(open(paths[0], "rb").readline()) == RUNS_ON_WIDTH + 1
+    assert set_runs_on(paths[0], "ace-ai") is True
+    assert open(paths[0], encoding="utf-8").readline().rstrip() == "runs on: ace-ai"

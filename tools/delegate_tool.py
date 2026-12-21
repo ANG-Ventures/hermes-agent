@@ -2714,7 +2714,9 @@ def _run_single_child(
         # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
         from tools import delegate_pool_placement as _dpp
 
-        _pool_lease, _pool_note = _dpp.acquire(child_task_id, getattr(child, "_delegate_placement", None))
+        _placement = _dpp.acquire_placement(child_task_id, getattr(child, "_delegate_placement", None))
+        _pool_lease, _pool_note = _placement.lease, _placement.note
+        _record_runs_on(child, child_task_id, _placement)
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             try:
@@ -4104,6 +4106,76 @@ def _build_children(
     return children, None
 
 
+def _record_runs_on(child: Any, child_task_id: str, placement: Any) -> None:
+    """t_74e34bfc: note where this child's commands run (``child._runs_on``: pool host or ``local``), rewrite the
+    first line of its live transcript to say the same, and for a ``placement: "pool"`` child that failed open to
+    local fire the same WARNING + rate-limited #logs receipt as a kanban-spawn fallback. Never raises."""
+    try:
+        import socket
+
+        if placement.lease is not None:
+            runs_on, text = placement.runs_on, placement.runs_on
+        else:
+            runs_on = "local"
+            why = placement.detail if placement.fell_back else "no pool placement requested"
+            text = f"local ({why}; host {socket.gethostname()})"
+        child._runs_on = runs_on
+        child._runs_on_reason = placement.detail if placement.fell_back else None
+        if placement.fell_back:
+            from tools.async_delegation import note_pool_placement_fallback
+
+            note_pool_placement_fallback(child_task_id, placement.reason_key, placement.detail,
+                                         os.environ.get("HERMES_SESSION_PROFILE") or "default")
+        from tools.delegation_live_log import set_runs_on
+
+        set_runs_on(getattr(child, "_live_transcript_path", None), text)
+    except Exception:
+        logger.debug("could not record where child %s runs", child_task_id, exc_info=True)
+
+
+def _dispatch_runs_on(task: Any, *, kanban_worker: bool = False) -> Tuple[str, Optional[str]]:
+    """``(runs_on text, local-fallback reason or None)`` for one task as known at dispatch (t_74e34bfc)."""
+    from tools import delegate_pool_placement as _dpp
+
+    placement = task.get("placement") if isinstance(task, dict) else None
+    where, detail = _dpp.dispatch_runs_on(placement)
+    if where == _dpp.RUNS_ON_PENDING:
+        return f"pending ({detail})", None
+    if detail:
+        return f"local ({detail})", detail
+    if kanban_worker:
+        return "kanban worker (host chosen by the board dispatcher; not known at dispatch)", None
+    return "local (no pool placement requested)", None
+
+
+def _attach_runs_on(results: List[Dict[str, Any]], children: List[Any]) -> List[str]:
+    """Stamp ``runs_on`` (and ``runs_on_reason``) on each child's result entry; return one
+    ``task N: NOT ON THE POOL, RUNNING LOCALLY: <reason>`` line per child that asked for the pool and ran locally."""
+    from tools.async_delegation import pool_local_line
+
+    by_index = {i: c for i, _t, c in children}
+    lines: List[str] = []
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        child = by_index.get(entry.get("task_index"))
+        runs_on = getattr(child, "_runs_on", None) if child is not None else None
+        if not isinstance(runs_on, str):
+            continue
+        entry["runs_on"] = runs_on
+        reason = getattr(child, "_runs_on_reason", None)
+        if isinstance(reason, str) and reason:
+            entry["runs_on_reason"] = reason
+            lines.append(pool_local_line(entry.get("task_index"), reason))
+    return lines
+
+
+def _with_lead_lines(out: str, lines: List[str]) -> str:
+    """Prefix the JSON tool result with plain lines (first line first); unchanged when there are none."""
+    lines = [ln for ln in lines if ln]
+    return "\n".join([*lines, out]) if lines else out
+
+
 def _attach_placement(child: Any, task: Any) -> None:
     """Carry the task's ``placement`` (delegation.pool_placement) onto the built child for _run_single_child."""
     if isinstance(task, dict) and task.get("placement") is not None:
@@ -4564,6 +4636,7 @@ def _delegate_task_impl(
     live_deleg_id, live_writers, live_paths = create_live_transcripts(
         task_list, context, model=creds.get("model"), provider=creds.get("provider"),
         model_requested=_model_requested,
+        runs_on=[_dispatch_runs_on(_t)[0] for _t in task_list],
         # A detached child writes the transcripts its dispatch advertised.
         delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
     )
@@ -4962,6 +5035,7 @@ def _delegate_task_impl(
         # conversation. Full text is spilled to disk so nothing is lost.
         # Covers both the single-task and batch paths. See PR #9126.
         _finalize_child_results(results, task_list, children, parent_agent)
+        _not_on_pool = _attach_runs_on(results, children)
 
         total_duration = round(time.monotonic() - overall_start, 2)
 
@@ -4992,6 +5066,8 @@ def _delegate_task_impl(
         }
         if live_paths:
             combined["live_transcripts"] = list(live_paths)
+        if _not_on_pool:
+            combined["not_on_pool"] = _not_on_pool
         return combined
 
     # ----- Background dispatch: run the WHOLE batch as one async unit -----
@@ -5007,6 +5083,7 @@ def _delegate_task_impl(
             dispatch_async_delegation_batch,
             kanban_fallback_line,
             kanban_launch_runtime,
+            pool_local_line,
         )
         from tools.approval import get_current_session_key
 
@@ -5039,7 +5116,8 @@ def _delegate_task_impl(
                     "worker, an ACP editor session, or a stateless HTTP endpoint). The subagent(s) ran "
                     + _outcome
                 )
-            return json.dumps(_sync_result, ensure_ascii=False)
+            return _with_lead_lines(json.dumps(_sync_result, ensure_ascii=False),
+                                    _sync_result.get("not_on_pool") or [] if isinstance(_sync_result, dict) else [])
 
         _session_key = get_current_session_key(default="")
         try:
@@ -5340,11 +5418,18 @@ def _delegate_task_impl(
                     "task). Read or `tail -f` these paths at any time to watch "
                     "a child work while it runs."
                 )
+            # t_74e34bfc: where each task's commands run, as far as it is known now. A pool lease is taken only when
+            # the child starts: such a task reads "pending" here, and its live transcript's first line and the
+            # completion result (runs_on per entry, not_on_pool) carry the outcome.
+            _on_kanban_worker = _kanban is not None and _runtime in (None, KANBAN_SPAWNED_RUNTIME)
+            _ro = [_dispatch_runs_on(_t, kanban_worker=_on_kanban_worker) for _t in task_list]
+            payload["runs_on"] = [_w for _w, _r in _ro]
             out = json.dumps(payload, ensure_ascii=False)
-            # t_74e34bfc: a unit that fell back from the kanban runtime ran on this host, not the pool; say so
-            # plainly on the first line, ahead of the JSON payload.
+            # A unit that fell back from the kanban runtime goes to this host, not the pool; say so plainly on the
+            # first line, ahead of the JSON payload, then one line per pool-asking task that cannot get the pool.
             _local = kanban_fallback_line(dispatch["delegation_id"], _runtime) if _kanban is not None else None
-            return f"{_local}\n{out}" if _local else out
+            return _with_lead_lines(out, [_local or "", *(pool_local_line(_i, _r) for _i, (_w, _r) in enumerate(_ro)
+                                                            if _r)])
 
         return _reject_admission(dispatch.get("reason") or "admission_unavailable", dispatch)
 
@@ -5365,7 +5450,10 @@ def _delegate_task_impl(
         _sync_out["turn_held"] = (
             f"This foreground batch held your turn, and the chat, for {_held / 60:.1f} min; messages sent meanwhile "
             "waited in the queue. Omit background (or pass background=true) to keep the chat free.")
-    return json.dumps(_sync_out, ensure_ascii=False)
+    # A recovered unit's runner json-parses this result; its ``not_on_pool`` field reaches the parent instead.
+    return _with_lead_lines(json.dumps(_sync_out, ensure_ascii=False),
+                            _sync_out.get("not_on_pool") or []
+                            if isinstance(_sync_out, dict) and not _recovery_spec else [])
 
 
 @functools.wraps(_delegate_task_impl)

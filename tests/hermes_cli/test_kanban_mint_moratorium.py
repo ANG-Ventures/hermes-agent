@@ -204,6 +204,28 @@ def test_bad_value_or_unreadable_config_falls_back_to_the_default_list(kanban_ho
     assert kb.mint_moratorium_denied_creators() == kb.MINT_MORATORIUM_DEFAULT_DENIED
 
 
+@pytest.mark.parametrize("bad", ["noise-census", {"noise-census": True}, ["noise-census", 7], 7],
+                         ids=["scalar-string", "mapping", "mixed-list", "number"])
+def test_value_that_is_not_a_list_of_strings_falls_back_to_the_default_and_warns(kanban_home, bad, caplog):
+    """A scalar string must not become a one-entry list: that would admit every other default-listed mass filer."""
+    _set_denied(kanban_home, bad)
+    _flag_on()
+    with caplog.at_level("WARNING", logger=kb.__name__):
+        assert kb.mint_moratorium_denied_creators() == kb.MINT_MORATORIUM_DEFAULT_DENIED
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and kb.MINT_MORATORIUM_CONFIG_KEY in r.getMessage()]
+    assert len(warnings) == 1
+    with kb.connect() as conn:
+        with pytest.raises(kb.MintMoratoriumError):
+            kb.create_task(conn, title="x", created_by="pager-owner-card")  # the default list is in force
+
+
+def test_explicit_empty_list_is_the_only_way_to_deny_nobody_and_does_not_warn(kanban_home, caplog):
+    _set_denied(kanban_home, [])
+    with caplog.at_level("WARNING", logger=kb.__name__):
+        assert kb.mint_moratorium_denied_creators() == ()
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
 def test_flag_absent_admits_a_listed_creator(kanban_home):
     with kb.connect() as conn:
         assert kb.create_task(conn, title="x", created_by="pager-owner-card")

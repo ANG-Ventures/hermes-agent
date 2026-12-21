@@ -1496,8 +1496,8 @@ def _dispatch_admitted(
         job_dir = None
         handed_off = False
         kanban_spawned = False
+        launch = None
         try:
-            launch = None
             if kanban is not None and record.get("attempt_id"):
                 launch = _launch_kanban_unit(delegation_id, record, kanban)
                 kanban_spawned = launch == LAUNCH_KANBAN
@@ -1524,7 +1524,13 @@ def _dispatch_admitted(
             handed_off = True
         except Exception as exc:  # noqa: BLE001 — must never crash the worker
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
-            result = crash_result(f"{type(exc).__name__}: {exc}", round(time.time() - dispatched_at, 2))
+            if isinstance(exc, UnitNotStarted):
+                # t_74e34bfc: the text starts "DID NOT RUN: " so no caller reads a launch failure as a run.
+                if launch == LAUNCH_DETACHED:
+                    _note_kanban_launch(delegation_id, f"none (local fallback did not start; not run): {exc}")
+                result = crash_result(str(exc), round(time.time() - dispatched_at, 2))
+            else:
+                result = crash_result(f"{type(exc).__name__}: {exc}", round(time.time() - dispatched_at, 2))
             status = "error"
         finally:
             if not handed_off and not kanban_spawned:
@@ -1720,8 +1726,8 @@ def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict
             _akb.release_launch_fence(task_id)    # every path: the card-end watcher drains the card normally
         failed = "" if launched.get("paused") else f" (launch failed: {launched.get('error')})"
         _note_kanban_launch(delegation_id, "none (kanban pause hold; not run)")
-        raise RuntimeError(f"background unit not started: {held}{failed}{parked}; no in-process "
-                           "fallback while the host is held")
+        raise UnitNotStarted(f"background unit not started: {held}{failed}{parked}; no in-process "
+                             "fallback while the host is held")
     error_class = str(launched.get("error") or "").split(":", 1)[0] or "unknown"
     from tools.delegate_tool_config import _get_kanban_launch_fallback
 
@@ -1731,9 +1737,9 @@ def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict
             from tools import delegate_detached as dd
 
             if dd.spawn_mode() == "degraded":
-                raise RuntimeError(f"background unit not started: kanban spawn failed ({error_class}) and this "
-                                   "host cannot run a detached child; no in-process fallback "
-                                   "(delegation.background_kanban_fallback: in_process restores it)")
+                raise UnitNotStarted(f"background unit not started: kanban spawn failed ({error_class}) and this "
+                                     "host cannot run a detached child; no in-process fallback "
+                                     "(delegation.background_kanban_fallback: in_process restores it)")
         _fall_back_in_process(delegation_id, record, launched, old_attempt, profile_home,
                               detached=mode == LAUNCH_DETACHED)
     except Exception:
@@ -1750,9 +1756,22 @@ def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict
     return mode
 
 
-#: t_74e34bfc: a unit that left the kanban runtime ran on THIS host, not the pool; the dispatch result says so
-#: in its first line (:func:`kanban_fallback_line`) and the #logs receipt fires at most once per cause per hour.
-RAN_LOCALLY_PREFIX = "RAN LOCALLY, NOT ON THE POOL: "
+#: t_74e34bfc: a unit that left the kanban runtime falls back to THIS host, not the pool; the dispatch result says
+#: so in its first line (:func:`kanban_fallback_line`) and the #logs receipt fires at most once per cause per hour.
+#: The line is published once the fallback attempt is reserved, BEFORE the local child is confirmed started, so it
+#: states only what is true then; a local launch that then fails delivers a result starting ``DID NOT RUN: ``.
+FALLBACK_PREFIX = "NOT ON THE POOL, FALLING BACK TO A LOCAL RUN: "
+#: A pool-placed task (``placement: "pool"``) whose lease failed open: its commands run on the host running the child.
+POOL_LOCAL_PREFIX = "NOT ON THE POOL, RUNNING LOCALLY: "
+DID_NOT_RUN_PREFIX = "DID NOT RUN: "
+
+
+class UnitNotStarted(RuntimeError):
+    """A background unit that never started any work; its text starts with :data:`DID_NOT_RUN_PREFIX`."""
+
+    def __init__(self, cause: str):
+        super().__init__(DID_NOT_RUN_PREFIX + cause)
+
 _FALLBACK_CAUSE_MAX_CHARS = 300
 _FALLBACK_NOTIFY_INTERVAL_S = 3600.0
 _FALLBACK_NOTIFY_LAST: Dict[str, float] = {}
@@ -1760,12 +1779,13 @@ _FALLBACK_NOTIFY_LOCK = threading.Lock()
 
 
 def kanban_fallback_line(delegation_id: str, runtime: Optional[str]) -> Optional[str]:
-    """``RAN LOCALLY, NOT ON THE POOL: <cause>`` when the unit fell back to a local run, else ``None``."""
+    """``NOT ON THE POOL, FALLING BACK TO A LOCAL RUN: <cause>`` when the unit fell back to a local run, else
+    ``None``. A ``none (...)`` runtime (nothing ran) never gets the line."""
     if not runtime or "kanban spawn failed" not in runtime or runtime.startswith("none"):
         return None
     with _records_lock:
         cause = (_records.get(delegation_id) or {}).get("kanban_fallback_cause")
-    return RAN_LOCALLY_PREFIX + (str(cause or "").strip() or runtime)
+    return FALLBACK_PREFIX + (str(cause or "").strip() or runtime)
 
 
 def _fallback_notify_due(reason: str) -> bool:
@@ -1782,27 +1802,44 @@ def _note_kanban_fallback_receipt(delegation_id: str, mode: str, reason: str, re
     """WARNING log every time; best-effort fleet #logs receipt via the existing sandbox-aware notify boundary at
     most once per ``reason`` (the error class) per hour."""
     logger.warning("async_delegation_runtime_fallback delegation_id=%s runtime=%s reason=%s: %s%s",
-                   delegation_id, mode, reason, RAN_LOCALLY_PREFIX, reason)
-    if not _fallback_notify_due(reason):
+                   delegation_id, mode, reason, FALLBACK_PREFIX, reason)
+    _fallback_notify(reason, f"{FALLBACK_PREFIX}delegate_task {delegation_id}: kanban spawn failed ({reason}); "
+                     f"runtime={mode}", str(record.get("profile") or "default"), delegation_id)
+
+
+def _fallback_notify(rate_key: str, message: str, profile: str, subject: str) -> None:
+    """The #logs receipt, at most once per ``rate_key`` per hour (held in process memory). Never raises."""
+    if not _fallback_notify_due(rate_key):
         return
     try:
         from gateway.kanban_watchers import _alert_notify_script, _needs_input_channels, _notify_send
 
         script = _alert_notify_script()
         if script is not None:
-            _notify_send(script, f"{RAN_LOCALLY_PREFIX}delegate_task {delegation_id}: kanban spawn failed ({reason}); "
-                         f"runtime={mode}", ["--target", _needs_input_channels()[1]],
-                         profile=str(record.get("profile") or "default"))
+            _notify_send(script, message, ["--target", _needs_input_channels()[1]], profile=profile)
     except Exception:
-        logger.warning("async_delegation_fallback_receipt_failed delegation_id=%s", delegation_id,
-                       exc_info=True)
+        logger.warning("async_delegation_fallback_receipt_failed subject=%s", subject, exc_info=True)
+
+
+def pool_local_line(task_index: Any, reason: str) -> str:
+    """``task N: NOT ON THE POOL, RUNNING LOCALLY: <reason>`` for the parent's tool result."""
+    return f"task {task_index}: {POOL_LOCAL_PREFIX}{reason}"
+
+
+def note_pool_placement_fallback(child_task_id: str, reason_key: str, detail: str, profile: str = "default") -> None:
+    """A ``placement: "pool"`` child failed open to local (t_74e34bfc): the same WARNING every time and the same
+    #logs receipt at most once per reason per hour as a kanban-spawn fallback."""
+    logger.warning("delegate_pool_placement_fallback child=%s reason=%s: %s%s",
+                   child_task_id, reason_key, POOL_LOCAL_PREFIX, detail)
+    _fallback_notify(f"pool:{reason_key}", f"{POOL_LOCAL_PREFIX}delegate_task child {child_task_id}: {detail}",
+                     profile or "default", child_task_id)
 
 
 def _refuse_in_process() -> Dict[str, Any]:
     """Fallback runner of a unit that left the kanban runtime for a detached child: when the child cannot
     spawn either, the unit errors instead of running inside the gateway (t_49e02567)."""
-    raise RuntimeError("background unit not started: kanban spawn and detached spawn both failed; no "
-                       "in-process fallback (delegation.background_kanban_fallback: in_process restores it)")
+    raise UnitNotStarted("background unit not started: kanban spawn and detached spawn both failed; no "
+                         "in-process fallback (delegation.background_kanban_fallback: in_process restores it)")
 
 
 #: Archive attempts on a held launch's card once it is parked, the pause between them, and how long the park waits for
@@ -1947,12 +1984,12 @@ def _fall_back_in_process(delegation_id: str, record: Dict[str, Any], launched: 
     if not launched.get("fenced"):
         # The card could not be archived and its runner may have started: running the unit here too
         # would put two writers on one tree. Deliver the error instead (Q1: no automatic re-run).
-        raise RuntimeError(f"background unit card {launched.get('task_id')} not fenced after a failed "
-                           f"spawn ({launched.get('error')}); not run in-process")
+        raise UnitNotStarted(f"background unit card {launched.get('task_id')} not fenced after a failed "
+                             f"spawn ({launched.get('error')}); not run in-process")
     new_attempt = _store.supersede_attempt(delegation_id, old_attempt, profile_home=profile_home,
                                            detached=detached)
     if new_attempt is None:
-        raise RuntimeError("background unit stopped before it started (attempt no longer current)")
+        raise UnitNotStarted("background unit stopped before it started (attempt no longer current)")
     with _records_lock:
         record["attempt_id"] = new_attempt
         record.pop("kanban_unit", None)  # the card-end watcher no longer owns this attempt
@@ -1960,7 +1997,7 @@ def _fall_back_in_process(delegation_id: str, record: Dict[str, Any], launched: 
         # off must already take the shared lock). Zero reserves a PID outside this gateway.
         record["execution_pid"] = 0 if detached else os.getpid()
     if not _store.mark_submitted(delegation_id, new_attempt, profile_home=profile_home):
-        raise RuntimeError("background unit stopped before it started (fallback attempt refused)")
+        raise UnitNotStarted("background unit stopped before it started (fallback attempt refused)")
 
 
 def _durable_record(delegation_id: str, profile_home: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -2110,7 +2147,7 @@ def _run_detached_unit(
         # Raise, not return: a returned payload with no per-task results classifies as a completed batch.
         cause = (f" Could not record the child in the delegation registry: "
                  f"{type(advertise_error).__name__}: {advertise_error}" if advertise_error is not None else "")
-        raise RuntimeError(f"Background delegation stopped before its detached child started work.{cause}")
+        raise UnitNotStarted(f"Background delegation stopped before its detached child started work.{cause}")
     abort = _handed_off_check(delegation_id)
     try:
         return dd.wait_for_result(spawned.job_dir, spawned.pid, spawned.create_time, spawned.popen,
