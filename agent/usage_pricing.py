@@ -3460,6 +3460,14 @@ def is_known_model(
         return False
     if route.billing_mode == "subscription_included":
         return True
+    # The registry row (config/model-meta.json) prices the id on the record path ahead of the
+    # snapshot (_resolve_pricing_entry), so it is a rate here too: a local file read, no network.
+    # Without it a registry-priced id (glm-5.3-cyber) read as unpriced to the fleet-variant gate.
+    try:
+        if _registry_pricing_entry(route) is not None:
+            return True
+    except Exception:
+        pass
     # Dynamic-catalog and endpoint-metadata routes are out of scope (see above).
     if route.billing_mode not in {"official_docs_snapshot", "unknown"}:
         return True
