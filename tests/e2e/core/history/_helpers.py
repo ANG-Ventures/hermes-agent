@@ -193,10 +193,46 @@ def model_payload(msgs: Iterable[dict[str, Any]]) -> list[tuple]:
     return [identity(m) for m in msgs if m.get("role") != "system"]
 
 
+def as_sent(persisted: list[dict], sent: list[tuple], where: str) -> list[dict]:
+    """``persisted`` as a provider receives it. The ONE stored-versus-sent difference: a failed-turn
+    boundary row is stored as its notice and sent as its wire marker (t_f9acc071). Pins that the
+    marker, never the notice, is what went out for each such row ``sent`` covers; returns the
+    mapped rows (every other row and field unchanged)."""
+    from agent.message_sanitization import neutralize_failed_turn_notice_rows
+    from agent.turn_failure_copy import failed_turn_wire_marker
+
+    rows = [m for m in persisted if m.get("role") != "system"]
+    for i, m in enumerate(rows[:len(sent)]):
+        marker = failed_turn_wire_marker(m)
+        if marker:
+            assert sent[i][:2] == ("assistant", marker), (
+                f"{where}: failed-turn row {i} was sent as {short(sent[i])}, not its wire marker {marker!r}")
+    return neutralize_failed_turn_notice_rows(persisted)
+
+
+def stored_identity(sent_msg: dict[str, Any]) -> tuple:
+    """Identity of the stored row a SENT message replays: a failed-turn wire marker maps back to the
+    notice it stands for (``as_sent`` in reverse); every other message is its own identity."""
+    from agent.turn_failure_copy import FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, failed_turn_wire_marker
+
+    for notice in (FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE):
+        row = {"role": "assistant", "content": notice}
+        if not sent_msg.get("tool_calls") and identity(sent_msg) == identity(
+                dict(row, content=failed_turn_wire_marker(row))):
+            return identity(row)
+    return identity(sent_msg)
+
+
+def failed_turn_rows(msgs: Iterable[dict[str, Any]]) -> int:
+    from agent.turn_failure_copy import failed_turn_wire_marker
+
+    return sum(1 for m in msgs if failed_turn_wire_marker(m))
+
+
 def assert_replay_equals_persisted(request: dict[str, Any], persisted: list[dict], where: str) -> None:
     """(b) The first request of turn N+1 replays exactly the persisted model history + the new user msg."""
     sent = model_payload(request["messages"])
-    want = model_payload(persisted)
+    want = model_payload(as_sent(persisted, sent[:-1], where))
     assert sent[:-1] == want, (
         f"{where}: history sent to the model != persisted history\n"
         + _list_diff(want, sent[:-1], "persisted", "sent"))
@@ -641,6 +677,8 @@ class Ledger:
         self.model_view: list[dict] | None = None
         self.counts: dict[str, int] | None = None
         self.compaction_request_idx: list[int] = []
+        # Failed-turn rows whose sent copy ``as_sent`` checked was the wire marker.
+        self.failed_turn_rows_sent = 0
         self._seen_main = 0
 
     def main(self) -> list[dict[str, Any]]:
@@ -663,7 +701,9 @@ class Ledger:
                 if self.model_view is not None:
                     assert_replay_equals_persisted(first, self.model_view, where)
                 sent = model_payload(first["messages"])
-                persisted = model_payload(model)
+                persisted = model_payload(as_sent(model, sent, where))
+                self.failed_turn_rows_sent += failed_turn_rows(
+                    [m for m in model if m.get("role") != "system"][:len(sent)])
                 assert persisted[:len(sent)] == sent, (
                     f"{where}: the durable model view does not start with what this turn sent\n"
                     + _list_diff(sent, persisted[:len(sent)], "sent", "persisted"))
@@ -672,7 +712,7 @@ class Ledger:
         for r in new:
             for m in r["messages"]:
                 if m.get("role") != "system" and not is_summary(m):
-                    self.ever.setdefault(identity(m), short(identity(m)))
+                    self.ever.setdefault(stored_identity(m), short(identity(m)))
         for m in model:
             if m.get("role") != "system" and not is_summary(m):
                 self.ever.setdefault(identity(m), short(identity(m)))

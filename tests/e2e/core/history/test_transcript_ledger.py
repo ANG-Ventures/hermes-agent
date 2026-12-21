@@ -235,6 +235,9 @@ def test_transcript_ledger(world, name):
         if name == "steer":
             # The ledger's inputs check then requires the steer row shown exactly once.
             assert script.steered == [STEER_TEXT], f"the steer never landed: {script.steered}"
+        if name == "interrupt":
+            # The interrupted turn's failed_turn close row went out as its wire marker, not the notice.
+            assert ledger.failed_turn_rows_sent > 0, "no failed-turn row was replayed to the model"
     finally:
         session.close()
     assert not script.actions, f"scripted responses never consumed: {script.actions}"
