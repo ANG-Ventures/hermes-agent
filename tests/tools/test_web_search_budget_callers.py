@@ -1,5 +1,6 @@
 """web_search budget per caller tree (t_be4fe022): one ledger and one cap per host, a per-tree
-share, a hard stop after STOP_AFTER refusals (breaker open or not), UTC-day rollover."""
+share, a hard stop after STOP_AFTER calls that returned nothing after a budget refusal (breaker
+open or not), UTC-day rollover."""
 from __future__ import annotations
 
 import json
@@ -66,7 +67,7 @@ def test_a_child_on_an_executor_thread_keeps_its_builders_tree(home, monkeypatch
 def test_entries_and_log_lines_carry_tree_delegation_and_card(home, caplog):
     caplog.set_level(logging.INFO, logger="tools.web_search_budget")
     b.record_call("exa", who("root-1", "child-1", "t_abcd"))
-    assert ledger()["callers"]["root-1"] == {"count": 1, "refused": 0, "delegation": "child-1", "card": "t_abcd"}
+    assert ledger()["callers"]["root-1"] == {"count": 1, "empty_after_refusal": 0, "delegation": "child-1", "card": "t_abcd"}
     assert any("tree=root-1 delegation=child-1 card=t_abcd" in r.getMessage() for r in caplog.records)
 
 
@@ -143,7 +144,7 @@ def test_a_refusal_names_the_reset_and_the_top_three_trees(home):
     assert "resets 00:00 UTC" in msg and "top caller trees: t1 4, t2 3, t3 2" in msg and "t4" not in msg
 
 
-# ── the stop: STOP_AFTER refusals, then a hard error, breaker open or not ─────
+# ── the stop: STOP_AFTER calls that returned nothing after a refusal ──────────
 
 class _Ok:
     def __init__(self, name, refuse=False):
@@ -170,22 +171,57 @@ def _rig(monkeypatch, providers, env, cfg):
     monkeypatch.setattr("agent.web_search_registry._keyless_tier_enabled", lambda: True)
 
 
+RING_OK = {"success": True, "data": {"web": [{"url": "https://ring.example"}]}}
+RING_FAIL = {"success": False, "error": "every keyless vendor failed"}
+
+
+def test_spent_budget_with_keyless_serving_never_stops(home, monkeypatch):
+    from plugins.web import keyless_mcp
+    _rig(monkeypatch, {"exa": _Ok("exa", refuse=True)}, {"EXA_API_KEY": "k"}, {"backend": "exa"})
+    monkeypatch.setenv("HERMES_SESSION_ID", "storm-sid")
+    spend_day()
+    with patch.object(keyless_mcp, "search_with_failover", return_value=RING_OK) as ring:
+        outs = [json.loads(web_tools.web_search_tool(f"company {i}", limit=2)) for i in range(10)]
+    assert all(o["success"] is True for o in outs)
+    assert ring.call_count == 10
+    assert b.stopped(who("storm-sid")) is None
+    assert ledger()["callers"].get("storm-sid", {}).get("empty_after_refusal", 0) == 0
+
+
 @pytest.mark.parametrize("breaker_open", [False, True])
-def test_three_refusals_then_the_hard_stop(home, monkeypatch, breaker_open):
+def test_three_empty_refused_calls_then_the_hard_stop(home, monkeypatch, breaker_open):
     from plugins.web import keyless_mcp
     _rig(monkeypatch, {"exa": _Ok("exa", refuse=True)}, {"EXA_API_KEY": "k"}, {"backend": "exa"})
     if breaker_open:
         monkeypatch.setattr("tools.web_backend_breaker.open_until", lambda name: 9e12)
     monkeypatch.setenv("HERMES_SESSION_ID", "storm-sid")
     spend_day()
-    ring_ok = {"success": True, "data": {"web": [{"url": "https://ring.example"}]}}
-    with patch.object(keyless_mcp, "search_with_failover", return_value=ring_ok) as ring:
-        outs = [json.loads(web_tools.web_search_tool(f"company {i}", limit=2)) for i in range(6)]
-    assert ring.call_count == b.STOP_AFTER == 3  # calls 4..6 never reached the keyless rescue
-    for o in outs[3:]:
-        assert o["success"] is False
-        assert "STOP: do not call web_search again today" in o["error"] and "00:00 UTC" in o["error"]
+    with patch.object(keyless_mcp, "search_with_failover", return_value=RING_FAIL) as ring:
+        outs = [json.loads(web_tools.web_search_tool(f"company {i}", limit=2)) for i in range(4)]
+        assert ring.call_count == b.STOP_AFTER == 3  # call 4 ran no hop, keyless rescue included
+    for o in outs[:3]:
+        assert o["success"] is False and "web_search refused 'exa'" in o["error"]
+    assert "STOP: do not call web_search again today" in outs[3]["error"] and "00:00 UTC" in outs[3]["error"]
     assert b.stopped(who("other-caller")) is None
+
+
+def test_one_call_with_three_refused_paid_hops_counts_once(home, monkeypatch):
+    from plugins.web import keyless_mcp
+    providers = {n: _Ok(n, refuse=True) for n in ("exa", "tavily", "parallel")}
+    env = {"EXA_API_KEY": "k", "TAVILY_API_KEY": "k", "PARALLEL_API_KEY": "k"}
+    _rig(monkeypatch, providers, env, {"backend": "exa", "search_fallbacks": ["tavily", "parallel"]})
+    monkeypatch.setattr("plugins.web.keyless_mcp.use_keyless", lambda name, key: False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "storm-sid")
+    spend_day()
+    refusals = []
+    real = b.budget_exceeded
+    monkeypatch.setattr(b, "budget_exceeded", lambda p, w: refusals.append(p) or real(p, w))
+    with patch.object(keyless_mcp, "search_with_failover", return_value=RING_FAIL):
+        out = json.loads(web_tools.web_search_tool("acme", limit=2))
+    assert out["success"] is False
+    assert refusals == ["exa", "tavily", "parallel"]
+    assert ledger()["callers"]["storm-sid"]["empty_after_refusal"] == 1
+    assert b.stopped(who("storm-sid")) is None
 
 
 # ── paid paths only ──────────────────────────────────────────────────────────
@@ -220,6 +256,7 @@ def test_rollover_across_utc_midnight(home, monkeypatch):
     spend_day()
     for _ in range(b.STOP_AFTER):
         assert b.budget_exceeded("exa", who("late"))
+        b.record_empty_after_refusal(who("late"))
     assert b.stopped(who("late"))
     monkeypatch.setattr(b, "_today", lambda: "2026-12-22")  # 23:59:59 -> 00:00:00 UTC
     assert b.stopped(who("late")) is None

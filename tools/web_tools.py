@@ -406,7 +406,8 @@ def web_search_tool(query: str, limit: int = 5) -> str:
                 _finish_debug("web_search_tool", debug_call_data)
                 return json.dumps({"success": False, "error": error_text}, indent=2, ensure_ascii=False)
             logger.info("Web search via %s: '%s' (limit: %d) [%s]", provider.name, query, limit, who.label())
-            response_data = _memoized_search(provider, query, limit)
+            with _budget.call_scope(who) as call:  # counts toward the stop only if a refused call returns nothing
+                response_data = call.result = _memoized_search(provider, query, limit)
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)

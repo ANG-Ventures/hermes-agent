@@ -7,13 +7,16 @@ keyed fallbacks (then the keyless ring) serve the rest of the day. The cap is
 per host: the true daily ceiling is the cap times the number of hosts that run paid searches.
 
 Each entry is a caller tree (the root session of a delegate_task tree, with its delegation id and
-card). One tree may spend ``CALLER_SHARE`` of the cap; after ``STOP_AFTER`` refusals in one tree,
-web_search returns a hard error until the UTC reset and runs nothing, keyless rescue included.
+card). One tree may spend ``CALLER_SHARE`` of the cap. After ``STOP_AFTER`` web_search calls in one
+tree that returned nothing after a budget refusal (every hop refused or failed, keyless rescue
+included; one count per call), web_search returns a hard error until the UTC reset and runs nothing.
+A call the keyless path served does not count, so free search keeps serving a spent paid budget.
 Paging at 80% and at exhaustion lives in a hermes-home cron that reads every host's ledger.
 """
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import json
 import logging
 import threading
@@ -31,11 +34,14 @@ DEFAULT_DAILY_BUDGET = 300
 # Operator's choice (Apollo, 2026-12-21): one delegate_task tree may spend at most 40% of the
 # day's cap (120 of 300). The largest normal tree in 14 days of Studio web_search calls used 110.
 CALLER_SHARE = 0.4
-# Operator's choice (Apollo, 2026-12-21): after 3 refusals in one tree the tool stops that tree
-# for the rest of the UTC day (12-21: one tree retried 1,155 times after the refusal).
+# Operator's choice (Apollo, 2026-12-21): after 3 calls in one tree that returned nothing after a
+# budget refusal, the tool stops that tree for the rest of the UTC day (12-21: one tree retried
+# 1,155 times after the refusal).
 STOP_AFTER = 3
 PAID_PROVIDERS = frozenset({"firecrawl", "tavily", "exa", "parallel", "perplexity", "xai", "brave", "serper", "linkup"})
 _LOCK = threading.Lock()
+# Set by call_scope() for one web_search call; budget_exceeded() marks it refused.
+_CALL: contextvars.ContextVar[Optional["_Call"]] = contextvars.ContextVar("web_search_budget_call", default=None)
 
 
 @dataclass(frozen=True)
@@ -133,7 +139,7 @@ def _ledger() -> Iterator[tuple[Path, dict]]:
 
 
 def _entry(d: dict, who: Caller) -> dict:
-    e = d["callers"].setdefault(who.tree or "?", {"count": 0, "refused": 0, "delegation": "", "card": ""})
+    e = d["callers"].setdefault(who.tree or "?", {"count": 0, "empty_after_refusal": 0, "delegation": "", "card": ""})
     if who.delegation and not e.get("delegation"):
         e["delegation"] = who.delegation
     if who.card and not e.get("card"):
@@ -148,7 +154,7 @@ def _top3(d: dict) -> str:
 
 def budget_exceeded(provider_name: str, who: Caller) -> Optional[str]:
     """A one-line refusal if ``provider_name`` is paid and the host's day cap, or the caller tree's
-    share, is reached; else None. A refusal counts toward the tree's stop."""
+    share, is reached; else None. Marks the current call_scope() refused."""
     if provider_name not in PAID_PROVIDERS:
         return None
     cap = _budget()
@@ -165,10 +171,12 @@ def budget_exceeded(provider_name: str, who: Caller) -> Optional[str]:
                    f"of {cap})")
         else:
             return None
-        _entry(d, who)["refused"] += 1
         msg = (f"web_search refused '{provider_name}': {why}; resets {_reset_at()}; "
                f"top caller trees: {_top3(d)}")
     logger.warning("%s [%s]", msg, who.label())
+    call = _CALL.get()
+    if call is not None:
+        call.refused = True
     return msg
 
 
@@ -184,15 +192,45 @@ def record_call(provider_name: str, who: Caller) -> int:
     return total
 
 
+def record_empty_after_refusal(who: Caller) -> int:
+    """Count one web_search call that returned nothing after a budget refusal; returns the tree's count."""
+    with _ledger() as (_, d):
+        e = _entry(d, who)
+        e["empty_after_refusal"] = int(e.get("empty_after_refusal", 0)) + 1
+        n = e["empty_after_refusal"]
+    logger.warning("web_search budget: call returned nothing after a refusal (%d/%d) [%s]", n, STOP_AFTER, who.label())
+    return n
+
+
+@dataclass
+class _Call:
+    refused: bool = False
+    result: Optional[dict] = None
+
+
+@contextlib.contextmanager
+def call_scope(who: Caller) -> Iterator[_Call]:
+    """One web_search call. Set ``.result``; if any paid hop was refused and the call did not
+    succeed (or raised), it counts once toward the tree's stop."""
+    call = _Call()
+    token = _CALL.set(call)
+    try:
+        yield call
+    finally:
+        _CALL.reset(token)
+        if call.refused and not (call.result or {}).get("success"):
+            record_empty_after_refusal(who)
+
+
 def stopped(who: Caller) -> Optional[str]:
-    """The hard error for a tree refused ``STOP_AFTER`` times today; None otherwise."""
+    """The hard error for a tree with ``STOP_AFTER`` empty refused calls today; None otherwise."""
     if _budget() <= 0:
         return None
     with _ledger() as (_, d):
-        refused = int((d["callers"].get(who.tree or "?") or {}).get("refused", 0))
-    if refused < STOP_AFTER:
+        empty = int((d["callers"].get(who.tree or "?") or {}).get("empty_after_refusal", 0))
+    if empty < STOP_AFTER:
         return None
     return (f"STOP: do not call web_search again today. The paid search budget for this task is spent "
-            f"until {_reset_at()} ({refused} refusals, STOP_AFTER={STOP_AFTER}); every further call "
+            f"until {_reset_at()} ({empty} calls returned nothing after a refusal, STOP_AFTER={STOP_AFTER}); every further call "
             f"fails. Finish with what you have, plan any remaining searches for after the reset, and "
             f"report what was not searched.")
