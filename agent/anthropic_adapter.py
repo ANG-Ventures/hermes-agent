@@ -5,6 +5,7 @@ payload conversion and credentials live in ``agent/anthropic_{endpoints,message_
 credentials}.py``; import them from there."""
 
 from pm import install_hint
+import functools
 import importlib
 import logging
 import math
@@ -206,7 +207,8 @@ _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
 # list is opt-IN: a missing entry 400s loudly and the error names the field,
 # while a spurious one silently removes forced tool use from a model that still
 # supports it — a capability regression no error would ever surface.  An
-# unrecognized future Claude therefore keeps forced tool choice.
+# unrecognized OLDER Claude therefore keeps forced tool choice; an unrecognized
+# NEWER one does not (``_is_unknown_newer_claude`` below).
 _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS = _OPUS_5_5_FAMILY_SUBSTRINGS
 
 # Mandatory-thinking families where "off" is sent as the vendor's stated replacement,
@@ -226,7 +228,52 @@ def off_reasoning_wire_effort(model: str) -> Optional[str]:
     """
     if not model or _accepts_thinking_disable(model):
         return None
-    return "low" if _model_matches(model, _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS) else None
+    strict = _model_matches(model, _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS) or _is_unknown_newer_claude(model)
+    return "low" if strict else None
+
+
+# An unknown Claude id NEWER than every id its family names in the tables of this module is
+# sent the strictest shape the family's newest release takes (Opus/Sonnet 5.6, Fable/Mythos
+# 5.2): thinking mandatory, "off" as adaptive at effort low, no forced tool_choice. Opus 5.5
+# and Opus/Sonnet 5.6 each shipped those restrictions while the lists above still said
+# "accepted", so every release cost a runtime PR first. A too-strict guess costs effort low
+# where off was wanted and ``auto`` where a forced call was wanted; a too-loose one 400s the
+# turn. Older, known and unparseable ids, haiku and non-Claude models are untouched.
+# Kill switch: HERMES_CLAUDE_UNKNOWN_NEWER_STRICT=0 (or false/off/no).
+_UNKNOWN_NEWER_STRICT_ENV = "HERMES_CLAUDE_UNKNOWN_NEWER_STRICT"
+_CLAUDE_FAMILY_VERSION_RE = re.compile(r"claude-(opus|sonnet|fable|mythos)-(\d+)(?:[-.](\d{1,2}))?(?!\d)")
+
+
+def _claude_family_version(model: str):
+    """``(family, (major, minor))`` from a bare, prefixed or dotted Claude id, or None.
+    A date stamp is not a minor version: ``claude-opus-4-20250514`` is opus 4.0."""
+    match = _CLAUDE_FAMILY_VERSION_RE.search((model or "").lower())
+    if not match:
+        return None
+    return match.group(1), (int(match.group(2)), int(match.group(3) or 0))
+
+
+@functools.lru_cache(maxsize=1)
+def _known_claude_family_versions() -> Dict[str, frozenset]:
+    """Every (major, minor) the id tables of this module name, per family."""
+    known: Dict[str, set] = {}
+    for key in (_LEGACY_MANUAL_THINKING_CLAUDE_SUBSTRINGS + _NO_XHIGH_CLAUDE_SUBSTRINGS
+                + _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + tuple(_ANTHROPIC_OUTPUT_LIMITS)):
+        parsed = _claude_family_version(key)
+        if parsed:
+            known.setdefault(parsed[0], set()).add(parsed[1])
+    return {family: frozenset(versions) for family, versions in known.items()}
+
+
+def _is_unknown_newer_claude(model: str) -> bool:
+    """True when ``model`` is newer than every id its family is known by (see above)."""
+    if os.environ.get(_UNKNOWN_NEWER_STRICT_ENV, "").strip().lower() in ("0", "false", "off", "no"):
+        return False
+    parsed = _claude_family_version(model)
+    if not parsed:
+        return False
+    known = _known_claude_family_versions().get(parsed[0])
+    return bool(known) and parsed[1] > max(known)
 
 # Models already reported for the forced-tool_choice downgrade. Keyed by model
 # so a fleet serving several ids still explains each one exactly once, and
@@ -337,6 +384,7 @@ def _accepts_thinking_disable(model: str) -> bool:
         _is_claude_model(model)
         and _supports_adaptive_thinking(model)
         and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS)
+        and not _is_unknown_newer_claude(model)
     )
 
 
@@ -354,14 +402,15 @@ def _accepts_forced_tool_choice(model: str) -> bool:
     Scoped to Claude, and opt-in within it.  Third-party Anthropic-Messages
     endpoints (minimax, qwen3, GLM, Kimi) have their own tool contract, and
     Claude's restriction is not evidence about them.  Unknown Claude releases
-    keep forced tool choice: the failure is asymmetric the other way from
-    ``_accepts_thinking_disable`` — a missing entry 400s loudly and names the
-    field, a spurious one silently strips a capability nothing would report.
+    keep forced tool choice only when they are older than the family's newest
+    known id; a newer one is refused it (``_is_unknown_newer_claude``).
     """
     if not _is_claude_model(model):
         return True
     m = model.lower()
-    return not any(v in m for v in _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS)
+    if any(v in m for v in _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS):
+        return False
+    return not _is_unknown_newer_claude(model)
 
 
 def _forbids_sampling_params(model: str) -> bool:

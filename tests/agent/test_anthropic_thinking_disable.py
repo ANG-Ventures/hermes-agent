@@ -125,9 +125,13 @@ class TestDisableVerdictHelper:
         for model in ("minimax-m2.7", "qwen3-max", "kimi-k2.5"):
             assert _accepts_thinking_disable(model) is False, model
 
-    def test_unknown_claude_releases_default_to_disableable(self) -> None:
-        """Mirrors _supports_adaptive_thinking: new Claude gets the modern
-        contract without a code change."""
+    def test_unknown_claude_releases_default_to_disableable(self, monkeypatch) -> None:
+        """An unknown OLDER Claude keeps the disable; an unknown NEWER one is
+        treated as thinking-mandatory unless the kill switch is off (t_64fb45ee)."""
         from agent.anthropic_adapter import _accepts_thinking_disable
 
+        monkeypatch.delenv("HERMES_CLAUDE_UNKNOWN_NEWER_STRICT", raising=False)
+        assert _accepts_thinking_disable("anthropic/claude-opus-4-9") is True
+        assert _accepts_thinking_disable("anthropic/claude-opus-6") is False
+        monkeypatch.setenv("HERMES_CLAUDE_UNKNOWN_NEWER_STRICT", "0")
         assert _accepts_thinking_disable("anthropic/claude-opus-6") is True
