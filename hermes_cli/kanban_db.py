@@ -8253,6 +8253,13 @@ def assign_task(
                 f"worker. Pass --request-changes \"<reason>\" to send it back "
                 f"(changes_requested, status ready) or land/close the PR first."
             )
+    if not sends_back:
+        # t_3846fcfa: a run retrying a step the operator recorded DONE never blocks the reassign: reclaim it first.
+        from hermes_cli.kanban_stale_crash_retry import reason as _stale_reason, stale_step
+        row = conn.execute("SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        stale = stale_step(conn, task_id) if row and row[0] == "running" and row[1] else None
+        if stale is not None:
+            reclaim_task(conn, task_id, reason=_stale_reason(stale), operator=operator)
     implementer = None
     with write_txn(conn):
         # Judge before any write, under the writer lock: the route the card
