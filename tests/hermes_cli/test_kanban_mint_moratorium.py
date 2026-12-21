@@ -204,8 +204,8 @@ def test_bad_value_or_unreadable_config_falls_back_to_the_default_list(kanban_ho
     assert kb.mint_moratorium_denied_creators() == kb.MINT_MORATORIUM_DEFAULT_DENIED
 
 
-@pytest.mark.parametrize("bad", ["noise-census", {"noise-census": True}, ["noise-census", 7], 7],
-                         ids=["scalar-string", "mapping", "mixed-list", "number"])
+@pytest.mark.parametrize("bad", ["noise-census", {"noise-census": True}, ["noise-census", 7], 7, ["", "   "]],
+                         ids=["scalar-string", "mapping", "mixed-list", "number", "blank-strings"])
 def test_value_that_is_not_a_list_of_strings_falls_back_to_the_default_and_warns(kanban_home, bad, caplog):
     """A scalar string must not become a one-entry list: that would admit every other default-listed mass filer."""
     _set_denied(kanban_home, bad)

@@ -131,74 +131,26 @@ def _admit(child_task_id: str, hosts: List[object]):
     return host, r.reservation_id
 
 
-@dataclass
-class Placement:
-    """One child's placement outcome. ``runs_on`` is the pool host name or :data:`RUNS_ON_LOCAL`; ``reason_key`` /
-    ``detail`` say why a child that asked for the pool runs locally (both None when placed or not asked)."""
-    lease: Optional[PoolLease] = None
-    note: Optional[str] = None
-    runs_on: str = "local"
-    reason_key: Optional[str] = None
-    detail: Optional[str] = None
-
-    @property
-    def fell_back(self) -> bool:
-        return self.reason_key is not None
-
-
-RUNS_ON_LOCAL = "local"
-RUNS_ON_PENDING = "pending"
-
-
-def precheck(placement) -> Optional[Tuple[str, str]]:
-    """``(reason_key, detail)`` when a task that asked for the pool is certain to run locally without leasing
-    anything (an unknown value, the knob off), else None. Dispatch time and :func:`acquire` share it."""
-    if not isinstance(placement, str) or not placement:
-        return None
-    if placement != PLACEMENT_POOL:
-        return "invalid_value", f"unknown placement value {placement!r} (only \"pool\")"
-    if mode() != MODE_OPT_IN:
-        return "knob_off", "delegation.pool_placement is off"
-    return None
-
-
-def dispatch_runs_on(placement) -> Tuple[str, Optional[str]]:
-    """Where a task's commands run, as known at dispatch: ``("local", None)`` when it did not ask for the pool,
-    ``("local", detail)`` when it asked and cannot get it, ``("pending", detail)`` when its lease is taken only
-    when the child starts."""
-    if not isinstance(placement, str) or not placement:
-        return RUNS_ON_LOCAL, None
-    pre = precheck(placement)
-    if pre is not None:
-        return RUNS_ON_LOCAL, pre[1]
-    return RUNS_ON_PENDING, "pool placement requested; the host is leased when the child starts"
-
-
 def acquire(child_task_id: str, placement) -> Tuple[Optional[PoolLease], Optional[str]]:
     """Lease a pool host for one child.
 
     ``(lease, note)`` when placed, ``(None, note)`` when the child falls back to local (the note is the loud
     transcript line), ``(None, None)`` when the task did not ask. Never raises, never waits on a queue.
     """
-    p = acquire_placement(child_task_id, placement)
-    return p.lease, p.note
-
-
-def acquire_placement(child_task_id: str, placement) -> Placement:
-    """:func:`acquire` with the outcome spelled out (:class:`Placement`). Never raises."""
     if not isinstance(placement, str) or not placement:
-        return Placement()
+        return None, None
 
-    def _fallback(reason: str, detail: str) -> Placement:
+    def _fallback(reason: str, detail: str) -> Tuple[None, str]:
         _count(f"fallback:{reason}")
         note = (f"{NOTE_PREFIX} placement \"pool\" was requested but this child runs its commands LOCALLY on "
                 f"the gateway host: {detail}.")
         logger.warning("delegate pool placement: child %s falls back to local: %s", child_task_id, detail)
-        return Placement(note=note, reason_key=reason, detail=detail)
+        return None, note
 
-    pre = precheck(placement)
-    if pre is not None:
-        return _fallback(*pre)
+    if placement != PLACEMENT_POOL:
+        return _fallback("invalid_value", f"unknown placement value {placement!r} (only \"pool\")")
+    if mode() != MODE_OPT_IN:
+        return _fallback("knob_off", "delegation.pool_placement is off")
     try:
         hosts = _pool_hosts()
     except Exception as exc:
@@ -231,7 +183,7 @@ def acquire_placement(child_task_id: str, placement) -> Placement:
     note = (f"{NOTE_PREFIX} Your terminal, file and execute_code tools run on fleet pool host {host.name} as "
             f"{host.target}, in {workspace}. None of the gateway host's files or live state are there: fetch "
             f"what you need there (git, gh), and push anything you must keep.")
-    return Placement(lease=lease, note=note, runs_on=host.name)
+    return lease, note
 
 
 def _renew_loop(lease: PoolLease) -> None:

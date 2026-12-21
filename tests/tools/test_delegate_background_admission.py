@@ -317,31 +317,3 @@ def test_clipped_schema_error_keeps_the_reason():
     text = "\n".join(_schema_lines({"schema_valid": False, "schema_errors": ["$: " + "x" * 10_000 + " is not of type 'object'"]}))
     assert "is not of type 'object'" in text
     assert "chars omitted" in text and len(text) < 1_000
-
-
-@pytest.mark.parametrize("knob", ["off", "opt_in"])
-def test_background_dispatch_states_where_each_task_runs(monkeypatch, knob):
-    """t_74e34bfc: the dispatch result names, per task, where its commands run as known now. A task that asked for
-    the pool and cannot get it (knob off) gets a loud first line; one whose lease is taken at child start reads
-    "pending" (its live transcript and the completion carry the outcome)."""
-    from tools import delegate_pool_placement as dpp
-
-    dt, seen = _seams(monkeypatch)
-    monkeypatch.setattr(dpp, "mode", lambda: knob)
-    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
-                     async_delivery=True)
-    out = dt.delegate_task(tasks=[{"goal": "investigate X on the pool", "placement": "pool"},
-                                  {"goal": "investigate Y right here"}], background=True, parent_agent=_parent())
-    if knob == "off":
-        first, rest = out.split("\n", 1)
-        assert first == "task 0: NOT ON THE POOL, RUNNING LOCALLY: delegation.pool_placement is off", out[:300]
-        payload = json.loads(rest)
-        assert payload["runs_on"] == ["local (delegation.pool_placement is off)", "local (no pool placement requested)"]
-    else:
-        payload = json.loads(out)  # nothing is certain yet: no lead line
-        assert payload["runs_on"][0].startswith("pending (") and payload["runs_on"][1].startswith("local (")
-    assert payload["status"] == "dispatched", payload
-    assert len(payload["live_transcripts"]) == 2
-    for path, want in zip(payload["live_transcripts"], payload["runs_on"]):
-        with open(path, encoding="utf-8") as fh:
-            assert fh.readline().rstrip() == f"runs on: {want}"

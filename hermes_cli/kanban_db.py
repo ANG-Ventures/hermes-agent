@@ -6199,8 +6199,9 @@ def mint_moratorium_denied_creators() -> tuple[str, ...]:
     """``kanban.mint_moratorium.denied_creators`` (board home, then profile config), lower-cased. A missing key
     or an unreadable config gives :data:`MINT_MORATORIUM_DEFAULT_DENIED`. Any value that is not a list of strings
     (a scalar string, a number, a mapping, a list holding a non-string) also gives the default and logs one WARNING
-    naming the key: coercing ``"x"`` to ``["x"]`` would silently admit every other default-listed mass filer. Only
-    an explicit ``[]`` denies nobody."""
+    naming the key: coercing ``"x"`` to ``["x"]`` would silently admit every other default-listed mass filer. A
+    non-empty list whose entries are all blank does the same (it would otherwise read as ``[]``). Only an explicit
+    ``[]`` denies nobody."""
     try:
         mm_cfg, _source = _kanban_review_setting("mint_moratorium", None)
     except Exception:
@@ -6213,7 +6214,12 @@ def mint_moratorium_denied_creators() -> tuple[str, ...]:
                      MINT_MORATORIUM_CONFIG_KEY, type(entries).__name__, entries,
                      list(MINT_MORATORIUM_DEFAULT_DENIED))
         return MINT_MORATORIUM_DEFAULT_DENIED
-    return tuple(s for s in (e.strip().lower() for e in entries) if s)
+    names = tuple(s for s in (e.strip().lower() for e in entries) if s)
+    if entries and not names:
+        _log.warning("%s holds only blank entries %r; using the built-in default deny list %s (write [] to deny nobody)",
+                     MINT_MORATORIUM_CONFIG_KEY, entries, list(MINT_MORATORIUM_DEFAULT_DENIED))
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    return names
 
 
 def mint_moratorium_denies(created_by: Optional[str], denied: Iterable[str]) -> bool:

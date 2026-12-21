@@ -482,7 +482,7 @@ kanban:
   # only these creators are refused a new card (exact names, or "prefix*").
   # <profile>/operator, human/operator names, "default" (delegate_task's spawn
   # creator) and worker follow-ups are always admitted. Unset = the built-in list; [] = nobody.
-  # Must be a list of strings: any other value (a single string too) logs a WARNING and uses the built-in list.
+  # Must be a list of strings: any other value (a single string too), or a list of only blank strings, logs a WARNING and uses the built-in list.
   # mint_moratorium:
   #   denied_creators: [pager-owner-card, gh-webhook-sweep, detached-run]
 

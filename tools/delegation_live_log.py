@@ -80,43 +80,12 @@ def _dump_json(path: Path, payload: Dict[str, Any]) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-#: The header's first line is ``runs on: <where>`` padded to this width, so :func:`set_runs_on` can rewrite it in
-#: place (a ``tail -f`` stays attached) once the child knows its host (t_74e34bfc).
-RUNS_ON_WIDTH = 200
-
-
-def _runs_on_line(runs_on: str) -> str:
-    """Exactly ``RUNS_ON_WIDTH`` UTF-8 bytes plus a newline, whatever the text."""
-    raw = _redact(_one_line(f"runs on: {runs_on}", RUNS_ON_WIDTH)).encode("utf-8")[:RUNS_ON_WIDTH]
-    text = raw.decode("utf-8", errors="ignore")
-    return text + " " * (RUNS_ON_WIDTH - len(text.encode("utf-8"))) + "\n"
-
-
-def set_runs_on(path: Any, runs_on: str) -> bool:
-    """Rewrite the transcript's first line to ``runs on: <runs_on>`` and append the same as an event line (for a
-    reader already tailing). Only a file whose first line is a padded ``runs on:`` line is touched. Never raises."""
-    if not path:
-        return False
-    with _best_effort(f"runs-on update ({path})"):
-        line = _runs_on_line(runs_on).encode("utf-8")
-        with open(path, "r+b") as fh:
-            first = fh.readline()
-            if not first.startswith(b"runs on: ") or len(first) != len(line):
-                return False
-            fh.seek(0)
-            fh.write(line)
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(f"{time.strftime('%H:%M:%S')} {'placement':<9}| {line.decode('utf-8').strip()}\n")
-        return True
-    return False
-
-
 class LiveTranscriptWriter:
     """Append-only event log for ONE subagent task. Best-effort: the first write
     failure flips ``_ok`` off and later calls become debug-logged no-ops."""
 
     def __init__(self, delegation_id: str, task_index: int, goal: str,
-                 context: Optional[str] = None, root: Optional[Path] = None, runs_on: Optional[str] = None):
+                 context: Optional[str] = None, root: Optional[Path] = None):
         self.delegation_id = delegation_id
         self.task_index = task_index
         self._ok = False
@@ -130,8 +99,7 @@ class LiveTranscriptWriter:
             d.mkdir(parents=True, exist_ok=True)
             path = d / f"task-{task_index}.log"
             path.write_text(
-                _runs_on_line(runs_on or "local")
-                + "=== Hermes subagent live transcript ===\n"
+                "=== Hermes subagent live transcript ===\n"
                 f"delegation: {delegation_id}   task: {task_index}\n"
                 f"goal: {_redact(goal_line)}\n"  # header bypasses event(), so redact here too
                 f"started: {time.strftime(_TIME_FMT)}\n"
@@ -260,7 +228,6 @@ def create_live_transcripts(
     task_list: List[Dict[str, Any]], context: Optional[str] = None,
     delegation_id: Optional[str] = None, model: Optional[str] = None,
     provider: Optional[str] = None, model_requested: Optional[str] = None,
-    runs_on: Optional[List[Optional[str]]] = None,
 ) -> tuple[Optional[str], List[Optional[LiveTranscriptWriter]], List[str]]:
     """One pre-headered writer per task + a manifest.json; prunes stale dirs.
     Returns ``(delegation_id, writers, paths)``; on any top-level failure
@@ -270,8 +237,7 @@ def create_live_transcripts(
     with _best_effort("creation"):
         # Same id shape as async_delegation's so the dir name matches the handle.
         deleg_id = delegation_id or f"deleg_{uuid.uuid4().hex[:8]}"
-        made = [LiveTranscriptWriter(deleg_id, i, str(t.get("goal", "")), context=t.get("context") or context,
-                                     runs_on=runs_on[i] if runs_on and i < len(runs_on) else None)
+        made = [LiveTranscriptWriter(deleg_id, i, str(t.get("goal", "")), context=t.get("context") or context)
                 for i, t in enumerate(task_list)]
         writers: List[Optional[LiveTranscriptWriter]] = [w if w.path is not None else None for w in made]
         paths: List[str] = [str(w.path) for w in made if w.path is not None]
