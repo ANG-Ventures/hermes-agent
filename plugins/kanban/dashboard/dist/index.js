@@ -86,6 +86,56 @@
     return body || raw;
   }
 
+  // Linear (t_a57ce071): on a board enrolled for Linear a write commits locally and the server's
+  // ``linear`` field says Linear has not confirmed it yet (pending) or holds a conflict. Never success
+  // text: only the card's detail state ``confirmed`` means Linear has it.
+  function linearReceiptText(t, res) {
+    const r = res && res.linear;
+    if (!r || !r.status) return null;
+    const reason = r.reason ? " (" + r.reason + ")" : "";
+    if (r.status === "conflict") {
+      return tx(t, "linearConflict", "Saved locally; Linear holds a conflict, not synced") + reason;
+    }
+    return tx(t, "linearPending", "Saved locally; awaiting Linear") + reason;
+  }
+
+  // The last save's receipt, kept apart from the card's current Linear state and from the
+  // transient error banner (a board refresh clears that). Scoped to the board and the card
+  // the save wrote; a later save replaces it (with null when that save carried no receipt).
+  function linearSaveReceipt(board, task, res) {
+    const r = res && res.linear;
+    if (!r || !r.status) return null;
+    return { board: board || null, task: task || null, status: r.status, reason: r.reason || null };
+  }
+
+  // The receipt to show in ``scope`` ({board} for the board banner, {board, task} for the drawer):
+  // null when it belongs to another board or card, so nothing carries over a switch.
+  function linearReceiptFor(receipt, scope) {
+    if (!receipt || !scope) return null;
+    if (receipt.board !== (scope.board || null)) return null;
+    if (scope.task !== undefined && receipt.task !== scope.task) return null;
+    return receipt;
+  }
+
+  // Drawer rows: the card's current state (from the detail load) and, separately, the last
+  // save's receipt. A conflict receipt is never hidden behind a pending/confirmed state.
+  function linearDrawerRows(t, state, receipt) {
+    const rows = [];
+    const stateText = linearStateText(t, state);
+    if (stateText) rows.push({ kind: "state", status: state.status, text: stateText });
+    const saveText = linearReceiptText(t, receipt ? { linear: receipt } : null);
+    if (saveText) rows.push({ kind: "save", status: receipt.status, text: saveText });
+    return rows;
+  }
+
+  function linearStateText(t, state) {
+    if (!state || !state.status) return null;
+    const reason = state.reason ? " (" + state.reason + ")" : "";
+    if (state.status === "confirmed") return tx(t, "linearConfirmed", "Confirmed by Linear");
+    if (state.status === "conflict") return tx(t, "linearConflictHeld", "Conflict held; not synced") + reason;
+    return tx(t, "linearAwaiting", "Saved locally; awaiting Linear") + reason;
+  }
+
   // Board column display order; any backend status not listed here renders after these.
   const COLUMN_ORDER = ["triage", "todo", "ready", "running", "blocked", "review", "done"];
   // English fallback dictionaries — used when the i18n catalog is missing
@@ -738,6 +788,9 @@
     const [config, setConfig] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    // Receipt of the last create/move on a Linear board. Its own state: loadBoard clears ``error``
+    // on every successful fetch, which would drop the receipt while the save is still pending.
+    const [linearNotice, setLinearNotice] = useState(null);
 
     const [tenantFilter, setTenantFilter] = useState("");
     const [assigneeFilter, setAssigneeFilter] = useState("");
@@ -1018,7 +1071,10 @@
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(finalPatch),
+      }).then(function (res) {
+        setLinearNotice(linearSaveReceipt(board, taskId, res));
       }).catch(function (err) {
+        setLinearNotice(null);
         setError(tx(t, "moveFailed", "Move failed: ") + parseApiErrorMessage(err));
         loadBoard();
       });
@@ -1128,6 +1184,7 @@
         if (res && res.warning) {
           setError(tx(t, "taskCreatedWarning", "Task created, but: ") + res.warning);
         }
+        setLinearNotice(linearSaveReceipt(board, res && res.task && res.task.id, res));
         loadBoard();
         loadBoardList();  // refresh counts in the switcher
         return res;
@@ -1478,6 +1535,18 @@
          onDelete: deleteSelected,
        }) : null,
         error ? h("div", { className: "text-xs text-destructive px-2" }, error) : null,
+        linearReceiptFor(linearNotice, { board: board }) ? h("div", {
+          className: "text-xs px-2 flex items-center gap-2 hermes-kanban-linear-notice hermes-kanban-linear-notice--" +
+            linearNotice.status,
+          "data-kanban-linear-notice": linearNotice.status,
+        },
+          h("span", null, (linearNotice.task ? linearNotice.task + ": " : "") +
+            linearReceiptText(t, { linear: linearNotice })),
+          h("button", {
+            type: "button", className: "underline", "aria-label": tx(t, "dismiss", "Dismiss"),
+            onClick: function () { setLinearNotice(null); },
+          }, "×"),
+        ) : null,
         taskLinkNote ? h("div", { className: "text-xs text-muted-foreground px-2", "data-kanban-task-link-missing": "" },
           taskLinkNote.failed
             ? tx(t, "taskLinkFailed", "Could not look up card {id} right now; reload to try again.", { id: taskLinkNote.id })
@@ -3700,6 +3769,9 @@
     // surface (``err``) is hidden behind the loaded ``data`` and the
     // Ready/Block/Complete buttons feel like no-ops.  See #26744.
     const [patchErr, setPatchErr] = useState(null);
+    // Receipt of the drawer's last write on a Linear board (pending / conflict), scoped to the
+    // board and card it wrote (linearReceiptFor drops it once the drawer shows another card).
+    const [lastSave, setLastSave] = useState(null);
     const [newComment, setNewComment] = useState("");
     const [uploadBusy, setUploadBusy] = useState(false);
     const [uploadErr, setUploadErr] = useState(null);
@@ -3744,7 +3816,8 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ body }),
-      }).then(function () {
+      }).then(function (res) {
+        setLastSave(linearSaveReceipt(boardSlug, props.taskId, res));
         setNewComment("");
         load();
         props.onRefresh();
@@ -3836,8 +3909,8 @@
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
-        }).then(function () { load(); props.onRefresh(); })
-          .catch(function (e) { setPatchErr(parseApiErrorMessage(e)); });
+        }).then(function (res) { setLastSave(linearSaveReceipt(boardSlug, props.taskId, res)); load(); props.onRefresh(); })
+          .catch(function (e) { setLastSave(null); setPatchErr(parseApiErrorMessage(e)); });
       }
     };
 
@@ -3987,6 +4060,7 @@
         err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
         data ? h(TaskDetail, {
           data, editing, setEditing,
+          linearSave: linearReceiptFor(lastSave, { board: boardSlug || null, task: props.taskId }),
           renderMarkdown: props.renderMarkdown,
           allTasks: props.allTasks,
           assignees: props.assignees || [],
@@ -4209,6 +4283,22 @@
             : "on",
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
+        // Linear (t_a57ce071): two rows. "Linear" is the card's state read from the board file on
+        // every load; "Last save" is this drawer's last write receipt for this card, until the next
+        // write. A held conflict in the receipt is never replaced by the state row. Absent on a
+        // board not enrolled for Linear.
+        ...linearDrawerRows(i18n, t.linear, props.linearSave).map(function (row) {
+          return h("div", {
+            key: "linear-" + row.kind,
+            className: "hermes-kanban-linear-" + row.kind + " hermes-kanban-meta-row hermes-kanban-linear-" +
+              row.kind + "--" + row.status,
+            "data-kanban-linear": row.kind,
+          },
+            h("span", { className: "hermes-kanban-meta-label" }, row.kind === "save"
+              ? tx(i18n, "linearLastSave", "Last save") : tx(i18n, "linear", "Linear")),
+            h("span", { className: "hermes-kanban-meta-value" }, row.text),
+          );
+        }),
       ),
       h(StatusActions, {
         task: t,
