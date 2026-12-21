@@ -505,6 +505,18 @@ DEFAULT_CONFIG = {
         # past the cap the primary is refused and the fallback chain serves. Protects a monthly
         # credit pool from one runaway day (2026-09-08: ~3,190 calls in 32 min). 0 = off.
         "search_daily_budget": 300,
+        # Max URLs per UTC day, per host (all profiles share it), sent to a PAID extract vendor on its
+        # keyed route (firecrawl/tavily/exa/...); a batch that would pass it is refused and a free
+        # fallback or the keyless rescue serves it. Pages #alerts at 80 % and 100 %
+        # (tools/web_extract_budget.py, t_89784cea). 0 = off. 1000: Studio transcripts 2026-12-07..20
+        # asked for 258-707 extract URLs a day (all profiles), so a normal day stays under the 80 % page;
+        # the 12-21 drain sent 4,002 URLs to Firecrawl by 15:20Z and is refused at 1000.
+        "extract_daily_budget": 1000,
+        # Fraction of extract_daily_budget one caller (delegation tree, else session) may spend in a
+        # day, so one caller cannot drain it; past it only that caller is refused. 0 or >= 1 = off.
+        # 0.3 (300 URLs): the largest normal tree in those 14 days asked for 209; the 12-21 runaway
+        # tree asked for 782 in its transcript alone.
+        "extract_caller_share": 0.3,
         # PDFs (.pdf path or HEAD Content-Type: application/pdf) are downloaded
         # and read locally (pymupdf, else pdftotext) instead of sent to a paid
         # extract vendor that bills per page. false restores vendor dispatch.
