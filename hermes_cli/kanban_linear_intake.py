@@ -290,11 +290,66 @@ def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: st
     return row[1], row[2]
 
 
+# --- t_b4f6da79 (Ace Q6 A): the provider-verified human and the one-mint grant --------------------------------------
+_SEAL = object()   # module-private: only this module's own constructors below hold it
+
+
+class VerifiedHuman:
+    """Provider evidence, read in ONE delivery, that issue ``issue_id``'s creator is Linear user ``user_id`` and a
+    person (``User.app`` exactly False, ``User.active`` exactly True). Built only by :func:`_provider_human`, which
+    the transport's issue parse calls; an id string, a label or a dict is never one."""
+    __slots__ = ("user_id", "issue_id", "_seal")
+
+    def __init__(self, user_id: str, issue_id: str, seal: object) -> None:
+        self.user_id, self.issue_id, self._seal = user_id, issue_id, seal
+
+
+def _provider_human(user_id: object, issue_id: object, app: object, active: object) -> Optional[VerifiedHuman]:
+    """The transport's parse of an issue node's ``creator { id app active }``: exact JSON booleans, never truthiness."""
+    if (isinstance(user_id, str) and user_id and isinstance(issue_id, str) and issue_id
+            and app is False and active is True):
+        return VerifiedHuman(user_id, issue_id.strip().lower(), _SEAL)
+    return None
+
+
+def verified_human(human: object, issue_id: str) -> Optional[str]:
+    """The user id a sealed :class:`VerifiedHuman` proves for ``issue_id``, else None."""
+    if type(human) is VerifiedHuman and human._seal is _SEAL and human.issue_id == issue_id.strip().lower():
+        return human.user_id
+    return None
+
+
+class _NativeGrant:
+    """One native intake mint's moratorium pass: bound to its receipt key, candidate id and verified creator. Built
+    only inside :func:`intake_issue`'s write transaction and consumed once by ``create_task`` (:func:`_grant_scope`)."""
+    __slots__ = ("key", "candidate", "creator", "_seal", "used")
+
+    def __init__(self, key: tuple, candidate: str, creator: str, seal: object) -> None:
+        self.key, self.candidate, self.creator, self._seal, self.used = key, candidate, creator, seal, False
+
+
+def _grant_scope(conn: sqlite3.Connection, grant: object, *, created_by: str, fixed_id: str, assignee: object,
+                 initial_status: str, parents: tuple) -> Optional[dict]:
+    """Called by ``create_task`` on a moratorium refusal: the scope to record when ``grant`` is this module's sealed,
+    unused grant for exactly this mint (MINTER, the candidate id derived from its key, staged, unassigned,
+    parentless, inside a write transaction), else None (the refusal stands)."""
+    if type(grant) is not _NativeGrant or grant._seal is not _SEAL or grant.used or not conn.in_transaction:
+        return None
+    key = grant.key
+    if (created_by != MINTER or assignee is not None or initial_status != STAGED_STATUS or parents
+            or fixed_id != grant.candidate
+            or candidate_task_id(Enrollment(key[0], key[1], key[2]), key[3]) != grant.candidate):
+        return None
+    grant.used = True
+    return {"enrollment_id": key[0], "workspace_id": key[1], "team_id": key[2], "issue_id": key[3],
+            "creator": grant.creator}
+
+
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated, *,
                  evidence: Optional["Evidence"] = None, admitted: Optional[frozenset] = None,
                  hold_reason: Optional[str] = None,
                  bind: Optional[Callable[[sqlite3.Connection, str], None]] = None,
-                 moratorium_human: Optional[str] = None) -> IntakeResult:
+                 human: Optional["VerifiedHuman"] = None, pinned: Optional[str] = None) -> IntakeResult:
     """Map one provider issue to exactly one local staged card, atomically.
 
     Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
@@ -312,10 +367,12 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
     the card is promoted to ``triage`` by :func:`_promote_in_txn`, which validates that bound evidence. The card is
     always minted staged first; promotion is never a raw ready flip.
 
-    ``moratorium_human`` (t_b4f6da79): the caller's provider-verified human creator id (``kanban_linear_in.
-    _verified_human``). Only when it equals ``evidence.creator``, that creator is in ``admitted`` and there is no
-    ``hold_reason``, the mint passes a moratorium that refuses :data:`MINTER`, pinned to this enrollment, issue and
-    creator and recorded on the card (``moratorium_scoped``) in the same transaction. Otherwise ignored.
+    ``human`` / ``pinned`` (t_b4f6da79): ``human`` is the sealed :class:`VerifiedHuman` the transport built from this
+    delivery's provider read; ``pinned`` the board's ``moratorium_intake`` creator. Only when the seal holds, the
+    human is ``pinned``, ``evidence.creator`` and in ``admitted``, names this issue, and there is no ``hold_reason``,
+    this mint carries a single-use :class:`_NativeGrant` that ``create_task`` checks against this exact staged,
+    unassigned, parentless candidate before it passes a moratorium refusing :data:`MINTER` (``moratorium_scoped``
+    on the card, same transaction). A string, a dict or an unsealed object is ignored.
     """
     issue_id = _check_scope(enrollment, event)
     _check_text(event)
@@ -346,11 +403,10 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         occupant = kb._fixed_id_occupant(conn, candidate)
         if occupant:
             return IntakeResult(HELD, "", f"candidate_occupied:{occupant}", candidate)
-        scoped = None
-        if (moratorium_human is not None and not hold_reason and evidence is not None
-                and evidence.creator == moratorium_human and moratorium_human in (admitted or ())):
-            scoped = {"enrollment_id": key[0], "workspace_id": key[1], "team_id": key[2], "issue_id": key[3],
-                      "creator": moratorium_human}
+        who = verified_human(human, issue_id)
+        grant = (_NativeGrant(key, candidate, who, _SEAL)
+                 if (who is not None and who == pinned and not hold_reason and evidence is not None
+                     and evidence.creator == who and who in (admitted or ())) else None)
         try:
             task_id = kb.create_task(
                 conn,
@@ -363,7 +419,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
                 workspace_kind="scratch",
                 project_id="",
                 _fixed_id=kb._FixedTaskId(candidate),
-                _moratorium_scope=scoped,
+                _native_intake_grant=grant,
             )
         except kb.FixedTaskIdOccupiedError as exc:
             return IntakeResult(HELD, "", f"candidate_occupied:{exc.where}", candidate)

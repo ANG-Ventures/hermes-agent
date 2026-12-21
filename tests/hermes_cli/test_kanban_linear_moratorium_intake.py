@@ -14,6 +14,7 @@ from hermes_cli import kanban_backend_setting as kbs
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as kli
+from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_native_intake import (NATIVE, NATIVE_B, STRANGER, _board, _candidate,
                                                              _cards, _native)
 from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, NS, ORG, PERSON, TEAM
@@ -25,7 +26,7 @@ HUMAN = {"app": False, "active": True}
 VERIFIED = "creator { id app active }"
 
 
-class UserFake(FakeLinear):
+class UserFake(RecoveryLinear):
     """FakeLinear whose issue node answers ``creator { id app active }`` only when the query asks for it."""
 
     def post(self, url, body, headers, timeout):
@@ -43,7 +44,7 @@ def _approval(**over) -> dict:
     return {"workspace_id": ORG, "team_id": TEAM, "namespace": NS, "board": "default", "creator": PERSON} | over
 
 
-def _setup(tmp_path, monkeypatch, *, approval=None, creators=(PERSON,), deny=True, flag=True):
+def _setup(tmp_path, monkeypatch, *, approval=None, creators=(PERSON,), deny=True, flag=True, extra=""):
     fake = UserFake()
     _inject(monkeypatch, fake)
     _board(tmp_path, monkeypatch, creators=list(creators))
@@ -51,6 +52,7 @@ def _setup(tmp_path, monkeypatch, *, approval=None, creators=(PERSON,), deny=Tru
     text = cfg.read_text(encoding="utf-8")
     if approval is not None:
         text += f"        moratorium_intake: {json.dumps(approval)}\n"
+    text += extra
     if deny:
         text += "  mint_moratorium:\n    denied_creators: [linear-intake]\n"
     cfg.write_text(text, encoding="utf-8")
@@ -147,44 +149,116 @@ def test_switch_off_holds_as_before_and_switching_on_mints_the_same_id(tmp_path,
     (PERSON, None, "creator_app_unproven"),
     (STRANGER, HUMAN, "creator_not_pinned"),
 ])
+@pytest.mark.parametrize("deny", [True, False], ids=["deny-linear-intake", "default-deny-list"])
 def test_unverified_issue_is_refused_and_consumed_without_starving_the_valid_one(
-        tmp_path, monkeypatch, all_assignees_spawnable, creator, user, why):
-    fake = _setup(tmp_path, monkeypatch, approval=_approval())
+        tmp_path, monkeypatch, all_assignees_spawnable, creator, user, why, deny):
+    fake = _setup(tmp_path, monkeypatch, approval=_approval(), deny=deny)
+    assert (kli.MINTER in kb.mint_moratorium_denied_creators()) is deny
     _person(fake, iid=NATIVE_B, creator=creator, user=user, title="bravo synthetic")
     _person(fake)
     step = cli("linear-sync")
     assert step["exit"] == 0, step
+    assert "intake=1 " in step["stdout"] and "rejected=1 " in step["stdout"], step   # refused before any mint
     with contextlib.closing(kb.connect()) as conn:
         assert _cards(conn) == [card := _candidate(conn)] and kb.get_task(conn, card).status == "triage"
-        assert _candidate(conn, NATIVE_B) not in _cards(conn)
+        assert conn.execute("SELECT COUNT(*) FROM linear_intake_receipts").fetchone()[0] == 1
         assert _cursor(conn) is not None   # consumed: the cursor moved past the page
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:   # replay: still one card, still nothing for the refused issue
+        assert _cards(conn) == [card] and conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == 0
     from hermes_cli import kanban_linear_in as li
     enr = li.InEnrollment("ns", "e", kli.Enrollment("e", ORG, TEAM), intake_creators=frozenset({PERSON}),
                           moratorium_creator=PERSON)
+    app, active = ((user or {}).get(k) for k in ("app", "active"))
     it = li.RemoteIssue(NATIVE_B, ORG, TEAM, "2026-12-21T00:00:00.000Z", "x", creator=creator,
-                        creator_app=(user or {}).get("app") if isinstance((user or {}).get("app"), bool) else None,
-                        creator_active=(user or {}).get("active")
-                        if isinstance((user or {}).get("active"), bool) else None)
-    assert li._verified_human(enr, it) is None and li._human_refusal(enr, it) == why
+                        creator_app=app if isinstance(app, bool) else None,
+                        creator_active=active if isinstance(active, bool) else None,
+                        verified_human=kli._provider_human(creator, NATIVE_B, app, active))
+    assert li._verified_human(enr, it, NATIVE_B) is None and li._human_refusal(enr, it, NATIVE_B) == why
 
 
 def test_ordinary_automation_and_a_bare_minter_stay_refused(tmp_path, monkeypatch, all_assignees_spawnable):
-    _setup(tmp_path, monkeypatch, approval=_approval(), deny=False)
-    kb.mint_moratorium_flag().parent.mkdir(parents=True, exist_ok=True)
-    scope = {"creator": PERSON}
+    _setup(tmp_path, monkeypatch, approval=_approval())
+    fixed = kb._FixedTaskId("t_0badc0de")
     with contextlib.closing(kb.connect()) as conn:
-        with pytest.raises(kb.MintMoratoriumError):   # a default-listed mass filer: the scope is not for it
-            kb.create_task(conn, title="x", created_by="pager-owner-card", _moratorium_scope=scope,
-                           _fixed_id=kb._FixedTaskId("t_0badc0de"))
-    cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text(encoding="utf-8") + "  mint_moratorium:\n    denied_creators: [linear-intake]\n",
-                   encoding="utf-8")
-    with contextlib.closing(kb.connect()) as conn:
-        with pytest.raises(kb.MintMoratoriumError):   # linear-intake with no scope: no global exception
+        with pytest.raises(kb.MintMoratoriumError):   # linear-intake with no grant: no global exception
             kb.create_task(conn, title="y", created_by=kli.MINTER)
-        with pytest.raises(kb.MintMoratoriumError):   # a scope without the intake's fixed id is not honoured
-            kb.create_task(conn, title="z", created_by=kli.MINTER, _moratorium_scope=scope)
+        with pytest.raises(TypeError):                # the old caller-supplied scope is gone
+            kb.create_task(conn, title="z", created_by=kli.MINTER, _fixed_id=fixed,
+                           _moratorium_scope={"creator": PERSON})
+        for fake_grant in ({"creator": PERSON}, PERSON, "moratorium_scoped", object(),
+                           kli._NativeGrant(("e", ORG, TEAM, NATIVE), "t_0badc0de", PERSON, object())):
+            with pytest.raises(kb.MintMoratoriumError):   # a label, dict, string or unsealed grant authorizes nothing
+                kb.create_task(conn, title="w", created_by=kli.MINTER, assignee=None,
+                               initial_status=kli.STAGED_STATUS, _fixed_id=fixed, _native_intake_grant=fake_grant)
         assert _cards(conn) == []
+
+
+def _intake(conn, human, *, pinned=PERSON, creator=PERSON, iid=NATIVE):
+    return kli.intake_issue(
+        conn, kli.Enrollment("enr-synthetic", ORG, TEAM),
+        kli.IssueCreated(workspace_id=ORG, team_id=TEAM, issue_id=iid, title="t", description="d"),
+        evidence=kli.Evidence(creator, "2026-12-21T00:00:00.000Z"), admitted=frozenset({PERSON}),
+        human=human, pinned=pinned)
+
+
+@pytest.mark.parametrize("human,pinned", [
+    (PERSON, PERSON),                                          # a matching creator string
+    ({"user_id": PERSON, "issue_id": NATIVE}, PERSON),         # a raw dictionary
+    (kli.VerifiedHuman(PERSON, NATIVE, object()), PERSON),     # a lookalike with a forged seal
+    ("sealed-other-issue", PERSON),                            # sealed evidence, but for another issue
+    ("sealed", STRANGER),                                      # sealed evidence, but not the pinned creator
+    ("sealed", None),                                          # sealed evidence on a board with no approval
+])
+def test_caller_supplied_evidence_cannot_authorize_a_mint(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                          human, pinned):
+    _setup(tmp_path, monkeypatch, approval=_approval())
+    human = {"sealed": kli._provider_human(PERSON, NATIVE, False, True),
+             "sealed-other-issue": kli._provider_human(PERSON, NATIVE_B, False, True)}.get(human, human) \
+        if isinstance(human, str) else human
+    with contextlib.closing(kb.connect()) as conn:
+        with pytest.raises(kb.MintMoratoriumError):
+            _intake(conn, human, pinned=pinned)
+        assert _cards(conn) == []
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'linear_intake_receipts'").fetchone() or \
+            conn.execute("SELECT COUNT(*) FROM linear_intake_receipts").fetchone()[0] == 0
+        assert _intake(conn, kli._provider_human(PERSON, NATIVE, False, True)).outcome == kli.CREATED   # control
+
+
+def test_grant_is_single_use_and_bound_to_the_staged_unassigned_candidate(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch, approval=_approval())
+    key = ("enr-synthetic", ORG, TEAM, NATIVE)
+    cand = kli.candidate_task_id(kli.Enrollment(*key[:3]), NATIVE)
+    ok = dict(created_by=kli.MINTER, fixed_id=cand, assignee=None, initial_status=kli.STAGED_STATUS, parents=())
+    with contextlib.closing(kb.connect()) as conn:
+        with kb.write_txn(conn):
+            for bad in (dict(created_by="pager-owner-card"), dict(fixed_id="t_0badc0de"), dict(assignee="coder"),
+                        dict(initial_status="ready"), dict(parents=("t_00000001",))):
+                assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL), **(ok | bad)) is None
+            grant = kli._NativeGrant(key, cand, PERSON, kli._SEAL)
+            assert kli._grant_scope(conn, grant, **ok)["creator"] == PERSON
+            assert kli._grant_scope(conn, grant, **ok) is None   # consumed
+        assert kli._grant_scope(conn, kli._NativeGrant(key, cand, PERSON, kli._SEAL), **ok) is None   # no txn
+
+
+def test_restored_or_unsealed_issue_fields_are_not_evidence():
+    from hermes_cli import kanban_linear_in as li
+    enr = li.InEnrollment("ns", "e", kli.Enrollment("e", ORG, TEAM), intake_creators=frozenset({PERSON}),
+                          moratorium_creator=PERSON)
+    it = li.RemoteIssue(NATIVE, ORG, TEAM, "2026-12-21T00:00:00.000Z", "x", creator=PERSON,
+                        creator_app=False, creator_active=True)   # app/active as a restored record might carry them
+    assert li._verified_human(enr, it, NATIVE) is None and li._human_refusal(enr, it, NATIVE) == "creator_unsealed"
+
+
+def test_non_opted_board_under_the_default_deny_list_is_unchanged(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = _setup(tmp_path, monkeypatch, approval=None, deny=False)
+    _person(fake, iid=NATIVE_B, creator=STRANGER, title="bravo synthetic")
+    _person(fake)
+    assert cli("linear-sync")["exit"] == 0
+    assert not any(VERIFIED in q for q in fake.issue_queries)
+    with contextlib.closing(kb.connect()) as conn:   # pre-existing #1173 behaviour: listed creator triage,
+        assert kb.get_task(conn, _candidate(conn)).status == "triage"   # stranger staged blocked
+        assert kb.get_task(conn, _candidate(conn, NATIVE_B)).status == kli.STAGED_STATUS
 
 
 # --- approval shape: pinned, separate, default off ---------------------------------------------------------------
@@ -213,15 +287,46 @@ def test_approval_is_refused_unless_pinned_exactly(entry):
     assert kbs.MORATORIUM_INTAKE_KEY not in (kbs._linear_entry(section, "default") or {})
 
 
-def test_shared_team_refuses_the_approval_and_checkpoint_key_is_compatible():
-    entry = _entry(recovery_checkpoint=True) if kbs.CHECKPOINT_KEY == "recovery_checkpoint" else _entry(
-        **{kbs.CHECKPOINT_KEY: True})
+def test_shared_team_refuses_the_approval():
+    entry = _entry(**{kbs.CHECKPOINT_KEY: True})
     section = {"linear": {"boards": {"default": entry}}}
     assert kbs.moratorium_intake_creator("default", entry, section) == PERSON
-    got = kbs._linear_entry(section, "default")
-    assert got[kbs.MORATORIUM_INTAKE_KEY] == PERSON and got[kbs.CHECKPOINT_KEY] is True
     shared = {"linear": {"boards": {"default": entry, "other": {"team_id": TEAM}}}}
     assert kbs.moratorium_intake_creator("default", entry, shared) is None
+
+
+def test_checkpoint_enabled_sync_replay_and_fresh_recovery(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A real checkpoint-enabled board: sync, replay, then a cold ``--rebuild`` from the provider and the witness."""
+    import sqlite3
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_recovery as recovery
+    from tests.hermes_cli.test_kanban_linear_checkpoint import cold
+    fake = _setup(tmp_path, monkeypatch, approval=_approval(),
+                  extra=f"        {kbs.CHECKPOINT_KEY}: true\n        send: deferred\n")
+    _person(fake)
+    first = cli("linear-sync")
+    assert first["exit"] == 0 and "checkpoint: confirmed" in first["stdout"], first
+    for _ in range(2):
+        again = cli("linear-sync")
+        assert again["exit"] == 0 and "checkpoint: confirmed" in again["stdout"], again
+        assert "intake: created" not in again["stdout"], again
+    with contextlib.closing(kb.connect()) as conn:
+        assert _cards(conn) == [card := _candidate(conn)]
+        assert kb.get_task(conn, card).status == "triage" and _receipts(conn, card) == 1
+        assert conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == 0
+    assert cp.read(cp._path(kb.kanban_db_path().resolve()))["state"] == "clean"
+    cold(tmp_path, monkeypatch)
+    rec = cli("linear-sync", "--rebuild")
+    assert rec["exit"] == 0, rec
+    assert "completeness=matched-to-checkpoint" in rec["stdout"] and "not dispatchable" in rec["stdout"], rec
+    assert "staged=1 " in rec["stdout"], rec
+    cache = recovery.location("default")[0]
+    with contextlib.closing(sqlite3.connect(f"file:{cache}?mode=ro", uri=True)) as staged:
+        rows = staged.execute("SELECT task_id, issue_id, status, assignee, execution_permitted"
+                              " FROM linear_stage_cards").fetchall()
+        assert rows == [(card, NATIVE, kli.STAGED_STATUS, None, 0)]   # same id, staged, unassigned, not executable
+        details = json.loads(staged.execute("SELECT details FROM linear_stage_recovery WHERE task_id = ?",
+                                            (card,)).fetchone()[0])
+        assert details["record_status"] == "triage"
 
 
 # --- rollback, restart, concurrency -------------------------------------------------------------------------------
@@ -256,7 +361,8 @@ def test_concurrent_replay_mints_one_card(tmp_path, monkeypatch, all_assignees_s
                 gate.wait()
                 results.append(kli.intake_issue(
                     c, enr, event, evidence=kli.Evidence(PERSON, "2026-12-21T00:00:00.000Z"),
-                    admitted=frozenset({PERSON}), moratorium_human=PERSON).outcome)
+                    admitted=frozenset({PERSON}), human=kli._provider_human(PERSON, NATIVE, False, True),
+                    pinned=PERSON).outcome)
         except Exception as exc:   # surfaced below
             errors.append(exc)
 

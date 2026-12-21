@@ -6169,9 +6169,6 @@ MINT_MORATORIUM_DEFAULT_DENIED = (
 # delegate_task's kanban spawn path (tools/async_delegation_kanban.launch_unit) mints with
 # ``created_by=<session profile>``: ``HERMES_SESSION_PROFILE``, else ``"default"``.
 DELEGATE_SPAWN_DEFAULT_CREATOR = "default"
-# t_b4f6da79 (Ace Q6 A): the only minter create_task's private ``_moratorium_scope`` is honoured for, and only with
-# ``_fixed_id`` (the intake's deterministic id). The caller (kanban_linear_intake.intake_issue) proves the scope.
-MORATORIUM_SCOPED_MINTERS = ("linear-intake",)
 
 
 class MintMoratoriumError(ValueError):
@@ -6847,7 +6844,7 @@ def create_task(
     signature: Optional[str] = None,
     signature_reuse: bool = True,
     _fixed_id: Optional[_FixedTaskId] = None,
-    _moratorium_scope: Optional[dict] = None,
+    _native_intake_grant: Optional[object] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -7211,14 +7208,19 @@ def create_task(
     try:
         check_mint_moratorium(created_by, creator_task_id)
     except MintMoratoriumError as exc:
-        if _moratorium_scope and exc.created_by in MORATORIUM_SCOPED_MINTERS and _fixed_id is not None:
-            # t_b4f6da79: one linear-intake mint of a provider-verified human's issue (kanban_linear_intake)
-            moratorium_scoped = {"created_by": exc.created_by, "scope": dict(_moratorium_scope)}
-        elif not force_reason:
+        if _native_intake_grant is not None and isinstance(_fixed_id, _FixedTaskId):
+            # t_b4f6da79: one native Linear intake mint of a provider-verified human's issue; the intake module
+            # checks its own sealed, single-use grant against exactly this staged, unassigned, parentless mint.
+            from hermes_cli import kanban_linear_intake as _kli
+            scope = _kli._grant_scope(conn, _native_intake_grant, created_by=exc.created_by,
+                                      fixed_id=_fixed_id.task_id, assignee=assignee,
+                                      initial_status=initial_status, parents=tuple(parents or ()))
+            moratorium_scoped = {"created_by": exc.created_by, "scope": scope} if scope else None
+        if moratorium_scoped is None and not force_reason:
             _ledger_mint_cap(conn, "moratorium_refused", created_by=exc.created_by, title=(title or "")[:120],
                              idempotency_key=idempotency_key)
             raise
-        else:
+        if moratorium_scoped is None:
             moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
     try:
         check_factory_first(title, body, creator_task_id)

@@ -2157,6 +2157,7 @@ class LinearTransport:
                                   title=n.get("title"), description="" if desc is None else desc,
                                   comments=comments, native=True, creator=creator, hold=hold,
                                   creator_app=app, creator_active=active,
+                                  verified_human=intake._provider_human(creator, n.get("id"), app, active),
                                   state_type=state.get("type") if isinstance(state.get("type"), str) else None)
         task = str(meta["task_id"])
         if "native" in meta and meta["native"] != n["id"]:

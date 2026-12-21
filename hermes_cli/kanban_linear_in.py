@@ -113,6 +113,9 @@ class RemoteIssue:
     state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
     creator_app: Optional[bool] = None      # native only: Linear User.app, read only on a moratorium_intake board
     creator_active: Optional[bool] = None   # native only: Linear User.active (None = not read or not a bool)
+    # native only, t_b4f6da79: the transport's sealed kanban_linear_intake.VerifiedHuman for this read (None = not
+    # read, or not proven a person); the only evidence a moratorium_intake board admits. Never restored or built here.
+    verified_human: Optional[object] = None
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
@@ -370,19 +373,20 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
                                                 else CREATOR_UNKNOWN)
     if why is None and it.state_type not in ACTIVE_STATE_TYPES:
         why = NOT_ACTIVE.format(kind=it.state_type or "unknown")
+    if enr.moratorium_creator is not None and intake._receipt_row(conn, enr.intake, iid) is None:
+        # t_b4f6da79: a moratorium_intake board admits only its pinned, provider-verified person, whatever the deny
+        # list says: anything else is refused BEFORE any mint and consumed, so it never holds the cursor.
+        refusal = _human_refusal(enr, it, iid) or (why and "state_not_active")
+        if refusal:
+            report.rejected.append((iid, "human_only:" + refusal))
+            return False
     try:
         res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
             workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
             description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
             admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid),
-            moratorium_human=_verified_human(enr, it) if why is None else None)
-    except kb.MintMoratoriumError:
-        if enr.moratorium_creator is None:   # not opted in: unchanged, held
-            report.intake_held.append((iid, "mint_moratorium", None))
-            return True
-        report.rejected.append((iid, "mint_moratorium:" + _human_refusal(enr, it)))   # consumed: never stalls
-        return False
-    except (kb.MintBreakerError, kb.MintCapError) as exc:
+            human=it.verified_human, pinned=enr.moratorium_creator)
+    except (kb.MintMoratoriumError, kb.MintBreakerError, kb.MintCapError) as exc:
         # The mint door rolled back both the card and its receipt. Do not consume this delivery.
         report.intake_held.append((iid, {kb.MintMoratoriumError: "mint_moratorium",
                                          kb.MintBreakerError: "mint_breaker",
@@ -407,8 +411,10 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     return False
 
 
-def _human_refusal(enr: InEnrollment, it: RemoteIssue) -> str:
-    """Why a native issue is not the pinned verified human (reported, never a routing input)."""
+def _human_refusal(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[str]:
+    """Why a native issue is not the pinned verified human (reported, never a routing input); None = it is."""
+    if _verified_human(enr, it, iid):
+        return None
     if it.creator is None:
         return "creator_missing"
     if it.creator != enr.moratorium_creator:
@@ -417,15 +423,16 @@ def _human_refusal(enr: InEnrollment, it: RemoteIssue) -> str:
         return "creator_app" if it.creator_app is True else "creator_app_unproven"
     if it.creator_active is not True:
         return "creator_inactive" if it.creator_active is False else "creator_active_unproven"
-    return "not_admitted"
+    return "creator_unsealed"   # app/active read as a person, but no sealed provider evidence for this issue
 
 
-def _verified_human(enr: InEnrollment, it: RemoteIssue) -> Optional[str]:
-    """t_b4f6da79: the pinned creator id when this delivery's provider read proves the issue's creator is that
-    exact person (``app`` exactly False, ``active`` exactly True), else None. Never from text or metadata."""
+def _verified_human(enr: InEnrollment, it: RemoteIssue, iid: str) -> Optional[str]:
+    """t_b4f6da79: the pinned creator id when the transport's sealed evidence for THIS issue proves its creator is
+    that exact person (``app`` exactly False, ``active`` exactly True), else None. Never from text or metadata."""
+    who = intake.verified_human(it.verified_human, iid)
     if (enr.moratorium_creator is not None and enr.intake_scope_hold is None and it.hold is None
-            and it.creator == enr.moratorium_creator and it.creator_app is False and it.creator_active is True):
-        return it.creator
+            and who == enr.moratorium_creator and it.creator == who):
+        return who
     return None
 
 
