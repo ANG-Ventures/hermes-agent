@@ -1621,7 +1621,15 @@ def _duet_body(row: Mapping[str, Any]) -> str:
     """``every claude-duet turn slot busy at our provider (ours, not Anthropic),
     nothing sent`` (t_64f7789f): the provider's own code, and for a lane name
     it passed through, that name."""
-    return _duet_entry(row).cause.format(name=row.get("duet_code") or row.get("duet_type"))
+    return _duet_entry(row).cause.format(name=_duet_name(row.get("duet_code")))
+
+
+def _duet_name(code: Any) -> str:
+    """A pass-through lane name as it may appear in a chat notice: the provider
+    relays whatever the lane named, so only identifier characters survive, capped
+    (Prism d5e2d58e830d: no markup, mentions or line breaks in the banner)."""
+    name = re.sub(r"[^A-Za-z0-9_.:-]", "", str(code or ""))[:48]
+    return name or "unnamed"
 
 
 def _budget_cut_body(row: Mapping[str, Any], seat_names: bool) -> str:

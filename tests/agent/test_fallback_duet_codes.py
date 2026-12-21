@@ -299,6 +299,36 @@ def test_each_family_renders_named_head_and_rider(_home, monkeypatch, code, typ,
     assert not row["_dead_lettered"]
 
 
+def test_pass_through_lane_name_is_sanitized_in_the_notice(_home, monkeypatch):
+    """Prism d5e2d58e830d: a lane name the provider passed through reaches chat
+    as identifier characters only (no line break, mention or markup)."""
+    from agent.error_classifier import FailoverReason
+
+    row = _notice(_home, monkeypatch, _err("EVIL\n@everyone **x**", "duet_error", 502),
+                  FailoverReason.server_error)
+    text = row["notice_text"]
+    assert "\n" not in text and "@" not in text and "*" not in text, text
+    assert "duet lane error EVILeveryonex, the task may have been sent" in text, text
+    assert fp._duet_name("") == "unnamed" and len(fp._duet_name("A" * 200)) == 48
+
+
+def test_duet_size_rejection_compacts_never_fails_over():
+    """Prism b4720a179391: the compact-or-fail-over decision is the error
+    classifier's, and it sends the provider's context_length_exceeded 400 to
+    compression with no fallback; the table class only names the notice."""
+    from agent.error_classifier import FailoverReason, classify_api_error
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    body = {"error": {"message": "This model's maximum context length is 62901 bytes per turn "
+                                 "(one Duet message); the request is 70000 bytes. Shorten the "
+                                 "conversation.",
+                      "type": "invalid_request_error", "code": "context_length_exceeded"}}
+    for b in (body, body["error"]):
+        v = classify_api_error(_Err(b, 400, {}), provider="claude-duet", model="duet")
+        assert v.reason == FailoverReason.context_overflow, v
+        assert v.should_compress is True and v.should_fallback is False, v
+
+
 # ── what each family arms (D-4) ────────────────────────────────────────────
 
 from tests.agent.test_fallback_policy import (  # noqa: E402,F401  (wired is a fixture)
@@ -330,6 +360,9 @@ def test_no_slot_arms_a_short_cooldown_then_retries_duet(wired):
     st = _state(a)
     assert st is not None and st.active and st.cls == "pool_pressure"
     assert st.until_epoch - time.time() <= fp.compute_cooldown_s("pool_pressure", 0) * 1.11
+    # Prism 448edb70f400: inside the cooldown the session stays on the fallback.
+    assert st.until_epoch > time.time()
+    assert _restore(a) is False and (a.provider, a.model) == DTLR
     _age_episode(a, until_ago=1.0, fallback_idle=60)     # fallback still warm
     assert _restore(a) is True
     assert (a.provider, a.model) == DUET
@@ -369,3 +402,5 @@ def test_duet_cooldown_branch_needs_the_duet_primary():
         st.last_fallback_call_epoch = now - 60
         d = fp.restore_allowed(st, now, primary_provider=prov)
         assert (d.branch == fp.DUET_COOLDOWN_BRANCH) is want, (prov, cls, d)
+        st.until_epoch = now + 60       # cooldown not yet passed: never returns
+        assert fp.restore_allowed(st, now, primary_provider=prov).allowed is False
