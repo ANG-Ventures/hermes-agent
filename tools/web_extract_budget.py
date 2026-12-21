@@ -86,22 +86,25 @@ def admit(provider_name: str, n_urls: int) -> Optional[str]:
         return None
     who = _wsb.caller()
     ccap = _caller_cap(cap)
-    with _wsb._ledger(LEDGER) as (_, d):
-        used = sum(d["counts"].values())
-        entry = _wsb._entry(d, who)
-        mine = int(entry.get("count", 0))
-        if used + n_urls > cap:
-            why = f"this host's paid extract budget is spent ({used}/{cap} URLs today, web.extract_daily_budget)"
-        elif ccap and mine + n_urls > ccap:
-            why = (f"this caller tree used its share ({mine}/{ccap} URLs, CALLER_SHARE={CALLER_SHARE} "
-                   f"of {cap})")
-        else:
-            d["counts"][provider_name] = d["counts"].get(provider_name, 0) + n_urls
-            entry["count"] = mine + n_urls
-            logger.info("web_extract budget: counted %d URL(s) via %s %d/%d [%s]",
-                        n_urls, provider_name, used + n_urls, cap, who.label())
-            return None
-        msg = (f"web_extract refused '{provider_name}' for {n_urls} URL(s): {why}; resets {_wsb._reset_at()}; "
-               f"top caller trees: {_wsb._top3(d)}")
+    try:
+        with _wsb._ledger(LEDGER) as (_, d):
+            used = sum(d["counts"].values())
+            entry = _wsb._entry(d, who)
+            mine = int(entry.get("count", 0))
+            if used + n_urls > cap:
+                why = f"this host's paid extract budget is spent ({used}/{cap} URLs today, web.extract_daily_budget)"
+            elif ccap and mine + n_urls > ccap:
+                why = (f"this caller tree used its share ({mine}/{ccap} URLs, CALLER_SHARE={CALLER_SHARE} "
+                       f"of {cap})")
+            else:
+                d["counts"][provider_name] = d["counts"].get(provider_name, 0) + n_urls
+                entry["count"] = mine + n_urls
+                logger.info("web_extract budget: counted %d URL(s) via %s %d/%d [%s]",
+                            n_urls, provider_name, used + n_urls, cap, who.label())
+                return None
+            msg = (f"web_extract refused '{provider_name}' for {n_urls} URL(s): {why}; resets {_wsb._reset_at()}; "
+                   f"top caller trees: {_wsb._top3(d)}")
+    except _wsb.LedgerUnreadable as exc:  # fail toward the cap; counted nowhere
+        msg = f"web_extract refused '{provider_name}' for {n_urls} URL(s): {exc}; nothing counted"
     logger.warning("%s [%s]", msg, who.label())
     return msg
