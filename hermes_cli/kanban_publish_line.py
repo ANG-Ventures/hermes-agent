@@ -21,7 +21,7 @@ _KINDS = frozenset({"measure", "review"})
 
 
 def wants_no_publish_line(body: Optional[str], assignee: Optional[str]) -> bool:
-    a = (assignee or "").strip().lower()
+    a = assignee or ""   # byte-exact: assignees are stored canonical (identifier-key lint)
     if any(a == r or a.startswith(r + "-") for r in RESEARCH_ASSIGNEES):
         return True
     for m in _KIND_LINE.finditer(body or ""):
