@@ -333,3 +333,26 @@ def test_usage_and_context_emit_the_same_reasoning_line(tmp_path, monkeypatch, e
     assert _line_after_model(usage_lines) == expected
     assert [l for l in usage_lines if l.startswith("• Reasoning:")] == \
            [l for l in context_lines if l.startswith("• Reasoning:")]
+
+
+# --------------------------------------------------------------------------- #
+# Opus/Sonnet 5.6 reject a thinking disable; "off" goes out as adaptive at
+# effort low (t_87a1d18a, Prism 1293700c7b8a). The ledger records the effort
+# that ran, the saved preference stays a disable.
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("model", ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5.6"])
+def test_off_on_5_6_messages_records_the_low_effort_that_ran(model):
+    agent = SimpleNamespace(reasoning_config={"enabled": False, "effort": "none"},
+                            model=model, api_mode="anthropic_messages")
+    assert _effort(agent, CALL) == "low"
+    assert agent.reasoning_config == {"enabled": False, "effort": "none"}
+
+
+@pytest.mark.parametrize("model,api_mode", [
+    ("claude-opus-5-5", "anthropic_messages"),   # omits thinking on off: unchanged
+    ("claude-sonnet-5-5", "anthropic_messages"),  # accepts the disable
+    ("claude-opus-5.6", "chat_completions"),      # no Messages substitution on this route
+])
+def test_off_elsewhere_still_records_none(model, api_mode):
+    agent = SimpleNamespace(reasoning_config={"enabled": False}, model=model, api_mode=api_mode)
+    assert _effort(agent, CALL) == "none"

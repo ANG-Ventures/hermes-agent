@@ -1029,6 +1029,24 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://www.anthropic.com/claude-opus-5-5",
         pricing_version="anthropic-opus-5-5-2026-09",
     ),
+    # ── Anthropic Claude Opus 5.6 ────────────────────────────────────────
+    # Released 2026-12-21. Input/output $4/$20 per MTok from the announcement
+    # (https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6); cache read $0.20
+    # and cache write $5.00 from models.dev anthropic.models.claude-opus-5-6.cost
+    # (fetched 2026-12-21; same 4/20 there). No fast-mode SKU is priced: no source
+    # lists one for 5.6 yet.
+    (
+        "anthropic",
+        "claude-opus-5-6",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("4.00"),
+        output_cost_per_million=Decimal("20.00"),
+        cache_read_cost_per_million=Decimal("0.20"),
+        cache_write_cost_per_million=Decimal("5.00"),
+        source="official_docs_snapshot",
+        source_url="https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6",
+        pricing_version="anthropic-opus-5-6-2026-12",
+    ),
     # ── Anthropic Claude 4.8 ─────────────────────────────────────────────
     # Same $5/$25 base pricing as 4.6/4.7.  Fast-mode variant is a separate
     # model ID with 2x premium (vs the 6x premium on older Opus generations).
@@ -1231,6 +1249,21 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://platform.claude.com/docs/en/about-claude/pricing",
         pricing_version="anthropic-pricing-2026-05",
+    ),
+    # Claude Sonnet 5.6 (released 2026-12-21): $2/$10 per MTok in/out from the announcement
+    # (https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6); cache read $0.10 and cache
+    # write $2.50 from models.dev anthropic.models.claude-sonnet-5-6.cost (fetched 2026-12-21).
+    (
+        "anthropic",
+        "claude-sonnet-5-6",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("2.00"),
+        output_cost_per_million=Decimal("10.00"),
+        cache_read_cost_per_million=Decimal("0.10"),
+        cache_write_cost_per_million=Decimal("2.50"),
+        source="official_docs_snapshot",
+        source_url="https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6",
+        pricing_version="anthropic-sonnet-5-6-2026-12",
     ),
     # Claude Sonnet 5.5 (launched 2026-09-28): $2/$10 per MTok in/out, cache read
     # $0.10, cache write $2.50 (5-minute TTL). Read 2026-10-08 from the pricing page.

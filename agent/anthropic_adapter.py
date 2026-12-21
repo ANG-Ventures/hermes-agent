@@ -166,7 +166,16 @@ _NO_XHIGH_CLAUDE_SUBSTRINGS = (
 # ``_NO_XHIGH_CLAUDE_SUBSTRINGS``: ``build_anthropic_kwargs`` normalizes dots
 # before it reaches these verdicts, but the helpers are also called directly
 # (and by tests) with the OpenRouter/Portal ``claude-opus-5.5`` spelling.
-_OPUS_5_5_FAMILY_SUBSTRINGS = (
+#   claude-opus-5-6 / claude-sonnet-5-6 — released 2026-12-21; both 400 on a
+#                                   thinking disable, on ``between_tools`` and on
+#                                   a forced tool_choice (operator probe, direct
+#                                   Messages API, 2026-12-21). Sonnet 5.5 is NOT
+#                                   affected and keeps forced tools.
+_OPUS_5_6_FAMILY_SUBSTRINGS = (
+    "claude-opus-5-6", "claude-opus-5.6",
+    "claude-sonnet-5-6", "claude-sonnet-5.6",
+)
+_OPUS_5_5_FAMILY_SUBSTRINGS = _OPUS_5_6_FAMILY_SUBSTRINGS + (
     "claude-opus-5-5", "claude-opus-5.5",
     "claude-fable-5-2", "claude-fable-5.2",
     "claude-fable-5-1", "claude-fable-5.1",
@@ -199,6 +208,25 @@ _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
 # supports it — a capability regression no error would ever surface.  An
 # unrecognized future Claude therefore keeps forced tool choice.
 _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS = _OPUS_5_5_FAMILY_SUBSTRINGS
+
+# Mandatory-thinking families where "off" is sent as the vendor's stated replacement,
+# adaptive thinking at effort ``low``, instead of omitting ``thinking`` (which leaves the
+# model at its default effort). The 5.6 400 names it: 'Use "thinking.type.adaptive" and
+# to minimize thinking, set "output_config.effort" to "low".' Scoped to 5.6 so the off
+# behaviour of every older mandatory family stays exactly as it was.
+_OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS = _OPUS_5_6_FAMILY_SUBSTRINGS
+
+
+def off_reasoning_wire_effort(model: str) -> Optional[str]:
+    """Effort a Messages request carries when the config says reasoning off, or None.
+
+    ``low`` for the families ``_thinking_kwargs`` sends off as adaptive/low; None
+    everywhere else (a disable, or an omission). The turn ledger reads it so it
+    records the effort that went out, not the saved ``none``.
+    """
+    if not model or _accepts_thinking_disable(model):
+        return None
+    return "low" if _model_matches(model, _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS) else None
 
 # Models already reported for the forced-tool_choice downgrade. Keyed by model
 # so a fleet serving several ids still explains each one exactly once, and
@@ -861,8 +889,14 @@ def _thinking_kwargs(reasoning_config: Dict[str, Any], model: str, effective_max
     if reasoning_config.get("enabled") is False:
         # Adaptive models think by DEFAULT, so omitting the parameter is not a disable — the user
         # silently keeps paying. Mandatory-thinking models 400 on the disable, so they keep the
-        # omission: a silently-ignored disable beats a dead turn.
-        return {"thinking": {"type": "disabled"}} if _accepts_thinking_disable(model) else {}
+        # omission: a silently-ignored disable beats a dead turn. Opus/Sonnet 5.6 get the
+        # vendor's replacement for "off": adaptive at the lowest effort.
+        if _accepts_thinking_disable(model):
+            return {"thinking": {"type": "disabled"}}
+        off_effort = off_reasoning_wire_effort(model)
+        if off_effort:
+            return {"thinking": {"type": "adaptive"}, "output_config": {"effort": off_effort}}
+        return {}
     if "haiku" in model.lower():
         return {}
     effort = str(reasoning_config.get("effort", "medium")).lower()
