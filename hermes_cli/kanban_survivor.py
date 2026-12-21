@@ -4449,7 +4449,6 @@ def push_unpushed_survivor(conn, task_id, workspace):
 
 CONTENT_REMAINDER_CAP = 50 * 1024 * 1024   # bytes outside every repo and every rebuildable class we attach
 _CONTENT_MAX_REFS = 200                    # local refs judged per repository before it holds as "too many"
-_CONTENT_INHERITED_SLACK = 3600            # clock-skew allowance: a commit older than the card (by more) is inherited
 _CONTENT_FETCH_TIMEOUT = 600
 
 # Rebuildable classes, by name. A directory component in one of these sets makes every file below it that
@@ -4489,8 +4488,8 @@ class ContentContext:
     from building a checkout's tree land in the probe, never in the workspace. ``close()`` removes the probes.
     """
 
-    def __init__(self, root=None):
-        self._tmp = tempfile.TemporaryDirectory(prefix="kanban-content-", dir=root)
+    def __init__(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="kanban-content-")
         self._remotes = {}      # url -> dict(probe, tip, error)
         self._blobs = {}        # probe -> frozenset of blob ids reachable from the default branch
         self.judged = set()     # (url, commit) already judged landed (linked worktrees share refs)
@@ -4513,16 +4512,17 @@ class ContentContext:
         return found
 
     def _fetch(self, url, workspace):
-        why = _content_remote_refused(url, workspace)
-        if why:
-            return {"error": why}
         upstream = _local_upstream(url)
         if upstream is not None:
             # A clone of a local checkout (~/.hermes/hermes-agent): the durable default branch is that
-            # checkout's own network origin, not whatever branch the checkout has out.
+            # checkout's own network origin, not whatever branch the checkout has out. The local path is never
+            # the authority here, so its storage does not matter.
             if upstream not in self._remotes:
                 self._remotes[upstream] = self._fetch(upstream, workspace)
             return dict(self._remotes[upstream], via=upstream)
+        why = _content_remote_refused(url, workspace)
+        if why:
+            return {"error": why}
         probe = Path(self._tmp.name) / f"r{len(self._remotes)}.git"
         _git(Path(self._tmp.name), "init", "-q", "--bare", str(probe))
         _git(probe, "config", "core.bare", "false")
@@ -4577,12 +4577,11 @@ class ContentContext:
 
 
 def _content_remote_refused(url, workspace):
-    """Why ``url`` cannot be the durable default branch, or ''. A local path inside a disposable root is not."""
-    parsed = urlsplit(url)
-    if parsed.scheme in {"https", "http", "ssh", "git"}:
+    """Why ``url`` cannot be the durable default branch, or ''. A local path inside a disposable root is not, nor
+    one that borrows objects (alternates): deleting the workspace can take the objects its refs name."""
+    if _is_network_url(url):
         return ""
-    if not parsed.scheme and ":" in url and not url.startswith(("/", ".")):
-        return ""   # scp-style ssh
+    parsed = urlsplit(url)
     if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"}:
         return f"remote {_ext.redact(url)} is not a recognised transport"
     path = Path(unquote(parsed.path) if parsed.scheme else url).expanduser()
@@ -4596,6 +4595,8 @@ def _content_remote_refused(url, workspace):
                 return f"remote {_ext.redact(url)} is inside a disposable root"
         except OSError:
             continue
+    if not _independent_storage(path, workspace):
+        return f"remote {_ext.redact(url)} does not hold its own objects (alternates, symlinks or a partial clone)"
     return ""
 
 
@@ -4703,7 +4704,7 @@ def _tree_entries(probe, tree, env):
 _CONTENT_VERSIONS = 200   # versions of one path on the default branch a change is merged against
 
 
-def _judge_tree(ctx, url, remote, tree, base, env, label):
+def _judge_tree(ctx, url, remote, tree, base, env, label, *, deletions=True):
     """Raise _Unlanded naming the first path ``tree`` changes (against merge-base commit ``base``, or against the
     tip when ``base`` is None) that the default branch does not hold.
 
@@ -4726,17 +4727,32 @@ def _judge_tree(ctx, url, remote, tree, base, env, label):
     for path in sorted(changed):
         new = mine.get(path)
         if new is None:
-            # A deletion relative to the base: landed unless the default branch still holds the base's bytes.
-            if old.get(path) is not None and tip.get(path) == old.get(path):
+            # A deletion relative to the base: landed only when the default branch no longer has the path.
+            if deletions and old.get(path) is not None and tip.get(path) is not None:
                 raise _Unlanded(f"{label}{path} deleted, still on the default branch")
             continue
         mode, sha = new
-        if mode == "160000" or new == tip.get(path) or sha in ctx.blobs(url):
-            continue   # a gitlink's checkout is judged on its own; equal to the tip; bytes in default history
+        if new == tip.get(path):
+            continue
+        if mode == "160000":
+            # A submodule pin: the child checkout is judged on its own, the pin itself here.
+            if _gitlink_on_default(probe, env, path, sha):
+                continue
+            raise _Unlanded(f"{label}{path} submodule pin {sha[:12]} is not on the default branch")
+        if sha in ctx.blobs(url):
+            continue   # bytes in default history
         before = old.get(path)
         if before is not None and _merged_into_some_version(probe, env, remote, base, path, before[1], sha):
             continue
         raise _Unlanded(f"{label}{path} is not on the default branch by content")
+
+
+def _gitlink_on_default(probe, env, path, sha):
+    """True when the default branch ever pinned submodule ``path`` at ``sha``."""
+    log = _git(probe, "log", "--no-renames", "--format=", "--raw", "--no-abbrev", "refs/heads/default", "--", path,
+               env=env, check=False, timeout=120)
+    return any(line.split("\t", 1)[0].split()[3:4] == [sha]
+               for line in log.stdout.decode("utf-8", "surrogateescape").splitlines())
 
 
 def _merged_into_some_version(probe, env, remote, base, path, before, mine):
@@ -4769,7 +4785,7 @@ def _merged_into_some_version(probe, env, remote, base, path, before, mine):
     return False
 
 
-def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, since=None):
+def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
     """Judge one checkout. Raises _Unlanded; returns (summary dict, ignored workspace-relative paths)."""
     rel = str(ck.relative_to(workspace)) if ck != workspace else "."
     label = "" if rel == "." else rel + "/"
@@ -4782,8 +4798,10 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, 
     env = _probe_env(remote, common)
     summary = {"checkout": rel, "kind": kind, "remote": _ext.redact(url), "tip": remote["tip"]}
     if common is not None and kind != "dangling":
-        refs = _git(probe, "--git-dir", str(common), "for-each-ref", "--format=%(objectname)",
-                    "refs/heads", "refs/tags", env=env).stdout.decode().split()
+        # Heads, tags (an annotated tag peeled to its commit) and remote-tracking refs: a tracking ref whose
+        # branch was deleted on the remote can be the last name for a commit.
+        refs = _git(probe, "--git-dir", str(common), "for-each-ref", "--format=%(objectname) %(*objectname)",
+                    "refs/heads", "refs/tags", "refs/remotes", env=env).stdout.decode().split()
         # Every stash entry is judged like a ref: its work-tree commit, its index commit, its untracked commit.
         stash = _git(probe, "--git-dir", str(common), "log", "-g", "--format=%H %P", "refs/stash", check=False)
         if stash.returncode == 0:
@@ -4807,13 +4825,11 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, 
         for sha in refs:
             if (url, sha) in ctx.judged:
                 continue
-            if since is not None:
-                when = _git(probe, "log", "-1", "--format=%ct", sha, env=env, check=False).stdout.strip()
-                if when.isdigit() and int(when) < since - _CONTENT_INHERITED_SLACK:
-                    continue   # committed before the card existed: inherited from the clone source, not its work
             kind_of = _git(probe, "cat-file", "-t", sha, env=env, check=False).stdout.decode().strip()
+            if kind_of in {"tree", "blob"}:
+                raise _Unlanded(f"{rel} has a local ref to a {kind_of} {sha[:12]} the remote does not advertise")
             if kind_of != "commit":
-                continue   # an annotated tag's target is a ref here too; a tag on a tree or blob holds nothing
+                continue   # an annotated tag object: its peeled target is in the list too
             if _git(probe, "merge-base", "--is-ancestor", sha, remote["tip"], env=env, check=False).returncode == 0:
                 continue
             base = _git(probe, "merge-base", sha, remote["tip"], env=env, check=False)
@@ -4828,9 +4844,25 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, 
     (probe / "info").mkdir(exist_ok=True)
     (probe / "info" / "exclude").write_bytes(exclude.read_bytes() if exclude is not None and exclude.is_file() else b"")
     index = scratch / f"index-{len(list(scratch.iterdir()))}"
+    base = head = None
+    if kind != "dangling":
+        got = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False)
+        if got.returncode == 0:
+            head = got.stdout.decode().strip()
+            mb = _git(probe, "merge-base", head, remote["tip"], env=env, check=False)
+            base = mb.stdout.decode().strip() if mb.returncode == 0 else None
+    wenv = _probe_env(remote, common, index=index, work_tree=ck)
     if git_dir is not None and (git_dir / "index").is_file():
         shutil.copyfile(git_dir / "index", index)
-    wenv = _probe_env(remote, common, index=index, work_tree=ck)
+        # The index as it stands: a staged version can differ from both HEAD and the work tree.
+        staged = _git(probe, "write-tree", env=wenv, check=False)
+        if staged.returncode:
+            raise _Unlanded(f"{rel} index cannot be written as a tree (unmerged or unreadable entries)")
+        staged = staged.stdout.decode().strip()
+        if head is None or staged != _git(probe, "rev-parse", head + "^{tree}", env=env).stdout.decode().strip():
+            # Staged bytes only: an entry missing from the index (an emptied mutation sandbox) is still on
+            # disk and judged with the work tree below.
+            _judge_tree(ctx, url, remote, staged, base, env, f"{label}staged: ", deletions=False)
     excl = [f":(exclude){p.relative_to(ck)}" for p in nested]
     added = _git(probe, "add", "-A", "--", ".", *excl, env=wenv, check=False, timeout=600)
     if added.returncode:
@@ -4839,13 +4871,6 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, 
         if added.returncode:
             raise _Unlanded(f"{rel} work tree cannot be read by git (add rc={added.returncode})")
     tree = _git(probe, "write-tree", env=wenv).stdout.decode().strip()
-    base = None
-    if kind != "dangling":
-        head = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}",
-                    check=False)
-        if head.returncode == 0:
-            mb = _git(probe, "merge-base", head.stdout.decode().strip(), remote["tip"], env=env, check=False)
-            base = mb.stdout.decode().strip() if mb.returncode == 0 else None
     _judge_tree(ctx, url, remote, tree, base, env, label)
     ignored = _git(probe, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
                    "--", ".", *excl, env=wenv).stdout
@@ -4856,7 +4881,7 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, 
 
 
 def tree_fingerprint(workspace):
-    """Every entry under ``workspace`` (path, type, size, mtime): the deleter re-reads it before removing."""
+    """Every entry under ``workspace`` (path, type, size, mtime, ctime): the deleter re-reads it before removing."""
     return _tree_scan(workspace)[0]
 
 
@@ -4875,8 +4900,9 @@ def _tree_scan(workspace):
             # A git object file is named by its content, so path and size are its identity. Its mtime is not:
             # git "freshens" an object it finds in an alternate store (utime) when the probe writes the same
             # blob, and the content check borrows the workspace's object stores as alternates.
-            mtime = "" if _in_object_store(rel.parts) else st.st_mtime_ns
-            h.update(f"{rel}\0{st.st_mode}\0{st.st_size}\0{mtime}\n".encode("utf-8", "surrogateescape"))
+            # ctime too: a same-length rewrite that puts the old mtime back still moves it.
+            times = "" if _in_object_store(rel.parts) else f"{st.st_mtime_ns}\0{st.st_ctime_ns}"
+            h.update(f"{rel}\0{st.st_mode}\0{st.st_size}\0{times}\n".encode("utf-8", "surrogateescape"))
     return h.hexdigest(), total
 
 
@@ -4893,19 +4919,27 @@ def _in_object_store(parts):
     return False
 
 
-def content_verdict(workspace, ctx, *, remainder_cap=None, since=None):
+# What git keeps at the top of a bare repository. Anything else there (a results file someone left beside HEAD)
+# is not git's and is judged like any file outside a repository.
+_BARE_GIT_ENTRIES = frozenset({
+    "HEAD", "config", "description", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "index", "shallow",
+    "COMMIT_EDITMSG", "objects", "refs", "info", "hooks", "logs", "worktrees", "branches", "modules", "rr-cache",
+    "lfs", "gc.log", "gc.pid", "config.worktree",
+})
+
+
+def content_verdict(workspace, ctx):
     """Is ``workspace`` removable by content? Never adds or changes a file in it (git may refresh the mtime of
     an object it finds in the workspace's object store; :func:`tree_fingerprint` does not count those mtimes).
 
     Removable when every git checkout in it (repository, linked worktree, dead worktree link, bare repo) holds
     nothing missing from its remote's default branch by content, and every byte outside them is a rebuildable
-    class or part of a remainder under ``remainder_cap`` that the caller attaches before removal. ``since`` (the
-    card's creation time) skips local refs committed more than an hour before it: the clone brought them, the card did
-    not make them, and they are judged where they came from. Returns a dict:
+    class or part of a remainder under ``CONTENT_REMAINDER_CAP`` that the caller attaches before removal. Returns a
+    dict:
     removable, reason (names the path when held), checkouts, rebuildable {class: bytes}, remainder [paths],
     remainder_bytes, total_bytes, fingerprint.
     """
-    cap = CONTENT_REMAINDER_CAP if remainder_cap is None else remainder_cap
+    cap = CONTENT_REMAINDER_CAP
     workspace = Path(workspace).resolve(strict=True)
     fingerprint, total = _tree_scan(workspace)
     checkouts, loose = {}, []
@@ -4917,7 +4951,8 @@ def content_verdict(workspace, ctx, *, remainder_cap=None, since=None):
         if ".git" in dirs:
             dirs.remove(".git")
         if found is not None and found[0] == "bare":
-            dirs[:] = []
+            dirs[:] = [d for d in dirs if d not in _BARE_GIT_ENTRIES]
+            files = [f for f in files if f not in _BARE_GIT_ENTRIES]
         for name in files + [d for d in dirs if (here_p / d).is_symlink()]:
             p = here_p / name
             if name == ".git" and found is not None:
@@ -4933,8 +4968,7 @@ def content_verdict(workspace, ctx, *, remainder_cap=None, since=None):
             for ck in roots:
                 kind, git_dir, common = checkouts[ck]
                 nested = [o for o in roots if o != ck and o.is_relative_to(ck)]
-                summary, paths = _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, Path(scratch),
-                                                 since=since)
+                summary, paths = _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, Path(scratch))
                 out["checkouts"].append(summary)
                 ignored[ck] = ([workspace / p.rstrip("/") for p in paths if p.endswith("/")],
                                {workspace / p for p in paths if not p.endswith("/")})
@@ -4948,6 +4982,8 @@ def content_verdict(workspace, ctx, *, remainder_cap=None, since=None):
     remainder = []
     for p, size in loose:
         own = max((c for c in roots if p.is_relative_to(c)), key=lambda c: len(c.parts), default=None)
+        if own is not None and checkouts[own][0] == "bare":
+            own = None   # a file git does not keep, beside a bare repository's own entries (filtered in the walk)
         if own is not None:
             dirs, files = ignored.get(own, ([], set()))
             if p not in files and not any(p.is_relative_to(d) for d in dirs):

@@ -193,9 +193,9 @@ def test_stash_whose_content_landed_is_not_held(board, remote):
     assert [r["outcome"] for r in rows] == ["would-reclaim"], rows[0].get("why")
 
 
-def test_ref_committed_before_the_card_existed_is_inherited(board, remote):
-    """An old local ref the clone brought along (an upstream release tag, another card's branch) was not made by
-    this card; a ref committed while the card ran is judged."""
+def test_old_ref_only_in_this_workspace_is_held(board, remote):
+    """A ref committed long before the card existed is still judged: its age proves nothing about where else it
+    lives (Prism d2700858e6c6)."""
     tid, ws, repo = squash_tree(board, remote)
     git(repo, "checkout", "-qb", "old-upstream", "origin/main")
     (repo / "OLD.md").write_text("upstream release notes\n")
@@ -204,11 +204,157 @@ def test_ref_committed_before_the_card_existed_is_inherited(board, remote):
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "v0.1"], env=old, check=True)
     git(repo, "tag", "v0.1")
     git(repo, "checkout", "-q", "daedalus/fix")
-    rows = kr.sweep(board, dry_run=True, min_age_days=0)
-    assert [r["outcome"] for r in rows] == ["would-reclaim"], rows[0].get("why")
+    git(repo, "branch", "-D", "old-upstream")
+    rows = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert rows[0]["outcome"] == "held" and "OLD.md" in rows[0]["why"], rows
+    assert ws.is_dir()
+
+
+# --------------------------------------------------------------------------- Prism round 1 (058ec8b1ea47)
+
+
+def verdict(ws):
     with ks.ContentContext() as ctx:
-        verdict = ks.content_verdict(ws, ctx)            # no card time: every ref is judged
-    assert not verdict["removable"] and "OLD.md" in verdict["reason"], verdict
+        return ks.content_verdict(ws, ctx)
+
+
+def landed_clone(board, remote):
+    """A held card whose clone sits clean on the remote's main: removable as it stands."""
+    bare, _seed = remote
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    repo = clone(bare, ws / "repo")
+    assert verdict(ws)["removable"]
+    return tid, ws, repo
+
+
+def test_staged_edit_restored_in_the_work_tree_is_held(board, remote):
+    """ba0ec3e7ea6f: the staged version is the only copy of the edit."""
+    tid, ws, repo = landed_clone(board, remote)
+    (repo / "README").write_text("staged only\n")
+    git(repo, "add", "README")
+    git(repo, "restore", "--worktree", "README")
+    v = verdict(ws)
+    assert not v["removable"] and "repo/staged: README" in v["reason"], v
+
+
+def test_emptied_index_alone_is_not_work(board, remote):
+    """The staged check judges staged bytes, not entries missing from the index (a mutation sandbox)."""
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "read-tree", "--empty")
+    assert verdict(ws)["removable"]
+
+
+def test_commit_named_only_by_a_stale_tracking_ref_is_held(board, remote):
+    """0f8c4f973215: the remote branch is gone, the unpruned tracking ref is the last name for the commit."""
+    bare, _seed = remote
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "checkout", "-qb", "feature")
+    (repo / "FEATURE.md").write_text("feature\n")
+    git(repo, "add", "FEATURE.md")
+    git(repo, "commit", "-qm", "feature")
+    git(repo, "push", "-q", "origin", "feature")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "-D", "feature")
+    git(bare, "branch", "-D", "feature")
+    v = verdict(ws)
+    assert not v["removable"] and "FEATURE.md" in v["reason"], v
+
+
+def test_commit_named_only_by_an_annotated_tag_is_held(board, remote):
+    """4c5756d4548d: the tag object is peeled to its commit."""
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "checkout", "-qb", "rel")
+    (repo / "TAGGED.md").write_text("only under the tag\n")
+    git(repo, "add", "TAGGED.md")
+    git(repo, "commit", "-qm", "tagged")
+    git(repo, "tag", "-a", "v9", "-m", "v9")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "branch", "-D", "rel")
+    v = verdict(ws)
+    assert not v["removable"] and "TAGGED.md" in v["reason"], v
+
+
+def test_file_beside_a_bare_repository_is_remainder(board, remote, monkeypatch):
+    """6a8ad33aaa76: a file git does not keep at a bare repository's top is judged like any loose file."""
+    bare, _seed = remote
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    mirror = ws / "m.git"
+    git(ws, "clone", "-q", "--bare", str(bare), str(mirror))
+    (mirror / "results.json").write_text("{}\n")
+    (mirror / "out").mkdir()
+    (mirror / "out" / "log.txt").write_text("log\n")
+    v = verdict(ws)
+    assert v["removable"] and v["remainder"] == ["m.git/out/log.txt", "m.git/results.json"], v
+    monkeypatch.setattr(ks, "CONTENT_REMAINDER_CAP", 1)
+    v = verdict(ws)
+    assert not v["removable"] and "m.git/" in v["reason"], v
+
+
+def test_unlanded_submodule_pin_is_held(board, remote, tmp_path):
+    """33ceaf8427f0: the child commit is on its default branch, the parent's new pin is not on the parent's."""
+    sub = tmp_path / "sub.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
+    sseed = clone(sub, tmp_path / "sseed")
+    for n in ("a", "b"):
+        (sseed / "f").write_text(n)
+        git(sseed, "add", "f")
+        git(sseed, "commit", "-qm", n)
+    git(sseed, "push", "-q", "origin", "HEAD:main")
+    a = git(sseed, "rev-parse", "HEAD~1")
+    bare, seed = remote
+    git(seed, "pull", "-q", "origin", "main")
+    git(seed, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "sub")
+    git(seed / "sub", "checkout", "-q", a)
+    git(seed, "add", "sub")
+    git(seed, "commit", "-qm", "pin a")
+    git(seed, "push", "-q", "origin", "HEAD:main")
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    repo = clone(bare, ws / "repo")
+    # The pin moves to b in an unpushed commit; there is no child checkout, so only the pin carries it.
+    b = git(sseed, "rev-parse", "HEAD")
+    git(repo, "update-index", "--cacheinfo", f"160000,{b},sub")
+    git(repo, "commit", "-qm", "pin b")
+    v = verdict(ws)
+    assert not v["removable"] and f"sub submodule pin {b[:12]}" in v["reason"], v
+
+
+def test_deletion_of_a_file_main_edited_is_held(board, remote):
+    """16f1cdf6db38: main changed the file's bytes but never deleted it."""
+    bare, seed = remote
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "rm", "-q", "README")
+    git(repo, "commit", "-qm", "drop README")
+    land(seed, "README", "readme edited on main\n", "edit")
+    v = verdict(ws)
+    assert not v["removable"] and "README deleted, still on the default branch" in v["reason"], v
+
+
+def test_same_length_rewrite_with_mtime_put_back_changes_the_fingerprint(tmp_path):
+    """5094ad34f6e1."""
+    f = tmp_path / "x"
+    f.write_text("aaaa")
+    st = f.stat()
+    before = ks.tree_fingerprint(tmp_path)
+    f.write_text("bbbb")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert ks.tree_fingerprint(tmp_path) != before
+
+
+def test_local_remote_that_borrows_objects_is_refused(board, tmp_path):
+    """a9e4531daa5a: a --shared bare remote reads its objects from the workspace it would outlive."""
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    repo = ws / "repo"
+    git(ws, "init", "-q", "-b", "main", str(repo))
+    identity(repo)
+    (repo / "WORK.md").write_text("unique work\n")
+    git(repo, "add", "WORK.md")
+    git(repo, "commit", "-qm", "work")
+    borrowed = tmp_path / "durable" / "borrow.git"
+    borrowed.parent.mkdir()
+    git(tmp_path, "clone", "-q", "--bare", "--shared", str(repo), str(borrowed))
+    git(repo, "remote", "add", "origin", str(borrowed))
+    v = verdict(ws)
+    assert not v["removable"] and "does not hold its own objects" in v["reason"], v
 
 
 def test_uncommitted_edit_on_landed_branch_is_held(board, remote):

@@ -454,8 +454,7 @@ def _content_one(conn, c: Candidate, row: dict, *, dry_run: bool, ctx: ks.Conten
     """The content path (t_503fa4b0): every repository's work is on its default branch by content, the rest is a
     named rebuildable class, and the remainder (under ks.CONTENT_REMAINDER_CAP) is attached before removal."""
     try:
-        task = kb.get_task(conn, c.task_id)
-        v = ks.content_verdict(Path(c.path), ctx, since=getattr(task, "created_at", None))
+        v = ks.content_verdict(Path(c.path), ctx)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return dict(row, outcome="held", basis="content", why=f"content: check failed ({type(exc).__name__})")
     row.update(basis="content", bytes=v["total_bytes"], files=len(v["remainder"]), capture_bytes=v["remainder_bytes"],
