@@ -190,6 +190,9 @@ def test_worker_keep_draft_owned_by_branch_after_a_failed_first_read_goes_to_rev
         assert (row["status"], row["assignee"]) == ("review", "human:apollo")
         assert log == []
         assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        # Prism 3fe1617ce03d: the freshness-proven draft is persisted as OWN, so archive/closed-unmerged gate on it.
+        assert kb.latest_run(conn, tid).metadata["own_prs"] == ["o/r#5"]
+        assert kb._routed_own_prs(conn, tid, routed_only=True) == ["o/r#5"]
 
 
 def test_worker_keep_draft_wins_over_an_unchanged_head_send_back(board, calls, monkeypatch):

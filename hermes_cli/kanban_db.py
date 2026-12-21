@@ -13080,7 +13080,10 @@ def complete_task(
             # the route, so a later done/archive must be gated on it too.
             own_keys = {(r.repo.lower(), r.number) for r in own}
             routed_keys = {(r.repo.lower(), r.number) for r in still_open}
-            for r in branch_owned_prs:
+            # And a still-open draft the freshness read proved this card's by head branch, when the first
+            # lookup could not (Prism 3fe1617ce03d): it routes, so archive/closed-unmerged guards gate on it.
+            draft_owned = {k.lower() for k in (freshness.get("draft_owned") or ())}
+            for r in [*branch_owned_prs, *(r for r in still_open if f"{r.repo}#{r.number}".lower() in draft_owned)]:
                 key = (r.repo.lower(), r.number)
                 if key in routed_keys and key not in own_keys:
                     own_keys.add(key)
