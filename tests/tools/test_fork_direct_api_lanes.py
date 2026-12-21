@@ -308,3 +308,24 @@ def test_direct_fork_child_gets_no_credential_pool():
         child.close()
         plain.close()
         parent.close()
+
+
+def test_direct_fork_child_ignores_the_turn_start_env_key_refresh():
+    """aeee324802be: the turn-start .env refresh must not swap the key fork_eligible compared (no pool, no baseline)."""
+    parent = _parent("openai_wire_cached")
+    url = _CLASSES["openai_wire_cached"][1]
+    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+        child = _build(parent)
+        plain = _build(parent, mode=None)
+    try:
+        for agent in (child, plain):
+            agent._resolve_env_credentials = lambda: ("other-env-key", url, url)   # gitleaks:allow
+            agent._replace_primary_openai_client = lambda **kw: True
+        assert child._try_refresh_env_client_credentials() is False
+        assert child.api_key == _KEY
+        assert plain._try_refresh_env_client_credentials() is True   # the refresh is live for a non-fork child
+        assert plain.api_key == "other-env-key"
+    finally:
+        child.close()
+        plain.close()
+        parent.close()

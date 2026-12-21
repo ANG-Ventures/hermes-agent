@@ -762,6 +762,8 @@ class ClientLifecycleMixin:
         """
         if self.api_mode != "chat_completions" or getattr(self, "_fallback_activated", False):
             return False
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False
         resolved = self._resolve_env_credentials()
         if resolved is None:
             return False
