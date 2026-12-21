@@ -6046,7 +6046,7 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
         return _err("kanban: checkpoint is already active; unenrol before disabling it", 3)
     from hermes_cli import kanban_linear_intake as intake
     with kbc.linear_dry_run_copy(conn) as copy:
-        token = intake._preview_pair.set((copy, conn))
+        token = intake._preview_pair.set((copy, conn, board))
         try:
             rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
                                       dry_run=True)

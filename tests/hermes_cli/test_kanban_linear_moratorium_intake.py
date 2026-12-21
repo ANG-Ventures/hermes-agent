@@ -90,6 +90,7 @@ def test_verified_human_issue_is_one_unassigned_triage_card_under_the_moratorium
         assert _cards(conn) == [card := _candidate(conn)]
         task = kb.get_task(conn, card)
         assert (task.status, task.assignee, task.created_by) == ("triage", None, kli.MINTER)
+        assert task.no_worker
         assert _receipts(conn, card) == 1
         assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE task_id = ?", (card,)).fetchone()[0] == 0
         scoped = [e.payload for e in kb.list_events(conn, card) if e.kind == "moratorium_scoped"]
@@ -266,6 +267,9 @@ def test_non_opted_board_under_the_default_deny_list_is_unchanged(tmp_path, monk
     with contextlib.closing(kb.connect()) as conn:   # pre-existing #1173 behaviour: listed creator triage,
         assert kb.get_task(conn, _candidate(conn)).status == "triage"   # stranger staged blocked
         assert kb.get_task(conn, _candidate(conn, NATIVE_B)).status == kli.STAGED_STATUS
+        legacy = _candidate(conn)
+    from hermes_cli import kanban_decompose as decomp
+    assert legacy in decomp.list_triage_ids(board="default")
 
 
 # --- approval shape: pinned, separate, default off ---------------------------------------------------------------
@@ -340,9 +344,11 @@ def test_verified_triage_not_in_automatic_sweep(tmp_path, monkeypatch, all_assig
     assert tid not in decomp.list_triage_ids(board="default")
 
 
-def test_preview_on_enrolled_board(tmp_path, monkeypatch, all_assignees_spawnable):
+@pytest.mark.parametrize("enrolled", [False, True])
+def test_preview_on_either_board(tmp_path, monkeypatch, all_assignees_spawnable, enrolled):
     fake = _setup(tmp_path, monkeypatch, approval=_approval())
-    assert cli("linear-sync")["exit"] == 0
+    if enrolled:
+        assert cli("linear-sync")["exit"] == 0
     _person(fake)
     preview = cli("linear-sync", "--dry-run")
     assert preview["exit"] == 0 and "intake: created" in preview["stdout"], preview

@@ -345,7 +345,19 @@ def _grant_scope(conn: sqlite3.Connection, grant: object, *, created_by: str, fi
         return None
     from hermes_cli import kanban_backend_setting as settings, kanban_linear_out as out
     pair = _preview_pair.get()
-    bound = out.linear_settings(pair[1] if pair and pair[0] is conn else conn)
+    if pair and pair[0] is conn:
+        # First preview: only the scratch copy has been enrolled. Verify the
+        # real source file against the board that owns that capture.
+        from hermes_cli import kanban_db_capture as cap
+        capture = cap.enrollment(conn)
+        board = pair[2]
+        config = settings.linear_enrollment(board, strict=True)
+        if (not config or not capture or config["namespace"] != capture.namespace
+                or not out._same_file(pair[1], out._board_file(board))):
+            return None
+        bound = board, config, capture
+    else:
+        bound = out.linear_settings(conn)
     if not bound:
         return None
     _, config, capture = bound
@@ -431,6 +443,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
                 body=_body(enrollment, event, issue_id),
                 assignee=None,
                 created_by=MINTER,
+                no_worker=grant is not None,  # scoped human intake waits for explicit operator routing
                 initial_status=STAGED_STATUS,
                 boomerang_wake=False,
                 workspace_kind="scratch",

@@ -354,4 +354,4 @@ def list_triage_ids(*, tenant: Optional[str] = None, board: Optional[str] = None
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
     # A native Linear issue is for manual triage, not an automatic fanout.
     from hermes_cli.kanban_linear_intake import MINTER
-    return [row.id for row in rows if row.created_by != MINTER]
+    return [row.id for row in rows if not (row.created_by == MINTER and row.no_worker)]
