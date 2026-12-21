@@ -5759,6 +5759,11 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
     if getattr(args, "checkpoint_bootstrap", False) and (getattr(args, "rebuild", False)
                                                           or getattr(args, "dry_run", False)):
         return _err("kanban: --checkpoint-bootstrap is a separate operation from --rebuild and --dry-run", 2)
+    if getattr(args, "attribution_upgrade", False) and (getattr(args, "rebuild", False)
+                                                         or getattr(args, "dry_run", False)
+                                                         or getattr(args, "checkpoint_bootstrap", False)):
+        return _err("kanban: --attribution-upgrade is a separate operation from --rebuild, --dry-run and "
+                    "--checkpoint-bootstrap", 2)
     if getattr(args, "rebuild", False):
         if getattr(args, "dry_run", False):
             return _err("kanban: --rebuild and --dry-run are separate operations", 2)
@@ -5777,6 +5782,10 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             return _err(f"kanban: {exc}", 2)
         if getattr(args, "checkpoint_bootstrap", False) and (found is None or not found[1].get("recovery_checkpoint")):
             return _err("kanban: checkpoint bootstrap requires an existing opted-in enrollment", 3)
+        if getattr(args, "attribution_upgrade", False) and (found is None
+                                                             or not found[1].get(kbs.ATTRIBUTION_KEY)):
+            return _err("kanban: attribution upgrade requires an existing enrollment with comment_attribution "
+                        "approved for this destination", 3)
         if found is not None:
             board, enr, _capture = found
         else:   # first enrolment: the selected board's own named entry, never a default
@@ -5792,11 +5801,13 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
                 return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
             keys = ("namespace", "team_id", "workspace_id")
             real = kbs.real_text_approved(enr)
+            attributed = kbs.comment_attribution_approved(enr)
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
+                        - ({kbs.ATTRIBUTION_KEY} if attributed else set())
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
                               - ({kbs.INTAKE_SCOPE_KEY} if scope else set()) - {kbs.CHECKPOINT_KEY})
@@ -5817,6 +5828,73 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
         except klr.SyncLockRefused as exc:
             return _err(f"kanban: {exc}", 3)
+
+
+def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkpoint_on: bool) -> int:
+    """t_d94d416c: ``linear-sync --attribution-upgrade``. Never polls or flushes. Per included card, ONE record write
+    adds each confirmed comment's stored author label and created_at to its index entry (exact-v1 or the known legacy
+    ``{id, h}`` shape, qualified on exact local vs fresh remote bytes and confirmed identity, never on ``h``); an
+    already attributed one is left as it is (see ``LinearTransport.upgrade_attribution``). With a recovery checkpoint
+    the witness goes pending first, and the receipts of the comments about to change are dropped in a committed
+    transaction BEFORE their write, so no later sync can publish the old record (a lost reply stays pending until a
+    re-run reads it back). Each read-back-confirmed record gets a new receipt; the witness is republished once every
+    receipt agrees. rc 0: every eligible comment is attributed; rc 3: something was refused or uncertain (re-run:
+    idempotent). Prints codes and counts, never a label."""
+    import sqlite3
+    from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
+
+    counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
+    confirmed = {}
+
+    def forget(keys):
+        with kb.write_txn(conn):
+            checkpoint.forget(conn, "comment", keys)
+
+    with lo.board_sync_lock(conn):
+        if klr.unconfirmed(conn) or conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone():
+            print("attribution: refused: local changes or conflicts remain; run an ordinary linear-sync first")
+            return 3
+        confirmed.update(conn.execute("SELECT key, generation FROM kanban_linear_out_confirmed WHERE kind='comment'"))
+        if checkpoint_on:
+            try:
+                checkpoint.invalidate(conn)
+            except (checkpoint.CheckpointError, OSError) as exc:
+                print(f"attribution: refused: checkpoint: {exc}")
+                return 3
+        for card, keys in tr.attribution_cards():
+            try:
+                done, refused = tr.upgrade_attribution(card, keys, forget)
+            except klt.TransportRefused as exc:
+                counts["refused"] += len(keys)
+                print(f"attribution: card {card}: refused: {exc.code}")
+                continue
+            except (klt.LinearError, lc.TokenRefused, lc.TokenPaced, OSError) as exc:
+                counts["uncertain"] += len(keys)
+                print(f"attribution: card {card}: uncertain: {type(exc).__name__}")
+                continue
+            for key, code in sorted(refused.items(), key=lambda kv: int(kv[0])):
+                counts["refused"] += 1
+                print(f"attribution: comment {key}: refused: {code}")
+            for key, (outcome, record) in sorted(done.items(), key=lambda kv: int(kv[0])):
+                counts[outcome] += 1
+                if checkpoint_on:
+                    with kb.write_txn(conn):
+                        checkpoint.confirm(conn, "comment", key, confirmed[key], record)
+    if checkpoint_on and counts["uncertain"]:
+        # A write whose outcome is unknown may have landed: its receipt is gone, so the witness stays pending until
+        # a re-run reads it back.
+        print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
+    elif checkpoint_on:
+        try:
+            checkpoint.publish(conn, board, enr, capture, tr)
+            print("checkpoint: confirmed")
+        except (checkpoint.CheckpointError, OSError, sqlite3.Error) as exc:
+            counts["refused"] += 1
+            print(f"checkpoint: pending: {exc}")
+    print("attribution: " + " ".join(f"{k}={v}" for k, v in counts.items())
+          + "; informational author/time only, never authorization")
+    return 3 if counts["refused"] or counts["uncertain"] else 0
 
 
 def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, post=None, token_source=None,
@@ -5877,6 +5955,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
                   f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
         return 0, tr
+    if getattr(args, "attribution_upgrade", False):
+        return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr
     creators = enr.get(kbs.INTAKE_KEY) if isinstance(enr, dict) else None
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),

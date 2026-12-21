@@ -21,6 +21,10 @@ from hermes_cli import kanban_linear_transport as lt
 from hermes_cli.kanban_linear_out import removed_kind
 
 
+ATTRIBUTION_PROVENANCE = "attribution"
+CERTIFIED, UNCERTIFIED = "checkpoint", "uncertified"
+
+
 class RecoveryRefused(ValueError):
     """The provider records cannot safely produce a stage."""
 
@@ -185,8 +189,18 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             comment = live[cid]
             _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
             body = comment["body"]
+            # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values that pass egress again
+            # (lt.entry_attribution: the same strict parser the read-back and the upgrade use).
+            _checked(lt.COMMENT_EXACT_V1 in entry
+                     or not (lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry),
+                     f"issue {iid}: attribution on a legacy comment entry")
+            try:
+                attr = lt.entry_attribution(entry)
+            except lt.TransportRefused as exc:
+                raise RecoveryRefused(f"issue {iid}: unsafe or malformed comment attribution") from exc
             if lt.COMMENT_EXACT_V1 in entry:
-                _checked(entry == lt.comment_entry(cid, body), f"issue {iid}: exact comment body or index differs")
+                _checked(lt.entry_is(entry, cid, body, attr),
+                         f"issue {iid}: exact comment body or index differs")
             else:
                 # With a witness, the independent comparison covers IDs and every body byte.
                 # A legacy normalized digest is then a locator only, never the proof.
@@ -197,6 +211,8 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             seen_comments.add(key)
             bound.add(cid)
             exact = {lt.COMMENT_EXACT_V1: entry[lt.COMMENT_EXACT_V1]} if lt.COMMENT_EXACT_V1 in entry else {}
+            if attr is not None:
+                exact[lt.ATTRIBUTION_AUTHOR], exact[lt.ATTRIBUTION_TIME] = attr
             comments.append({"id": int(key), "remote_id": cid, "body": body, **exact})
         details[iid] = {"comments": sorted(comments, key=lambda c: c["id"]),
                         "unbound_comments": len(live) - len(bound), "removed_links": []}
@@ -315,6 +331,12 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                 _checked(cp.digest(witness, rows) == witness["digest"], "inventory does not match checkpoint")
                 for detail in details.values():
                     del detail["checkpoint_stored_description"]
+            # t_d94d416c: attribution provenance is the checkpoint comparison above, nothing else: certified only when
+            # the witness digest (which binds author and created_at) matched; otherwise only an uncertified record.
+            for detail in details.values():
+                for comment in detail["comments"]:
+                    if lt.ATTRIBUTION_AUTHOR in comment:
+                        comment[ATTRIBUTION_PROVENANCE] = CERTIFIED if witness is not None else UNCERTIFIED
             result = stage.stage_file(candidate, enrollment, issues, bindings, relations, texts, details=details)
             # Serialize final comparison and stage publication with pre-commit
             # invalidation, including the absent-to-opted-in transition.

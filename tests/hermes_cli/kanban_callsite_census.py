@@ -185,6 +185,10 @@ _cls("admin", "hermes_cli.kanban_db_capture.", "enrollment")
 # Board-wide checkpoint administration: prepare installs writer guards and marks the witness pending;
 # publish verifies one confirmed local snapshot and writes the independent witness.
 _cls("admin", "hermes_cli.kanban_linear_checkpoint.", "prepare", "publish", "bootstrap", "_present")
+# linear-sync --attribution-upgrade (t_d94d416c): board-wide, under the board sync lock: the witness goes pending,
+# changing receipts are dropped before their provider write, each read-back-confirmed record gets a new receipt
+_cls("admin", "hermes_cli.kanban_linear_out.", "board_sync_lock")
+_cls("admin", "hermes_cli.kanban_linear_checkpoint.", "invalidate", "forget", "confirm")
 
 
 def classify(callee: str) -> str:

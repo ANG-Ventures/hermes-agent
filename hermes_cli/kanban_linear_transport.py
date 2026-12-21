@@ -11,7 +11,9 @@ replay recorded GraphQL replies and never touch the network.
   source of every allowlisted card field sent; per comment only the hash of the sent body and its id (W6 F4; a
   record written before W6 keeps comment bodies and still reads). Status and priority read back from the LIVE
   issue; fields egress keeps in (assignee, comment author/time, the ``origin:`` header) are never sent and
-  :meth:`read` takes them from the local row, so ``kanban_linear_out._matches`` compares like with like.
+  :meth:`read` takes them from the local row, so ``kanban_linear_out._matches`` compares like with like. Exception
+  (t_d94d416c): with ``comment_attribution`` approved for the destination, a comment's exact stored author label and
+  created_at ride in its index entry (``a``/``t``, :func:`attribution` judges them), informational only.
 * **Guarded fields (B3).** Title, description and priority (its bucket) are the guarded tuple of
   ``kanban_linear_out``: an update carries only the ones whose local value differs from the confirmed tuple
   (``kanban_linear_out.unsent_fields``), so a person's priority over an unmoved local one is never sent over and
@@ -220,10 +222,12 @@ def _project(field: str, text: Any, real_text: bool = False, *, large: bool = Fa
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
 
-def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False) -> str:
+def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False,
+                   attribution_on: bool = False) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
     ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
-    :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
+    ``attribution_on`` (the board's ``comment_attribution`` approval): a comment's author and created_at are judged
+    too. :meth:`LinearTransport.refusal` and ``linear-sync --dry-run`` both decide here."""
     try:
         if rev.payload.get("deleted") and rev.kind != "link":
             raise TransportRefused(f"{rev.kind}_deleted")  # cards and comments are never deleted in Linear
@@ -236,6 +240,8 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
             _project("comment", st.get("body"), real_text)
+            if attribution_on:
+                attribution(st.get("author"), st.get("created_at"))
         elif rev.payload.get("deleted") is True:
             lo.removed_kind(rev.key, rev.payload)
         elif "deleted" in rev.payload or st.get("kind") not in eg.LINK_KINDS:
@@ -279,7 +285,7 @@ class Unbound:
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
-            large=self._large())
+            large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -405,8 +411,74 @@ def _comment_digest(text: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(text.encode("utf-8")).digest()).rstrip(b"=").decode("ascii")
 
 
-def comment_entry(remote_id: str, body: str) -> dict:
-    return {"id": remote_id, COMMENT_EXACT_V1: _comment_digest(body)}
+def comment_entry(remote_id: str, body: str, attribution: Optional[tuple] = None) -> dict:
+    """``attribution``: ``(author, created_at)`` from :func:`attribution` (an opted-in board only), else None."""
+    entry = {"id": remote_id, COMMENT_EXACT_V1: _comment_digest(body)}
+    if attribution is not None:
+        entry[ATTRIBUTION_AUTHOR], entry[ATTRIBUTION_TIME] = attribution
+    return entry
+
+
+# t_d94d416c: a comment's stored author label and created_at, in its exact-v1 index entry only when the board owner
+# set kanban.linear.boards.<slug>.comment_attribution. One-byte keys, like COMMENT_EXACT_V1, to keep entries compact.
+ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME = "a", "t"
+ATTRIBUTION_UNAPPROVED = "attribution_unapproved"
+AUTHOR_MAX = 64
+CREATED_AT_MAX = 4_102_444_800   # 2100-01-01 UTC in epoch seconds: a stored created_at, never a millisecond value
+# A label, not a person's address: no '@', '+', whitespace or other characters, at least one letter (no phone number).
+_AUTHOR = re.compile(r"(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.:/-]{0,%d}" % (AUTHOR_MAX - 1))
+
+
+def attribution(author: Any, created_at: Any) -> tuple:
+    """The exact stored ``(author, created_at)`` of a comment as it may leave, else :class:`TransportRefused`
+    (``egress:attribution_unapproved:<field>``, never the value). The privacy check is the runtime's own secret
+    redactor (``agent.redact.redact_for_egress``) plus the label shape above; nothing is redacted or truncated."""
+    if not isinstance(author, str) or not _AUTHOR.fullmatch(author):
+        raise TransportRefused(f"egress:{ATTRIBUTION_UNAPPROVED}:author")
+    from agent.redact import redact_for_egress
+    if redact_for_egress(author) != author:
+        raise TransportRefused(f"egress:{SECRET_PATTERN}:author")
+    if type(created_at) is not int or not 0 < created_at <= CREATED_AT_MAX:
+        raise TransportRefused(f"egress:{ATTRIBUTION_UNAPPROVED}:created_at")
+    return author, created_at
+
+
+def entry_attribution(entry: Any) -> Optional[tuple]:
+    """The ONE strict parser of an index entry's attribution (recovery, checkpoint read-back and the upgrade all use
+    it): None when the entry carries neither ``a`` nor ``t``; else both, on an exact-v1 entry, judged by
+    :func:`attribution` (a str label, an int created_at: an equal float or a bool never passes). Else refused."""
+    if not isinstance(entry, dict):
+        raise TransportRefused("comment_index_mismatch")
+    if ATTRIBUTION_AUTHOR not in entry and ATTRIBUTION_TIME not in entry:
+        return None
+    if COMMENT_EXACT_V1 not in entry:
+        raise TransportRefused("attribution_on_legacy_entry")
+    return attribution(entry.get(ATTRIBUTION_AUTHOR), entry.get(ATTRIBUTION_TIME))
+
+
+def entry_is(entry: Any, remote_id: str, body: str, attr: Optional[tuple]) -> bool:
+    """``entry`` is exactly ``comment_entry(remote_id, body, attr)``, its attribution parsed by
+    :func:`entry_attribution` first (``==`` alone takes 1.7e9 for 1700000000 and True for 1)."""
+    try:
+        got = entry_attribution(entry)
+    except TransportRefused:
+        return False
+    return got == attr and entry == comment_entry(remote_id, body, attr)
+
+
+_LEGACY_H = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def legacy_entry(entry: Any, remote_id: str) -> bool:
+    """The known legacy shape ``{"id": <this comment>, "h": <43-char digest>}``. A locator only: whether its comment
+    may be upgraded is decided on the exact bytes, never on ``h``."""
+    return (isinstance(entry, dict) and set(entry) == {"id", "h"} and entry["id"] == remote_id
+            and isinstance(entry["h"], str) and _LEGACY_H.fullmatch(entry["h"]) is not None)
+
+
+def comment_record(card: str, cid: int, remote_id: str, body: str, attr: Optional[tuple] = None) -> list:
+    """The checkpoint projection of one confirmed comment; an attributed one also binds its author and created_at."""
+    return ["comment", card, cid, remote_id, body, *(attr or ())]
 
 
 @dataclass(frozen=True)
@@ -446,7 +518,8 @@ class _CheckpointReadback(dict):
 class LinearTransport:
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
-                 real_text: bool = False, intake: bool = False, large: bool = False) -> None:
+                 real_text: bool = False, intake: bool = False, large: bool = False,
+                 attribution: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -455,6 +528,7 @@ class LinearTransport:
             raise TransportRefused("large_enrollment_requires_real_text")
         self.large = large
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
+        self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
@@ -1207,7 +1281,8 @@ class LinearTransport:
         """The egress decision for ``rev`` with no request (W6 F1): '' when every text and kind of it may leave, else
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
-        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large)
+        self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large,
+                                           attribution_on=self.attribution)
         if not self.last_refusal:
             if rev.kind == "link":
                 reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
@@ -1416,7 +1491,7 @@ class LinearTransport:
         card = st["task_id"]
         issue = self._card_issue(card)
         iid, cid = issue["id"], linear_id(rev.remote_id)
-        expected = comment_entry(cid, body)
+        expected = comment_entry(cid, body, self._attribution(st))
         meta = self._comment_meta(issue, card)
         index = meta["comments"]
         if rev.key in index and index[rev.key] != expected:
@@ -1469,7 +1544,7 @@ class LinearTransport:
         issue = self._verify_comment(node, cid, self._card_iid(card), body)
         meta = self._comment_meta(issue, card)
         iid = issue["id"]
-        index, expected = meta["comments"], comment_entry(cid, body)
+        index, expected = meta["comments"], comment_entry(cid, body, self._attribution(st))
         if rev.key not in index:
             # A simulated index write on this issue already checked the provider base in this phase.
             if iid not in self._sim_issues and self._comment_record_metadata(issue, card) != expected_meta[iid]:
@@ -1676,15 +1751,147 @@ class LinearTransport:
             if not isinstance(index, dict):
                 raise TransportRefused("comment_index_mismatch")
             entry = index[key]
-            if entry != comment_entry(cid, body) and not (
+            # t_d94d416c: an attributed entry must carry this comment's exact stored author label and created_at
+            # (whatever the board's current opt-in says: what was confirmed is what the receipt binds).
+            attributed = isinstance(entry, dict) and (ATTRIBUTION_AUTHOR in entry or ATTRIBUTION_TIME in entry)
+            attr = attribution(local.get("author"), local.get("created_at")) if attributed else None
+            exact = entry_is(entry, cid, body, attr)   # strict: an equal float or bool never certifies
+            if not exact and not (
                     entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
             return {"comment_refusal": exc.code}
         payload = lo._payload("comment", key, local)
-        if entry != comment_entry(cid, body):
+        if not exact:
             return payload  # retained legacy index: operational acknowledgement only
-        return _CheckpointReadback(payload, ["comment", card, int(key), cid, body])
+        return _CheckpointReadback(payload, comment_record(card, int(key), cid, body, attr))
+
+    def _attribution(self, st: dict) -> Optional[tuple]:
+        """The comment's ``(author, created_at)`` for its index entry on an opted-in board, else None."""
+        return attribution(st.get("author"), st.get("created_at")) if self.attribution else None
+
+    def attribution_cards(self) -> list:
+        """t_d94d416c: ``[(card, [comment keys])]``, every mapped comment of every included card, grouped so the
+        upgrade writes each card's record once (sorted; an excluded card's comments are neither read nor attributed)."""
+        cards: dict = {}
+        for (key,) in self.conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='comment'"):
+            local = cap._state(self.conn, "comment", key)
+            if local is not None and lo.included(self.conn, local["task_id"]):
+                cards.setdefault(local["task_id"], []).append(key)
+        return sorted((card, sorted(keys, key=int)) for card, keys in cards.items())
+
+    def _issue_comments(self, iid: str) -> dict:
+        """Every comment of the issue ``iid``, paged (100 a request) through the scoped ``Comments`` read: id -> node."""
+        def fetch(after):
+            data, err, _ = self._request("Comments", DOCS["Comments"], {"id": iid, "after": after})
+            node = data.get("issue")
+            if err or not isinstance(node, dict) or node.get("id") != iid:
+                raise LinearError("attribution: comment listing read failed")
+            return self._scoped(node).get("comments")
+
+        return {n.get("id"): n for n in self._recovery_page(fetch)}
+
+    def _attribution_secret(self, key: str, local: dict) -> str:
+        """E1 for the upgrade: the remembered or fresh secret_pattern refusal of the comment's body or author label
+        ('' when none). A fresh one is written down, so a process whose redactor does not know the value still
+        refuses it. Only the code is returned, never the label."""
+        rev = lo.Revision("comment", key, 0, "", lo._payload("comment", key, local))
+        texts = {"comment": local.get("body"), "author": local.get("author")}
+        held = lo._secret_remembered(self.conn, rev, texts)
+        if held:
+            return held.rpartition(": ")[2]
+        try:
+            _project("comment", local.get("body"), self.real_text)
+            attribution(local.get("author"), local.get("created_at"))
+        except TransportRefused as exc:
+            lo._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
+            return exc.code
+        return ""
+
+    def upgrade_attribution(self, card: str, keys: list, before_write: Callable[[list], None]) -> tuple:
+        """t_d94d416c: explicit, idempotent upgrade of ONE card's confirmed comments: each index entry gets its
+        stored author label and created_at. ``(done, refused)``: ``done`` key -> (``upgraded`` | ``already``, checkpoint
+        record), ``refused`` key -> code. One record write for the whole card.
+
+        A comment qualifies only on independent evidence: its key confirmed locally with the mapped remote id the entry
+        names, the comment listed under the card's own issue in the pinned team, app-authored, its fresh bytes exactly
+        the local projected body. Its entry must then be the plain exact-v1 entry of those bytes or the known legacy
+        ``{id, h}`` shape (``h`` never consulted); anything else is refused untouched. Never creates a comment, never
+        writes the issue's title or description. ``before_write(keys)`` runs (and must commit) before the provider
+        write; the write is confirmed only by a fresh scoped read-back of the record and of every comment's bytes.
+        LinearError from the write or read-back: the outcome is unknown (re-run)."""
+        if not self.attribution:   # the board's comment_attribution approval for this destination, whatever the caller
+            raise TransportRefused("attribution_not_approved")
+        if not lo.included(self.conn, card):
+            raise TransportRefused(f"card_excluded:{card}")
+        card_rid = self._sent("card", key=card)
+        if card_rid is None:
+            raise TransportRefused("card_unmapped")
+        iid = linear_id(card_rid)
+        done, refused, want = {}, {}, {}
+        for key in keys:
+            local = cap._state(self.conn, "comment", key)
+            rid = self._sent("comment", key=key)
+            if local is None or local["task_id"] != card or rid is None or not self.conn.execute(
+                    "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind='comment' AND key=?", (key,)).fetchone():
+                refused[key] = "comment_unconfirmed"
+                continue
+            code = self._attribution_secret(key, local)
+            if code:
+                refused[key] = code
+                continue
+            want[key] = (linear_id(rid), _project("comment", local["body"], self.real_text),
+                         attribution(local["author"], local["created_at"]))
+        if not want:
+            return done, refused
+        issue = self._read_retry(lambda: self._issue(iid))
+        if issue is None:
+            raise TransportRefused("issue_unreadable")
+        live = self._issue_comments(iid)
+        before = self._comment_record_metadata(issue, card)
+        meta = self._comment_meta(issue, card)
+        index = meta["comments"]
+        if not isinstance(before, dict) or before.get("comments") != index:
+            raise TransportRefused("comment_attachment_unproven")
+        if meta != self._meta(issue):
+            raise TransportRefused("comment_attachment_changed")   # a pending link repair is an ordinary sync's
+        writes = {}
+        for key, (cid, body, attr) in want.items():
+            node, entry = live.get(cid), index.get(key)
+            if node is None:
+                refused[key] = "comment_unreadable"
+            elif not isinstance(node.get("user"), dict) or node["user"].get("id") != self.me:
+                refused[key] = "comment_actor_mismatch"
+            elif node.get("body") != body:   # exact bytes: string equality on valid UTF-8, no normalization
+                refused[key] = "comment_body_mismatch"
+            elif entry_is(entry, cid, body, attr):
+                done[key] = ("already", comment_record(card, int(key), cid, body, attr))
+            elif entry is None:
+                refused[key] = "comment_index_missing"   # never created here: an ordinary sync owns that
+            elif entry_is(entry, cid, body, None) or legacy_entry(entry, cid):
+                writes[key] = comment_entry(cid, body, attr)
+            else:
+                refused[key] = "comment_index_mismatch"   # unknown shape, another id or other attribution
+        if writes:
+            # Rewrite the record exactly as read (wire form, card body under src), changing only these entries.
+            expected = {**before, "comments": {**index, **writes}}
+            self._put_meta(iid, card, expected, check_only=True)   # size refusal BEFORE any receipt is dropped
+            before_write(sorted(writes, key=int))
+            self._put_meta(iid, card, expected)
+            fresh = self._read_retry(lambda: self._issue(iid))
+            after = self._comment_record_metadata(fresh, card) if fresh is not None else None
+            again = self._issue_comments(iid)
+            if (after != expected or not self._comment_attachment(fresh, card)
+                    or any(not entry_is(after["comments"].get(k), want[k][0], want[k][1], want[k][2])
+                           for k in writes)
+                    or any(again.get(want[k][0], {}).get("body") != want[k][1]
+                           or (again[want[k][0]].get("user") or {}).get("id") != self.me
+                           for k in [*writes, *done])):
+                raise LinearError("attribution: scoped read-back does not show exactly the upgraded entries")
+            for key in writes:
+                cid, body, attr = want[key]
+                done[key] = ("upgraded", comment_record(card, int(key), cid, body, attr))
+        return done, refused
 
     def _comment_binding(self, issue: dict, card: str) -> dict:
         if not self._comment_attachment(issue, card):

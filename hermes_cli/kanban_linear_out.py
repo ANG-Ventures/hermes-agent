@@ -86,7 +86,8 @@ ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (lin
                     " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
 # Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
-# text with the same code before judging it. A different text for the field drops the row; unenrol archives it.
+# text with the same code before judging it. A different text for the field drops the row; unenrol keeps it live (a
+# re-enrol of the same file, which keeps its remote id map, still refuses the unchanged text).
 SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
                  " field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (kind, key, field))")
 SECRET_PATTERN_EGRESS = "egress:secret_pattern:"   # + field: kanban_linear_transport's SECRET_PATTERN refusal code
@@ -815,7 +816,10 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
             return _secret_remembered(conn, rev, texts) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
-        texts = {"comment": (rev.payload.get("state") or {}).get("body")}
+        # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern
+        # refusal of it is remembered and held by its hash like the body's, whatever the board's opt-in says now.
+        st = rev.payload.get("state") or {}
+        texts = {"comment": st.get("body"), "author": st.get("author")}
     return _secret_remembered(conn, rev, texts or {}) or _secret_remember(conn, rev, texts or {}, decide(rev) or "")
 
 
@@ -827,6 +831,13 @@ def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> 
         return ""
     rows = conn.execute("SELECT field, hash FROM kanban_linear_out_secret WHERE kind = ? AND key = ?",
                         (rev.kind, rev.key)).fetchall()
+    # Author labels recur across comments. Keep the refusal by value even after
+    # the original comment is renamed; a different label is evaluated afresh.
+    if rev.kind == "comment" and texts.get("author") and conn.execute(
+            "SELECT 1 FROM kanban_linear_out_secret WHERE kind='comment' AND field='author' AND hash=?",
+            (text_hash(texts["author"]),)).fetchone():
+        return f"comment {rev.key}: {SECRET_PATTERN_EGRESS}author"
+    rows = [(f, h) for f, h in rows if f != "author"]  # old per-comment rows also stay blocked by value
     stale = [f for f, h in rows if f not in texts or text_hash(texts[f]) != h]
     if stale:
         with _txn(conn):
@@ -842,8 +853,9 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
     if field in texts:
         with _txn(conn):
             conn.execute(SECRET_SCHEMA)   # a board enrolled before E1 gets the table on its first refusal
+            digest = text_hash(texts[field])
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
-                         (rev.kind, rev.key, field, text_hash(texts[field])))
+                         (rev.kind, digest if field == "author" else rev.key, field, digest))
     return refused
 
 
