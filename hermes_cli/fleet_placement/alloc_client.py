@@ -67,6 +67,7 @@ from __future__ import annotations
 import dataclasses
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -695,6 +696,35 @@ class AccountingReceipt:
     container_name: str
     until: float
     reused: bool
+
+
+#: t_ffdc1bd8: the reasons POST /demand/growth answers with 409 (placement.GrowthRefused); anything else is invalid/auth
+GROWTH_REASONS = ("not_enabled", "stale", "superseded")
+
+
+def publish_growth(host: str, report: Mapping, *, workload: str = "ci", timeout: float = TIMEOUT_S,
+                   root: Optional[Path] = None) -> dict:
+    """t_ffdc1bd8: publish this host's CI growth obligations (POST /demand/growth) with the start door's pair token
+    (``<workload>@<host>``, provisioned like authorize_start's). ``report`` = {sent_now, avail_at, prev_recv_at,
+    total_gb, credited_gb, per_start_gb, items}. -> {published: True, recv_at, a_lo, a_hi, ...} | {published: False,
+    reason} for a typed 409 (not_enabled | stale | superseded). Refused for auth/invalid, Unreachable for transport:
+    the caller treats both as "not published" (allocd then refuses VM claims once the last report ages out)."""
+    identity = f"{workload}@{host}"
+    tok = _token(identity, root=root)
+    if not tok or not _protected(identity, root=root):
+        raise Refused("provisioned demand publisher token required")
+    body = {"schema": 1, "workload": workload, "host": host, **dict(report)}
+    code, result = _call("/demand/growth", body, timeout=timeout, token=tok, root=root)
+    if code == 409:
+        reason = result.get("reason") if isinstance(result, dict) else None
+        if reason not in GROWTH_REASONS:
+            raise Unreachable(f"untyped growth refusal {reason!r}")
+        return {"published": False, "reason": reason, "detail": str(result.get("error") or "")}
+    recv = result.get("recv_at") if isinstance(result, dict) else None
+    if (code != 200 or not isinstance(result, dict) or result.get("host") != host or isinstance(recv, bool)
+            or not isinstance(recv, (int, float)) or not math.isfinite(recv)):
+        raise Unreachable(f"invalid growth receipt (HTTP {code})")
+    return {**result, "published": True}
 
 
 def recover_existing(workload, host, unit_id, reservation_id, *, container_id,

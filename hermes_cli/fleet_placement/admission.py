@@ -37,6 +37,7 @@ import json
 import math
 import os
 import threading
+import time
 from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable, List, Mapping, Optional, Sequence
@@ -71,6 +72,118 @@ class Lease:
     at: float                  # admit time
     job_id: Optional[str] = None
     holdback: bool = False     # a stand-in for a higher class's QUEUED work (holdback()); job_class is that class
+    # t_1e926b86: a delayed VM start's RAM commitment (GiB). None = an ordinary lease. A commitment's RAM is charged
+    # by commit_balance() against the sample, whatever the lease's age (a guest may become resident minutes after its
+    # claim, long past settle_s), and replaces need.ram_gb so the row is never charged twice.
+    commit_gb: Optional[float] = None
+    resident: tuple = ()       # ((at, resident_gb), ...) the producer's readings of the guests' resident RAM
+    # t_ffdc1bd8: a CI allocator's published growth obligations (placement GROWTH_CLASS row). () = not a growth row.
+    # GrowthReport tuples, oldest first; charged by growth_balance() INSTEAD of need.ram_gb, at any age.
+    growth: tuple = ()
+    growth_owner: Optional[str] = None   # the authenticated door identity (``ci@<host>``) whose door rows it covers
+
+
+@dataclasses.dataclass(frozen=True)
+class GrowthReport:
+    """One CI growth publication (t_ffdc1bd8), every time on the ledger's (allocd's) clock.
+    a_hi    an UPPER bound of when the allocator read MemAvailable (its avail_at shifted by recv_at - sent_now, which
+            adds the publish transit): the report is applied only to a sample taken at or after it.
+    a_lo    a LOWER bound of the same instant (the recv_at of the publication the allocator had already been answered
+            before it read; else a_hi - GROWTH_SKEW_S): a door row of the owner authorized after it may be missing from
+            the report and is priced as a fresh start.
+    total_gb    every obligation the allocator holds (its mem_holds: room promised, not yet in MemAvailable).
+    credited_gb the runners' resident bytes it subtracted to get there (charged back only when no report predates the
+                sample, see growth_balance).
+    per_start_gb    the price the allocator puts on one more runner.
+    items   ((door unit id, gb), ...): the part of total_gb that belongs to ONE door unit, proven by the start door's
+            own receipt (container id -> unit id); netted only against that unit's own door row."""
+    a_lo: float
+    a_hi: float
+    total_gb: float
+    credited_gb: float
+    per_start_gb: float
+    items: tuple = ()
+
+
+#: a_hi - this is the lower bound of a report's read time when the publication names no earlier receipt (cold start):
+#: two COMMIT_CLOCK_SKEW_S-style bounds (clock offset + transit, both assumed <= 5 s, the fleet's NTP assumption).
+GROWTH_SKEW_S = 10.0
+
+
+def _door_unit(job_id, owner: str) -> Optional[str]:
+    """The door unit id of a ledger row booked by allocd's start door for ``owner`` (job_id
+    ``["door", owner, unit]``), else None. Only the door writes that shape, under the owner's own token."""
+    if not isinstance(job_id, str) or not job_id.startswith('["door",'):
+        return None
+    try:
+        v = json.loads(job_id)
+    except ValueError:
+        return None
+    if isinstance(v, list) and len(v) == 3 and v[0] == "door" and v[1] == owner and isinstance(v[2], str):
+        return v[2]
+    return None
+
+
+def growth_balance(le: "Lease", sample_at: Optional[float], doors: Mapping[str, tuple]) -> float:
+    """t_ffdc1bd8: the RAM a CI growth row holds against a sample taken at ``sample_at``.
+
+    ``doors`` = {unit id: (at, ram charged at this sample)} of the owner's live door rows on this host (live_leases
+    builds it; a door row's RAM is charged only inside settle_s, as before). The report used is the NEWEST one with
+    a_hi <= sample_at (its obligations were read no later than the sample, so the bytes it promised and the bytes the
+    sample shows are disjoint up to that read). Then:
+      - each item (door unit u, g): max(0, g - door_ram(u)), so u costs max(g, its door charge) in total, never both
+        (the overlap is PROVEN: same unit, same authenticated owner);
+      - the rest of total_gb in full (unattributed: pending creates, held lanes, reserved pools, unmatched runners);
+      - each owner door row not itemized and either authorized after a_lo (at any age) or still unsettled at this
+        sample: max(0, per_start_gb - door_ram), so a start the report may not contain is priced at the allocator's
+        own per-runner price until a report itemizes it.
+    No report predates the sample (cold start, or a sample older than every kept report): the OLDEST report's
+    total + credited (its runners at their full targets, resident bytes charged again: conservative, no netting).
+    Never below the unattributed total; never subtracts a door row of another unit or owner."""
+    reps = sorted(le.growth, key=lambda r: r.a_hi)
+    if not reps:
+        return 0.0
+    prior = [r for r in reps if sample_at is not None and _num(sample_at) and r.a_hi <= float(sample_at)]
+    if prior:
+        rep = prior[-1]
+        charge, itemized = 0.0, 0.0
+        for unit, gb in rep.items:
+            itemized += gb
+            charge += max(0.0, gb - doors.get(unit, (None, 0.0))[1])
+        charge += max(0.0, rep.total_gb - itemized)
+    else:
+        rep = reps[0]
+        charge = rep.total_gb + rep.credited_gb
+    covered = {unit for unit, _ in rep.items}
+    for unit, (at, ram) in doors.items():
+        # not itemized: authorized after the report's read could have seen it, or still unsettled at this sample (an
+        # authorize the allocator's listing had not caught up with yet, e.g. before its in-flight marker): priced as
+        # one more runner. Overlap with the unattributed total (a pending create) is charged twice, never netted.
+        if unit not in covered and ((_num(at) and at > rep.a_lo) or ram > 0):
+            charge += max(0.0, rep.per_start_gb - ram)
+    return max(0.0, charge)
+
+
+def commit_balance(le: "Lease", sample_at: Optional[float], fresh_s: float = SAMPLE_STALE_AFTER_S) -> float:
+    """The not-yet-resident part of a commitment lease for a sample taken at ``sample_at``: commit_gb minus the
+    LATEST resident reading taken in [sample_at - fresh_s, sample_at] (that much is already missing from the sample's
+    MemAvailable, so charging it again would double-count it). ``fresh_s`` is the host-sample freshness bound
+    (SAMPLE_STALE_AFTER_S, = placement DEFAULT_STALE_AFTER_S): a reading older than that is stale like a sample would
+    be, and a reading newer than the sample says nothing about it (no future credit). No such reading (none yet, all
+    stale, all newer than the sample, or no sample time) = the full commitment: missing telemetry holds
+    conservatively. Residual: a fresh reading is credited for up to fresh_s after the guest last stood at it, so a
+    guest that loses memory inside that window is credited at most fresh_s too long (the producer protocol in
+    placement.py obliges an immediate reading or release on such a change)."""
+    if le.commit_gb is None:
+        return float(le.need.ram_gb)
+    resident = 0.0
+    if sample_at is not None and _num(sample_at):
+        lo = float(sample_at) - float(fresh_s)
+        seen = [(float(a), float(g)) for a, g in le.resident
+                if _num(a) and _num(g) and lo <= a <= float(sample_at)]
+        if seen:
+            resident = max(seen)[1]
+    return max(0.0, float(le.commit_gb) - max(0.0, resident))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -96,6 +209,73 @@ class Limits:
                                        # cpu_busy window, so it is in the sample and not charged again
                                        # (config/fleet-hosts.json hosts.<id>.settle_s = that host's sampler window).
                                        # An explicit settle_s argument to admit() wins; DEFAULT_SETTLE_S = the rule before
+    swap_return: bool = False          # t_3ba7e819: charge swap_return_check(sample) on the mem_gb axis, once per verdict
+                                       # (config/fleet-hosts.json hosts.<id>.mem_swap_return). False = the rule before
+
+
+# t_3ba7e819: the sampler rounds swap_return_gb UP to 0.1 GiB and swap_total_gb / swap_used_gb to the nearest 0.1 GiB
+# (swap_used_gb = round(round(SwapTotal) - round(SwapFree))). A reading from ONE /proc/meminfo read therefore satisfies
+# swap_return_gb <= swap_total_gb + 0.15 and <= swap_used_gb + 0.25; anything above that is not one consistent read.
+SWAP_SLACK_TOTAL_GB = 0.15
+SWAP_SLACK_USED_GB = 0.25
+
+
+def swap_return_check(sample: Mapping):
+    """t_3ba7e819: (GiB, "") of swapped-out pages that can come back into RAM, or (None, why) when the sample does not
+    carry a valid, consistent reading. Read from the SAME /proc/meminfo observation as the sample's mem_available_gb
+    (host-pressure.py swap_return_gb = SwapTotal - SwapFree - SwapCached, rounded up; MemAvailable does not count
+    swapped-out pages, and a swap-cached page is already resident, so it is not charged on top of the RAM it holds).
+
+    Only an explicit swap_return_gb counts. There is NO fallback to swap_used_gb (an older sampler rounds SwapTotal
+    and SwapFree separately to 0.1 GiB, so it can read under the return: 16.0 total, 0.06 free, 0 cached reads 15.9
+    for 15.94) and none to swap_total_gb == 0 (the sampler emits an explicit 0 for a host with no swap). Refused:
+      absent          no swap_return_gb (an older sampler, a probe without swap fields, a None)
+      malformed       not a finite non-negative number (a bool, a string, NaN, a negative)
+      inconsistent    no valid swap_total_gb beside it, or the return exceeds what the same read's swap_total_gb /
+                      swap_used_gb allows after rounding (SWAP_SLACK_*), or a present swap_used_gb is malformed
+    swap_total_gb / swap_used_gb stay raw telemetry for display; they never stand in for the return."""
+    if sample.get("swap_return_gb") is None:
+        return None, "unmeasured:swap_return_gb (absent)"
+    v = sample["swap_return_gb"]
+    if not (_num(v) and v >= 0):
+        return None, f"unmeasured:swap_return_gb (malformed {v!r})"
+    tot, used = sample.get("swap_total_gb"), sample.get("swap_used_gb")
+    if not (_num(tot) and tot >= 0):
+        return None, f"unmeasured:swap_return_gb (inconsistent: swap_total_gb {tot!r})"
+    if v > float(tot) + SWAP_SLACK_TOTAL_GB:
+        return None, f"unmeasured:swap_return_gb (inconsistent: {v:g} > swap_total_gb {tot:g})"
+    if used is not None:
+        if not (_num(used) and used >= 0):
+            return None, f"unmeasured:swap_return_gb (inconsistent: swap_used_gb {used!r})"
+        if v > float(used) + SWAP_SLACK_USED_GB:
+            return None, f"unmeasured:swap_return_gb (inconsistent: {v:g} > swap_used_gb {used:g})"
+    return float(v), ""
+
+
+def swap_return_of(sample: Mapping) -> Optional[float]:
+    """swap_return_check's GiB, None when it refuses (display / callers that only need the number)."""
+    return swap_return_check(sample)[0]
+
+
+def _mem_free(sample: Mapping, limits: "Limits", held_gb: float, need_gb: float):
+    """(mem_gb free, None) or (None, (axis, reason)): MemAvailable - mem_reserve_gb - [the swap term] - held - need.
+    t_3ba7e819: the swap term (limits.swap_return) is charged ONCE per verdict, never per lease. It is not netted
+    against the reserve or any lease (a commitment's or a CI growth row's unresident balance may include swapped pages
+    of its own owner, but no producer publishes which): unproven overlap is charged twice, which only over-holds, by
+    at most the smaller of the two. Switched off, the sample's swap fields are never read and the expression is the
+    rule before, term for term and in the same order: float subtraction is not associative, so held and need are two
+    charges, never one sum (Prism c056508e25d5: 1.7 - 0 - 0.6 - 1.1 == 0.0 but 1.7 - 0 - (0.6 + 1.1) < 0).
+    Switched on, the swap term sits right after the reserve: avail - reserve - swap - held - need."""
+    if not limits.swap_return:
+        if not _num(sample.get("mem_available_gb")):
+            return None, ("mem_available_gb", "unmeasured:mem_available_gb")
+        return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - held_gb - need_gb, None
+    swap, why = swap_return_check(sample)
+    if swap is None:
+        return None, ("swap_return_gb", why)
+    if not _num(sample.get("mem_available_gb")):
+        return None, ("mem_available_gb", "unmeasured:mem_available_gb")
+    return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - swap - held_gb - need_gb, None
 
 
 # ── the fleet-work cap (t_31911eb0; Ace 2026-11-17 Discord 1572247507579314196 / 1572243651352854568) ─────────────
@@ -204,11 +384,32 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
     if by_sample_age and _num(now) and sample_at is not None and _num(sample_at):
         ramp_s = settle_s + float(now) - float(sample_at)
     tot = Estimate()
+    leases = [le for le in leases if le.host == host]
+    # t_ffdc1bd8: a CI growth row nets its itemized units against those units' own door rows (growth_balance), so the
+    # owner's door rows' RAM charge at THIS sample is collected first, by the same settle rule as below.
+    owners = {le.growth_owner for le in leases if le.growth and le.growth_owner}
+    doors: dict = {o: {} for o in owners}
+    if owners:
+        for le in leases:
+            if le.growth or le.commit_gb is not None:
+                continue
+            for o in owners:
+                unit = _door_unit(le.job_id, o)
+                if unit is not None:
+                    rest = sample_at is None or le.at > float(sample_at) - settle_s
+                    doors[o][unit] = (le.at, float(le.need.ram_gb) if rest else 0.0)
     for le in leases:
-        if le.host != host:
-            continue
         in_rest = sample_at is None or le.at > float(sample_at) - settle_s
         in_cpu = sample_at is None or le.at > float(sample_at) - cpu_cut
+        if le.growth:
+            # t_ffdc1bd8: RAM = the published obligations at this sample (growth_balance), at any age; no cpu/gpu
+            tot = tot.plus(Estimate(ram_gb=growth_balance(le, sample_at, doors.get(le.growth_owner, {}))))
+            continue
+        if le.commit_gb is not None:
+            # t_1e926b86: RAM = the unresident balance at this sample, at any age; cpu/gpu keep the age rule
+            tot = tot.plus(Estimate(cpus=le.need.cpus if in_cpu else 0.0, ram_gb=commit_balance(le, sample_at),
+                                    gpu_mib=le.need.gpu_mib if in_rest else 0.0))
+            continue
         if in_rest or in_cpu:
             need = le.need
             r = (ramp or {}).get(le.job_class)
@@ -276,11 +477,12 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     def missing(axis):
         unmeasured.append((axis, f"unmeasured:{axis}"))
 
-    # memory: available - residents' reserve - live leases - this job
-    if not _num(sample.get("mem_available_gb")):
-        missing("mem_available_gb")
+    # memory: available - residents' reserve - swap that can return (t_3ba7e819, when switched on) - live leases - job
+    mem, gap = _mem_free(sample, limits, held.ram_gb, need.ram_gb)
+    if gap:
+        unmeasured.append(gap)
     else:
-        free["mem_gb"] = float(sample["mem_available_gb"]) - limits.mem_reserve_gb - held.ram_gb - need.ram_gb
+        free["mem_gb"] = mem
     # cpu: measured busy fraction + leases + this job, over all CPUs (never load1, never a core count)
     ncpu = sample.get("ncpu")
     if not _num(ncpu) or ncpu <= 0:
@@ -704,6 +906,61 @@ def _history_row(ln) -> Optional[dict]:
 _HISTORY_CACHE: dict = {}
 _HISTORY_LOCK = threading.Lock()
 CHECKPOINT_BYTES = 256
+# t_f5b780bb: the cached ROWS (and read_history_frozen's copies of them) keep only what a reader can still ask for.
+# Every reader of this cache windows the class-usage ledger at work_estimate.CLASS_USAGE_WINDOW_S (14 d:
+# placement.history_window, allocd's read_history_cached(since=)), and the ledger is never rotated: on the Studio
+# 12-21 it held 891k rows over 58 days, and host-pressure-loop kept all of them twice (rows + frozen copies), 2.7-3.3 GB
+# resident. A row whose `at` is more than HISTORY_CACHE_KEEP_S (14 d + 1 d margin) before the newest row's `at`
+# (capped at the wall clock, so one bogus future row cannot empty the cache) is dropped; the trim runs once the oldest
+# kept row is HISTORY_CACHE_TRIM_SLACK_S past that line, so the frozen tuple stays the same object between trims. A
+# row with no float `at` is kept (every reader drops it itself). The consumed-byte checkpoints are untouched.
+HISTORY_CACHE_KEEP_S = 15 * 86400.0
+HISTORY_CACHE_TRIM_SLACK_S = 6 * 3600.0
+
+
+def _row_at(r) -> Optional[float]:
+    try:
+        a = float(r.get("at") or 0)   # the readers' own read of `at` (history_window, read_history since=)
+    except (TypeError, ValueError, OverflowError):   # OverflowError: a huge JSON int (Prism 1020d7737d3e)
+        return None
+    return a if math.isfinite(a) else None   # NaN/inf never set the trim line; the row is kept for the readers
+
+
+def _note_ats(hit, rows) -> None:
+    """hit[7] = [newest `at`, oldest `at`] over the cached rows, folded with ``rows`` (the ones just parsed)."""
+    st = hit[7] if hit[7] is not None else [None, None]
+    for r in rows:
+        a = _row_at(r)
+        if a is None:
+            continue
+        if st[0] is None or a > st[0]:
+            st[0] = a
+        if st[1] is None or a < st[1]:
+            st[1] = a
+    hit[7] = st
+
+
+def _trim_rows(hit) -> None:
+    """Drop cached rows older than the newest row (capped at the wall clock) minus HISTORY_CACHE_KEEP_S; keeps the frozen
+    copies aligned with the rows they copy (copies[i] is rows[i] for every i < len(copies))."""
+    st = hit[7]
+    if st is None or st[0] is None or st[1] is None:
+        return
+    floor = min(st[0], time.time()) - HISTORY_CACHE_KEEP_S
+    if st[1] >= floor - HISTORY_CACHE_TRIM_SLACK_S:
+        return
+    rows = hit[2]
+    keep = [a is None or a >= floor for a in map(_row_at, rows)]
+    kept = [r for r, k in zip(rows, keep) if k]
+    fz = hit[6]
+    if fz is not None and fz[0] is rows:
+        copies = [c for c, k in zip(fz[1], keep) if k]
+        hit[6] = (kept, copies, tuple(copies))
+    else:
+        hit[6] = None
+    hit[2] = kept
+    hit[7] = None
+    _note_ats(hit, kept)
 
 
 def _checkpoint_ok(fh, consumed: int, want) -> bool:
@@ -784,9 +1041,10 @@ def _read_cached(path, *, frozen: bool):
             elif (held.st_size < hit[1] or (held.st_size == hit[5][1] and held.st_mtime_ns != hit[5][0])
                   or not _checkpoint_ok(hit[0], hit[1], hit[3]) or not _head_ok(hit[0], hit[4])):
                 hit[1:5] = [0, [], bytearray(), b""]   # shrunk or rewritten in place: start over
+                hit[7] = None
         if hit is None:
             try:
-                hit = [p.open("rb"), 0, [], bytearray(), b"", (None, None), None]
+                hit = [p.open("rb"), 0, [], bytearray(), b"", (None, None), None, None]
             except FileNotFoundError:
                 return () if frozen else []
         fh = hit[0]
@@ -795,10 +1053,14 @@ def _read_cached(path, *, frozen: bool):
         end = chunk.rfind(b"\n") + 1               # only whole lines; a torn tail is read again next call
         # utf-8-sig strips a BOM at byte 0 only: a BOM-prefixed ledger keeps its first row (Prism 5799d4eb7009)
         text = chunk[:end].decode("utf-8-sig" if hit[1] == 0 else "utf-8", errors="replace")
+        new = []
         for ln in text.splitlines():
             r = _history_row(ln)
             if r is not None:
-                hit[2].append(r)
+                new.append(r)
+        hit[2].extend(new)
+        _note_ats(hit, new)
+        _trim_rows(hit)   # before the frozen copies below: a row past the window is never copied
         if end:
             hit[3] += chunk[:end]
             if len(hit[4]) < CHECKPOINT_BYTES:
