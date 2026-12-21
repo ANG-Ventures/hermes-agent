@@ -275,6 +275,79 @@ def _channel_display_names() -> dict[tuple[str, str], str]:
         return {}
 
 
+# --- Linear receipt (t_a57ce071) ---------------------------------------------
+# A write on a board file enrolled for Linear commits to SQLite first; Linear confirms it later (linear-sync, the claim
+# door). The dashboard sends nothing to Linear, so a write response never reads as remote success: it carries the
+# receipt the CLI and the tools add (``{"status": "pending"|"conflict", "reason": ...}``, kanban_linear_out.after_verb),
+# decided from the board file alone, the way after_verb decides it on a ``send: deferred`` board. No receipt: the
+# board is not enrolled, or the write changed no captured record.
+
+def _linear_settings(conn: sqlite3.Connection) -> Optional[tuple[bool, str]]:
+    """``(deferred, repair code or "")`` when the open file is enrolled for Linear, else None."""
+    from hermes_cli import kanban_linear_out as lo
+    try:
+        found = lo.linear_settings(conn)
+    except lo.LinearOutRefused as exc:
+        return False, exc.code
+    return None if found is None else (found[1].get("send") == "deferred", "")
+
+
+def _linear_mark(conn: sqlite3.Connection) -> Optional[tuple[int, bool, str]]:
+    """Before a write: ``(capture revision, deferred, repair code)`` of an enrolled file, else None."""
+    from hermes_cli import kanban_db_capture as cap
+    try:
+        settings = _linear_settings(conn)
+        enr = cap.enrollment(conn) if settings else None
+    except Exception:
+        return None   # the write's own error is the one shown; capture is never read past an unreadable file
+    return (enr.revision, *settings) if enr else None
+
+
+def _linear_receipt(conn: sqlite3.Connection, mark: Optional[tuple[int, bool, str]], targets: Any = ()) -> Optional[dict]:
+    """After the write committed: the receipt for the cards it wrote (captured generation newer than ``mark``)."""
+    if mark is None:
+        return None
+    from hermes_cli import kanban_db_capture as cap
+    from hermes_cli import kanban_linear_out as lo
+    since, deferred, repair = mark
+    try:
+        enr = cap.enrollment(conn)
+        if enr is None or enr.revision == since:
+            return None
+        cards = lo._verb_cards(conn, since, targets)
+        if repair:
+            return {"status": lo.PENDING, "reason": repair} if cards else None
+        held = [f"{c}: {h}" for c in cards for h in [lo.conflict_hold(conn, c)] if h]
+        if held:
+            return {"status": lo.CONFLICT, "reason": held[0]}
+        if any(lo.unconfirmed(conn, c) for c in cards):
+            return {"status": lo.PENDING, "reason": lo.DEFERRED if deferred else lo.LEFT_FOR_SYNC}
+        return None
+    except Exception as exc:
+        return {"status": lo.PENDING, "reason": f"board_unreadable: {type(exc).__name__}"}
+
+
+def _linear_card_state(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    """The card's Linear state for the drawer (``{"status": confirmed|pending|conflict}``), read from the board file
+    only; None when the file is not enrolled or the enrollment excludes the card. Never confirmed unless Linear
+    confirmed every captured revision of the card."""
+    from hermes_cli import kanban_linear_out as lo
+    try:
+        settings = _linear_settings(conn)
+    except Exception:
+        return None   # not decidable as enrolled: say nothing rather than a state
+    if settings is None:
+        return None
+    try:
+        if not lo.included(conn, task_id):
+            return None
+        status = lo.card_state(conn, task_id)
+    except Exception as exc:
+        return {"status": lo.PENDING, "reason": f"board_unreadable: {type(exc).__name__}"}
+    repair = settings[1]
+    return {"status": status, **({"reason": repair} if repair and status == lo.PENDING else {})}
+
+
 def _task_dict(task: kanban_db.Task, *, latest_summary: Optional[str] = None,
                current_run_started_at: Optional[int] = None) -> dict[str, Any]:
     d = asdict(task)
@@ -517,6 +590,9 @@ def get_task(
         child_summaries = kanban_db.latest_summaries(conn, links["children"])
         children = filter(None, (kanban_db.get_task(conn, cid) for cid in links["children"]))
         _attach_diagnostics(task_d, _compute_task_diagnostics(conn, task_ids=[task_id]).get(task_id) or [])
+        linear = _linear_card_state(conn, task_id)
+        if linear is not None:
+            task_d["linear"] = linear
         return {
             "task": task_d,
             "comments": [_comment_dict(c) for c in kanban_db.list_comments(conn, task_id)],
@@ -562,11 +638,15 @@ def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
         # CreateTaskBody field names match create_task's keyword parameters.
         fields = payload.model_dump()
         fields["session_id"] = (fields.get("session_id") or "").strip() or None
+        mark = _linear_mark(conn)
         task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **fields)
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             task, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
         ) if task else None}
+        receipt = _linear_receipt(conn, mark, [task_id])
+        if receipt:
+            body["linear"] = receipt
         # Dispatcher-presence warning so the UI can banner a ready+assigned task that would
         # otherwise sit idle (no gateway / dispatch_in_gateway=false); triage/todo are expected
         # to wait, unassigned tasks can't dispatch anyway. Probe the request's active home: the
@@ -869,6 +949,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
+        mark = _linear_mark(conn)
         if payload.assignee is not None and not review_assignee_deferred:
             with _map_errors(409, RuntimeError):
                 _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
@@ -884,9 +965,13 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         if payload.title is not None or payload.body is not None:
             _patch_title_body(conn, task_id, payload, board)
         updated = kanban_db.get_task(conn, task_id)
-        return {"task": _task_dict(
+        body: dict[str, Any] = {"task": _task_dict(
             updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
         ) if updated else None}
+        receipt = _linear_receipt(conn, mark, [task_id])
+        if receipt:
+            body["linear"] = receipt
+        return body
 
 
 @router.delete("/tasks/{task_id}")
@@ -1020,10 +1105,12 @@ def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
         run_id, session_ref = safe_comment_provenance(task_id)
+        mark = _linear_mark(conn)
         kanban_db.add_comment(
             conn, task_id, author=payload.author or "dashboard", body=payload.body,
             run_id=run_id, session_ref=session_ref)
-        return {"ok": True}
+        receipt = _linear_receipt(conn, mark, [task_id])
+        return {"ok": True, **({"linear": receipt} if receipt else {})}
 
 
 class LinkBody(BaseModel):

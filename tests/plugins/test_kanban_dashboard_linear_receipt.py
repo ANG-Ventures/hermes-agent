@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_mirror_egress as eg
 from tests.plugins._kanban_board_client import naming_board
 from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _cli_board
 from tests.hermes_cli.test_kanban_linear_w5 import _conflicted_card, _inject, cli
@@ -100,16 +101,27 @@ def test_offline_patch_returns_pending_receipt_not_success(linear_board, patch):
 
 def test_pending_then_confirmed_after_sync(linear_board):
     client, fake, card, real = linear_board
-    assert client.patch(f"{API}/tasks/{card}", json={"title": "alpha card renamed"}).json()["linear"] == PENDING
+    title = eg.synthetic_text(1, 3)                                     # text the egress policy lets out
+    assert client.patch(f"{API}/tasks/{card}", json={"title": title}).json()["linear"] == PENDING
     assert _state(client, card) == {"status": lo.PENDING}
     step = cli("linear-sync")                                           # still down: nothing is confirmed
-    assert step["exit"] != 0 or "pending" in step["stdout"] + step["stderr"], step
+    assert step["exit"] == 3 and "TimeoutError" in step["stdout"], step
     assert _state(client, card) == {"status": lo.PENDING}
     fake.post = real
     assert cli("linear-sync")["exit"] == 0
     assert _state(client, card) == {"status": lo.CONFIRMED}
     issue = next(iter(fake.issues.values()))
-    assert issue["title"] == "alpha card renamed"
+    assert issue["title"] == title
+
+
+def test_an_edit_linear_sync_does_not_send_stays_pending(linear_board):
+    """A free-text rename the egress policy holds back: sync runs clean against Linear, the card is still pending."""
+    client, fake, card, real = linear_board
+    fake.post = real
+    assert client.patch(f"{API}/tasks/{card}", json={"title": "alpha card renamed"}).json()["linear"] == PENDING
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and f"pending {card}" in step["stdout"] and "field_unapproved:title" in step["stdout"]
+    assert _state(client, card) == {"status": lo.PENDING}
 
 
 def test_create_and_comment_return_the_same_receipt(linear_board):
@@ -119,7 +131,7 @@ def test_create_and_comment_return_the_same_receipt(linear_board):
     assert r.status_code == 200, r.text
     assert r.json()["linear"] == PENDING and r.json()["task"]["title"] == "bravo card"
     created = r.json()["task"]["id"]
-    r = client.post(f"{API}/tasks/{card}/comments", json={"body": "synthetic comment"})
+    r = client.post(f"{API}/tasks/{card}/comments", json={"body": eg.synthetic_text(2, 4)})
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True, "linear": PENDING}
     assert fake.requests[n:] == []
