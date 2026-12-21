@@ -139,18 +139,26 @@ def growth_balance(le: "Lease", sample_at: Optional[float], doors: Mapping[str, 
         own per-runner price until a report itemizes it.
     No report predates the sample (cold start, or a sample older than every kept report): the OLDEST report's
     total + credited (its runners at their full targets, resident bytes charged again: conservative, no netting).
+    t_91cedcc8: a report read AFTER the sample holds obligations the sample cannot show (a pending create or held
+    lane published since), so the unattributed component is never below the largest unitemized total (total - its
+    items) of any report newer than the sample; such a report never lowers the charge and none of its items nets
+    anything. With no prior report the floor applies to the whole conservative charge.
     Never below the unattributed total; never subtracts a door row of another unit or owner."""
     reps = sorted(le.growth, key=lambda r: r.a_hi)
     if not reps:
         return 0.0
     prior = [r for r in reps if sample_at is not None and _num(sample_at) and r.a_hi <= float(sample_at)]
+    newer = reps[len(prior):]
     if prior:
         rep = prior[-1]
         charge, itemized = 0.0, 0.0
         for unit, gb in rep.items:
             itemized += gb
             charge += max(0.0, gb - doors.get(unit, (None, 0.0))[1])
-        charge += max(0.0, rep.total_gb - itemized)
+        unattributed = max(0.0, rep.total_gb - itemized)
+        for r in newer:
+            unattributed = max(unattributed, r.total_gb - sum(gb for _, gb in r.items))
+        charge += unattributed
     else:
         rep = reps[0]
         charge = rep.total_gb + rep.credited_gb
@@ -161,6 +169,9 @@ def growth_balance(le: "Lease", sample_at: Optional[float], doors: Mapping[str, 
         # one more runner. Overlap with the unattributed total (a pending create) is charged twice, never netted.
         if unit not in covered and ((_num(at) and at > rep.a_lo) or ram > 0):
             charge += max(0.0, rep.per_start_gb - ram)
+    if not prior:
+        for r in newer:
+            charge = max(charge, r.total_gb - sum(gb for _, gb in r.items))
     return max(0.0, charge)
 
 
