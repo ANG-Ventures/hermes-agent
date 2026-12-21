@@ -1,0 +1,240 @@
+"""t_c503c92a: forks on DIRECT API key lanes (refuseless, redpill, chutes, spark-glm53, xai-oauth, anthropic key ...).
+
+A direct lane has no seat: one key, one endpoint, one model is one lane by construction. A fork is eligible when the
+child resolves the parent's lane name, endpoint, wire, credential and model. Owner rule: a lane with a prompt cache
+(refuseless and redpill measured: 2048 / 3648 cached tokens on a repeated prompt) is never forked cold, so the parent
+must have been served on it inside DIRECT_API_WARM_BOUND_S unless its own quick follow-up calls read no cache (then
+there is nothing to miss and the fork line says "no cache on this lane"). Relay lanes keep their own rules.
+Driven through the real recorders, the real build path (``_build_child_agent``) and the real kwargs builder.
+"""
+from __future__ import annotations
+
+import copy
+import logging
+from contextlib import ExitStack
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import agent.fork_ext.relay_headers as rh
+from run_agent import AIAgent
+from tools import delegate_tool_fork as fork
+from tools.delegate_tool import _build_child_agent
+
+pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
+
+_KEY = "test-direct-key"   # gitleaks:allow
+_PARENT_SID = "20261221_080000_parent"
+# provider class -> (lane name, base_url, api_mode, model)
+_CLASSES = {
+    "openai_wire_cached": ("refuseless", "https://api.refuseless.com/v1", "chat_completions", "kimi-k3.1-pro-abliterated"),
+    "openai_wire_tee": ("redpill", "https://tee.redpill.ai/v1", "chat_completions", "phala/glm-5.3-uncensored"),
+    "lan_vllm": ("spark-glm53", "http://10.37.10.237:8010/v1", "chat_completions", "glm-5.3-nvfp4"),
+    "anthropic_key": ("anthropic", "https://api.anthropic.com", "anthropic_messages", "claude-opus-5-5"),
+}
+_TOOLS = [{"type": "function", "function": {"name": n, "description": f"{n} tool",
+                                             "parameters": {"type": "object", "properties": {}}}}
+          for n in ("read_file", "terminal")]
+
+
+def _patches(stack):
+    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
+    stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
+
+
+def _usage(cached):
+    return SimpleNamespace(prompt_tokens=4000, completion_tokens=5, total_tokens=4005,
+                           prompt_tokens_details=SimpleNamespace(cached_tokens=cached))
+
+
+def _serve(agent, provider, cached):
+    """One served main-turn call, through the two real recorders in the order chat_completion_helpers calls them."""
+    rh.note_main_turn_served_by(agent, provider, None)
+    rh.note_main_turn_cache_split(agent, _usage(cached))
+
+
+def _parent(cls, *, reads=(0, 2048), idle_s=60.0):
+    lane, url, mode, model = _CLASSES[cls]
+    with ExitStack() as stack:
+        _patches(stack)
+        parent = AIAgent(api_key=_KEY, base_url=url, provider=lane, model=model, api_mode=mode,
+                         quiet_mode=True, skip_context_files=True, skip_memory=True, session_id=_PARENT_SID)
+    parent._cached_system_prompt = "SYS"
+    parent._session_messages = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "a"}]
+    for cached in reads:
+        _serve(parent, lane, cached)
+    if reads:
+        parent.last_served_on = (lane, parent.last_served_on[1] - idle_s)
+    return parent
+
+
+def _rt(cls, **kw):
+    lane, url, mode, model = _CLASSES[cls]
+    return {"provider": lane, "base_url": url, "api_mode": mode, "model": model, "api_key": _KEY, **kw}
+
+
+def _build(parent, mode="fork"):
+    with ExitStack() as stack:
+        _patches(stack)
+        stack.enter_context(patch("tools.delegate_tool._load_config", return_value={}))
+        return _build_child_agent(task_index=0, goal="verify", context=None, toolsets=None, model=None,
+                                  max_iterations=3, task_count=1, parent_agent=parent, inherit_mode=mode)
+
+
+def _wire(agent):
+    transport = agent._get_transport()
+    seen = {}
+    real = transport.build_kwargs
+
+    def _spy(**kw):
+        seen.update(kw)
+        return real(**kw)
+
+    with patch.object(transport, "build_kwargs", side_effect=_spy):
+        agent._build_api_kwargs([{"role": "system", "content": "SYS"}, {"role": "user", "content": "hi"}])
+    return seen.get("session_id"), seen.get("cache_scope_id")
+
+
+# ── which lanes are direct ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("cls", sorted(_CLASSES))
+def test_direct_lane_parent_forks_with_no_seat(cls):
+    parent = _parent(cls)
+    assert rh.direct_api_lane(parent) == _CLASSES[cls][0]
+    assert getattr(parent, "last_served_by", None) is None
+    assert fork.fork_eligible(parent, _rt(cls), {}) == (True, "")
+
+
+@pytest.mark.parametrize("provider,url", [
+    ("openrouter", "https://openrouter.ai/api/v1"),          # aggregator: upstream pick not bound to the parent's
+    ("someproxy", "https://openrouter.ai/api/v1"),           # aggregator by host
+    ("local-relay", "http://127.0.0.1:18899/v1"),             # loopback: a local relay we cannot see behind
+    ("local-relay", "http://localhost:18899/v1"),
+    ("claude-dtlx-3", "http://10.37.10.5:18816/v1"),          # claude lanes keep their own rules (t_06902809)
+    ("cpa", "https://example.invalid/v1"),                    # OpenAI-seat lane: its own rule
+])
+def test_not_a_direct_lane(provider, url):
+    agent = SimpleNamespace(provider=provider, base_url=url, api_mode="chat_completions")
+    assert rh.direct_api_lane(agent) == ""
+
+
+def test_bare_custom_runtime_is_named_by_its_requested_provider():
+    agent = SimpleNamespace(provider="custom", requested_provider="Refuseless", base_url=_CLASSES["openai_wire_cached"][1],
+                            api_mode="chat_completions")
+    assert rh.direct_api_lane(agent) == "refuseless"
+
+
+# ── same lane: endpoint, credential, model ──────────────────────────────────
+
+
+@pytest.mark.parametrize("change", [
+    {"api_key": "another-key"},                                   # another account on the same endpoint
+    {"api_key": None},                                            # no key to compare
+    {"api_key": lambda: _KEY},                                    # a minted token cannot be compared
+    {"base_url": "https://api.refuseless.com/v2"},                # another path on the same host
+    {"base_url": "https://eu.refuseless.com/v1"},                 # another host
+    {"provider": "redpill"},                                      # another lane
+    {"api_mode": "codex_responses"},                              # another wire
+])
+def test_child_off_the_parent_direct_lane_is_same_lane(change):
+    parent = _parent("openai_wire_cached")
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached", **change), {}) == (False, "same_lane")
+
+
+def test_trailing_slash_is_the_same_endpoint():
+    parent = _parent("openai_wire_cached")
+    rt = _rt("openai_wire_cached", base_url=_CLASSES["openai_wire_cached"][1] + "/")
+    assert fork.fork_eligible(parent, rt, {}) == (True, "")
+
+
+def test_parent_with_no_plain_key_is_same_lane():
+    parent = _parent("openai_wire_cached")
+    parent.api_key = ""   # a lane whose key the parent does not hold as a plain string
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached", api_key=""), {}) == (False, "same_lane")
+
+
+def test_a_direct_fork_cannot_change_model():
+    parent = _parent("openai_wire_cached")
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached", model="kimi-k3"), {}) == (False, "same_model")
+
+
+# ── warm: a caching lane is never forked cold ───────────────────────────────
+
+
+def test_recorder_reads_the_lane_cache_class():
+    cached = _parent("openai_wire_cached", reads=(0, 2048))
+    assert rh.direct_lane_cache_class(cached, "refuseless") == "cached"
+    unknown = _parent("openai_wire_cached", reads=(0,))
+    assert rh.direct_lane_cache_class(unknown, "refuseless") == "unknown"
+    none = _parent("openai_wire_cached", reads=(0, 0, 0))
+    assert rh.direct_lane_cache_class(none, "refuseless") == "none"
+
+
+@pytest.mark.parametrize("reads", [(0, 2048), (0,)])   # cache seen, or not known yet: both bounded
+@pytest.mark.parametrize("idle_s,ok", [(60, True), (rh.DIRECT_API_WARM_BOUND_S + 1, False), (3600, False)])
+def test_caching_or_unmeasured_direct_lane_needs_a_warm_parent(reads, idle_s, ok):
+    parent = _parent("openai_wire_cached", reads=reads, idle_s=idle_s)
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == ((True, "") if ok else (False, "warm"))
+
+
+def test_no_cache_lane_forks_at_any_idle():
+    parent = _parent("lan_vllm", reads=(0, 0, 0), idle_s=6 * 3600)
+    assert fork.fork_eligible(parent, _rt("lan_vllm"), {}) == (True, "")
+
+
+def test_parent_never_served_on_the_lane_is_cold():
+    parent = _parent("openai_wire_cached", reads=())
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == (False, "warm")
+
+
+def test_slow_cold_calls_do_not_prove_no_cache():
+    """A zero read long after the previous call is an expired cache, not a lane without one."""
+    parent = _parent("openai_wire_cached", reads=(0,))
+    for _ in range(3):
+        parent.last_served_on = ("refuseless", parent.last_served_on[1] - 10 * 60)
+        _serve(parent, "refuseless", 0)
+    assert rh.direct_lane_cache_class(parent, "refuseless") == "unknown"
+
+
+# ── the built child: parent's bytes AND the parent's cache scope ────────────
+
+
+@pytest.mark.parametrize("cls", ["openai_wire_cached", "openai_wire_tee", "lan_vllm"])
+def test_direct_fork_child_is_built_and_carries_the_parent_cache_scope(cls):
+    parent = _parent(cls)
+    parent_sid, parent_scope = _wire(parent)
+    child = _build(parent)
+    try:
+        assert child._inherit_mode == "fork"
+        assert child.provider == parent.provider and child.base_url == parent.base_url
+        assert fork.request_fingerprint(child) == fork.request_fingerprint(parent)
+        assert _wire(child) == (parent_sid, parent_scope)
+        assert child._fork_lane_cache == "cached"
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_no_cache_lane_fork_line_says_so(caplog):
+    parent = _parent("lan_vllm", reads=(0, 0, 0))
+    child = _build(parent)
+    try:
+        assert child._fork_lane_cache == "none"
+        caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+        rh.note_fork_first_response(child, None, _usage(0))
+        assert 'lane_cache=none ("no cache on this lane")' in caplog.text
+    finally:
+        child.close()
+        parent.close()
+
+
+def test_cold_direct_fork_is_refused_and_builds_no_child():
+    parent = _parent("openai_wire_cached", idle_s=3600)
+    with pytest.raises(fork.ForkRefused) as exc:
+        _build(parent)
+    assert exc.value.reason == "warm"
+    assert str(exc.value).endswith(" [lane=refuseless reason=warm]")
