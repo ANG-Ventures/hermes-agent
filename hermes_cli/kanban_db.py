@@ -6113,7 +6113,8 @@ class NearDuplicateError(ValueError):
 # msg 1569346219715592214, "kill it, get rid of it"): no creator is refused for minting volume. Volume is held by
 # the signature resolver / flap breaker (one card per failure signature), idempotency keys, near-duplicate
 # refusal, and the explicit mint moratorium below. :func:`mint_cap_applies` survives as the "is this an
-# automated creator" predicate those controls share (humans, the operator CLI default, apollo/aegis are exempt).
+# automated creator" predicate signature dedup uses (humans, the operator CLI default, apollo/aegis are exempt).
+# The moratorium no longer uses it (deny list since t_74e34bfc); keep the two predicates separate.
 AUTOMATED_CREATOR_HUMAN_PREFIXES = ("human:",)
 AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "user", "operator", "apollo", "aegis"})
 
@@ -6131,8 +6132,9 @@ class MintCapError(ValueError):
 
 
 def mint_cap_applies(created_by: Optional[str]) -> bool:
-    """True for an automated creator; humans and the operator CLI default are exempt from the shared mint
-    controls (signature dedup, mint moratorium). Historical name; there is no volume cap."""
+    """True for an automated creator; humans and the operator CLI default are exempt from signature dedup.
+    Historical name; there is no volume cap. The mint moratorium uses its own deny list
+    (:func:`check_mint_moratorium`), so widening this does not change who the moratorium refuses."""
     by = (created_by or "").strip()
     if by.lower() in AUTOMATED_CREATOR_HUMAN_NAMES:
         return False
@@ -6145,12 +6147,28 @@ def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: 
 
 
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
-# no automated creator (:func:`mint_cap_applies`) mints a NEW card. Humans, the operator CLI default, apollo/aegis
-# and worker-created cards (``creator_task_id`` set) are exempt; re-mints that return an existing card
-# (idempotency_key / signature reuse) create nothing and are never refused. ``force_reason`` overrides. Refusals
-# and forces go to ``<db>.mint-cap.jsonl`` as ``moratorium_refused`` / ``moratorium_forced``. Read per call, so
-# touching or removing the flag takes effect on the next ``hermes kanban create`` with no restart.
+# the creators on a DENY LIST mint no NEW card. Narrowed from "every automated creator" on Ace's ruling 2026-12-21
+# (Discord msg 1584577169643012249, t_74e34bfc): the stop was meant for the sources that filed cards in mass;
+# an intentional source (the operator dispatching workers from a chat) must not be stopped. The list is
+# ``kanban.mint_moratorium.denied_creators`` (exact names, or prefixes ending in ``*``), default
+# :data:`MINT_MORATORIUM_DEFAULT_DENIED`; an unreadable config falls back to that default. Operator-shaped
+# creators (:func:`moratorium_always_admitted`) and worker-created cards (``creator_task_id`` set) are admitted
+# even when listed; re-mints that return an existing card (idempotency_key / signature reuse) create nothing and
+# are never refused. ``force_reason`` overrides. Refusals and forces go to ``<db>.mint-cap.jsonl`` as
+# ``moratorium_refused`` / ``moratorium_forced``. Flag and list are read per call, so a change takes effect on the
+# next ``hermes kanban create`` with no restart. Signature dedup still keys off :func:`mint_cap_applies`, which
+# this change does not touch.
 MINT_MORATORIUM_FLAG = ("state", "kanban-mint-moratorium")
+MINT_MORATORIUM_CONFIG_KEY = "kanban.mint_moratorium.denied_creators"
+# Measured mass-filers (refusal ledger, all time and last 7 days, 2026-12-21). Mirrored in DEFAULT_CONFIG.
+MINT_MORATORIUM_DEFAULT_DENIED = (
+    "pager-owner-card", "live-edit-card", "fleetreview-route", "gh-webhook-sweep", "prism-page-card",
+    "sendback", "home-autocommit", "home-reconcile-tick", "suite-flake-detect", "detached-run",
+    "provision-floor", "hacr-voice-inventory-repin", "fleetreview-family-outage-watch",
+)
+# delegate_task's kanban spawn path (tools/async_delegation_kanban.launch_unit) mints with
+# ``created_by=<session profile>``: ``HERMES_SESSION_PROFILE``, else ``"default"``.
+DELEGATE_SPAWN_DEFAULT_CREATOR = "default"
 
 
 class MintMoratoriumError(ValueError):
@@ -6166,18 +6184,75 @@ def mint_moratorium_flag() -> Path:
     return kanban_home().joinpath(*MINT_MORATORIUM_FLAG)
 
 
+def moratorium_always_admitted(created_by: Optional[str]) -> bool:
+    """Operator-shaped creators the moratorium never refuses, even when a deny-list entry matches them: the
+    human/operator names and ``human:`` prefix (:data:`AUTOMATED_CREATOR_HUMAN_NAMES`), any ``<profile>/operator``
+    (``apollo/operator``, ``aegis/operator``) and delegate_task's default spawn creator. Moratorium only: signature
+    dedup keeps :func:`mint_cap_applies`."""
+    by = (created_by or "").strip().lower()
+    if by in AUTOMATED_CREATOR_HUMAN_NAMES or by == DELEGATE_SPAWN_DEFAULT_CREATOR:
+        return True
+    return by.startswith(AUTOMATED_CREATOR_HUMAN_PREFIXES) or by.endswith("/operator")
+
+
+def mint_moratorium_denied_creators() -> tuple[str, ...]:
+    """``kanban.mint_moratorium.denied_creators`` (board home, then profile config), lower-cased. A missing key
+    or an unreadable config gives :data:`MINT_MORATORIUM_DEFAULT_DENIED`. Any value that is not a list of strings
+    (a scalar string, a number, a mapping, a list holding a non-string) also gives the default and logs one WARNING
+    naming the key: coercing ``"x"`` to ``["x"]`` would silently admit every other default-listed mass filer. A
+    non-empty list whose entries are all blank does the same (it would otherwise read as ``[]``). Only an explicit
+    ``[]`` denies nobody."""
+    try:
+        mm_cfg, _source = _kanban_review_setting("mint_moratorium", None)
+    except Exception:
+        mm_cfg = None
+    if not isinstance(mm_cfg, dict) or mm_cfg.get("denied_creators") is None:
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    entries = mm_cfg["denied_creators"]
+    if not isinstance(entries, (list, tuple)) or not all(isinstance(e, str) for e in entries):
+        _log.warning("%s must be a list of strings, got %s %r; using the built-in default deny list %s",
+                     MINT_MORATORIUM_CONFIG_KEY, type(entries).__name__, entries,
+                     list(MINT_MORATORIUM_DEFAULT_DENIED))
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    names = tuple(s for s in (e.strip().lower() for e in entries) if s)
+    if entries and not names:
+        _log.warning("%s holds only blank entries %r; using the built-in default deny list %s (write [] to deny nobody)",
+                     MINT_MORATORIUM_CONFIG_KEY, entries, list(MINT_MORATORIUM_DEFAULT_DENIED))
+        return MINT_MORATORIUM_DEFAULT_DENIED
+    return names
+
+
+def mint_moratorium_denies(created_by: Optional[str], denied: Iterable[str]) -> bool:
+    """True when ``created_by`` matches a deny-list entry: exact (case-insensitive), or a prefix for an entry
+    ending in ``*``. Operator-shaped creators (:func:`moratorium_always_admitted`) never match."""
+    if moratorium_always_admitted(created_by):
+        return False
+    by = (created_by or "").strip().lower()
+    for entry in denied:
+        if entry.endswith("*"):
+            if by.startswith(entry[:-1]):
+                return True
+        elif by == entry:
+            return True
+    return False
+
+
 def check_mint_moratorium(created_by: Optional[str], creator_task_id: Optional[str] = None) -> None:
-    """Raise :class:`MintMoratoriumError` when the flag file exists and the creator is automated, not a worker."""
-    if creator_task_id or not mint_cap_applies(created_by):
+    """Raise :class:`MintMoratoriumError` when the flag file exists and the creator is on the deny list."""
+    if creator_task_id or moratorium_always_admitted(created_by):
         return
     flag = mint_moratorium_flag()
     if not flag.exists():
         return
+    denied = mint_moratorium_denied_creators()
+    if not mint_moratorium_denies(created_by, denied):
+        return
     by = (created_by or "").strip()
     raise MintMoratoriumError(
-        "mint moratorium: no automated producer creates a new card while %s exists (created_by=%r). Send the "
-        "finding back to the existing card instead (comment / reopen / request-changes). Override: --force "
-        "\"<why this card must exist now>\"." % (flag, by), by, flag)
+        "mint moratorium: created_by=%r is on the deny list (%s = [%s]) and %s exists, so it creates no new "
+        "card. Send the finding back to the existing card instead (comment / reopen / request-changes). "
+        "Override: --force \"<why this card must exist now>\"."
+        % (by, MINT_MORATORIUM_CONFIG_KEY, ", ".join(denied), flag), by, flag)
 
 
 # Factory first (t_c341e866, Ace 2026-12-03, Discord 1577588095984083007): a new code task whose whole write scope is

@@ -165,9 +165,11 @@ def test_candidate_held_by_an_unrelated_task_or_archived_record(board, monkeypat
 
 
 @pytest.mark.parametrize("archived", [False, True])
-def test_occupied_candidate_is_held_not_moratorium_refused(board, archived):
+def test_occupied_candidate_is_held_not_moratorium_refused(board, archived, monkeypatch):
     """Prism f11cf3bfc1b2: with the mint moratorium on, an occupied candidate is still HELD with the contested id
-    (occupancy is read before any mint), while a free candidate stays refused and writes nothing."""
+    (occupancy is read before any mint), while a free candidate stays refused and writes nothing. The minter is
+    put on the deny list (t_74e34bfc: the moratorium refuses listed creators only)."""
+    monkeypatch.setattr(kb, "mint_moratorium_denied_creators", lambda: (li.MINTER,))
     conn = kb.connect(board)
     cand = _spec(ENR, ISSUE_A)
     _occupy(conn, cand)
