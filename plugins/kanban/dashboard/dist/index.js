@@ -86,6 +86,27 @@
     return body || raw;
   }
 
+  // Linear (t_a57ce071): on a board enrolled for Linear a write commits locally and the server's
+  // ``linear`` field says Linear has not confirmed it yet (pending) or holds a conflict. Never success
+  // text: only the card's detail state ``confirmed`` means Linear has it.
+  function linearReceiptText(t, res) {
+    const r = res && res.linear;
+    if (!r || !r.status) return null;
+    const reason = r.reason ? " (" + r.reason + ")" : "";
+    if (r.status === "conflict") {
+      return tx(t, "linearConflict", "Saved locally; Linear holds a conflict, not synced") + reason;
+    }
+    return tx(t, "linearPending", "Saved locally; awaiting Linear") + reason;
+  }
+
+  function linearStateText(t, state) {
+    if (!state || !state.status) return null;
+    const reason = state.reason ? " (" + state.reason + ")" : "";
+    if (state.status === "confirmed") return tx(t, "linearConfirmed", "Confirmed by Linear");
+    if (state.status === "conflict") return tx(t, "linearConflictHeld", "Conflict held; not synced") + reason;
+    return tx(t, "linearAwaiting", "Saved locally; awaiting Linear") + reason;
+  }
+
   // Board column display order; any backend status not listed here renders after these.
   const COLUMN_ORDER = ["triage", "todo", "ready", "running", "blocked", "review", "done"];
   // English fallback dictionaries — used when the i18n catalog is missing
@@ -1018,6 +1039,9 @@
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(finalPatch),
+      }).then(function (res) {
+        const note = linearReceiptText(t, res);
+        if (note) setError(note);
       }).catch(function (err) {
         setError(tx(t, "moveFailed", "Move failed: ") + parseApiErrorMessage(err));
         loadBoard();
@@ -1125,9 +1149,13 @@
         // running") via the existing error banner channel. Not fatal —
         // the task was created successfully — but the user should know
         // their ready task will sit idle until the gateway is up.
+        const notes = [];
         if (res && res.warning) {
-          setError(tx(t, "taskCreatedWarning", "Task created, but: ") + res.warning);
+          notes.push(tx(t, "taskCreatedWarning", "Task created, but: ") + res.warning);
         }
+        const linearNote = linearReceiptText(t, res);
+        if (linearNote) notes.push(linearNote);
+        if (notes.length) setError(notes.join(" · "));
         loadBoard();
         loadBoardList();  // refresh counts in the switcher
         return res;
@@ -3700,6 +3728,8 @@
     // surface (``err``) is hidden behind the loaded ``data`` and the
     // Ready/Block/Complete buttons feel like no-ops.  See #26744.
     const [patchErr, setPatchErr] = useState(null);
+    // Receipt of the drawer's last write on a Linear board (pending / conflict), or null.
+    const [linearNote, setLinearNote] = useState(null);
     const [newComment, setNewComment] = useState("");
     const [uploadBusy, setUploadBusy] = useState(false);
     const [uploadErr, setUploadErr] = useState(null);
@@ -3744,7 +3774,8 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ body }),
-      }).then(function () {
+      }).then(function (res) {
+        setLinearNote(linearReceiptText(t, res));
         setNewComment("");
         load();
         props.onRefresh();
@@ -3836,7 +3867,7 @@
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(finalPatch),
-        }).then(function () { load(); props.onRefresh(); })
+        }).then(function (res) { setLinearNote(linearReceiptText(t, res)); load(); props.onRefresh(); })
           .catch(function (e) { setPatchErr(parseApiErrorMessage(e)); });
       }
     };
@@ -3987,6 +4018,7 @@
         err ? h("div", { className: "p-4 text-sm text-destructive" }, err) :
         data ? h(TaskDetail, {
           data, editing, setEditing,
+          linearNote: linearNote,
           renderMarkdown: props.renderMarkdown,
           allTasks: props.allTasks,
           assignees: props.assignees || [],
@@ -4209,6 +4241,16 @@
             : "on",
         }) : null,
         t.created_by ? h(MetaRow, { label: tx(i18n, "createdBy", "Created by"), value: t.created_by }) : null,
+        // Linear (t_a57ce071): the card's state read from the board file after every load; the
+        // last write's receipt shows until the next write. Absent on a board not enrolled for Linear.
+        (t.linear || props.linearNote) ? h("div", {
+          className: "hermes-kanban-linear-state hermes-kanban-meta-row" +
+            (t.linear && t.linear.status ? " hermes-kanban-linear-state--" + t.linear.status : ""),
+        },
+          h("span", { className: "hermes-kanban-meta-label" }, tx(i18n, "linear", "Linear")),
+          h("span", { className: "hermes-kanban-meta-value" },
+            linearStateText(i18n, t.linear) || props.linearNote),
+        ) : null,
       ),
       h(StatusActions, {
         task: t,
