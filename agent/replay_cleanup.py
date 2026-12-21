@@ -171,9 +171,10 @@ def canonicalize_replay_history(
     cleaned = strip_stale_dangerous_confirmations(cleaned, now=now)
     # Interrupt placeholders stored as assistant prose are replayed as the neutral marker: a model
     # that reads "Operation interrupted: ..." as its own reply copies it (2026-12-20).
-    from agent.message_sanitization import neutralize_interrupt_placeholder_rows
+    from agent.message_sanitization import neutralize_failed_turn_notice_rows, neutralize_interrupt_placeholder_rows
 
-    return neutralize_interrupt_placeholder_rows(cleaned)
+    # Failed-turn notices likewise go out as their bracketed wire marker (t_f9acc071).
+    return neutralize_failed_turn_notice_rows(neutralize_interrupt_placeholder_rows(cleaned))
 
 
 # --- Stale dangerous-confirmation text expiry ---

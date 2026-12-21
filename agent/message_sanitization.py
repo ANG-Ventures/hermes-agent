@@ -479,17 +479,44 @@ def neutralize_interrupt_placeholder_rows(history: list) -> list:
     return history if out is None else out
 
 
-def _neutralize_native_item(item: Any, marker: str) -> Any:
-    """Copy of a native message item with each text part that is exactly an interrupt placeholder
-    replaced by ``marker``; any other item or part comes back unchanged."""
+def _neutralize_native_item(item: Any, marker: str, matches: Any = None) -> Any:
+    """Copy of a native message item with each text part that ``matches`` (default: exactly an
+    interrupt placeholder) replaced by ``marker``; any other item or part comes back unchanged."""
     if not isinstance(item, dict) or not isinstance(item.get("content"), list):
         return item
+    matches = matches or is_exact_interrupt_placeholder
     parts = [
         dict(part, text=marker)
-        if isinstance(part, dict) and is_exact_interrupt_placeholder(part.get("text")) else part
+        if isinstance(part, dict) and matches(part.get("text")) else part
         for part in item["content"]
     ]
     return dict(item, content=parts)
+
+
+def neutralize_failed_turn_notice_rows(history: list) -> list:
+    """Replay copy of ``history`` where each failed-turn boundary row (``failed_turn_wire_marker``)
+    carries its wire marker instead of the notice (t_f9acc071): ``content``, the ``api_content``
+    sidecar, and native Responses text parts. Every other key, ``display_kind`` included, is kept.
+    Input never modified; the same list object comes back when nothing matches or the kill switch
+    ``agent.withhold_failed_turn_notices`` is ``false`` (read only when a row matches)."""
+    from agent.turn_failure_copy import (
+        failed_turn_wire_marker, untyped_failed_turn_display_kind, withhold_failed_turn_notices_enabled,
+    )
+
+    hits = [(idx, marker) for idx, msg in enumerate(history or ()) if (marker := failed_turn_wire_marker(msg))]
+    if not hits or not withhold_failed_turn_notices_enabled():
+        return history
+    out = list(history)
+    for idx, marker in hits:
+        msg = history[idx]
+        row = dict(msg, content=marker, api_content=marker)
+        if isinstance(msg.get("codex_message_items"), list):
+            row["codex_message_items"] = [
+                _neutralize_native_item(item, marker, lambda t: bool(untyped_failed_turn_display_kind("assistant", t)))
+                for item in msg["codex_message_items"]
+            ]
+        out[idx] = row
+    return out
 
 
 def is_interrupt_close_row(msg: Any) -> bool:

@@ -43,9 +43,26 @@ PARTIAL_FAILED_TURN_NOTICE = (
     "This turn did not complete. Some actions may already have run; verify their effects "
     "before resending."
 )
-# ``messages.display_kind`` of that row: display-only (stripped before every provider request),
-# so renderers show a Hermes notice and room pollers never read it as the model's reply.
+# ``messages.display_kind`` of that row, so renderers show a Hermes notice and room pollers never
+# read it as the model's reply. The ``display_kind`` KEY is popped from every provider copy like
+# any persistence-only field; the ROW is not dropped (a durable turn keeps its assistant close).
 FAILED_TURN_DISPLAY_KIND = "failed_turn"
+
+# What a provider sees in place of the notice (t_f9acc071). Replayed as the notice, a session
+# that failed N times taught the next model that the notice IS the answer to a message
+# (2026-12-21: two machine wakes answered with it word for word). The row keeps its place, so
+# role order and tool pairing are unchanged; the text is bracketed harness copy, not a reply.
+# The partial marker keeps the one fact the model needs: some actions may already have run.
+# Applied by ``failed_turn_wire_marker`` from ``neutralize_failed_turn_notice_rows``
+# (agent/message_sanitization.py), which ``canonicalize_replay_history`` runs for every resume
+# surface and the main send path (``turn_context.build_api_messages``, all transports), and the
+# iteration-summary builder and compaction serializer call directly. Kill switch:
+# ``agent.withhold_failed_turn_notices: false`` replays the notice text as before.
+FAILED_TURN_WIRE_MARKER = "[Hermes: this turn failed before the model replied; nothing was answered.]"
+PARTIAL_FAILED_TURN_WIRE_MARKER = (
+    "[Hermes: this turn failed before the model replied; some of its tool actions may already have run.]"
+)
+_WIRE_MARKERS = {FAILED_TURN_NOTICE: FAILED_TURN_WIRE_MARKER, PARTIAL_FAILED_TURN_NOTICE: PARTIAL_FAILED_TURN_WIRE_MARKER}
 
 
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
@@ -56,6 +73,45 @@ def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     ):
         return FAILED_TURN_DISPLAY_KIND
     return None
+
+
+def failed_turn_wire_marker(row: Any) -> Optional[str]:
+    """The wire marker for a failed-turn boundary row (typed ``failed_turn``, or an untyped
+    assistant row that is exactly a notice), else None. Other copy stored under the same kind
+    (the oversized-message explanation) is real information and is replayed unchanged."""
+    if not isinstance(row, dict) or row.get("tool_calls"):
+        return None
+    if row.get("display_kind") not in (None, "", FAILED_TURN_DISPLAY_KIND):
+        return None
+    content = row.get("content")
+    if untyped_failed_turn_display_kind(row.get("role"), content) is None:
+        return None
+    return _WIRE_MARKERS[content.strip()]
+
+
+def is_failed_turn_notice_reply(text: Any) -> bool:
+    """True when a model's whole final text is a failed-turn notice or its wire marker (it copied
+    one from its context); whitespace-trimmed exact match only, so a reply quoting it stays a reply."""
+    return isinstance(text, str) and (text.strip() in _WIRE_MARKERS or text.strip() in _WIRE_MARKERS.values())
+
+
+def _agent_knob_enabled(key: str) -> bool:
+    """``agent.<key>`` kill switch: only a literal ``false`` turns it off (a missing key, a typo or
+    an unreadable config keeps the default on)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        return (load_config_readonly().get("agent") or {}).get(key) is not False
+    except Exception:
+        return True
+
+
+def withhold_failed_turn_notices_enabled() -> bool:
+    return _agent_knob_enabled("withhold_failed_turn_notices")
+
+
+def refuse_parroted_failed_turn_notice_enabled() -> bool:
+    return _agent_knob_enabled("refuse_parroted_failed_turn_notice")
 
 
 def failed_turn_notice(turn_messages: Any) -> str:
@@ -102,6 +158,8 @@ _EXIT_REASON_FAILURES: Tuple[Tuple[str, str, bool, bool], ...] = (
     ("local_processing_error", "loop_error", False, False),
     ("repeated_outer_errors", "loop_error", True, True),
     ("error_near_max_iterations", "loop_error", True, True),
+    # The model answered a healthy turn twice with a failed-turn notice (t_f9acc071).
+    ("parroted_failed_turn_notice", "invalid_response", True, True),
     ("context_compression_timeout", "context_overflow", False, True),
     ("context_compression_exhausted", "context_overflow", False, True),
     ("ollama_runtime_context_too_small", "context_overflow", False, True),

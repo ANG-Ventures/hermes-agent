@@ -14,7 +14,9 @@ from typing import Any, Dict, Optional
 from agent.confab_notice import TOOL_CALL_NOTICE_TEXT
 from agent.message_metadata import append_message
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
-from agent.turn_failure_copy import stamp_failure
+from agent.turn_failure_copy import (
+    is_failed_turn_notice_reply, refuse_parroted_failed_turn_notice_enabled, stamp_failure,
+)
 from agent.turn_empty_response import recover_empty_response
 from agent.turn_stop_gates import apply_stop_gates
 from agent.turn_truncation import partial_result, repetition_copy
@@ -31,6 +33,9 @@ _EPHEMERAL_SCAFFOLDING_FLAGS = (
     "_thinking_prefill", "_empty_recovery_synthetic", "_empty_terminal_sentinel",
     "_dropped_toolcall_nudge",
 )
+# The withheld-reply pair for a parroted failed-turn notice (t_f9acc071).
+_PARROTED_REPLY_WITHHELD = "[Hermes: reply withheld; it only repeated a harness notice.]"
+_PARROTED_REPLY_NUDGE = "[Hermes: that reply was not delivered.]"
 
 
 @dataclass
@@ -149,6 +154,42 @@ def finish_text_response(
             pass
         if _placeholder_route == "notice":
             agent._emit_status("⚠️ Model ended the turn with a placeholder instead of a reply")
+
+    # ── Parroted failed-turn notice (t_f9acc071) ─────────────────────────
+    # A turn that did NOT fail ended on a failed-turn notice (or its wire marker): the model copied
+    # it from its context (2026-12-21: two machine wakes swallowed this way). Never delivered or
+    # stored as the reply: one retry behind a withheld-reply pair, then a real failed turn, so the
+    # durable close is the typed failed_turn row and a machine wake is not marked handled.
+    if (
+        not assistant_message.tool_calls
+        and is_failed_turn_notice_reply(agent._strip_think_blocks(final_response or ""))
+        and refuse_parroted_failed_turn_notice_enabled()
+    ):
+        _retried = any(isinstance(m, dict) and m.get("_parroted_notice_nudge") for m in messages)
+        _trigger = getattr(agent, "_turn_user_row", None)
+        logger.warning(
+            "model replied with only a failed-turn notice; not delivered, %s: session=%s model=%s "
+            "trigger_display_kind=%s",
+            "closing the turn as failed" if _retried else "retrying once",
+            getattr(agent, "session_id", None) or "-", agent.model,
+            (_trigger.get("display_kind") if isinstance(_trigger, dict) else None) or "-",
+        )
+        agent._current_streamed_assistant_text = ""
+        if not _retried:
+            # Both rows are ephemeral scaffolding (``_dropped_toolcall_nudge``): never persisted,
+            # dropped by the finalizer. The pair states a fact and carries no instruction.
+            for _row in (
+                {"role": "assistant", "content": _PARROTED_REPLY_WITHHELD},
+                {"role": "user", "content": _PARROTED_REPLY_NUDGE},
+            ):
+                append_message(messages, {**_row, "_dropped_toolcall_nudge": True, "_parroted_notice_nudge": True})
+            agent._session_messages = messages
+            final_response = None
+            return _verdict("continue")
+        _turn_exit_reason = "parroted_failed_turn_notice"
+        failed = True
+        final_response = ""
+        return _verdict("break")
 
     # Unmute: _mute_post_response from a housekeeping tool turn must not silence
     # empty-response warnings on the final response path.
