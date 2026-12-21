@@ -988,6 +988,8 @@ class ClientLifecycleMixin:
         """
         from run_agent import SwapOutcome
 
+        if getattr(self, "_fork_credential_pinned", False) is True:   # t_c503c92a: a direct fork keeps the compared key
+            return False   # "no entry": pool rotation and the post-fallback primary restore keep the pinned key
         runtime_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
 
         # Guard: never install a keyless client. Distinguish a transient 429-exhaustion

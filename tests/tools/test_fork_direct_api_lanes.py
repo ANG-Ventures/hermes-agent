@@ -384,3 +384,25 @@ def test_copilot_token_apply_refuses_a_pinned_child():
     agent = SimpleNamespace(_fork_credential_pinned=True, api_key=_KEY, base_url="https://x.example/v1")
     assert AIAgent._apply_copilot_token(agent, "other", "https://other.example", reason="t") is False
     assert agent.api_key == _KEY and agent.base_url == "https://x.example/v1"
+
+
+
+def test_pool_swap_refuses_a_pinned_child_and_still_swaps_a_plain_one():
+    """Pool rotation and the post-fallback primary restore both install keys through _swap_credential."""
+    parent = _parent("openai_wire_cached")
+    with patch("tools.delegate_tool._resolve_child_credential_pool", return_value=None):
+        child = _build(parent)
+        plain = _build(parent, mode=None)
+    entry = SimpleNamespace(id="other", runtime_api_key="other-pool-key", runtime_base_url=_CLASSES["openai_wire_cached"][1])
+    try:
+        for agent in (child, plain):
+            agent._replace_primary_openai_client = lambda **kw: True
+        assert child._swap_credential(entry) is False
+        assert child.api_key == _KEY
+        from run_agent import SwapOutcome
+        assert plain._swap_credential(entry) == SwapOutcome.SWAPPED   # rotation is live for a non-fork child
+        assert plain.api_key == "other-pool-key"
+    finally:
+        child.close()
+        plain.close()
+        parent.close()
