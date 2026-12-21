@@ -268,5 +268,12 @@ def test_stop_during_empty_response_recovery_keeps_the_executed_tool_call_live(r
     assert real_loop.ledger.read_text() == "PAYMENT #1 SENT\n"
     assert result["interrupted"] is True
     _assert_saved_tool_pairs_stay_live(result, real_loop.db, real_loop.sid)
-    # The Stop owner strips the nudge scaffold itself and closes with its own reason.
-    assert result["messages"][-1]["content"] == result["final_response"]
+    # The Stop owner strips the nudge scaffold itself and closes with its own reason. The loop still
+    # returns that reason as final_response; the stored close row is the hidden shape, so the
+    # placeholder is never replayed to the model as assistant prose (t_5e9f9538 D-1).
+    assert result["final_response"] == "Operation interrupted: retrying empty response from model (retry 1/3)."
+    close = result["messages"][-1]
+    assert close["role"] == "assistant"
+    assert close["content"] == "" and close["display_kind"] == "hidden"
+    assert close["api_content"] == "[response interrupted]"
+    assert close["_interrupt_close"] is True and close["finish_reason"] == "interrupt_close"

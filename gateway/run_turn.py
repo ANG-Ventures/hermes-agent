@@ -114,6 +114,20 @@ def _unexpected_silence_reply() -> str:
     return t("gateway.errors.unexpected_silence")
 
 
+def _is_model_authored_interrupt_placeholder(result: Any, text: Any, session: Any) -> bool:
+    """True (and one WARNING) when a turn NOT flagged interrupted returned exactly the loop's interrupt
+    placeholder: the model copied it from its context (2026-12-20). It is never delivered."""
+    from agent.message_sanitization import is_exact_interrupt_placeholder
+
+    if not isinstance(result, dict) or result.get("interrupted") or not is_exact_interrupt_placeholder(text):
+        return False
+    logger.warning(
+        "model replied with only the interrupt placeholder; not delivered: session=%s model=%s",
+        session or "?", result.get("model") or "?",
+    )
+    return True
+
+
 def _bg_prompt_preview(prompt: str, limit: int = 60) -> str:
     """Short single-line quote of a /bg prompt for its failure notice (the task id means nothing to the user)."""
     text = " ".join(str(prompt or "").split())
@@ -1823,8 +1837,12 @@ class GatewayTurnMixin:
         # was cut ("Operation interrupted: retrying API call after error ..."); sent, it is also ledgered
         # as the final reply, and the boot sweep then clears resume_pending for a turn that never finished.
         _interrupted = bool(agent_result.get("interrupted"))
+        _model_placeholder = False
         if _interrupted and is_interrupt_placeholder(response):
             response = ""
+        elif _is_model_authored_interrupt_placeholder(agent_result, response, session_key or getattr(
+                session_entry, "session_id", None)):
+            response, _model_placeholder = "", True
         # The inactivity watchdog cut the turn and nothing will resume it: one plain line, not silence.
         # A drain still blanks it below (the next boot owns that turn's reply).
         if _interrupted and not response.strip() and agent_result.get("watchdog_timeout_minutes"):
@@ -1853,6 +1871,11 @@ class GatewayTurnMixin:
                 "silence marker suppressed on an unaddressed turn: platform=%s chat=%s",
                 _platform_name, source.chat_id or "unknown",
             )
+        if _model_placeholder:
+            if silence_allowed(_silence_kind, _silence_reply_expected):
+                _intentional_silence = True  # stays silent, like the queued path; not the empty-reply warning
+            else:
+                response = _unexpected_silence_reply()
 
         # "(empty)" = the model produced no visible content after exhausting all retries. One
         # text with the CLI explainer and the desktop (agent/turn_explainers.py) so the user
@@ -4609,8 +4632,15 @@ class GatewayTurnMixin:
         _already_streamed = self._run_agent_stream_confirmed_final_delivery(
             _sc, first_response, previewed=bool(_delivery_result.get("response_previewed")),
         )
+        # Same placeholder rule as the normal path (_hmwa_shape_agent_response).
+        if _is_model_authored_interrupt_placeholder(_delivery_result, first_response, session_key):
+            first_response = (
+                "" if silence_allowed(turn_ctx.effective_display_kind, turn_ctx.reply_expected)
+                else _unexpected_silence_reply()
+            )
+            _already_streamed = False
         # Same silence predicate as the normal path, else this branch leaks the literal marker.
-        if self._is_intentional_silence(
+        elif self._is_intentional_silence(
             _delivery_result, first_response,
             internal=turn_ctx.effective_display_kind == "internal_notification",
         ):

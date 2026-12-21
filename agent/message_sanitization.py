@@ -22,7 +22,30 @@ logger = logging.getLogger(__name__)
 # Lone surrogates are invalid UTF-8 and crash json.dumps in the OpenAI SDK; also used for
 # CLI paste scrubbing.
 _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
-_INTERRUPT_CLOSE_CONTENT = "Operation interrupted."
+
+# The WHOLE text of one of the loop's interrupt placeholders, template by template (the ``interrupt_text=``
+# sites, INTERRUPT_WAITING_FOR_MODEL_PREFIX, the bare close text). Prose that opens with the words, or
+# any other "Operation interrupted: ... (...)." sentence, does not match. Every template is one line:
+# the API-error one carries ``<ErrorType>: <message>`` and ``_clean_error_message`` collapses the
+# message's whitespace, so text that runs onto a second line is a partial answer, never a placeholder.
+_COUNT = r"[^\s()/]+/[^\s()/]+"
+# ``_clean_error_message`` caps the message at 150 chars + "...", and a ")." followed by more prose is a
+# sentence the model wrote after the template, not part of the diagnostic.
+_API_ERROR_MESSAGE = r"(?:(?!\)\.\s)[^\n]){1,153}"
+_EXACT_INTERRUPT_PLACEHOLDER_RE = re.compile(
+    r"Operation interrupted(?:\."
+    r"|: waiting for model response \(\d+(?:\.\d+)?s elapsed\)\."
+    rf"|: retrying empty response from model \(retry {_COUNT}\)\."
+    rf"|: waiting for the provider to recover \(cycle {_COUNT}\)\."
+    rf"|: retrying API call after error \(retry {_COUNT}\)\."
+    rf"|: handling API error \(\w+: {_API_ERROR_MESSAGE}\)\."
+    rf"| during retry \([^\n]+, attempt {_COUNT}\)\.)"
+)
+
+
+def is_exact_interrupt_placeholder(text: Any) -> bool:
+    """True when ``text`` is nothing but a loop interrupt placeholder (cancellation metadata)."""
+    return isinstance(text, str) and _EXACT_INTERRUPT_PLACEHOLDER_RE.fullmatch(text.strip()) is not None
 
 # Keys handled explicitly by _sanitize_messages; every OTHER key is swept generically.
 # The durable snapshot is an immutable compare-and-swap version, not message payload.
@@ -415,13 +438,58 @@ def close_interrupted_tool_sequence(
     text = final_response if isinstance(final_response, str) else ""
     from agent.message_metadata import append_message
 
-    append_message(messages, {
-        "role": "assistant",
-        "content": text.strip() or _INTERRUPT_CLOSE_CONTENT,
-        "_interrupt_close": True,
-        "finish_reason": _INTERRUPT_CLOSE_FINISH_REASON,
-    })
+    text = text.strip()
+    row: dict = {"role": "assistant", "content": text}
+    # Exact template match: a partial answer that only opens with the words is kept as the answer.
+    if not text or is_exact_interrupt_placeholder(text):
+        # No partial text: the interrupt placeholder is cancellation metadata, and a model that
+        # sees it as its own prior reply copies it (2026-12-20). Hidden row, empty visible content,
+        # a neutral api_content (same shape as the redirect / runaway-repetition placeholder).
+        from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER
+
+        row.update(content="", display_kind="hidden", api_content=_INTERRUPTED_PLACEHOLDER)
+    row.update(_interrupt_close=True, finish_reason=_INTERRUPT_CLOSE_FINISH_REASON)
+    append_message(messages, row)
     return True
+
+
+def neutralize_interrupt_placeholder_rows(history: list) -> list:
+    """Replay copy of ``history`` where any plain assistant row whose content is exactly an interrupt
+    placeholder carries the neutral ``[response interrupted]`` instead. Rows stored before the hidden
+    close shape (and rows a model wrote by copying one) stop reaching the provider as prose. Every
+    other key, including the ``interrupt_close`` flags resume relies on, is kept. Native Responses
+    message items (``codex_message_items``, replayed in place of ``content``) get the same text swap.
+    Input never modified; the same list object comes back when nothing matches."""
+    out = None
+    for idx, msg in enumerate(history):
+        if (
+            isinstance(msg, dict) and msg.get("role") == "assistant" and not msg.get("tool_calls")
+            and is_exact_interrupt_placeholder(msg.get("content"))
+        ):
+            from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER
+
+            if out is None:
+                out = list(history)
+            row = dict(msg, content=_INTERRUPTED_PLACEHOLDER, api_content=_INTERRUPTED_PLACEHOLDER)
+            if isinstance(msg.get("codex_message_items"), list):
+                row["codex_message_items"] = [
+                    _neutralize_native_item(item, _INTERRUPTED_PLACEHOLDER) for item in msg["codex_message_items"]
+                ]
+            out[idx] = row
+    return history if out is None else out
+
+
+def _neutralize_native_item(item: Any, marker: str) -> Any:
+    """Copy of a native message item with each text part that is exactly an interrupt placeholder
+    replaced by ``marker``; any other item or part comes back unchanged."""
+    if not isinstance(item, dict) or not isinstance(item.get("content"), list):
+        return item
+    parts = [
+        dict(part, text=marker)
+        if isinstance(part, dict) and is_exact_interrupt_placeholder(part.get("text")) else part
+        for part in item["content"]
+    ]
+    return dict(item, content=parts)
 
 
 def is_interrupt_close_row(msg: Any) -> bool:

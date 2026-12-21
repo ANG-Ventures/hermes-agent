@@ -153,9 +153,10 @@ def test_interrupt_after_tool_closes_sequence_with_placeholder():
 
     # Tail must now be an assistant message, not a raw tool result.
     assert messages[-1]["role"] == "assistant"
-    # Empty final_response falls back to the explicit placeholder rather
-    # than persisting an empty-content assistant turn.
-    assert messages[-1]["content"].strip()
+    # Empty final_response: a hidden row whose provider-facing api_content is the neutral
+    # placeholder, never an empty-content assistant turn on the wire.
+    assert messages[-1]["display_kind"] == "hidden"
+    assert messages[-1]["api_content"].strip()
 
     # The persisted snapshot is alternation-safe: appending a new user
     # message would follow an assistant, not an orphan tool.

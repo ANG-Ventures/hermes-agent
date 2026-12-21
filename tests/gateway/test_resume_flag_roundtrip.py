@@ -47,7 +47,9 @@ def test_interrupt_close_flag_survives_session_db_roundtrip(tmp_path, monkeypatc
 
     reloaded = db.get_messages(session_id)
     assert reloaded[-1]["role"] == "assistant"
-    assert reloaded[-1]["content"] == "Operation interrupted."
+    assert reloaded[-1]["content"] == ""
+    assert reloaded[-1]["display_kind"] == "hidden"
+    assert reloaded[-1]["api_content"] == "[response interrupted]"
     assert reloaded[-1]["finish_reason"] == "interrupt_close"
     assert _is_interrupt_close_tail(reloaded) is True
 

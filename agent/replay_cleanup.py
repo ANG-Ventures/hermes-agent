@@ -168,7 +168,12 @@ def canonicalize_replay_history(
         now = time.time()
     cleaned = strip_interrupted_tool_tails(agent_history)
     cleaned = strip_dangling_tool_call_tail(cleaned)
-    return strip_stale_dangerous_confirmations(cleaned, now=now)
+    cleaned = strip_stale_dangerous_confirmations(cleaned, now=now)
+    # Interrupt placeholders stored as assistant prose are replayed as the neutral marker: a model
+    # that reads "Operation interrupted: ..." as its own reply copies it (2026-12-20).
+    from agent.message_sanitization import neutralize_interrupt_placeholder_rows
+
+    return neutralize_interrupt_placeholder_rows(cleaned)
 
 
 # --- Stale dangerous-confirmation text expiry ---

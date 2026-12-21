@@ -48,6 +48,8 @@ from tests.e2e.environ_snapshot import environ_snapshot
 REPO = Path(__file__).resolve().parents[2]
 DRIVER = Path(__file__).with_name("_owns_transcript_driver.py")
 CLOSE_TEXT = "Operation interrupted"
+# What the close row carries on the wire since it is stored hidden (t_5e9f9538).
+WIRE_CLOSE_TEXT = "[response interrupted]"
 
 
 def _write_provider(home: Path, name: str, base_url: str, owns: bool) -> None:
@@ -156,6 +158,7 @@ def _has_close_row(msgs: list[dict]) -> bool:
     return any(
         m.get("role") == "assistant"
         and (CLOSE_TEXT in str(m.get("content") or "")
+             or WIRE_CLOSE_TEXT in str(m.get("content") or "")
              or m.get("finish_reason") == "interrupt_close")
         for m in msgs
     )
