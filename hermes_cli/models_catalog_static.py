@@ -66,6 +66,8 @@ _OPENROUTER_ONLY = {
     "anthropic/claude-opus-5.5-fast", "anthropic/claude-opus-5-fast", "anthropic/claude-opus-4.8-fast", "meta/muse-spark-1.2",
     "meta/muse-spark-1.2-contributor", "meta/muse-spark-1.3", "meta/muse-spark-1.3-contributor", "openrouter/pareto-code",
     "stealth/union-alpha",
+    # t_87a1d18a: not yet seen in the live Nous Portal list; the paid Nous picker trusts this curation.
+    "anthropic/claude-opus-5.6", "anthropic/claude-sonnet-5.6",
 }
 
 

@@ -111,7 +111,14 @@ def turn_reasoning_effort(agent, turn_calls=None) -> "str | None":
     if cfg is None:
         from agent.reasoning_params import unset_reasoning_default
         cfg = unset_reasoning_default(agent)
-    return reasoning_label(cfg) or None
+    label = reasoning_label(cfg) or None
+    if (isinstance(cfg, dict) and cfg.get("enabled") is False
+            and getattr(agent, "api_mode", None) == "anthropic_messages"):
+        # Opus/Sonnet 5.6 refuse a disable; the adapter sends off as adaptive at
+        # ``low``. Record that, the saved preference stays ``none`` (t_87a1d18a).
+        from agent.anthropic_adapter import off_reasoning_wire_effort
+        label = off_reasoning_wire_effort(str(getattr(agent, "model", "") or "")) or label
+    return label
 
 
 def _assistant_row_missing_visible_text(msg: dict) -> bool:

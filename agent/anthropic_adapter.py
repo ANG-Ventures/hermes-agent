@@ -216,6 +216,18 @@ _NO_FORCED_TOOL_CHOICE_CLAUDE_SUBSTRINGS = _OPUS_5_5_FAMILY_SUBSTRINGS
 # behaviour of every older mandatory family stays exactly as it was.
 _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS = _OPUS_5_6_FAMILY_SUBSTRINGS
 
+
+def off_reasoning_wire_effort(model: str) -> Optional[str]:
+    """Effort a Messages request carries when the config says reasoning off, or None.
+
+    ``low`` for the families ``_thinking_kwargs`` sends off as adaptive/low; None
+    everywhere else (a disable, or an omission). The turn ledger reads it so it
+    records the effort that went out, not the saved ``none``.
+    """
+    if not model or _accepts_thinking_disable(model):
+        return None
+    return "low" if _model_matches(model, _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS) else None
+
 # Models already reported for the forced-tool_choice downgrade. Keyed by model
 # so a fleet serving several ids still explains each one exactly once, and
 # bounded by the id set (never by request volume) — the downgrade otherwise
@@ -881,8 +893,9 @@ def _thinking_kwargs(reasoning_config: Dict[str, Any], model: str, effective_max
         # vendor's replacement for "off": adaptive at the lowest effort.
         if _accepts_thinking_disable(model):
             return {"thinking": {"type": "disabled"}}
-        if _model_matches(model, _OFF_MEANS_LOW_EFFORT_CLAUDE_SUBSTRINGS):
-            return {"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}
+        off_effort = off_reasoning_wire_effort(model)
+        if off_effort:
+            return {"thinking": {"type": "adaptive"}, "output_config": {"effort": off_effort}}
         return {}
     if "haiku" in model.lower():
         return {}
