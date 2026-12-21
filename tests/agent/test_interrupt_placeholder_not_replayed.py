@@ -139,6 +139,29 @@ def test_exact_placeholder_matcher():
 
 
 @pytest.mark.parametrize("text", [
+    # Prism 3dfd05d9d52b repro: same-line prose after the template, message far past the 153-char cap.
+    "Operation interrupted: handling API error (TimeoutError: the upstream operation timed out). The migration "
+    "is still running on the primary database; do not restart the worker before you verify the replication lag "
+    "and confirm that the pending transaction has committed (see the migration runbook).",
+    "Operation interrupted: handling API error (TimeoutError: timed out). Retry later (see the runbook).",
+    "Operation interrupted: handling API error (TimeoutError: " + "x" * 154 + ").",
+])
+def test_api_error_template_rejects_same_line_follow_up_prose(text):
+    from agent.message_sanitization import is_exact_interrupt_placeholder
+
+    assert not is_exact_interrupt_placeholder(text)
+
+
+def test_api_error_template_accepts_capped_message_with_parentheses():
+    from agent.message_sanitization import is_exact_interrupt_placeholder
+
+    assert is_exact_interrupt_placeholder(
+        "Operation interrupted: handling API error (RateLimitError: Error code: 429 (rate limited)).")
+    assert is_exact_interrupt_placeholder(
+        "Operation interrupted: handling API error (APIError: " + "y" * 150 + "...).")
+
+
+@pytest.mark.parametrize("text", [
     "Operation interrupted: handling API error (TimeoutError).\n\nRetry the migration (see the runbook).",
     "Operation interrupted: handling API error (timeout).\n\nUse the fallback (recommended).",
 ])

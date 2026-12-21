@@ -29,13 +29,16 @@ _SURROGATE_RE = re.compile(r'[\ud800-\udfff]')
 # the API-error one carries ``<ErrorType>: <message>`` and ``_clean_error_message`` collapses the
 # message's whitespace, so text that runs onto a second line is a partial answer, never a placeholder.
 _COUNT = r"[^\s()/]+/[^\s()/]+"
+# ``_clean_error_message`` caps the message at 150 chars + "...", and a ")." followed by more prose is a
+# sentence the model wrote after the template, not part of the diagnostic.
+_API_ERROR_MESSAGE = r"(?:(?!\)\.\s)[^\n]){1,153}"
 _EXACT_INTERRUPT_PLACEHOLDER_RE = re.compile(
     r"Operation interrupted(?:\."
     r"|: waiting for model response \(\d+(?:\.\d+)?s elapsed\)\."
     rf"|: retrying empty response from model \(retry {_COUNT}\)\."
     rf"|: waiting for the provider to recover \(cycle {_COUNT}\)\."
     rf"|: retrying API call after error \(retry {_COUNT}\)\."
-    r"|: handling API error \(\w+: [^\n]*\)\."
+    rf"|: handling API error \(\w+: {_API_ERROR_MESSAGE}\)\."
     rf"| during retry \([^\n]+, attempt {_COUNT}\)\.)"
 )
 
