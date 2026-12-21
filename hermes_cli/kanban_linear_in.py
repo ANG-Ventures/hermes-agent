@@ -81,6 +81,11 @@ class InEnrollment:
     # Why an unmarked issue cannot be scoped to this board (no explicit ``intake_scope: dedicated-team``, or another
     # board names the same team): every native issue is then held, never minted. None: the team is this board's.
     intake_scope_hold: Optional[str] = None
+    # t_b4f6da79: kanban.linear.boards.<slug>.moratorium_intake's pinned creator (kanban_backend_setting.
+    # moratorium_intake_creator; None = off). Only that creator's issue, read as a verified human (app False, active
+    # True), is minted while the mint moratorium refuses linear-intake; any other issue the moratorium refuses on
+    # such a board is reported and consumed, so it never holds the cursor for the rest.
+    moratorium_creator: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -106,6 +111,8 @@ class RemoteIssue:
     creator: Optional[str] = None   # Linear user id of the issue's creator (native only; None = unknown)
     hold: Optional[str] = None      # native only: the read's evidence is incomplete (why); held, never minted
     state_type: Optional[str] = None   # native only: Linear's workflow state type (None = unknown)
+    creator_app: Optional[bool] = None      # native only: Linear User.app, read only on a moratorium_intake board
+    creator_active: Optional[bool] = None   # native only: Linear User.active (None = not read or not a bool)
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
@@ -367,8 +374,15 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
         res = intake.intake_issue(conn, enr.intake, intake.IssueCreated(
             workspace_id=it.workspace_id, team_id=it.team_id, issue_id=iid, title=it.title,
             description=it.description or ""), evidence=intake.Evidence(it.creator, it.updated_at),
-            admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid))
-    except (kb.MintMoratoriumError, kb.MintBreakerError, kb.MintCapError) as exc:
+            admitted=admitted if why is None else frozenset(), hold_reason=why, bind=_bind_native(iid),
+            moratorium_human=_verified_human(enr, it) if why is None else None)
+    except kb.MintMoratoriumError:
+        if enr.moratorium_creator is None:   # not opted in: unchanged, held
+            report.intake_held.append((iid, "mint_moratorium", None))
+            return True
+        report.rejected.append((iid, "mint_moratorium:" + _human_refusal(enr, it)))   # consumed: never stalls
+        return False
+    except (kb.MintBreakerError, kb.MintCapError) as exc:
         # The mint door rolled back both the card and its receipt. Do not consume this delivery.
         report.intake_held.append((iid, {kb.MintMoratoriumError: "mint_moratorium",
                                          kb.MintBreakerError: "mint_breaker",
@@ -391,6 +405,28 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
     if kb.get_task(conn, res.task_id) is not None:
         _apply_comments(conn, enr, it, res.task_id, report)
     return False
+
+
+def _human_refusal(enr: InEnrollment, it: RemoteIssue) -> str:
+    """Why a native issue is not the pinned verified human (reported, never a routing input)."""
+    if it.creator is None:
+        return "creator_missing"
+    if it.creator != enr.moratorium_creator:
+        return "creator_not_pinned"
+    if it.creator_app is not False:
+        return "creator_app" if it.creator_app is True else "creator_app_unproven"
+    if it.creator_active is not True:
+        return "creator_inactive" if it.creator_active is False else "creator_active_unproven"
+    return "not_admitted"
+
+
+def _verified_human(enr: InEnrollment, it: RemoteIssue) -> Optional[str]:
+    """t_b4f6da79: the pinned creator id when this delivery's provider read proves the issue's creator is that
+    exact person (``app`` exactly False, ``active`` exactly True), else None. Never from text or metadata."""
+    if (enr.moratorium_creator is not None and enr.intake_scope_hold is None and it.hold is None
+            and it.creator == enr.moratorium_creator and it.creator_app is False and it.creator_active is True):
+        return it.creator
+    return None
 
 
 def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport) -> bool:

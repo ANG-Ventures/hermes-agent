@@ -293,7 +293,8 @@ def original_text(conn: sqlite3.Connection, enrollment: Enrollment, issue_id: st
 def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueCreated, *,
                  evidence: Optional["Evidence"] = None, admitted: Optional[frozenset] = None,
                  hold_reason: Optional[str] = None,
-                 bind: Optional[Callable[[sqlite3.Connection, str], None]] = None) -> IntakeResult:
+                 bind: Optional[Callable[[sqlite3.Connection, str], None]] = None,
+                 moratorium_human: Optional[str] = None) -> IntakeResult:
     """Map one provider issue to exactly one local staged card, atomically.
 
     Raises :class:`IntakeScopeError` / :class:`IntakeInputError` (nothing written) on a foreign or malformed scope
@@ -310,6 +311,11 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
     to the receipt; then, when ``evidence.creator`` is in ``admitted`` (the board owner's list, never remote data),
     the card is promoted to ``triage`` by :func:`_promote_in_txn`, which validates that bound evidence. The card is
     always minted staged first; promotion is never a raw ready flip.
+
+    ``moratorium_human`` (t_b4f6da79): the caller's provider-verified human creator id (``kanban_linear_in.
+    _verified_human``). Only when it equals ``evidence.creator``, that creator is in ``admitted`` and there is no
+    ``hold_reason``, the mint passes a moratorium that refuses :data:`MINTER`, pinned to this enrollment, issue and
+    creator and recorded on the card (``moratorium_scoped``) in the same transaction. Otherwise ignored.
     """
     issue_id = _check_scope(enrollment, event)
     _check_text(event)
@@ -340,6 +346,11 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
         occupant = kb._fixed_id_occupant(conn, candidate)
         if occupant:
             return IntakeResult(HELD, "", f"candidate_occupied:{occupant}", candidate)
+        scoped = None
+        if (moratorium_human is not None and not hold_reason and evidence is not None
+                and evidence.creator == moratorium_human and moratorium_human in (admitted or ())):
+            scoped = {"enrollment_id": key[0], "workspace_id": key[1], "team_id": key[2], "issue_id": key[3],
+                      "creator": moratorium_human}
         try:
             task_id = kb.create_task(
                 conn,
@@ -352,6 +363,7 @@ def intake_issue(conn: sqlite3.Connection, enrollment: Enrollment, event: IssueC
                 workspace_kind="scratch",
                 project_id="",
                 _fixed_id=kb._FixedTaskId(candidate),
+                _moratorium_scope=scoped,
             )
         except kb.FixedTaskIdOccupiedError as exc:
             return IntakeResult(HELD, "", f"candidate_occupied:{exc.where}", candidate)

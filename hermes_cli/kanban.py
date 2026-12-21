@@ -5805,12 +5805,14 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
+            mi = isinstance(enr, dict) and kbs.MORATORIUM_INTAKE_KEY in enr   # t_b4f6da79: optional, never required
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
                         - ({kbs.ATTRIBUTION_KEY} if attributed else set())
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
-                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set()) - {kbs.CHECKPOINT_KEY})
+                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.CHECKPOINT_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5961,7 +5963,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
                               intake_creators=frozenset(creators) if creators is not None else None,
-                              intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None)
+                              intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
+                              moratorium_creator=(enr.get(kbs.MORATORIUM_INTAKE_KEY)
+                                                  if creators is not None else None))
     held = 0
     try:
         rep = li.poll(conn, inbound, tr)
