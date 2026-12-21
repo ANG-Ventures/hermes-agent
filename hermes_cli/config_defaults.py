@@ -88,6 +88,11 @@ DEFAULT_CONFIG = {
         # Bridge admission classification is opt-in per profile. With this off,
         # bpr/bpx-N requests keep their previous header bytes.
         "bridge_background_lane": False,
+        # Failed-turn notice rows ("Your request was not processed...") are replayed to providers
+        # as a bracketed Hermes marker, never as the model's own reply, and a healthy turn whose
+        # whole final text is such a notice closes as a failed turn instead of being delivered
+        # (t_f9acc071). false = both as before. Stored transcript and UI are unchanged either way.
+        "withhold_failed_turn_notices": True,
         "max_turns": None,
         # Optional one-time model-visible checkpoint warning before a finite turn cap is exhausted.
         # null = off; set a ratio strictly between 0 and 1 (for example, 0.75).

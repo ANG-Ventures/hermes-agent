@@ -3798,8 +3798,10 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         """Serialize turns into a list of labeled, redacted records for the summarizer."""
         # Lazy import: agent_runtime_helpers pulls heavy transitive imports.
         from agent.agent_runtime_helpers import strip_think_blocks
+        from agent.message_sanitization import neutralize_failed_turn_notice_rows
         parts = []
-        for msg in turns:
+        # A failed-turn notice is summarized as its wire marker, never as an assistant reply (t_f9acc071).
+        for msg in neutralize_failed_turn_notice_rows(turns):
             role = msg.get("role", "unknown")
             content = msg.get("content")
             if isinstance(content, list):

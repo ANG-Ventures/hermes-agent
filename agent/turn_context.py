@@ -1722,6 +1722,7 @@ def build_api_messages(
     replayed verbatim."""
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
+    from agent.message_sanitization import neutralize_failed_turn_notice_rows
     from agent.replay_cleanup import canonicalize_replay_history
 
     has_current = isinstance(current_turn_user_idx, int) and 0 <= current_turn_user_idx < len(messages)
@@ -1744,6 +1745,9 @@ def build_api_messages(
     if has_current:
         current_turn_message = messages[current_turn_user_idx]
     canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+    # Failed-turn notice rows go out as their wire marker (t_f9acc071), on this request copy only:
+    # the history (and anything that persists it, e.g. compaction) keeps the stored notice.
+    canonical_messages = neutralize_failed_turn_notice_rows(canonical_messages)
 
     api_messages = []
     # t_f40dc54a: a provider that keeps its own transcript (bridge relay over a resident CLI

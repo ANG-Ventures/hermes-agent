@@ -14,7 +14,9 @@ from typing import Any, Dict, Optional
 from agent.confab_notice import TOOL_CALL_NOTICE_TEXT
 from agent.message_metadata import append_message
 from agent.repetition_guard import STOP_PATH_MIN_CHARS, is_runaway_repetition
-from agent.turn_failure_copy import stamp_failure
+from agent.turn_failure_copy import (
+    is_failed_turn_notice_reply, stamp_failure, withhold_failed_turn_notices_enabled,
+)
 from agent.turn_empty_response import recover_empty_response
 from agent.turn_stop_gates import apply_stop_gates
 from agent.turn_truncation import partial_result, repetition_copy
@@ -149,6 +151,29 @@ def finish_text_response(
             pass
         if _placeholder_route == "notice":
             agent._emit_status("⚠️ Model ended the turn with a placeholder instead of a reply")
+
+    # ── Parroted failed-turn notice (t_f9acc071) ─────────────────────────
+    # A turn that did NOT fail ended on a failed-turn notice (or its wire marker): the model copied
+    # it from its context (2026-12-21: two machine wakes swallowed this way). Never delivered or
+    # stored as the reply, and not retried: the turn closes at once as a real failed turn, so the
+    # durable close is the typed failed_turn row and a machine wake is not marked handled.
+    if (
+        not assistant_message.tool_calls
+        and is_failed_turn_notice_reply(agent._strip_think_blocks(final_response or ""))
+        and withhold_failed_turn_notices_enabled()
+    ):
+        _trigger = getattr(agent, "_turn_user_row", None)
+        logger.warning(
+            "model replied with only a failed-turn notice; not delivered, closing the turn as failed: "
+            "session=%s model=%s trigger_display_kind=%s",
+            getattr(agent, "session_id", None) or "-", agent.model,
+            (_trigger.get("display_kind") if isinstance(_trigger, dict) else None) or "-",
+        )
+        agent._current_streamed_assistant_text = ""
+        _turn_exit_reason = "parroted_failed_turn_notice"
+        failed = True
+        final_response = ""
+        return _verdict("break")
 
     # Unmute: _mute_post_response from a housekeeping tool turn must not silence
     # empty-response warnings on the final response path.

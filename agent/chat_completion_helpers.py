@@ -4527,7 +4527,11 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
         agg_slot = getattr(getattr(agent, "client", None), "last_aggregator_slot", None)
         sanitize_model = (agg_slot or {}).get("model") or sanitize_model
     api_messages = []
-    for msg in messages:
+    # Same failed-turn wire marker as the main path's replay canonicalization (t_f9acc071): this
+    # builder reads the live history, which a CLI host never canonicalized.
+    from agent.message_sanitization import neutralize_failed_turn_notice_rows
+
+    for msg in neutralize_failed_turn_notice_rows(messages):
         if is_metadata_only_tool_notice(msg):
             continue
         api_msg = msg.copy()
