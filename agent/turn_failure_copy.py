@@ -54,9 +54,10 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 # role order and tool pairing are unchanged; the text is bracketed harness copy, not a reply.
 # The partial marker keeps the one fact the model needs: some actions may already have run.
 # Applied by ``failed_turn_wire_marker`` from ``neutralize_failed_turn_notice_rows``
-# (agent/message_sanitization.py), which ``canonicalize_replay_history`` runs for every resume
-# surface and the main send path (``turn_context.build_api_messages``, all transports), and the
-# iteration-summary builder and compaction serializer call directly. Kill switch:
+# (agent/message_sanitization.py) on REQUEST copies only: the main send path
+# (``turn_context.build_api_messages``, every transport, resumed and delegated histories), the
+# iteration-summary builder and the compaction serializer. ``canonicalize_replay_history`` does NOT
+# apply it: resume surfaces install its output as live history, which compaction persists. Kill switch:
 # ``agent.withhold_failed_turn_notices: false`` replays the notice text as before.
 FAILED_TURN_WIRE_MARKER = "[Hermes: this turn failed before the model replied; nothing was answered.]"
 PARTIAL_FAILED_TURN_WIRE_MARKER = (

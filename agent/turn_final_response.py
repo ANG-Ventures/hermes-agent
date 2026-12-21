@@ -160,12 +160,18 @@ def finish_text_response(
     # it from its context (2026-12-21: two machine wakes swallowed this way). Never delivered or
     # stored as the reply: one retry behind a withheld-reply pair, then a real failed turn, so the
     # durable close is the typed failed_turn row and a machine wake is not marked handled.
+    _retried = any(isinstance(m, dict) and m.get("_parroted_notice_nudge") for m in messages)
+    _reply_text = agent._strip_think_blocks(final_response or "")
     if (
         not assistant_message.tool_calls
-        and is_failed_turn_notice_reply(agent._strip_think_blocks(final_response or ""))
+        and (
+            is_failed_turn_notice_reply(_reply_text)
+            # On the retry the withheld-reply pair is in context: copying it is the same parrot.
+            or (_retried and isinstance(_reply_text, str)
+                and _reply_text.strip() in (_PARROTED_REPLY_WITHHELD, _PARROTED_REPLY_NUDGE))
+        )
         and refuse_parroted_failed_turn_notice_enabled()
     ):
-        _retried = any(isinstance(m, dict) and m.get("_parroted_notice_nudge") for m in messages)
         _trigger = getattr(agent, "_turn_user_row", None)
         logger.warning(
             "model replied with only a failed-turn notice; not delivered, %s: session=%s model=%s "

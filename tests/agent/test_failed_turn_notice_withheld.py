@@ -112,17 +112,25 @@ def test_native_responses_items_are_neutralized_too():
              "content": [{"type": "output_text", "text": FAILED_TURN_NOTICE}]}]},
         {"role": "user", "content": "q2"},
     ]
-    assert FAILED_TURN_NOTICE not in json.dumps(canonicalize_replay_history(history))
+    request = _main_path(history)
+    assert FAILED_TURN_NOTICE not in json.dumps(ResponsesApiTransport().convert_messages(list(request)), default=str)
 
 
-def test_resume_surfaces_canonicalize_and_never_modify_the_stored_rows():
+def test_send_path_never_modifies_the_stored_rows():
     history = _history()
     snapshot = json.loads(json.dumps(history))
-    out = canonicalize_replay_history(history)
-    _assert_withheld(json.dumps(out))
+    _assert_withheld(json.dumps(_main_path(history)))
     assert history == snapshot  # stored transcript, and what the UI renders, unchanged
-    # display_kind survives on the replay copy: renderers and room pollers keep reading it.
+
+
+def test_resume_copy_keeps_the_stored_notice():
+    """Resume surfaces install canonicalize_replay_history's copy as live history and compaction
+    persists it, so that copy must keep the notice (Prism 3412f29df821); only requests swap it."""
+    history = _history()
+    out = canonicalize_replay_history(history)
+    assert [m.get("content") for m in out] == [m.get("content") for m in history]
     assert out[1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
+    _assert_withheld(json.dumps(_main_path(out)))
 
 
 @pytest.fixture

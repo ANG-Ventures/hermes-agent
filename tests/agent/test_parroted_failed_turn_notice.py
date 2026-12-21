@@ -133,6 +133,23 @@ def test_parroted_twice_closes_the_turn_as_a_real_failed_turn(env):
     assert last["display_kind"] == FAILED_TURN_DISPLAY_KIND and last["content"] == FAILED_TURN_NOTICE
 
 
+@pytest.mark.parametrize("second", [
+    "[Hermes: reply withheld; it only repeated a harness notice.]",
+    "[Hermes: that reply was not delivered.]",
+])
+def test_copying_the_withheld_reply_pair_on_the_retry_still_fails_the_turn(env, second):
+    """Prism 84030385eae0: the retry's own scaffolding is the next thing a parroting model copies."""
+    make_agent, db, sid, _ = env
+    _Handler.queue[:] = [FAILED_TURN_NOTICE, second]
+    result = make_agent().run_conversation(
+        "[kanban] triage notice", conversation_history=list(_HISTORY), task_id="t1")
+    assert result.get("failed") is True and result.get("failure_reason") == "invalid_response"
+    assert second not in (result.get("final_response") or "")
+    assert len(_Handler.captured) == 2
+    assert all(second not in (m.get("content") or "") for m in db.get_messages(sid))
+    assert _assistant_rows(db, sid)[-1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
+
+
 def test_kill_switch_delivers_the_text_as_before(env):
     make_agent, db, sid, home = env
     Path(home, ".hermes", "config.yaml").write_text("agent:\n  refuse_parroted_failed_turn_notice: false\n")
