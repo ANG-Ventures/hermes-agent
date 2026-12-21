@@ -2175,6 +2175,8 @@ def _build_child_agent(
                     from hermes_state_registry import release_or_close
                     release_or_close(child_session_db)
             raise
+    from agent.delegation_context import register_delegation_root
+    register_delegation_root(str(getattr(child, "session_id", "") or ""))  # per-tree web_search share
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     child._boomerang_route_source = ("live-parent" if inherit_parent_route else
                                      "explicit-child" if explicit_child_route else "delegation-default")

@@ -335,14 +335,21 @@ def _breaker_search(provider, query: str, limit: int) -> dict:
     from tools import web_backend_breaker as _bb
     from tools import web_search_budget as _budget
 
+    from tools.web_tools_rescue import _bills_nothing
+    # A vendor in keyless mode (Exa's or Tavily's free tier) bills nothing: no budget, no share.
+    billed = not _bills_nothing(provider.name)
+    who = _budget.caller()
+    # Budget before the breaker: a refusal must count toward the caller's stop even while the
+    # breaker is open, or the storm runs the keyless rescue for the breaker's whole hour.
+    if billed:
+        refusal = _budget.budget_exceeded(provider.name, who)
+        if refusal:  # budget_exceeded logged it with the caller
+            return {"success": False, "error": refusal}
     until = _bb.open_until(provider.name)
     if until:
         return {"success": False, "error": _bb.skip_error(provider.name, until)}
-    refusal = _budget.budget_exceeded(provider.name)
-    if refusal:
-        logger.warning(refusal)
-        return {"success": False, "error": refusal}
-    _budget.record_call(provider.name)
+    if billed:
+        _budget.record_call(provider.name, who)
     try:
         resp = provider.search(query, limit)
     except Exception as exc:
@@ -391,8 +398,16 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             fallback = "No web search provider configured. Run `hermes tools` to set one up."
             response_data = {"success": False, "error": _no_provider_error("search", fallback)}
         else:
-            logger.info("Web search via %s: '%s' (limit: %d)", provider.name, query, limit)
-            response_data = _memoized_search(provider, query, limit)
+            from tools import web_search_budget as _budget
+            who = _budget.caller()
+            stop = _budget.stopped(who)
+            if stop:  # hard error for this tree until the UTC reset: no vendor, no keyless rescue
+                error_text = debug_call_data["error"] = stop
+                _finish_debug("web_search_tool", debug_call_data)
+                return json.dumps({"success": False, "error": error_text}, indent=2, ensure_ascii=False)
+            logger.info("Web search via %s: '%s' (limit: %d) [%s]", provider.name, query, limit, who.label())
+            with _budget.call_scope(who) as call:  # counts toward the stop only if a refused call returns nothing
+                response_data = call.result = _memoized_search(provider, query, limit)
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)

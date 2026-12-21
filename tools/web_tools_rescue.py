@@ -47,6 +47,18 @@ def _ring_vendor_keyless(name: str) -> bool:
     return use_keyless(name, get_provider_env(key_var) if key_var else "")
 
 
+def _bills_nothing(name: str) -> bool:
+    """A keyless call that spends no paid search: a ring vendor on its anonymous ring, or Tavily's
+    keyless tier (``web.provider_tier.tavily: free``, or no key with the keyless tier on)."""
+    if name in _RING_KEY_VARS:
+        return _ring_vendor_keyless(name)
+    if name == "tavily":
+        from agent.web_search_provider import get_provider_env
+        from plugins.web.keyless_mcp import use_keyless
+        return use_keyless("tavily", get_provider_env("TAVILY_API_KEY"))
+    return False
+
+
 def _managed_search_fallback(provider, original_error: str, query: str, limit: int):
     """Try managed Firecrawl for this call only; None leaves the original error for keyless rescue."""
     from agent.web_search_provider import get_provider_env
@@ -54,7 +66,13 @@ def _managed_search_fallback(provider, original_error: str, query: str, limit: i
     if (getattr(provider, "name", "") != "perplexity"
             or get_provider_env("PERPLEXITY_API_KEY") or not _managed_web_search()):
         return None
+    from tools import web_search_budget as _budget
+    who = _budget.caller()
+    refusal = _budget.budget_exceeded("firecrawl", who)  # managed Firecrawl is a paid search too (t_be4fe022)
+    if refusal:  # budget_exceeded logged it with the caller
+        return None
     logger.warning("web_search managed Perplexity failed (%s); serving this call from managed Firecrawl", (original_error or "")[:200])
+    _budget.record_call("firecrawl", who)
     try:
         from agent.web_search_registry import get_provider
         resp = get_provider("firecrawl").search(query, limit)
