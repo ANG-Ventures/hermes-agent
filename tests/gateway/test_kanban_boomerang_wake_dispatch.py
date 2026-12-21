@@ -964,8 +964,8 @@ def test_block_child_first(env, block_kind):
 
 def test_blocked_assess_failed_verdict_keeps_child_text_off_the_card(env):
     """Prism 01a908bbf9b7 (t_93adb918): a blocked assessment whose child sent no verdict block. The owner hears
-    the check and the child's first line; the card's ``surfaced:`` comment carries the fixed reason and the char
-    count only, so a quoted ``CLOSED: REJECTED`` never reaches a board reader that acts on comment prose."""
+    the check and the child's message length only, and so does the card's ``surfaced:`` comment, so a quoted
+    ``CLOSED: REJECTED`` never reaches a board reader that acts on comment prose."""
     tid = _card(env)
     _sub(tid)
     with kb.connect_closing() as conn, kb.write_txn(conn):
@@ -982,7 +982,7 @@ def test_blocked_assess_failed_verdict_keeps_child_text_off_the_card(env):
     assert surfaced and all("CLOSED: REJECTED" not in b for b in bodies), bodies
     assert "no verdict block (child said 31 chars)" in surfaced[0]
     owner = list(env["adapter"].sent) + [t.text for t in env["adapter"].handled]
-    assert any("CLOSED: REJECTED" in s for s in owner), owner
+    assert owner and not any("CLOSED: REJECTED" in s for s in owner), owner
 
 
 @pytest.mark.parametrize("reason", ["missing capability", "restart requires approval", "unresolved transient"])
@@ -1933,7 +1933,7 @@ def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _run(env, entry, "completed", "Outcome: done, no verdict.")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 26 chars: Outcome: done, no verdict.)") for s in env["adapter"].sent)
+    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 26 chars)") for s in env["adapter"].sent)
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     with kb.connect_closing() as conn:
         assert not [c for c in kb.list_comments(conn, tid) if "surfaced:" in c.body]
@@ -1941,15 +1941,15 @@ def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
 
 def test_no_verdict_chat_line_names_the_check_and_what_the_child_said(env):
     """t_93adb918 (12-21 04:11 PT, t_0100952f): the child's whole final message was 83 characters of an unrelated
-    sentence. The owner's line names the failed check and shows the length and the first line, cut to 80."""
+    sentence. The owner's line names the failed check and the message length, never the child's text."""
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     msg = "Your request was not processed. Send it again with the full context so we can help."
     assert len(msg) == 83
     _run(env, entry, "completed", msg)
-    assert (f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 83 chars: "
-            "Your request was not processed. Send it again with the full context so we can he...)") in env["adapter"].sent
+    assert f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 83 chars)" in env["adapter"].sent
+    assert not any("processed" in s for s in env["adapter"].sent)
     assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "failed"
 
 

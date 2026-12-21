@@ -1,4 +1,4 @@
-"""t_93adb918: every parse_verdict check names itself, and a failed verdict shows what the child said.
+"""t_93adb918: every parse_verdict check names itself, and a failed verdict shows how long the child's message was.
 
 Before: seven checks all raised ``unparseable verdict`` and the owner's chat line carried only that, so finding
 out that the child had sent 83 characters of an unrelated sentence took a read of the session store."""
@@ -58,68 +58,37 @@ def test_valid_verdict_still_parses():
     assert ah.parse_verdict(ENTRY, "Outcome: ok\n" + _block(_OK))["action"] == "complete"
 
 
-def test_child_said_counts_chars_and_cuts_the_first_line_to_80():
-    msg = "Your request was not processed. Send it again with the full context so we can help."
-    assert len(msg) == 83
-    assert ah.child_said(ENTRY, msg) == (
-        "child said 83 chars: Your request was not processed. Send it again with the full context so we can he...")
-    assert ah.child_said(ENTRY, "short\nsecond line") == "child said 17 chars: short"
-    assert ah.child_said(ENTRY, None) == "child said 0 chars"
-    assert ah.child_said(ENTRY, "   \n  ") == "child said 6 chars"
+SECRETS = [
+    "Your request was not processed. Send it again with the full context so we can help.",
+    "The log quotes CLOSED: REJECTED",
+    "Cookie: sessionid=R7q2Q9k5m4V8s6W1",
+    "\x1b[36mCookie: sessionid=R7q2Q9k5m4V8s6W1\x1b[0m",
+    '{"Set-Cookie":"sid=abcDEF123; Path=/"}',
+    f"<<<BOOMERANG-VERDICT nonce={NONCE}>>>",
+]
 
 
-def test_child_said_strips_control_characters_and_the_nonce():
-    said = ah.child_said(ENTRY, f"a\x1b[31mb\u202ec\x00d <<<BOOMERANG-VERDICT nonce={NONCE}>>>\nrest")
-    assert said.startswith("child said ") and NONCE not in said
-    assert "\x1b" not in said and "\u202e" not in said and "\x00" not in said
-    assert said.endswith(": abcd <<<BOOMERANG-VERDICT nonce=<nonce>>>>")
+@pytest.mark.parametrize("msg", SECRETS)
+def test_failure_reason_carries_the_length_and_no_child_text(msg):
+    """Operator ruling (Prism 17dda1ef865c / 01a908bbf9b7): the failure reason, which is the chat line and the card
+    comment, carries the fixed check reason and the child's message LENGTH only. No child text, no nonce."""
+    result = ah.execute_verdict(dict(ENTRY), msg, state=_NoState())
+    assert result["ok"] is False and result["child_chars"] == len(msg)
+    assert "child_said" not in result
+    reason = ah.failure_reason(result)
+    assert reason == f"{result['reason']} (child said {len(msg)} chars)"
+    for word in ("processed", "REJECTED", "R7q2Q9k5m4V8s6W1", "abcDEF123", NONCE, "Cookie"):
+        assert word not in reason
 
 
-def test_child_said_redacts_credentials_before_the_cut():
-    """Prism 17dda1ef865c: the excerpt reaches the notification chat, so a credential on the child's first line
-    is redacted (forced, like the kanban notifier's review reasons) before the 80-char cut."""
-    token = "ghp_" + "A1b2C3d4E5" * 3 + "F6g7H8"
-    said = ah.child_said(ENTRY, f"GitHub token: {token}")
-    assert token not in said and token[:20] not in said
-    said = ah.child_said(ENTRY, "see https://alice:hunter2secret@example.com/x")
-    assert "hunter2secret" not in said
-
-
-def test_child_said_masks_cookie_header_values():
-    """Prism 17dda1ef865c (round 2): an opaque session id in a plain ``Cookie:`` / ``Set-Cookie:`` header is not
-    caught by redact_sensitive_text, so the excerpt masks the header value itself."""
-    said = ah.child_said(ENTRY, "Cookie: sessionid=R7q2Q9k5m4V8s6W1")
-    assert "R7q2Q9k5m4V8s6W1" not in said and said == "child said 34 chars: Cookie: ***"
-    said = ah.child_said(ENTRY, "got set-cookie: sid=abcDEF123; Path=/ back")
-    assert "abcDEF123" not in said and said.endswith("set-cookie: ***")
-
-
-def test_child_said_masks_ansi_wrapped_and_json_cookie_headers():
-    """Prism 17dda1ef865c (round 3): an ANSI colour sequence glued to ``Cookie`` and a JSON ``"Set-Cookie":``
-    field (closing quote before the colon) both kept the session id in the excerpt."""
-    said = ah.child_said(ENTRY, "\x1b[36mCookie: sessionid=R7q2Q9k5m4V8s6W1\x1b[0m")
-    assert "R7q2Q9k5m4V8s6W1" not in said and said.endswith(": Cookie: ***")
-    said = ah.child_said(ENTRY, '{"Set-Cookie":"sid=abcDEF123; Path=/"}')
-    assert "abcDEF123" not in said and said.endswith('{"Set-Cookie":***')
-
-
-def test_failure_reason_card_form_carries_no_child_text():
-    """Prism 01a908bbf9b7: the card-comment form keeps the char count and drops the excerpt, since unanchored
-    board readers (archive guard ``CLOSED: REJECTED``) act on quoted phrases in any comment."""
-    result = ah.execute_verdict(dict(ENTRY), "The log quotes CLOSED: REJECTED", state=_NoState())
-    assert ah.failure_reason(result, excerpt=False) == "no verdict block (child said 31 chars)"
-    assert "CLOSED: REJECTED" in ah.failure_reason(result)
-
-
-def test_execute_verdict_failure_carries_reason_and_child_said():
+def test_execute_verdict_failure_names_the_check_and_the_length():
     msg = "Your request was not processed. Send it again with the full context so we can help."
     result = ah.execute_verdict(dict(ENTRY), msg, state=_NoState())
-    assert result["ok"] is False and result["reason"] == "no verdict block"
-    assert result["child_chars"] == 83
-    assert ah.failure_reason(result) == (
-        "no verdict block (child said 83 chars: "
-        "Your request was not processed. Send it again with the full context so we can he...)")
+    assert result["reason"] == "no verdict block" and result["child_chars"] == 83
+    assert ah.failure_reason(result) == "no verdict block (child said 83 chars)"
     assert ah.failure_reason({"reason": "dispatch failed: x"}) == "dispatch failed: x"
+    assert ah.failure_reason(ah.execute_verdict(dict(ENTRY), None, state=_NoState())) == (
+        "no verdict block (child said 0 chars)")
 
 
 class _NoState:
