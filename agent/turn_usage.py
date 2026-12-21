@@ -362,8 +362,8 @@ def record_response_usage(
                 )) != _route["provider"] else {}),
                 "model": _route["model"],
                 "base_url": _route["base_url"],
-                # claude-duet/duet only (t_2fd76742): the call's x-duet-spent-usd receipt, which Blackbox
-                # prices instead of the estimated tokens. Absent on every other route.
+                # provider claude-duet only, any model (t_2fd76742, t_6c5b3efc): the call's x-duet-spent-usd
+                # receipt, which Blackbox prices instead of the estimated tokens. Absent on every other route.
                 **({"duet_receipt": _receipt} if (_receipt := receipt_for_response(
                     response, _route["provider"], _route["model"])) is not None else {}),
             })
