@@ -6044,9 +6044,14 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
     from hermes_cli import kanban_linear_checkpoint as checkpoint
     if not settings.get(checkpoint.KEY) and checkpoint._present(conn):
         return _err("kanban: checkpoint is already active; unenrol before disabling it", 3)
+    from hermes_cli import kanban_linear_intake as intake
     with kbc.linear_dry_run_copy(conn) as copy:
-        rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
-                                  dry_run=True)
+        token = intake._preview_pair.set((copy, conn))
+        try:
+            rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
+                                      dry_run=True)
+        finally:
+            intake._preview_pair.reset(token)
     if tr is not None:
         n = tr.counts
         print(f"dry run: would send cards={n['card']} comments={n['comment']} links={n['link']} "
@@ -6092,8 +6097,11 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
         if bound is None:
             return rc
         board, settings, capture, tr = bound
+        from hermes_cli import kanban_backend_setting as kbs
         inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
-                                  kli.Enrollment(capture.enrollment_id, settings["workspace_id"], settings["team_id"]))
+                                  kli.Enrollment(capture.enrollment_id, settings["workspace_id"], settings["team_id"]),
+                                  moratorium_creator=settings.get(kbs.MORATORIUM_INTAKE_KEY, "")
+                                  if kbs.MORATORIUM_INTAKE_KEY in settings else None)
 
         def poll() -> None:   # unenrol already holds the sync lock: li.poll would take it again and wait on itself
             rep = li._run(conn, inbound, tr, rebuild=False)

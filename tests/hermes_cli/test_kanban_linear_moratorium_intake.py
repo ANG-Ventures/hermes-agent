@@ -329,6 +329,56 @@ def test_unbound_record_never_mints(tmp_path, monkeypatch, all_assignees_spawnab
         assert not _cards(conn) and report.rejected
 
 
+def test_verified_triage_not_in_automatic_sweep(tmp_path, monkeypatch, all_assignees_spawnable):
+    from hermes_cli import kanban_decompose as decomp
+    fake = _setup(tmp_path, monkeypatch, approval=_approval(), deny=False)
+    _person(fake)
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        tid = _candidate(conn)
+        assert kb.get_task(conn, tid).status == "triage"
+    assert tid not in decomp.list_triage_ids(board="default")
+
+
+def test_preview_on_enrolled_board(tmp_path, monkeypatch, all_assignees_spawnable):
+    fake = _setup(tmp_path, monkeypatch, approval=_approval())
+    assert cli("linear-sync")["exit"] == 0
+    _person(fake)
+    preview = cli("linear-sync", "--dry-run")
+    assert preview["exit"] == 0 and "intake: created" in preview["stdout"], preview
+    with contextlib.closing(kb.connect()) as conn:
+        assert not _cards(conn)
+    assert cli("linear-sync")["exit"] == 0
+
+
+def test_native_marker_needs_local_binding(tmp_path, monkeypatch, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_transport as lt
+    fake = _setup(tmp_path, monkeypatch, approval=_approval())
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        tid = kb.create_task(conn, title="synthetic", created_by="ace")
+        tr = lt.LinearTransport(conn, TEAM, NS, lambda: "test", ORG, post=fake.post, verify_creator=True)
+        _person(fake)
+        node = fake._node(fake.issues[NATIVE])
+        node["attachments"]["nodes"] = [{"url": tr._url(tid), "metadata": {
+            "schema": lt.SCHEMA, "native": NATIVE, "task_id": tid}}]
+        assert tr._remote(node) is None
+
+
+def test_unenrol_carries_bound_only_policy(tmp_path, monkeypatch, all_assignees_spawnable):
+    from hermes_cli import kanban_linear_in as li
+    _setup(tmp_path, monkeypatch, approval=_approval(), deny=False)
+    assert cli("linear-sync")["exit"] == 0
+    original = li._run
+    seen = []
+    def observe(conn, enrollment, transport, rebuild):
+        seen.append(enrollment.moratorium_creator)
+        return original(conn, enrollment, transport, rebuild)
+    monkeypatch.setattr(li, "_run", observe)
+    assert cli("linear-unenrol")["exit"] == 0
+    assert seen == [PERSON]
+
+
 def test_shared_team_refuses_the_approval():
     entry = _entry(**{kbs.CHECKPOINT_KEY: True})
     section = {"linear": {"boards": {"default": entry}}}

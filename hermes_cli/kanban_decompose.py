@@ -352,4 +352,6 @@ def list_triage_ids(*, tenant: Optional[str] = None, board: Optional[str] = None
     """Return task ids currently in the triage column."""
     with kbc.connect_closing(board=board) as conn:
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-    return [row.id for row in rows]
+    # A native Linear issue is for manual triage, not an automatic fanout.
+    from hermes_cli.kanban_linear_intake import MINTER
+    return [row.id for row in rows if row.created_by != MINTER]

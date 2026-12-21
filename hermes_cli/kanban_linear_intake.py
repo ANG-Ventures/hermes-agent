@@ -74,6 +74,7 @@ import json
 import re
 import sqlite3
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Optional, Tuple
@@ -319,6 +320,10 @@ def verified_human(human: object, issue_id: str) -> Optional[str]:
     return None
 
 
+# Set only while linear-sync previews mutations on its own disposable copy.
+_preview_pair = ContextVar("linear_intake_preview_pair", default=None)
+
+
 class _NativeGrant:
     """One native intake mint's moratorium pass: bound to its receipt key, candidate id and verified creator. Built
     only inside :func:`intake_issue`'s write transaction and consumed once by ``create_task`` (:func:`_grant_scope`)."""
@@ -339,7 +344,8 @@ def _grant_scope(conn: sqlite3.Connection, grant: object, *, created_by: str, fi
     if grant.connection is not conn:
         return None
     from hermes_cli import kanban_backend_setting as settings, kanban_linear_out as out
-    bound = out.linear_settings(conn)
+    pair = _preview_pair.get()
+    bound = out.linear_settings(pair[1] if pair and pair[0] is conn else conn)
     if not bound:
         return None
     _, config, capture = bound
