@@ -110,7 +110,7 @@ def test_other_routes_price_exactly_as_before():
                                  ("claude-apr", "claude-duet/fable-t", 0), ("claude-alr", "duet", 0)]:
         plain = _call(output_tokens=out, provider=provider, model=model)
         tagged = dict(plain, duet_receipt=stray)
-        assert not dr.is_duet_route(provider, model)
+        assert not dr.is_duet_route(provider)
         assert compute_turn_cost(model, provider, None, [tagged]) == compute_turn_cost(
             model, provider, None, [plain])
         # the zero-token fast path still holds off the claude-duet provider
@@ -126,7 +126,7 @@ DUET_MODELS = ["fable-t", "opus-t", "duet", "claude-duet/fable-t", "claude-duet/
 @pytest.mark.parametrize("model", DUET_MODELS)
 def test_every_claude_duet_model_takes_the_receipt_path(model):
     none4 = {"uncached": None, "cache_read": None, "cache_write": None, "output": None}
-    assert dr.is_duet_route("claude-duet", model) and dr.is_duet_route("Claude-Duet", model)
+    assert dr.is_duet_route("claude-duet") and dr.is_duet_route("Claude-Duet")
     resp = dr.stamp(SimpleNamespace(id=_rid()), _headers(spent="2.3462"))
     rec = dr.receipt_for_response(resp, "claude-duet", model)
     assert rec["ok"] and rec["spent_usd"] == "2.3462"

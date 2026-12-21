@@ -71,7 +71,7 @@ def compute_turn_cost(
     # (an estimated 0 is not a $0 turn). Every other route is untouched.
     receipt_calls = [
         call for call in pricing_calls
-        if is_duet_route(call.get("provider") or provider, call.get("model") or model)
+        if is_duet_route(call.get("provider") or provider)
     ]
     if receipt_calls:
         pricing_calls = [call for call in pricing_calls if not any(call is r for r in receipt_calls)]

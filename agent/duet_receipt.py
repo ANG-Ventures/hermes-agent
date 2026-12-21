@@ -39,14 +39,13 @@ def is_duet_provider(provider: Any) -> bool:
     return str(provider or "").strip().lower() == PROVIDER
 
 
-def is_duet_route(provider: Any, model: Any = None) -> bool:
+def is_duet_route(provider: Any) -> bool:
     """Every call on provider ``claude-duet``, whatever the model (t_6c5b3efc).
 
     The shim serves several ids (``duet``, ``opus-t``, ``fable-t``; ``DUET_PROVIDER_MODELS`` adds more) and
     answers every one the same way: a len//4 token estimate, dollars in ``x-duet-spent-usd``. So the route is
     the provider alone, not the provider plus a receipt header: a claude-duet call that lost its headers must
-    stay UNKNOWN, and keying on the header would hand it to the token path (priced_zero or a token price).
-    ``model`` is accepted for the callers' signature and ignored."""
+    stay UNKNOWN, and keying on the header would hand it to the token path (priced_zero or a token price)."""
     return is_duet_provider(provider)
 
 
@@ -135,7 +134,7 @@ def parse(headers: Any, response_id: Any) -> dict[str, Any]:
 
 def receipt_for_response(response: Any, provider: Any, model: Any) -> Optional[dict[str, Any]]:
     """The call's receipt when it went out on the exact duet route, else None (other routes unchanged)."""
-    if not is_duet_route(provider, model):
+    if not is_duet_route(provider):
         return None
     return parse(getattr(response, "duet_headers", None), getattr(response, "id", None))
 
@@ -186,7 +185,7 @@ def turn_receipts(calls: list[dict], model: Any, provider: Any) -> list[dict[str
     for call in calls or []:
         if not isinstance(call, dict):
             continue
-        if not is_duet_route(call.get("provider") or provider, call.get("model") or model):
+        if not is_duet_route(call.get("provider") or provider):
             continue
         r = call.get("duet_receipt")
         out.append(dict(r) if isinstance(r, dict) else {"ok": False, "reason": "no_receipt", "source": SOURCE})
