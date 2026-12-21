@@ -271,7 +271,7 @@ def branch_names_card(head_ref: Optional[str], task_id: Optional[str]) -> bool:
 def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
                  survivor_pr=None, query_fn: Optional[QueryFn] = None,
                  task_id: Optional[str] = None, unowned: Optional[list] = None,
-                 owned: Optional[list] = None) -> list:
+                 owned: Optional[list] = None, pending: Optional[list] = None) -> list:
     """Extract + resolve: the FLEET PRs that block ``done`` -- OPEN or unreadable.
 
     Foreign-owner refs are dropped before any lookup (see :data:`FLEET_OWNERS`).
@@ -295,8 +295,11 @@ def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
 
     ``owned`` (t_3a606d89): every undeclared ref kept because its head branch names THIS card is
     appended here, on both paths, so the caller persists it in ``own_prs``. A ref that gates only
-    because it fails closed (no card id, unreadable) is not provenance and is not appended.
-    """
+ because it fails closed (no card id, unreadable) is not provenance and is not appended.
+
+ ``pending`` (Prism 3fe1617ce03d): with declared refs, an undeclared ref whose lookup failed is not
+ returned, but is appended here so the caller can prove ownership with one head-branch read.
+ """
     refs = split_fleet(extract_pr_refs(*texts, metadata=metadata, survivor_pr=survivor_pr))[0]
     if not refs:
         return []
@@ -319,6 +322,8 @@ def open_pr_refs(*texts: Optional[str], metadata: Optional[dict] = None,
                 if owned is not None:
                     owned.append(ref)
             kept.append(ref)
+        if pending is not None:
+            pending.extend(r for r in unverified if (r.repo.lower(), r.number) not in declared)
         return kept + [r for r in unverified if (r.repo.lower(), r.number) in declared]
     if task_id:
         declared = {(r.repo.lower(), r.number) for r in primary}

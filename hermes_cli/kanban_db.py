@@ -12878,11 +12878,23 @@ def complete_task(
         _pr_query = _open_pr.memo_query(_base_query)
         unowned_prs: list = []
         branch_owned_prs: list = []
+        pending_prs: list = []
         still_open = _open_pr.open_pr_refs(
             result, summary, metadata=metadata, survivor_pr=survivor_pr,
             query_fn=_pr_query, task_id=task_id, unowned=unowned_prs,
-            owned=branch_owned_prs,
+            owned=branch_owned_prs, pending=pending_prs,
         )
+        if pending_prs and task_id:
+            # Prism 3fe1617ce03d: a declared PR drops an undeclared prose ref whose lookup failed. One head-branch
+            # read decides: it routes (and is OWN) only when still open on a branch naming this card.
+            from hermes_cli import kanban_pr_freshness as _fresh_probe
+            _gh = _fresh_probe._default_gh()
+            for ref in pending_prs if _gh is not None else ():
+                pr = _fresh_probe._lookup_pr(_gh, ref)
+                if (isinstance(pr, dict) and str(pr.get("state") or "open").lower() == "open"
+                        and _open_pr.branch_names_card(str((pr.get("head") or {}).get("ref") or ""), task_id)):
+                    still_open.append(ref)
+                    branch_owned_prs.append(ref)
         if unowned_prs:
             # Prose is not provenance (t_60b39483): the handoff named open PRs whose head branch
             # belongs to another card. Keep the information, never gate on it.

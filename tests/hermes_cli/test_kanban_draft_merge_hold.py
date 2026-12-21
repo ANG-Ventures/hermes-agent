@@ -195,6 +195,53 @@ def test_worker_keep_draft_owned_by_branch_after_a_failed_first_read_goes_to_rev
         assert kb._routed_own_prs(conn, tid, routed_only=True) == ["o/r#5"]
 
 
+def test_declared_merged_pr_does_not_hide_a_prose_draft_whose_first_read_failed(board, calls, monkeypatch):
+    """Prism 3fe1617ce03d (round 3). RED ON 802ec581: done. The worker declares merged o/r#4 in pr_url and names
+    its own draft o/r#5 only in prose; the first read of #5 times out. Declared refs used to drop the unverified
+    prose ref before any ownership read. One head-branch read now proves #5 is this card's: it routes and is OWN."""
+    def query(repo, n):
+        if n == 5:
+            raise RuntimeError("gh: timed out")
+        return {"state": "MERGED"}
+
+    monkeypatch.setattr(op, "_default_query", lambda: query)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+
+        def gh(*args):
+            path = args[-1] if not args[0].startswith("-") else args[2]
+            if path.endswith("/pulls/5"):
+                return {"state": "open", "draft": True, "head": {"sha": HEAD, "ref": f"worker/{tid}-fix"},
+                        "base": {"ref": "main"}, "mergeable_state": "clean"}
+            return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+        monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft {PR_URL}", expected_run_id=run,
+                                metadata={"pr_url": "https://github.com/o/r/pull/4"},
+                                draft_ok=REASON, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        assert _events(conn, tid, "completion_draft_override")[0]["worker_review"] == ["o/r#5"]
+        assert "o/r#5" in kb.latest_run(conn, tid).metadata["own_prs"]
+
+
+def test_declared_pr_still_drops_a_failed_prose_ref_on_another_branch(board, calls, monkeypatch):
+    """The retry only adds a ref its head branch proves: a foreign branch stays a mention, the card closes done."""
+    def query(repo, n):
+        if n == 5:
+            raise RuntimeError("gh: timed out")
+        return {"state": "MERGED"}
+
+    monkeypatch.setattr(op, "_default_query", lambda: query)
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: see {PR_URL}", expected_run_id=run,
+                                metadata={"pr_url": "https://github.com/o/r/pull/4"}) is True
+        assert _row(conn, tid)["status"] == "done"
+
+
 def test_worker_keep_draft_wins_over_an_unchanged_head_send_back(board, calls, monkeypatch):
     """Prism 7185adfad1ae. RED ON 5f784287: back to ready with "no new head". Precedence: the worker's own
     still-draft PR is a decision only the operator can make, so it reaches the human even when the head is the
