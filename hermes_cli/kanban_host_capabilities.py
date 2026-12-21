@@ -554,22 +554,39 @@ def _named_skill_re(name: str):
 
 # The plural list form a card uses to name several skills (t_e5861888): "READ FIRST: skills fleet-cameras
 # (...), house-floor-plan (...), blender-headless-render." The list runs to a sentence end, a ``;`` or the
-# line end; a parenthesised note inside it is not a name.
-_SKILL_LIST_RE = re.compile(r"\bskills[ \t:]+((?:[^\n;.]|\.(?=\S))*)", re.IGNORECASE)
-_PAREN_RE = re.compile(r"\([^()\n]*\)")
+# line end; a parenthesised note inside it is not a name, and a ``;`` or ``. `` inside a note does not end
+# the list (Prism cd848e4b333c). A ``)`` with no ``(`` in the list closes an enclosing note: the list ends.
+_SKILL_LIST_RE = re.compile(r"\bskills[ \t:]+", re.IGNORECASE)
 _LIST_NAME_RE = re.compile(r"[\w][\w.-]*")
+
+
+def _skill_list_segment(text: str, start: int) -> str:
+    """The list text from ``start`` with its parenthesised notes removed."""
+    out, depth, i, n = [], 0, start, len(text)
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            break
+        if c == "(":
+            depth += 1
+        elif c == ")":
+            if depth == 0:
+                break
+            depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            if c == ";" or (c == "." and (i + 1 >= n or not text[i + 1].strip())):
+                break
+            out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def listed_skill_names(body: Optional[str]) -> frozenset:
     """Every lower-cased word in a ``skills a, b and c`` list of the body."""
-    out = set()
-    for m in _SKILL_LIST_RE.finditer(body or ""):
-        seg = m.group(1)
-        while True:   # nested notes: strip the innermost first
-            stripped = _PAREN_RE.sub(" ", seg)
-            if stripped == seg:
-                break
-            seg = stripped
+    out, text = set(), body or ""
+    for m in _SKILL_LIST_RE.finditer(text):
+        seg = _skill_list_segment(text, m.end())
         out.update(w.strip(".`'\"").lower() for w in _LIST_NAME_RE.findall(seg.replace("`", " ")))
     return frozenset(out)
 

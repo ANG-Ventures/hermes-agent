@@ -110,6 +110,17 @@ def test_plural_skill_list_names_every_skill():
     assert "lease" not in khc.listed_skill_names("(skills fleet-browser-identity-ops and google-login; lease)")
 
 
+def test_delimiter_inside_a_note_does_not_end_the_list(ctx):
+    """Prism cd848e4b333c: a ``;`` or ``. `` inside a parenthesised note is not the list's end."""
+    got = khc.listed_skill_names("READ FIRST: skills house-floor-plan (read the plan; no edits), fleet-cameras.")
+    assert "fleet-cameras" in got and "edits" not in got, got
+    got = khc.listed_skill_names("skills a-one (see it. then go), fleet-cameras; tail")
+    assert "fleet-cameras" in got and "tail" not in got and "go" not in got, got
+    v = khc.evaluate("requires: none\nREAD FIRST: skills house-floor-plan (read the plan; no edits), fleet-cameras.",
+                     (), ctx)
+    assert v.only and not set(v.only) & MSA2, v
+
+
 def test_control_body_still_spills_to_the_whole_pool(ctx):
     v = khc.evaluate(_body("control_spills"), (), ctx)
     assert v == khc.Verdict(), v
