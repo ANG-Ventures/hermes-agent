@@ -317,3 +317,35 @@ def test_every_url_sent_to_the_vendor_is_counted(xb, monkeypatch):
     _extract(provider, ["https://b.example/", "https://a.example/1"])
     sent = provider.extract.call_args[0][0]
     assert _state(xb)["counts"] == {"firecrawl": len(sent)} == {"firecrawl": 2}
+
+def _unreadable(monkeypatch, name):
+    """OSError on reading one ledger file (a transient read error, not a missing file)."""
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == name:
+            raise OSError(5, "Input/output error")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+def test_a_transient_read_error_refuses_and_keeps_the_day(xb, monkeypatch):
+    """Prism b5ffed065e56: with 9 of 10 used, one OSError on read must not start a fresh day."""
+    from tools.web_search_budget import _state_path
+    path = _state_path(name=xb.LEDGER)
+    assert xb.admit("firecrawl", 9) is None
+    before = path.read_bytes()
+    real = Path.read_text
+    _unreadable(monkeypatch, xb.LEDGER)
+    refusal = xb.admit("firecrawl", 2)
+    assert refusal and "budget unreadable" in refusal
+    assert path.read_bytes() == before
+    monkeypatch.setattr(Path, "read_text", real)
+    assert _state(xb)["counts"] == {"firecrawl": 9}
+
+
+def test_a_corrupt_ledger_is_an_empty_day(xb):
+    from tools.web_search_budget import _state_path
+    _state_path(name=xb.LEDGER).write_text("{not json")
+    assert xb.admit("firecrawl", 2) is None
+    assert _state(xb)["counts"] == {"firecrawl": 2}

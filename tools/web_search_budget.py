@@ -106,6 +106,11 @@ def _reset_at() -> str:
     return f"00:00 UTC ({time.strftime('%H:%M %Z', time.localtime(nxt)).strip()})"
 
 
+class LedgerUnreadable(OSError):
+    """The ledger exists but a read failed (not missing, not corrupt); it is left untouched and a
+    billed call is refused, counted nowhere (Prism b5ffed065e56)."""
+
+
 @contextlib.contextmanager
 def _ledger(name: str = "web_search_budget.json") -> Iterator[tuple[Path, dict]]:
     """Read-modify-write of the host ledger under the portable cross-process file lock
@@ -127,8 +132,10 @@ def _ledger(name: str = "web_search_budget.json") -> Iterator[tuple[Path, dict]]
         try:
             try:
                 d = json.loads(path.read_text(encoding="utf-8-sig"))
-            except Exception:  # noqa: BLE001 — missing/corrupt file = fresh day
+            except (FileNotFoundError, ValueError):  # missing/corrupt file = fresh day
                 d = {}
+            except OSError as exc:  # transient read error: never start a fresh day over today's counts
+                raise LedgerUnreadable(f"budget unreadable ({path.name}: {exc})") from exc
             if d.get("day") != _today():
                 d = {"day": _today(), "counts": {}, "callers": {}}
             d.setdefault("counts", {})
@@ -166,19 +173,22 @@ def budget_exceeded(provider_name: str, who: Caller) -> Optional[str]:
     cap = _budget()
     if cap <= 0:
         return None
-    with _ledger() as (_, d):
-        used = sum(d["counts"].values())
-        tree_used = int((d["callers"].get(who.tree or "?") or {}).get("count", 0))
-        ccap = _caller_cap(cap)
-        if used >= cap:
-            why = f"this host's paid search budget is spent ({used}/{cap} today)"
-        elif ccap and tree_used >= ccap:
-            why = (f"this caller tree used its share ({tree_used}/{ccap}, CALLER_SHARE={CALLER_SHARE} "
-                   f"of {cap})")
-        else:
-            return None
-        msg = (f"web_search refused '{provider_name}': {why}; resets {_reset_at()}; "
-               f"top caller trees: {_top3(d)}")
+    try:
+        with _ledger() as (_, d):
+            used = sum(d["counts"].values())
+            tree_used = int((d["callers"].get(who.tree or "?") or {}).get("count", 0))
+            ccap = _caller_cap(cap)
+            if used >= cap:
+                why = f"this host's paid search budget is spent ({used}/{cap} today)"
+            elif ccap and tree_used >= ccap:
+                why = (f"this caller tree used its share ({tree_used}/{ccap}, CALLER_SHARE={CALLER_SHARE} "
+                       f"of {cap})")
+            else:
+                return None
+            msg = (f"web_search refused '{provider_name}': {why}; resets {_reset_at()}; "
+                   f"top caller trees: {_top3(d)}")
+    except LedgerUnreadable as exc:  # fail toward the cap
+        msg = f"web_search refused '{provider_name}': {exc}; nothing counted"
     logger.warning("%s [%s]", msg, who.label())
     call = _CALL.get()
     if call is not None:
@@ -190,20 +200,28 @@ def record_call(provider_name: str, who: Caller) -> int:
     """Count one paid search for the caller tree; returns the host's paid count today."""
     if provider_name not in PAID_PROVIDERS:
         return 0
-    with _ledger() as (_, d):
-        d["counts"][provider_name] = d["counts"].get(provider_name, 0) + 1
-        _entry(d, who)["count"] += 1
-        total = sum(d["counts"].values())
+    try:
+        with _ledger() as (_, d):
+            d["counts"][provider_name] = d["counts"].get(provider_name, 0) + 1
+            _entry(d, who)["count"] += 1
+            total = sum(d["counts"].values())
+    except LedgerUnreadable as exc:
+        logger.warning("web_search budget: %s; %s not counted [%s]", exc, provider_name, who.label())
+        return 0
     logger.info("web_search budget: counted %s %d/%d [%s]", provider_name, total, _budget(), who.label())
     return total
 
 
 def record_empty_after_refusal(who: Caller) -> int:
     """Count one web_search call that returned nothing after a budget refusal; returns the tree's count."""
-    with _ledger() as (_, d):
-        e = _entry(d, who)
-        e["empty_after_refusal"] = int(e.get("empty_after_refusal", 0)) + 1
-        n = e["empty_after_refusal"]
+    try:
+        with _ledger() as (_, d):
+            e = _entry(d, who)
+            e["empty_after_refusal"] = int(e.get("empty_after_refusal", 0)) + 1
+            n = e["empty_after_refusal"]
+    except LedgerUnreadable as exc:
+        logger.warning("web_search budget: %s; empty call not counted [%s]", exc, who.label())
+        return 0
     logger.warning("web_search budget: call returned nothing after a refusal (%d/%d) [%s]", n, STOP_AFTER, who.label())
     return n
 
@@ -232,8 +250,11 @@ def stopped(who: Caller) -> Optional[str]:
     """The hard error for a tree with ``STOP_AFTER`` empty refused calls today; None otherwise."""
     if _budget() <= 0:
         return None
-    with _ledger() as (_, d):
-        empty = int((d["callers"].get(who.tree or "?") or {}).get("empty_after_refusal", 0))
+    try:
+        with _ledger() as (_, d):
+            empty = int((d["callers"].get(who.tree or "?") or {}).get("empty_after_refusal", 0))
+    except LedgerUnreadable:  # budget_exceeded refuses the paid hops; no stop on an unread count
+        return None
     if empty < STOP_AFTER:
         return None
     return (f"STOP: do not call web_search again today. The paid search budget for this task is spent "

@@ -89,3 +89,28 @@ def test_firecrawl_search_caps_limit_at_ten(monkeypatch):
     kwargs = client.search.call_args.kwargs
     assert kwargs["limit"] == fcp.FIRECRAWL_SEARCH_MAX_LIMIT == 10
     assert "scrapeOptions" not in kwargs and "scrape_options" not in kwargs
+
+
+def test_a_transient_read_error_refuses_and_keeps_the_day(budget_home, monkeypatch):
+    """Prism b5ffed065e56: an OSError on read (not a missing file) must not reset today's counts."""
+    from pathlib import Path
+    b = budget_home
+    who = b.Caller("t", "", "")
+    for _ in range(2):
+        b.record_call("firecrawl", who)
+    path = b._state_path()
+    before = path.read_bytes()
+    real = Path.read_text
+
+    def read_text(self, *a, **k):
+        if self.name == path.name:
+            raise OSError(5, "Input/output error")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    msg = b.budget_exceeded("firecrawl", who)
+    assert msg and "budget unreadable" in msg
+    assert b.record_call("firecrawl", who) == 0   # counted nowhere
+    assert b.record_empty_after_refusal(who) == 0
+    assert path.read_bytes() == before
+    monkeypatch.setattr(Path, "read_text", real)
+    assert json.loads(path.read_text())["counts"] == {"firecrawl": 2}
