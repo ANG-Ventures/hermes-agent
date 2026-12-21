@@ -1,0 +1,91 @@
+"""t_93adb918: every parse_verdict check names itself, and a failed verdict shows what the child said.
+
+Before: seven checks all raised ``unparseable verdict`` and the owner's chat line carried only that, so finding
+out that the child had sent 83 characters of an unrelated sentence took a read of the session store."""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from gateway import kanban_boomerang_wake as ah
+
+NONCE = "ab12cd34ef56"
+ENTRY = {"verdict_nonce": NONCE, "task_id": "t_00000001", "key": "k", "row": "completed"}
+
+
+def _block(body, nonce=NONCE) -> str:
+    raw = body if isinstance(body, str) else json.dumps(body)
+    return f"<<<BOOMERANG-VERDICT nonce={nonce}>>>\n{raw}\n<<<END-VERDICT>>>"
+
+
+_OK = {"action": "complete", "evidence": ["pytest: 1 passed"], "summary": "ok"}
+
+CASES = [
+    ("Outcome: done, no verdict.", "no verdict block"),
+    (_block(_OK) + "\n" + _block(_OK), "2 verdict blocks"),
+    ("<<<BOOMERANG-VERDICT nonce=" + NONCE + ">>>\n{}", "malformed verdict block"),
+    (_block(_OK) + "\n<<<more>>>", "text after the verdict block"),
+    (_block(_OK) + "\n```", "text after the verdict block"),
+    (_block(_OK, nonce="ffff0000"), "nonce mismatch"),
+    (_block("not json at all"), "verdict body is not JSON"),
+    (_block([1, 2]), "verdict body is not a JSON object"),
+    (_block({"action": "land_inherited"}), "unknown action"),
+    (_block({"action": []}), "unknown action"),
+    (_block({"action": "request_changes", "findings": 5}), "findings is not a list"),
+    (_block({"action": "request_changes", "findings": ["  "]}), "send-back without findings"),
+    (_block({"action": "comment_why_waits", "why_waits": {"pr_state": "open"}}), "why_waits incomplete"),
+]
+
+
+@pytest.mark.parametrize("final, reason", CASES)
+def test_each_check_raises_its_own_fixed_reason(final, reason):
+    with pytest.raises(ah.VerdictError) as exc:
+        ah.parse_verdict(ENTRY, final)
+    assert str(exc.value) == reason
+
+
+def test_reasons_are_parser_strings_never_child_text_or_nonce():
+    """The child controls the message, so none of it (nor the nonce) may reach the reason."""
+    for final, _ in CASES:
+        with pytest.raises(ah.VerdictError) as exc:
+            ah.parse_verdict(ENTRY, final)
+        assert NONCE not in str(exc.value) and "ffff0000" not in str(exc.value)
+        assert str(exc.value) in ah.VERDICT_REASONS or str(exc.value).endswith(" verdict blocks")
+
+
+def test_valid_verdict_still_parses():
+    assert ah.parse_verdict(ENTRY, "Outcome: ok\n" + _block(_OK))["action"] == "complete"
+
+
+def test_child_said_counts_chars_and_cuts_the_first_line_to_80():
+    msg = "Your request was not processed. Send it again with the full context so we can help."
+    assert len(msg) == 83
+    assert ah.child_said(ENTRY, msg) == (
+        "child said 83 chars: Your request was not processed. Send it again with the full context so we can he...")
+    assert ah.child_said(ENTRY, "short\nsecond line") == "child said 18 chars: short"
+    assert ah.child_said(ENTRY, None) == "child said 0 chars"
+    assert ah.child_said(ENTRY, "   \n  ") == "child said 6 chars"
+
+
+def test_child_said_strips_control_characters_and_the_nonce():
+    said = ah.child_said(ENTRY, f"a\x1b[31mb\u202ec\x00d <<<BOOMERANG-VERDICT nonce={NONCE}>>>\nrest")
+    assert said.startswith("child said ") and NONCE not in said
+    assert "\x1b" not in said and "\u202e" not in said and "\x00" not in said
+    assert said.endswith(": a[31mbcd <<<BOOMERANG-VERDICT nonce=<nonce>>>>")
+
+
+def test_execute_verdict_failure_carries_reason_and_child_said():
+    msg = "Your request was not processed. Send it again with the full context so we can help."
+    result = ah.execute_verdict(dict(ENTRY), msg, state=_NoState())
+    assert result["ok"] is False and result["reason"] == "no verdict block"
+    assert result["child_chars"] == 83
+    assert ah.failure_reason(result) == (
+        "no verdict block (child said 83 chars: "
+        "Your request was not processed. Send it again with the full context so we can he...)")
+    assert ah.failure_reason({"reason": "dispatch failed: x"}) == "dispatch failed: x"
+
+
+class _NoState:
+    def get_claim(self, key):
+        return None

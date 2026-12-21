@@ -1916,6 +1916,20 @@ def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
         assert not [c for c in kb.list_comments(conn, tid) if "surfaced:" in c.body]
 
 
+def test_no_verdict_chat_line_names_the_check_and_what_the_child_said(env):
+    """t_93adb918 (12-21 04:11 PT, t_0100952f): the child's whole final message was 83 characters of an unrelated
+    sentence. The owner's line names the failed check and shows the length and the first line, cut to 80."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    msg = "Your request was not processed. Send it again with the full context so we can help."
+    assert len(msg) == 83
+    _run(env, entry, "completed", msg)
+    assert (f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 83 chars: "
+            "Your request was not processed. Send it again with the full context so we can he...)") in env["adapter"].sent
+    assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "failed"
+
+
 def test_goal_quotes_the_wake_as_data_with_the_nonce(env):
     tid = _card(env)
     _worker_close(tid)
