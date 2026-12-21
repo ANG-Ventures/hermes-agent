@@ -99,7 +99,34 @@ def test_wait_reason_names_the_way_out(home):
         _spawned, res = _dispatch(home, conn, f)
     why = res.placement_waits[tid]
     assert f"hermes kanban admit {tid} --host ace-media --reason" in why, why
-    assert why.rstrip().endswith("host: ace-media"), why
+    # Prism 486308f6fed0: the way out lives inside the one trailing group, so the code still parses as the code.
+    code, detail = pr.split_reason(why)
+    assert code == kce.WAIT_CODE, why
+    assert detail.rstrip().endswith("host: ace-media"), why
+
+
+def test_wait_reason_code_parses_with_a_parenthesised_refusal():
+    why = kce.wait_reason("t_x", ("ace-media", 7, ""), "pool_unavailable (ci-box: stale 12s)")
+    assert pr.split_reason(why)[0] == kce.WAIT_CODE, why
+
+
+def test_hint_without_a_pool_plan(home):
+    """Prism d3c5dc177204: a local-first tick runs with no pool plan; the hint must still read the pool registry,
+    or the local start claims a new run and the blocked run is no longer the latest."""
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "ace-media")
+        spawned = []
+
+        def spawn(task, workspace, *, board=None, placement=None):
+            spawned.append(task.id)
+            return FAKE_PID
+
+        kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=4, spawn_paused=None, spawn_limit=4,
+                          spillover=None, reconcile_orphans=False)
+        rows = conn.execute("SELECT body FROM task_comments WHERE task_id = ? AND body LIKE ?",
+                            (tid, f"%{kce.HINT_MARK}%")).fetchall()
+    assert spawned == [tid]
+    assert len(rows) == 1 and rows[0][0].rstrip().endswith("host: ci-box"), rows
 
 
 def test_failed_host_outside_the_candidates_is_not_an_exclusion(home):

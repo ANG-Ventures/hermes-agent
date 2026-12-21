@@ -7741,6 +7741,14 @@ def _dispatch_once_locked(
     _carry_rows: dict = {}  # local_files card -> True: local while the gate admits, else carried (t_e604c0f9)
     from hermes_cli import kanban_capability_exclude as _kce
     _cap_excl_on: Optional[bool] = None  # kanban.placement.capability_block_excludes_host, read once (t_ab345afe)
+    _cap_hosts_memo: list = []
+
+    def _cap_pool_hosts() -> list:
+        if not _cap_hosts_memo:
+            from hermes_cli import kanban_worker_pool as _kwp_cap
+            _cap_hosts_memo.append(list(spillover.hosts) if spillover is not None else list(
+                _kwp_cap.read_pool(_kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg()).hosts))
+        return _cap_hosts_memo[0]
     _bg_carries: dict = {}  # card -> finished background carry Job, collected at its claim (t_f3a411c2)
     _studio_why: dict = {}  # card -> the capability that justified its local route (t_9965b8d5)
     _prose_adv: dict = {}   # card -> prose-only Studio signals recorded, not enforced (t_c82eded0)
@@ -8661,9 +8669,10 @@ def _dispatch_once_locked(
         route, route_arg = row_route.get(row["id"], ("local", None))
         if _cap_excl_on is None:
             _cap_excl_on = _kce.enabled(_root_kanban_cfg())
-        if _cap_excl_on and not dry_run and spillover is not None:
-            # t_ab345afe D-2, every route (Prism 6119059fe2e8): a pinned or local card gets the hint too.
-            _kce.note_named_host(conn, row["id"], list(spillover.hosts))
+        if _cap_excl_on and not dry_run:
+            # t_ab345afe D-2, every route (Prism 6119059fe2e8): a pinned or local card gets the hint too, and a
+            # tick with no pool plan reads the registry (Prism d3c5dc177204), once, only for a card that blocked.
+            _kce.note_named_host(conn, row["id"], _cap_pool_hosts)
         if record_only is not None:
             result.placement_waits[row["id"]] = (
                 record_only if record_only != "wall"

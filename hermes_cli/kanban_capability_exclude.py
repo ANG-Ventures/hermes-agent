@@ -114,9 +114,10 @@ def wait_reason(task_id: str, hit: Tuple[str, int, str], refusal: Optional[str])
     host and the run, what the remaining hosts said, then the way back to that host once its gap is fixed
     (the admit command, or the pin line)."""
     host, run_id, _reason = hit
-    return (f"{WAIT_CODE} ({host}: run {run_id} blocked kind=capability there; other hosts: {refusal or 'none'}). "
-            f"Once {host} can run it: hermes kanban admit {task_id} --host {host} --reason '<why>', "
-            f"or add this line to the card body: host: {host}")
+    # Prism 486308f6fed0: everything after the code sits in ONE trailing group, so split_reason reads the code.
+    return (f"{WAIT_CODE} ({host}: run {run_id} blocked kind=capability there; other hosts: {refusal or 'none'}; "
+            f"once {host} can run it: hermes kanban admit {task_id} --host {host} --reason '<why>', "
+            f"or add this line to the card body: host: {host})")
 
 
 def named_hosts(text: str, pool_hosts: Iterable[str], *, exclude: Optional[str] = None) -> List[str]:
@@ -135,8 +136,9 @@ def named_hosts(text: str, pool_hosts: Iterable[str], *, exclude: Optional[str] 
 
 def note_named_host(conn, task_id: str, pool_hosts: Iterable[str]) -> Optional[str]:
     """D-2: ONE comment per blocked run when its capability-block reason names a pool host the card is not
-    pinned to. Returns the host commented about, or None (nothing to say, already said, pinned there, or
-    the write failed: a hint never stops a placement)."""
+    pinned to. ``pool_hosts`` may be a callable, called only when the card has a failed host (a tick with no
+    pool plan reads the registry then, not per row). Returns the host commented about, or None (nothing to
+    say, already said, pinned there, or the write failed: a hint never stops a placement)."""
     try:
         return _note_named_host(conn, task_id, pool_hosts)
     except Exception:
@@ -151,7 +153,7 @@ def _note_named_host(conn, task_id: str, pool_hosts: Iterable[str]) -> Optional[
     if hit is None:
         return None
     failed, run_id, reason = hit
-    hosts = list(pool_hosts)
+    hosts = list(pool_hosts() if callable(pool_hosts) else pool_hosts)
     names = named_hosts(reason, hosts, exclude=failed)
     if not names:
         return None
