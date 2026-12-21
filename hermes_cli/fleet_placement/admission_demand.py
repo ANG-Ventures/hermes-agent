@@ -201,6 +201,49 @@ def max_age_s(path=None, root=None) -> float:
     return float(v) if _num(v) and v > 0 else DEFAULT_MAX_AGE_S
 
 
+def commitment_leases(doc: Mapping, host: str, *, required: bool = False,
+                      now: Optional[float] = None) -> List[admission.Lease]:
+    """t_1e926b86: the delayed VM memory commitments a GET /demand/<host> answer carries (``commitments``, written by
+    allocd from placement.live_commitments) as admission leases on ``host``, for a caller that admits on its own sample
+    (the CI runner allocator): pass them with its other leases to admission.admit_class, which charges each its
+    unresident balance at the sample (admission.commit_balance). Missing vs empty: an explicit ``commitments: []`` is
+    "nothing committed" -> []. A missing list is [] only from an allocd that predates the field on a host where
+    vm_commit is off; when the answer says ``vm_commit: true`` (the host takes claims) or the caller passes
+    ``required=True``, a missing list raises ValueError. A malformed field or ``commitments_error`` raises ValueError
+    too: the caller decides how to hold (none of these is "nothing committed").
+
+    Clocks: reading times are allocd's clock. A reader whose samples are on its own clock passes ``now`` (its clock
+    when the answer arrived); each reading is shifted by now - doc.at, which also adds the transit time (a reading
+    then looks later, so it credits fewer samples, never more). No ``now`` = no shift."""
+    rows = doc.get("commitments") if isinstance(doc, Mapping) else None
+    if rows is None:
+        if isinstance(doc, Mapping) and doc.get("commitments_error"):
+            raise ValueError(f"commitments unreadable at allocd: {doc['commitments_error']}")
+        if required or (isinstance(doc, Mapping) and doc.get("vm_commit") is True):
+            raise ValueError("commitments missing from a vm_commit host's /demand answer")
+        return []
+    if not isinstance(rows, list):
+        raise ValueError("commitments must be a list")
+    shift = 0.0
+    if now is not None:
+        if not (_num(now) and _num(doc.get("at"))):
+            raise ValueError("commitments: a clock shift needs a finite now and the answer's at")
+        shift = float(now) - float(doc["at"])
+    out = []
+    for r in rows:
+        try:
+            gb, at = r["commit_gb"], r.get("at")
+            res = tuple((float(a) + shift, float(g)) for a, g in (r.get("resident") or ()))
+            if not (_num(gb) and gb >= 0 and all(math.isfinite(a) and math.isfinite(g) for a, g in res)):
+                raise ValueError
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ValueError(f"commitments row malformed: {r!r}") from exc
+        out.append(admission.Lease(host, "vm-commit", admission.Estimate(ram_gb=float(gb), source="vm-commit"),
+                                   at=float(at) if _num(at) else math.inf, job_id=r.get("reservation_id"),
+                                   commit_gb=float(gb), resident=res))
+    return out
+
+
 def _name(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", value) is not None
 

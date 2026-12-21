@@ -332,6 +332,9 @@ class HostSpec:
     # than it is in the sample. Absent / malformed = admission.DEFAULT_SETTLE_S (the rule before; deleting the key is
     # the kill switch)
     settle_s: float = admission.DEFAULT_SETTLE_S
+    # t_3ba7e819: hosts.<id>.mem_swap_return (admission.Limits.swap_return): the memory axis also holds back the
+    # sample's swapped-out pages that can return (admission.swap_return_check). Absent / false = the rule before
+    mem_swap_return: bool = False
     # t_6eb55df0: a managed-only row (_admitted_to_no_work) kept only because another row takes pressure from it: a
     # pressure source, never a placement target (policy_refusal ``closed:managed-only``, Prism 96cc3be46241)
     managed_only: bool = False
@@ -476,6 +479,14 @@ def _settle_s_errors(doc) -> List[str]:
             for hid, h in hosts.items() if isinstance(h, dict) and "settle_s" in h and not _settle_s_ok(h["settle_s"])]
 
 
+def _swap_return_errors(doc) -> List[str]:
+    """hosts.<id>.mem_swap_return (t_3ba7e819): absent, or exactly true|false."""
+    hosts = doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {}
+    return [f"hosts.{hid}.mem_swap_return must be true|false, not {h['mem_swap_return']!r}"
+            for hid, h in hosts.items()
+            if isinstance(h, dict) and "mem_swap_return" in h and not isinstance(h["mem_swap_return"], bool)]
+
+
 def validate(doc) -> List[str]:
     if not isinstance(doc, dict):
         return ["top level must be an object"]
@@ -607,6 +618,7 @@ def validate(doc) -> List[str]:
                 errs.append(f"hosts.{hid}: cpu_saturable with cores_reserve {h['cores_reserve']} > 0 (a saturable cpu axis keeps no cores back)")
     errs.extend(_ramp_by_sample_age_errors(doc))
     errs.extend(_settle_s_errors(doc))
+    errs.extend(_swap_return_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
         errs.append(f"scorer must be one of {list(SCORERS)}, not {sc!r}")
@@ -911,7 +923,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
-            settle_s=_settle_s_of(h),
+            settle_s=_settle_s_of(h), mem_swap_return=h.get("mem_swap_return") is True,
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True)
     for hid, s in list(hosts.items()):
         # a guest runs on its source's power: the source's power_policy binds it too, so another venue on the same
@@ -924,6 +936,8 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
                 s, power_policy=s.power_policy if s.power_policy is not None else src.get("power_policy"),
                 # the same for a serving source (t_163921b8): its guest shares the memory the model holds
                 serving_policy=s.serving_policy if s.serving_policy is not None else src.get("serving_policy"),
+                # t_3ba7e819: a guest judged on its source's sample shares the source's swap
+                mem_swap_return=s.mem_swap_return or src.get("mem_swap_return") is True,
                 unmeasurable_axes=tuple(dict.fromkeys((*s.unmeasurable_axes, *src.get("unmeasurable_axes", [])))))
     for hid in [g for g, s in hosts.items() if s.pressure_from and s.pressure_from not in hosts]:
         # the guest is judged on its host's sample and in its host's resource domain: with that host closed it would
@@ -999,6 +1013,12 @@ class Sample:
     # control endpoint (join.studio_ssh) this tick. None = not measured (Linux push path, an older member bundle)
     operator_reach: Optional[bool] = None
     operator_endpoint: Optional[str] = None
+    # t_3ba7e819: the linux sampler's swap fields, from the same /proc/meminfo read as mem_available_gb
+    # (admission.swap_return_check reads them; charged only on a mem_swap_return host). Carried RAW from the pressure
+    # row: a malformed value stays malformed so admission refuses it as such, never None-then-something-else
+    swap_total_gb: Optional[float] = None
+    swap_used_gb: Optional[float] = None
+    swap_return_gb: Optional[float] = None
 
     @property
     def load(self) -> Optional[float]:
@@ -1103,6 +1123,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
             serving=row.get("serving") if isinstance(row.get("serving"), bool) else None,
             **_fleet_fields(row.get("fleet")),
             **_reach_fields(row.get("operator_reach")),
+            **{k: row.get(k) for k in SWAP_FIELDS},     # t_3ba7e819: raw; admission.swap_return_check judges them
         )
         if row.get("status") not in (None, "fresh"):
             s.status, s.note = "absent", str(row.get("status"))
@@ -1122,6 +1143,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
     return out
 
 
+SWAP_FIELDS = ("swap_total_gb", "swap_used_gb", "swap_return_gb")   # t_3ba7e819
 _UTIL_NUM_AXES = ("cpu_busy", "ncpu", "mem_total_gb", "psi_io_some10", "procs", "maxproc", "gpu_free_mib")
 
 
@@ -1193,16 +1215,20 @@ def serving_refusal(spec: HostSpec, sample: Sample) -> Optional[str]:
 
 
 def sample_from_probe(load1: float, memavail_gb: Optional[float], *, load5: Optional[float] = None,
-                      now: Optional[float] = None) -> Sample:
+                      now: Optional[float] = None, swap_total_gb=None, swap_used_gb=None,
+                      swap_return_gb=None) -> Sample:
     """A sample from a direct remote probe (test-gate's path): fresh by construction. Only load1 (and load5 when
     the probe carried it) and memory are measured; the PSI / %system axes are UNMEASURED and therefore CLOSE the
     host unless ``require_axes`` is relaxed at choose() time (test-gate passes the axes its probe reads).
-    A non-finite reading (NaN, inf, a string) is UNMEASURED, never a number the gate compares against."""
+    A non-finite reading (NaN, inf, a string) is UNMEASURED, never a number the gate compares against.
+    t_3ba7e819: the swap fields, when the probe read them from the SAME /proc/meminfo read as memavail_gb, ride RAW
+    (as _sample_row carries them); admission.swap_return_check judges them on a mem_swap_return host only."""
     def fin(v):
         return float(v) if _num(v) else None
     # a probe sample is stamped NOW by default so the decision-time freshness check can vouch for it (Prism 6704368b)
     return Sample(mem_available_gb=fin(memavail_gb), load1=fin(load1), load5=fin(load5),
-                  at=_now(now))
+                  at=_now(now), swap_total_gb=swap_total_gb, swap_used_gb=swap_used_gb,
+                  swap_return_gb=swap_return_gb)
 
 
 # ── scoring ──────────────────────────────────────────────────────────────────────────────────────
@@ -1474,7 +1500,14 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
             return h
     r_mem, r_thr = (reserved.ram_gb, reserved.threads) if reserved else (0.0, 0.0)
     h.reserved_gb, h.reserved_threads = r_mem, r_thr
-    h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - r_mem - fp.ram_gb
+    if spec.mem_swap_return:          # t_3ba7e819: the legacy formula holds back the same swap term admit() does
+        swap, why = admission.swap_return_check(_sample_row(spec, sample))
+        if swap is None:
+            h.reason = f"closed:{why}"
+            return h
+        h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - swap - r_mem - fp.ram_gb
+    else:                             # switched off: the rule before, term for term (float order matters)
+        h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - r_mem - fp.ram_gb
     if spec.scorer == "v2":
         return _headroom_v2(h, spec, sample, fp, reserved)
     h.cores = spec.cores - spec.cores_reserve - h.load - r_thr - fp.threads
@@ -1546,7 +1579,7 @@ def _sample_row(spec: HostSpec, sample: Sample) -> dict:
     row = {k: getattr(sample, k) for k in ("at", "os", "ncpu", "cpu_busy", "mem_available_gb", "mem_total_gb",
                                             "psi_cpu_some10", "psi_cpu_some60", "psi_mem_some10", "psi_io_some10",
                                             "procs", "maxproc", "gpu_free_mib", "slo_breach",
-                                            "fleet_cpus", "fleet_ram_gb")}
+                                            "fleet_cpus", "fleet_ram_gb", *SWAP_FIELDS)}
     row["host"] = spec.name
     if row["mem_total_gb"] is None:
         row["mem_total_gb"] = spec.mem_total_gb
@@ -1562,7 +1595,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
                             ramp_cpus=spec.ramp_cpus,
                             ramp_by_sample_age=spec.ramp_by_sample_age,
-                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s)
+                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s, swap_return=spec.mem_swap_return)
 
 
 def need_of(fp: Footprint) -> "admission.Estimate":
@@ -2608,8 +2641,371 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
                                   gpu_mib=float(row.get("gpu_mb") or 0.0), source="lease")
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
                                    at=float(row["at"]) if _num(row.get("at")) else float("inf"),
-                                   job_id=row.get("job_id")))
+                                   job_id=row.get("job_id"), **_commit_fields(row), **_growth_fields(row)))
     return out
+
+
+# ── delayed VM memory commitments (t_1e926b86, CI 256 GB trial) ─────────────────────────────────
+# A VM start that becomes resident minutes after it is admitted (a lab cell's job VM + target clone) is ONE row of
+# this same ledger, written under its flock by commit_claim(): job_class COMMIT_CLASS, ram_gb = commit_gb = the
+# declared GiB, threads 0, plus ``resident`` [[at, gib], ...], the producer's readings (commit_observe()).
+# admission.live_leases charges such a row commit_gb minus the latest reading taken at or before the sample, at any
+# age (an ordinary row's RAM drops out after settle_s). It ends like any row: /release (materialized, failed launch,
+# cancelled) or its TTL (the producer stopped renewing). Only hosts listed in placement-policy ``vm_commit.hosts``
+# accept a NEW claim (trial: ci-box); a claim already booked stays counted wherever it is.
+#
+# A reading is credited only while it is fresh: taken in [sample_at - admission.SAMPLE_STALE_AFTER_S, sample_at] (the
+# host-sample freshness bound, 60 s). A stale, future or absent reading credits nothing: the full claim is charged.
+#
+# Producer protocol (the lab-mode starter, t_88d6d88b; the obligations a live delayed start must keep so it can
+# never outlive its claim unnoticed):
+#   1. POST /commit {consumer, host, job_id, commit_gb, ttl_s} BEFORE any memory-intensive start. 409 = do not start.
+#      ttl_s covers the expected time to materialize plus margin (<= 7200).
+#   2. While any committed guest is not fully resident: POST /commit/observe {reservation_id, resident_gb, at} at
+#      least every sampler_period_s (30 s; it must be well inside the 60 s freshness bound, or the claim is charged
+#      in full again), and AT ONCE on any drop (guest restart, balloon, crash). resident_gb = the committed guests'
+#      summed RSS at ``at`` (virsh dommemstat rss). The answer carries ``until`` (the claim's deadline).
+#   3. POST /renew {reservation_id, ttl_s} before ``until`` (at the latest at until - 2 x sampler_period_s).
+#   4. A 410 from /renew or /release, or a 400 "no live commitment" from /commit/observe, means the claim has EXPIRED
+#      or been released. The producer must then CANCEL the start: stop and destroy every committed guest it had not
+#      released. There is no balance-only re-claim (Prism 91983b550547): readings are the guests' total RSS, so a
+#      replacement claim sized to the unresident balance would be credited the resident part a second time. A new
+#      start, after the cancel, claims its full commit_gb under a new job_id. There is no silent extension.
+#   5. POST /release on: failed launch, cancellation, and materialization (a reading with resident_gb >= commit_gb).
+#   6. Guest gone (destroyed, crashed and not restarting): /release at once.
+# Lifecycle, every transition under the ledger flock (Prism 85307b793499 / 2bd1949db477 / ec5a8054242a / b665991a6b67):
+# ``commit_until`` is the producer's deadline (renew, observe and release act only before it and before a release);
+# ``until`` is the row's ACCOUNTING end, never earlier than commit_until and at least the newest positive reading +
+# SAMPLE_STALE_AFTER_S. So a claim that is released, or lapses, after its guests were seen resident stays charged
+# to every sample older than that reading until no fresh sample can predate it, and is refused every mutation
+# meanwhile. A release journals ONE ``released`` line (tail or deletion, chosen in the same lock section); a tail's
+# end journals nothing more, and a lapsed claim journals one ``expired`` line when its accounting ends.
+# Readings are stamped with allocd's receive time (its clock = the normalized sample clock); the producer's ``at``
+# is only sanity-checked. GET /demand carries the answer's ``at`` so a reader on another clock can shift them
+# (admission_demand.commitment_leases(now=)).
+# allocd never releases a live row on a reading (no orphan release); a row ends only by /release or its TTL.
+COMMIT_CLASS = "vm-commit"
+COMMIT_READINGS = 128        # cap on readings kept per row: a 1 s observe cadence still spans COMMIT_KEEP_S
+COMMIT_KEEP_S = 2 * admission.SAMPLE_STALE_AFTER_S   # readings older than this can credit no fresh sample
+COMMIT_CLOCK_SKEW_S = 5.0    # a reading stamped further in the future than this is refused
+
+
+def _commit_fields(row: Mapping) -> dict:
+    if row.get("job_class") != COMMIT_CLASS or not _num(row.get("commit_gb")):
+        return {}
+    res = tuple((float(a), float(g)) for a, g in (row.get("resident") or ()) if _num(a) and _num(g))
+    return {"commit_gb": float(row["commit_gb"]), "resident": res}
+
+
+def vm_commit_hosts(*, root: Optional[Path] = None, path=None) -> frozenset:
+    """Host ids (canonical, lowercase) that accept a new commitment: fleet/placement-policy.json vm_commit.hosts.
+    Absent / unreadable / malformed = none (a new claim is refused; nothing already booked is dropped)."""
+    p = Path(path) if path is not None else fleet_root(root=root) / "fleet" / "placement-policy.json"
+    try:
+        hosts = json.loads(p.read_text(encoding="utf-8")).get("vm_commit", {}).get("hosts")
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    if not isinstance(hosts, list) or not all(isinstance(h, str) and h for h in hosts):
+        return frozenset()
+    return frozenset(h.lower() for h in hosts)
+
+
+def commit_claim(host: str, consumer: str, job_id: str, commit_gb: float, *, ttl_s: float, now: Optional[float] = None,
+                 stale_after_s: float = None, root: Optional[Path] = None, table: Optional[HostTable] = None,
+                 samples: Optional[Mapping[str, Optional[Sample]]] = None, path=None) -> tuple:
+    """Claim ``commit_gb`` GiB of ``host``'s RAM for a VM start that is not resident yet. -> (reservation_id | None,
+    why). Under the ledger flock: the host's fresh pushed sample, minus its reserve, minus EVERY live row of this ledger
+    (ordinary leases inside settle_s, other commitments at their unresident balance) must hold this claim; then the
+    row is written in the same lock section, so a competing claim or admit sees it. Fails closed: no fresh sample,
+    an fwa hold, a host not in vm_commit.hosts or an unreadable ledger refuse."""
+    if not (_num(commit_gb) and commit_gb > 0):
+        raise PlacementError(f"commit_gb must be a finite number > 0, not {commit_gb!r}")
+    # server freshness (Prism f35626ac9054): a host-wide claim every consumer honours is admitted on a sample no
+    # older than DEFAULT_STALE_AFTER_S; a caller may tighten the bound, never loosen it
+    stale_after_s = DEFAULT_STALE_AFTER_S if stale_after_s is None else min(float(stale_after_s), DEFAULT_STALE_AFTER_S)
+    base = Path(root) if root is not None else fleet_root(root=root)
+    table = table if table is not None else load_hosts(base / TABLE_REL, root=root)
+    hid = table.resolve(host)
+    if hid is None:
+        return None, f"closed:{host} not in config/fleet-hosts.json"
+    if hid.lower() not in vm_commit_hosts(root=base):
+        return None, f"closed:vm_commit not enabled on {hid} (fleet/placement-policy.json vm_commit.hosts)"
+    p = reservations_path(path, root=root)
+    with _locked(p, root=root):
+        now = _now(now)
+        held = fwa_hold(hid, consumer, now=now, root=base)
+        if held:
+            return None, f"closed:fwa {held}"
+        if samples is None:
+            try:
+                doc = json.loads((base / PRESSURE_REL).read_text(encoding="utf-8"))
+                samples = samples_from_pressure(doc, now=now, stale_after_s=stale_after_s) if isinstance(doc, dict) else {}
+            except (OSError, ValueError, PlacementError):
+                samples = {}
+        sample = sample_for(table, samples, hid)
+        refused = _sample_refusal(sample, now, stale_after_s)
+        if refused:
+            return None, refused
+        spec = table.hosts[hid]
+        try:
+            leases = ledger_leases(p, now=now, table=table, root=root)
+        except LedgerError as exc:
+            return None, f"closed:ledger unreadable ({exc})"
+        if hid.lower() in ci_growth_hosts(root=base):
+            # t_ffdc1bd8: on a CI growth host a claim is judged only against a FRESH CI publication that predates
+            # the sample (same flock as every CI door start and every publication); missing / stale refuses the
+            # claim, never a running job
+            refused = ci_growth_refusal(leases, hid, sample.at if sample is not None else None, now)
+            if refused:
+                return None, refused
+        v = admission.admit(_sample_row(spec, sample), admission.Estimate(ram_gb=float(commit_gb), source=COMMIT_CLASS),
+                            leases, host=hid, limits=_limits(spec), now=now)
+        if not v.ok:
+            return None, v.reason
+        rid = _reserve_unlocked(p, hid, consumer, Footprint(ram_gb=float(commit_gb), threads=0.0), ttl_s=ttl_s,
+                                job_id=job_id, now=now, admissions_path=None, decision=None,
+                                job_class=COMMIT_CLASS, root=root,
+                                extra={"commit_gb": float(commit_gb), "resident": [],
+                                       "commit_until": now + float(ttl_s)})
+        return rid, f"ok (binding {v.binding}, free mem_gb {v.free.get('mem_gb', float('nan')):+.2f})"
+
+
+def commit_observe(reservation_id: str, resident_gb: float, at: float, *, owner: str, now: Optional[float] = None,
+                   path=None, root: Optional[Path] = None) -> dict:
+    """Record a reading of the committed guests' resident RAM (GiB) taken at ``at``. -> {balance_gb, readings}.
+    Refused (PlacementError / OwnerMismatch) for a row that is not live, not a commitment, booked by another consumer,
+    released or past its deadline, or a reading that is not finite, negative or from the future. Readings never
+    release the row or move its deadline; a positive one keeps its accounting until reading + the freshness bound."""
+    if not (_num(resident_gb) and resident_gb >= 0 and _num(at)):
+        raise PlacementError(f"resident_gb >= 0 and a finite at required, not {resident_gb!r} @ {at!r}")
+    p = reservations_path(path, root=root)
+    with _locked(p, root=root):
+        now = _now(now)
+        if float(at) > now + COMMIT_CLOCK_SKEW_S:
+            raise PlacementError(f"reading at {at} is in the future (now {now:.0f})")
+        doc = _read_ledger(p)
+        row = next((r for r in doc["rows"] if r.get("id") == reservation_id), None)
+        if row is None or not _row_live(row, now) or row.get("job_class") != COMMIT_CLASS:
+            raise PlacementError(f"{reservation_id}: no live commitment")
+        if row.get("consumer") != owner:
+            raise OwnerMismatch(f"{reservation_id}: booked by {row.get('consumer')}, not {owner}")
+        if row.get("released_at") is not None:
+            raise PlacementError(f"{reservation_id}: no live commitment (released, materialization tail)")
+        if _commit_until(row) <= now:
+            raise PlacementError(f"{reservation_id}: no live commitment (expired at {_commit_until(row):.0f}: cancel "
+                                 "the start)")
+        # Stamped on THIS clock (Prism 9836c8f8c212): the producer's ``at`` is the guest host's clock, while every
+        # sample allocd admits on is normalized onto this one (samples_from_pressure). The receive time is never
+        # earlier than the measurement, so a reading is never credited against a sample taken before it.
+        readings = sorted([list(x) for x in row.get("resident") or []] + [[float(now), float(resident_gb)]])
+        row["resident"] = [r for r in readings if r[0] >= now - COMMIT_KEEP_S][-COMMIT_READINGS:]
+        row["commit_until"] = _commit_until(row)
+        if resident_gb > 0:
+            row["until"] = max(float(row["until"]), now + admission.SAMPLE_STALE_AFTER_S)
+        _write_ledger(p, {"schema": doc.get("schema", SCHEMA), "rows": doc["rows"]}, root=root)
+        return {"balance_gb": max(0.0, float(row["commit_gb"]) - float(resident_gb)), "readings": row["resident"],
+                "until": row["commit_until"]}
+
+
+def _commit_until(row: Mapping) -> float:
+    """A commitment row's deadline for renew / observe / release (``until`` for a row written before the field)."""
+    return float(row["commit_until"]) if _num(row.get("commit_until")) else float(row["until"])
+
+
+def _commit_open(row: Mapping, now: float) -> bool:
+    """A commitment its producer may still renew, observe or release: not released, before its deadline."""
+    return row.get("released_at") is None and _commit_until(row) > now and _row_live(row, now)
+
+
+def _commit_tail_end(row: Mapping) -> Optional[float]:
+    """The newest positive reading + SAMPLE_STALE_AFTER_S: until then a sample may predate the guests' residency."""
+    seen = [float(a) for a, g in (row.get("resident") or ()) if _num(a) and _num(g) and g > 0]
+    return max(seen) + admission.SAMPLE_STALE_AFTER_S if seen else None
+
+
+def live_commitments(host: str, *, now: Optional[float] = None, table: Optional[HostTable] = None, path=None,
+                     root: Optional[Path] = None) -> List[dict]:
+    """Every live commitment row on ``host`` (any of its names) as the wire shape GET /demand/<host> publishes and
+    admission_demand.commitment_leases() reads: {reservation_id, consumer, job_id, commit_gb, resident, at, until}."""
+    now = _now(now)
+    hid = (table.resolve(host) or host) if table else host
+    out = []
+    for r in _read_ledger(reservations_path(path, root=root))["rows"]:
+        if not _row_live(r, now) or not _commit_fields(r):
+            continue
+        if ((table.resolve(r["host"]) or r["host"]) if table else r["host"]) != hid:
+            continue
+        out.append({"reservation_id": r["id"], "consumer": r["consumer"], "job_id": r.get("job_id"),
+                    "commit_gb": float(r["commit_gb"]), "resident": [list(x) for x in r.get("resident") or []],
+                    "at": r.get("at"), "until": r["until"]})
+    return out
+
+
+# ── CI growth obligations (t_ffdc1bd8, CI 256 GB trial; board 689267 / 689296) ─────────────────────────────────────
+# The CI runner allocator on a growth host holds room locally that no ledger row showed: pending creates, the ramp
+# floor of young runners, busy runners' growth to the measured peak, held lanes, reserved pools (its mem_holds). A
+# delayed VM claim admitted against MemAvailable alone could take that room (board 689267, interleavings 1 and 2).
+# The allocator now publishes them every tick: POST /demand/growth with its start-door pair token (ci@<host>), stored
+# under the ledger flock as ONE row per host, job_class GROWTH_CLASS, consumer = that identity, replaced in place.
+# Every ledger reader charges it through admission.growth_balance (at any age; netting only an itemized unit against
+# that unit's own door row, never a door row of another unit or owner; fresh starts at the allocator's per-runner
+# price). commit_claim on a host in placement-policy ci_growth.hosts refuses when the row is missing, its newest
+# report is older than GROWTH_MAX_AGE_S, or no kept report predates the claim's sample. Running jobs are never touched;
+# a publisher that stops leaves its last obligations charged until GROWTH_TTL_S, then the row lapses like any row.
+# The row is not a CI start: it counts against no consumer ceiling (live_admissions, the door's admitted count) and is
+# never in GET /demand commitments (the CI reader never reads its own hold back).
+# OFF until the paired rollout: no ci_growth block = /demand/growth refuses (409) and commit_claim is unchanged.
+GROWTH_CLASS = "ci-growth"
+GROWTH_TTL_S = 300.0
+GROWTH_MAX_AGE_S = admission.SAMPLE_STALE_AFTER_S        # a claim needs a report read within the sample bound
+GROWTH_KEEP_S = 2 * admission.SAMPLE_STALE_AFTER_S       # a sample up to the bound old still finds a report before it
+GROWTH_KEEP_N = 16
+GROWTH_ITEMS_KEEP = 3        # only the newest reports keep their items (an older one nets nothing: charged in full)
+GROWTH_MAX_ITEMS = 256
+GROWTH_READ_AGE_S = 30.0     # a report whose MemAvailable read is older than this when sent is refused (stale)
+
+
+class GrowthRefused(PlacementError):
+    """A growth publication the ledger refuses (disabled host, superseded, stale, malformed); .reason is the enum."""
+
+    def __init__(self, reason: str, detail: str):
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+
+
+def ci_growth_hosts(*, root: Optional[Path] = None, path=None) -> frozenset:
+    """Host ids (canonical, lowercase) whose CI allocator publishes growth and whose VM claims require it:
+    fleet/placement-policy.json ci_growth.hosts. Absent / unreadable / malformed = none (the rule before)."""
+    p = Path(path) if path is not None else fleet_root(root=root) / "fleet" / "placement-policy.json"
+    try:
+        hosts = json.loads(p.read_text(encoding="utf-8")).get("ci_growth", {}).get("hosts")
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    if not isinstance(hosts, list) or not all(isinstance(h, str) and h for h in hosts):
+        return frozenset()
+    return frozenset(h.lower() for h in hosts)
+
+
+def _growth_error(row: Mapping) -> str:
+    reps = row.get("growth")
+    if not isinstance(reps, list) or not reps:
+        return "growth must be a non-empty list of reports"
+    for r in reps:
+        if not (isinstance(r, list) and len(r) == 8 and all(_num(x) for x in r[:6]) and all(x >= 0 for x in r[3:6])
+                and r[0] <= r[1] and isinstance(r[6], list) and _num(r[7])):
+            return f"growth report malformed: {r!r:.120}"
+        for it in r[6]:
+            if not (isinstance(it, list) and len(it) == 2 and isinstance(it[0], str) and 0 < len(it[0]) <= 256
+                    and _num(it[1]) and it[1] >= 0):
+                return f"growth item malformed: {it!r:.120}"
+    return ""
+
+
+def _growth_fields(row: Mapping) -> dict:
+    """{growth, growth_owner} of a GROWTH_CLASS row for admission.Lease (rows are validated on read)."""
+    if row.get("job_class") != GROWTH_CLASS or not isinstance(row.get("growth"), list):
+        return {}
+    reps = tuple(admission.GrowthReport(a_lo=float(r[0]), a_hi=float(r[1]), total_gb=float(r[3]),
+                                        credited_gb=float(r[4]), per_start_gb=float(r[5]),
+                                        items=tuple((str(u), float(g)) for u, g in r[6]))
+                 for r in row["growth"])
+    return {"growth": reps, "growth_owner": str(row["consumer"])}
+
+
+def _counts_as_admission(row: Mapping) -> bool:
+    """A growth row is a statement about running work, not a start: no consumer ceiling counts it."""
+    return row.get("job_class") != GROWTH_CLASS
+
+
+def ci_growth_publish(host: str, owner: str, report: Mapping, *, recv_at: float, now: Optional[float] = None,
+                      root: Optional[Path] = None, table: Optional[HostTable] = None, path=None) -> dict:
+    """Store one CI growth report for ``host`` from the AUTHENTICATED door identity ``owner`` (``ci@<host>``).
+    ``report`` {sent_now, avail_at, prev_recv_at|null, total_gb, credited_gb, per_start_gb, items: [[unit, gb]..]} on
+    the publisher's clock except prev_recv_at (a recv_at this ledger answered it before). ``recv_at`` = allocd's clock
+    when the request arrived. Under the ledger flock: the host's growth row is created or its reports extended in
+    place (TTL GROWTH_TTL_S from recv_at). -> {reservation_id, recv_at, a_lo, a_hi, reports, total_gb}.
+    GrowthRefused: not_enabled | stale | superseded | invalid."""
+    base = Path(root) if root is not None else fleet_root(root=root)
+    table = table if table is not None else load_hosts(base / TABLE_REL, root=root)
+    hid = table.resolve(host)
+    if hid is None or owner != f"ci@{hid}":
+        raise GrowthRefused("invalid", f"owner {owner!r} is not the CI door identity of {host!r}")
+    if hid.lower() not in ci_growth_hosts(root=base):
+        raise GrowthRefused("not_enabled", f"ci_growth not enabled on {hid} (fleet/placement-policy.json ci_growth.hosts)")
+    try:
+        sent, avail_at = float(report["sent_now"]), float(report["avail_at"])
+        total, credited, per_start = (float(report[k]) for k in ("total_gb", "credited_gb", "per_start_gb"))
+        items = [(str(u), float(g)) for u, g in report.get("items") or []]
+        prev = report.get("prev_recv_at")
+        prev = None if prev is None else float(prev)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise GrowthRefused("invalid", f"report malformed ({type(exc).__name__})") from None
+    if not (all(_num(x) for x in (sent, avail_at, total, credited, per_start, recv_at))
+            and min(total, credited, per_start) >= 0 and len(items) <= GROWTH_MAX_ITEMS
+            and all(0 < len(u) <= 256 and _num(g) and g >= 0 for u, g in items)
+            and len({u for u, _ in items}) == len(items) and sum(g for _, g in items) <= total + 1e-6
+            and (prev is None or _num(prev))):
+        raise GrowthRefused("invalid", "report fields out of range (finite >= 0, items unique and within total)")
+    if not -1.0 <= sent - avail_at <= GROWTH_READ_AGE_S:
+        raise GrowthRefused("stale", f"MemAvailable read {sent - avail_at:.1f}s before send (max {GROWTH_READ_AGE_S:g}s)")
+    a_hi = avail_at + (float(recv_at) - sent)
+    p = reservations_path(path, root=root)
+    with _locked(p, root=root):
+        now = _now(now)
+        doc = _read_ledger(p)
+        live, lines = _prune(doc["rows"], now)
+        row = next((r for r in live if r.get("job_class") == GROWTH_CLASS and r.get("consumer") == owner
+                    and ((table.resolve(r["host"]) or r["host"]) == hid)), None)
+        reps = [list(x) for x in (row or {}).get("growth") or []]
+        # superseded on the PUBLISHER's clock (its avail_at), so a delayed retry or a replay of the same read never
+        # lands as newer; a_hi (shifted by this request's own transit) is never compared across requests
+        if reps and avail_at <= max(float(x[7]) for x in reps):
+            raise GrowthRefused("superseded", f"a report read at {avail_at:.3f} is not newer than the stored one")
+        # a_lo: the recv_at of an earlier publication this ledger stored (the allocator was answered before it read),
+        # else the clock assumption (cold start, or a prev the ledger no longer keeps)
+        a_lo = prev if prev is not None and any(float(x[2]) == prev for x in reps) and prev <= a_hi \
+            else a_hi - admission.GROWTH_SKEW_S
+        reps.append([a_lo, a_hi, float(recv_at), total, credited, per_start, [[u, g] for u, g in items], avail_at])
+        reps.sort(key=lambda x: float(x[1]))
+        newest = reps[-1]
+        reps = [x for x in reps if float(x[1]) >= now - GROWTH_KEEP_S or x is newest][-GROWTH_KEEP_N:]
+        for x in reps[:-GROWTH_ITEMS_KEEP]:
+            x[6] = []
+        fields = {"ram_gb": total, "threads": 0.0, "scratch_gb": 0.0, "gpu_mb": 0.0, "at": a_hi,
+                  "until": float(recv_at) + GROWTH_TTL_S, "growth": reps}
+        if row is None:
+            row = {"id": uuid.uuid4().hex[:12], "host": hid, "consumer": owner,
+                   "job_id": json.dumps(["growth", owner], separators=(",", ":")), "job_class": GROWTH_CLASS}
+            live.append(row)
+        row.update(fields)
+        bad = _ledger_row_error(row)
+        if bad:
+            raise GrowthRefused("invalid", bad)
+        _write_ledger(p, {"schema": doc.get("schema", SCHEMA), "rows": live}, root=root)
+        _append_admissions(admissions_path_for(p, None), lines, root=root)
+        return {"reservation_id": row["id"], "recv_at": float(recv_at), "a_lo": a_lo, "a_hi": a_hi,
+                "reports": len(reps), "total_gb": total}
+
+
+def growth_start_price(leases, hid: str, owner: str) -> float:
+    """The per-runner price in ``owner``'s newest growth report on ``hid`` (0.0 = no growth row): the floor allocd's
+    start door books that owner's next start at (t_ffdc1bd8)."""
+    reps = [r for le in leases if le.host == hid and le.growth and le.growth_owner == owner for r in le.growth]
+    return float(max(reps, key=lambda r: r.a_hi).per_start_gb) if reps else 0.0
+
+
+def ci_growth_refusal(leases, hid: str, sample_at: Optional[float], now: float) -> Optional[str]:
+    """Why a VM claim on CI growth host ``hid`` may not be judged (None = it may): the host's growth lease is
+    missing, its newest report older than GROWTH_MAX_AGE_S, or no kept report predates the sample."""
+    reps = [r for le in leases if le.host == hid and le.growth for r in le.growth]
+    if not reps:
+        return f"closed:ci_growth missing (no live CI growth publication for {hid})"
+    newest = max(r.a_hi for r in reps)
+    if newest < now - GROWTH_MAX_AGE_S:
+        return f"closed:ci_growth stale (newest report read {now - newest:.0f}s ago, max {GROWTH_MAX_AGE_S:g}s)"
+    if sample_at is None or not any(r.a_hi <= float(sample_at) for r in reps):
+        return f"closed:ci_growth no report predates the sample (sample at {sample_at}, oldest report {min(r.a_hi for r in reps):.0f})"
+    return None
 
 
 # ── reservation ledger (A3): promises the sample cannot see yet ─────────────────────────────────
@@ -2727,6 +3123,10 @@ def _ledger_row_error(row) -> str:
         return f"at must be a finite epoch number, not {row['at']!r}"
     if "released" in row and not isinstance(row["released"], bool):
         return f"released must be a bool, not {row['released']!r}"
+    if "release_line" in row and not _valid_release_line(row):
+        return "invalid release journal entry for reservation"
+    if row.get("job_class") == GROWTH_CLASS:
+        return _growth_error(row)       # t_ffdc1bd8: a growth row is charged from its reports, so they must parse
     return ""
 
 
@@ -2766,6 +3166,8 @@ def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> None:
     try:
         stage = _durability()._stage
         with _ledger_directory(ap, root=root) as directory, (directory / ap.name).open("a") as fh:
+            lines = _not_yet_journaled(directory / ap.name, lines)
+            # Even a duplicate may be a flushed but unsynced line. Retry both fsyncs.
             # t_2f30f5b5: the append and its fsyncs are their own stages (admissions.jsonl is ~0.5 GB on the Studio)
             with stage("admissions_write"):
                 fh.write("".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
@@ -2775,6 +3177,44 @@ def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> None:
                 os.fsync(directory.fd)
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"placement: admissions journal {ap} not written ({len(lines)} line(s) lost): {exc}\n")
+
+
+def _valid_release_line(row):
+    line = row["release_line"]
+    return (isinstance(line, dict) and type(line.get("_from")) is int
+            and 0 <= line["_from"] <= sys.maxsize and line.get("decision") == "released"
+            and line.get("reservation") == row["id"] and line.get("line_id") == row["id"] + ":released"
+            and row.get("released_at") is not None and row.get("job_class") == COMMIT_CLASS)
+
+
+def _journal_size(ap: Path, *, root=None) -> int:
+    try:
+        with _ledger_directory(ap, root=root) as directory:
+            return int((directory / ap.name).stat().st_size)
+    except OSError:
+        # Audit availability must never prevent the reservation release itself.
+        return 0
+
+
+def _not_yet_journaled(f, lines: List[dict]) -> List[dict]:
+    """18d0f53d4c8f: a line carrying ``_from`` (a released tail's ``released`` line, kept in its durable row) is
+    re-emitted by every retry and by the tail's prune; it is written only when no line with its ``line_id`` follows
+    byte ``_from`` (the journal size before its first append), so a lost OR a landed-but-unacknowledged append ends as
+    exactly one line. Callers hold the ledger flock, so the check and the append are one step."""
+    once = [x for x in lines if "_from" in x]
+    if not once:
+        return lines
+    start = min(int(x["_from"]) for x in once)
+    with f.open("r", encoding="utf-8") as fh:
+        fh.buffer.seek(start if f.stat().st_size >= start else 0)      # a rotated journal: scan the new one whole
+        missing = {json.dumps({"line_id": x["line_id"]})[1:-1].encode() for x in once}
+        for line in fh.buffer:
+            if line.endswith(b"\n"):
+                missing = {key for key in missing if key not in line}
+            if not missing:
+                break
+    return [{k: v for k, v in x.items() if k != "_from"} for x in lines
+            if "_from" not in x or json.dumps({"line_id": x["line_id"]})[1:-1].encode() in missing]
 
 
 def _ledger_line(*, at: float, host, consumer: str, job_id, fp: Footprint, decision: str, reason: Optional[str],
@@ -2788,15 +3228,19 @@ def _ledger_line(*, at: float, host, consumer: str, job_id, fp: Footprint, decis
 
 def _prune(rows: List[dict], now: float) -> tuple:
     """(live rows, ``expired`` ledger lines for rows whose TTL lapsed unreleased): the reaper, like claim_expires.
-    A released row was already logged by release()."""
+    A released row was already logged by release(); a released commitment tail (t_1e926b86) re-offers its own
+    ``released`` line, written only if its first append never landed (18d0f53d4c8f), never an ``expired`` one."""
     live, gone = [], []
     for r in rows:
         if _row_live(r, now):
             live.append(r)
-        elif not r.get("released"):
+        elif isinstance(r.get("release_line"), dict):
+            gone.append(dict(r["release_line"]))
+        elif not r.get("released") and r.get("released_at") is None:
+            lapsed = _commit_until(r) if r.get("job_class") == COMMIT_CLASS else float(r["until"])
             gone.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
                                      fp=_row_footprint(r), decision="expired", reservation=r["id"],
-                                     reason=f"ttl lapsed at {float(r['until']):.0f} without renew/release"))
+                                     reason=f"ttl lapsed at {lapsed:.0f} without renew/release"))
     return live, gone
 
 
@@ -2829,7 +3273,7 @@ def live_admissions(consumer: str, path=None, *, now: Optional[float] = None,
     doc = _read_ledger(reservations_path(path, root=root))
     out: Dict[str, int] = {}
     for row in doc["rows"]:
-        if _row_live(row, now) and row.get("consumer") == consumer:
+        if _row_live(row, now) and row.get("consumer") == consumer and _counts_as_admission(row):
             key = (table.resolve(row["host"]) or row["host"]) if table else row["host"]
             out[key] = out.get(key, 0) + 1
     return out
@@ -2852,7 +3296,8 @@ def reserve(host: str, consumer: str, fp: Footprint, *, ttl_s: float, job_id: Op
 
 def _reserve_unlocked(p: Path, host: str, consumer: str, fp: Footprint, *, ttl_s: float, job_id, now: float,
                       admissions_path, decision: Optional[Decision], job_class: Optional[str] = None,
-                      reservation_id: Optional[str] = None, root=None, hosts: Optional[dict] = None) -> str:
+                      reservation_id: Optional[str] = None, root=None, hosts: Optional[dict] = None,
+                      extra: Optional[dict] = None) -> str:
     if not _num(ttl_s) or ttl_s <= 0:
         raise PlacementError(f"ttl_s must be a finite number > 0, not {ttl_s!r}")
     if not isinstance(fp, Footprint):
@@ -2864,6 +3309,8 @@ def _reserve_unlocked(p: Path, host: str, consumer: str, fp: Footprint, *, ttl_s
            "threads": fp.threads, "scratch_gb": fp.scratch_gb, "gpu_mb": fp.gpu_mb, "at": now, "until": now + float(ttl_s)}
     if job_class:
         row["job_class"] = job_class
+    if extra:
+        row.update(extra)           # commit_claim's commit_gb / resident (t_1e926b86)
     bad = _ledger_row_error(row)
     if bad:
         # never write a row the reader would reject: that would wedge every later admit/renew/release (Prism 0824b4b2)
@@ -3035,12 +3482,22 @@ def renew(reservation_id: str, *, ttl_s: float, path=None, now: Optional[float] 
         hit = False
         for r in rows:
             if r["id"] == reservation_id:
-                r["until"] = max(float(r["until"]), now + float(ttl_s))
-                hit = True
+                hit = _renew_row(r, now, ttl_s)
         if hit or expired:
             _write_ledger(p, {"schema": SCHEMA, "rows": rows}, root=root)
             _append_admissions(admissions_path_for(p, admissions_path), expired, root=root)
     return hit
+
+
+def _renew_row(r: dict, now: float, ttl_s: float) -> bool:
+    """Extend one live row to now + ttl_s. A commitment only while its producer may (Prism b665991a6b67): a released
+    tail or a lapsed claim's accounting tail is never renewed, and its deadline moves with its accounting end."""
+    if r.get("job_class") == COMMIT_CLASS:
+        if not _commit_open(r, now):
+            return False
+        r["commit_until"] = max(_commit_until(r), now + float(ttl_s))
+    r["until"] = max(float(r["until"]), now + float(ttl_s))
+    return True
 
 
 def renew_many(items: List[tuple], *, path=None, now: Optional[float] = None, admissions_path=None,
@@ -3074,8 +3531,7 @@ def renew_many(items: List[tuple], *, path=None, now: Optional[float] = None, ad
                 continue
             out[i] = False
             for r in rows:
-                if r["id"] == rid:
-                    r["until"] = max(float(r["until"]), now + float(ttl_s))
+                if r["id"] == rid and _renew_row(r, now, ttl_s):
                     out[i] = hit = True
         if hit or expired:
             _write_ledger(p, {"schema": SCHEMA, "rows": rows}, root=root)
@@ -3153,8 +3609,13 @@ def release(reservation_id: str, *, root: Optional[Path] = None, **kwargs) -> bo
 
 def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = None, admissions_path=None,
             lock_timeout_s: Optional[float] = None, owner: Optional[str] = None, actual: Optional[Mapping] = None,
-            usage_path=None, actual_source: Optional[str] = None, root: Optional[Path] = None) -> bool:
+            usage_path=None, actual_source: Optional[str] = None, root: Optional[Path] = None,
+            commit_tail: Optional[dict] = None) -> bool:
     """End a reservation (the job ended); True when it was live. Logged as a ``released`` ledger line.
+    A commitment (t_1e926b86) whose guests were seen resident within SAMPLE_STALE_AFTER_S stays as a released tail
+    until that reading + SAMPLE_STALE_AFTER_S (``commit_tail`` gets {tail_until}); the tail-or-delete choice and its
+    one ``released`` line are made here, under the flock. A repeated release of a tail is True with no second line;
+    a commitment past its deadline is False and keeps its accounting tail.
     ``owner``: refuse (OwnerMismatch) a row booked by another consumer, checked under the lock.
     ``actual`` {cpus, ram_gb, gpu_mib}: the job's MEASURED peak (cgroup / pid tree), appended to the class-usage
     ledger next to the lease's estimate, so the next estimate() for (class, host) moves (Ace 15:5x point 4).
@@ -3178,15 +3639,36 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
                                         f"for consumer {r.get('consumer')}"
                                         + (f" (measured on {actual.get('host')!r})" if pair in ACTUAL_SOURCES else ""))
         live, lines = _prune(doc["rows"], now)
-        rows, done = [], []
+        rows, done, ok = [], [], False
         for r in live:
-            if r.get("id") == reservation_id:
-                lines.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
-                                          fp=_row_footprint(r), decision="released", reservation=r["id"],
-                                          reason=f"held {now - float(r.get('at') or now):.0f}s"))
-                done.append(r)
+            if r.get("id") != reservation_id:
+                rows.append(r)
                 continue
-            rows.append(r)
+            tail = None
+            if r.get("job_class") == COMMIT_CLASS:
+                if r.get("released_at") is not None or not _commit_open(r, now):
+                    rows.append(r)                    # a tail already released, or a lapsed claim's accounting
+                    ok = r.get("released_at") is not None
+                    if isinstance(r.get("release_line"), dict):
+                        lines.append(dict(r["release_line"]))     # journaled once, whichever retry lands it
+                    if ok and commit_tail is not None:
+                        commit_tail["tail_until"] = float(r["until"])
+                    continue
+                tail = _commit_tail_end(r)
+                tail = tail if tail is not None and tail > now else None
+            lines.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
+                                      fp=_row_footprint(r), decision="released", reservation=r["id"],
+                                      reason=f"held {now - float(r.get('at') or now):.0f}s"))
+            done.append(r)
+            ok = True
+            if tail is not None:
+                # the tail's line rides in its durable row until the row ends (18d0f53d4c8f)
+                lines[-1] = r["release_line"] = {**lines[-1], "line_id": f"{r['id']}:released",
+                                                 "_from": _journal_size(admissions_path_for(p, admissions_path), root=root)}
+                r["until"], r["released_at"] = tail, now
+                rows.append(r)
+                if commit_tail is not None:
+                    commit_tail["tail_until"] = tail
         _write_ledger(p, {"schema": SCHEMA, "rows": rows}, root=root)
         _append_admissions(admissions_path_for(p, admissions_path), lines, root=root)
         # the measurement only after the release committed: a failed ledger write must not leave a usage row
@@ -3194,7 +3676,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
         for r in done:
             if actual:
                 record_usage(r, actual, now=now, path=usage_path, root=root)
-    return len(rows) < len(live)
+    return ok
 
 
 def record_usage(row: Mapping, actual: Mapping, *, now: float, path=None, root: Optional[Path] = None) -> Optional[dict]:
@@ -3238,7 +3720,7 @@ def reap(*, path=None, now: Optional[float] = None, admissions_path=None, root: 
         if len(rows) != len(doc["rows"]):
             _write_ledger(p, {"schema": SCHEMA, "rows": rows}, root=root)
             _append_admissions(admissions_path_for(p, admissions_path), expired, root=root)
-    return len(expired)
+    return sum(1 for x in expired if x["decision"] == "expired")       # a tail's re-offered release is not a reap
 
 
 def fmt_load(load: Optional[float], cores: int, threads: int) -> str:
