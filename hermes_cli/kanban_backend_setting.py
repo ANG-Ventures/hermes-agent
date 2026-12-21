@@ -236,6 +236,29 @@ def intake_scope_hold(board: str, entry: Any, section: Any = None) -> Optional[s
     return f"team_shared: team also configured for board(s) {', '.join(others)}" if others else None
 
 
+MORATORIUM_INTAKE_KEY = "moratorium_intake"
+_MORATORIUM_INTAKE_PINS = ("workspace_id", "team_id", "namespace", "board", "creator")
+
+
+def moratorium_intake_creator(board: str, entry: Any, section: Any = None) -> Optional[str]:
+    """t_b4f6da79 (Ace Q6 A, Discord 1584637301349416984): the ONE Linear user id whose verified-human native issues
+    on ``board`` may mint while the mint moratorium refuses ``linear-intake``. Default off (None). On only when
+    ``kanban.linear.boards.<board>.moratorium_intake`` is a separate approval of exactly ``workspace_id``,
+    ``team_id``, ``namespace``, ``board`` and ``creator`` (strings), every pin equal to this entry and slug, the
+    entry's ``intake_creators`` is exactly ``[creator]`` and the team is proven dedicated to this board
+    (:func:`intake_scope_hold` None). Anything else: None, no exception. Read from the board owner's config only."""
+    appr = entry.get(MORATORIUM_INTAKE_KEY) if isinstance(entry, dict) else None
+    if not isinstance(appr, dict) or set(appr) != set(_MORATORIUM_INTAKE_PINS):
+        return None
+    if not all(isinstance(appr[k], str) and appr[k] for k in _MORATORIUM_INTAKE_PINS):
+        return None
+    if appr["board"] != board or any(appr[k] != entry.get(k) for k in ("workspace_id", "team_id", "namespace")):
+        return None
+    if not _LINEAR_USER.fullmatch(appr["creator"]) or intake_creators(entry) != (appr["creator"],):
+        return None
+    return appr["creator"] if intake_scope_hold(board, entry, section) is None else None
+
+
 def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optional[dict]:
     entry = linear_board_entry(section, board)
     try:
@@ -248,12 +271,23 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str) and entry[k] for k in LINEAR_KEYS):
         return None
     creators = intake_creators(entry)
+    pinned = moratorium_intake_creator(board, entry, section) if creators is not None else None
+    if (MORATORIUM_INTAKE_KEY in entry and pinned is None
+            and moratorium_intake_creator(board, entry, {}) is not None):
+        # Valid local pins, but another board shares the team. Sync bound records only.
+        creators = None
+    elif MORATORIUM_INTAKE_KEY in entry and pinned is None:
+        # Never downgrade an invalid human-only policy to ordinary native intake.
+        if strict:
+            raise ValueError("moratorium_intake must pin the dedicated board and its sole creator")
+        return None
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
+            | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
 
 

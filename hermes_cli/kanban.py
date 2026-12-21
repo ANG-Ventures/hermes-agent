@@ -5805,12 +5805,14 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
             send = isinstance(enr, dict) and "send" in enr   # B2: optional, inline (absent) or deferred
             intake_on = isinstance(enr, dict) and kbs.INTAKE_KEY in enr   # t_4cc00b6b: optional
             scope = isinstance(enr, dict) and kbs.INTAKE_SCOPE_KEY in enr
+            mi = isinstance(enr, dict) and kbs.MORATORIUM_INTAKE_KEY in enr   # t_b4f6da79: optional, never required
             if (not isinstance(enr, dict)
                     or (set(enr) - ({"real_text"} if real else set()) - ({"send"} if send else set())
                         - ({kbs.ATTRIBUTION_KEY} if attributed else set())
                         - ({kbs.ENROLLMENT_PROFILE_KEY} if large else set())
                               - ({kbs.INTAKE_KEY} if intake_on else set())
-                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set()) - {kbs.CHECKPOINT_KEY})
+                              - ({kbs.INTAKE_SCOPE_KEY} if scope else set())
+                              - ({kbs.MORATORIUM_INTAKE_KEY} if mi else set()) - {kbs.CHECKPOINT_KEY})
                     != set(keys) or not all(isinstance(enr[k], str) for k in keys)
                     or (send and enr["send"] not in kbs.SEND_MODES)
                     or (intake_on and kbs.intake_creators(enr) is None)
@@ -5961,7 +5963,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
                               kli.Enrollment(capture.enrollment_id, enr["workspace_id"], enr["team_id"]),
                               intake_creators=frozenset(creators) if creators is not None else None,
-                              intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None)
+                              intake_scope_hold=kbs.intake_scope_hold(board, enr) if creators is not None else None,
+                              moratorium_creator=((enr[kbs.MORATORIUM_INTAKE_KEY] or "")
+                                                  if kbs.MORATORIUM_INTAKE_KEY in enr else None))
     held = 0
     try:
         rep = li.poll(conn, inbound, tr)
@@ -6040,9 +6044,14 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
     from hermes_cli import kanban_linear_checkpoint as checkpoint
     if not settings.get(checkpoint.KEY) and checkpoint._present(conn):
         return _err("kanban: checkpoint is already active; unenrol before disabling it", 3)
+    from hermes_cli import kanban_linear_intake as intake
     with kbc.linear_dry_run_copy(conn) as copy:
-        rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
-                                  dry_run=True)
+        token = intake._preview_pair.set((copy, conn, board))
+        try:
+            rc, tr = _linear_sync_run(copy, board, settings, args, post=post, token_source=token_source,
+                                      dry_run=True)
+        finally:
+            intake._preview_pair.reset(token)
     if tr is not None:
         n = tr.counts
         print(f"dry run: would send cards={n['card']} comments={n['comment']} links={n['link']} "
@@ -6088,8 +6097,11 @@ def _cmd_linear_unenrol(args: argparse.Namespace) -> int:
         if bound is None:
             return rc
         board, settings, capture, tr = bound
+        from hermes_cli import kanban_backend_setting as kbs
         inbound = li.InEnrollment(capture.namespace, capture.enrollment_id,
-                                  kli.Enrollment(capture.enrollment_id, settings["workspace_id"], settings["team_id"]))
+                                  kli.Enrollment(capture.enrollment_id, settings["workspace_id"], settings["team_id"]),
+                                  moratorium_creator=settings.get(kbs.MORATORIUM_INTAKE_KEY, "")
+                                  if kbs.MORATORIUM_INTAKE_KEY in settings else None)
 
         def poll() -> None:   # unenrol already holds the sync lock: li.poll would take it again and wait on itself
             rep = li._run(conn, inbound, tr, rebuild=False)

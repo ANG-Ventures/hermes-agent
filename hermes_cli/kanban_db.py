@@ -6844,6 +6844,7 @@ def create_task(
     signature: Optional[str] = None,
     signature_reuse: bool = True,
     _fixed_id: Optional[_FixedTaskId] = None,
+    _native_intake_grant: Optional[object] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -7203,14 +7204,24 @@ def create_task(
     # Mint moratorium (see MINT_MORATORIUM_FLAG): after both reuse paths, so a re-mint that returns an existing
     # card is never refused; before the write txn, so a refusal holds no lock and inserts nothing.
     moratorium_forced: Optional[dict] = None
+    moratorium_scoped: Optional[dict] = None
     try:
         check_mint_moratorium(created_by, creator_task_id)
     except MintMoratoriumError as exc:
-        if not force_reason:
+        if _native_intake_grant is not None and isinstance(_fixed_id, _FixedTaskId):
+            # t_b4f6da79: one native Linear intake mint of a provider-verified human's issue; the intake module
+            # checks its own sealed, single-use grant against exactly this staged, unassigned, parentless mint.
+            from hermes_cli import kanban_linear_intake as _kli
+            scope = _kli._grant_scope(conn, _native_intake_grant, created_by=exc.created_by,
+                                      fixed_id=_fixed_id.task_id, assignee=assignee,
+                                      initial_status=initial_status, parents=tuple(parents or ()))
+            moratorium_scoped = {"created_by": exc.created_by, "scope": scope} if scope else None
+        if moratorium_scoped is None and not force_reason:
             _ledger_mint_cap(conn, "moratorium_refused", created_by=exc.created_by, title=(title or "")[:120],
                              idempotency_key=idempotency_key)
             raise
-        moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
+        if moratorium_scoped is None:
+            moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
     try:
         check_factory_first(title, body, creator_task_id)
     except FactoryFirstError:
@@ -7599,6 +7610,10 @@ def create_task(
                 # Prism 31f2934ed515: a create nested in a caller's write_txn only releases a savepoint here, so the
                 # ledger row of a card is queued for the OUTER commit (dropped on any rollback); never a row for a
                 # card that does not exist. A refusal (no card) stays an immediate append.
+                if moratorium_scoped:
+                    _append_event(conn, task_id, "moratorium_scoped", moratorium_scoped)
+                    _ledger_on_commit(conn, "moratorium_scoped", task_id=task_id, title=(title or "")[:120],
+                                      **moratorium_scoped)
                 if moratorium_forced:
                     _append_event(conn, task_id, "moratorium_forced", moratorium_forced)
                     _ledger_on_commit(conn, "moratorium_forced", task_id=task_id, title=(title or "")[:120],

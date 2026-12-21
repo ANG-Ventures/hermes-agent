@@ -75,6 +75,9 @@ _MEMO: dict = {}   # (post, token, what) -> the Viewer / Team reply: read once p
 # the state its type (a person's issue in a completed/canceled state is never admitted to active triage).
 _ISSUE = ("id title description priority updatedAt team { id } creator { id } state { name type }"
           " attachments(first: 50) { nodes { id url metadata } pageInfo { hasNextPage endCursor } }")
+# t_b4f6da79: Linear User.app / User.active are non-null Booleans (operator provider read 2026-12-21); selected only on a
+# moratorium_intake board, so no other board's request changes.
+_ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED = "creator { id } state {", "creator { id app active } state {"
 _ISSUE_WITH_LINK_SOURCE = _ISSUE.replace("id url metadata", "id url metadata creator { id }")
 _COMMENTS = "nodes { id body user { id } } pageInfo { hasNextPage endCursor }"
 _ATTACHMENTS = "nodes { id url metadata creator { id } } pageInfo { hasNextPage endCursor }"
@@ -285,7 +288,8 @@ class Unbound:
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
-            large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)))
+            large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
+            verify_creator=settings.MORATORIUM_INTAKE_KEY in e)
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -519,7 +523,7 @@ class LinearTransport:
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
-                 attribution: bool = False) -> None:
+                 attribution: bool = False, verify_creator: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -530,6 +534,7 @@ class LinearTransport:
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
+        self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
@@ -602,6 +607,8 @@ class LinearTransport:
 
     def _request(self, op: str, doc: str, variables: dict) -> tuple[dict, str, frozenset]:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
+        if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
+            doc = doc.replace(_ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED)
         for _ in range(3):
             if self.token is None:
                 self.token = self.token_source()
@@ -2115,9 +2122,12 @@ class LinearTransport:
 
     def _remote(self, n: dict) -> Optional[li.RemoteIssue]:
         state = n.get("state") if isinstance(n.get("state"), dict) else {}
-        creator = n.get("creator")
-        creator = creator.get("id") if isinstance(creator, dict) else None
+        user = n.get("creator") if isinstance(n.get("creator"), dict) else {}
+        creator = user.get("id")
         creator = creator if isinstance(creator, str) and creator else None
+        # t_b4f6da79: exactly a JSON boolean, never truthiness; None when not read (no moratorium_intake) or malformed
+        app = user.get("app") if self.verify_creator and isinstance(user.get("app"), bool) else None
+        active = user.get("active") if self.verify_creator and isinstance(user.get("active"), bool) else None
         meta = self._meta(n)
         if meta is None:
             hold = None
@@ -2146,6 +2156,8 @@ class LinearTransport:
                                   updated_at=revision, actor=str(creator or "unknown"),
                                   title=n.get("title"), description="" if desc is None else desc,
                                   comments=comments, native=True, creator=creator, hold=hold,
+                                  creator_app=app, creator_active=active,
+                                  verified_human=intake._provider_human(creator, n.get("id"), app, active),
                                   state_type=state.get("type") if isinstance(state.get("type"), str) else None)
         task = str(meta["task_id"])
         if "native" in meta and meta["native"] != n["id"]:
@@ -2154,6 +2166,8 @@ class LinearTransport:
         hold = (_native_egress(n.get("title"), n.get("description"), real_text=self.real_text, large=self.large)
                 if native else None)
         rid = self._sent("card", key=task)
+        if self.verify_creator and (rid is None or (native and self._native_issue(task) != n["id"])):
+            return None  # a record attachment alone cannot establish a local binding
         if rid is not None and linear_id(rid) != n["id"]:
             return None  # a metadata record copied onto another issue: not this card
         history = (n.get("history") or {}).get("nodes") or []
@@ -2195,6 +2209,7 @@ class LinearTransport:
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
+                              verified_human=intake._provider_human(creator, n.get("id"), app, active) if native else None,
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)
 
