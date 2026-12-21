@@ -424,6 +424,20 @@ def retire(conn, enrollment):
             conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{enrollment.enrollment_id}")
 
 
+def invalidate(conn):
+    """Mark an active witness pending before a provider write that no local SQL statement covers (t_d94d416c:
+    the attribution upgrade). Caller holds the board sync lock; same lock order as every writer."""
+    from hermes_cli import kanban_db as kb
+
+    if not _present(conn):
+        return
+    db, _ = _bound(conn)
+    with kb.write_txn(conn), _lock(_path(db)):
+        obj = read(_path(db))
+        _require(obj is not None and obj["state"] != "retired", "checkpoint enrollment is retired")
+        _mark_pending(_path(db), obj)
+
+
 def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
 
@@ -457,7 +471,9 @@ def visible_rows(bindings, relations, texts, details):
         for comment in details[iid]["comments"]:
             # The provider's exact body bytes. A legacy {id, h} index only located the comment: the bytes are
             # certified by the digest (exact local source or exact bootstrap comparison), never by the index.
-            yield ["comment", tid, comment["id"], comment["remote_id"], comment["body"]]
+            # t_d94d416c: an attributed index entry's author/created_at are part of the row, so the digest binds them.
+            yield ["comment", tid, comment["id"], comment["remote_id"], comment["body"],
+                   *((comment["a"], comment["t"]) if "a" in comment else ())]
         for link in details[iid]["removed_links"]:
             _require(link["kind"] is not None, "untyped link removal is not checkpoint evidence")
             yield ["removed", link["id"], tid, link["kind"]]
@@ -465,12 +481,14 @@ def visible_rows(bindings, relations, texts, details):
         yield ["active", by_issue[r.parent_issue_id], by_issue[r.child_issue_id], r.kind]
 
 
-def _rows(conn, tr, carried=frozenset(), unproven=None):
+def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
     """The projected rows of this exact SQLite snapshot.
 
     ``carried``: the witness's excluded identity set; the mapped excluded cards must be exactly that set.
     ``unproven``: bootstrap only. A record without an exact receipt is collected for the caller's provider
     comparison instead of refused; its confirmed identity and generation are still required.
+    ``attributed``: bootstrap only, the comment keys whose provider index entry carries attribution: their
+    unproven record is projected with the local author and created_at (the comparison then decides).
     """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
     from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
@@ -521,7 +539,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None):
     _require(all(kind != "card" or key in cards or key in allowed for kind, key in sent),
              "a mapped card is missing or excluded")
 
-    for cid, tid, body in source.comments:
+    for cid, tid, body, *stored in source.comments:   # stored: the exact author label and created_at
         key = str(cid)
         rid = sent.get(("comment", key))
         if tid in allowed:
@@ -537,7 +555,19 @@ def _rows(conn, tr, carried=frozenset(), unproven=None):
         except lt.TransportRefused as exc:
             raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
-        yield exact(["comment", tid, cid, lt.linear_id(rid), body], "comment", key)
+        plain = lt.comment_record(tid, cid, lt.linear_id(rid), body)
+        record = plain
+        # An attributed record only where its receipt (or, in a bootstrap, the provider entry) says so; never
+        # inferred from the board's current opt-in, so a missing or changed attribution never certifies.
+        if ((unproven is not None and key in attributed)
+                or evidence.get(("comment", key)) == (confirmed.get(("comment", key)),
+                                                      projection_proof(lt.comment_record(
+                                                          tid, cid, lt.linear_id(rid), body, tuple(stored))))):
+            try:
+                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored))
+            except lt.TransportRefused as exc:
+                raise CheckpointError(f"comment {key}: unsupported attribution") from exc
+        yield exact(record, "comment", key)
     _require(all(kind != "comment" or key in comments for kind, key in sent),
              "a mapped comment is missing or excluded")
 
@@ -673,7 +703,9 @@ def bootstrap(conn, board, settings, enrollment, tr):
             now, path, obj = _ready(conn, board, settings, enrollment)
             _require(now.revision == revision and obj == base, "local board or checkpoint changed during bootstrap")
             unproven = []
-            local = Counter(_json(r) for r in _rows(conn, tr, {tuple(p) for p in pairs}, unproven))
+            attributed = {str(r[2]) for r in visible_rows(bindings, relations, texts, details)
+                          if r[0] == "comment" and len(r) == 7}
+            local = Counter(_json(r) for r in _rows(conn, tr, {tuple(p) for p in pairs}, unproven, attributed))
             missing, extra = local - remote, remote - local
             _require(not missing and not extra,
                      f"provider inventory does not match local source (missing={sum(missing.values())} "

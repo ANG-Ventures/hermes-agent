@@ -138,6 +138,25 @@ def real_text_approved(entry: Any) -> bool:
             and _APPROVED_REF.fullmatch(rt["approved_ref"]) is not None)
 
 
+ATTRIBUTION_KEY = "comment_attribution"
+
+
+def comment_attribution_approved(entry: Any) -> bool:
+    """t_d94d416c: True when ``entry`` carries the owner's separate approval to put each included comment's stored
+    author label and ``created_at`` in its Linear index entry. Exactly ``comment_attribution: {approved_ref: "<17-20
+    digit id>", team_id: <this entry's team_id>, namespace: <this entry's namespace>}``: bound to the enrolled
+    destination it names, independent of ``real_text`` (neither implies the other). Absent, malformed or naming another
+    destination: False (default off). Restored attribution is informational, never authorization."""
+    if not isinstance(entry, dict):
+        return False
+    ca = entry.get(ATTRIBUTION_KEY)
+    return (isinstance(ca, dict) and set(ca) == {"approved_ref", "team_id", "namespace"}
+            and isinstance(ca["approved_ref"], str) and _APPROVED_REF.fullmatch(ca["approved_ref"]) is not None
+            and isinstance(entry.get("team_id"), str) and entry["team_id"] and ca["team_id"] == entry["team_id"]
+            and isinstance(entry.get("namespace"), str) and entry["namespace"]
+            and ca["namespace"] == entry["namespace"])
+
+
 SEND_INLINE, SEND_DEFERRED = "inline", "deferred"
 SEND_MODES = (SEND_INLINE, SEND_DEFERRED)
 
@@ -231,6 +250,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
     creators = intake_creators(entry)
     return ({k: entry[k] for k in LINEAR_KEYS} | ({"real_text": True} if real_text_approved(entry) else {})
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
+            | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
             | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})

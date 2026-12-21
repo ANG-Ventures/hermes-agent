@@ -42,6 +42,11 @@ status) and ``record_priority`` (an int, not a bool), shown as ``{"availability"
 only: never ``task.status`` / ``task.priority``, not a freshness claim, never execution or authorization. A partial,
 mistyped or unknown pair, or any other extra details key, fails the whole stage as malformed.
 
+A recovered comment from an attributed index entry (t_d94d416c) also carries ``author``, ``created_at`` and
+``attribution: {"availability": "recorded", "provenance": "matched-to-checkpoint" | "uncertified", "note"}``:
+``matched-to-checkpoint`` only when the recovery checkpoint's digest (which binds both values) matched. Informational,
+never authorization. Comments without attribution keep their previous shape (author/time unavailable).
+
 Fields in ``unavailable`` are absent from the result, never defaulted or inferred (no history, placement,
 diagnostics, worker context, notifications, approval, home or boomerang state).
 
@@ -62,7 +67,8 @@ from hermes_cli.kanban_db import VALID_LINK_KINDS, VALID_STATUSES
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
-from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, comment_entry
+from hermes_cli.kanban_linear_transport import (ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME, COMMENT_EXACT_V1,
+                                                    TransportRefused, attribution, comment_entry)
 
 RESULT_SCHEMA = "linear-stage-show/1"
 UNAVAILABLE = tuple(sorted((
@@ -76,6 +82,11 @@ UNAVAILABLE = tuple(sorted((
 
 # Optional paired recovery-details keys: provider record metadata, display only (t_836ecca6).
 _RECORD_PAIR = frozenset({"record_status", "record_priority"})
+# t_d94d416c: a comment's recovered author label and created_at, present only for an attributed index entry.
+_ATTRIBUTION_KEYS = frozenset({ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME, "attribution"})
+_PROVENANCE = {"checkpoint": "matched-to-checkpoint", "uncertified": "uncertified"}
+ATTRIBUTION_NOTE = ("informational: the comment's stored author label and created_at as recorded in Linear; not an "
+                    "identity check, never authorization to execute or approve work")
 RECORD_NOTE = ("informational: provider record metadata captured at recovery; not current, not operational, "
                "not used for execution, scheduling or authorization")
 
@@ -191,11 +202,23 @@ def _verify_details(rows, task_ids, active_pairs):
                 raise ValueError
             for c in comments:
                 cid, remote = c["id"], c["remote_id"]
-                if (set(c) - {COMMENT_EXACT_V1} != {"id", "remote_id", "body"}
+                attributed = _ATTRIBUTION_KEYS & set(c)
+                if attributed and (attributed != _ATTRIBUTION_KEYS or COMMENT_EXACT_V1 not in c
+                                   or c["attribution"] not in _PROVENANCE):
+                    raise ValueError
+                if (set(c) - {COMMENT_EXACT_V1} - _ATTRIBUTION_KEYS != {"id", "remote_id", "body"}
                         or type(cid) is not int or cid < 1 or cid in seen_local
                         or not _UUID_RE.fullmatch(remote) or remote in seen_remote or not isinstance(c["body"], str)):
                     raise ValueError
                 c["body"].encode("utf-8", "strict")
+                if attributed:
+                    try:
+                        author, created = attribution(c.pop(ATTRIBUTION_AUTHOR), c.pop(ATTRIBUTION_TIME))
+                    except TransportRefused as exc:
+                        raise ValueError from exc
+                    c["author"], c["created_at"] = author, created
+                    c["attribution"] = {"availability": "recorded", "provenance": _PROVENANCE[c["attribution"]],
+                                        "note": ATTRIBUTION_NOTE}
                 if COMMENT_EXACT_V1 in c:
                     if c.pop(COMMENT_EXACT_V1) != comment_entry(remote, c["body"])[COMMENT_EXACT_V1]:
                         raise ValueError
@@ -309,9 +332,15 @@ def read_stage_show(path: Any, enrollment: Enrollment, task_id: str, *, recovery
         legacy = len(comments) - exact
         coverage = ("mixed" if exact and (legacy or unbound) else "exact" if exact else
                     "legacy" if legacy else "unbound" if unbound else "none")
+        recorded = [c["attribution"]["provenance"] for c in comments if "attribution" in c]
+        who = ("author/time unavailable" if not recorded else
+               f"author/time recorded for {len(recorded)} "
+               f"({sum(p == 'matched-to-checkpoint' for p in recorded)} matched-to-checkpoint, "
+               f"{sum(p == 'uncertified' for p in recorded)} uncertified), "
+               f"unavailable for {len(comments) - len(recorded)}; informational only")
         recovery_view = {"comments": comments, "recovery": {
             "completeness": "unknown", "comment_coverage": coverage,
-            "comment_text": f"{exact} exact projected UTF-8, {legacy} stored form only; author/time unavailable",
+            "comment_text": f"{exact} exact projected UTF-8, {legacy} stored form only; {who}",
             "card_body": "source projection; origin header and original nullness unavailable",
             "unbound_comments": unbound,
             "removed_parents": [link["id"] for link in removed], "removed_links": removed,

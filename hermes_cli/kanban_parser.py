@@ -1087,7 +1087,12 @@ _SPECS = [
                               help="Opt-in recovery checkpoint of an existing enrollment, or recertify a version 1 witness: "
                                    "one provider read, exact comparison with the local source, then the witness is "
                                    "published or stays pending. Never polls or flushes: run an ordinary linear-sync "
-                                   "first so no local change is pending")],
+                                   "first so no local change is pending"),
+                         _arg("--attribution-upgrade", action="store_true",
+                              help="Board with comment_attribution approved: add each confirmed included comment's "
+                                   "stored author label and created_at to its existing exact Linear index entry. "
+                                   "Explicit and idempotent: no comment is created, no issue text is written, no "
+                                   "entry is overwritten; each write is confirmed by a scoped read-back")],
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",

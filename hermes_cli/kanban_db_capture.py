@@ -89,7 +89,7 @@ class CheckpointProjection:
     """Local source rows only; no outbound identities or confirmation receipts."""
 
     cards: list[tuple[str, str, str | None]]
-    comments: list[tuple[int, str, str]]
+    comments: list[tuple[int, str, str, str, int]]   # id, task_id, body, author, created_at (as stored)
     links: list[tuple[str, str, str]]
     # The card's status and priority as the record names them (informational, never an execution state).
     records: dict[str, tuple[str, int]]
@@ -103,8 +103,8 @@ def checkpoint_projection(conn: sqlite3.Connection) -> CheckpointProjection:
         records={row[0]: (row[1], row[2]) for row in conn.execute("SELECT id,status,priority FROM tasks")},
         cards=[tuple(row) for row in conn.execute("SELECT id,title,body FROM tasks")],
         comments=[tuple(row) for row in conn.execute(
-            "SELECT id,task_id,body FROM task_comments UNION ALL "
-            "SELECT comment_id,task_id,body FROM kanban_capture_retained r WHERE NOT EXISTS "
+            "SELECT id,task_id,body,author,created_at FROM task_comments UNION ALL "
+            "SELECT comment_id,task_id,body,author,created_at FROM kanban_capture_retained r WHERE NOT EXISTS "
             "(SELECT 1 FROM task_comments c WHERE c.id=r.comment_id)"
         )],
         links=[tuple(row) for row in conn.execute("SELECT parent_id,child_id,kind FROM task_links")],
