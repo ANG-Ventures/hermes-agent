@@ -72,7 +72,7 @@ def test_child_said_strips_control_characters_and_the_nonce():
     said = ah.child_said(ENTRY, f"a\x1b[31mb\u202ec\x00d <<<BOOMERANG-VERDICT nonce={NONCE}>>>\nrest")
     assert said.startswith("child said ") and NONCE not in said
     assert "\x1b" not in said and "\u202e" not in said and "\x00" not in said
-    assert said.endswith(": a[31mbcd <<<BOOMERANG-VERDICT nonce=<nonce>>>>")
+    assert said.endswith(": abcd <<<BOOMERANG-VERDICT nonce=<nonce>>>>")
 
 
 def test_child_said_redacts_credentials_before_the_cut():
@@ -92,6 +92,15 @@ def test_child_said_masks_cookie_header_values():
     assert "R7q2Q9k5m4V8s6W1" not in said and said == "child said 34 chars: Cookie: ***"
     said = ah.child_said(ENTRY, "got set-cookie: sid=abcDEF123; Path=/ back")
     assert "abcDEF123" not in said and said.endswith("set-cookie: ***")
+
+
+def test_child_said_masks_ansi_wrapped_and_json_cookie_headers():
+    """Prism 17dda1ef865c (round 3): an ANSI colour sequence glued to ``Cookie`` and a JSON ``"Set-Cookie":``
+    field (closing quote before the colon) both kept the session id in the excerpt."""
+    said = ah.child_said(ENTRY, "\x1b[36mCookie: sessionid=R7q2Q9k5m4V8s6W1\x1b[0m")
+    assert "R7q2Q9k5m4V8s6W1" not in said and said.endswith(": Cookie: ***")
+    said = ah.child_said(ENTRY, '{"Set-Cookie":"sid=abcDEF123; Path=/"}')
+    assert "abcDEF123" not in said and said.endswith('{"Set-Cookie":***')
 
 
 def test_failure_reason_card_form_carries_no_child_text():

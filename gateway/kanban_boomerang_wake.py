@@ -1431,8 +1431,11 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
     return verdict
 
 
-# Prism 17dda1ef865c: redact_sensitive_text keeps an opaque session id in a plain ``Cookie:`` header.
-_COOKIE_HEADER_RE = re.compile(r"\b((?:set-)?cookie\s*:\s*)\S.*", re.IGNORECASE)
+# Prism 17dda1ef865c: redact_sensitive_text keeps an opaque session id in a plain ``Cookie:`` header. No word
+# boundary and an optional closing quote, so ``"Set-Cookie":"sid=..."`` (JSON) is masked too.
+_COOKIE_HEADER_RE = re.compile(r"""((?:set-)?cookie["']?\s*:\s*)\S.*""", re.IGNORECASE)
+# Whole ANSI CSI/OSC sequences, removed before control characters so no ``[36m`` remnant is glued to a header name.
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_])")
 
 
 def child_said(entry: dict, final_message: Any) -> str:
@@ -1443,7 +1446,7 @@ def child_said(entry: dict, final_message: Any) -> str:
 
     text = final_message if isinstance(final_message, str) else ""
     lines = text.strip().splitlines()
-    first = "".join(ch for ch in (lines[0] if lines else "") if not unicodedata.category(ch).startswith("C"))
+    first = "".join(ch for ch in _ANSI_RE.sub("", lines[0] if lines else "") if not unicodedata.category(ch).startswith("C"))
     nonce = str(entry.get("verdict_nonce") or "")
     if nonce:
         first = first.replace(nonce, "<nonce>")
