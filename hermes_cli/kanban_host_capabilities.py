@@ -155,6 +155,10 @@ class CapabilityMap:
     # ``capabilities.<old>.alias_of: <new>`` (t_f935cb6f): a renamed capability's old word, read as
     # the new one in every declaration and index row. A host row naming either serves both.
     aliases: Mapping[str, str] = field(default_factory=dict)
+    # Capabilities with a non-empty ``act`` list in the map (browser-public: act:browser, screen:
+    # act:computer-use): a tool call on a host without one ends the worker's run with ``<CAP>_ABSENT``
+    # (t_e5861888). A prose hit for one survives a ``requires:`` line as a pool narrowing, never a hold.
+    tool_gated: frozenset = frozenset()
 
     @property
     def valid(self) -> bool:
@@ -461,6 +465,8 @@ def map_from_bytes(map_bytes: Optional[bytes], index_bytes: Optional[bytes], *,
                                                                    if error is None else ())
                                    for a in row.get("ssh_root", ())},
                          aliases=parse_aliases(doc["capabilities"]) if error is None else {},
+                         tool_gated=frozenset(c for c, row in (doc["capabilities"].items() if error is None else ())
+                                              if isinstance(row, dict) and row.get("act")),
                          index_unverified=unverified if index_error is None else None)
 
 
@@ -546,6 +552,28 @@ def _named_skill_re(name: str):
                       rf"|(?<![\w-]){n}`?[ \t]+skill\b", re.IGNORECASE)
 
 
+# The plural list form a card uses to name several skills (t_e5861888): "READ FIRST: skills fleet-cameras
+# (...), house-floor-plan (...), blender-headless-render." The list runs to a sentence end, a ``;`` or the
+# line end; a parenthesised note inside it is not a name.
+_SKILL_LIST_RE = re.compile(r"\bskills[ \t:]+((?:[^\n;.]|\.(?=\S))*)", re.IGNORECASE)
+_PAREN_RE = re.compile(r"\([^()\n]*\)")
+_LIST_NAME_RE = re.compile(r"[\w][\w.-]*")
+
+
+def listed_skill_names(body: Optional[str]) -> frozenset:
+    """Every lower-cased word in a ``skills a, b and c`` list of the body."""
+    out = set()
+    for m in _SKILL_LIST_RE.finditer(body or ""):
+        seg = m.group(1)
+        while True:   # nested notes: strip the innermost first
+            stripped = _PAREN_RE.sub(" ", seg)
+            if stripped == seg:
+                break
+            seg = stripped
+        out.update(w.strip(".`'\"").lower() for w in _LIST_NAME_RE.findall(seg.replace("`", " ")))
+    return frozenset(out)
+
+
 def ssh_root_hits(body: Optional[str], cmap: CapabilityMap) -> List[Tuple[str, str]]:
     """``[(alias, capability)]`` for every ``ssh <alias> ... sudo`` body line whose alias the
     map's ``ssh_root`` lists, with the access-bound deriver's own parse (t_79c2259b)."""
@@ -608,10 +636,11 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap
         # prefilter must not drop "use the Browser-Access skill" (Prism eac2f2e68fe7).
         text = body or ""
         folded = text.lower()
+        listed = listed_skill_names(text)
         for name, caps in cmap.index.items():
             if name in attached_keys or not caps or name not in folded:
                 continue
-            if _named_skill_re(name).search(text):
+            if name in listed or _named_skill_re(name).search(text):
                 for c in caps:
                     reqs.append(Requirement(cap_of(c), SOFT, NAMED_SKILL, name))
     for alias, cap in ssh_root_hits(body, cmap):
@@ -691,11 +720,27 @@ def evaluate(body: Optional[str], skills: Iterable[str], ctx: Optional[Capabilit
     if ctx is None:
         return Verdict()
     reqs, none = derive(body, skills, ctx.cmap)
+    narrow: List[Requirement] = []
     if none or any(r.matched_by == DECLARED for r in reqs):
         # F12: ``none`` overrides soft only. Any explicit ``requires:`` line
         # does too (t_6d9e7d90): the author named what the card needs, so a
         # sniffed prose word ("docker compose", "SSH keys") no longer adds one.
-        reqs = [r for r in reqs if r.strength == HARD]
+        # Except a tool-gated capability a pool host serves (t_e5861888): 4 of 5 R10 cards said
+        # ``requires: none`` and then called browser_*/computer_use on an MS-A2 host that lacks it,
+        # which ends the run. That prose hit only narrows the take to the pool hosts that serve it;
+        # it never holds the card (dropped below when no pool host serves the whole need).
+        if pin_host is None:
+            narrow = [r for r in reqs if r.strength == SOFT and r.cap in ctx.cmap.tool_gated
+                      and any(r.cap in _host_caps(ctx, h) for h in ctx.pool_hosts)]
+        reqs = [r for r in reqs if r.strength == HARD] + narrow
+    verdict = _evaluate(reqs, ctx, pin_host=pin_host, any_pin=any_pin)
+    if narrow and not verdict.only:
+        verdict = _evaluate([r for r in reqs if r not in narrow], ctx, pin_host=pin_host, any_pin=any_pin)
+    return verdict
+
+
+def _evaluate(reqs: List[Requirement], ctx: CapabilityTick, *, pin_host: Optional[str],
+              any_pin: bool) -> Verdict:
     # An identity-only capability is never "satisfied by every pool host" for
     # an unpinned card: the Studio must not take it as portable overflow even
     # when the whole pool advertises it (spec v0.3 §3.4).
