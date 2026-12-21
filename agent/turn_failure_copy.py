@@ -56,8 +56,10 @@ FAILED_TURN_DISPLAY_KIND = "failed_turn"
 # Applied by ``failed_turn_wire_marker`` from ``neutralize_failed_turn_notice_rows``
 # (agent/message_sanitization.py) on REQUEST copies only: the main send path
 # (``turn_context.build_api_messages``, every transport, resumed and delegated histories), the
-# iteration-summary builder and the compaction serializer. ``canonicalize_replay_history`` does NOT
-# apply it: resume surfaces install its output as live history, which compaction persists. Kill switch:
+# iteration-summary builder, the compaction serializer and the Codex app-server history seed
+# (``agent/codex_runtime.py``). ``canonicalize_replay_history`` does NOT apply it: resume surfaces
+# install its output as live history, which compaction persists. Kill switch (also covers the
+# parroted-reply failure in ``agent/turn_final_response.py``):
 # ``agent.withhold_failed_turn_notices: false`` replays the notice text as before.
 FAILED_TURN_WIRE_MARKER = "[Hermes: this turn failed before the model replied; nothing was answered.]"
 PARTIAL_FAILED_TURN_WIRE_MARKER = (
@@ -82,7 +84,8 @@ def failed_turn_wire_marker(row: Any) -> Optional[str]:
     (the oversized-message explanation) is real information and is replayed unchanged."""
     if not isinstance(row, dict) or row.get("tool_calls"):
         return None
-    if row.get("display_kind") not in (None, "", FAILED_TURN_DISPLAY_KIND):
+    # ``hidden``: a muted notification turn's flush re-types every new row, its notice included.
+    if row.get("display_kind") not in (None, "", FAILED_TURN_DISPLAY_KIND, "hidden"):
         return None
     content = row.get("content")
     if untyped_failed_turn_display_kind(row.get("role"), content) is None:
@@ -96,23 +99,16 @@ def is_failed_turn_notice_reply(text: Any) -> bool:
     return isinstance(text, str) and (text.strip() in _WIRE_MARKERS or text.strip() in _WIRE_MARKERS.values())
 
 
-def _agent_knob_enabled(key: str) -> bool:
-    """``agent.<key>`` kill switch: only a literal ``false`` turns it off (a missing key, a typo or
-    an unreadable config keeps the default on)."""
+def withhold_failed_turn_notices_enabled() -> bool:
+    """``agent.withhold_failed_turn_notices``, the one kill switch for both behaviours (the request
+    marker and the parroted-reply failure). Only a literal ``false`` turns it off (a missing key, a
+    typo or an unreadable config keeps the default on)."""
     try:
         from hermes_cli.config import load_config_readonly
 
-        return (load_config_readonly().get("agent") or {}).get(key) is not False
+        return (load_config_readonly().get("agent") or {}).get("withhold_failed_turn_notices") is not False
     except Exception:
         return True
-
-
-def withhold_failed_turn_notices_enabled() -> bool:
-    return _agent_knob_enabled("withhold_failed_turn_notices")
-
-
-def refuse_parroted_failed_turn_notice_enabled() -> bool:
-    return _agent_knob_enabled("refuse_parroted_failed_turn_notice")
 
 
 def failed_turn_notice(turn_messages: Any) -> str:
@@ -159,7 +155,7 @@ _EXIT_REASON_FAILURES: Tuple[Tuple[str, str, bool, bool], ...] = (
     ("local_processing_error", "loop_error", False, False),
     ("repeated_outer_errors", "loop_error", True, True),
     ("error_near_max_iterations", "loop_error", True, True),
-    # The model answered a healthy turn twice with a failed-turn notice (t_f9acc071).
+    # The model answered a healthy turn with a failed-turn notice (t_f9acc071); no retry.
     ("parroted_failed_turn_notice", "invalid_response", True, True),
     ("context_compression_timeout", "context_overflow", False, True),
     ("context_compression_exhausted", "context_overflow", False, True),

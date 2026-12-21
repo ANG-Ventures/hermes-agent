@@ -183,3 +183,42 @@ def test_kill_switch_restores_todays_bytes(tmp_path, monkeypatch):
     assert [m.get("content") for m in replay] == [m.get("content") for m in history]
     wire = json.dumps(_main_path(history))
     assert FAILED_TURN_NOTICE in wire and PARTIAL_FAILED_TURN_NOTICE in wire
+
+
+def test_codex_app_server_history_seed_withholds_the_notice_rows(monkeypatch):
+    """Prism 3412f29df821: the app-server runtime renders history into a thread seed without
+    build_api_messages (agent/codex_runtime.py); the seed copy carries the marker, live history the notice."""
+    import agent.codex_runtime as rt
+    import agent.transports.codex_app_server_session as session_mod
+    from agent import persistent_reasoning as pr
+    from tests.agent.transports.test_codex_app_server_persistent import _agent
+
+    built: dict = {}
+
+    class Rec:
+        def __init__(self, **kw):
+            built.update(kw)
+
+    monkeypatch.setattr(session_mod, "CodexAppServerSession", Rec)
+    monkeypatch.setattr(rt, "_codex_developer_instructions", lambda agent: "PROMPT")
+    monkeypatch.setattr(rt, "_stored_codex_thread_id", lambda agent: None)
+    monkeypatch.setattr("hermes_cli.codex_runtime_switch.get_configured_codex_binary", lambda cfg: "codex")
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+    agent = _agent(reasoning_config=pr.persistent_config(), session_id="s1", session_cwd="/tmp", _codex_session=None)
+    history = _history()
+    snapshot = json.loads(json.dumps(history))
+    rt._ensure_codex_session(agent, history)
+    seed = built["history_seed"] or ""
+    assert "deploy the thing" in seed  # the seed was rendered
+    _assert_withheld(seed)
+    assert tfc.FAILED_TURN_WIRE_MARKER in seed
+    assert history == snapshot  # live history untouched
+
+
+def test_a_muted_turn_notice_row_is_withheld_too():
+    """Prism eca9e7866b33: a muted notification turn's flush re-types its new rows ``hidden``
+    (agent/session_persistence.py), the failed-turn notice included."""
+    history = _history()
+    history[1] = dict(history[1], display_kind="hidden",
+                      display_metadata={"notification_category": "diagnostic"})
+    _assert_withheld(json.dumps(_main_path(history)))

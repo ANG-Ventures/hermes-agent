@@ -98,61 +98,42 @@ def _untyped_notice_rows(db, sid):
             and m.get("display_kind") != FAILED_TURN_DISPLAY_KIND]
 
 
-def test_parroted_notice_is_retried_once_and_the_real_answer_is_delivered(env, caplog):
+@pytest.mark.parametrize("reply", [FAILED_TURN_NOTICE, FAILED_TURN_NOTICE + "\n", PARTIAL_FAILED_TURN_NOTICE])
+def test_first_parroted_reply_closes_the_turn_as_a_typed_failure(env, caplog, reply):
+    """No retry (operator ruling 2026-12-21 04:40): the first parroted reply fails the turn typed."""
     make_agent, db, sid, _ = env
-    _Handler.queue[:] = [FAILED_TURN_NOTICE, "Card t_x is blocked on review; nothing to do."]
+    _Handler.queue[:] = [reply, "a second call must not happen"]
     with caplog.at_level(logging.WARNING):
         result = make_agent().run_conversation(
             "[boomerang-wake] card t_x is blocked", conversation_history=list(_HISTORY), task_id="t1",
             persist_user_display_kind="boomerang_wake")
-    assert result["final_response"] == "Card t_x is blocked on review; nothing to do."
-    assert not result.get("failed")
+    assert len(_Handler.captured) == 1
+    assert result.get("failed") is True and result.get("completed") is False
+    assert result.get("failure_reason") == "invalid_response"
+    assert reply.strip() not in (result.get("final_response") or "")  # nothing to send to the platform
     assert _untyped_notice_rows(db, sid) == []
-    assert len(_Handler.captured) == 2
-    retry_wire = json.dumps(_Handler.captured[1]["messages"])
-    assert FAILED_TURN_NOTICE not in retry_wire  # neither the history row nor the parroted reply
+    last = _assistant_rows(db, sid)[-1]
+    assert last["display_kind"] == FAILED_TURN_DISPLAY_KIND
+    assert last["content"] in (FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE)
     warnings = [r.getMessage() for r in caplog.records if "failed-turn notice" in r.getMessage()]
     assert len(warnings) == 1
     assert "session=sess-parrot" in warnings[0] and "model=kimi-k3.1-pro" in warnings[0]
     assert "trigger_display_kind=boomerang_wake" in warnings[0]
-    # The withheld-reply scaffolding never reaches the stored transcript.
-    assert all("[Hermes:" not in (m.get("content") or "") for m in db.get_messages(sid))
 
 
-def test_parroted_twice_closes_the_turn_as_a_real_failed_turn(env):
+def test_parroted_wire_marker_also_fails_the_turn(env):
+    from agent.turn_failure_copy import FAILED_TURN_WIRE_MARKER
+
     make_agent, db, sid, _ = env
-    _Handler.queue[:] = [FAILED_TURN_NOTICE + "\n", FAILED_TURN_NOTICE]
-    result = make_agent().run_conversation(
-        "[kanban] triage notice", conversation_history=list(_HISTORY), task_id="t1")
-    assert result.get("failed") is True and result.get("completed") is False
-    assert result.get("failure_reason") == "invalid_response"
-    assert FAILED_TURN_NOTICE not in (result.get("final_response") or "")
-    assert len(_Handler.captured) == 2
-    assert _untyped_notice_rows(db, sid) == []
-    last = _assistant_rows(db, sid)[-1]
-    assert last["display_kind"] == FAILED_TURN_DISPLAY_KIND and last["content"] == FAILED_TURN_NOTICE
-
-
-@pytest.mark.parametrize("second", [
-    "[Hermes: reply withheld; it only repeated a harness notice.]",
-    "[Hermes: that reply was not delivered.]",
-])
-def test_copying_the_withheld_reply_pair_on_the_retry_still_fails_the_turn(env, second):
-    """Prism 84030385eae0: the retry's own scaffolding is the next thing a parroting model copies."""
-    make_agent, db, sid, _ = env
-    _Handler.queue[:] = [FAILED_TURN_NOTICE, second]
-    result = make_agent().run_conversation(
-        "[kanban] triage notice", conversation_history=list(_HISTORY), task_id="t1")
+    _Handler.queue[:] = [FAILED_TURN_WIRE_MARKER]
+    result = make_agent().run_conversation("[kanban] triage notice", conversation_history=list(_HISTORY), task_id="t1")
     assert result.get("failed") is True and result.get("failure_reason") == "invalid_response"
-    assert second not in (result.get("final_response") or "")
-    assert len(_Handler.captured) == 2
-    assert all(second not in (m.get("content") or "") for m in db.get_messages(sid))
-    assert _assistant_rows(db, sid)[-1]["display_kind"] == FAILED_TURN_DISPLAY_KIND
+    assert all(FAILED_TURN_WIRE_MARKER not in (m.get("content") or "") for m in db.get_messages(sid))
 
 
 def test_kill_switch_delivers_the_text_as_before(env):
     make_agent, db, sid, home = env
-    Path(home, ".hermes", "config.yaml").write_text("agent:\n  refuse_parroted_failed_turn_notice: false\n")
+    Path(home, ".hermes", "config.yaml").write_text("agent:\n  withhold_failed_turn_notices: false\n")
     _Handler.queue[:] = [FAILED_TURN_NOTICE]
     result = make_agent().run_conversation("hello", conversation_history=list(_HISTORY), task_id="t1")
     assert result["final_response"] == FAILED_TURN_NOTICE

@@ -612,8 +612,10 @@ def _ensure_codex_session(agent, messages: List[Dict[str, Any]] | None = None) -
     seed_now = getattr(agent, "_current_turn_timestamp", None)
     if not isinstance(seed_now, (int, float)) or isinstance(seed_now, bool):
         seed_now = time.time()
-    seed_rows = strip_stale_dangerous_confirmations(
-        age_resumed_confirmations(agent, list(messages or []), now=seed_now), now=seed_now)
+    # Failed-turn notice rows ride as their wire marker, as on every other request path (t_f9acc071).
+    from agent.message_sanitization import neutralize_failed_turn_notice_rows
+    seed_rows = neutralize_failed_turn_notice_rows(strip_stale_dangerous_confirmations(
+        age_resumed_confirmations(agent, list(messages or []), now=seed_now), now=seed_now))
     history_seed = render_history_seed(seed_rows) or None
     # A named custom provider (``providers.<name>``) maps onto codex's own ``[model_providers.<name>]``
     # table: send the stable id plus the active model and let codex resolve base_url/env_key itself, so

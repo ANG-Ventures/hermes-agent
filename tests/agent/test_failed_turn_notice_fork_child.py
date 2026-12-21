@@ -93,20 +93,11 @@ def test_fork_child_inherits_failed_rows_but_sends_none_of_them():
     assert result["final_response"] == "VERDICT: blocked on review"
 
 
-def test_fork_child_that_parrots_twice_is_a_typed_failure_for_the_parent():
+def test_fork_child_that_parrots_once_is_a_typed_failure_for_the_parent():
     _, child = _fork_child()
-    result, captured, _ = _run_child(child, [FAILED_TURN_NOTICE, FAILED_TURN_NOTICE + "\n"])
-    assert len(captured) == 2  # retried once
+    result, captured, _ = _run_child(child, [FAILED_TURN_NOTICE, "a second call must not happen"])
+    assert len(captured) == 1  # no retry
     assert result.get("failed") is True and result.get("failure_reason") == "invalid_response"
     assert FAILED_TURN_NOTICE not in (result.get("final_response") or "")
     # delegate_tool's classifier (used by _run_single_child / child_run) reports a failure, not a reply.
     assert _classify_child_outcome(result) == ("failed", "error")
-
-
-def test_fork_child_that_parrots_once_then_answers_delivers_the_answer():
-    _, child = _fork_child()
-    result, captured, _ = _run_child(child, [FAILED_TURN_NOTICE, "VERDICT: blocked on review"])
-    assert len(captured) == 2
-    assert result["final_response"] == "VERDICT: blocked on review" and not result.get("failed")
-    assert _classify_child_outcome(result)[0] == "completed"
-    assert FAILED_TURN_NOTICE not in json.dumps(captured[1].get("messages"), default=str)
