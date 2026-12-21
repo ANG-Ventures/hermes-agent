@@ -329,8 +329,8 @@ def fork_eligible(
     from types import SimpleNamespace
 
     from agent.fork_ext.relay_headers import (
-        OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay, _on_lane_relay,
-        credit_pin_url, fork_lane_seat_ok, fork_seat_lane,
+        DIRECT_API_WARM_BOUND_S, OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay,
+        _on_lane_relay, credit_pin_url, direct_api_lane, direct_lane_cache_class, fork_lane_seat_ok, fork_seat_lane,
     )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
@@ -341,16 +341,24 @@ def fork_eligible(
     # a pinned face (claude-alx-N, claude-alxf-N) dials its pooled relay with a standing seat pin, so its
     # fork runs on the parent's own seat and model. Parent and child must dial the SAME relay origin;
     # a missing or unparsable base_url on either side fails closed, pooled names included.
-    rt_view = SimpleNamespace(provider=rt.get("provider"), base_url=rt.get("base_url"), api_mode=rt.get("api_mode"))
-    origin = _active_origin(parent)
-    if (rt.get("provider") or "").strip().lower() != provider or not origin or origin != _active_origin(rt_view):
-        return False, "same_lane"
+    rt_view = SimpleNamespace(provider=rt.get("provider"), base_url=rt.get("base_url"), api_mode=rt.get("api_mode"),
+                              requested_provider=rt.get("requested_provider"), acp_command=rt.get("acp_command"))
+    # t_c503c92a: a direct API key lane has no seat: same lane, endpoint, credential and model is the lane test.
+    direct = direct_api_lane(parent)
+    if direct:
+        if not _same_direct_lane(parent, rt, rt_view, direct):
+            return False, "same_lane"
+    else:
+        origin = _active_origin(parent)
+        if (rt.get("provider") or "").strip().lower() != provider or not origin or origin != _active_origin(rt_view):
+            return False, "same_lane"
     # t_99d7ac4a: an OpenAI-seat lane binds the child to the parent's account by the parent's session id
     # (apply_fork_overlay), not by a relay seat pin: same provider + same origin is the whole lane test.
     openai_seat = provider in OPENAI_SEAT_PROVIDERS
     # t_ffb9bf3e: claude-apx-N and claude-elr fork by their lane's own seat rule (fork_seat_lane).
     # t_39f96e9c: the dlr relay and the bpr tui face fork through the bridge's per-child key (claude-bpx#609).
-    if not (openai_seat or fork_seat_lane(provider) or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))
+    if not (direct or openai_seat or fork_seat_lane(provider)
+            or (_on_affinity_relay(parent) and _on_affinity_relay(rt_view))
             or (_on_lane_relay(parent) and _on_lane_relay(rt_view))):
         return False, "same_lane"
     # An assertion, not a choice: build_fork_runtime forced the parent's model.
@@ -359,20 +367,27 @@ def fork_eligible(
     if not _cut_route_servable(parent, provider, now):
         return False, "cut_route_unservable"
     seat = getattr(parent, "last_served_by", None)
-    if not openai_seat and (not fork_lane_seat_ok(provider, seat) or (
+    if not (openai_seat or direct) and (not fork_lane_seat_ok(provider, seat) or (
             fork_seat_lane(provider) == "elr" and not credit_pin_url(getattr(parent, "base_url", None), seat))):
-        return False, "seat_known"   # an OpenAI-seat lane reports no seat; its account rides the session id
+        return False, "seat_known"   # an OpenAI-seat or direct lane reports no seat; its account is the session id / key
     served_at = getattr(parent, "last_served_at", None)
-    if openai_seat:   # warm only if the parent's last served call was on THIS provider (F91 low)
+    if openai_seat or direct:   # warm only if the parent's last served call was on THIS provider (F91 low)
         on = getattr(parent, "last_served_on", None)
         served_at = on[1] if isinstance(on, tuple) and len(on) == 2 and on[0] == provider else None
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
-    ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
     now = time.time() if now is None else now
-    if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s, getattr(parent, "model", None)):
-        return False, "warm"
+    if direct:
+        # Owner rule: a lane with a prompt cache is never forked cold. Its cache seen or not yet known: the parent's
+        # last call on it must be inside the measured bound. Measured no cache: nothing to miss, no bound.
+        if direct_lane_cache_class(parent, provider) != "none" and (
+                not isinstance(served_at, (int, float)) or now - served_at >= DIRECT_API_WARM_BOUND_S):
+            return False, "warm"
+    else:
+        ttl_s = OPENAI_SEAT_AFFINITY_TTL_S if openai_seat else parent_cache_ttl_seconds(parent)
+        if not isinstance(served_at, (int, float)) or now - served_at >= fork_warm_bound_for(provider, ttl_s, getattr(parent, "model", None)):
+            return False, "warm"
     prefix = fork_prefix_messages(_parent_history(parent))
     if not prefix or _has_orphan_tool_calls(prefix):
         return False, "turn_complete"
@@ -381,6 +396,25 @@ def fork_eligible(
     # No prefix-size ceiling (Ace 2026-10-21, supersedes D-9): a fork child over the
     # compaction threshold compacts through the same turn-loop path the parent uses.
     return True, ""
+
+
+def _same_direct_lane(parent: Any, rt: Dict[str, Any], rt_view: Any, lane: str) -> bool:
+    """t_c503c92a: the child resolves the parent's direct lane: same lane name and provider, the same endpoint
+    (scheme, host, port, path; one trailing ``/`` ignored), wire and credential. A credential that is not a plain
+    key on both sides (a minted token, none) cannot be compared, so it fails closed."""
+    import hmac
+
+    from agent.fork_ext.relay_headers import _active_url, direct_api_lane
+
+    if (direct_api_lane(rt_view) != lane or (rt.get("provider") or "").strip().lower() != _lane_of(parent)
+            or rt.get("api_mode") != getattr(parent, "api_mode", None)):
+        return False
+    ours, theirs = _active_url(parent), _active_url(rt_view)
+    if not ours or _endpoint_key(ours) != _endpoint_key(theirs):
+        return False
+    pkey, ckey = getattr(parent, "api_key", None), rt.get("api_key")
+    return (isinstance(pkey, str) and isinstance(ckey, str) and bool(pkey.strip())
+            and hmac.compare_digest(pkey.encode(), ckey.encode()))
 
 
 def _cut_route_servable(parent: Any, provider: str, now: Optional[float]) -> bool:
@@ -542,9 +576,16 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     turns = getattr(parent, "_fork_turn_prefix", None)
     child._fork_history = copy.deepcopy(fork_prefix_messages(turns if isinstance(turns, list) else _parent_history(parent)))
     child._fork_parent_session_id = getattr(parent, "session_id", None)
-    from agent.fork_ext.relay_headers import OPENAI_SEAT_PROVIDERS, _on_lane_relay, fork_seat_lane
+    from agent.fork_ext.relay_headers import (
+        OPENAI_SEAT_PROVIDERS, _on_lane_relay, direct_api_lane, direct_lane_cache_class, fork_seat_lane,
+    )
     provider = (getattr(parent, "provider", "") or "").strip().lower()
-    if provider in OPENAI_SEAT_PROVIDERS and child._fork_parent_session_id:
+    direct = direct_api_lane(parent)
+    if direct:   # t_c503c92a: "none" = measured no prompt cache, the fork line says "no cache on this lane"
+        child._fork_lane_cache = direct_lane_cache_class(parent, provider)
+    if (provider in OPENAI_SEAT_PROVIDERS or direct) and child._fork_parent_session_id:
+        # t_c503c92a: a direct lane's cache routing keys (prompt_cache_key, x-grok-conv-id, session id) are the
+        # parent's too, so the child's request carries the parent's exact cache scope, not only its bytes.
         # t_99d7ac4a: the parent's session id (cpa account affinity, codex session_id) and cache scope
         # (prompt_cache_key) for the WHOLE child run: a later call on its own id would let cpa pick another
         # account cold. Both are bound to this provider only (relay_headers._fork_wire_binding).
