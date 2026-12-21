@@ -67,11 +67,12 @@ def _managed_search_fallback(provider, original_error: str, query: str, limit: i
             or get_provider_env("PERPLEXITY_API_KEY") or not _managed_web_search()):
         return None
     from tools import web_search_budget as _budget
-    refusal = _budget.budget_exceeded("firecrawl")  # managed Firecrawl is a paid search too (t_be4fe022)
+    who = _budget.caller()
+    refusal = _budget.budget_exceeded("firecrawl", who)  # managed Firecrawl is a paid search too (t_be4fe022)
     if refusal:  # budget_exceeded logged it with the caller
         return None
     logger.warning("web_search managed Perplexity failed (%s); serving this call from managed Firecrawl", (original_error or "")[:200])
-    _budget.record_call("firecrawl")
+    _budget.record_call("firecrawl", who)
     try:
         from agent.web_search_registry import get_provider
         resp = get_provider("firecrawl").search(query, limit)

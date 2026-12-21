@@ -338,17 +338,18 @@ def _breaker_search(provider, query: str, limit: int) -> dict:
     from tools.web_tools_rescue import _bills_nothing
     # A vendor in keyless mode (Exa's or Tavily's free tier) bills nothing: no budget, no share.
     billed = not _bills_nothing(provider.name)
-    # Budget before the breaker: a refused call must mark the refusal (and grow the caller's
-    # streak) even while the breaker is open, or the storm runs the keyless rescue for an hour.
+    who = _budget.caller()
+    # Budget before the breaker: a refusal must count toward the caller's stop even while the
+    # breaker is open, or the storm runs the keyless rescue for the breaker's whole hour.
     if billed:
-        refusal = _budget.budget_exceeded(provider.name)
+        refusal = _budget.budget_exceeded(provider.name, who)
         if refusal:  # budget_exceeded logged it with the caller
             return {"success": False, "error": refusal}
     until = _bb.open_until(provider.name)
     if until:
         return {"success": False, "error": _bb.skip_error(provider.name, until)}
     if billed:
-        _budget.record_call(provider.name)
+        _budget.record_call(provider.name, who)
     try:
         resp = provider.search(query, limit)
     except Exception as exc:
@@ -400,16 +401,12 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             from tools import web_search_budget as _budget
             who = _budget.caller()
             stop = _budget.stopped(who)
-            if stop:  # terminal for this caller until the UTC reset: no vendor, no keyless rescue
+            if stop:  # hard error for this tree until the UTC reset: no vendor, no keyless rescue
                 error_text = debug_call_data["error"] = stop
                 _finish_debug("web_search_tool", debug_call_data)
                 return json.dumps({"success": False, "error": error_text}, indent=2, ensure_ascii=False)
             logger.info("Web search via %s: '%s' (limit: %d) [%s]", provider.name, query, limit, who.label())
-            with _budget.call_scope(who) as call:
-                response_data = _memoized_search(provider, query, limit)
-                data = response_data.get("data") if isinstance(response_data.get("data"), dict) else {}
-                call["success"] = bool(response_data.get("success"))
-                call["served_by_rescue"] = bool(data.get("rescued_from"))  # keyless ring, not a keyed/managed vendor
+            response_data = _memoized_search(provider, query, limit)
 
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
@@ -486,28 +483,6 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
     return slice_search_response(response_data, limit)
 
 
-def _bill_serp_extracts(urls: list, indices: list, refused: dict) -> tuple:
-    """A search-engine results page fetched through web_extract is a search: bill it to the paid
-    web_search budget, and refuse it (an entry in *refused*) past the budget, the caller's share or
-    the caller's refusal stop (t_be4fe022)."""
-    from tools import web_search_budget as _budget
-
-    if not any(_budget.is_serp_url(u) for u in urls):
-        return urls, indices
-    who = _budget.caller()
-    kept_urls, kept_indices = [], []
-    for index, url in zip(indices, urls):
-        if _budget.is_serp_url(url):
-            refusal = _budget.stopped(who) or _budget.budget_exceeded(_budget.SERP_EXTRACT, who)
-            if refusal:
-                refused[index] = _result_entry(url, f"Refused: search-engine results page. {refusal}")
-                continue
-            _budget.record_call(_budget.SERP_EXTRACT, who)
-        kept_urls.append(url)
-        kept_indices.append(index)
-    return kept_urls, kept_indices
-
-
 async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Optional[int] = None) -> str:
     """Extract clean page content (no LLM) from URLs via the configured backend.
 
@@ -536,7 +511,6 @@ async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Opti
                 ssrf_blocked[index] = _result_entry(
                     url, "Blocked: URL targets a private or internal network address"
                 )
-        safe_urls, safe_indices = _bill_serp_extracts(safe_urls, safe_indices, ssrf_blocked)
 
         # ── Local PDF read (tools/web_pdf_local.py, #1517) ───────────────────
         # Paid extract vendors bill PDFs per page (Firecrawl: 45–263 credits
