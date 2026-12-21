@@ -122,6 +122,9 @@ V2_FIELDS = ("d_threads", "runnable_ewma", "procs_running", "psi_cpu_some60")
 # when absent, the probe's own getconf count already in the detail row stands (never overwritten with None).
 UTIL_FIELDS = ("cpu_busy", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
                "procs", "maxproc")   # the process-table guard admit_class applies (Prism ce581503f8d8)
+# t_3ba7e819 swap telemetry (placement.SWAP_FIELDS; Prism e684d360c59e): dropped here, a ``mem_swap_return`` host
+# read ``unmeasured:swap_return_gb (absent)`` on every probe. Not a finite number = None; admission judges the rest.
+UTIL_FIELDS += placement.SWAP_FIELDS
 
 
 def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str, *,

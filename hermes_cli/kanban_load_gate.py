@@ -390,7 +390,7 @@ class LoadGate:
             # Lease.at is wall-clock; ``now`` is the gate's clock (time.monotonic() in admit_now): re-date each lease by
             # its age, as GateTickBuilder.seed_out_of_tick does, or a settled lease reads newer than the sample and is
             # counted on top of the cpu_busy that already holds it (Prism c-79e25e334a28b343)
-            leases += [dataclasses.replace(le, at=now - max(0.0, wall - le.at)) for le in shared_leases(ctx["host"])]
+            leases += [_redate(le, now, wall) for le in shared_leases(ctx["host"])]
         except Exception as exc:
             why = f"utilization: shared ledger unreadable ({type(exc).__name__}: {exc}); refusing, fail closed"
             self.state, self.allowance, self.last_reason = "saturated", 0, why
@@ -797,6 +797,17 @@ def sample_psi(root: str = "/proc/pressure") -> dict:
 
 
 UNIFIED_WORKLOAD = "kanban"
+
+
+def _redate(le, now: float, wall: float):
+    """A wall-clock ledger lease on the gate's clock ``now``: ``at`` by its age (as before), and the commitment's
+    resident readings and the growth reports' a_lo/a_hi by the same ``now - wall`` offset, or they read as newer than
+    the sample and the gate charges them in full again (Prism 5d0c7505b765, be2e301dd7b7)."""
+    off = now - wall
+    return dataclasses.replace(
+        le, at=now - max(0.0, wall - le.at),
+        resident=tuple((a + off, g) for a, g in le.resident),
+        growth=tuple(dataclasses.replace(r, a_lo=r.a_lo + off, a_hi=r.a_hi + off) for r in le.growth))
 
 
 def shared_leases(host: str, root=None, now: Optional[float] = None) -> list:

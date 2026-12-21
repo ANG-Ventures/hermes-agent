@@ -170,6 +170,44 @@ def test_local_gate_ages_shared_lease_against_each_sample(tmp_path, monkeypatch)
     assert gate.util["free"]["cpu"] > 0
 
 
+WALL = 2000.0
+_COMMIT = admission.Lease("studio", "vm-commit", admission.Estimate(ram_gb=16.0), at=WALL - 300, commit_gb=16.0,
+                          resident=((WALL - 1, 12.0),))
+_GROWTH = admission.Lease("studio", "ci-growth", admission.Estimate(ram_gb=2.0), at=WALL - 10,
+                          job_id='["growth","ci@studio"]', growth_owner="ci@studio",
+                          growth=(admission.GrowthReport(a_lo=WALL - 20, a_hi=WALL - 10, total_gb=2.0, credited_gb=6.0,
+                                                         per_start_gb=4.0),))
+
+
+@pytest.mark.parametrize("lease, charge", [
+    (_COMMIT, 4.0),     # 16 GiB claimed, 12 resident at the sample: 4 left to charge (wall-clock readings: 16)
+    (_GROWTH, 2.0),     # the report predates the sample: its total, not total + credited (wall-clock a_hi: 8)
+], ids=["resident", "growth"])
+@pytest.mark.parametrize("margin, allowed", [(0.5, 1), (-0.5, 0)], ids=["room", "no-room"])
+def test_local_gate_re_dates_resident_and_growth_times_with_the_lease(lease, charge, margin, allowed, monkeypatch):
+    """Prism 5d0c7505b765 / be2e301dd7b7 (t_9c0ad011): the local gate's sample is on the monotonic clock and only
+    Lease.at was re-dated onto it. A commitment's resident readings and a growth row's a_lo/a_hi stayed on wall
+    time, read as newer than the sample, and the gate charged the commitment in full again and the growth row at
+    total + credited: local starts refused on a host with room."""
+    from hermes_cli import kanban_headroom
+
+    monkeypatch.setattr(klg.time, "time", lambda: WALL)
+    monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
+    monkeypatch.setattr(klg, "sample_psi", lambda: {})
+    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
+    monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
+    monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority()))
+    monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
+    monkeypatch.setattr(klg, "shared_leases", lambda _: [lease])
+    ctx = {"host": "studio", "need": admission.Estimate(cpus=1.0, ram_gb=3.0), "ceiling": None,
+           "mem_available_gb": charge + 3.0 + margin, "mem_total_gb": 64.0,
+           "limits": admission.Limits(unmeasurable=admission.DARWIN_UNMEASURABLE)}
+    monkeypatch.setattr(klg, "utilization_context", lambda: ctx)
+    gate = klg.LoadGate({"max_spawn_per_tick": 1}, 32)
+    allowance, why = gate.admit(1.0, now=1000.0, running=0, cpu_busy=0.05)
+    assert allowance == allowed, why     # admitted exactly when MemAvailable covers the charge + the 3 GiB start
+
+
 def test_utilization_admit_path_runs_on_the_real_modules(placement_home, monkeypatch):
     monkeypatch.setattr(klg, "sample_psi", lambda: {"psi_cpu_some10": 0.0, "psi_mem_some10": 0.0,
                                                    "psi_io_some10": 0.0})

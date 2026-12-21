@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from hermes_cli import kanban_headroom as kh
 from hermes_cli.fleet_placement import placement
 
@@ -131,3 +133,25 @@ def test_probe_carries_serving_to_a_closed_while_serving_host():
         assert s.serving is None
         h = placement.headroom(spec, s, fp, consumer="kanban", closed_when={})
         assert not h.eligible and h.reason.startswith("closed:serving unmeasured"), h.reason
+
+
+def test_probe_carries_the_swap_fields_to_a_swap_return_host():
+    """Prism e684d360c59e (t_9c0ad011): sample_fields()/sample_from_detail() dropped swap_total_gb, swap_used_gb and
+    swap_return_gb, so a ``mem_swap_return: true`` host read ``unmeasured:swap_return_gb (absent)`` on every probe and
+    gateway Kanban lost it, though the sampler sent valid readings."""
+    from hermes_cli.fleet_placement import admission
+
+    spec = placement.HostSpec(name="h", cores=16, threads=32, mem_total_gb=128, mem_reserve_gb=0, cores_reserve=0,
+                              ceilings={"kanban": 4}, aliases=(), mem_swap_return=True)
+    need = admission.Estimate(cpus=1.0, ram_gb=3.0)
+    swap = {"swap_total_gb": 16.0, "swap_used_gb": 4.0, "swap_return_gb": 3.5}
+    s = kh.sample_from_detail(_detail(ncpu=32, cpu_busy=0.1, mem_total_gb=128.0, psi_io_some10=0.0, **swap))
+    assert (s.swap_total_gb, s.swap_used_gb, s.swap_return_gb) == (16.0, 4.0, 3.5)
+    v = admission.admit(placement._sample_row(spec, s), need, [], host="h", limits=placement._limits(spec), now=T0)
+    assert v.ok, v
+    assert v.free["mem_gb"] == pytest.approx(80.0 - 3.5 - 3.0)
+    for bad in ("3", True, float("nan")):     # the number rule: not a finite number = absent, refused
+        s = kh.sample_from_detail(_detail(**{**swap, "swap_return_gb": bad}))
+        assert s.swap_return_gb is None
+    s = kh.sample_from_detail(_detail())
+    assert (s.swap_total_gb, s.swap_used_gb, s.swap_return_gb) == (None, None, None)
