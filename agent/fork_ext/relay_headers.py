@@ -742,10 +742,11 @@ _DIRECT_API_MODES = frozenset({"chat_completions", "codex_responses", "anthropic
 #: shortest warm life measured on a direct lane (redpill with a cache key: warm at 30 s, cold at 60 s, t_c503c92a).
 DIRECT_API_WARM_BOUND_S = 30
 #: Measured per lane (t_c503c92a idle probes, 2026-12-21). A number: the parent's prefix stays warm that long for
-#: its fork (refuseless read 4096 of 4.3k cached at 5 and 10 min idle). None: the lane caches with NO affinity for
+#: its fork (refuseless read 4096 of 4.3k cached at 5, 10 and 20 min idle: 20 min less the 5 min margin of
+#: _WARM_MARGIN_S in tools/delegate_tool_fork.py; 30 min was not measured). None: the lane caches with NO affinity for
 #: what we send (redpill unkeyed read 0 at 5 s and 15 s, 4480 at 10 s and 20 s), so a hit is chance, there is
 #: nothing to miss, and the fork runs labelled "no cache on this lane" (owner rule).
-DIRECT_LANE_WARM_BOUND_S = {"refuseless": 10 * 60, "redpill": None}
+DIRECT_LANE_WARM_BOUND_S = {"refuseless": 15 * 60, "redpill": None}
 #: A follow-up call this soon after the previous one re-sends a warm prefix: if two such calls read nothing,
 #: the lane has no prompt cache (a cached lane reads it). Tool-loop follow-ups are seconds apart.
 DIRECT_COLD_FOLLOWUP_S = 120

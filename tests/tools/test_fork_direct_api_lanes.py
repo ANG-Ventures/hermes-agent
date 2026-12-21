@@ -176,8 +176,8 @@ def test_recorder_reads_the_lane_cache_class():
 
 @pytest.mark.parametrize("reads", [(0, 2048), (0,)])   # cache seen, or not known yet: both bounded
 @pytest.mark.parametrize("cls,idle_s,ok", [
-    ("openai_wire_cached", 9 * 60, True),     # refuseless: measured warm at 5 and 10 min idle
-    ("openai_wire_cached", 10 * 60 + 1, False),
+    ("openai_wire_cached", 14 * 60, True),    # refuseless: measured warm at 5, 10 and 20 min idle
+    ("openai_wire_cached", 15 * 60 + 1, False),
     ("lan_vllm", 20, True),                    # no measured row: the 30 s default
     ("lan_vllm", 31, False),
     ("anthropic_key", 3600, False),
@@ -188,7 +188,7 @@ def test_caching_or_unmeasured_direct_lane_needs_a_warm_parent(reads, cls, idle_
 
 
 def test_bounds_are_the_measured_rows():
-    assert rh.DIRECT_LANE_WARM_BOUND_S == {"refuseless": 600, "redpill": None}
+    assert rh.DIRECT_LANE_WARM_BOUND_S == {"refuseless": 900, "redpill": None}
     assert rh.DIRECT_API_WARM_BOUND_S == 30
 
 
