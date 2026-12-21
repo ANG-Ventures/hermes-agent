@@ -208,6 +208,38 @@ def test_local_gate_re_dates_resident_and_growth_times_with_the_lease(lease, cha
     assert allowance == allowed, why     # admitted exactly when MemAvailable covers the charge + the 3 GiB start
 
 
+def test_local_gate_credits_no_resident_reading_newer_than_its_ram_read(monkeypatch):
+    """Prism bf9ef2464745 (t_9c0ad011): utilization_context() reads MemAvailable, and ``wall`` (the re-date cutoff)
+    was captured after it. A resident reading landing in between was credited against RAM measured before it: 14 GiB
+    available, then a VM reports 6 GiB resident against a 16 GiB commitment, then wall. The gate charged 10 and
+    admitted a 3 GiB worker; the RAM read predates the reading, so the full 16 is charged and the worker refused."""
+    from hermes_cli import kanban_headroom
+
+    clock = [2000.0]
+    lease = admission.Lease("studio", "vm-commit", admission.Estimate(ram_gb=16.0), at=1700.0, commit_gb=16.0,
+                            resident=((2000.5, 6.0),))
+    ctx = {"host": "studio", "need": admission.Estimate(cpus=1.0, ram_gb=3.0), "ceiling": None,
+           "mem_available_gb": 14.0, "mem_total_gb": 64.0,
+           "limits": admission.Limits(unmeasurable=admission.DARWIN_UNMEASURABLE)}
+
+    def read_ram_then_report():
+        clock[0] = 2001.0                      # the resident report (at 2000.5) lands after the RAM read
+        return ctx
+
+    monkeypatch.setattr(klg.time, "time", lambda: clock[0])
+    monkeypatch.setattr(klg, "_os_name", lambda: "darwin")
+    monkeypatch.setattr(klg, "sample_psi", lambda: {})
+    monkeypatch.setattr(kanban_headroom, "local_kind_pause", lambda: None)
+    monkeypatch.setattr(admission, "read_slice_memory", lambda **_: None)
+    monkeypatch.setattr(klg, "unified_inputs", lambda _: ([], admission.Priority()))
+    monkeypatch.setenv("KANBAN_UNIFIED_ADMIT", "1")
+    monkeypatch.setattr(klg, "shared_leases", lambda _: [lease])
+    monkeypatch.setattr(klg, "utilization_context", read_ram_then_report)
+    gate = klg.LoadGate({"max_spawn_per_tick": 1}, 32)
+    allowance, why = gate.admit(1.0, now=1000.0, running=0, cpu_busy=0.05)
+    assert allowance == 0, why
+
+
 def test_utilization_admit_path_runs_on_the_real_modules(placement_home, monkeypatch):
     monkeypatch.setattr(klg, "sample_psi", lambda: {"psi_cpu_some10": 0.0, "psi_mem_some10": 0.0,
                                                    "psi_io_some10": 0.0})

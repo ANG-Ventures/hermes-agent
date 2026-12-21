@@ -123,8 +123,10 @@ V2_FIELDS = ("d_threads", "runnable_ewma", "procs_running", "psi_cpu_some60")
 UTIL_FIELDS = ("cpu_busy", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
                "procs", "maxproc")   # the process-table guard admit_class applies (Prism ce581503f8d8)
 # t_3ba7e819 swap telemetry (placement.SWAP_FIELDS; Prism e684d360c59e): dropped here, a ``mem_swap_return`` host
-# read ``unmeasured:swap_return_gb (absent)`` on every probe. Not a finite number = None; admission judges the rest.
-UTIL_FIELDS += placement.SWAP_FIELDS
+# read ``unmeasured:swap_return_gb (absent)`` on every probe. Carried RAW, as placement's pressure-row path does: a
+# malformed value must stay malformed for admission.swap_return_check, since None there means absent (optional for
+# swap_used_gb) and a bad probe would pass (Prism 42b0aa7a6797).
+SWAP_FIELDS = placement.SWAP_FIELDS
 
 
 def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str, *,
@@ -137,7 +139,7 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
     out: Dict[str, Any] = {"load5": load5, "mem_available_gb": None, "psi_cpu_some10": None,
                            "psi_mem_some10": None, "system_pct": None, "sample_at": None,
                            "sample_status": "absent"}
-    out.update({k: None for k in V2_FIELDS + UTIL_FIELDS})
+    out.update({k: None for k in V2_FIELDS + UTIL_FIELDS + SWAP_FIELDS})
     try:
         doc = json.loads(text) if text else None
     except ValueError:
@@ -146,6 +148,7 @@ def sample_fields(load5: Optional[float], remote_now: Optional[float], text: str
         return out
     for k in ("mem_available_gb", "psi_cpu_some10", "psi_mem_some10", "system_pct") + V2_FIELDS + UTIL_FIELDS:
         out[k] = _num(doc.get(k))
+    out.update({k: doc.get(k) for k in SWAP_FIELDS})
     # the latency-SLO guard (ACE-AI voice hub): True refuses in admit_class; only a real bool is carried
     if isinstance(doc.get("slo_breach"), bool):
         out["slo_breach"] = doc["slo_breach"]
@@ -197,7 +200,8 @@ def sample_from_detail(d: Mapping) -> Optional[placement.Sample]:
         mem_total_gb=_num(d.get("mem_total_gb")),
         operator_reach=d.get("operator_reach") if isinstance(d.get("operator_reach"), bool) else None,
         operator_endpoint=d.get("operator_endpoint") if isinstance(d.get("operator_endpoint"), str) else None,
-        **{k: _num(d.get(k)) for k in V2_FIELDS + UTIL_FIELDS})
+        **{k: _num(d.get(k)) for k in V2_FIELDS + UTIL_FIELDS},
+        **{k: d.get(k) for k in SWAP_FIELDS})
 
 
 def job_priority(card_priority) -> Optional[int]:

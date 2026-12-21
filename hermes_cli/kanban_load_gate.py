@@ -370,6 +370,10 @@ class LoadGate:
             self.state, self.allowance, self.last_reason = "saturated", 0, paused
             self.band, self.spill_reason = "spilling", "kind_paused"
             return 0, paused
+        # the re-date cutoff is taken BEFORE utilization_context() reads MemAvailable: a resident reading or growth
+        # report written after the RAM read must read newer than the sample, never credited against it (Prism
+        # bf9ef2464745)
+        wall = time.time()
         ctx = utilization_context()
         serving = serving_refusal(ctx)
         if serving:
@@ -379,7 +383,6 @@ class LoadGate:
         sample = {"host": ctx["host"], "os": _os_name(), "at": now, "ncpu": self.ncpu, "cpu_busy": self.cpu_busy,
                   "mem_available_gb": ctx["mem_available_gb"], "mem_total_gb": ctx["mem_total_gb"],
                   "procs": self.procs, "maxproc": self.proc_limit, **sample_psi()}
-        wall = time.time()
         if ctx["limits"].fleet_cap:
             sample.update(_local_fleet_pressure(sample["os"], wall=wall, now=now))
         leases = [_ad.Lease(host=ctx["host"], job_class=UTIL_CLASS, need=ctx["need"], at=ts)

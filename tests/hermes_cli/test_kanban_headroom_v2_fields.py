@@ -150,8 +150,26 @@ def test_probe_carries_the_swap_fields_to_a_swap_return_host():
     v = admission.admit(placement._sample_row(spec, s), need, [], host="h", limits=placement._limits(spec), now=T0)
     assert v.ok, v
     assert v.free["mem_gb"] == pytest.approx(80.0 - 3.5 - 3.0)
-    for bad in ("3", True, float("nan")):     # the number rule: not a finite number = absent, refused
-        s = kh.sample_from_detail(_detail(**{**swap, "swap_return_gb": bad}))
-        assert s.swap_return_gb is None
     s = kh.sample_from_detail(_detail())
     assert (s.swap_total_gb, s.swap_used_gb, s.swap_return_gb) == (None, None, None)
+    v = admission.admit(placement._sample_row(spec, s), need, [], host="h", limits=placement._limits(spec), now=T0)
+    assert not v.ok and "swap_return_gb (absent)" in v.reason, v
+
+
+@pytest.mark.parametrize("field", ["swap_used_gb", "swap_return_gb", "swap_total_gb"])
+@pytest.mark.parametrize("bad", ["1.0", True, float("nan")], ids=["str", "bool", "nan"])
+def test_probe_keeps_a_malformed_swap_field_malformed_and_refuses(field, bad):
+    """Prism 42b0aa7a6797 (t_9c0ad011): a PRESENT swap field that is not a finite number was turned into None by
+    _num in both probe adapters. A None swap_used_gb reads as "absent, optional" to swap_return_check, so a
+    mem_swap_return host was admitted on a bad probe. Both adapters carry the swap fields raw, as the collector
+    (placement's own pressure-row path) does, and admission refuses the sample for swap."""
+    from hermes_cli.fleet_placement import admission
+
+    spec = placement.HostSpec(name="h", cores=16, threads=32, mem_total_gb=128, mem_reserve_gb=0, cores_reserve=0,
+                              ceilings={"kanban": 4}, aliases=(), mem_swap_return=True)
+    swap = {"swap_total_gb": 16.0, "swap_used_gb": 4.0, "swap_return_gb": 3.5, field: bad}
+    s = kh.sample_from_detail(_detail(ncpu=32, cpu_busy=0.1, mem_total_gb=128.0, psi_io_some10=0.0, **swap))
+    assert getattr(s, field) is not None      # carried as sent, not dropped to None (= absent)
+    v = admission.admit(placement._sample_row(spec, s), admission.Estimate(cpus=1.0, ram_gb=3.0), [], host="h",
+                        limits=placement._limits(spec), now=T0)
+    assert not v.ok and "unmeasured:swap_return_gb" in v.reason and "absent" not in v.reason, v
