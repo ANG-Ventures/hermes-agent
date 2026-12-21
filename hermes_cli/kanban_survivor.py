@@ -4437,3 +4437,533 @@ def push_unpushed_survivor(conn, task_id, workspace):
     except Exception:  # noqa: BLE001 - best-effort; the capture already landed
         _log.exception("kanban survivor: push of NOT PUSHED survivor failed for %s", task_id)
         return []
+
+
+# --------------------------------------------------------------------------- landed by content (t_503fa4b0)
+# A done card's tree is held whenever the per-repository capture above cannot express it: a nested repository,
+# a shallow boundary, a dead worktree link, a capture over the attachment cap. On 12-21 that held 103 trees
+# (68.3 GiB) whose work had landed, several by squash so ancestry never sees it. `content_verdict` asks the
+# question the hold stands for instead: is anything in this tree NOT already on its remote's default branch,
+# judged by content, and is everything else a class the code names as rebuildable? Read-only: every git write
+# goes to a throwaway probe repository, never into the workspace.
+
+CONTENT_REMAINDER_CAP = 50 * 1024 * 1024   # bytes outside every repo and every rebuildable class we attach
+_CONTENT_MAX_REFS = 200                    # local refs judged per repository before it holds as "too many"
+_CONTENT_INHERITED_SLACK = 3600            # clock-skew allowance: a commit older than the card (by more) is inherited
+_CONTENT_FETCH_TIMEOUT = 600
+
+# Rebuildable classes, by name. A directory component in one of these sets makes every file below it that
+# class; a file name matching one of the patterns makes that file that class. Nothing else is rebuildable.
+REBUILDABLE_DIRS = {
+    "dependency folder": frozenset(_DERIVED_DIRS | {"site-packages", ".tox", ".nox", ".eggs"}),
+    "cache": frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".hypothesis"}),
+}
+REBUILDABLE_FILES = {
+    "database snapshot": ("*.db", "*.db-wal", "*.db-shm", "*.db-journal",
+                          "*.sqlite", "*.sqlite3", "*.sqlite-wal", "*.sqlite-shm"),
+    "cache": _RESIDUE_FILES,
+    "dry-run output": ("*dry-run*", "*dryrun*", "*dry_run*"),
+}
+
+
+def rebuildable_class(rel):
+    """The rebuildable class of a workspace-relative FILE path, or None."""
+    parts = [p for p in str(rel).split("/") if p]
+    for name, dirs in REBUILDABLE_DIRS.items():
+        if any(p in dirs for p in parts[:-1]):
+            return name
+    for name, patterns in REBUILDABLE_FILES.items():
+        if parts and any(fnmatch.fnmatchcase(parts[-1], pat) for pat in patterns):
+            return name
+    return None
+
+
+class _Unlanded(Exception):
+    """One concrete thing in the tree that is not on the default branch by content."""
+
+
+class ContentContext:
+    """Per-sweep cache: one probe repository per remote URL, holding that remote's default branch.
+
+    The probe borrows objects from the fleet mirror when one exists, so the fetch is incremental. Blob writes
+    from building a checkout's tree land in the probe, never in the workspace. ``close()`` removes the probes.
+    """
+
+    def __init__(self, root=None):
+        self._tmp = tempfile.TemporaryDirectory(prefix="kanban-content-", dir=root)
+        self._remotes = {}      # url -> dict(probe, tip, error)
+        self._blobs = {}        # probe -> frozenset of blob ids reachable from the default branch
+        self.judged = set()     # (url, commit) already judged landed (linked worktrees share refs)
+
+    def close(self):
+        self._tmp.cleanup()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def remote(self, url, workspace):
+        if url not in self._remotes:
+            self._remotes[url] = self._fetch(url, workspace)
+        found = self._remotes[url]
+        if found.get("error"):
+            raise _Unlanded(found["error"])
+        return found
+
+    def _fetch(self, url, workspace):
+        why = _content_remote_refused(url, workspace)
+        if why:
+            return {"error": why}
+        upstream = _local_upstream(url)
+        if upstream is not None:
+            # A clone of a local checkout (~/.hermes/hermes-agent): the durable default branch is that
+            # checkout's own network origin, not whatever branch the checkout has out.
+            if upstream not in self._remotes:
+                self._remotes[upstream] = self._fetch(upstream, workspace)
+            return dict(self._remotes[upstream], via=upstream)
+        probe = Path(self._tmp.name) / f"r{len(self._remotes)}.git"
+        _git(Path(self._tmp.name), "init", "-q", "--bare", str(probe))
+        _git(probe, "config", "core.bare", "false")
+        mirror = _content_mirror(url)
+        if mirror is not None:
+            (probe / "objects" / "info" / "alternates").write_text(str(mirror / "objects") + "\n")
+        try:
+            got = _git(probe, "fetch", "-q", "--no-tags", url, "+HEAD:refs/heads/default", check=False,
+                       timeout=_CONTENT_FETCH_TIMEOUT, network=True)
+        except subprocess.TimeoutExpired:
+            return {"error": f"cannot read the default branch of {_ext.redact(url)} (fetch timed out)"}
+        if got.returncode:
+            return {"error": f"cannot read the default branch of {_ext.redact(url)} (fetch rc={got.returncode})"}
+        tip = _git(probe, "rev-parse", "refs/heads/default^{commit}").stdout.decode().strip()
+        # Every commit the remote advertises (heads and tags, peeled): a local ref already there is durable on
+        # the remote and is not this card's work (an upstream tag, another card's pushed branch).
+        try:
+            listed = _git(probe, "ls-remote", url, check=False, timeout=120, network=True)
+        except subprocess.TimeoutExpired:
+            listed = None
+        advertised = set()
+        if listed is not None and listed.returncode == 0:
+            advertised = {line.split(b"\t", 1)[0].decode() for line in listed.stdout.splitlines() if b"\t" in line}
+        return {"probe": probe, "tip": tip, "tree": _git(probe, "rev-parse", tip + "^{tree}").stdout.decode().strip(),
+                "advertised": advertised, "mirror": mirror}
+
+    def advertised_present(self, url):
+        """The advertised commits the probe or its mirror holds a ref to; computed once per remote.
+
+        Intersected with local ref tips instead of asking ``cat-file`` per sha: each MISSING object makes git
+        rescan every pack of every alternate, and a probe on the hermes-home mirror spent minutes on it.
+        """
+        found = self._remotes[url]
+        if "present" not in found:
+            local = set()
+            for git_dir in (found["probe"], found.get("mirror")):
+                if git_dir is None:
+                    continue
+                out = _git(found["probe"], "--git-dir", str(git_dir), "for-each-ref",
+                           "--format=%(objectname) %(*objectname)", check=False, timeout=120).stdout.decode()
+                local.update(out.split())
+            found["present"] = sorted(found["advertised"] & local)
+        return found["present"]
+
+    def blobs(self, url):
+        probe = self._remotes[url]["probe"]
+        if probe not in self._blobs:
+            out = _git(probe, "rev-list", "--objects", "--filter=object:type=blob", "refs/heads/default",
+                       timeout=600).stdout
+            self._blobs[probe] = frozenset(line.split(b" ", 1)[0].decode() for line in out.splitlines() if line)
+        return self._blobs[probe]
+
+
+def _content_remote_refused(url, workspace):
+    """Why ``url`` cannot be the durable default branch, or ''. A local path inside a disposable root is not."""
+    parsed = urlsplit(url)
+    if parsed.scheme in {"https", "http", "ssh", "git"}:
+        return ""
+    if not parsed.scheme and ":" in url and not url.startswith(("/", ".")):
+        return ""   # scp-style ssh
+    if parsed.scheme not in {"", "file"} or parsed.netloc not in {"", "localhost"}:
+        return f"remote {_ext.redact(url)} is not a recognised transport"
+    path = Path(unquote(parsed.path) if parsed.scheme else url).expanduser()
+    try:
+        path = path.resolve(strict=True)
+    except OSError:
+        return f"remote {_ext.redact(url)} does not exist"
+    for root in _excluded_roots(workspace):
+        try:
+            if path.is_relative_to(Path(root).resolve()):
+                return f"remote {_ext.redact(url)} is inside a disposable root"
+        except OSError:
+            continue
+    return ""
+
+
+_GITHUB_REPO = re.compile(r"github\.com[:/][^/]+/(?P<repo>[^/]+?)(?:\.git)?/?$")
+
+
+def _is_network_url(url):
+    parsed = urlsplit(url)
+    return parsed.scheme in {"https", "http", "ssh", "git"} or (
+        not parsed.scheme and ":" in url and not url.startswith(("/", ".")))
+
+
+def _local_upstream(url):
+    """The network origin of a local-path remote that is itself a clone, or None."""
+    if _is_network_url(url):
+        return None
+    parsed = urlsplit(url)
+    path = Path(unquote(parsed.path) if parsed.scheme else url).expanduser()
+    if not path.is_dir():
+        return None
+    got = _git(path, "config", "--get", "remote.origin.url", check=False)
+    origin = got.stdout.decode().strip() if got.returncode == 0 else ""
+    return origin if _is_network_url(origin) else None
+
+
+def _content_mirror(url):
+    """A fleet mirror to borrow objects from: the repo's own, else a fork's (same repo name, another owner). The
+    upstream NousResearch/hermes-agent shares nearly all history with the ANG-Ventures mirror; without it a
+    probe fetch pulled 1.5 GB and timed out."""
+    try:
+        from hermes_cli import kanban_clone
+        parsed = kanban_clone.parse_fleet_repo(url)
+        if parsed is not None:
+            mirror = kanban_clone.mirror_path(*parsed)
+            if (mirror / "objects").is_dir():
+                return mirror
+        m = _GITHUB_REPO.search(url)
+        if m is None:
+            return None
+        return next((p for p in sorted(kanban_clone.mirrors_root().glob(f"*/{m['repo']}.git"))
+                     if (p / "objects").is_dir()), None)
+    except Exception:  # noqa: BLE001 - a mirror only makes the fetch cheaper
+        return None
+
+
+def _checkout_kind(path):
+    """('repo'|'linked'|'dangling'|'bare', git_dir, common_dir) for a directory that is a checkout, else None."""
+    dot = path / ".git"
+    if dot.is_dir() and not dot.is_symlink():
+        common = dot
+        commondir = dot / "commondir"
+        if commondir.is_file():
+            common = (dot / commondir.read_text().strip()).resolve()
+        return "repo", dot, common
+    if dot.is_file() and not dot.is_symlink():
+        text = dot.read_text(errors="replace").strip()
+        target = text[len("gitdir:"):].strip() if text.startswith("gitdir:") else ""
+        target = (path / target).resolve() if target else None
+        if target is not None and (target / "HEAD").is_file():
+            common = target
+            if (target / "commondir").is_file():
+                common = (target / (target / "commondir").read_text().strip()).resolve()
+            return "linked", target, common
+        common = target.parent.parent if target is not None and target.parent.name == "worktrees" else None
+        return "dangling", None, common if common is not None and (common / "config").is_file() else None
+    if (path / "HEAD").is_file() and (path / "objects").is_dir() and (path / "refs").is_dir():
+        return "bare", path, path
+    return None
+
+
+def _origin_url(common):
+    if common is None:
+        return None
+    cfg = ["config", "--file", str(common / "config")]
+    url = _git(common, *cfg, "--get", "remote.origin.url", check=False)
+    if url.returncode == 0 and url.stdout.strip():
+        return url.stdout.decode().strip()
+    urls = _git(common, *cfg, "--get-regexp", r"^remote\..*\.url$", check=False).stdout.decode().split("\n")
+    urls = [u.split(" ", 1)[1] for u in urls if " " in u]
+    return urls[0] if len(urls) == 1 else None
+
+
+def _probe_env(remote, common, *, index=None, work_tree=None):
+    env = {"GIT_DIR": str(remote["probe"]), "GIT_OPTIONAL_LOCKS": "0"}
+    if common is not None and (common / "objects").is_dir():
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(common / "objects")
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    if work_tree is not None:
+        env["GIT_WORK_TREE"] = str(work_tree)
+    return dict(os.environ, **env)
+
+
+def _tree_entries(probe, tree, env):
+    out = _git(probe, "ls-tree", "-rz", "--full-tree", tree, env=env).stdout
+    entries = {}
+    for item in out.split(b"\0"):
+        if item:
+            meta, path = item.split(b"\t", 1)
+            mode, _kind, sha = meta.split()
+            entries[path.decode("utf-8", "surrogateescape")] = (mode.decode(), sha.decode())
+    return entries
+
+
+_CONTENT_VERSIONS = 200   # versions of one path on the default branch a change is merged against
+
+
+def _judge_tree(ctx, url, remote, tree, base, env, label):
+    """Raise _Unlanded naming the first path ``tree`` changes (against merge-base commit ``base``, or against the
+    tip when ``base`` is None) that the default branch does not hold.
+
+    A changed file is landed when its bytes are the tip's, or appear anywhere in the default branch's history
+    (a squash merge), or when merging the change (base -> tree) onto some version of the file the default
+    branch held since ``base`` gives exactly that version: the change was in it (a squash or rebase onto a newer
+    main, then edited later on main).
+    """
+    probe = remote["probe"]
+    tip = _tree_entries(probe, remote["tree"], env)
+    mine = _tree_entries(probe, tree, env)
+    if base is not None:
+        old = _tree_entries(probe, base + "^{tree}", env)
+        changed = {p for p in set(old) | set(mine) if old.get(p) != mine.get(p)}
+    else:
+        old = {}
+        # No merge base (a dead worktree link's plain copy): judge every file it holds against the branch.
+        # A path it lacks carries no bytes.
+        changed = {p for p in mine if mine[p] != tip.get(p)}
+    for path in sorted(changed):
+        new = mine.get(path)
+        if new is None:
+            # A deletion relative to the base: landed unless the default branch still holds the base's bytes.
+            if old.get(path) is not None and tip.get(path) == old.get(path):
+                raise _Unlanded(f"{label}{path} deleted, still on the default branch")
+            continue
+        mode, sha = new
+        if mode == "160000" or new == tip.get(path) or sha in ctx.blobs(url):
+            continue   # a gitlink's checkout is judged on its own; equal to the tip; bytes in default history
+        before = old.get(path)
+        if before is not None and _merged_into_some_version(probe, env, remote, base, path, before[1], sha):
+            continue
+        raise _Unlanded(f"{label}{path} is not on the default branch by content")
+
+
+def _merged_into_some_version(probe, env, remote, base, path, before, mine):
+    versions = []
+    tip_blob = _git(probe, "rev-parse", "--verify", "-q", f"{remote['tip']}:{path}", env=env, check=False)
+    if tip_blob.returncode == 0:
+        versions.append(tip_blob.stdout.decode().strip())
+    log = _git(probe, "log", "--no-renames", "--format=", "--raw", "--no-abbrev", f"-n{_CONTENT_VERSIONS}",
+               f"{base}..{remote['tip']}", "--", path, env=env, check=False, timeout=120)
+    for line in log.stdout.decode("utf-8", "surrogateescape").splitlines():
+        fields = line.split("\t", 1)[0].split()
+        if len(fields) >= 4 and fields[3].strip("0") and fields[3] not in versions:
+            versions.append(fields[3])
+    blob = lambda sha: _git(probe, "cat-file", "blob", sha, env=env).stdout  # noqa: E731
+    with tempfile.TemporaryDirectory(prefix="kanban-content-merge-") as tmp:
+        # Plain files, not `merge-file --object-id`: git 2.53 aborts that under GIT_DIR + alternates
+        # ("BUG: repository.c: cannot reinitialize an already-initialized object directory").
+        ours, theirs_base = Path(tmp) / "ours", Path(tmp) / "base"
+        ours.write_bytes(blob(mine))
+        theirs_base.write_bytes(blob(before))
+        for version in versions:
+            theirs = Path(tmp) / "theirs"
+            want = blob(version)
+            theirs.write_bytes(want)
+            merged = subprocess.run(["git", "merge-file", "-p", str(ours), str(theirs_base), str(theirs)],
+                                    capture_output=True, timeout=60, cwd=tmp, stdin=subprocess.DEVNULL,
+                                    env=_git_env())
+            if merged.returncode == 0 and merged.stdout == want:
+                return True
+    return False
+
+
+def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch, since=None):
+    """Judge one checkout. Raises _Unlanded; returns (summary dict, ignored workspace-relative paths)."""
+    rel = str(ck.relative_to(workspace)) if ck != workspace else "."
+    label = "" if rel == "." else rel + "/"
+    url = _origin_url(common)
+    if url is None:
+        why = "has no remote" if kind != "dangling" else "is a dead worktree link with no readable remote"
+        raise _Unlanded(f"{rel} {why}")
+    remote = ctx.remote(url, workspace)
+    probe = remote["probe"]
+    env = _probe_env(remote, common)
+    summary = {"checkout": rel, "kind": kind, "remote": _ext.redact(url), "tip": remote["tip"]}
+    if common is not None and kind != "dangling":
+        refs = _git(probe, "--git-dir", str(common), "for-each-ref", "--format=%(objectname)",
+                    "refs/heads", "refs/tags", env=env).stdout.decode().split()
+        # Every stash entry is judged like a ref: its work-tree commit, its index commit, its untracked commit.
+        stash = _git(probe, "--git-dir", str(common), "log", "-g", "--format=%H %P", "refs/stash", check=False)
+        if stash.returncode == 0:
+            for line in stash.stdout.decode().splitlines():
+                shas = line.split()
+                refs += shas[:1] + shas[2:]
+        if kind != "bare":
+            head = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}",
+                        check=False)
+            if head.returncode == 0:
+                refs.append(head.stdout.decode().strip())
+        refs = sorted(set(refs) - remote["advertised"])
+        if refs and remote["advertised"]:
+            # Drop refs whose every commit is reachable from something the remote advertises.
+            negated = b"".join(f"^{a}\n".encode() for a in ctx.advertised_present(url))
+            refs = [sha for sha in refs if _git(
+                probe, "rev-list", "--count", "--stdin", input=f"{sha}\n".encode() + negated, env=env,
+                check=False, timeout=300).stdout.strip() != b"0"]
+        if len(refs) > _CONTENT_MAX_REFS:
+            raise _Unlanded(f"{rel} has {len(refs)} local refs (over {_CONTENT_MAX_REFS})")
+        for sha in refs:
+            if (url, sha) in ctx.judged:
+                continue
+            if since is not None:
+                when = _git(probe, "log", "-1", "--format=%ct", sha, env=env, check=False).stdout.strip()
+                if when.isdigit() and int(when) < since - _CONTENT_INHERITED_SLACK:
+                    continue   # committed before the card existed: inherited from the clone source, not its work
+            kind_of = _git(probe, "cat-file", "-t", sha, env=env, check=False).stdout.decode().strip()
+            if kind_of != "commit":
+                continue   # an annotated tag's target is a ref here too; a tag on a tree or blob holds nothing
+            if _git(probe, "merge-base", "--is-ancestor", sha, remote["tip"], env=env, check=False).returncode == 0:
+                continue
+            base = _git(probe, "merge-base", sha, remote["tip"], env=env, check=False)
+            base = base.stdout.decode().strip() if base.returncode == 0 else None
+            _judge_tree(ctx, url, remote, sha + "^{tree}", base, env, f"{label}commit {sha[:12]}: ")
+            ctx.judged.add((url, sha))
+    if kind == "bare":
+        return summary, []
+    # The work tree as git would commit it (tracked + untracked, minus ignored), written into the probe.
+    # The checkout's own info/exclude: the probe is GIT_DIR, so git would read the probe's instead.
+    exclude = common / "info" / "exclude" if common is not None else None
+    (probe / "info").mkdir(exist_ok=True)
+    (probe / "info" / "exclude").write_bytes(exclude.read_bytes() if exclude is not None and exclude.is_file() else b"")
+    index = scratch / f"index-{len(list(scratch.iterdir()))}"
+    if git_dir is not None and (git_dir / "index").is_file():
+        shutil.copyfile(git_dir / "index", index)
+    wenv = _probe_env(remote, common, index=index, work_tree=ck)
+    excl = [f":(exclude){p.relative_to(ck)}" for p in nested]
+    added = _git(probe, "add", "-A", "--", ".", *excl, env=wenv, check=False, timeout=600)
+    if added.returncode:
+        index.unlink(missing_ok=True)
+        added = _git(probe, "add", "-A", "--", ".", *excl, env=wenv, check=False, timeout=600)
+        if added.returncode:
+            raise _Unlanded(f"{rel} work tree cannot be read by git (add rc={added.returncode})")
+    tree = _git(probe, "write-tree", env=wenv).stdout.decode().strip()
+    base = None
+    if kind != "dangling":
+        head = _git(probe, "--git-dir", str(git_dir), "rev-parse", "--verify", "-q", "HEAD^{commit}",
+                    check=False)
+        if head.returncode == 0:
+            mb = _git(probe, "merge-base", head.stdout.decode().strip(), remote["tip"], env=env, check=False)
+            base = mb.stdout.decode().strip() if mb.returncode == 0 else None
+    _judge_tree(ctx, url, remote, tree, base, env, label)
+    ignored = _git(probe, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory",
+                   "--", ".", *excl, env=wenv).stdout
+    paths = [label + p.decode("utf-8", "surrogateescape") for p in ignored.split(b"\0") if p]
+    index.unlink(missing_ok=True)
+    summary["base"] = base
+    return summary, paths
+
+
+def tree_fingerprint(workspace):
+    """Every entry under ``workspace`` (path, type, size, mtime): the deleter re-reads it before removing."""
+    return _tree_scan(workspace)[0]
+
+
+def _tree_scan(workspace):
+    """(fingerprint, total lstat bytes) of every entry under ``workspace``, .git internals included."""
+    workspace = Path(workspace)
+    h = hashlib.sha256()
+    total = 0
+    for here, dirs, files in os.walk(workspace, onerror=_raise_walk):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            p = Path(here) / name
+            st = os.lstat(p)
+            total += st.st_size
+            rel = p.relative_to(workspace)
+            # A git object file is named by its content, so path and size are its identity. Its mtime is not:
+            # git "freshens" an object it finds in an alternate store (utime) when the probe writes the same
+            # blob, and the content check borrows the workspace's object stores as alternates.
+            mtime = "" if _in_object_store(rel.parts) else st.st_mtime_ns
+            h.update(f"{rel}\0{st.st_mode}\0{st.st_size}\0{mtime}\n".encode("utf-8", "surrogateescape"))
+    return h.hexdigest(), total
+
+
+def _raise_walk(exc):
+    raise exc
+
+
+def _in_object_store(parts):
+    """True for a FILE below ``<.git or *.git>/objects/`` (a loose object, a pack, its index)."""
+    for i, part in enumerate(parts[1:-1], start=1):
+        if part == "objects" and (parts[i - 1] == ".git" or parts[i - 1].endswith(".git")
+                                  or ".git" in parts[:i - 1]):
+            return True
+    return False
+
+
+def content_verdict(workspace, ctx, *, remainder_cap=None, since=None):
+    """Is ``workspace`` removable by content? Never adds or changes a file in it (git may refresh the mtime of
+    an object it finds in the workspace's object store; :func:`tree_fingerprint` does not count those mtimes).
+
+    Removable when every git checkout in it (repository, linked worktree, dead worktree link, bare repo) holds
+    nothing missing from its remote's default branch by content, and every byte outside them is a rebuildable
+    class or part of a remainder under ``remainder_cap`` that the caller attaches before removal. ``since`` (the
+    card's creation time) skips local refs committed more than an hour before it: the clone brought them, the card did
+    not make them, and they are judged where they came from. Returns a dict:
+    removable, reason (names the path when held), checkouts, rebuildable {class: bytes}, remainder [paths],
+    remainder_bytes, total_bytes, fingerprint.
+    """
+    cap = CONTENT_REMAINDER_CAP if remainder_cap is None else remainder_cap
+    workspace = Path(workspace).resolve(strict=True)
+    fingerprint, total = _tree_scan(workspace)
+    checkouts, loose = {}, []
+    for here, dirs, files in os.walk(workspace, onerror=_raise_walk):
+        here_p = Path(here)
+        found = _checkout_kind(here_p)
+        if found is not None:
+            checkouts[here_p] = found
+        if ".git" in dirs:
+            dirs.remove(".git")
+        if found is not None and found[0] == "bare":
+            dirs[:] = []
+        for name in files + [d for d in dirs if (here_p / d).is_symlink()]:
+            p = here_p / name
+            if name == ".git" and found is not None:
+                continue
+            loose.append((p, os.lstat(p).st_size))
+        dirs[:] = [d for d in dirs if not (here_p / d).is_symlink()]
+    out = {"removable": False, "reason": "", "checkouts": [], "rebuildable": {}, "remainder": [],
+           "remainder_bytes": 0, "total_bytes": total, "fingerprint": fingerprint}
+    roots = sorted(checkouts, key=lambda p: len(p.parts))
+    ignored = {}    # checkout -> (ignored dirs, ignored files) as git reports them for that checkout
+    with tempfile.TemporaryDirectory(prefix="kanban-content-index-") as scratch:
+        try:
+            for ck in roots:
+                kind, git_dir, common = checkouts[ck]
+                nested = [o for o in roots if o != ck and o.is_relative_to(ck)]
+                summary, paths = _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, Path(scratch),
+                                                 since=since)
+                out["checkouts"].append(summary)
+                ignored[ck] = ([workspace / p.rstrip("/") for p in paths if p.endswith("/")],
+                               {workspace / p for p in paths if not p.endswith("/")})
+        except _Unlanded as exc:
+            out["reason"] = str(exc)
+            return out
+        except (SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
+            out["reason"] = f"content check failed: {_ext.redact(str(exc))}"
+            return out
+
+    remainder = []
+    for p, size in loose:
+        own = max((c for c in roots if p.is_relative_to(c)), key=lambda c: len(c.parts), default=None)
+        if own is not None:
+            dirs, files = ignored.get(own, ([], set()))
+            if p not in files and not any(p.is_relative_to(d) for d in dirs):
+                continue    # tracked or committable: judged by content above
+        rel = str(p.relative_to(workspace))
+        cls = rebuildable_class(rel)
+        if cls is not None:
+            out["rebuildable"][cls] = out["rebuildable"].get(cls, 0) + size
+        else:
+            remainder.append((rel, size))
+    out["remainder"] = sorted(r for r, _ in remainder)
+    out["remainder_bytes"] = sum(s for _, s in remainder)
+    if out["remainder_bytes"] > cap:
+        largest = sorted(remainder, key=lambda r: -r[1])[:3]
+        out["reason"] = (f"{out['remainder_bytes']} bytes outside every repository and rebuildable class, over the "
+                         f"{cap} cap (largest: " + ", ".join(f"{r} {s}" for r, s in largest) + ")")
+        return out
+    out["removable"] = True
+    return out

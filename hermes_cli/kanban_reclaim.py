@@ -21,6 +21,13 @@ Per card:
 
 Anything the capture cannot express (an unpushed commit, a stash, a skip-worktree flag, a nested
 repository under residue, a capture over the attachment cap, a remote-host tree) HOLDS with a reason.
+
+By content (t_503fa4b0): every held reason is a candidate. A tree the capture holds, or whose reason it does not
+resolve (a nested repository, a shallow boundary, a dead worktree link), is judged by
+``kanban_survivor.content_verdict``: removable when every repository in it has nothing missing from its remote's
+default branch by content (squash and rebase merges count), every other byte is a rebuildable class the code names,
+and the remainder fits ``CONTENT_REMAINDER_CAP``. The remainder is captured and verified as above, then the same
+deleter removes the tree after re-reading its whole-tree fingerprint. Otherwise the hold names the file.
 """
 
 from __future__ import annotations
@@ -311,6 +318,11 @@ def capture(conn, task_id: str, p: Plan) -> dict:
 
 def verify_unchanged(workspace: Path, reclaimed: dict) -> None:
     """The deleter's last read: the tree must still be what the capture holds."""
+    if reclaimed.get("basis") == "content":
+        # A content verdict covers the whole tree (repositories included), so every entry must be unchanged.
+        if ks.tree_fingerprint(workspace) != reclaimed["fingerprint"]:
+            raise ks.SurvivorUnavailable("survivor_unavailable: reclaim held (workspace changed after its capture)")
+        return
     if plan(workspace).fingerprint != reclaimed["fingerprint"]:
         raise ks.SurvivorUnavailable("survivor_unavailable: reclaim held (workspace changed after its capture)")
 
@@ -321,6 +333,8 @@ def record(conn, task_id: str, reclaimed: dict) -> dict:
     _bases, held, previous = ks._state(conn, task_id)
     survivor = {"kind": "reclaimed", "ref": reclaimed["ref"], "attachments": reclaimed["attachments"],
                 "bytes_freed": reclaimed["bytes_freed"], "held_reason": held, "previous": previous}
+    if reclaimed.get("basis") == "content":
+        survivor.update(basis="content", checkouts=reclaimed["checkouts"], rebuildable=reclaimed["rebuildable"])
     with kb.write_txn(conn):
         conn.execute(
             "INSERT INTO task_workspace_survivors(task_id, survivor) VALUES (?, ?) "
@@ -356,7 +370,9 @@ def candidates(conn, *, min_age_days: float = 2, now: Optional[float] = None) ->
         "AND t.workspace_kind = 'scratch' AND t.workspace_path IS NOT NULL ORDER BY t.id").fetchall()
     out = []
     for r in rows:
-        if not reclaimable(r["held_reason"]) or (r["completed_at"] or 0) > cutoff:
+        # Every held reason is a candidate (t_503fa4b0): one the capture below cannot resolve (a nested
+        # repository, a shallow boundary, a capture over the cap) may still be landed by content.
+        if not (r["held_reason"] or "").strip() or (r["completed_at"] or 0) > cutoff:
             continue
         if not Path(r["workspace_path"]).is_dir():
             continue
@@ -382,18 +398,37 @@ def _skip_reason(conn, c: Candidate) -> Optional[str]:
     return None
 
 
-def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
+def reclaim_one(conn, c: Candidate, *, dry_run: bool, content: Optional[ks.ContentContext] = None) -> dict:
     row = {"card": c.task_id, "reason": c.reason.strip()[:120], "path": c.path}
     skip = _skip_reason(conn, c)
     if skip:
         return dict(row, outcome="skipped", why=skip)
+    captured = _capture_one(conn, c, dict(row), dry_run=dry_run) if reclaimable(c.reason) else None
+    if captured is not None and captured["outcome"] != "held":
+        return captured
+    if content is None:
+        if captured is None:
+            return dict(row, outcome="held", why="not capturable and no content check ran")
+        if not dry_run:
+            _hold(conn, c, captured["why"])
+        return captured
+    judged = _content_one(conn, c, dict(row), dry_run=dry_run, ctx=content)
+    if judged["outcome"] == "held":
+        if captured is not None:
+            # Both paths held: keep the capture's reason first (it is what that path can fix), then the content one.
+            judged["why"] = f"{captured['why']}; {judged['why']}"
+        if not dry_run:
+            _hold(conn, c, judged["why"])
+    return judged
+
+
+def _capture_one(conn, c: Candidate, row: dict, *, dry_run: bool) -> dict:
+    """The capture path (t_83c38f7b): store the tree's loose files and diffs, verify, delete. A hold is returned,
+    never recorded: the caller records the final reason after the content check."""
     try:
         p = plan(Path(c.path))
     except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
-        why = str(exc).removeprefix("survivor_unavailable: ")
-        if not dry_run:
-            _hold(conn, c, why)
-        return dict(row, outcome="held", why=why)
+        return dict(row, outcome="held", why=str(exc).removeprefix("survivor_unavailable: "))
     row.update(bytes=p.total_bytes, files=len(p.files), capture_bytes=p.capture_bytes,
                repositories_with_diff=sorted(p.diffs))
     if dry_run:
@@ -411,9 +446,36 @@ def reclaim_one(conn, c: Candidate, *, dry_run: bool) -> dict:
     try:
         reclaimed = capture(conn, c.task_id, p)
     except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
-        why = str(exc).removeprefix("survivor_unavailable: ")
-        _hold(conn, c, why)
-        return dict(row, outcome="held", why=why)
+        return dict(row, outcome="held", why=str(exc).removeprefix("survivor_unavailable: "))
+    return _remove(conn, c, row, reclaimed)
+
+
+def _content_one(conn, c: Candidate, row: dict, *, dry_run: bool, ctx: ks.ContentContext) -> dict:
+    """The content path (t_503fa4b0): every repository's work is on its default branch by content, the rest is a
+    named rebuildable class, and the remainder (under ks.CONTENT_REMAINDER_CAP) is attached before removal."""
+    try:
+        task = kb.get_task(conn, c.task_id)
+        v = ks.content_verdict(Path(c.path), ctx, since=getattr(task, "created_at", None))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return dict(row, outcome="held", basis="content", why=f"content: check failed ({type(exc).__name__})")
+    row.update(basis="content", bytes=v["total_bytes"], files=len(v["remainder"]), capture_bytes=v["remainder_bytes"],
+               rebuildable=v["rebuildable"], checkouts=len(v["checkouts"]))
+    if not v["removable"]:
+        return dict(row, outcome="held", why="content: " + v["reason"])
+    p = Plan(workspace=Path(c.path).resolve(), files=v["remainder"], total_bytes=v["total_bytes"],
+             capture_bytes=v["remainder_bytes"], fingerprint=v["fingerprint"])
+    try:
+        if dry_run:
+            _tarball(p)
+            return dict(row, outcome="would-reclaim")
+        reclaimed = capture(conn, c.task_id, p)
+    except (ReclaimHeld, ks.SurvivorUnavailable, OSError, subprocess.SubprocessError, ValueError) as exc:
+        return dict(row, outcome="held", why="content: " + str(exc).removeprefix("survivor_unavailable: "))
+    reclaimed.update(basis="content", checkouts=v["checkouts"], rebuildable=v["rebuildable"])
+    return _remove(conn, c, row, reclaimed)
+
+
+def _remove(conn, c: Candidate, row: dict, reclaimed: dict) -> dict:
     removed = kb.safe_remove_workspace_dir(Path(c.path), task_id=c.task_id, reason="reclaim_held",
                                            conn=conn, reclaimed=reclaimed)
     if not removed:
@@ -436,8 +498,8 @@ def sweep(conn, *, dry_run: bool = True, limit: Optional[int] = None, min_age_da
     found = candidates(conn, min_age_days=min_age_days)
     if limit is not None:
         found = found[:limit]
-    with kb.process_cwd_snapshot_scope():
-        return [reclaim_one(conn, c, dry_run=dry_run) for c in found]
+    with kb.process_cwd_snapshot_scope(), ks.ContentContext() as content:
+        return [reclaim_one(conn, c, dry_run=dry_run, content=content) for c in found]
 
 
 # --------------------------------------------------------------------------- CLI
