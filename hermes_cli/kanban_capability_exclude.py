@@ -38,13 +38,9 @@ AUTHOR = "kanban-dispatcher"
 
 
 def enabled(kanban_cfg: Optional[Mapping]) -> bool:
-    """``kanban.placement.capability_block_excludes_host`` (default True). False / "off" / "false" / "no" / 0
-    turn it off; anything else reads as on."""
+    """``kanban.placement.capability_block_excludes_host`` (default True)."""
     pl = kanban_cfg.get("placement") if isinstance(kanban_cfg, Mapping) else None
-    raw = pl.get(KNOB, True) if isinstance(pl, Mapping) else True
-    if isinstance(raw, str):
-        return raw.strip().lower() not in ("off", "false", "no", "0")
-    return raw is not False and raw != 0
+    return bool(pl.get(KNOB, True)) if isinstance(pl, Mapping) else True
 
 
 def _json(raw) -> dict:
@@ -93,20 +89,34 @@ def exclude(conn, row, only, job, pool_hosts: Iterable[str]):
     if hit is None:
         return only, job, None
     low = hit[0].lower()
-    if job is not None and str(getattr(job, "continuity", "") or "").lower() == low:
+    pool = list(pool_hosts)
+
+    def _drop(hosts):
+        return [h for h in hosts if str(h).lower() != low]
+
+    cleared = job is not None and str(getattr(job, "continuity", "") or "").lower() == low
+    cands = list(only) if only is not None else pool
+    prose = only is not None and hasattr(only, "fallback")
+    # Prism 79ed06fca8c9: a prose preference's fallback None means "any pool host"; narrow that, not drop it.
+    fallback = (pool if only.fallback is None else list(only.fallback)) if prose else []
+    if not cleared and len(_drop(cands)) == len(cands) and len(_drop(fallback)) == len(fallback):
+        # Prism 6cc7c1735f44: nothing removed, so no exclusion: the card keeps main's waits and last resort.
+        return only, job, None
+    if cleared:
         job = dataclasses.replace(job, continuity=None)
-    kept = [h for h in (only if only is not None else pool_hosts) if str(h).lower() != low]
-    fallback = getattr(only, "fallback", None)
-    if only is not None and fallback is not None:
-        return type(only)(kept, [h for h in fallback if str(h).lower() != low]), job, hit
-    return kept, job, hit
+    if prose:
+        return type(only)(_drop(cands), _drop(fallback)), job, hit
+    return _drop(cands), job, hit
 
 
-def wait_reason(hit: Tuple[str, int, str], refusal: Optional[str]) -> str:
+def wait_reason(task_id: str, hit: Tuple[str, int, str], refusal: Optional[str]) -> str:
     """The ``allocation_wait`` reason when no other host took the card: :data:`WAIT_CODE` names the excluded
-    host and the run, then what the remaining hosts said."""
+    host and the run, what the remaining hosts said, then the way back to that host once its gap is fixed
+    (the admit command, or the pin line)."""
     host, run_id, _reason = hit
-    return f"{WAIT_CODE} ({host}: run {run_id} blocked kind=capability there; other hosts: {refusal or 'none'})"
+    return (f"{WAIT_CODE} ({host}: run {run_id} blocked kind=capability there; other hosts: {refusal or 'none'}). "
+            f"Once {host} can run it: hermes kanban admit {task_id} --host {host} --reason '<why>', "
+            f"or add this line to the card body: host: {host}")
 
 
 def named_hosts(text: str, pool_hosts: Iterable[str], *, exclude: Optional[str] = None) -> List[str]:

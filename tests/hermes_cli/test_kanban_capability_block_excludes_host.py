@@ -89,6 +89,58 @@ def test_no_other_host_waits_with_named_code(home):
     assert res.placement_waits[tid].startswith(kce.WAIT_CODE + " (ace-media: run "), res.placement_waits
 
 
+def test_wait_reason_names_the_way_out(home):
+    """Operator round 2, item 3: the excluded host may be the only one able to run the card once its gap is
+    fixed, so the wait text ends with the admit command and the pin line for that host."""
+    f = Fleet()
+    f.age["ci-box"] = f.age["ace-ai"] = 600.0
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "ace-media")
+        _spawned, res = _dispatch(home, conn, f)
+    why = res.placement_waits[tid]
+    assert f"hermes kanban admit {tid} --host ace-media --reason" in why, why
+    assert why.rstrip().endswith("host: ace-media"), why
+
+
+def test_failed_host_outside_the_candidates_is_not_an_exclusion(home):
+    """Prism 6cc7c1735f44 (operator-ruled defect): a block on a host that is not among this tick's candidates
+    and not the continuity host removes nothing, so ``hit`` is None and the inputs come back unchanged (a
+    refused take keeps main's last-resort / worktree-pin wait)."""
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "msa2-9")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        only, job, hit = kce.exclude(conn, row, None, None, ["ci-box", "ace-ai", "ace-media"])
+        assert (only, job, hit) == (None, None, None)
+        only, job, hit = kce.exclude(conn, row, ["ci-box"], None, ["ci-box", "ace-ai", "ace-media"])
+        assert (only, hit) == (["ci-box"], None)
+
+
+def test_prose_preferred_keeps_its_unrestricted_fallback(home):
+    """Prism 79ed06fca8c9: a prose preference with fallback None (= any pool host) must stay a preference whose
+    hard set is every pool host but the failed one, not collapse to the preferred hosts only."""
+    pool = ["ci-box", "ace-ai", "ace-media"]
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "ace-media")
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+        only, _job, hit = kce.exclude(conn, row, kbd._ProsePreferred(["ace-media", "ace-ai"], None), None, pool)
+    assert hit is not None
+    assert isinstance(only, kbd._ProsePreferred), only
+    assert tuple(only) == ("ace-ai",)
+    assert only.fallback == ("ci-box", "ace-ai")
+
+
+def test_hint_when_pinned_to_another_host(home):
+    """Prism 6119059fe2e8: the hint ran only on the portable remote branch, so a card pinned elsewhere never got
+    the "it is pinned to X" comment D-2 is written to give."""
+    with kb.connect_closing() as conn:
+        tid = _blocked_on(conn, "ace-media", body="host: ace-ai\ndo the thing")
+        _dispatch(home, conn)
+        rows = conn.execute("SELECT body FROM task_comments WHERE task_id = ? AND body LIKE ?",
+                            (tid, f"%{kce.HINT_MARK}%")).fetchall()
+    assert len(rows) == 1, rows
+    assert "pinned to ace-ai" in rows[0][0] and rows[0][0].rstrip().endswith("host: ci-box")
+
+
 def test_failed_host_reads_only_the_latest_run(home):
     with kb.connect_closing() as conn:
         tid = _blocked_on(conn, "ace-media")

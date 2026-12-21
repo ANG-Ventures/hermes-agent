@@ -8659,6 +8659,11 @@ def _dispatch_once_locked(
     for row_index, row in enumerate(ready_rows):
         _hold_lock()        # every decision below runs under the board lock (t_f60f502f)
         route, route_arg = row_route.get(row["id"], ("local", None))
+        if _cap_excl_on is None:
+            _cap_excl_on = _kce.enabled(_root_kanban_cfg())
+        if _cap_excl_on and not dry_run and spillover is not None:
+            # t_ab345afe D-2, every route (Prism 6119059fe2e8): a pinned or local card gets the hint too.
+            _kce.note_named_host(conn, row["id"], list(spillover.hosts))
         if record_only is not None:
             result.placement_waits[row["id"]] = (
                 record_only if record_only != "wall"
@@ -8922,14 +8927,10 @@ def _dispatch_once_locked(
             if route == "portable":
                 _only, _job = _portable_only(conn, row, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
-                if _cap_excl_on is None:
-                    _cap_excl_on = _kce.enabled(_root_kanban_cfg())
                 if _cap_excl_on and not _forced_remote:
                     # t_ab345afe: the host this card's last run blocked kind=capability on is not a candidate,
                     # by policy or by continuity; a refused take then waits named, never back to that host.
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
-                    if not dry_run:
-                        _kce.note_named_host(conn, row["id"], list(spillover.hosts))
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` is tried first, ``_only`` is the hard set.
             _prefer = None
@@ -8982,7 +8983,7 @@ def _dispatch_once_locked(
                     continue
                 if _excluded is not None:
                     # t_ab345afe: no other host takes it; wait named, never the last-resort spawn.
-                    result.placement_waits[row["id"]] = _kce.wait_reason(_excluded, _refusal)
+                    result.placement_waits[row["id"]] = _kce.wait_reason(row["id"], _excluded, _refusal)
                     continue
                 if not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])
