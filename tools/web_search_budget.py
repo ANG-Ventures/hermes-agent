@@ -350,21 +350,23 @@ def _maybe_page() -> None:
         d = _load()
         used = sum(d["counts"].values())
         level = None
+        claimed: list = []
         if used >= cap and "100" not in d["paged"]:
             level = "100"
-            d["paged"] += [x for x in ("80", "100") if x not in d["paged"]]
+            claimed = [x for x in ("80", "100") if x not in d["paged"]]
         elif used >= int(cap * PAGE_FRACTION + 0.999999) and "80" not in d["paged"]:
             level = "80"
-            d["paged"].append("80")
+            claimed = ["80"]
         if level is None:
             return
+        d["paged"] += claimed  # in-flight claim: no concurrent duplicate; released if the send fails
         _save(d)
     text = _page_text(d, used, cap, level)
     args = ["page", "--producer", PAGER_PRODUCER, "--key", d["day"], "--text", text,
             "--resolve-text", f"✅ **web_search budget** {d['day']}: new UTC day, budget reset"]
     if level == "100":
         args += ["--remind-h", "0"]  # same day's episode: send the exhaustion as its update
-    _dispatch_pager(args)
+    _dispatch_pager(args, release=claimed)
 
 
 def _title(session_id: str) -> str:
@@ -410,8 +412,19 @@ def _pager_script() -> Optional[Path]:
         return None
 
 
-def _dispatch_pager(args: list) -> None:
-    """Run episode_pager.py in a daemon thread (bounded); a missing script is a logged no-op."""
+def _release_claim(day: str, levels: list) -> None:
+    """A page that was not delivered is not paged: the next count or refusal retries it."""
+    with _locked():
+        d = _load()
+        if d["day"] != day:
+            return
+        d["paged"] = [x for x in d["paged"] if x not in levels]
+        _save(d)
+
+
+def _dispatch_pager(args: list, release: Optional[list] = None) -> None:
+    """Run episode_pager.py in a daemon thread (bounded); a missing script is a logged no-op.
+    ``release``: the levels claimed for this page, unclaimed when the pager fails or times out."""
     script = _pager_script()
     if script is None:
         logger.warning("web_search budget page skipped: episode_pager.py not found (%s %s)", args[0], args[4])
@@ -423,7 +436,11 @@ def _dispatch_pager(args: list) -> None:
                                  capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
             logger.info("web_search budget pager %s %s: rc=%s %s", args[0], args[4], out.returncode,
                         (out.stdout or out.stderr or "").strip()[:200])
+            ok = out.returncode == 0
         except Exception:  # noqa: BLE001
             logger.error("web_search budget pager %s failed", args[0], exc_info=True)
+            ok = False
+        if not ok and release:
+            _release_claim(args[4], release)
 
     threading.Thread(target=run, name="web-search-budget-pager", daemon=True).start()

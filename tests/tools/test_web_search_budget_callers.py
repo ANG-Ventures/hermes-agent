@@ -23,7 +23,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(b, "_caller_share", lambda: 0.4)  # 4 of 10 per caller
     monkeypatch.setattr(b, "_refusal_stop", lambda: 5)
     pages = []
-    monkeypatch.setattr(b, "_dispatch_pager", lambda args: pages.append(args))
+    monkeypatch.setattr(b, "_dispatch_pager", lambda args, release=None: pages.append(args))
     monkeypatch.setattr(b, "_pager_script", lambda: tmp_path / "episode_pager.py")
     monkeypatch.setattr(b, "_title", lambda sid: f"title of {sid}")
     b.pages = pages
@@ -334,6 +334,57 @@ def test_pager_runs_the_episode_pager_script(home, tmp_path, monkeypatch):
             break
         time.sleep(0.05)
     assert json.loads(out.read_text(encoding="utf-8-sig"))[:5] == ["page", "--producer", "web-search-budget", "--key", "2026-12-21"]
+
+
+def _paged_levels():
+    return json.loads(b._state_path().read_text(encoding="utf-8-sig"))["paged"]
+
+
+def test_a_failed_pager_run_releases_the_page_for_a_retry(home, tmp_path, monkeypatch):
+    """Prism f8de1182e528: a pager that exits nonzero must not leave the level marked paged."""
+    script = tmp_path / "episode_pager.py"
+    script.write_text("import sys\nsys.exit(1)\n")
+    monkeypatch.setattr(b, "_pager_script", lambda: script)
+    monkeypatch.setattr(b, "_dispatch_pager", _REAL_DISPATCH)
+    for _ in range(10):
+        b.record_call("exa", who(f"s{_ % 4}"))  # 10/10: 80 and 100 both claimed, both sends fail
+    for _ in range(200):
+        if _paged_levels() == []:
+            break
+        time.sleep(0.05)
+    assert _paged_levels() == []
+    out = tmp_path / "argv.json"
+    script.write_text(f"import json, sys\nopen({str(out)!r}, 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n")
+    assert b.budget_exceeded("exa", who("late"))  # the next refusal retries the exhaustion page
+    for _ in range(200):
+        if out.exists():
+            break
+        time.sleep(0.05)
+    sent = json.loads(out.read_text(encoding="utf-8-sig"))
+    assert "spent" in sent[sent.index("--text") + 1]
+    time.sleep(0.2)
+    assert "100" in _paged_levels()
+
+
+def test_an_open_breaker_still_counts_the_refusal_toward_the_stop(home, monkeypatch):
+    """Prism c1cb4034033c (r3): an open breaker must not hide a spent budget from the refusal streak."""
+    from plugins.web import keyless_mcp
+    from tools import web_backend_breaker
+    monkeypatch.setattr(web_tools, "_load_web_config", lambda: {"backend": "exa"})
+    monkeypatch.setattr(web_tools, "_ensure_web_plugins_loaded", lambda: None)
+    monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: _ExaBoom())
+    monkeypatch.setattr("agent.web_search_provider.get_provider_env",
+                        lambda name: "exa-key" if name == "EXA_API_KEY" else "")
+    monkeypatch.setattr("agent.web_search_registry._keyless_tier_enabled", lambda: True)
+    monkeypatch.setattr(web_backend_breaker, "open_until", lambda name: time.time() + 3600)
+    monkeypatch.setenv("HERMES_SESSION_ID", "breaker-sid")
+    for _ in range(10):
+        b.record_call("exa", who("someone-else"))  # the day is spent
+    ring_ok = {"success": True, "data": {"web": [{"url": "https://ring.example"}]}}
+    with patch.object(keyless_mcp, "search_with_failover", return_value=ring_ok) as ring:
+        outs = [json.loads(web_tools.web_search_tool(f"company {i}", limit=2)) for i in range(8)]
+    assert ring.call_count == 5
+    assert all("stop searching" in o["error"] for o in outs[5:])
 
 
 # ── 5. web_extract of a search-engine results page bills the same budget ──────

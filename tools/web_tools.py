@@ -335,15 +335,19 @@ def _breaker_search(provider, query: str, limit: int) -> dict:
     from tools import web_backend_breaker as _bb
     from tools import web_search_budget as _budget
 
-    until = _bb.open_until(provider.name)
-    if until:
-        return {"success": False, "error": _bb.skip_error(provider.name, until)}
     from tools.web_tools_rescue import _bills_nothing
     # A vendor in keyless mode (Exa's or Tavily's free tier) bills nothing: no budget, no share.
-    if not _bills_nothing(provider.name):
+    billed = not _bills_nothing(provider.name)
+    # Budget before the breaker: a refused call must mark the refusal (and grow the caller's
+    # streak) even while the breaker is open, or the storm runs the keyless rescue for an hour.
+    if billed:
         refusal = _budget.budget_exceeded(provider.name)
         if refusal:  # budget_exceeded logged it with the caller
             return {"success": False, "error": refusal}
+    until = _bb.open_until(provider.name)
+    if until:
+        return {"success": False, "error": _bb.skip_error(provider.name, until)}
+    if billed:
         _budget.record_call(provider.name)
     try:
         resp = provider.search(query, limit)
