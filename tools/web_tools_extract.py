@@ -149,8 +149,8 @@ def _extract_timeout_seconds() -> float:
 def _admit_paid_extract(provider_name: str, fetch_urls: List[str]) -> Optional[List[dict]]:
     """Daily paid-extract URL cap (tools/web_extract_budget.py, t_89784cea). None = send the batch.
 
-    On a refusal every URL gets an error entry; a website-policy-blocked URL keeps its policy
-    refusal (``blocked_by_policy``) and is never counted, so no fallback or rescue fetches it."""
+    Every URL sent is counted. On a refusal every URL gets an error entry; a website-policy-blocked
+    URL keeps its policy refusal (``blocked_by_policy``), so no fallback or rescue fetches it."""
     from tools import web_extract_budget as _xb
     from tools.website_policy import check_website_access as _check_site
     if not _xb.billed(provider_name):
@@ -164,7 +164,7 @@ def _admit_paid_extract(provider_name: str, fetch_urls: List[str]) -> Optional[L
         if hit:
             blocked[i] = {**_result_entry(url, hit["message"]),
                           "blocked_by_policy": {k: hit[k] for k in ("host", "rule", "source")}}
-    refusal = _xb.admit(provider_name, len(fetch_urls) - len(blocked))
+    refusal = _xb.admit(provider_name, len(fetch_urls))
     if not refusal:
         return None
     return [blocked.get(i) or _result_entry(u, refusal) for i, u in enumerate(fetch_urls)]
@@ -183,7 +183,7 @@ async def _breaker_extract(provider, fetch_urls: List[str], format: Optional[str
     until = _bb.open_until(provider.name)
     if until:
         return [_result_entry(u, _bb.skip_error(provider.name, until)) for u in fetch_urls]
-    refused = _admit_paid_extract(provider.name, fetch_urls)
+    refused = await asyncio.to_thread(_admit_paid_extract, provider.name, fetch_urls)
     if refused:
         return refused
     try:

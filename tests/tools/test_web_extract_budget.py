@@ -1,8 +1,10 @@
-"""Paid web_extract daily URL budget + #alerts pages at 80 % / 100 % (t_89784cea)."""
+"""Paid web_extract daily URL budget (t_89784cea): one ledger and one cap per host (the root
+config), a per-tree share, counted and refused in one locked step. Paging is a home cron's job."""
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import sys
 import textwrap
@@ -17,20 +19,30 @@ REPO = Path(__file__).resolve().parents[2]
 @pytest.fixture
 def xb(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     import tools.web_extract_budget as b
+    import tools.web_search_budget as s
     monkeypatch.setattr(b, "_budget", lambda: 10)
-    monkeypatch.setattr(b, "_caller_share", lambda: 0)  # share tested on its own below
+    monkeypatch.setattr(b, "CALLER_SHARE", 0)  # share tested on its own below
     monkeypatch.setattr(b, "billed", lambda name: name in b.PAID_PROVIDERS)
+    monkeypatch.setattr(s, "caller", lambda: s.Caller(tree="tree-1", delegation="", card=""))
     monkeypatch.setattr("tools.web_backend_breaker.open_until", lambda name: None)
     monkeypatch.setattr("tools.website_policy.check_website_access", lambda url: None)
-    pages = []
-    monkeypatch.setattr(b, "_pager", lambda *args: pages.append(args))
-    b.pages = pages
     return b
 
 
+def _as(monkeypatch, tree):
+    import tools.web_search_budget as s
+    monkeypatch.setattr(s, "caller", lambda: s.Caller(tree=tree, delegation="", card=""))
+
+
+def _ledger_path(home):
+    return Path(home) / "state" / "web_extract_budget.json"
+
+
 def _state(xb):
-    return json.loads(xb._state_path().read_text())
+    from tools.web_search_budget import _state_path
+    return json.loads(_state_path(name=xb.LEDGER).read_text())
 
 
 def _provider(name="firecrawl"):
@@ -49,7 +61,7 @@ def _extract(provider, urls):
 def test_extract_counts_each_url_against_the_budget(xb):
     _extract(_provider(), ["https://a.example/1", "https://a.example/2", "https://a.example/3"])
     assert _state(xb)["counts"] == {"firecrawl": 3}
-    assert sum(_state(xb)["callers"].values()) == 3
+    assert _state(xb)["callers"]["tree-1"]["count"] == 3
 
 
 def test_extract_over_the_budget_is_refused_without_calling_the_vendor(xb):
@@ -57,101 +69,133 @@ def test_extract_over_the_budget_is_refused_without_calling_the_vendor(xb):
     provider = _provider()
     results = _extract(provider, ["https://a.example/1"])
     provider.extract.assert_not_called()
-    assert results[0]["error"] and "daily budget reached (10/10" in results[0]["error"]
+    err = results[0]["error"]
+    assert err and "paid extract budget is spent (10/10" in err and "resets 00:00 UTC" in err
 
 
 def test_a_batch_that_would_cross_the_cap_is_refused_and_not_counted(xb):
     assert xb.admit("firecrawl", 8) is None
     assert xb.admit("firecrawl", 3)
     assert _state(xb)["counts"] == {"firecrawl": 8}
+    assert _state(xb)["callers"]["tree-1"]["refused"] == 1
     assert xb.admit("firecrawl", 2) is None
 
 
-def test_free_providers_are_never_counted_or_refused(xb):
+def test_free_providers_are_never_counted_or_refused(xb, tmp_path):
     for _ in range(20):
         assert xb.admit("searxng", 5) is None
-    assert not xb._state_path().exists() or _state(xb)["counts"] == {}
+    assert not _ledger_path(tmp_path).exists()
 
 
-def test_zero_budget_disables_the_guard(xb, monkeypatch):
+def test_zero_budget_disables_the_guard(xb, monkeypatch, tmp_path):
     monkeypatch.setattr(xb, "_budget", lambda: 0)
     for _ in range(50):
         assert xb.admit("firecrawl", 1) is None
-    assert xb.pages == []
+    assert not _ledger_path(tmp_path).exists()
 
 
-def test_pages_once_at_80_and_once_at_100_percent(xb):
-    for _ in range(7):
-        xb.admit("firecrawl", 1)
-    assert xb.pages == []
-    xb.admit("firecrawl", 1)  # 8/10 = 80 %
-    assert [p[1] for p in xb.pages] == ["web-extract-budget:80"]
-    xb.admit("firecrawl", 1)  # 9/10: no new page
-    assert len(xb.pages) == 1
-    xb.admit("firecrawl", 1)  # 10/10 = 100 %
-    assert [p[1] for p in xb.pages] == ["web-extract-budget:80", "web-extract-budget:100"]
-    assert xb.pages[-1][0] == "page" and "10/10" in xb.pages[-1][2]
-
-
-def test_a_refusal_pages_100_when_the_count_never_reached_it(xb):
-    xb.admit("firecrawl", 9)
-    assert xb.admit("firecrawl", 5)  # 9 + 5 > 10: refused
-    assert [p[1] for p in xb.pages] == ["web-extract-budget:80", "web-extract-budget:100"]
-    xb.admit("firecrawl", 5)
-    assert len(xb.pages) == 2
-
-
-def test_new_day_clears_the_open_pages_and_resets_the_count(xb, monkeypatch):
+def test_the_tool_does_not_page(xb, monkeypatch):
+    calls = []
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a))
     xb.admit("firecrawl", 10)
-    monkeypatch.setattr(xb, "_today", lambda: "2099-01-01")
+    assert xb.admit("firecrawl", 1)
+    assert calls == []
+    assert set(_state(xb)) == {"day", "counts", "callers"}
+
+
+def test_new_utc_day_resets_the_count(xb, monkeypatch):
+    xb.admit("firecrawl", 10)
+    monkeypatch.setattr("tools.web_search_budget._today", lambda: "2099-01-01")
     assert xb.admit("firecrawl", 1) is None
-    clears = [p for p in xb.pages if p[0] == "clear"]
-    assert sorted(p[1] for p in clears) == ["web-extract-budget:100", "web-extract-budget:80"]
     assert _state(xb)["counts"] == {"firecrawl": 1}
 
 
-def test_caller_is_recorded_from_the_session(xb, monkeypatch):
-    monkeypatch.setenv("HERMES_SESSION_ID", "sess-abc")
+def test_counted_line_names_the_tree_delegation_and_card(xb, monkeypatch, caplog):
+    import tools.web_search_budget as s
+    monkeypatch.setattr(s, "caller", lambda: s.Caller(tree="root-1", delegation="child-1", card="t_abcd"))
+    caplog.set_level(logging.INFO, logger="tools.web_extract_budget")
     xb.admit("firecrawl", 2)
-    assert _state(xb)["callers"] == {"sess-abc": 2}
+    assert _state(xb)["callers"]["root-1"] == {"count": 2, "refused": 0, "delegation": "child-1", "card": "t_abcd"}
+    assert any("tree=root-1 delegation=child-1 card=t_abcd" in r.getMessage() for r in caplog.records)
 
 
-# --- one caller cannot spend the day (review finding 2) ------------------------------------------
+# --- one caller tree cannot spend the day ---------------------------------------------------------
 
-def test_one_caller_over_its_share_is_refused_and_others_still_served(xb, monkeypatch):
-    monkeypatch.setattr(xb, "_caller_share", lambda: 0.5)  # 5 of 10
-    assert xb.admit("firecrawl", 5, caller="runaway") is None
-    refusal = xb.admit("firecrawl", 1, caller="runaway")
-    assert refusal and "per-caller share" in refusal and "web.extract_caller_share" in refusal
-    assert xb.admit("firecrawl", 4, caller="someone-else") is None
-    assert _state(xb)["callers"] == {"runaway": 5, "someone-else": 4}
+def test_one_tree_over_its_share_is_refused_and_others_still_served(xb, monkeypatch):
+    monkeypatch.setattr(xb, "CALLER_SHARE", 0.5)  # 5 of 10
+    _as(monkeypatch, "runaway")
+    assert xb.admit("firecrawl", 5) is None
+    refusal = xb.admit("firecrawl", 1)
+    assert refusal and "used its share (5/5" in refusal and "CALLER_SHARE=0.5" in refusal
+    _as(monkeypatch, "someone-else")
+    assert xb.admit("firecrawl", 4) is None
+    callers = _state(xb)["callers"]
+    assert (callers["runaway"]["count"], callers["someone-else"]["count"]) == (5, 4)
 
 
-def test_default_share_is_a_named_constant_below_the_whole_day():
+def test_children_of_one_tree_share_one_allowance(tmp_path, monkeypatch):
+    """Prism 66d614edf851: a delegated child is charged to its tree root, not a fresh caller."""
+    from agent.delegation_context import delegated_child_context
     import tools.web_extract_budget as b
-    assert 0 < b.DEFAULT_CALLER_SHARE < 1
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "root-sid")
+    monkeypatch.setattr(b, "_budget", lambda: 10)
+    monkeypatch.setattr(b, "CALLER_SHARE", 0.5)
+    monkeypatch.setattr(b, "billed", lambda name: True)
+    for child in ("c1", "c2"):
+        with delegated_child_context(child):
+            assert b.admit("firecrawl", 2) is None
+    with delegated_child_context("c3"):
+        assert b.admit("firecrawl", 2)  # 4 + 2 > 5
+    assert _state(b)["callers"]["root-sid"]["count"] == 4
+
+
+def test_share_is_a_named_constant_below_the_whole_day():
+    import tools.web_extract_budget as b
+    assert 0 < b.CALLER_SHARE < 1
     from hermes_cli.config_defaults import DEFAULT_CONFIG
-    assert DEFAULT_CONFIG["web"]["extract_caller_share"] == b.DEFAULT_CALLER_SHARE
     assert DEFAULT_CONFIG["web"]["extract_daily_budget"] == b.DEFAULT_DAILY_BUDGET
+    assert "extract_caller_share" not in DEFAULT_CONFIG["web"]
 
 
-# --- the count is one per host and safe across processes (review findings 1 and 3) ---------------
+# --- one ledger and one cap per host ---------------------------------------------------------------
 
 def test_profiles_on_one_host_share_the_root_ledger(tmp_path, monkeypatch):
+    import tools.web_search_budget as s
     import tools.web_extract_budget as b
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "athena"))
-    assert b._state_path() == tmp_path / "state" / "web_extract_budget.json"
+    assert s._state_path(name=b.LEDGER) == tmp_path / "state" / "web_extract_budget.json"
+
+
+def test_a_profile_config_value_does_not_change_the_enforced_cap(tmp_path, monkeypatch):
+    """Prism 9e1918f3a25a: the cap comes from the root config.yaml only."""
+    import tools.web_search_budget as s
+    import tools.web_extract_budget as b
+    (tmp_path / "profiles" / "athena").mkdir(parents=True)
+    (tmp_path / "config.yaml").write_text("web:\n  extract_daily_budget: 2\n")
+    (tmp_path / "profiles" / "athena" / "config.yaml").write_text("web:\n  extract_daily_budget: 100\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "athena"))
+    monkeypatch.setattr(b, "billed", lambda name: True)
+    monkeypatch.setattr(b, "CALLER_SHARE", 0)
+    monkeypatch.setattr(s, "caller", lambda: s.Caller(tree="t", delegation="", card=""))
+    assert b._budget() == 2
+    assert b.admit("firecrawl", 2) is None
+    msg = b.admit("firecrawl", 1)
+    assert msg and "2/2" in msg
 
 
 _WORKER = textwrap.dedent("""
     import sys
     sys.path.insert(0, {repo!r})
     import tools.web_extract_budget as b
+    import tools.web_search_budget as s
     b._budget = lambda: {cap}
-    b._caller_share = lambda: 0
+    b.CALLER_SHARE = 0
     b.billed = lambda name: True
-    b._pager = lambda *a: None
-    ok = sum(1 for _ in range({n}) if b.admit("firecrawl", 1, caller="p") is None)
+    s.caller = lambda: s.Caller(tree="p", delegation="", card="")
+    ok = sum(1 for _ in range({n}) if b.admit("firecrawl", 1) is None)
     print(ok)
 """)
 
@@ -169,15 +213,13 @@ def _run_two_processes(tmp_path, cap, n):
 def test_two_processes_lose_no_counts(tmp_path):
     admitted = _run_two_processes(tmp_path, cap=100000, n=150)
     assert admitted == [150, 150]
-    state = json.loads((tmp_path / "state" / "web_extract_budget.json").read_text())
-    assert state["counts"]["firecrawl"] == 300
+    assert json.loads(_ledger_path(tmp_path).read_text())["counts"]["firecrawl"] == 300
 
 
 def test_two_processes_cannot_admit_past_the_cap(tmp_path):
     admitted = _run_two_processes(tmp_path, cap=120, n=100)
     assert sum(admitted) == 120
-    state = json.loads((tmp_path / "state" / "web_extract_budget.json").read_text())
-    assert state["counts"]["firecrawl"] == 120
+    assert json.loads(_ledger_path(tmp_path).read_text())["counts"]["firecrawl"] == 120
 
 
 # --- only billed routes are counted (Prism cac640c4083a) -----------------------------------------
@@ -185,10 +227,17 @@ def test_two_processes_cannot_admit_past_the_cap(tmp_path):
 def test_free_tier_route_of_a_paid_vendor_is_not_billed(monkeypatch):
     import tools.web_extract_budget as b
     monkeypatch.setattr("plugins.web.keyless_mcp.provider_tier", lambda name: "free")
-    assert b.billed("exa") is False and b.billed("tavily") is False
+    assert b.billed("exa") is False and b.billed("tavily") is False and b.billed("keenable") is False
     monkeypatch.setattr("plugins.web.keyless_mcp.provider_tier", lambda name: "paid")
     assert b.billed("exa") is True and b.billed("tavily") is True
     assert b.billed("searxng") is False
+
+
+def test_keyed_keenable_is_billed(monkeypatch):
+    """Prism d4bcd4468504: keenable is not in PAID_PROVIDERS, but its keyed route is paid."""
+    import tools.web_extract_budget as b
+    monkeypatch.setattr("plugins.web.keyless_mcp.provider_tier", lambda name: "paid")
+    assert b.billed("keenable") is True
 
 
 def test_free_tier_extract_is_served_past_a_spent_budget(xb, monkeypatch):
@@ -259,9 +308,12 @@ def test_a_policy_blocked_url_in_a_refused_batch_never_reaches_rescue(xb, monkey
     assert results[1]["content"] == "via ring"
 
 
-def test_policy_blocked_urls_are_not_counted(xb, monkeypatch):
+def test_every_url_sent_to_the_vendor_is_counted(xb, monkeypatch):
+    """Prism 252e038b529f: the count equals what the paid vendor receives, blocked URLs included."""
     blocked = {"host": "b.example", "rule": "b.example", "source": "config", "message": "Blocked by website policy"}
     monkeypatch.setattr("tools.website_policy.check_website_access",
                         lambda url: blocked if "b.example" in url else None)
-    _extract(_provider(), ["https://b.example/", "https://a.example/1"])
-    assert _state(xb)["counts"] == {"firecrawl": 1}
+    provider = _provider()
+    _extract(provider, ["https://b.example/", "https://a.example/1"])
+    sent = provider.extract.call_args[0][0]
+    assert _state(xb)["counts"] == {"firecrawl": len(sent)} == {"firecrawl": 2}
