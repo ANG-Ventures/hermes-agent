@@ -67,14 +67,20 @@ def _root() -> Path:
     return Path(get_default_hermes_root())
 
 
-def _budget() -> int:
-    """The host's cap, from the ROOT config.yaml only (never a profile's)."""
+def root_cap(key: str, default: int) -> int:
+    """``web.<key>`` from the host's ROOT config.yaml only (never a profile's); shared with
+    tools/web_extract_budget.py so both caps come from one place."""
     try:
         from hermes_cli.config import read_host_root_config
         cfg = read_host_root_config()
-        return max(0, int((cfg.get("web") or {}).get("search_daily_budget", DEFAULT_DAILY_BUDGET)))
+        return max(0, int((cfg.get("web") or {}).get(key, default)))
     except Exception:  # noqa: BLE001 — config problems must never break tools
-        return DEFAULT_DAILY_BUDGET
+        return default
+
+
+def _budget() -> int:
+    """The host's cap, from the ROOT config.yaml only (never a profile's)."""
+    return root_cap("search_daily_budget", DEFAULT_DAILY_BUDGET)
 
 
 def _caller_cap(cap: int) -> int:
@@ -84,8 +90,8 @@ def _caller_cap(cap: int) -> int:
     return max(1, int(cap * CALLER_SHARE))
 
 
-def _state_path(home: Optional[Path] = None) -> Path:
-    p = (home or _root()) / "state" / "web_search_budget.json"
+def _state_path(home: Optional[Path] = None, name: str = "web_search_budget.json") -> Path:
+    p = (home or _root()) / "state" / name
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
 
@@ -101,7 +107,7 @@ def _reset_at() -> str:
 
 
 @contextlib.contextmanager
-def _ledger() -> Iterator[tuple[Path, dict]]:
+def _ledger(name: str = "web_search_budget.json") -> Iterator[tuple[Path, dict]]:
     """Read-modify-write of the host ledger under the portable cross-process file lock
     (fcntl / msvcrt). If that lock cannot be had, fail closed to this profile's own ledger
     (the pre-t_be4fe022 behaviour) rather than write the shared file unlocked. Rolls over on
@@ -110,14 +116,14 @@ def _ledger() -> Iterator[tuple[Path, dict]]:
     from hermes_cli.active_sessions import _FileLock
 
     with _LOCK:
-        path = _state_path()
+        path = _state_path(name=name)
         lock: contextlib.AbstractContextManager = _FileLock(path.with_name(path.name + ".lock"))
         try:
             lock.__enter__()
         except Exception:  # noqa: BLE001
             logger.warning("web_search budget: host ledger lock unavailable; using this profile's ledger")
             from hermes_constants import get_hermes_home
-            path, lock = _state_path(Path(get_hermes_home())), contextlib.nullcontext()
+            path, lock = _state_path(Path(get_hermes_home()), name), contextlib.nullcontext()
         try:
             try:
                 d = json.loads(path.read_text(encoding="utf-8-sig"))

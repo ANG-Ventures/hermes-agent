@@ -146,6 +146,30 @@ def _extract_timeout_seconds() -> float:
         return _DEFAULT_EXTRACT_TIMEOUT_S
 
 
+def _admit_paid_extract(provider_name: str, fetch_urls: List[str]) -> Optional[List[dict]]:
+    """Daily paid-extract URL cap (tools/web_extract_budget.py, t_89784cea). None = send the batch.
+
+    Every URL sent is counted. On a refusal every URL gets an error entry; a website-policy-blocked
+    URL keeps its policy refusal (``blocked_by_policy``), so no fallback or rescue fetches it."""
+    from tools import web_extract_budget as _xb
+    from tools.website_policy import check_website_access as _check_site
+    if not _xb.billed(provider_name):
+        return None
+    blocked: Dict[int, dict] = {}
+    for i, url in enumerate(fetch_urls):
+        try:
+            hit = _check_site(url)
+        except Exception:  # noqa: BLE001 — policy errors fail open like dispatch
+            hit = None
+        if hit:
+            blocked[i] = {**_result_entry(url, hit["message"]),
+                          "blocked_by_policy": {k: hit[k] for k in ("host", "rule", "source")}}
+    refusal = _xb.admit(provider_name, len(fetch_urls))
+    if not refusal:
+        return None
+    return [blocked.get(i) or _result_entry(u, refusal) for i, u in enumerate(fetch_urls)]
+
+
 async def _breaker_extract(provider, fetch_urls: List[str], format: Optional[str], timeout: float) -> List[dict]:
     """One ``provider.extract`` call (async or sync-in-thread) behind the 402/401 dead-backend
     breaker (fork #1562) and the ``web.extract_timeout`` cap. An open breaker skips the network
@@ -159,6 +183,9 @@ async def _breaker_extract(provider, fetch_urls: List[str], format: Optional[str
     until = _bb.open_until(provider.name)
     if until:
         return [_result_entry(u, _bb.skip_error(provider.name, until)) for u in fetch_urls]
+    refused = await asyncio.to_thread(_admit_paid_extract, provider.name, fetch_urls)
+    if refused:
+        return refused
     try:
         if inspect.iscoroutinefunction(provider.extract):
             coro = provider.extract(fetch_urls, format=format)

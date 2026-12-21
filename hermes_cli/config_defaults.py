@@ -505,6 +505,11 @@ DEFAULT_CONFIG = {
         # past the cap the primary is refused and the fallback chain serves. Protects a monthly
         # credit pool from one runaway day (2026-09-08: ~3,190 calls in 32 min). 0 = off.
         "search_daily_budget": 300,
+        # Max URLs per UTC day, per host, sent to a PAID extract vendor on its keyed route
+        # (firecrawl/tavily/exa/...). Read from the ROOT config.yaml only; a profile's value is
+        # ignored. A batch that would pass it is refused and a free fallback or the keyless rescue
+        # serves it (tools/web_extract_budget.py, t_89784cea, reasons beside its default). 0 = off.
+        "extract_daily_budget": 1000,
         # PDFs (.pdf path or HEAD Content-Type: application/pdf) are downloaded
         # and read locally (pymupdf, else pdftotext) instead of sent to a paid
         # extract vendor that bills per page. false restores vendor dispatch.
