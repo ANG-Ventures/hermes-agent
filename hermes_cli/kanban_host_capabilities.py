@@ -560,8 +560,8 @@ _SKILL_LIST_RE = re.compile(r"\bskills[ \t:]+", re.IGNORECASE)
 _LIST_NAME_RE = re.compile(r"[\w][\w.-]*")
 
 
-def _skill_list_segment(text: str, start: int) -> str:
-    """The list text from ``start`` with its parenthesised notes removed."""
+def _skill_list_segment(text: str, start: int) -> Tuple[str, int]:
+    """``(list text from start with its parenthesised notes removed, index where the list ends)``."""
     out, depth, i, n = [], 0, start, len(text)
     while i < n:
         c = text[i]
@@ -579,14 +579,15 @@ def _skill_list_segment(text: str, start: int) -> str:
                 break
             out.append(c)
         i += 1
-    return "".join(out)
+    return "".join(out), i
 
 
 def listed_skill_names(body: Optional[str]) -> frozenset:
     """Every lower-cased word in a ``skills a, b and c`` list of the body."""
-    out, text = set(), body or ""
-    for m in _SKILL_LIST_RE.finditer(text):
-        seg = _skill_list_segment(text, m.end())
+    out, text, pos = set(), body or "", 0
+    # Resume after each scanned list, so a ``skills`` marker inside its note starts no list (Prism 501dbdcaeadb).
+    while (m := _SKILL_LIST_RE.search(text, pos)) is not None:
+        seg, pos = _skill_list_segment(text, m.end())
         out.update(w.strip(".`'\"").lower() for w in _LIST_NAME_RE.findall(seg.replace("`", " ")))
     return frozenset(out)
 

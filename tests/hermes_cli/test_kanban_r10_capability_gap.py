@@ -121,6 +121,14 @@ def test_delimiter_inside_a_note_does_not_end_the_list(ctx):
     assert v.only and not set(v.only) & MSA2, v
 
 
+def test_skills_marker_inside_a_note_does_not_start_a_list():
+    """Prism 501dbdcaeadb: a ``skills`` marker inside a list's note is note text, not a second list."""
+    got = khc.listed_skill_names("skills house-floor-plan (see also skills fleet-cameras), blender-headless-render.")
+    assert got == {"house-floor-plan", "blender-headless-render"}, got
+    got = khc.listed_skill_names("skills a-one (x; skills fleet-cameras. y), b-two; then skills c-three.")
+    assert got == {"a-one", "b-two", "c-three"}, got
+
+
 def test_control_body_still_spills_to_the_whole_pool(ctx):
     v = khc.evaluate(_body("control_spills"), (), ctx)
     assert v == khc.Verdict(), v
