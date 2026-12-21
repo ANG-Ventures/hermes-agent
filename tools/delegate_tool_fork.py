@@ -372,15 +372,16 @@ def fork_eligible(
         return False, "seat_known"   # an OpenAI-seat or direct lane reports no seat; its account is the session id / key
     served_at = getattr(parent, "last_served_at", None)
     if openai_seat or direct:   # warm only if the parent's last served call was on THIS provider (F91 low)
-        on = getattr(parent, "last_served_on", None)
-        served_at = on[1] if isinstance(on, tuple) and len(on) == 2 and on[0] == provider else None
+        on = getattr(parent, "last_served_on", None)   # direct: (provider, at, model); the model must be the current one
+        served_at = on[1] if isinstance(on, tuple) and len(on) == (3 if direct else 2) and on[0] == provider and (
+            not direct or on[2] == getattr(parent, "model", None)) else None
     # warm: now - last_served_at < ttl - 300. A 5m parent gets a negative window and NEVER
     # forks. INTENTIONAL (spec pass-2 RC-2): forks are for human-paced 1h sessions;
     # a machine-paced 5m source's fork is refused. Do not "fix" the margin.
     now = time.time() if now is None else now
     if direct:
-        # Owner rule: a lane with a prompt cache is never forked cold. Its cache seen or not yet known: the parent's
-        # last call on it must be inside the measured bound. Measured no cache: nothing to miss, no bound.
+        # Owner rule: a lane with a prompt cache is never forked cold. Any lane without a measured "none" row: the
+        # parent's last call on it, on this model, must be inside the bound. Measured no cache: nothing to miss.
         if direct_lane_cache_class(parent, provider) != "none" and (
                 not isinstance(served_at, (int, float)) or now - served_at >= direct_warm_bound_s(parent)):
             return False, "warm"

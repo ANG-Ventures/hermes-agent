@@ -738,7 +738,7 @@ OPENAI_SEAT_AFFINITY_TTL_S = 3600
 _AGGREGATOR_PROVIDERS = frozenset({"openrouter"})
 _AGGREGATOR_HOSTS = ("openrouter.ai",)
 _DIRECT_API_MODES = frozenset({"chat_completions", "codex_responses", "anthropic_messages"})
-#: Warm bound for a direct lane that caches (or is not yet known not to) and has no measured row below: the
+#: Warm bound for every direct lane with no measured row below (unmeasured = treated as caching): the
 #: shortest warm life measured on a direct lane (redpill with a cache key: warm at 30 s, cold at 60 s, t_c503c92a).
 DIRECT_API_WARM_BOUND_S = 30
 #: Measured per lane (t_c503c92a idle probes, 2026-12-21), on what a FORK sends (the parent's session id and cache
@@ -746,14 +746,11 @@ DIRECT_API_WARM_BOUND_S = 30
 #: 10 and 20 min idle: 20 min less the 5 min margin of _WARM_MARGIN_S in tools/delegate_tool_fork.py; 30 min was not
 #: measured). redpill: KEYED sends hit at 5, 15 and 30 s and missed at 60 s, so 30; live fork children read 10176 of
 #: ~10.4k cached at ~1 s idle. (Its UNKEYED probes hit at random, 0 at 5 s and 15 s, 4480 at 10 s and 20 s: that is
-#: not what a fork sends.) The row is kept explicit, not left to DIRECT_API_WARM_BOUND_S, so the measured class
-#: "cached" outranks zero-read follow-ups. None: a lane measured with no cache read on what the fork sends; the fork
-#: runs labelled "no cache on this lane" (owner rule). No lane is measured that way today.
+#: not what a fork sends.) The row is kept explicit, not left to DIRECT_API_WARM_BOUND_S, so it records the
+#: measurement. None: a lane measured with no cache read on what the fork sends; the fork runs
+#: labelled "no cache on this lane" (owner rule). No lane is measured that way today. A lane's own zero reads never
+#: class it "none" (a prompt under the provider's minimum cacheable size reads zero on a caching lane).
 DIRECT_LANE_WARM_BOUND_S = {"refuseless": 15 * 60, "redpill": 30}
-#: A follow-up call this soon after the previous one re-sends a warm prefix: if two such calls read nothing,
-#: the lane has no prompt cache (a cached lane reads it). Tool-loop follow-ups are seconds apart.
-DIRECT_COLD_FOLLOWUP_S = 120
-DIRECT_NO_CACHE_FOLLOWUPS = 2
 
 
 def _lane_name(agent) -> str:
@@ -807,28 +804,6 @@ def direct_api_lane(agent) -> str:
     return name
 
 
-def _note_direct_lane_cache(agent, pending, usage) -> None:
-    """Per lane: did a call read the prompt cache, and how many quick follow-ups read nothing."""
-    provider, prev_at, at = pending
-    from agent.usage_pricing import CanonicalUsage, normalize_usage
-
-    try:
-        if not isinstance(usage, CanonicalUsage):
-            usage = normalize_usage(usage, provider=getattr(agent, "provider", None),
-                                    api_mode=getattr(agent, "api_mode", None))
-        read = int(usage.cache_read_tokens or 0)
-    except Exception:
-        return   # no usage read: nothing learned about the lane
-    state = getattr(agent, "_direct_lane_cache", None)
-    if not isinstance(state, dict) or state.get("lane") != provider:
-        state = {"lane": provider, "reads": 0, "cold_followups": 0}
-    if read > 0:
-        state["reads"] += 1
-    elif isinstance(prev_at, (int, float)) and at - prev_at < DIRECT_COLD_FOLLOWUP_S:
-        state["cold_followups"] += 1
-    agent._direct_lane_cache = state
-
-
 def direct_warm_bound_s(agent) -> int:
     """The warm bound for ``agent``'s direct lane: its measured row, else :data:`DIRECT_API_WARM_BOUND_S`."""
     bound = DIRECT_LANE_WARM_BOUND_S.get(_lane_name(agent))
@@ -836,17 +811,12 @@ def direct_warm_bound_s(agent) -> int:
 
 
 def direct_lane_cache_class(agent, provider) -> str:
-    """``"cached"`` (a call read the cache), ``"none"`` (a lane measured with no affinity, or quick follow-ups that
-    read nothing: no cache to miss), else ``"unknown"``."""
+    """From the measured row only: ``"none"`` (measured no cache read), ``"cached"``, else ``"unknown"`` (bounded
+    like a caching lane)."""
     lane = _lane_name(agent)
-    if lane in DIRECT_LANE_WARM_BOUND_S:   # a measured row outranks what the parent's own calls suggest
+    if lane in DIRECT_LANE_WARM_BOUND_S:
         return "none" if DIRECT_LANE_WARM_BOUND_S[lane] is None else "cached"
-    state = getattr(agent, "_direct_lane_cache", None)
-    if not isinstance(state, dict) or state.get("lane") != provider:
-        return "unknown"
-    if state.get("reads"):
-        return "cached"
-    return "none" if state.get("cold_followups", 0) >= DIRECT_NO_CACHE_FOLLOWUPS else "unknown"
+    return "unknown"
 
 
 def _fork_wire_binding(agent):
@@ -885,13 +855,10 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
         # last_served_on only: a Claude lane's fork_eligible reads last_served_at, which this serve must not touch
         agent.last_served_on = (provider, time.time())   # warm = served on THIS provider (F91)
         return
-    if provider == _provider_of(agent) and direct_api_lane(agent):   # t_c503c92a: no seat, serve time + cache read
+    if provider == _provider_of(agent) and direct_api_lane(agent):   # t_c503c92a: no seat; warm = this provider+model
         import time
 
-        prev = getattr(agent, "last_served_on", None)
-        prev_at = prev[1] if isinstance(prev, tuple) and len(prev) == 2 and prev[0] == provider else None
-        agent.last_served_on = (provider, time.time())
-        agent._direct_lane_pending = (provider, prev_at, agent.last_served_on[1])   # read by note_main_turn_cache_split
+        agent.last_served_on = (provider, time.time(), getattr(agent, "model", None))
         return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
     if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N),
@@ -917,10 +884,6 @@ def note_main_turn_cache_split(agent, usage) -> None:
     apx bills 1h unless the seat is in overage, whatever ttl the request asked for, so a
     fork's warm window comes from this split, not ``_cache_ttl``. A response that wrote
     nothing leaves the last split in place (a pure read keeps the earlier write's ttl)."""
-    pending = getattr(agent, "_direct_lane_pending", None)
-    if isinstance(pending, tuple) and len(pending) == 3:   # t_c503c92a: the direct-lane call just served
-        agent._direct_lane_pending = None
-        _note_direct_lane_cache(agent, pending, usage)
     creation = getattr(usage, "cache_creation", None) if usage is not None else None
     if isinstance(creation, dict):
         one_h, five_m = creation.get("ephemeral_1h_input_tokens"), creation.get("ephemeral_5m_input_tokens")

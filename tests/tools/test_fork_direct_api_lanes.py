@@ -3,8 +3,9 @@
 A direct lane has no seat: one key, one endpoint, one model is one lane by construction. A fork is eligible when the
 child resolves the parent's lane name, endpoint, wire, credential and model. Owner rule: a lane with a prompt cache
 (refuseless and redpill measured: 2048 / 3648 cached tokens on a repeated prompt) is never forked cold, so the parent
-must have been served on it inside DIRECT_API_WARM_BOUND_S unless its own quick follow-up calls read no cache (then
-there is nothing to miss and the fork line says "no cache on this lane"). Relay lanes keep their own rules.
+must have been served on it, on the same model, inside its measured bound (DIRECT_API_WARM_BOUND_S when unmeasured).
+Only a lane MEASURED with no cache (a None row) forks at any idle, and its fork line says "no cache on this lane".
+Relay lanes keep their own rules.
 Driven through the real recorders, the real build path (``_build_child_agent``) and the real kwargs builder.
 """
 from __future__ import annotations
@@ -67,7 +68,8 @@ def _parent(cls, *, reads=(0, 2048), idle_s=10.0):
     for cached in reads:
         _serve(parent, lane, cached)
     if reads:
-        parent.last_served_on = (lane, parent.last_served_on[1] - idle_s)
+        on = parent.last_served_on
+        parent.last_served_on = (on[0], on[1] - idle_s, *on[2:])
     return parent
 
 
@@ -165,16 +167,6 @@ def test_a_direct_fork_cannot_change_model():
 # ── warm: a caching lane is never forked cold ───────────────────────────────
 
 
-def test_recorder_reads_the_lane_cache_class():
-    """A lane with no measured row (spark-glm53) is classed by the parent's own calls."""
-    cached = _parent("lan_vllm", reads=(0, 2048))
-    assert rh.direct_lane_cache_class(cached, "spark-glm53") == "cached"
-    unknown = _parent("lan_vllm", reads=(0,))
-    assert rh.direct_lane_cache_class(unknown, "spark-glm53") == "unknown"
-    none = _parent("lan_vllm", reads=(0, 0, 0))
-    assert rh.direct_lane_cache_class(none, "spark-glm53") == "none"
-
-
 @pytest.mark.parametrize("reads", [(0, 2048), (0,)])   # cache seen, or not known yet: both bounded
 @pytest.mark.parametrize("cls,idle_s,ok", [
     ("openai_wire_cached", 14 * 60, True),    # refuseless: measured warm at 5, 10 and 20 min idle
@@ -203,23 +195,25 @@ def test_redpill_is_a_caching_lane_with_its_keyed_30s_bound(reads, idle_s, ok):
     assert fork.fork_eligible(parent, _rt("openai_wire_tee"), {}) == ((True, "") if ok else (False, "warm"))
 
 
-def test_no_cache_lane_forks_at_any_idle():
+def test_zero_read_followups_do_not_class_a_lane_no_cache():
+    """Outside read on #1177: zero reads can be prompts under the minimum cacheable size on a caching lane. An
+    unmeasured lane keeps the 30 s bound, so six hours idle is refused."""
     parent = _parent("lan_vllm", reads=(0, 0, 0), idle_s=6 * 3600)
-    assert fork.fork_eligible(parent, _rt("lan_vllm"), {}) == (True, "")
+    assert rh.direct_lane_cache_class(parent, "spark-glm53") == "unknown"
+    assert fork.fork_eligible(parent, _rt("lan_vllm"), {}) == (False, "warm")
+
+
+def test_model_switch_inside_the_provider_is_cold():
+    """The warm stamp is (provider, time, model): the old model's warmth is not the new model's cache."""
+    parent = _parent("openai_wire_cached", idle_s=10.0)
+    assert parent.last_served_on[2] == "kimi-k3.1-pro-abliterated"
+    parent.model = "kimi-k3"
+    assert fork.fork_eligible(parent, _rt("openai_wire_cached", model="kimi-k3"), {}) == (False, "warm")
 
 
 def test_parent_never_served_on_the_lane_is_cold():
     parent = _parent("openai_wire_cached", reads=())
     assert fork.fork_eligible(parent, _rt("openai_wire_cached"), {}) == (False, "warm")
-
-
-def test_slow_cold_calls_do_not_prove_no_cache():
-    """A zero read long after the previous call is an expired cache, not a lane without one."""
-    parent = _parent("lan_vllm", reads=(0,))
-    for _ in range(3):
-        parent.last_served_on = ("spark-glm53", parent.last_served_on[1] - 10 * 60)
-        _serve(parent, "spark-glm53", 0)
-    assert rh.direct_lane_cache_class(parent, "spark-glm53") == "unknown"
 
 
 # ── the built child: parent's bytes AND the parent's cache scope ────────────
@@ -235,15 +229,18 @@ def test_direct_fork_child_is_built_and_carries_the_parent_cache_scope(cls):
         assert child.provider == parent.provider and child.base_url == parent.base_url
         assert fork.request_fingerprint(child) == fork.request_fingerprint(parent)
         assert _wire(child) == (parent_sid, parent_scope)
-        assert child._fork_lane_cache == "cached"
+        assert child._fork_lane_cache != "none"
     finally:
         child.close()
         parent.close()
 
 
 def test_no_cache_lane_fork_line_says_so(caplog):
-    parent = _parent("lan_vllm", reads=(0, 0, 0))
-    child = _build(parent)
+    """Only a measured None row classes a lane "none" (none today): it forks at any idle and the line says so."""
+    with patch.dict(rh.DIRECT_LANE_WARM_BOUND_S, {"spark-glm53": None}):
+        parent = _parent("lan_vllm", idle_s=6 * 3600)
+        assert fork.fork_eligible(parent, _rt("lan_vllm"), {}) == (True, "")
+        child = _build(parent)
     try:
         assert child._fork_lane_cache == "none"
         caplog.set_level(logging.INFO, logger="tools.delegate_tool")
@@ -290,7 +287,8 @@ def test_custom_colon_refuseless_parent_forks_after_a_minute_idle():
     parent.provider, parent.requested_provider = "custom", "custom:refuseless"
     for cached in (0, 2048):
         _serve(parent, "custom", cached)
-    parent.last_served_on = ("custom", parent.last_served_on[1] - 60.0)
+    on = parent.last_served_on
+    parent.last_served_on = (on[0], on[1] - 60.0, on[2])
     assert rh.direct_api_lane(parent) == "refuseless"
     assert fork.fork_eligible(parent, _rt("openai_wire_cached", provider="custom",
                                           requested_provider="custom:refuseless"), {}) == (True, "")
