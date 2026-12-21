@@ -92,6 +92,13 @@ PIN_COOLDOWN_BRANCH = "pin_cooldown"
 # code arms and retries, so no provider-name list (t_0acbfa66, Prism c86de1ea0efd).
 CREDIT_COOLDOWN_BRANCH = "credit_cooldown"
 CREDIT_COOLDOWN_CLASSES = frozenset({"quota_model", "pool_pressure"})
+# claude-duet has no seat signal either. Its refusals (NO_SLOT, KILL_SWITCH, a
+# lane refusal: nothing sent) class pool_pressure; once that cooldown passes the
+# next turn retries the lane, and a lane still refusing answers 503 at once and
+# re-arms with a doubled cooldown (t_64f7789f). Its conn class returns on the
+# transient branch already.
+DUET_COOLDOWN_BRANCH = "duet_cooldown"
+DUET_COOLDOWN_CLASSES = frozenset({"pool_pressure"})
 
 MIN = 60.0
 HOUR = 3600.0
@@ -959,6 +966,13 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
         return Decision(True, CREDIT_COOLDOWN_BRANCH,
                         f"credit lane ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
+    if state.cls in DUET_COOLDOWN_CLASSES:
+        from agent.duet_receipt import is_duet_provider
+
+        if is_duet_provider(_pin):
+            return Decision(True, DUET_COOLDOWN_BRANCH,
+                            f"claude-duet refusal ({state.cls}); cooldown elapsed, "
+                            "primary has no seat signal")
     reasons: List[str] = []
     exp: Optional[float] = None
     verdict: Optional[str] = None
@@ -1594,6 +1608,22 @@ def _credit_lane_body(row: Mapping[str, Any], seat_names: bool) -> str:
     return entry.cause.format(why=why, took=took, size=size)
 
 
+def _duet_entry(row: Mapping[str, Any]):
+    """The ``fallback_events.DuetCode`` row of a claude-duet failover, else None."""
+    if not row.get("duet_type"):
+        return None
+    from agent.fallback_events import duet_code_entry
+
+    return duet_code_entry(row.get("duet_code"), row.get("duet_type"))
+
+
+def _duet_body(row: Mapping[str, Any]) -> str:
+    """``every claude-duet turn slot busy at our provider (ours, not Anthropic),
+    nothing sent`` (t_64f7789f): the provider's own code, and for a lane name
+    it passed through, that name."""
+    return _duet_entry(row).cause.format(name=row.get("duet_code") or row.get("duet_type"))
+
+
 def _budget_cut_body(row: Mapping[str, Any], seat_names: bool) -> str:
     """``no first byte in 600 s on claude-alr (sub-vps-5)`` for a wall-budget cut
     (t_778185f3). The seat is the relay's ``x-pool-served-by`` when it answered
@@ -2079,6 +2109,9 @@ def _cause_body(row: Mapping[str, Any], seat_names: bool,
     if _credit_code(row):
         # The credit-lane relay stated cause and seat in its own body (t_4c447d32).
         return f"{prefix}{_credit_lane_body(row, seat_names)}, {window}", ()
+    if _duet_entry(row):
+        # The claude-duet provider named its own code (t_64f7789f).
+        return f"{prefix}{_duet_body(row)}, {window}", ()
     if _plain_provider(row):
         # The banner ends after the vendor's words when there are any (Ace,
         # 2026-09-27: no relay legs, no seats, nothing after the cause).
@@ -2346,6 +2379,10 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
         from agent.fallback_events import credit_lane_head
 
         return credit_lane_head(ccode, row.get("credit_exc"))
+    duet = _duet_entry(row)
+    if duet:
+        # The claude-duet provider's own code names what happened (t_64f7789f).
+        return duet.head
     door = door_head(row)
     if door:
         return door
@@ -2509,6 +2546,8 @@ def format_recovery_rider(row: Mapping[str, Any], *, seat_names: bool = True) ->
         return f"pinned seat's quota cooldown passed; retrying primary ({expect}), {dwell}"
     if branch == CREDIT_COOLDOWN_BRANCH:
         return f"credit lane cooldown passed; retrying primary ({expect}), {dwell}"
+    if branch == DUET_COOLDOWN_BRANCH:
+        return f"Duet refusal cooldown passed; retrying primary ({expect}), {dwell}"
     return f"branch ?{on_seat} ({expect}), {dwell}"
 
 
