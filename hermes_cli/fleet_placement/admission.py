@@ -81,6 +81,8 @@ class Lease:
     # GrowthReport tuples, oldest first; charged by growth_balance() INSTEAD of need.ram_gb, at any age.
     growth: tuple = ()
     growth_owner: Optional[str] = None   # the authenticated door identity (``ci@<host>``) whose door rows it covers
+    # t_1e5701d1 (598bc0706042): the ledger row's consumer. A door row nets a growth item only when it is the owner's.
+    consumer: Optional[str] = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,10 +112,11 @@ class GrowthReport:
 GROWTH_SKEW_S = 10.0
 
 
-def _door_unit(job_id, owner: str) -> Optional[str]:
+def _door_unit(job_id, owner: str, consumer: Optional[str] = None) -> Optional[str]:
     """The door unit id of a ledger row booked by allocd's start door for ``owner`` (job_id
-    ``["door", owner, unit]``), else None. Only the door writes that shape, under the owner's own token."""
-    if not isinstance(job_id, str) or not job_id.startswith('["door",'):
+    ``["door", owner, unit]``, consumer ``owner``), else None. The door books that shape under the owner's own token;
+    the job_id text alone is not trusted (t_1e5701d1, 598bc0706042): the row's consumer must be the owner too."""
+    if consumer != owner or not isinstance(job_id, str) or not job_id.startswith('["door",'):
         return None
     try:
         v = json.loads(job_id)
@@ -405,7 +408,7 @@ def live_leases(leases: Iterable[Lease], host: str, sample_at: Optional[float], 
             if le.growth or le.commit_gb is not None:
                 continue
             for o in owners:
-                unit = _door_unit(le.job_id, o)
+                unit = _door_unit(le.job_id, o, le.consumer)
                 if unit is not None:
                     rest = sample_at is None or le.at > float(sample_at) - settle_s
                     doors[o][unit] = (le.at, float(le.need.ram_gb) if rest else 0.0)

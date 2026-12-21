@@ -2641,7 +2641,8 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
                                   gpu_mib=float(row.get("gpu_mb") or 0.0), source="lease")
         out.append(admission.Lease(host=host, job_class=str(row.get("job_class") or job_class_for(row["consumer"])), need=need,
                                    at=float(row["at"]) if _num(row.get("at")) else float("inf"),
-                                   job_id=row.get("job_id"), **_commit_fields(row), **_growth_fields(row)))
+                                   job_id=row.get("job_id"), consumer=row["consumer"], **_commit_fields(row),
+                                   **_growth_fields(row)))
     return out
 
 
@@ -2681,7 +2682,7 @@ def ledger_leases(path=None, *, now: Optional[float] = None, table: Optional[Hos
 # meanwhile. A release journals ONE ``released`` line (tail or deletion, chosen in the same lock section); a tail's
 # end journals nothing more, and a lapsed claim journals one ``expired`` line when its accounting ends.
 # Readings are stamped with allocd's receive time (its clock = the normalized sample clock); the producer's ``at``
-# is only sanity-checked. GET /demand carries the answer's ``at`` so a reader on another clock can shift them
+# is sanity-checked and orders the readings: one not newer than the last accepted is refused (t_1e5701d1). GET /demand carries the answer's ``at`` so a reader on another clock can shift them
 # (admission_demand.commitment_leases(now=)).
 # allocd never releases a live row on a reading (no orphan release); a row ends only by /release or its TTL.
 COMMIT_CLASS = "vm-commit"
@@ -2751,13 +2752,19 @@ def commit_claim(host: str, consumer: str, job_id: str, commit_gb: float, *, ttl
             leases = ledger_leases(p, now=now, table=table, root=root)
         except LedgerError as exc:
             return None, f"closed:ledger unreadable ({exc})"
+        # t_1e5701d1 (68de586b3ca2): a lease on a pressure_from guest is load on this box; fold the resource domain
+        # onto hid exactly as AdmitContext.for_host does, so admit(host=hid) charges it
         if hid.lower() in ci_growth_hosts(root=base):
             # t_ffdc1bd8: on a CI growth host a claim is judged only against a FRESH CI publication that predates
             # the sample (same flock as every CI door start and every publication); missing / stale refuses the
-            # claim, never a running job
+            # claim, never a running job. Judged BEFORE the domain fold: a guest's publication is not hid's (Prism
+            # 17b1d1a87664).
             refused = ci_growth_refusal(leases, hid, sample.at if sample is not None else None, now)
             if refused:
                 return None, refused
+        dom = domain_of(table, hid)
+        leases = [dataclasses.replace(le, host=hid) if le.host != hid and (table.declared_id(le.host) or le.host) in dom
+                  else le for le in leases]
         v = admission.admit(_sample_row(spec, sample), admission.Estimate(ram_gb=float(commit_gb), source=COMMIT_CLASS),
                             leases, host=hid, limits=_limits(spec), now=now)
         if not v.ok:
@@ -2794,6 +2801,12 @@ def commit_observe(reservation_id: str, resident_gb: float, at: float, *, owner:
         if _commit_until(row) <= now:
             raise PlacementError(f"{reservation_id}: no live commitment (expired at {_commit_until(row):.0f}: cancel "
                                  "the start)")
+        # t_1e5701d1 (e217a810e2a9): readings are ordered on the PRODUCER's clock, so a delayed or retried older
+        # reading never supersedes a newer one it crossed (it would be stamped later on this clock)
+        if _num(row.get("observed_at")) and float(at) <= float(row["observed_at"]):
+            raise PlacementError(f"{reservation_id}: reading at {float(at):.3f} is not newer than the stored one "
+                                 f"at {float(row['observed_at']):.3f} (superseded)")
+        row["observed_at"] = float(at)
         # Stamped on THIS clock (Prism 9836c8f8c212): the producer's ``at`` is the guest host's clock, while every
         # sample allocd admits on is normalized onto this one (samples_from_pressure). The receive time is never
         # earlier than the measurement, so a reading is never credited against a sample taken before it.
@@ -2953,7 +2966,7 @@ def ci_growth_publish(host: str, owner: str, report: Mapping, *, recv_at: float,
     with _locked(p, root=root):
         now = _now(now)
         doc = _read_ledger(p)
-        live, lines = _prune(doc["rows"], now)
+        live, lines = _prune(doc["rows"], now, admissions_path_for(p, None), root=root)
         row = next((r for r in live if r.get("job_class") == GROWTH_CLASS and r.get("consumer") == owner
                     and ((table.resolve(r["host"]) or r["host"]) == hid)), None)
         reps = [list(x) for x in (row or {}).get("growth") or []]
@@ -3162,26 +3175,45 @@ def _row_footprint(row: Mapping) -> Footprint:
     return Footprint(*(float(row.get(k) or 0.0) for k in FOOTPRINT_KEYS))
 
 
-def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> None:
+def _append_admissions(ap: Path, lines: List[dict], *, root=None) -> bool:
     """Append lifecycle lines DURABLY (fsync, Prism d91b204660f6) right after the fsync'd ledger write they describe.
     A failure is reported on stderr, never raised: the reservation change it describes already committed, and the
-    reservation ledger (not this audit journal) is what admission accounting reads."""
+    reservation ledger (not this audit journal) is what admission accounting reads. -> True when every line is
+    journaled (nothing to write counts), False when the append failed (t_1e5701d1: a tail keeps its row on False)."""
     if not lines:
-        return
+        return True
     try:
         stage = _durability()._stage
         with _ledger_directory(ap, root=root) as directory, (directory / ap.name).open("a") as fh:
             lines = _not_yet_journaled(directory / ap.name, lines)
+            # t_1e5701d1 (5f10fec47e05): a torn earlier append left a line with no newline; start a new line rather
+            # than glue this record onto the fragment
+            lead = "" if _ends_in_newline(directory / ap.name) else "\n"
             # Even a duplicate may be a flushed but unsynced line. Retry both fsyncs.
             # t_2f30f5b5: the append and its fsyncs are their own stages (admissions.jsonl is ~0.5 GB on the Studio)
             with stage("admissions_write"):
-                fh.write("".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
+                fh.write(lead + "".join(json.dumps(x, sort_keys=True) + "\n" for x in lines))
                 fh.flush()
             with stage("admissions_fsync"):
                 os.fsync(fh.fileno())
                 os.fsync(directory.fd)
+        return True
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"placement: admissions journal {ap} not written ({len(lines)} line(s) lost): {exc}\n")
+        return False
+
+
+def _ends_in_newline(f) -> bool:
+    """True when the journal is empty or its last byte is a newline, or it cannot be read (a write-only journal
+    appends as before rather than lose the record; Prism c4e4c6980558)."""
+    try:
+        with f.open("r", encoding="utf-8") as fh:    # a RootFile opens "r"/"a" only; read the bytes via .buffer
+            if fh.buffer.seek(0, os.SEEK_END) == 0:
+                return True
+            fh.buffer.seek(-1, os.SEEK_END)
+            return fh.buffer.read(1) == b"\n"
+    except OSError:
+        return True
 
 
 def _valid_release_line(row):
@@ -3205,21 +3237,28 @@ def _not_yet_journaled(f, lines: List[dict]) -> List[dict]:
     """18d0f53d4c8f: a line carrying ``_from`` (a released tail's ``released`` line, kept in its durable row) is
     re-emitted by every retry and by the tail's prune; it is written only when no line with its ``line_id`` follows
     byte ``_from`` (the journal size before its first append), so a lost OR a landed-but-unacknowledged append ends as
-    exactly one line. Callers hold the ledger flock, so the check and the append are one step."""
+    exactly one line. Callers hold the ledger flock, so the check and the append are one step.
+    A line counts only when it parses and its ``line_id`` IS the key (t_1e5701d1, 5f10fec47e05): a torn or glued
+    line that merely contains the key does not."""
     once = [x for x in lines if "_from" in x]
     if not once:
         return lines
     start = min(int(x["_from"]) for x in once)
     with f.open("r", encoding="utf-8") as fh:
         fh.buffer.seek(start if f.stat().st_size >= start else 0)      # a rotated journal: scan the new one whole
-        missing = {json.dumps({"line_id": x["line_id"]})[1:-1].encode() for x in once}
+        missing = {x["line_id"] for x in once}
         for line in fh.buffer:
-            if line.endswith(b"\n"):
-                missing = {key for key in missing if key not in line}
+            if line.endswith(b"\n") and any(json.dumps(k).encode() in line for k in missing):
+                try:
+                    got = json.loads(line)
+                except ValueError:
+                    got = None
+                if isinstance(got, dict) and isinstance(got.get("line_id"), str):
+                    missing.discard(got["line_id"])
             if not missing:
                 break
     return [{k: v for k, v in x.items() if k != "_from"} for x in lines
-            if "_from" not in x or json.dumps({"line_id": x["line_id"]})[1:-1].encode() in missing]
+            if "_from" not in x or x["line_id"] in missing]
 
 
 def _ledger_line(*, at: float, host, consumer: str, job_id, fp: Footprint, decision: str, reason: Optional[str],
@@ -3231,21 +3270,29 @@ def _ledger_line(*, at: float, host, consumer: str, job_id, fp: Footprint, decis
             "reservation": reservation, **extra}
 
 
-def _prune(rows: List[dict], now: float) -> tuple:
+def _prune(rows: List[dict], now: float, ap: Optional[Path] = None, *, root=None) -> tuple:
     """(live rows, ``expired`` ledger lines for rows whose TTL lapsed unreleased): the reaper, like claim_expires.
     A released row was already logged by release(); a released commitment tail (t_1e926b86) re-offers its own
-    ``released`` line, written only if its first append never landed (18d0f53d4c8f), never an ``expired`` one."""
-    live, gone = [], []
+    ``released`` line, written only if its first append never landed (18d0f53d4c8f), never an ``expired`` one.
+    With ``ap`` (the admissions journal; the caller holds the ledger flock) an ended tail's line is appended HERE,
+    and the row is dropped only when that append reports success; otherwise it is kept, not live, for the next
+    prune (t_1e5701d1, 15c84ebfe150). The release it describes committed in an earlier ledger write."""
+    live, gone, tails = [], [], []
     for r in rows:
         if _row_live(r, now):
             live.append(r)
         elif isinstance(r.get("release_line"), dict):
-            gone.append(dict(r["release_line"]))
+            if ap is None:
+                gone.append(dict(r["release_line"]))
+            else:
+                tails.append(r)
         elif not r.get("released") and r.get("released_at") is None:
             lapsed = _commit_until(r) if r.get("job_class") == COMMIT_CLASS else float(r["until"])
             gone.append(_ledger_line(at=now, host=r["host"], consumer=r["consumer"], job_id=r.get("job_id"),
                                      fp=_row_footprint(r), decision="expired", reservation=r["id"],
                                      reason=f"ttl lapsed at {lapsed:.0f} without renew/release"))
+    if tails and not _append_admissions(ap, [dict(r["release_line"]) for r in tails], root=root):
+        live.extend(tails)
     return live, gone
 
 
@@ -3309,7 +3356,7 @@ def _reserve_unlocked(p: Path, host: str, consumer: str, fp: Footprint, *, ttl_s
         raise PlacementError("fp must be a Footprint")
     rid = reservation_id or uuid.uuid4().hex[:12]
     doc = _read_ledger(p)
-    rows, expired = _prune(doc["rows"], now)
+    rows, expired = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
     row = {"id": rid, "host": host, "consumer": consumer, "job_id": job_id, "ram_gb": fp.ram_gb,
            "threads": fp.threads, "scratch_gb": fp.scratch_gb, "gpu_mb": fp.gpu_mb, "at": now, "until": now + float(ttl_s)}
     if job_class:
@@ -3442,9 +3489,11 @@ def restore_existing_unlocked(path: Path, authorized: Mapping, *, ttl_s: float, 
     if _ledger_row_error(authorized) or not _num(ttl_s) or not 1 <= ttl_s <= 1800:
         raise PlacementError('invalid existing-work authority')
     doc = _read_ledger(path)
-    rows, expired = _prune(doc['rows'], now)
-    matches = [r for r in rows if r['id'] == authorized['id']
-               or (r.get('consumer') == authorized['consumer'] and r.get('job_id') == authorized.get('job_id'))]
+    rows, expired = _prune(doc['rows'], now, admissions_path_for(path), root=root)
+    # a tail kept past its end (its release line not journaled yet, t_1e5701d1) is neither a match nor booked
+    # (Prism a9577c0dc758)
+    matches = [r for r in rows if _row_live(r, now) and (r['id'] == authorized['id'] or (
+               r.get('consumer') == authorized['consumer'] and r.get('job_id') == authorized.get('job_id')))]
     if len(matches) > 1 or (matches and any(matches[0].get(k) != authorized.get(k)
             for k in ('id', 'host', 'consumer', 'job_id', 'threads', 'ram_gb', 'gpu_mb', 'scratch_gb'))):
         raise PlacementError('existing-work ledger identity conflict')
@@ -3456,7 +3505,7 @@ def restore_existing_unlocked(path: Path, authorized: Mapping, *, ttl_s: float, 
     deficit = {}
     if sample is not None and table is not None:
         domain = domain_of(table, row['host'])
-        booked = [r for r in rows if table.declared_id(r['host']) in domain]
+        booked = [r for r in rows if _row_live(r, now) and table.declared_id(r['host']) in domain]
         if _num(sample.mem_available_gb):
             deficit['ram_gb'] = max(0.0, sum(r['ram_gb'] for r in booked) - sample.mem_available_gb)
         if _num(sample.scratch_free_gb):
@@ -3483,7 +3532,7 @@ def renew(reservation_id: str, *, ttl_s: float, path=None, now: Optional[float] 
         now = _now(now)
         doc = _read_ledger(p)
         _check_owner(doc["rows"], reservation_id, owner)
-        rows, expired = _prune(doc["rows"], now)
+        rows, expired = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
         hit = False
         for r in rows:
             if r["id"] == reservation_id:
@@ -3525,7 +3574,7 @@ def renew_many(items: List[tuple], *, path=None, now: Optional[float] = None, ad
     with _locked(p, root=root):
         now = _now(now)
         doc = _read_ledger(p)
-        rows, expired = _prune(doc["rows"], now)
+        rows, expired = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
         hit = False
         for i in todo:
             rid, ttl_s, owner = items[i]
@@ -3643,7 +3692,7 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
                     raise ActualRefused(f"actual_source {src} cannot measure host {r.get('host')} "
                                         f"for consumer {r.get('consumer')}"
                                         + (f" (measured on {actual.get('host')!r})" if pair in ACTUAL_SOURCES else ""))
-        live, lines = _prune(doc["rows"], now)
+        live, lines = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
         rows, done, ok = [], [], False
         for r in live:
             if r.get("id") != reservation_id:
@@ -3721,7 +3770,7 @@ def reap(*, path=None, now: Optional[float] = None, admissions_path=None, root: 
     with _locked(p, root=root):
         now = _now(now)
         doc = _read_ledger(p)
-        rows, expired = _prune(doc["rows"], now)
+        rows, expired = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
         if len(rows) != len(doc["rows"]):
             _write_ledger(p, {"schema": SCHEMA, "rows": rows}, root=root)
             _append_admissions(admissions_path_for(p, admissions_path), expired, root=root)
