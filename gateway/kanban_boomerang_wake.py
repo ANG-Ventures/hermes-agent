@@ -1431,6 +1431,10 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
     return verdict
 
 
+# Prism 17dda1ef865c: redact_sensitive_text keeps an opaque session id in a plain ``Cookie:`` header.
+_COOKIE_HEADER_RE = re.compile(r"\b((?:set-)?cookie\s*:\s*)\S.*", re.IGNORECASE)
+
+
 def child_said(entry: dict, final_message: Any) -> str:
     """t_93adb918: ``child said <n> chars: <first line>`` for a failed verdict's line. The first line is cut to
     ``CHILD_SAID_MAX`` characters, control/format characters (ANSI, bidi, NUL) removed, the nonce masked and
@@ -1443,7 +1447,8 @@ def child_said(entry: dict, final_message: Any) -> str:
     nonce = str(entry.get("verdict_nonce") or "")
     if nonce:
         first = first.replace(nonce, "<nonce>")
-    first = redact_sensitive_text(first, force=True, redact_url_credentials=True).strip()
+    first = redact_sensitive_text(first, force=True, redact_url_credentials=True)
+    first = _COOKIE_HEADER_RE.sub(r"\1***", first).strip()
     if len(first) > CHILD_SAID_MAX:
         first = first[:CHILD_SAID_MAX] + "..."
     return f"child said {len(text)} chars" + (f": {first}" if first else "")

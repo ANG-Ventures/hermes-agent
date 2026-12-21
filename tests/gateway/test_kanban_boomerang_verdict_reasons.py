@@ -85,6 +85,15 @@ def test_child_said_redacts_credentials_before_the_cut():
     assert "hunter2secret" not in said
 
 
+def test_child_said_masks_cookie_header_values():
+    """Prism 17dda1ef865c (round 2): an opaque session id in a plain ``Cookie:`` / ``Set-Cookie:`` header is not
+    caught by redact_sensitive_text, so the excerpt masks the header value itself."""
+    said = ah.child_said(ENTRY, "Cookie: sessionid=R7q2Q9k5m4V8s6W1")
+    assert "R7q2Q9k5m4V8s6W1" not in said and said == "child said 34 chars: Cookie: ***"
+    said = ah.child_said(ENTRY, "got set-cookie: sid=abcDEF123; Path=/ back")
+    assert "abcDEF123" not in said and said.endswith("set-cookie: ***")
+
+
 def test_failure_reason_card_form_carries_no_child_text():
     """Prism 01a908bbf9b7: the card-comment form keeps the char count and drops the excerpt, since unanchored
     board readers (archive guard ``CLOSED: REJECTED``) act on quoted phrases in any comment."""
