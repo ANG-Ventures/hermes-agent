@@ -74,6 +74,21 @@ def plan(overridden: Iterable[str], *, kind: str, own_keys: Iterable[str],
     return [k for k in overridden if k.lower() in own and k.lower() not in skip]
 
 
+def worker_review_keys(overridden: Iterable[str], *, worker: bool, own_keys: Iterable[str],
+                       merge_held: Iterable[str] = (), held: Iterable[str] = ()) -> list:
+    """The card's OWN overridden drafts a WORKER completion keeps on the open-PR route (t_3846fcfa): [] for the
+    operator (no worker run), a mention-only draft, a merge-held one, one someone else re-drafted after this card
+    flipped it (``held``: a reviewer hold the reviewer releases), or under the kill switch.
+
+    2026-12-21: t_c3926bf4, t_4fe3c0fe, t_df0f30c0 read ``done`` with their own PRs still draft (``keep_draft``), so
+    the review hung on a boomerang wake noticing. A worker's draft now leaves the card in review, draft named."""
+    if not worker or not enabled():
+        return []
+    own = {str(k).lower() for k in own_keys}
+    skip = {str(k).lower() for k in (*merge_held, *held)}
+    return [k for k in overridden if k.lower() in own and k.lower() not in skip]
+
+
 def by_of(assignee: Optional[str], run_id: Optional[int], task_id: str) -> str:
     """The ledger row's ``by``: the worker run that asked for the hold."""
     who = (assignee or "worker").strip() or "worker"

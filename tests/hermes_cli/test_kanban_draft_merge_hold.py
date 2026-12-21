@@ -105,15 +105,60 @@ def test_merge_hold_sets_hold_then_ready_and_routes_to_review_hold(board, calls)
         assert "merge hold set (pr_hold ledger) and marked ready" in kb.latest_run(conn, tid).summary
 
 
-def test_keep_draft_is_todays_override(board, calls):
+def test_keep_draft_is_todays_override_for_the_operator(board, calls):
+    """The operator-only form (no worker run id): keep_draft closes done, as before."""
     log, _ = calls
     with kb.connect() as conn:
         tid, run = _claimed(conn)
-        assert _complete(conn, tid, run, draft_kind="keep_draft") is True
+        assert kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL},
+                                draft_ok=REASON, draft_kind="keep_draft", force=True) is True
         assert _row(conn, tid)["status"] == "done"
         assert log == []
         assert _events(conn, tid, "completion_draft_override") == [
             {"prs": ["o/r#5"], "reason": REASON, "kind": "keep_draft"}]
+
+
+# The three handbacks of 2026-12-21 that read `done` with their own PR still draft (board default).
+TONIGHT = [
+    ("t_c3926bf4", "ANG-Ventures/lab-gate#190",
+     "The card's done-when asks for a DRAFT PR that the operator marks ready; it is left draft on purpose."),
+    ("t_4fe3c0fe", "ANG-Ventures/lab-gate#191",
+     "Card body requires a DRAFT PR (\"keep it draft\"); operator lands in order relay seed, lab-mode, forwarder."),
+    ("t_df0f30c0", "ANG-Ventures/hermes-home#18958",
+     "The card says keep the PR draft until the operator marks it ready (landing order: relay seed, then "
+     "lab-mode, then this)."),
+]
+
+
+@pytest.mark.parametrize("card,pr,reason", TONIGHT, ids=[c for c, _, _ in TONIGHT])
+def test_worker_keep_draft_on_its_own_pr_goes_to_review_never_done(board, calls, monkeypatch, card, pr, reason):
+    """RED ON BASE: done. A worker's keep_draft on its OWN draft leaves the card in review with the human, the
+    draft named; no hold, no ready flip."""
+    repo, _, num = pr.rpartition("#")
+    url = f"https://github.com/{repo}/pull/{num}"
+    monkeypatch.setattr(op, "FLEET_OWNERS", op.FLEET_OWNERS | {"ANG-Ventures"})
+
+    def gh(*args):
+        path = args[-1] if not args[0].startswith("-") else args[2]
+        if path.endswith(f"/pulls/{num}"):
+            return {"draft": True, "head": {"sha": HEAD, "ref": "someone/branch"}, "base": {"ref": "main"},
+                    "mergeable_state": "clean"}
+        return {"behind_by": 0, "ahead_by": 1} if "/compare/" in path else None
+
+    monkeypatch.setattr(fr, "_default_gh", lambda: gh)
+    log, _ = calls
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        assert kb.complete_task(conn, tid, summary=f"Test · verified: draft PR {url}", metadata={"pr_url": url},
+                                expected_run_id=run, draft_ok=reason, draft_kind="keep_draft") is True
+        row = _row(conn, tid)
+        assert (row["status"], row["assignee"]) == ("review", "human:apollo")
+        assert log == []
+        ev = _events(conn, tid, "completion_draft_override")[0]
+        assert ev["kind"] == "keep_draft" and ev["worker_review"] == [pr]
+        assert _events(conn, tid, "completion_routed_to_review")[0]["open_prs"] == [pr]
+        assert f"still DRAFT (worker draft_ok, operator marks ready or closes): {pr}" in \
+            kb.latest_run(conn, tid).summary
 
 
 def test_kill_switch_restores_done(board, calls, monkeypatch):

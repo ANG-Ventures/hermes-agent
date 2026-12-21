@@ -12838,6 +12838,7 @@ def complete_task(
         negative_trigger = _neg.match(_neg.handoff_texts(summary, result), metadata)
     from hermes_cli import kanban_open_pr as _open_pr
     _pr_query = None
+    worker_drafts: list = []   # t_3846fcfa: a worker's own drafts kept on the open-PR route
     merge_held: dict = {}   # t_12401145: {"o/r#n": hold/ready result} for merge-hold drafts
     if candidate.status != 'review' and not parked_review and not approve_head_sha:
         # Foreign-owner PRs (upstream / third-party repos) are mentions, not a
@@ -13001,12 +13002,21 @@ def complete_task(
                             _repo, _, _num = _key.rpartition("#")
                             if isinstance(_held, dict) and _held.get("ok") and _num.isdigit():
                                 override.setdefault("proof", {})[_key] = proof_fn(_repo, int(_num), None)
+                # t_3846fcfa: a WORKER's override never closes its OWN draft done; the draft stays on the
+                # open-PR route and goes to the human named. The operator form (no worker run) is unchanged.
+                worker_drafts = _mh.worker_review_keys(
+                    overridden, worker=expected_run_id is not None,
+                    own_keys=armable | {f"{r.repo}#{r.number}" for r in branch_owned_prs},
+                    merge_held=merge_held, held=(freshness.get("draft_held") or {}).keys())
+                if worker_drafts:
+                    override["worker_review"] = worker_drafts
                 with write_txn(conn):
                     _append_event(conn, task_id, "completion_draft_override", override)
                 metadata = dict(metadata or {}, draft_override=override)
                 still_open = [
                     r for r in still_open
                     if f"{r.repo}#{r.number}" not in overridden or f"{r.repo}#{r.number}" in merge_held
+                    or f"{r.repo}#{r.number}" in worker_drafts
                 ]
         if no_new is not None:
             # The freshness gate can update-branch after the verdict; a moved head is
@@ -13082,7 +13092,7 @@ def complete_task(
                 open_pr_reviewer = configured_review_hold_assignee()
                 if open_pr_reviewer:
                     routed_meta["review_hold"] = open_pr_reviewer
-                if any(not e.get("ok") for e in merge_held.values()):
+                if any(not e.get("ok") for e in merge_held.values()) or worker_drafts:
                     # t_12401145: a merge-hold PR still DRAFT runs no checks to settle; the human takes it now.
                     _human = configured_review_assignee()
                     open_pr_reviewer = (_human.casefold() if is_human_reviewer(_human)
@@ -13092,6 +13102,9 @@ def complete_task(
                 from hermes_cli import kanban_draft_merge_hold as _mh
                 note = "\n".join([note, *_mh.note(merge_held)])
                 routed_meta["draft_merge_hold"] = merge_held
+            if worker_drafts:
+                note = "\n".join([note, f"still DRAFT (worker draft_ok, operator marks ready or closes): "
+                                         f"{', '.join(worker_drafts)}"])
             routed_summary = _neg.routed_summary(note, summary, result)
             routed_meta, staged = _stage_routed_scratch_artifacts(
                 conn, task_id, routed_meta, summary=summary, result=result,
