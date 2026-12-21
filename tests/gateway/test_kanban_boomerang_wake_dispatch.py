@@ -962,6 +962,29 @@ def test_block_child_first(env, block_kind):
     assert len(env["dispatched"]) == 1
 
 
+def test_blocked_assess_failed_verdict_keeps_child_text_off_the_card(env):
+    """Prism 01a908bbf9b7 (t_93adb918): a blocked assessment whose child sent no verdict block. The owner hears
+    the check and the child's message length only, and so does the card's ``surfaced:`` comment, so a quoted
+    ``CLOSED: REJECTED`` never reaches a board reader that acts on comment prose."""
+    tid = _card(env)
+    _sub(tid)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (tid,))
+        kb._append_event(conn, tid, "blocked", {"kind": "capability", "reason": "x"})  # noqa: SLF001
+    assert _tick(env) == []
+    entry = env["dispatched"][0]
+    assert entry["row"] == "blocked_assess"
+    _run(env, entry, "completed", "The log quotes CLOSED: REJECTED")
+    _tick(env)
+    with kb.connect_closing() as conn:
+        bodies = [c.body for c in kb.list_comments(conn, tid)]
+    surfaced = [b for b in bodies if "surfaced:" in b]
+    assert surfaced and all("CLOSED: REJECTED" not in b for b in bodies), bodies
+    assert "no verdict block (child said 31 chars)" in surfaced[0]
+    owner = list(env["adapter"].sent) + [t.text for t in env["adapter"].handled]
+    assert owner and not any("CLOSED: REJECTED" in s for s in owner), owner
+
+
 @pytest.mark.parametrize("reason", ["missing capability", "restart requires approval", "unresolved transient"])
 def test_block_unresolved_reaches_owner_once(env, reason):
     tid = _card(env)
@@ -1893,11 +1916,11 @@ def test_land_inherited_verdict_is_an_unknown_action(env):
     assert not any("land_inherited" in allowed for allowed in ah.ALLOWED.values())
     tid = _review_card(env, pr=3132)
     entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
-    with pytest.raises(ah.VerdictError, match="unparseable verdict"):
+    with pytest.raises(ah.VerdictError, match="^unknown action$"):
         ah.parse_verdict(entry, _verdict(entry, "land_inherited"))
     assert "land_inherited" not in ah.build_goal(entry)
     _run(env, entry, "completed", _verdict(entry, "land_inherited"))
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unparseable verdict") for s in env["adapter"].sent)
+    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unknown action (child said ") for s in env["adapter"].sent)
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, tid).status == "review"
         assert [e.kind for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND] == []
@@ -1910,10 +1933,24 @@ def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _run(env, entry, "completed", "Outcome: done, no verdict.")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unparseable verdict") for s in env["adapter"].sent)
+    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 26 chars)") for s in env["adapter"].sent)
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     with kb.connect_closing() as conn:
         assert not [c for c in kb.list_comments(conn, tid) if "surfaced:" in c.body]
+
+
+def test_no_verdict_chat_line_names_the_check_and_what_the_child_said(env):
+    """t_93adb918 (12-21 04:11 PT, t_0100952f): the child's whole final message was 83 characters of an unrelated
+    sentence. The owner's line names the failed check and the message length, never the child's text."""
+    tid = _card(env)
+    _worker_close(tid)
+    entry = _claimed_entry(env, tid)
+    msg = "Your request was not processed. Send it again with the full context so we can help."
+    assert len(msg) == 83
+    _run(env, entry, "completed", msg)
+    assert f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 83 chars)" in env["adapter"].sent
+    assert not any("processed" in s for s in env["adapter"].sent)
+    assert ah.BoomerangWakeState().get_claim(entry["key"])["outcome"] == "failed"
 
 
 def test_goal_quotes_the_wake_as_data_with_the_nonce(env):

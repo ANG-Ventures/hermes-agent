@@ -124,7 +124,7 @@ def test_retry_without_a_verdict_keeps_both_reads(env, lint):
         atts = kb.list_attachments(conn, tid)
         assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
         stored = open(atts[0].stored_path, encoding="utf-8").read()
-    assert "Read: the note is fine." in stored and second in stored and "unparseable verdict" in stored
+    assert "Read: the note is fine." in stored and second in stored and "no verdict block" in stored
     turns = env["adapter"].handled
     assert len(turns) == 1 and atts[0].filename in turns[0].text
     assert env["adapter"].sent == [] and _warnings(env) == []
@@ -149,7 +149,7 @@ def test_retry_with_a_malformed_verdict_keeps_both_reads(env, lint, bad):
         atts = kb.list_attachments(conn, tid)
         assert [a.filename for a in atts] == [f"boomerang-read-{entry['delegation_id']}.md"]
         stored = open(atts[0].stored_path, encoding="utf-8").read()
-    assert "Read: the note is fine." in stored and "Read again: fine." in stored and "unparseable verdict" in stored
+    assert "Read: the note is fine." in stored and "Read again: fine." in stored and "verdict not applied: " in stored
     assert len(env["adapter"].handled) == 1
     assert env["adapter"].sent == [] and _warnings(env) == []
 
