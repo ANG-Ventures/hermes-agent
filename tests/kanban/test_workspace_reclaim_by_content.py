@@ -318,6 +318,65 @@ def test_unlanded_submodule_pin_is_held(board, remote, tmp_path):
     assert not v["removable"] and f"sub submodule pin {b[:12]}" in v["reason"], v
 
 
+def test_pin_recorded_only_below_the_path_does_not_count(board, remote, tmp_path):
+    """ac1668f33011: main once pinned sub/child at B; the unpushed pin of sub at B is not on main."""
+    sub = tmp_path / "sub.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
+    sseed = clone(sub, tmp_path / "sseed")
+    for n in ("a", "b"):
+        (sseed / "f").write_text(n)
+        git(sseed, "add", "f")
+        git(sseed, "commit", "-qm", n)
+    git(sseed, "push", "-q", "origin", "HEAD:main")
+    a, b = git(sseed, "rev-parse", "HEAD~1"), git(sseed, "rev-parse", "HEAD")
+    bare, seed = remote
+    git(seed, "pull", "-q", "origin", "main")
+    git(seed, "update-index", "--add", "--cacheinfo", f"160000,{b},sub/child")
+    git(seed, "commit", "-qm", "pin sub/child at b")
+    git(seed, "rm", "-q", "--cached", "sub/child")
+    git(seed, "update-index", "--add", "--cacheinfo", f"160000,{a},sub")
+    git(seed, "commit", "-qm", "sub at a")
+    git(seed, "push", "-q", "origin", "HEAD:main")
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    repo = clone(bare, ws / "repo")
+    git(repo, "update-index", "--cacheinfo", f"160000,{b},sub")
+    git(repo, "commit", "-qm", "pin sub at b")
+    v = verdict(ws)
+    assert not v["removable"] and f"sub submodule pin {b[:12]}" in v["reason"], v
+
+
+def test_edit_under_assume_unchanged_is_held(board, remote):
+    """823dea4f0cae: git trusts the flag over the file, so the flag itself holds the tree."""
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "update-index", "--assume-unchanged", "README")
+    (repo / "README").write_text("unique bytes under the flag\n")
+    v = verdict(ws)
+    assert not v["removable"] and "repo/README has an index flag" in v["reason"], v
+
+
+def test_directory_named_like_a_bare_metadata_file_is_remainder(board, remote):
+    """9318dba6ed51: `description` is a file in git; a directory by that name is not git's."""
+    bare, _seed = remote
+    tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
+    mirror = ws / "m.git"
+    git(ws, "clone", "-q", "--bare", str(bare), str(mirror))
+    (mirror / "description").unlink()
+    (mirror / "description").mkdir()
+    (mirror / "description" / "results.json").write_text("{}\n")
+    v = verdict(ws)
+    assert v["removable"] and v["remainder"] == ["m.git/description/results.json"], v
+
+
+def test_mode_only_change_is_held(board, remote):
+    """33ceaf8427f0 (round 2): chmod +x reuses a known blob; the mode itself is the change."""
+    tid, ws, repo = landed_clone(board, remote)
+    git(repo, "update-index", "--chmod=+x", "README")
+    git(repo, "commit", "-qm", "exec")
+    os.chmod(repo / "README", 0o755)
+    v = verdict(ws)
+    assert not v["removable"] and "README mode 100755" in v["reason"], v
+
+
 def test_deletion_of_a_file_main_edited_is_held(board, remote):
     """16f1cdf6db38: main changed the file's bytes but never deleted it."""
     bare, seed = remote

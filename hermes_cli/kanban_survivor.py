@@ -4734,6 +4734,10 @@ def _judge_tree(ctx, url, remote, tree, base, env, label, *, deletions=True):
         mode, sha = new
         if new == tip.get(path):
             continue
+        if mode != "160000" and mode != (old.get(path) or ("100644",))[0] and mode != (tip.get(path) or (None,))[0]:
+            # A mode change (chmod +x, file <-> symlink) is landed only when the tip has that mode at the path:
+            # the byte checks below look at the blob alone.
+            raise _Unlanded(f"{label}{path} mode {mode} is not on the default branch")
         if mode == "160000":
             # A submodule pin: the child checkout is judged on its own, the pin itself here.
             if _gitlink_on_default(probe, env, path, sha):
@@ -4749,10 +4753,12 @@ def _judge_tree(ctx, url, remote, tree, base, env, label, *, deletions=True):
 
 def _gitlink_on_default(probe, env, path, sha):
     """True when the default branch ever pinned submodule ``path`` at ``sha``."""
-    log = _git(probe, "log", "--no-renames", "--format=", "--raw", "--no-abbrev", "refs/heads/default", "--", path,
-               env=env, check=False, timeout=120)
-    return any(line.split("\t", 1)[0].split()[3:4] == [sha]
-               for line in log.stdout.decode("utf-8", "surrogateescape").splitlines())
+    log = _git(probe, "log", "--no-renames", "--format=", "--raw", "-z", "--no-abbrev", "refs/heads/default", "--",
+               path, env=env, check=False, timeout=120)
+    items = log.stdout.decode("utf-8", "surrogateescape").split("\0")
+    # Records are ":<modes> <shas> <status>\0<path>\0"; the pathspec also matches paths below ``path``.
+    return any(meta.strip().startswith(":") and meta.split()[3:4] == [sha] and got == path
+               for meta, got in zip(items, items[1:]))
 
 
 def _merged_into_some_version(probe, env, remote, base, path, before, mine):
@@ -4863,6 +4869,13 @@ def _judge_checkout(ctx, workspace, ck, kind, git_dir, common, nested, scratch):
     wenv = _probe_env(remote, common, index=index, work_tree=ck)
     if git_dir is not None and (git_dir / "index").is_file():
         shutil.copyfile(git_dir / "index", index)
+        # assume-unchanged (lowercase tag) and skip-worktree (S) make git trust the index over the file on disk,
+        # so an edit under either flag is seen by neither tree check below.
+        flagged = _git(probe, "ls-files", "-v", "-z", env=wenv, check=False, timeout=300).stdout
+        for item in flagged.split(b"\0"):
+            if item[:1].islower() or item[:2] == b"S ":
+                raise _Unlanded(f"{label}{item[2:].decode('utf-8', 'surrogateescape')} has an index flag "
+                                "(assume-unchanged or skip-worktree): its work-tree bytes are not read")
         # The index as it stands: a staged version can differ from both HEAD and the work tree.
         staged = _git(probe, "write-tree", env=wenv, check=False)
         if staged.returncode:
@@ -4930,11 +4943,12 @@ def _in_object_store(parts):
 
 # What git keeps at the top of a bare repository. Anything else there (a results file someone left beside HEAD)
 # is not git's and is judged like any file outside a repository.
-_BARE_GIT_ENTRIES = frozenset({
+_BARE_GIT_FILES = frozenset({
     "HEAD", "config", "description", "packed-refs", "FETCH_HEAD", "ORIG_HEAD", "MERGE_HEAD", "index", "shallow",
-    "COMMIT_EDITMSG", "objects", "refs", "info", "hooks", "logs", "worktrees", "branches", "modules", "rr-cache",
-    "lfs", "gc.log", "gc.pid", "config.worktree",
+    "COMMIT_EDITMSG", "gc.log", "gc.pid", "config.worktree",
 })
+_BARE_GIT_DIRS = frozenset({"objects", "refs", "info", "hooks", "logs", "worktrees", "branches", "modules",
+                            "rr-cache", "lfs"})
 
 
 def content_verdict(workspace, ctx):
@@ -4960,8 +4974,8 @@ def content_verdict(workspace, ctx):
         if ".git" in dirs:
             dirs.remove(".git")
         if found is not None and found[0] == "bare":
-            dirs[:] = [d for d in dirs if d not in _BARE_GIT_ENTRIES]
-            files = [f for f in files if f not in _BARE_GIT_ENTRIES]
+            dirs[:] = [d for d in dirs if d not in _BARE_GIT_DIRS]
+            files = [f for f in files if f not in _BARE_GIT_FILES]
         for name in files + [d for d in dirs if (here_p / d).is_symlink()]:
             p = here_p / name
             if name == ".git" and found is not None:
