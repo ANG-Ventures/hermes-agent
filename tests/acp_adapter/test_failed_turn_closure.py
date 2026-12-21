@@ -144,7 +144,7 @@ def test_acp_refusal_closes_the_turn_and_is_not_replayed_into_the_next_prompt(ac
     Invariant: the durable tail after a failed turn is a Hermes-authored assistant row (never
     provider text), and the next prompt reaches the provider as its own user row.
     """
-    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE, FAILED_TURN_WIRE_MARKER
 
     provider, prompt, conversation_rows, db, sid, conn, server = acp
 
@@ -171,7 +171,8 @@ def test_acp_refusal_closes_the_turn_and_is_not_replayed_into_the_next_prompt(ac
     sent = [m for m in provider.requests[-1]["messages"] if m["role"] != "system"]
     assert [m["role"] for m in sent] == ["user", "assistant", "user"], sent
     assert [m["content"] for m in sent if m["role"] == "user"] == [_REFUSED, _NEW_REQUEST]
-    assert sent[1] == {"role": "assistant", "content": FAILED_TURN_NOTICE}  # the type never reaches the wire
+    # Neither the type nor the notice reaches the wire: the row rides as its marker (t_f9acc071).
+    assert sent[1] == {"role": "assistant", "content": FAILED_TURN_WIRE_MARKER}
 
     # Turn 3: cancelled mid-turn. The interrupt envelope carries ``final_response=None``
     # (no assistant text yet); ``_finish_turn`` must still report ``cancelled`` — never crash
