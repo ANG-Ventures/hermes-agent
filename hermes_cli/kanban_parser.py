@@ -779,7 +779,8 @@ _SPECS = [
         _arg("--draft-kind", choices=("merge_hold", "keep_draft"), default=None,
              help="With --draft-ok: merge_hold (default) sets a ledger hold on the card's own draft PR(s), "
                   "marks them ready so CI and Prism run, and routes the card to review, not done; "
-                  "keep_draft (a stacked/pinned PR that must stay draft) closes it done as before."),
+                  "keep_draft (a stacked/pinned PR that must stay draft) closes it done only in the operator form; "
+                  "a worker's own draft goes to review with the draft named."),
         _arg("--abandon-routed-pr", metavar="REASON",
              help="Audited override: the card was routed to review on its own PR, that PR is still "
                   "OPEN, and the --survivor-pr/--survivor-ref claim names something else. Without "

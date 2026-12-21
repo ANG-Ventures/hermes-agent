@@ -650,8 +650,10 @@ _FORK_PROPERTIES: dict[str, dict[str, Any]] = {'KANBAN_LIST_SCHEMA': {'all': {'t
                                                           'your own draft PR(s), marks them ready so '
                                                           'CI and Prism run, and routes the card to '
                                                           'review (not done). keep_draft: the PR must '
-                                                          'stay a draft (stacked or pinned); the card '
-                                                          'closes done as before.'},
+                                                          'stay a draft (stacked or pinned); a '
+                                                          "worker's own draft goes to review with "
+                                                          'the draft named (only the operator form '
+                                                          'closes done).'},
                             'survivor_pr': {'type': ['string', 'array'],
                                             'items': {'type': 'string'},
                                             'description': 'Only when completion already REFUSED '

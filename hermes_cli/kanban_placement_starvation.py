@@ -36,12 +36,28 @@ COMMENT_AUTHOR = "kanban-dispatcher"
 
 # Code prefix -> the fix. First match wins; a code no entry names is a capacity
 # or plan-wide wait and is never reported here.
+_HOST_REACH_FIX = (
+    "the card is host-bound (a host-bound skill, or an ssh-shaped target in the body) and no "
+    "pool host's fresh reach-matrix row proves rc 0 to every target. Fix: add ONE body line "
+    "naming the host the work drives, `ssh <host>` (e.g. `ssh ace-ai`), or a `host: <pool host>` "
+    "pin. A target no pool host reaches can only run on the Studio: pin `host: studio`.")
 _FIXES = (
-    ("not_portable:host_reach",
-     "the card is host-bound (a host-bound skill, or an ssh-shaped target in the body) and no "
-     "pool host's fresh reach-matrix row proves rc 0 to every target. Fix: add ONE body line "
-     "naming the host the work drives, `ssh <host>` (e.g. `ssh ace-ai`), or a `host: <pool host>` "
-     "pin. A target no pool host reaches can only run on the Studio: pin `host: studio`."),
+    ("not_portable:host_reach", _HOST_REACH_FIX),
+    # The pool's own refusal on the portable route is the bare code (PoolPlan.take: the card's targets are
+    # proven reached only by hosts that may not take it now). t_a8ad5659 sat 7 h on it, unreported
+    # (t_3846fcfa). Its own advice: with targets already bound (a `reach:` line, a host-bound skill, a
+    # manifest target), `ssh <host>` prose binds nothing, a pin outside the reaching set waits on
+    # host_reach, and a bare `host: studio` is dropped (Prism 8c453c8fad73).
+    ("host_reach",
+     "the card's targets (its `reach:` line, a host-bound skill, or a skill manifest target) are proven "
+     "reached only by hosts that cannot take it now (not a pool host, disabled, held, or cut by its "
+     "`requires:` lines), so no eligible host is left. "
+     "Decide: (1) the `reach:` line names a target the work does not need: correct that line; "
+     "(2) the route is down: restore it, so an enabled pool host's fresh reach-matrix row shows rc 0 to "
+     "EVERY target; (3) no one host reaches them all: split the card by target. Do not add `ssh <host>` "
+     "(it changes nothing once targets are declared), a `host:` pin to a host that does not reach every "
+     "target (it waits on host_reach), or a bare `host: studio` (dropped without a `requires:` reason "
+     "the Studio serves)."),
     ("requires_unsatisfied:",
      "no host that may run it advertises the capability its `requires:` line (or body) names; a "
      "`+studio_needs` suffix means a Studio-only resource word in the body (vault, skills tree, "
@@ -175,6 +191,6 @@ def _logs_line(hit: Mapping) -> None:
         return
     body = (f"⏳ kanban placement: {hit['task_id']} held `{hit['code']}` "
             f"{hit['waited'] // 60} min ({hit['events']} placement_wait events); "
-            f"will not clear on its own, fix named on the card.")
+            f"will not clear on its own: {hit['fix']}")
     _kbudget._run_notify([sys.executable, script, "--channel", "discord",
                           "--target", _kbudget.RECOVERY_TARGET, "--send", body])

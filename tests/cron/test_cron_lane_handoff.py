@@ -608,6 +608,30 @@ def _last_lane(path: Path):
     return rows[-1]["lane"] if rows else None
 
 
+def _lanes_since(path: Path, since: float) -> list:
+    """Lanes of the gateway ticks logged after wall time *since*, in order."""
+    return [r["lane"] for r in _lanes_log(path) if r["t"] > since]
+
+
+def _ticks_before_switch(path: Path, since: float, to) -> int:
+    """How many gateway ticks logged after *since* still used the old lane before the first tick on
+    lane *to*. The gateway decides the lane, then logs the tick, so a decision made just before
+    *since* can be logged just after it: a switch the gateway makes on its first decision after
+    *since* reads 0 or 1 here, however long the host takes per cycle. A late switch reads >= 2."""
+    lanes = _lanes_since(path, since)
+    assert to in lanes, (to, lanes)
+    return lanes.index(to)
+
+
+def _await_switch(path: Path, since: float, to, timeout, what) -> int:
+    """Wait for a gateway tick on lane *to* logged after *since*, then count the old-lane ticks
+    before it in that SAME window. *since* must be taken at (or before) the trigger itself: a stamp
+    taken after the parent observed the trigger can land after a fast switch was already logged,
+    and the count then reads an empty window (Prism 449a4783e22d)."""
+    _wait_for(lambda: to in _lanes_since(path, since), timeout, what=what)
+    return _ticks_before_switch(path, since, to)
+
+
 def _ran_by(home: Path, job_id: str):
     rows = _rows(home, f"job_id = '{job_id}' AND started_at IS NOT NULL")
     return rows[0]["pid"] if rows else None
@@ -645,23 +669,28 @@ def test_ac4a_takeover_dead_runner(root, tmp_path, procs):
     Mutation: drop ``runner_pid_alive`` -> takeover waits for the progress bound -> RED. Then a
     restarted runner takes the lane back and the gateway stops ticking it within one cycle."""
     gw, runner, lanes_log = _start_pair(procs, root, tmp_path)
+    killed = time.time()  # stamped before the kill is issued
     runner.send_signal(signal.SIGKILL)
     runner.wait(timeout=10)
-    killed = time.monotonic()
-    _wait_for(lambda: _last_lane(lanes_log) is None, 30, what="gateway takes back")
-    took = time.monotonic() - killed
-    assert took <= 2.5 * CYCLE_S, (took, _tail(tmp_path))
+    # The first gateway decision after the kill takes the lane back (counted in ticks, not seconds).
+    assert _await_switch(lanes_log, killed, None, 30, "gateway takes back") <= 1, (
+        _lanes_since(lanes_log, killed), _tail(tmp_path))
     after = _job(root, "after-kill", "ok.sh")
     assert _wait_for(lambda: _ran_by(root, after["id"]), 30, what="gateway runs it") == gw.pid
     # Restart: the gateway stops ticking the lane within one runner cycle of its first ADMITTED.
     runner = _spawn(procs, RUNNER_HARNESS, root, tmp_path / "runner.log")
     from cron.lanes import read_runner_heartbeat
 
-    _wait_for(lambda: (read_runner_heartbeat(root) or {}).get("pid") == runner.pid
-              and (read_runner_heartbeat(root) or {}).get("last_ok_at"), 60, what="runner back")
-    back = time.monotonic()
-    _wait_for(lambda: _last_lane(lanes_log) == "agent", 30, what="gateway delegates again")
-    assert time.monotonic() - back <= 2.5 * CYCLE_S, _tail(tmp_path)
+    def progressing():
+        hb = read_runner_heartbeat(root) or {}
+        return hb if hb.get("pid") == runner.pid and hb.get("last_ok_at") else None
+
+    hb = _wait_for(progressing, 60, what="runner back")
+    # Anchor on the runner's own progress stamp, not on when the parent saw it: the gateway cannot
+    # delegate before that instant, and a fast switch may be logged before the parent's poll.
+    back = datetime.fromisoformat(hb["last_ok_at"]).timestamp()
+    assert _await_switch(lanes_log, back, "agent", 30, "gateway delegates again") <= 1, (
+        _lanes_since(lanes_log, back), _tail(tmp_path))
     again = _job(root, "after-restart", "ok.sh")
     assert _wait_for(lambda: _ran_by(root, again["id"]), 30, what="runner runs it") == runner.pid
     assert gw.poll() is None, _tail(tmp_path)
@@ -679,21 +708,26 @@ def test_ac4b_takeover_runner_failing_every_tick(root, tmp_path, procs, fault):
     gw, runner, lanes_log = _start_pair(procs, root, tmp_path,
                                         runner_extra={"RUNNER_HARNESS_FAULT": f"{fault}:{flag}"})
     flag.touch()
-    faulted = time.monotonic()
     # Create the job only once a tick has hit the fault, so no in-flight healthy tick can take it.
     _wait_for(lambda: flag.with_name(flag.name + ".hit").exists(), 30, what="faulted tick")
     due = _job(root, "due", "ok.sh")
     pid = _wait_for(lambda: _ran_by(root, due["id"]), 60, what="first due script runs")
-    took = time.monotonic() - faulted
     from cron.lanes import read_runner_heartbeat
 
     hb = read_runner_heartbeat(root)
     assert pid == gw.pid, (pid, hb, _tail(tmp_path))
     assert hb["state"] == "active" and hb["pid"] == runner.pid, hb  # alive, heartbeating
-    # Upper slack is 3.5 cycles, not 2.5: on a loaded CI runner (main run 42543184289, 3ca216e7b) both
-    # variants took over correctly at 8.9 s / 9.0 s against an 8.5 s bound. The "never takes back"
-    # mutations still go RED via the 60 s _wait_for above; the lower bound ("not before") is unchanged.
-    assert (STALE_CYCLES - 2) * CYCLE_S <= took <= (STALE_CYCLES + 3.5) * CYCLE_S, (took, _tail(tmp_path))
+    # Bounds against the runner's own last progress stamp, in gateway ticks rather than seconds (a
+    # stopwatch from the fault lost to a loaded CI host: 9.75 s vs 9.5 s on main a515cb1c5ada).
+    # Not before the bound: every tick on "all" was decided after last_ok_at + the progress bound.
+    stale_at = datetime.fromisoformat(hb["last_ok_at"]).timestamp() + STALE_CYCLES * CYCLE_S
+    rows = _lanes_log(lanes_log)
+    last_agent = max(i for i, r in enumerate(rows) if r["lane"] == "agent")
+    assert rows[last_agent + 1:] and rows[last_agent + 1]["t"] > stale_at, (
+        stale_at, rows[-12:], _tail(tmp_path))
+    # Promptly: the first decision after the bound takes it back (a late take-back reads >= 2).
+    assert _ticks_before_switch(lanes_log, stale_at, None) <= 1, (
+        stale_at, _lanes_since(lanes_log, stale_at), _tail(tmp_path))
     assert runner.poll() is None
     assert _ac3_duplicates(root) == []
 
@@ -705,10 +739,10 @@ def test_ac9_knob_false_mid_run_returns_lane_to_gateway(root, tmp_path, procs):
     from cron.lanes import read_runner_heartbeat
 
     gw, runner, lanes_log = _start_pair(procs, root, tmp_path)
+    flipped = time.time()  # stamped before the flip is written
     _write_config(root, knob=False)
-    flipped = time.monotonic()
-    _wait_for(lambda: _last_lane(lanes_log) is None, 30, what="gateway ticks all")
-    assert time.monotonic() - flipped <= 2.5 * CYCLE_S, _tail(tmp_path)
+    assert _await_switch(lanes_log, flipped, None, 30, "gateway ticks all") <= 1, (
+        _lanes_since(lanes_log, flipped), _tail(tmp_path))
     _wait_for(lambda: (read_runner_heartbeat(root) or {}).get("state") == "standby", 10,
               what="runner standby")
     assert read_runner_heartbeat(root)["standby_reason"] == "knob_disabled"
@@ -716,3 +750,34 @@ def test_ac9_knob_false_mid_run_returns_lane_to_gateway(root, tmp_path, procs):
     assert _wait_for(lambda: _ran_by(root, nxt["id"]), 30, what="next row") == gw.pid
     assert runner.poll() is None and gw.poll() is None
     assert _ac3_duplicates(root) == []
+
+
+def _write_lanes(path: Path, rows) -> None:
+    path.write_text("".join(json.dumps({"t": t, "lane": lane}) + "\n" for t, lane in rows),
+                    encoding="utf-8")
+
+
+def test_switch_count_window_starts_at_the_trigger(tmp_path):
+    """Replay (Prism 449a4783e22d): the gateway logs the switch between the trigger (t=101.5) and
+    the parent's observation of it (t=101.9). A count anchored at the observation reads an empty
+    window and fails a correct, fast handoff; anchored at the trigger it reads 0."""
+    log = tmp_path / "lanes.jsonl"
+    _write_lanes(log, [(100.0, "agent"), (101.0, "agent"), (101.6, None)])
+    trigger, observed = 101.5, 101.9
+    with pytest.raises(AssertionError):
+        _ticks_before_switch(log, observed, None)  # the old anchor: empty window
+    assert _await_switch(log, trigger, None, 1, "switch") == 0
+    # The decision made just before the trigger, logged just after it, still reads 1.
+    _write_lanes(log, [(100.0, "agent"), (101.55, "agent"), (102.5, None)])
+    assert _await_switch(log, trigger, None, 1, "switch") == 1
+
+
+def test_switch_count_still_fails_a_late_switch(tmp_path):
+    """The property the count exists for: two or more old-lane ticks after the trigger read >= 2,
+    and no switch at all times out rather than passing."""
+    log = tmp_path / "lanes.jsonl"
+    _write_lanes(log, [(100.0, None), (101.6, None), (102.6, None), (103.6, "agent")])
+    assert _await_switch(log, 101.5, "agent", 1, "switch") == 2
+    _write_lanes(log, [(100.0, None), (101.6, None), (102.6, None)])
+    with pytest.raises(AssertionError, match="timed out"):
+        _await_switch(log, 101.5, "agent", 0.3, "switch")

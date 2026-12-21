@@ -476,6 +476,10 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
                 # An explicit draft_ok is the audited override path, unchanged (Prism 400b19850a8f).
             drafts.append(key)
             entry["draft"] = True
+            from hermes_cli.kanban_open_pr import branch_names_card
+            if branch_names_card(str(((pr.get("head") or {}).get("ref")) or ""), task_id):
+                # Prism 759df257d672: this read's head-branch provenance, for a ref whose first lookup failed.
+                report.setdefault("draft_owned", []).append(key)
             if worker_draft_flip_enabled() and _owns_draft(ref, pr, task_id):
                 own_drafts[key] = (ref, key, pr, entry)
             continue
