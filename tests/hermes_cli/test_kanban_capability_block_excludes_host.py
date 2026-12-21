@@ -7,8 +7,6 @@ blocked kind=capability on ace-media, continuity favouring ace-media, must land 
 
 from __future__ import annotations
 
-import json
-
 from hermes_cli import kanban_capability_exclude as kce
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
@@ -91,7 +89,8 @@ def test_no_other_host_waits_with_named_code(home):
 
 def test_wait_reason_names_the_way_out(home):
     """Operator round 2, item 3: the excluded host may be the only one able to run the card once its gap is
-    fixed, so the wait text ends with the admit command and the pin line for that host."""
+    fixed, so the wait text ends with the admit command for that host. Operator round 3 cut the pin-line
+    advice (Prism fdc9cc0bea62: that pin may not take effect)."""
     f = Fleet()
     f.age["ci-box"] = f.age["ace-ai"] = 600.0
     with kb.connect_closing() as conn:
@@ -102,31 +101,13 @@ def test_wait_reason_names_the_way_out(home):
     # Prism 486308f6fed0: the way out lives inside the one trailing group, so the code still parses as the code.
     code, detail = pr.split_reason(why)
     assert code == kce.WAIT_CODE, why
-    assert detail.rstrip().endswith("host: ace-media"), why
+    assert detail.rstrip().endswith("--reason '<why>'"), why
+    assert "card body" not in why and "host: ace-media" not in why, why
 
 
 def test_wait_reason_code_parses_with_a_parenthesised_refusal():
     why = kce.wait_reason("t_x", ("ace-media", 7, ""), "pool_unavailable (ci-box: stale 12s)")
     assert pr.split_reason(why)[0] == kce.WAIT_CODE, why
-
-
-def test_hint_without_a_pool_plan(home):
-    """Prism d3c5dc177204: a local-first tick runs with no pool plan; the hint must still read the pool registry,
-    or the local start claims a new run and the blocked run is no longer the latest."""
-    with kb.connect_closing() as conn:
-        tid = _blocked_on(conn, "ace-media")
-        spawned = []
-
-        def spawn(task, workspace, *, board=None, placement=None):
-            spawned.append(task.id)
-            return FAKE_PID
-
-        kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=4, spawn_paused=None, spawn_limit=4,
-                          spillover=None, reconcile_orphans=False)
-        rows = conn.execute("SELECT body FROM task_comments WHERE task_id = ? AND body LIKE ?",
-                            (tid, f"%{kce.HINT_MARK}%")).fetchall()
-    assert spawned == [tid]
-    assert len(rows) == 1 and rows[0][0].rstrip().endswith("host: ci-box"), rows
 
 
 def test_failed_host_outside_the_candidates_is_not_an_exclusion(home):
@@ -156,48 +137,9 @@ def test_prose_preferred_keeps_its_unrestricted_fallback(home):
     assert only.fallback == ("ci-box", "ace-ai")
 
 
-def test_hint_when_pinned_to_another_host(home):
-    """Prism 6119059fe2e8: the hint ran only on the portable remote branch, so a card pinned elsewhere never got
-    the "it is pinned to X" comment D-2 is written to give."""
-    with kb.connect_closing() as conn:
-        tid = _blocked_on(conn, "ace-media", body="host: ace-ai\ndo the thing")
-        _dispatch(home, conn)
-        rows = conn.execute("SELECT body FROM task_comments WHERE task_id = ? AND body LIKE ?",
-                            (tid, f"%{kce.HINT_MARK}%")).fetchall()
-    assert len(rows) == 1, rows
-    assert "pinned to ace-ai" in rows[0][0] and rows[0][0].rstrip().endswith("host: ci-box")
-
-
 def test_failed_host_reads_only_the_latest_run(home):
     with kb.connect_closing() as conn:
         tid = _blocked_on(conn, "ace-media")
         assert kce.failed_host(conn, tid)[0] == "ace-media"
         assert kb.claim_task(conn, tid) is not None          # a newer run that has not blocked
         assert kce.failed_host(conn, tid) is None
-
-
-def test_hint_comment_once_when_reason_names_an_unpinned_host(home):
-    with kb.connect_closing() as conn:
-        tid = _blocked_on(conn, "ace-media")
-        _dispatch(home, conn)
-        # a second tick (card spawned and re-blocked would be a new run; same run never re-comments)
-        assert kce.note_named_host(conn, tid, ["ci-box", "ace-ai", "ace-media"]) is None
-        rows = conn.execute("SELECT body FROM task_comments WHERE task_id = ? AND body LIKE ?",
-                            (tid, f"%{kce.HINT_MARK}%")).fetchall()
-    assert len(rows) == 1
-    assert "host: ci-box" in rows[0][0]
-
-
-def test_no_hint_when_pinned_to_the_named_host(home):
-    with kb.connect_closing() as conn:
-        tid = _blocked_on(conn, "ace-media", body="host: ci-box\ndo the thing")
-        assert kce.note_named_host(conn, tid, ["ci-box", "ace-ai", "ace-media"]) is None
-        n = conn.execute("SELECT count(*) FROM task_comments WHERE task_id = ?", (tid,)).fetchone()[0]
-    assert n == 0
-
-
-def test_named_hosts_skips_the_failed_host_and_word_parts():
-    assert kce.named_hosts("placed on ci-box, not ace-media", ["ci-box", "ace-media", "ci"], exclude="ace-media") \
-        == ["ci-box"]
-    assert kce.named_hosts("nothing here", ["ci-box"]) == []
-    assert json.dumps(kce.named_hosts("ace-ai-2 only", ["ace-ai"])) == "[]"

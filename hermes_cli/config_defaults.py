@@ -2523,8 +2523,7 @@ DEFAULT_CONFIG = {
                       # capability_block_excludes_host (t_ab345afe; ROOT config, read per tick): when a card's
                       # last run blocked kind=capability on pool host H, its next unpinned placement skips H (by
                       # policy and by continuity) and waits capability_host_excluded when no other host takes
-                      # it; a block reason naming another pool host gets one "add host: <x>" card comment.
-                      # A host: pin still wins. false = the behaviour before t_ab345afe (kill switch).
+                      # it. A host: pin or `kanban admit --host` still wins. false = the behaviour before t_ab345afe (kill switch).
                       "capability_block_excludes_host": True,
                       # studio_default_deny (t_062a5948; ROOT config, read per tick): on top of the rule above, a
                       # Studio-only capability also needs to be in `allow` or carry a live operator override

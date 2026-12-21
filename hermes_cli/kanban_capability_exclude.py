@@ -11,30 +11,22 @@ unpinned (portable) placement drops H from the candidates and from ``Job.continu
 host takes it the card waits :data:`WAIT_CODE` (:func:`wait_reason`): no last-resort spawn, never H.
 A ``host:`` pin routes before this and still wins.
 
-D-2 (:func:`note_named_host`): when that block's reason (its ``unblock_when`` line included) names a
-pool host the card is not pinned to, ONE comment per blocked run tells the operator the card is not
-pinned there and gives the pin line. The body is never rewritten.
+D-2 (a card comment when the block reason names another host) was cut by the operator: it read the
+block for every ready row on every tick, for advice.
 
 Kill switch: ``kanban.placement.capability_block_excludes_host`` (ROOT config, read per tick, default
-true); false = both off, the behaviour before t_ab345afe.
+true); false = the behaviour before t_ab345afe.
 """
 from __future__ import annotations
 
 import dataclasses
 import json
-import logging
-import re
-from typing import Iterable, List, Mapping, Optional, Tuple
+from typing import Iterable, Mapping, Optional, Tuple
 
 from hermes_cli import kanban_placement_reasons as _pr
 
-_log = logging.getLogger(__name__)
-
 KNOB = "capability_block_excludes_host"
 WAIT_CODE = "capability_host_excluded"
-HINT_MARK = "[placement] capability block names a host the card is not pinned to"
-HINT_EVENT = "capability_host_hint"
-AUTHOR = "kanban-dispatcher"
 
 
 def enabled(kanban_cfg: Optional[Mapping]) -> bool:
@@ -112,66 +104,8 @@ def exclude(conn, row, only, job, pool_hosts: Iterable[str]):
 def wait_reason(task_id: str, hit: Tuple[str, int, str], refusal: Optional[str]) -> str:
     """The ``allocation_wait`` reason when no other host took the card: :data:`WAIT_CODE` names the excluded
     host and the run, what the remaining hosts said, then the way back to that host once its gap is fixed
-    (the admit command, or the pin line)."""
+    (the admit command)."""
     host, run_id, _reason = hit
     # Prism 486308f6fed0: everything after the code sits in ONE trailing group, so split_reason reads the code.
     return (f"{WAIT_CODE} ({host}: run {run_id} blocked kind=capability there; other hosts: {refusal or 'none'}; "
-            f"once {host} can run it: hermes kanban admit {task_id} --host {host} --reason '<why>', "
-            f"or add this line to the card body: host: {host})")
-
-
-def named_hosts(text: str, pool_hosts: Iterable[str], *, exclude: Optional[str] = None) -> List[str]:
-    """Pool host ids ``text`` names as whole words (``ace-ai`` does not match ``ace-ai-2``), in pool order,
-    without ``exclude``."""
-    out: List[str] = []
-    skip = (exclude or "").lower()
-    for h in pool_hosts:
-        name = str(h)
-        if not name or name.lower() == skip:
-            continue
-        if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text or "", re.IGNORECASE):
-            out.append(name)
-    return out
-
-
-def note_named_host(conn, task_id: str, pool_hosts: Iterable[str]) -> Optional[str]:
-    """D-2: ONE comment per blocked run when its capability-block reason names a pool host the card is not
-    pinned to. ``pool_hosts`` may be a callable, called only when the card has a failed host (a tick with no
-    pool plan reads the registry then, not per row). Returns the host commented about, or None (nothing to
-    say, already said, pinned there, or the write failed: a hint never stops a placement)."""
-    try:
-        return _note_named_host(conn, task_id, pool_hosts)
-    except Exception:
-        _log.debug("capability host hint failed for %s", task_id, exc_info=True)
-        return None
-
-
-def _note_named_host(conn, task_id: str, pool_hosts: Iterable[str]) -> Optional[str]:
-    from hermes_cli import kanban_db as _kb
-    from hermes_cli import kanban_worker_pool as _kwp
-    hit = failed_host(conn, task_id)
-    if hit is None:
-        return None
-    failed, run_id, reason = hit
-    hosts = list(pool_hosts() if callable(pool_hosts) else pool_hosts)
-    names = named_hosts(reason, hosts, exclude=failed)
-    if not names:
-        return None
-    row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    body = row[0] if row else None
-    pin, _ign = _kwp.resolve_pin(body, hosts)
-    if pin is not None and pin.lower() in {n.lower() for n in names}:
-        return None
-    if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? AND run_id = ? LIMIT 1",
-                    (task_id, HINT_EVENT, run_id)).fetchone():
-        return None
-    want = names[0]
-    text = (f"{HINT_MARK}: run {run_id} blocked kind=capability on {failed} and its reason names {want}, "
-            f"but this card is not pinned to {want}"
-            + (f" (it is pinned to {pin})" if pin else "")
-            + f". The next placement skips {failed} and may choose any other host. To run it on {want}, "
-            f"add this line to the card body:\n\nhost: {want}")
-    with _kb.write_txn(conn):
-        _kb._append_event(conn, task_id, HINT_EVENT, {"host": want, "failed_host": failed}, run_id=run_id)
-    _kb.add_comment(conn, task_id, AUTHOR, text)
-    return want
+            f"once {host} can run it: hermes kanban admit {task_id} --host {host} --reason '<why>')")
