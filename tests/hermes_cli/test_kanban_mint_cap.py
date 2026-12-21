@@ -110,7 +110,7 @@ def test_moratorium_still_refuses_automated_creators_and_ledgers(kanban_home):
     _moratorium_on()
     with kb.connect() as conn:
         with pytest.raises(kb.MintMoratoriumError):
-            kb.create_task(conn, title="new finding", created_by="main-tip-red")
+            kb.create_task(conn, title="new finding", created_by="gh-webhook-sweep")
         assert [r["outcome"] for r in _ledger(conn)] == ["moratorium_refused"]
         # Humans are unaffected.
         assert kb.create_task(conn, title="human card", created_by="user")
@@ -123,12 +123,12 @@ def test_a_rolled_back_outer_transaction_ledgers_no_forced_row(kanban_home):
     with kb.connect() as conn:
         with pytest.raises(RuntimeError):
             with kb.write_txn(conn):
-                kb.create_task(conn, title="b", created_by="main-tip-red", force_reason="operator: needed now")
+                kb.create_task(conn, title="b", created_by="gh-webhook-sweep", force_reason="operator: needed now")
                 raise RuntimeError("swarm construction failed")
         assert _ledger(conn) == []
         assert conn.execute("SELECT count(*) FROM tasks WHERE title='b'").fetchone()[0] == 0
         with kb.write_txn(conn):
-            t = kb.create_task(conn, title="c", created_by="main-tip-red", force_reason="operator: needed now")
+            t = kb.create_task(conn, title="c", created_by="gh-webhook-sweep", force_reason="operator: needed now")
             assert _ledger(conn) == [], "ledgered before the outer commit"
         rows = _ledger(conn)
     assert [(r["outcome"], r["task_id"]) for r in rows] == [("moratorium_forced", t)]

@@ -2658,6 +2658,20 @@ DEFAULT_CONFIG = {
         # operator`` body line, or a Review/Read/Measure/Outside read title.
         # enabled: false (or repos: []) turns it off.
         "factory_first": {"enabled": True, "repos": ["ANG-Ventures/fleet-ops-scripts"]},
+        # Mint moratorium deny list (t_74e34bfc, Ace 2026-12-21): while
+        # <kanban home>/state/kanban-mint-moratorium exists, only these
+        # creators are refused a NEW card (exact names, or prefixes ending
+        # in "*"); everyone else is admitted. <profile>/operator, the
+        # operator/human names, "default" (delegate_task's spawn creator)
+        # and worker follow-ups are admitted even when listed. [] denies nobody.
+        # Mirrors kanban_db.MINT_MORATORIUM_DEFAULT_DENIED.
+        "mint_moratorium": {"denied_creators": [
+            "pager-owner-card", "live-edit-card", "fleetreview-route",
+            "gh-webhook-sweep", "prism-page-card", "sendback",
+            "home-autocommit", "home-reconcile-tick", "suite-flake-detect",
+            "detached-run", "provision-floor", "hacr-voice-inventory-repin",
+            "fleetreview-family-outage-watch",
+        ]},
         # The one switch for the Linear factory intake (t_a6deca17): "open"
         # runs factory_first above; "paused" (and anything else) admits every
         # card. hermes-home publishes it to the factory poller, which starts

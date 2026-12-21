@@ -1,10 +1,13 @@
-"""Mint moratorium: a flag file stops automated producers minting NEW cards (t_fb98bedc).
+"""Mint moratorium: a flag file stops the DENY-LISTED producers minting NEW cards (t_fb98bedc, t_74e34bfc).
 
-Ace 2026-11-08: no automated producer creates a new kanban card; sending a finding back to the card that owns it
-stays allowed. Pinned here: with ``<kanban root>/state/kanban-mint-moratorium`` present an automated
-``created_by`` is refused before any insert and the refusal is ledgered; humans, the operator default and
-worker-created cards are not; a re-mint that returns an existing card is not refused; ``--force`` mints and
-ledgers; edits to an existing card are unaffected.
+Ace 2026-11-08: the mass-filing producers create no new kanban card; sending a finding back to the card that owns it
+stays allowed. Ace 2026-12-21 (Discord msg 1584577169643012249): the stop was meant for those sources only; an
+intentional source (the operator dispatching workers from a chat) must not be stopped. Pinned here: with
+``<kanban root>/state/kanban-mint-moratorium`` present a ``created_by`` on ``kanban.mint_moratorium.denied_creators``
+(exact, or ``prefix*``) is refused before any insert and the refusal is ledgered; an unlisted creator, humans, the
+operator names, ``<profile>/operator``, delegate_task's spawn creator and worker-created cards are not, even when
+listed; a re-mint that returns an existing card is not refused; ``--force`` mints and ledgers; edits to an existing
+card are unaffected; signature dedup keeps its own predicate.
 """
 from __future__ import annotations
 
@@ -48,10 +51,10 @@ def test_flag_refuses_automated_creator_before_insert_and_ledgers(kanban_home):
     _flag_on()
     with kb.connect() as conn:
         with pytest.raises(kb.MintMoratoriumError):
-            kb.create_task(conn, title="noise " * 40, created_by="noise-census")
+            kb.create_task(conn, title="noise " * 40, created_by="gh-webhook-sweep")
         assert _count(conn) == 0
         rows = _rows(conn)
-    assert [(r["outcome"], r["created_by"]) for r in rows] == [("moratorium_refused", "noise-census")]
+    assert [(r["outcome"], r["created_by"]) for r in rows] == [("moratorium_refused", "gh-webhook-sweep")]
     assert rows[0]["title"] == ("noise " * 40)[:120]
 
 
@@ -62,7 +65,8 @@ def test_no_flag_allows_automated_creator(kanban_home):
         assert _rows(conn) == []
 
 
-@pytest.mark.parametrize("by", ["user", "operator", "apollo", "aegis", "human:ace", "", None])
+@pytest.mark.parametrize("by", ["user", "operator", "apollo", "aegis", "human:ace", "", None,
+                                "apollo/operator", "aegis/operator", kb.DELEGATE_SPAWN_DEFAULT_CREATOR])
 def test_humans_and_operator_unaffected(kanban_home, by):
     _flag_on()
     with kb.connect() as conn:
@@ -74,6 +78,8 @@ def test_worker_created_card_unaffected(kanban_home):
     with kb.connect() as conn:
         parent = kb.create_task(conn, title="p", created_by="user")
         assert kb.create_task(conn, title="child", created_by="daedalus-opus", creator_task_id=parent)
+        # A worker follow-up is admitted even when its creator name is on the list.
+        assert kb.create_task(conn, title="child 2", created_by="sendback", creator_task_id=parent)
 
 
 def test_idempotent_remint_returning_existing_card_is_not_refused(kanban_home):
@@ -115,3 +121,113 @@ def test_comment_reopen_and_sendback_on_existing_card_unaffected(kanban_home):
         assert ok, why
         assert _count(conn) == before
         assert _rows(conn) == []
+
+
+def _set_denied(home, entries):
+    import yaml
+
+    (home / "config.yaml").write_text(yaml.safe_dump({"kanban": {"mint_moratorium": {"denied_creators": entries}}}))
+
+
+@pytest.mark.parametrize("by", sorted(kb.MINT_MORATORIUM_DEFAULT_DENIED))
+def test_every_default_listed_creator_is_refused(kanban_home, by):
+    _flag_on()
+    with kb.connect() as conn:
+        with pytest.raises(kb.MintMoratoriumError):
+            kb.create_task(conn, title="x", created_by=by)
+
+
+@pytest.mark.parametrize("by", ["noise-census", "main-tip-red", "linear-intake", "default-worker", "default"])
+def test_unlisted_creator_is_admitted_with_the_flag_set(kanban_home, by):
+    """The t_74e34bfc change: an automated creator that is not on the list now mints."""
+    _flag_on()
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="x", created_by=by)
+        assert _rows(conn) == []
+
+
+def test_error_names_the_list_and_the_config_key(kanban_home):
+    _flag_on()
+    with kb.connect() as conn:
+        with pytest.raises(kb.MintMoratoriumError) as exc:
+            kb.create_task(conn, title="x", created_by="detached-run")
+    msg = str(exc.value)
+    assert kb.MINT_MORATORIUM_CONFIG_KEY in msg
+    assert all(name in msg for name in kb.MINT_MORATORIUM_DEFAULT_DENIED)
+
+
+def test_configured_list_replaces_the_default(kanban_home):
+    _set_denied(kanban_home, ["noise-census"])
+    _flag_on()
+    with kb.connect() as conn:
+        with pytest.raises(kb.MintMoratoriumError):
+            kb.create_task(conn, title="x", created_by="noise-census")
+        assert kb.create_task(conn, title="y", created_by="pager-owner-card")  # no longer listed
+
+
+def test_prefix_pattern(kanban_home):
+    _set_denied(kanban_home, ["fleetreview-*"])
+    _flag_on()
+    with kb.connect() as conn:
+        for by in ("fleetreview-route", "fleetreview-family-outage-watch", "FleetReview-New"):
+            with pytest.raises(kb.MintMoratoriumError):
+                kb.create_task(conn, title=by, created_by=by)
+        assert kb.create_task(conn, title="z", created_by="fleetreview")  # the prefix is "fleetreview-"
+
+
+@pytest.mark.parametrize("by", ["apollo/operator", "aegis/operator", "operator", "apollo",
+                                kb.DELEGATE_SPAWN_DEFAULT_CREATOR, "human:ace"])
+def test_operator_shaped_creators_admitted_even_when_listed(kanban_home, by):
+    _set_denied(kanban_home, [by, "*", "apollo*", "*/operator"])
+    _flag_on()
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="o", created_by=by)
+        with pytest.raises(kb.MintMoratoriumError):  # the same list still refuses an ordinary creator
+            kb.create_task(conn, title="n", created_by="noise-census")
+
+
+def test_empty_list_denies_nobody(kanban_home):
+    _set_denied(kanban_home, [])
+    _flag_on()
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="x", created_by="pager-owner-card")
+
+
+def test_bad_value_or_unreadable_config_falls_back_to_the_default_list(kanban_home, monkeypatch):
+    _set_denied(kanban_home, 7)
+    assert kb.mint_moratorium_denied_creators() == kb.MINT_MORATORIUM_DEFAULT_DENIED
+
+    def boom(*a, **k):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(kb, "_kanban_review_setting", boom)
+    assert kb.mint_moratorium_denied_creators() == kb.MINT_MORATORIUM_DEFAULT_DENIED
+
+
+def test_flag_absent_admits_a_listed_creator(kanban_home):
+    with kb.connect() as conn:
+        assert kb.create_task(conn, title="x", created_by="pager-owner-card")
+        assert _rows(conn) == []
+
+
+def test_default_config_mirrors_the_code_default():
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert tuple(DEFAULT_CONFIG["kanban"]["mint_moratorium"]["denied_creators"]) == kb.MINT_MORATORIUM_DEFAULT_DENIED
+
+
+@pytest.mark.parametrize("by", ["noise-census", "apollo/operator", "aegis/operator", "default", "gh-webhook-sweep",
+                                "user", "operator", "apollo", "aegis", "human:ace", "", None])
+def test_signature_dedup_predicate_unchanged(by):
+    """Dedup keeps mint_cap_applies: the moratorium admitting operator-shaped creators does not exempt them
+    from signature dedup."""
+    low = (by or "").strip().lower()
+    expected = not (low in {"", "user", "operator", "apollo", "aegis"} or low.startswith("human:"))
+    assert kb.mint_cap_applies(by) is expected
+
+
+def test_signature_dedup_still_reuses_for_an_operator_shaped_creator(kanban_home):
+    with kb.connect() as conn:
+        a = kb.create_task(conn, title="a", created_by="apollo/operator", signature="sig:op")
+        _flag_on()
+        assert kb.create_task(conn, title="a again", created_by="apollo/operator", signature="sig:op") == a

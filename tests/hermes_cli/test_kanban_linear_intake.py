@@ -318,8 +318,10 @@ def test_crash_between_create_and_receipt_rolls_back_both_then_retry_creates_onc
     assert _tasks(board) == 1 and _receipts(board) == 1 and _created_events(board) == 1
 
 
-def test_mint_moratorium_still_refuses_intake_and_writes_nothing(board):
-    """Mint policy is not bypassed: the real moratorium flag refuses the automated minter."""
+def test_mint_moratorium_still_refuses_intake_and_writes_nothing(board, monkeypatch):
+    """Mint policy is not bypassed: the real moratorium flag refuses the minter once it is on the deny list
+    (t_74e34bfc: the moratorium refuses listed creators only)."""
+    monkeypatch.setattr(kb, "mint_moratorium_denied_creators", lambda: (li.MINTER,))
     assert kb.mint_cap_applies(li.MINTER)
     flag = kb.mint_moratorium_flag()
     flag.parent.mkdir(parents=True, exist_ok=True)

@@ -5005,6 +5005,7 @@ def _delegate_task_impl(
         from tools.async_delegation import (
             KANBAN_SPAWNED_RUNTIME,
             dispatch_async_delegation_batch,
+            kanban_fallback_line,
             kanban_launch_runtime,
         )
         from tools.approval import get_current_session_key
@@ -5339,7 +5340,11 @@ def _delegate_task_impl(
                     "task). Read or `tail -f` these paths at any time to watch "
                     "a child work while it runs."
                 )
-            return json.dumps(payload, ensure_ascii=False)
+            out = json.dumps(payload, ensure_ascii=False)
+            # t_74e34bfc: a unit that fell back from the kanban runtime ran on this host, not the pool; say so
+            # plainly on the first line, ahead of the JSON payload.
+            _local = kanban_fallback_line(dispatch["delegation_id"], _runtime) if _kanban is not None else None
+            return f"{_local}\n{out}" if _local else out
 
         return _reject_admission(dispatch.get("reason") or "admission_unavailable", dispatch)
 

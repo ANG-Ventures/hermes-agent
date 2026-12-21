@@ -681,6 +681,8 @@ def test_native_mint_pause_holds_cursor_and_retries_both_issues(tmp_path, monkey
     _native(fake)
     _native(fake, NATIVE_B)
     assert fake.issues[NATIVE]["updatedAt"] < fake.issues[NATIVE_B]["updatedAt"]
+    # t_74e34bfc: the moratorium refuses deny-listed creators only; list every creator to hold this intake.
+    monkeypatch.setattr(kb, "mint_moratorium_denied_creators", lambda: ("*",))
     flag = kb.mint_moratorium_flag()
     flag.parent.mkdir(parents=True, exist_ok=True)
     flag.touch()

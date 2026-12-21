@@ -478,6 +478,12 @@ kanban:
   # kanban-pool.json sidecar. (The old worker_hosts list is retired.)
   # worker_pool:
   #   enabled: true
+  # Mint moratorium: while <kanban home>/state/kanban-mint-moratorium exists,
+  # only these creators are refused a new card (exact names, or "prefix*").
+  # <profile>/operator, human/operator names, "default" (delegate_task's spawn
+  # creator) and worker follow-ups are always admitted. Unset = the built-in list; [] = nobody.
+  # mint_moratorium:
+  #   denied_creators: [pager-owner-card, gh-webhook-sweep, detached-run]
 
 # =============================================================================
 # Terminal Tool Configuration

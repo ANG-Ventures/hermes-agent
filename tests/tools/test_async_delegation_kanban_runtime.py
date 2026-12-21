@@ -1753,6 +1753,7 @@ def detached_fallback(monkeypatch, home):
     monkeypatch.setattr(dd, "spawn_mode", lambda: "scoped")
     from gateway import kanban_watchers
     receipts = []
+    monkeypatch.setattr(ad, "_FALLBACK_NOTIFY_LAST", {})  # the once-per-cause-per-hour gate is process-global
     monkeypatch.setattr(kanban_watchers, "_alert_notify_script", lambda: Path("sandbox-notify.py"))
     monkeypatch.setattr(kanban_watchers, "_notify_send",
                         lambda script, message, extra, **kw: receipts.append((message, extra)) or True)
@@ -1781,6 +1782,39 @@ def test_default_fallback_runs_a_failed_spawn_as_a_detached_child(monkeypatch, t
     assert seen["record"]["attempt"]["generation"] == 1 and seen["attempt_id"] == seen["record"]["attempt"]["attempt_id"]
     assert ad.kanban_launch_runtime(did, timeout=0) == "detached (kanban spawn failed: SpawnNowError)"
     assert _record(did)["state"] == "done"
+    # t_74e34bfc: the dispatch result's first line says the unit ran here, with the spawn error as the cause.
+    line = ad.kanban_fallback_line(did, ad.kanban_launch_runtime(did, timeout=0))
+    assert line.startswith("RAN LOCALLY, NOT ON THE POOL: SpawnNowError"), line
+
+
+def test_fallback_line_only_for_a_local_fallback():
+    assert ad.kanban_fallback_line("deleg_none", ad.KANBAN_SPAWNED_RUNTIME) is None
+    assert ad.kanban_fallback_line("deleg_none", None) is None
+    assert ad.kanban_fallback_line("deleg_none", "none (kanban spawn failed: X; not run)") is None
+    assert ad.kanban_fallback_line("deleg_none", "in_process (kanban spawn failed: X)") == \
+        "RAN LOCALLY, NOT ON THE POOL: in_process (kanban spawn failed: X)"
+
+
+def test_fallback_receipt_at_most_once_per_cause_per_hour(monkeypatch, caplog):
+    from gateway import kanban_watchers
+
+    sent = []
+    clock = [1000.0]
+    monkeypatch.setattr(ad, "_FALLBACK_NOTIFY_LAST", {})
+    monkeypatch.setattr(ad.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(kanban_watchers, "_alert_notify_script", lambda: Path("sandbox-notify.py"))
+    monkeypatch.setattr(kanban_watchers, "_notify_send", lambda script, message, extra, **kw: sent.append(message))
+    with caplog.at_level("WARNING", logger=ad.logger.name):
+        ad._note_kanban_fallback_receipt("d1", "detached", "MintMoratoriumError", {})
+        ad._note_kanban_fallback_receipt("d2", "detached", "MintMoratoriumError", {})
+        ad._note_kanban_fallback_receipt("d3", "detached", "SpawnNowError", {})
+        clock[0] += 3601
+        ad._note_kanban_fallback_receipt("d4", "detached", "MintMoratoriumError", {})
+    assert [next(d for d in ("d1", "d2", "d3", "d4") if f"delegate_task {d}:" in m) for m in sent] == \
+        ["d1", "d3", "d4"], sent
+    assert all(m.startswith("RAN LOCALLY, NOT ON THE POOL: ") for m in sent)
+    warnings = [r for r in caplog.records if "async_delegation_runtime_fallback" in r.getMessage()]
+    assert len(warnings) == 4 and all(r.levelname == "WARNING" for r in warnings)
 
 
 def test_detached_fallback_coordinates_with_an_in_process_profile(monkeypatch, tmp_path, detached_fallback):

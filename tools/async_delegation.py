@@ -1741,21 +1741,56 @@ def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict
         raise
     finally:
         _akb.release_launch_fence(launched.get("task_id"))
+    with _records_lock:
+        rec = _records.get(delegation_id)
+        if rec is not None:
+            rec["kanban_fallback_cause"] = str(launched.get("error") or error_class)[:_FALLBACK_CAUSE_MAX_CHARS]
     _note_kanban_launch(delegation_id, f"{mode} (kanban spawn failed: {error_class})")
     _note_kanban_fallback_receipt(delegation_id, mode, error_class, record)
     return mode
 
 
+#: t_74e34bfc: a unit that left the kanban runtime ran on THIS host, not the pool; the dispatch result says so
+#: in its first line (:func:`kanban_fallback_line`) and the #logs receipt fires at most once per cause per hour.
+RAN_LOCALLY_PREFIX = "RAN LOCALLY, NOT ON THE POOL: "
+_FALLBACK_CAUSE_MAX_CHARS = 300
+_FALLBACK_NOTIFY_INTERVAL_S = 3600.0
+_FALLBACK_NOTIFY_LAST: Dict[str, float] = {}
+_FALLBACK_NOTIFY_LOCK = threading.Lock()
+
+
+def kanban_fallback_line(delegation_id: str, runtime: Optional[str]) -> Optional[str]:
+    """``RAN LOCALLY, NOT ON THE POOL: <cause>`` when the unit fell back to a local run, else ``None``."""
+    if not runtime or "kanban spawn failed" not in runtime or runtime.startswith("none"):
+        return None
+    with _records_lock:
+        cause = (_records.get(delegation_id) or {}).get("kanban_fallback_cause")
+    return RAN_LOCALLY_PREFIX + (str(cause or "").strip() or runtime)
+
+
+def _fallback_notify_due(reason: str) -> bool:
+    now = time.monotonic()
+    with _FALLBACK_NOTIFY_LOCK:
+        last = _FALLBACK_NOTIFY_LAST.get(reason)
+        if last is not None and now - last < _FALLBACK_NOTIFY_INTERVAL_S:
+            return False
+        _FALLBACK_NOTIFY_LAST[reason] = now
+        return True
+
+
 def _note_kanban_fallback_receipt(delegation_id: str, mode: str, reason: str, record: dict) -> None:
-    """Best-effort fleet #logs receipt via the existing sandbox-aware notify boundary."""
-    logger.warning("async_delegation_runtime_fallback delegation_id=%s runtime=%s reason=%s",
-                   delegation_id, mode, reason)
+    """WARNING log every time; best-effort fleet #logs receipt via the existing sandbox-aware notify boundary at
+    most once per ``reason`` (the error class) per hour."""
+    logger.warning("async_delegation_runtime_fallback delegation_id=%s runtime=%s reason=%s: %s%s",
+                   delegation_id, mode, reason, RAN_LOCALLY_PREFIX, reason)
+    if not _fallback_notify_due(reason):
+        return
     try:
         from gateway.kanban_watchers import _alert_notify_script, _needs_input_channels, _notify_send
 
         script = _alert_notify_script()
         if script is not None:
-            _notify_send(script, f"delegate_task {delegation_id}: kanban ineligible ({reason}); "
+            _notify_send(script, f"{RAN_LOCALLY_PREFIX}delegate_task {delegation_id}: kanban spawn failed ({reason}); "
                          f"runtime={mode}", ["--target", _needs_input_channels()[1]],
                          profile=str(record.get("profile") or "default"))
     except Exception:
