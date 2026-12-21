@@ -1893,11 +1893,11 @@ def test_land_inherited_verdict_is_an_unknown_action(env):
     assert not any("land_inherited" in allowed for allowed in ah.ALLOWED.values())
     tid = _review_card(env, pr=3132)
     entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
-    with pytest.raises(ah.VerdictError, match="unparseable verdict"):
+    with pytest.raises(ah.VerdictError, match="^unknown action$"):
         ah.parse_verdict(entry, _verdict(entry, "land_inherited"))
     assert "land_inherited" not in ah.build_goal(entry)
     _run(env, entry, "completed", _verdict(entry, "land_inherited"))
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unparseable verdict") for s in env["adapter"].sent)
+    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unknown action (child said ") for s in env["adapter"].sent)
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, tid).status == "review"
         assert [e.kind for e in kb.list_events(conn, tid) if e.kind == ah.RECEIPT_KIND] == []
@@ -1910,7 +1910,7 @@ def test_lost_child_without_verdict_keeps_the_plain_warning_and_wake(env):
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
     _run(env, entry, "completed", "Outcome: done, no verdict.")
-    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: unparseable verdict") for s in env["adapter"].sent)
+    assert any(s.startswith(f"⚠️ boomerang-wake failed {tid}: no verdict block (child said 26 chars: Outcome: done, no verdict.)") for s in env["adapter"].sent)
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
     with kb.connect_closing() as conn:
         assert not [c for c in kb.list_comments(conn, tid) if "surfaced:" in c.body]

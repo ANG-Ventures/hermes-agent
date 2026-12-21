@@ -63,7 +63,7 @@ def test_child_said_counts_chars_and_cuts_the_first_line_to_80():
     assert len(msg) == 83
     assert ah.child_said(ENTRY, msg) == (
         "child said 83 chars: Your request was not processed. Send it again with the full context so we can he...")
-    assert ah.child_said(ENTRY, "short\nsecond line") == "child said 18 chars: short"
+    assert ah.child_said(ENTRY, "short\nsecond line") == "child said 17 chars: short"
     assert ah.child_said(ENTRY, None) == "child said 0 chars"
     assert ah.child_said(ENTRY, "   \n  ") == "child said 6 chars"
 

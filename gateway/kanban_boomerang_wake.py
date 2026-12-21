@@ -671,6 +671,7 @@ from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
+import unicodedata  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from datetime import datetime  # noqa: E402
 from typing import Any  # noqa: E402
@@ -1379,18 +1380,32 @@ class VerdictError(ValueError):
     pass
 
 
+#: t_93adb918: the fixed reason each parse_verdict check raises (plus "<n> verdict blocks"). Parser strings
+#: only: the child's text and the nonce never reach a reason, since a reason lands in the owner's chat.
+VERDICT_REASONS = frozenset({
+    "no verdict block", "malformed verdict block", "text after the verdict block", "nonce mismatch",
+    "verdict body is not JSON", "verdict body is not a JSON object", "unknown action", "findings is not a list",
+    "send-back without findings", "why_waits incomplete"})
+CHILD_SAID_MAX = 80
+
+
 def parse_verdict(entry: dict, final_message: Any) -> dict:
     """The one verdict block of the child's OWN final message, or :class:`VerdictError`.
     Exactly one block, last in the message, carrying this claim's nonce, valid JSON,
-    a known action (and >= 1 finding on a send-back)."""
+    a known action (and >= 1 finding on a send-back). Each check raises its own fixed reason."""
     text = final_message if isinstance(final_message, str) else ""
-    if text.count(_VERDICT_OPEN) != 1:
-        raise VerdictError("unparseable verdict")
+    blocks = text.count(_VERDICT_OPEN)
+    if blocks == 0:
+        raise VerdictError("no verdict block")
+    if blocks != 1:
+        raise VerdictError(f"{blocks} verdict blocks")
     m = _VERDICT_RE.search(text)
-    if m is None or "<<<" in text[m.end():] or "```" in text[m.end():]:
-        raise VerdictError("unparseable verdict")
+    if m is None:
+        raise VerdictError("malformed verdict block")
+    if "<<<" in text[m.end():] or "```" in text[m.end():]:
+        raise VerdictError("text after the verdict block")
     if not secrets.compare_digest(m.group("nonce"), str(entry.get("verdict_nonce") or "")):
-        raise VerdictError("unparseable verdict")
+        raise VerdictError("nonce mismatch")
     body = m.group("body").strip()
     if body.startswith("```"):
         body = body.strip("`").strip()
@@ -1398,20 +1413,45 @@ def parse_verdict(entry: dict, final_message: Any) -> dict:
     try:
         verdict = json.loads(body)
     except ValueError as exc:
-        raise VerdictError("unparseable verdict") from exc
+        raise VerdictError("verdict body is not JSON") from exc
     # Prism 5b4459d62a74: a non-string action (unhashable) or non-list findings would raise TypeError below.
-    if (not isinstance(verdict, dict) or not isinstance(verdict.get("action"), str)
-            or verdict["action"] not in ACTIONS
-            or not isinstance(verdict.get("findings") or [], list)):
-        raise VerdictError("unparseable verdict")
+    if not isinstance(verdict, dict):
+        raise VerdictError("verdict body is not a JSON object")
+    if not isinstance(verdict.get("action"), str) or verdict["action"] not in ACTIONS:
+        raise VerdictError("unknown action")
+    if not isinstance(verdict.get("findings") or [], list):
+        raise VerdictError("findings is not a list")
     if verdict["action"] == "request_changes" and not [
             f for f in verdict.get("findings") or [] if str(f).strip()]:
-        raise VerdictError("unparseable verdict")
+        raise VerdictError("send-back without findings")
     if verdict["action"] == "comment_why_waits":
         ww = verdict.get("why_waits")
         if not isinstance(ww, dict) or not all(_first_line(ww.get(k)) for k in WHY_WAITS_FIELDS):
-            raise VerdictError("unparseable verdict")
+            raise VerdictError("why_waits incomplete")
     return verdict
+
+
+def child_said(entry: dict, final_message: Any) -> str:
+    """t_93adb918: ``child said <n> chars: <first line>`` for a failed verdict's line. The first line is cut to
+    ``CHILD_SAID_MAX`` characters, control/format characters (ANSI, bidi, NUL) removed, the nonce masked."""
+    text = final_message if isinstance(final_message, str) else ""
+    lines = text.strip().splitlines()
+    first = "".join(ch for ch in (lines[0] if lines else "") if not unicodedata.category(ch).startswith("C"))
+    nonce = str(entry.get("verdict_nonce") or "")
+    if nonce:
+        first = first.replace(nonce, "<nonce>")
+    first = first.strip()
+    if len(first) > CHILD_SAID_MAX:
+        first = first[:CHILD_SAID_MAX] + "..."
+    return f"child said {len(text)} chars" + (f": {first}" if first else "")
+
+
+def failure_reason(result: dict) -> str:
+    """The reason a failed verdict's chat line and card comment carry: the fixed check reason, then what the
+    child said when the verdict did not parse."""
+    reason = str(result.get("reason") or "")
+    said = result.get("child_said")
+    return f"{reason} ({said})" if said else reason
 
 
 def why_waits_text(entry: dict, verdict: dict) -> str:
@@ -2049,7 +2089,9 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     try:
         verdict = parse_verdict(live, child_final_message)
     except VerdictError as exc:
-        return {"ok": False, "action": None, "reason": str(exc), "summary": ""}
+        text = child_final_message if isinstance(child_final_message, str) else ""
+        return {"ok": False, "action": None, "reason": str(exc), "summary": "",
+                "child_chars": len(text), "child_said": child_said(live, child_final_message)}
     action, summary = verdict["action"], _comment_text(verdict.get("summary"))
     raw_evidence = verdict.get("evidence")
     raw_evidence = raw_evidence if isinstance(raw_evidence, list) else []
@@ -4099,7 +4141,7 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         text = superseded_text(live, result)   # t_d712444b: the owner gets what the child tried
     else:
         text = None
-    await _fail(runner, live, result["reason"], state, text, tried=result.get("action"))
+    await _fail(runner, live, failure_reason(result), state, text, tried=result.get("action"))
 
 
 async def dispatch(runner: Any, *, board: Optional[str], task: Any, event_id: int, kind: str, event_ts: Any,
