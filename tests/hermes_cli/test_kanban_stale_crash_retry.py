@@ -126,7 +126,6 @@ def test_a_crash_retry_with_no_done_marker_still_retries(kanban_home):
 def test_assign_reclaims_a_running_stale_retry_instead_of_refusing(kanban_home, monkeypatch):
     """RED ON BASE: RuntimeError `cannot reassign ...: currently running (claimed)` (run 122842, 04:57 PT)."""
     reclaims = []
-    real = kb.reclaim_task
 
     def reclaim(conn, task_id, **kw):
         reclaims.append(kw.get("reason"))
@@ -146,7 +145,36 @@ def test_assign_reclaims_a_running_stale_retry_instead_of_refusing(kanban_home, 
         assert kb.assign_task(conn, tid, "human:apollo", operator="apollo") is True
         assert conn.execute("SELECT assignee FROM tasks WHERE id = ?", (tid,)).fetchone()[0] == "human:apollo"
         assert len(reclaims) == 1 and "stale crash retry" in reclaims[0]
-    assert real is not reclaim
+
+
+def test_assign_does_not_reclaim_a_stale_retry_claimed_on_another_host(kanban_home, monkeypatch):
+    """Prism 81f1ebc1bb88: reclaim_task does not signal a foreign host's worker, so assign keeps refusing there."""
+    reclaims = []
+    monkeypatch.setattr(kb, "reclaim_task", lambda conn, task_id, **kw: reclaims.append(kw) or True)
+    with kb.connect_closing() as conn:
+        tid = _t0100952f(conn)
+        kb.claim_task(conn, tid)
+        kb.add_comment(conn, tid, *CLOSED)
+        conn.execute("UPDATE tasks SET claim_lock = 'some-other-host:4242' WHERE id = ?", (tid,))
+        with pytest.raises(RuntimeError, match="currently running"):
+            kb.assign_task(conn, tid, "human:apollo", operator="apollo")
+        assert reclaims == []
+
+
+def test_a_done_written_from_a_worker_run_never_parks_the_retry(kanban_home):
+    """Prism f85b2a1e1045: a worker assigned to `default` writes "Item 1 DONE; starting item 2" on its own card,
+    then crashes. Its comment carries its run id, so it is not the operator's record: the card retries."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="default", body="items 1-2")
+        kb.claim_task(conn, tid)
+        run = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+        kb.add_comment(conn, tid, "default", "Item 1 DONE; starting item 2")
+        conn.execute("UPDATE task_comments SET run_id = ? WHERE task_id = ?", (run, tid))
+        _crash(conn, tid)
+        assert scr.stale_step(conn, tid) is None
+        # The same words from the operator's session (no run id) are the operator's record.
+        kb.add_comment(conn, tid, "default", "Item 2 DONE by hand")
+        assert scr.stale_step(conn, tid)["marker"] == "DONE"
 
 
 def test_assign_still_refuses_an_ordinary_running_card(kanban_home):

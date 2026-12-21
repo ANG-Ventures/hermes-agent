@@ -971,6 +971,18 @@ def _site_triggers():
         m.setattr(model_registry, "invalid_pin_reason", lambda provider, model: "unknown model m")
         return "studio", "twin", "blocked by the dispatcher"
 
+    def stale_crash(m, ctx):
+        # t_3846fcfa: the newest run crashed after an operator comment recorded the step DONE: parked, no worker.
+        with kb.connect_closing() as conn:
+            for tid in ctx["tids"]:
+                assert kb.claim_task(conn, tid)
+                with kb.write_txn(conn):
+                    kb._end_run(conn, tid, outcome="crashed")
+                    conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, "
+                                 "worker_pid=NULL WHERE id=?", (tid,))
+                kb.add_comment(conn, tid, "apollo", "Item 7 DONE by hand")
+        return "studio", "twin", "blocked by the dispatcher"
+
     def respawn_guard(m, ctx):
         m.setattr(kbd, "check_respawn_guard", lambda conn, task_id, **k: "rate_limit_cooldown")
         return "studio", "twin", "rate_limit_cooldown"
@@ -1278,6 +1290,7 @@ def _site_triggers():
         "continue: flagship_refused(row['id'], row_assignee)": flagship,
         "continue: invalid_pin_refused(row['id'])": invalid_pin,
         "continue: guard_reason is not None": respawn_guard,
+        "continue: park_if_stale(conn, row['id']) is not None": stale_crash,
         "continue: deferred": provider_admission,
         "continue: _kb._card_skills_refused(conn, row['id'], row_assignee, result, dry_run=dry_run)": card_skills,
         "continue: _kb._workspace_admission_refused(conn, row['id'], result, board=board, dry_run=dry_run)":

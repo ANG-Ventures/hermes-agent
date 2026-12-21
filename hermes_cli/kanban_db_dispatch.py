@@ -9054,6 +9054,7 @@ def _dispatch_once_locked(
         # t_3846fcfa: a crash retry on a step the operator recorded DONE parks for the operator, no worker.
         from hermes_cli.kanban_stale_crash_retry import park_if_stale
         if park_if_stale(conn, row["id"]) is not None:
+            result.auto_blocked.append(row["id"])   # admit's refusal: "blocked by the dispatcher (see the card)"
             if placed_host is not None:
                 spillover.release(placed_host, _rid)
             continue

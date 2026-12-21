@@ -8257,7 +8257,10 @@ def assign_task(
         # t_3846fcfa: a run retrying a step the operator recorded DONE never blocks the reassign: reclaim it first.
         from hermes_cli.kanban_stale_crash_retry import reason as _stale_reason, stale_step
         row = conn.execute("SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        stale = stale_step(conn, task_id) if row and row[0] == "running" and row[1] else None
+        # Host-local claims only (Prism 81f1ebc1bb88): reclaim_task does not signal a foreign host's worker, so a
+        # claim held elsewhere keeps refusing as before.
+        local = bool(row and row[1] and str(row[1]).startswith(_host_prefix()))
+        stale = stale_step(conn, task_id) if row and row[0] == "running" and local else None
         if stale is not None:
             reclaim_task(conn, task_id, reason=_stale_reason(stale), operator=operator)
     implementer = None

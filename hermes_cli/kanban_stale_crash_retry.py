@@ -26,26 +26,23 @@ PARKED_EVENT = "stale_crash_retry_parked"
 
 def stale_step(conn, task_id: str) -> Optional[dict]:
     """``{comment_id, author, marker, crashed_run}`` when the next run would retry a step the operator recorded
-    done, else None. Reads ended runs only, so a running retry is judged by the runs before it."""
-    from hermes_cli.kanban_db import OPERATOR_PROFILES
+    done, else None. Reads ended runs only, so a running retry is judged by the runs before it. Through the store's
+    readers (no raw board SQL). A comment written from a worker run (``run_id`` set) never counts, even under an
+    operator profile name: a worker assigned to ``default`` must not park its own retry (Prism f85b2a1e1045)."""
+    from hermes_cli import kanban_db as _kb
 
-    runs = conn.execute(
-        "SELECT id, outcome, ended_at FROM task_runs WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY id DESC", (task_id,)).fetchall()
-    if not runs or runs[0][1] not in CRASH_OUTCOMES:
+    runs = sorted(_kb.list_runs(conn, task_id, include_active=False), key=lambda r: r.id, reverse=True)
+    if not runs or runs[0].outcome not in CRASH_OUTCOMES:
         return None
-    anchor = next((int(r[2] or 0) for r in runs if r[1] not in CRASH_OUTCOMES), 0)
-    parked = conn.execute(
-        "SELECT MAX(created_at) FROM task_events WHERE task_id = ? AND kind = ?",
-        (task_id, PARKED_EVENT)).fetchone()[0]
-    anchor = max(anchor, int(parked or 0))
-    marks = ",".join("?" * len(OPERATOR_PROFILES))
-    for cid, author, body in conn.execute(
-            f"SELECT id, author, body FROM task_comments WHERE task_id = ? AND created_at > ? "
-            f"AND author IN ({marks}) ORDER BY id DESC", (task_id, anchor, *sorted(OPERATOR_PROFILES))):
-        m = MARKER.search(str(body or ""))
+    anchor = next((int(r.ended_at or 0) for r in runs if r.outcome not in CRASH_OUTCOMES), 0)
+    parked = [int(e.created_at or 0) for e in _kb.list_events(conn, task_id) if e.kind == PARKED_EVENT]
+    anchor = max([anchor, *parked])
+    for c in sorted(_kb.list_comments(conn, task_id), key=lambda c: c.id, reverse=True):
+        if int(c.created_at or 0) <= anchor or c.author not in _kb.OPERATOR_PROFILES or c.run_id is not None:
+            continue
+        m = MARKER.search(str(c.body or ""))
         if m:
-            return {"comment_id": cid, "author": author, "marker": m.group(1), "crashed_run": runs[0][0]}
+            return {"comment_id": c.id, "author": c.author, "marker": m.group(1), "crashed_run": runs[0].id}
     return None
 
 
