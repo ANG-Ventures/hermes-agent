@@ -51,8 +51,8 @@ def remote(tmp_path):
     seed = tmp_path / "seed"
     git(tmp_path, "clone", "-q", str(bare), str(seed))
     identity(seed)
-    (seed / "app.py").write_text("def a():\n    return 1\n\n\n\n\n\ndef b():\n    return 2\n")
-    (seed / "README").write_text("readme\n")
+    (seed / "app.py").write_text("def a():\n    return 1\n\n\n\n\n\ndef b():\n    return 2\n", encoding="utf-8")
+    (seed / "README").write_text("readme\n", encoding="utf-8")
     git(seed, "add", ".")
     git(seed, "commit", "-qm", "base")
     git(seed, "push", "-q", "origin", "HEAD:main")
@@ -62,7 +62,7 @@ def remote(tmp_path):
 def land(seed, path, text, msg):
     """Commit ``text`` to ``path`` on the remote's main (a squash merge, as GitHub writes one)."""
     git(seed, "pull", "-q", "--rebase", "origin", "main")
-    (seed / path).write_text(text)
+    (seed / path).write_text(text, encoding="utf-8")
     git(seed, "add", path)
     git(seed, "commit", "-qm", msg)
     git(seed, "push", "-q", "origin", "HEAD:main")
@@ -101,16 +101,16 @@ def squash_tree(conn, remote, *, land_it=True):
     repo = clone(bare, ws / "repo")
     git(repo, "checkout", "-qb", "daedalus/fix")
     fixed = "def a():\n    return 10\n\n\n\n\n\ndef b():\n    return 2\n"
-    (repo / "app.py").write_text(fixed)
+    (repo / "app.py").write_text(fixed, encoding="utf-8")
     git(repo, "commit", "-qam", "fix a, part 1")
-    (repo / "NOTES.md").write_text("why a returns 10\n")
+    (repo / "NOTES.md").write_text("why a returns 10\n", encoding="utf-8")
     git(repo, "add", "NOTES.md")
     git(repo, "commit", "-qm", "fix a, part 2")
     if land_it:
         # One squash commit carries both commits' content; then main moves on in the same file and another.
         git(seed, "pull", "-q", "origin", "main")
-        (seed / "app.py").write_text(fixed)
-        (seed / "NOTES.md").write_text("why a returns 10\n")
+        (seed / "app.py").write_text(fixed, encoding="utf-8")
+        (seed / "NOTES.md").write_text("why a returns 10\n", encoding="utf-8")
         git(seed, "add", ".")
         git(seed, "commit", "-qm", "fix a (#1) [squash]")
         git(seed, "push", "-q", "origin", "HEAD:main")
@@ -139,7 +139,7 @@ def test_squash_landed_then_rewritten_on_main_is_removed(board, remote):
     bare, seed = remote
     tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
     repo = clone(bare, ws / "repo")
-    (repo / "app.py").write_text("def a():\n    return 10\n\n\n\n\n\ndef b():\n    return 2\n")
+    (repo / "app.py").write_text("def a():\n    return 10\n\n\n\n\n\ndef b():\n    return 2\n", encoding="utf-8")
     git(repo, "commit", "-qam", "a returns 10")
     land(seed, "app.py", "def a():\n    return 1\n\n\n\n\n\ndef b():\n    return 5\n", "b returns 5")
     land(seed, "app.py", "def a():\n    return 10\n\n\n\n\n\ndef b():\n    return 5\n", "a returns 10 (#3)")
@@ -171,7 +171,7 @@ def test_local_ref_the_remote_advertises_is_durable(board, remote):
     bare, seed = remote
     tid, ws, repo = squash_tree(board, remote)
     git(repo, "checkout", "-qb", "other-card", "origin/main")
-    (repo / "OTHER.md").write_text("another card's unmerged work\n")
+    (repo / "OTHER.md").write_text("another card's unmerged work\n", encoding="utf-8")
     git(repo, "add", "OTHER.md")
     git(repo, "commit", "-qm", "other card")
     git(repo, "tag", "archive/branch-other-card")
@@ -187,7 +187,7 @@ def test_local_ref_the_remote_advertises_is_durable(board, remote):
 
 def test_stash_whose_content_landed_is_not_held(board, remote):
     tid, ws, repo = squash_tree(board, remote)
-    (repo / "README").write_text("readme v2\n")     # what main holds now
+    (repo / "README").write_text("readme v2\n", encoding="utf-8")     # what main holds now
     git(repo, "stash", "-q")
     rows = kr.sweep(board, dry_run=True, min_age_days=0)
     assert [r["outcome"] for r in rows] == ["would-reclaim"], rows[0].get("why")
@@ -198,7 +198,7 @@ def test_old_ref_only_in_this_workspace_is_held(board, remote):
     lives (Prism d2700858e6c6)."""
     tid, ws, repo = squash_tree(board, remote)
     git(repo, "checkout", "-qb", "old-upstream", "origin/main")
-    (repo / "OLD.md").write_text("upstream release notes\n")
+    (repo / "OLD.md").write_text("upstream release notes\n", encoding="utf-8")
     git(repo, "add", "OLD.md")
     old = dict(os.environ, GIT_COMMITTER_DATE="2020-01-01T00:00:00Z", GIT_AUTHOR_DATE="2020-01-01T00:00:00Z")
     subprocess.run(["git", "-C", str(repo), "commit", "-qm", "v0.1"], env=old, check=True)
@@ -230,7 +230,7 @@ def landed_clone(board, remote):
 def test_staged_edit_restored_in_the_work_tree_is_held(board, remote):
     """ba0ec3e7ea6f: the staged version is the only copy of the edit."""
     tid, ws, repo = landed_clone(board, remote)
-    (repo / "README").write_text("staged only\n")
+    (repo / "README").write_text("staged only\n", encoding="utf-8")
     git(repo, "add", "README")
     git(repo, "restore", "--worktree", "README")
     v = verdict(ws)
@@ -249,7 +249,7 @@ def test_commit_named_only_by_a_stale_tracking_ref_is_held(board, remote):
     bare, _seed = remote
     tid, ws, repo = landed_clone(board, remote)
     git(repo, "checkout", "-qb", "feature")
-    (repo / "FEATURE.md").write_text("feature\n")
+    (repo / "FEATURE.md").write_text("feature\n", encoding="utf-8")
     git(repo, "add", "FEATURE.md")
     git(repo, "commit", "-qm", "feature")
     git(repo, "push", "-q", "origin", "feature")
@@ -264,7 +264,7 @@ def test_commit_named_only_by_an_annotated_tag_is_held(board, remote):
     """4c5756d4548d: the tag object is peeled to its commit."""
     tid, ws, repo = landed_clone(board, remote)
     git(repo, "checkout", "-qb", "rel")
-    (repo / "TAGGED.md").write_text("only under the tag\n")
+    (repo / "TAGGED.md").write_text("only under the tag\n", encoding="utf-8")
     git(repo, "add", "TAGGED.md")
     git(repo, "commit", "-qm", "tagged")
     git(repo, "tag", "-a", "v9", "-m", "v9")
@@ -280,9 +280,9 @@ def test_file_beside_a_bare_repository_is_remainder(board, remote, monkeypatch):
     tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
     mirror = ws / "m.git"
     git(ws, "clone", "-q", "--bare", str(bare), str(mirror))
-    (mirror / "results.json").write_text("{}\n")
+    (mirror / "results.json").write_text("{}\n", encoding="utf-8")
     (mirror / "out").mkdir()
-    (mirror / "out" / "log.txt").write_text("log\n")
+    (mirror / "out" / "log.txt").write_text("log\n", encoding="utf-8")
     v = verdict(ws)
     assert v["removable"] and v["remainder"] == ["m.git/out/log.txt", "m.git/results.json"], v
     monkeypatch.setattr(ks, "CONTENT_REMAINDER_CAP", 1)
@@ -296,7 +296,7 @@ def test_unlanded_submodule_pin_is_held(board, remote, tmp_path):
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
     sseed = clone(sub, tmp_path / "sseed")
     for n in ("a", "b"):
-        (sseed / "f").write_text(n)
+        (sseed / "f").write_text(n, encoding="utf-8")
         git(sseed, "add", "f")
         git(sseed, "commit", "-qm", n)
     git(sseed, "push", "-q", "origin", "HEAD:main")
@@ -324,7 +324,7 @@ def test_pin_recorded_only_below_the_path_does_not_count(board, remote, tmp_path
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
     sseed = clone(sub, tmp_path / "sseed")
     for n in ("a", "b"):
-        (sseed / "f").write_text(n)
+        (sseed / "f").write_text(n, encoding="utf-8")
         git(sseed, "add", "f")
         git(sseed, "commit", "-qm", n)
     git(sseed, "push", "-q", "origin", "HEAD:main")
@@ -349,7 +349,7 @@ def test_edit_under_assume_unchanged_is_held(board, remote):
     """823dea4f0cae: git trusts the flag over the file, so the flag itself holds the tree."""
     tid, ws, repo = landed_clone(board, remote)
     git(repo, "update-index", "--assume-unchanged", "README")
-    (repo / "README").write_text("unique bytes under the flag\n")
+    (repo / "README").write_text("unique bytes under the flag\n", encoding="utf-8")
     v = verdict(ws)
     assert not v["removable"] and "repo/README has an index flag" in v["reason"], v
 
@@ -362,7 +362,7 @@ def test_directory_named_like_a_bare_metadata_file_is_remainder(board, remote):
     git(ws, "clone", "-q", "--bare", str(bare), str(mirror))
     (mirror / "description").unlink()
     (mirror / "description").mkdir()
-    (mirror / "description" / "results.json").write_text("{}\n")
+    (mirror / "description" / "results.json").write_text("{}\n", encoding="utf-8")
     v = verdict(ws)
     assert v["removable"] and v["remainder"] == ["m.git/description/results.json"], v
 
@@ -395,7 +395,7 @@ def test_added_then_reverted_on_an_unpushed_branch_is_held(board, remote):
     """414ac3859ed6: the middle commit holds the only copy."""
     tid, ws, repo = landed_clone(board, remote)
     git(repo, "checkout", "-qb", "feature")
-    (repo / "experiment.py").write_text("only here\n")
+    (repo / "experiment.py").write_text("only here\n", encoding="utf-8")
     git(repo, "add", "experiment.py")
     git(repo, "commit", "-qm", "try")
     git(repo, "rm", "-q", "experiment.py")
@@ -410,7 +410,7 @@ def submodule_parent(board, remote, tmp_path):
     git(tmp_path, "init", "-q", "--bare", "-b", "main", str(sub))
     sseed = clone(sub, tmp_path / "sseed")
     for n in ("a", "b"):
-        (sseed / "f").write_text(n)
+        (sseed / "f").write_text(n, encoding="utf-8")
         git(sseed, "add", "f")
         git(sseed, "commit", "-qm", n)
     git(sseed, "push", "-q", "origin", "HEAD:main")
@@ -424,14 +424,17 @@ def submodule_parent(board, remote, tmp_path):
     git(seed, "push", "-q", "origin", "HEAD:main")
     tid, ws = held_card(board, "survivor_unavailable: nested repository requires separate recovery")
     repo = clone(bare, ws / "repo")
-    git(repo, "-c", "protocol.file.allow=always", "submodule", "update", "-q", "--init")
-    return ws, repo, a, b
+    return ws, repo, a, b, sub
 
 
 def test_unstaged_submodule_pin_change_is_held(board, remote, tmp_path):
     """4cb52a173acb: the child moved to B; only the parent's work tree records the new pin."""
-    ws, repo, a, b = submodule_parent(board, remote, tmp_path)
-    assert verdict(ws)["removable"]
+    ws, repo, a, b, sub = submodule_parent(board, remote, tmp_path)
+    # The child checkout, as `submodule update --init` leaves it (that verb is fenced in this suite).
+    (repo / "sub").rmdir()
+    git(repo, "clone", "-q", "--no-checkout", str(sub), "sub")
+    git(repo / "sub", "checkout", "-q", a)
+    assert verdict(ws)["removable"], verdict(ws)
     git(repo / "sub", "checkout", "-q", b)
     v = verdict(ws)
     assert not v["removable"] and "repo/sub checkout is not at the pinned" in v["reason"], v
@@ -439,8 +442,9 @@ def test_unstaged_submodule_pin_change_is_held(board, remote, tmp_path):
 
 def test_deinitialized_submodule_repository_is_held(board, remote, tmp_path):
     """2fac4638df31: .git/modules/sub keeps refs with no checkout to judge them."""
-    ws, repo, a, b = submodule_parent(board, remote, tmp_path)
-    git(repo, "submodule", "deinit", "-q", "-f", "sub")
+    ws, repo, a, b, sub = submodule_parent(board, remote, tmp_path)
+    # What `submodule deinit` leaves behind: the module's repository with no checkout.
+    git(repo, "clone", "-q", "--bare", str(sub), str(repo / ".git" / "modules" / "sub"))
     v = verdict(ws)
     assert not v["removable"] and "repo/.git/modules/sub is a submodule repository with no checkout" in v["reason"], v
 
@@ -450,7 +454,7 @@ def test_bare_detached_head_is_judged(board, remote):
     bare, _seed = remote
     tid, ws, repo = landed_clone(board, remote)
     git(repo, "checkout", "-q", "--detach")
-    (repo / "DETACHED.md").write_text("only under HEAD\n")
+    (repo / "DETACHED.md").write_text("only under HEAD\n", encoding="utf-8")
     git(repo, "add", "DETACHED.md")
     git(repo, "commit", "-qm", "detached")
     sha = git(repo, "rev-parse", "HEAD")
@@ -479,10 +483,10 @@ def test_deletion_of_a_file_main_edited_is_held(board, remote):
 def test_same_length_rewrite_with_mtime_put_back_changes_the_fingerprint(tmp_path):
     """5094ad34f6e1."""
     f = tmp_path / "x"
-    f.write_text("aaaa")
+    f.write_text("aaaa", encoding="utf-8")
     st = f.stat()
     before = ks.tree_fingerprint(tmp_path)
-    f.write_text("bbbb")
+    f.write_text("bbbb", encoding="utf-8")
     os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
     assert ks.tree_fingerprint(tmp_path) != before
 
@@ -493,7 +497,7 @@ def test_local_remote_that_borrows_objects_is_refused(board, tmp_path):
     repo = ws / "repo"
     git(ws, "init", "-q", "-b", "main", str(repo))
     identity(repo)
-    (repo / "WORK.md").write_text("unique work\n")
+    (repo / "WORK.md").write_text("unique work\n", encoding="utf-8")
     git(repo, "add", "WORK.md")
     git(repo, "commit", "-qm", "work")
     borrowed = tmp_path / "durable" / "borrow.git"
@@ -506,7 +510,7 @@ def test_local_remote_that_borrows_objects_is_refused(board, tmp_path):
 
 def test_uncommitted_edit_on_landed_branch_is_held(board, remote):
     tid, ws, repo = squash_tree(board, remote)
-    (repo / "README").write_text("an edit nobody committed\n")
+    (repo / "README").write_text("an edit nobody committed\n", encoding="utf-8")
     rows = kr.sweep(board, dry_run=False, min_age_days=0)
     assert rows[0]["outcome"] == "held" and "repo/README" in rows[0]["why"], rows
     assert ws.is_dir()
@@ -523,7 +527,7 @@ def nested_tree(conn, remote, *, extra=None):
     repo = clone(bare, ws / "repo")
     wt = repo / "r3" / "wt-M0"
     git(repo, "worktree", "add", "-q", "-b", "mut", str(wt), "HEAD")
-    (wt / "app.py").write_text("def a():\n    return 1\n\n\n\n\n\ndef b():\n    return 3\n")
+    (wt / "app.py").write_text("def a():\n    return 1\n\n\n\n\n\ndef b():\n    return 3\n", encoding="utf-8")
     git(wt, "commit", "-qam", "b returns 3 (pre-rebase)")
     git(wt, "read-tree", "--empty")   # a mutation sandbox: every file still on disk, the index emptied
     land(seed, "README", "readme v2\n", "main moves first")
@@ -533,12 +537,12 @@ def nested_tree(conn, remote, *, extra=None):
     copy = ws / "qa" / "copy"
     copy.mkdir(parents=True)
     for name in ("app.py", "README"):
-        (copy / name).write_text((ws / "mainwt" / name).read_text())
-    (copy / ".git").write_text(f"gitdir: {ws / 'mainwt' / '.git' / 'worktrees' / 'gone'}\n")
-    (ws / "qa" / "review.log").write_text("argus findings\n")
+        (copy / name).write_bytes((ws / "mainwt" / name).read_bytes())
+    (copy / ".git").write_text(f"gitdir: {ws / 'mainwt' / '.git' / 'worktrees' / 'gone'}\n", encoding="utf-8")
+    (ws / "qa" / "review.log").write_text("argus findings\n", encoding="utf-8")
     (repo / "node_modules" / "left").mkdir(parents=True)
-    (repo / "node_modules" / "left" / "index.js").write_text("module.exports = 1\n")
-    (repo / ".git" / "info" / "exclude").write_text("node_modules/\n")
+    (repo / "node_modules" / "left" / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
+    (repo / ".git" / "info" / "exclude").write_text("node_modules/\n", encoding="utf-8")
     if extra:
         extra(ws, wt, copy)
     return tid, ws
@@ -562,11 +566,11 @@ def test_nested_repositories_all_landed_are_removed(board, remote):
 def test_nested_repository_with_unlanded_work_is_held(board, remote, what):
     def extra(ws, wt, copy):
         if what == "untracked":
-            (wt / "probe_new.py").write_text("print('only here')\n")
+            (wt / "probe_new.py").write_text("print('only here')\n", encoding="utf-8")
         elif what == "copy-edit":
-            (copy / "README").write_text("edited in the copy, nowhere else\n")
+            (copy / "README").write_text("edited in the copy, nowhere else\n", encoding="utf-8")
         else:
-            (ws / "mainwt" / "README").write_text("stashed\n")
+            (ws / "mainwt" / "README").write_text("stashed\n", encoding="utf-8")
             git(ws / "mainwt", "stash", "-q")
     tid, ws = nested_tree(board, remote, extra=extra)
     rows = kr.sweep(board, dry_run=False, min_age_days=0)
@@ -589,7 +593,7 @@ def oversized_tree(conn, *, notes=b"what the snapshot showed\n"):
     (snap / "turns.db-wal").write_bytes(b"\0" * 4096)
     (ws / "wr-dryrun-1019.json").write_bytes(b"{}" * 1024)
     (ws / ".venv" / "lib").mkdir(parents=True)
-    (ws / ".venv" / "lib" / "x.py").write_text("x = 1\n")
+    (ws / ".venv" / "lib" / "x.py").write_text("x = 1\n", encoding="utf-8")
     (ws / "evidence.md").write_bytes(notes)
     return tid, ws
 
@@ -623,7 +627,7 @@ def test_tree_changed_after_the_content_verdict_is_held(board, remote, monkeypat
 
     def late_write(conn, task_id, p):
         out = real(conn, task_id, p)
-        (repo / ".git" / "late").write_text("a write inside the repository after the verdict\n")
+        (repo / ".git" / "late").write_text("a write inside the repository after the verdict\n", encoding="utf-8")
         return out
     monkeypatch.setattr(kr, "capture", late_write)
     assert kr.sweep(board, dry_run=False, min_age_days=0)[0]["outcome"] == "held"

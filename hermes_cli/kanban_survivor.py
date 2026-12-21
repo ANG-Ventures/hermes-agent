@@ -4528,7 +4528,7 @@ class ContentContext:
         _git(probe, "config", "core.bare", "false")
         mirror = _content_mirror(url)
         if mirror is not None:
-            (probe / "objects" / "info" / "alternates").write_text(str(mirror / "objects") + "\n")
+            (probe / "objects" / "info" / "alternates").write_text(str(mirror / "objects") + "\n", encoding="utf-8")
         try:
             got = _git(probe, "fetch", "-q", "--no-tags", url, "+HEAD:refs/heads/default", check=False,
                        timeout=_CONTENT_FETCH_TIMEOUT, network=True)
@@ -4649,16 +4649,16 @@ def _checkout_kind(path):
         common = dot
         commondir = dot / "commondir"
         if commondir.is_file():
-            common = (dot / commondir.read_text().strip()).resolve()
+            common = (dot / commondir.read_text(encoding="utf-8-sig").strip()).resolve()
         return "repo", dot, common
     if dot.is_file() and not dot.is_symlink():
-        text = dot.read_text(errors="replace").strip()
+        text = dot.read_text(errors="replace", encoding="utf-8-sig").strip()
         target = text[len("gitdir:"):].strip() if text.startswith("gitdir:") else ""
         target = (path / target).resolve() if target else None
         if target is not None and (target / "HEAD").is_file():
             common = target
             if (target / "commondir").is_file():
-                common = (target / (target / "commondir").read_text().strip()).resolve()
+                common = (target / (target / "commondir").read_text(encoding="utf-8-sig").strip()).resolve()
             return "linked", target, common
         common = target.parent.parent if target is not None and target.parent.name == "worktrees" else None
         return "dangling", None, common if common is not None and (common / "config").is_file() else None
