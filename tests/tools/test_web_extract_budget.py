@@ -77,7 +77,7 @@ def test_a_batch_that_would_cross_the_cap_is_refused_and_not_counted(xb):
     assert xb.admit("firecrawl", 8) is None
     assert xb.admit("firecrawl", 3)
     assert _state(xb)["counts"] == {"firecrawl": 8}
-    assert _state(xb)["callers"]["tree-1"]["refused"] == 1
+    assert _state(xb)["callers"]["tree-1"] == {"count": 8, "empty_after_refusal": 0, "delegation": "", "card": ""}
     assert xb.admit("firecrawl", 2) is None
 
 
@@ -116,7 +116,7 @@ def test_counted_line_names_the_tree_delegation_and_card(xb, monkeypatch, caplog
     monkeypatch.setattr(s, "caller", lambda: s.Caller(tree="root-1", delegation="child-1", card="t_abcd"))
     caplog.set_level(logging.INFO, logger="tools.web_extract_budget")
     xb.admit("firecrawl", 2)
-    assert _state(xb)["callers"]["root-1"] == {"count": 2, "refused": 0, "delegation": "child-1", "card": "t_abcd"}
+    assert _state(xb)["callers"]["root-1"] == {"count": 2, "empty_after_refusal": 0, "delegation": "child-1", "card": "t_abcd"}
     assert any("tree=root-1 delegation=child-1 card=t_abcd" in r.getMessage() for r in caplog.records)
 
 

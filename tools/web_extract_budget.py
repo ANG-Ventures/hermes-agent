@@ -13,7 +13,8 @@ Each ledger entry is a caller tree (web_search_budget.caller(): the root session
 tree, with its delegation id and card). One tree may spend ``CALLER_SHARE`` of the cap. Admission
 (:func:`admit`) checks and counts a batch in one locked step, so concurrent processes cannot overrun.
 
-The tool only counts and refuses. Paging at 80 % and at exhaustion lives in a hermes-home cron that
+The tool only counts and refuses. It has no per-tree stop like web_search's ``STOP_AFTER`` and keeps
+no refusal tally: a refused batch goes to the fallbacks below. Paging at 80 % and at exhaustion lives in a hermes-home cron that
 reads every host's ledgers.
 
 After a refusal every URL of the batch gets an error entry naming the setting; ``_dispatch_extract``
@@ -100,7 +101,6 @@ def admit(provider_name: str, n_urls: int) -> Optional[str]:
             logger.info("web_extract budget: counted %d URL(s) via %s %d/%d [%s]",
                         n_urls, provider_name, used + n_urls, cap, who.label())
             return None
-        entry["refused"] = int(entry.get("refused", 0)) + 1
         msg = (f"web_extract refused '{provider_name}' for {n_urls} URL(s): {why}; resets {_wsb._reset_at()}; "
                f"top caller trees: {_wsb._top3(d)}")
     logger.warning("%s [%s]", msg, who.label())
