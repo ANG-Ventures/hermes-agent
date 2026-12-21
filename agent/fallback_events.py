@@ -399,6 +399,147 @@ def credit_lane_head(code: str, exc: Optional[str] = None) -> Optional[str]:
     return entry.head
 
 
+class DuetCode(NamedTuple):
+    """How a fallback row names one claude-duet provider code (t_64f7789f).
+
+    ``error_type``: the ``error.type`` the provider writes the code under (the
+    row applies only to that pair: a lane name passed through under another
+    type takes that type's generic row). ``trigger_class``: the §4.1 class
+    :func:`classify_trigger` returns. ``head``: the announce head label (2-3
+    words). ``hop``: the leg that failed (``fallback_policy.HOPS``). ``cause``:
+    the rider; ``{name}`` is the code itself (a pass-through lane name)."""
+
+    error_type: str
+    trigger_class: str
+    head: str
+    hop: str
+    cause: str
+
+
+# claude-pool ``duet_provider.py`` (provider ``claude-duet``, :18824) answers
+# ``{"error": {"message", "type", "code"}}`` through ``err(code, type, msg)``.
+# Before this table both live fallbacks (2026-12-20 04:44 stream, 04:57 tools)
+# rendered "unclassified error (relay sent no headers)".
+# tests/agent/test_fallback_duet_codes.py pins it against the provider's list.
+# Families: duet_refused = nothing was sent; duet_error / duet_timeout = the
+# task may have been sent, the provider will not send it again; the request
+# shape 400s fail the same way every turn until the caller changes.
+_DUET_REFUSED, _DUET_ERROR, _DUET_TIMEOUT = "duet_refused", "duet_error", "duet_timeout"
+_DUET_BAD_REQUEST, _DUET_AUTH, _DUET_SERVER = (
+    "invalid_request_error", "authentication_error", "server_error")
+_DUET_SENT = "the task may have been sent, not sent again"
+DUET_ERROR_CODES: Dict[str, DuetCode] = {
+    # 503 duet_refused: refused before any send.
+    "KILL_SWITCH": DuetCode(
+        _DUET_REFUSED, "pool_pressure", "Duet switched off", "relay",
+        f"claude-duet switched off at our provider {_NOT_ANTHROPIC}, nothing sent"),
+    "NO_SLOT": DuetCode(
+        _DUET_REFUSED, "pool_pressure", "Duet slots full", "relay",
+        f"every claude-duet turn slot busy at our provider {_NOT_ANTHROPIC}, nothing sent"),
+    "LEDGER_UNREADABLE": DuetCode(
+        _DUET_REFUSED, "pool_pressure", "Duet ledger unreadable", "relay",
+        f"our provider's Duet send ledger is unreadable {_NOT_ANTHROPIC}, nothing sent"),
+    # 502 / 409 duet_error: a send may have landed.
+    "SEND_UNKNOWN": DuetCode(
+        _DUET_ERROR, "conn", "Duet send unknown", "relay→bridge",
+        f"an earlier copy of this Duet task hit a lane error, {_DUET_SENT}"),
+    "IN_FLIGHT": DuetCode(
+        _DUET_ERROR, "conn", "Duet turn busy", "relay",
+        "another request of ours is sending this Duet task now, not sent again"),
+    "FILE_UNAVAILABLE": DuetCode(
+        _DUET_ERROR, "conn", "Duet file unreadable", "relay→bridge",
+        "Duet finished but our provider could not read its attached file, not sent again"),
+    # 504 duet_timeout: the task keeps running on Duet.
+    "TIMEOUT": DuetCode(
+        _DUET_TIMEOUT, "conn", "Duet timed out", "relay→bridge",
+        "Duet did not finish within our provider's wait, the task keeps running, "
+        "not sent again"),
+    # 400 / 404 / 415 invalid_request_error: the request shape; nothing sent.
+    "stream_unsupported": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "Duet cannot stream", "relay",
+        f"claude-duet cannot serve this request's stream mode {_NOT_ANTHROPIC}"),
+    "tools_unsupported": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "Duet refuses tools", "relay",
+        f"claude-duet cannot run the caller's tools, Duet runs its own agent loop "
+        f"{_NOT_ANTHROPIC}"),
+    "vision_unsupported": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "Duet takes text", "relay",
+        f"claude-duet takes text only, not images {_NOT_ANTHROPIC}"),
+    "model_not_found": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "model not served", "relay",
+        f"model is not on claude-duet's list {_NOT_ANTHROPIC}"),
+    "not_found": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "route not served", "relay",
+        f"claude-duet does not serve this path {_NOT_ANTHROPIC}"),
+    "invalid_request_error": DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "Duet refused request", "relay",
+        f"claude-duet could not take the request as sent {_NOT_ANTHROPIC}"),
+    # Too big for one Duet message: compact and retry, as for any 413.
+    "context_length_exceeded": DuetCode(
+        _DUET_BAD_REQUEST, PAYLOAD_TOO_LARGE_CLASS, "turn too large", "relay",
+        f"turn too large for one Duet message {_NOT_ANTHROPIC}, nothing sent"),
+    "host_not_allowed": DuetCode(
+        _DUET_BAD_REQUEST, "auth", "Duet host refused", "client→relay",
+        f"our claude-duet provider refused the request's Host {_NOT_ANTHROPIC}, nothing sent"),
+    "unauthorized": DuetCode(
+        _DUET_AUTH, "auth", "Duet auth failed", "client→relay",
+        f"our claude-duet provider refused the harness's key {_NOT_ANTHROPIC}, nothing sent"),
+    "INTERNAL": DuetCode(
+        _DUET_SERVER, "conn", "Duet provider failed", "relay",
+        f"our claude-duet provider failed mid-turn {_NOT_ANTHROPIC}, {_DUET_SENT}"),
+}
+# An unlisted code (the duet lane's own refusal / error names, passed through
+# as the code) is named from its ``error.type``: a head and the name itself,
+# never "unclassified".
+DUET_TYPE_ROWS: Dict[str, DuetCode] = {
+    _DUET_REFUSED: DuetCode(
+        _DUET_REFUSED, "pool_pressure", "Duet lane refused", "relay→bridge",
+        f"duet lane refused the send ({{name}}) {_NOT_ANTHROPIC}, nothing sent"),
+    _DUET_ERROR: DuetCode(
+        _DUET_ERROR, "conn", "Duet lane error", "relay→bridge",
+        f"duet lane error {{name}}, {_DUET_SENT}"),
+    _DUET_TIMEOUT: DUET_ERROR_CODES["TIMEOUT"],
+    _DUET_BAD_REQUEST: DuetCode(
+        _DUET_BAD_REQUEST, "lane_incapable", "Duet refused request", "relay",
+        f"claude-duet refused the request ({{name}}) {_NOT_ANTHROPIC}"),
+    _DUET_AUTH: DUET_ERROR_CODES["unauthorized"],
+    _DUET_SERVER: DUET_ERROR_CODES["INTERNAL"],
+}
+# Types only the Duet provider writes: recognised whatever the provider label.
+_DUET_OWN_TYPES = frozenset((_DUET_REFUSED, _DUET_ERROR, _DUET_TIMEOUT))
+
+
+def duet_error(body: Any, provider: Optional[str] = None) -> Optional[Tuple[str, str]]:
+    """``(code, error.type)`` of a claude-duet provider error body, else None.
+
+    A ``duet_*`` type is the provider's own answer on any route; the generic
+    types (``invalid_request_error`` and the rest) count only when the failing
+    provider is ``claude-duet``: another lane's ``model_not_found`` is not ours.
+    An empty code falls back to the type."""
+    obj = _credit_error_obj(body)
+    if not isinstance(obj, dict):
+        return None
+    typ = str(obj.get("type") or "").strip()
+    if typ not in DUET_TYPE_ROWS:
+        return None
+    if typ not in _DUET_OWN_TYPES:
+        from agent.duet_receipt import is_duet_provider
+
+        if not is_duet_provider(provider):
+            return None
+    code = str(obj.get("code") or "").strip() or typ
+    return code, typ
+
+
+def duet_code_entry(code: Any, error_type: Any) -> Optional[DuetCode]:
+    """The table row of ``code`` written under ``error_type``; else the type's
+    generic row; None when the type is not one the provider writes."""
+    entry = DUET_ERROR_CODES.get(str(code or ""))
+    if entry is not None and entry.error_type == error_type:
+        return entry
+    return DUET_TYPE_ROWS.get(str(error_type or ""))
+
+
 def in_stream_error_body(body: Any) -> bool:
     """True for an Anthropic-shaped error event (``{"type": "error", "error":
     {...}}``): the error JSON a relay sends in-stream after it answered 200."""
@@ -545,8 +686,13 @@ def classify_trigger(*, text: Optional[str] = None,
                      body: Any = None,
                      exc_name: Optional[str] = None,
                      reason: Optional[str] = None,
-                     floor: Any = None) -> Tuple[str, str]:
+                     floor: Any = None,
+                     provider: Optional[str] = None) -> Tuple[str, str]:
     """Return ``(trigger_class, class_source)``.
+
+    ``provider`` is the failing lane: it lets a claude-duet body's generic
+    ``error.type`` (``invalid_request_error``, ...) name its class from
+    :data:`DUET_ERROR_CODES`.
 
     class_source is ``relay_header`` | ``relay_stream`` | ``text`` |
     ``floor``. ``floor`` is the evidence of a billed response the loop
@@ -578,6 +724,11 @@ def classify_trigger(*, text: Optional[str] = None,
                 return s, "relay_stream"
             if s != "upstream_passthrough":
                 return "unclassified", "relay_stream"
+    # The claude-duet provider's own code (DUET_ERROR_CODES, t_64f7789f). Ahead of
+    # the bridge table: its context_length_exceeded is not the bridge's.
+    duet = duet_error(body, provider)
+    if duet:
+        return duet_code_entry(*duet).trigger_class, "relay_code"
     # Too large for the route: the error classifier's verdict (any 413 that is not a
     # request-BODY byte cap) or the bridge's ``prompt_too_large`` code. Compact and
     # retry on the same provider, never a provider fault (t_fdacd530).
@@ -740,7 +891,8 @@ def pending_trigger(agent: Any) -> Optional[Tuple[str, str]]:
         return classify_trigger(
             text=pending.get("text"), http_status=pending.get("status"),
             headers=pending.get("headers"), body=pending.get("body"),
-            exc_name=pending.get("exc"), floor=pending.get("floor"))
+            exc_name=pending.get("exc"), floor=pending.get("floor"),
+            provider=pending.get("provider"))
     except Exception:  # noqa: BLE001
         return None
 
@@ -1410,6 +1562,9 @@ def stash_api_error(agent: Any, api_error: BaseException,
                                  "x-ratelimit-reset")},
             "body": body if isinstance(body, dict) else None,
             "exc": type(api_error).__name__,
+            # The lane that answered (t_64f7789f): a claude-duet body's generic
+            # error.type names its class only on that lane.
+            "provider": str(getattr(agent, "provider", "") or "") or None,
             "endpoint": _endpoint(api_error),
             # t_b2e9ef12: the socket cause the SDK wrapper hides, the chain it
             # came from, and how long the call ran. Dead-letter only.
@@ -1731,7 +1886,8 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
         trigger_class, class_source = classify_trigger(
             text=text, http_status=status, headers=headers, body=body,
             exc_name=pending.get("exc") if pending else None, reason=reason_s,
-            floor=pending.get("floor") if pending else None)
+            floor=pending.get("floor") if pending else None,
+            provider=(pending.get("provider") if pending else None) or str(from_provider or ""))
         # Record the class the policy acted on: on a direct pin the seat IS
         # the provider, so a seat quota is quota_model (fp.lane_class; the
         # sticky writer already arms with it). Without this the ledger said
@@ -1856,8 +2012,9 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
         from agent.fallback_capability import (bridge_code_hop, bridge_error_code,
                                                body_lane_incapable_code)
 
+        duet = duet_error(body, (pending or {}).get("provider") or str(from_provider or ""))
         code = (body_lane_incapable_code(body, text)
-                if trigger_class == LANE_INCAPABLE_CLASS else None)
+                if trigger_class == LANE_INCAPABLE_CLASS and not duet else None)
         if code and code.startswith("contentalias:"):
             # The DPX alias layer's codes render from their own table row
             # (fallback_capability.CONTENTALIAS_ERROR_CODES, t_40a9186f).
@@ -1869,6 +2026,13 @@ def build_row(agent: Any, kind: str, *, from_provider: Any, from_model: Any,
             # refused the shape itself (t_1ed37625).
             row["lane_code"] = code
             row["hop"] = "relay" if code == "mode_not_allowed" else "relay→bridge"
+        elif duet:
+            # The claude-duet provider wrote the body (t_64f7789f): its code, type
+            # and the leg that failed. Notice-only fields.
+            from agent.fallback_policy import normalize_hop
+
+            row["duet_code"], row["duet_type"] = duet
+            row["hop"] = normalize_hop(duet_code_entry(*duet).hop)
         else:
             # Every other bridge machine code (fallback_capability.BRIDGE_ERROR_CODES):
             # the bridge wrote the body, so the relay's bridge->upstream hop is wrong
