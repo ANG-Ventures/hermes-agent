@@ -6,8 +6,9 @@ If a merge drops one of those lines the module's tests stay green and the behavi
 
 * ``_build_capture_router``: facts about the world stop being filed;
 * ``_capture_router_config_error``: a profile with a half-configured router puts its turns on the shared queue;
-* ``_get_capture_pipeline``: a secret the server extracted from a turn stays recallable;
-* ``remember``: the background reviewer writes a secret into long-term memory.
+* ``_get_capture_pipeline``: a secret the server extracted from a turn stays recallable.
+
+The fourth consumer, ``remember``, is covered by ``tests/agent/test_background_review_mem0_remember.py``.
 
 Each test loads the provider with the real loader, finishes a turn through MemoryManager, lets the real
 drain thread run, and looks at the store (a loopback server) and the disk.
@@ -120,13 +121,3 @@ def test_a_secret_extracted_from_a_turn_is_forgotten_and_never_recalled(start, s
     assert SECRET not in json.dumps(store.rows), "the extracted secret is still in the store"
     found = manager.handle_tool_call("mem0_search", {"query": "what is the api key"})
     assert json.loads(found) == {"result": "No relevant memories found."}
-
-
-def test_the_background_reviewer_cannot_store_a_secret(start, store, tmp_path):
-    # RED if remember() no longer runs capture_scrub.scan before it talks to the store.
-    provider = start(capture="off").get_provider("mem0")
-    out = provider.remember(f"The deploy key is {SECRET}")
-    assert out["verdict"] == "refused_secret"
-    assert store.requests == [], "the secret left the process"
-    assert provider.remember("The deploy key is in 1Password.")["verdict"] == "stored"  # the refusal is about the secret
-    assert [r["memory"] for r in store.rows] == ["The deploy key is in 1Password."]

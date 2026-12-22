@@ -61,10 +61,10 @@ def test_a_session_on_a_platform_bundle_is_offered_the_fork_tool(tool, open_gate
         assert tool in _model_sees([bundle]), f"{bundle}: the model is no longer offered {tool}"
 
 
-@pytest.mark.parametrize("bundle", FULL_BUNDLES)
-def test_every_full_platform_bundle_resolves_all_four_names(bundle):
-    missing = set(FORK_CORE_TOOLS) - set(resolve_toolset(bundle))
-    assert not missing, f"{bundle} lost fork core tools: {sorted(missing)}"
+def test_every_full_platform_bundle_resolves_all_four_names():
+    assert {"hermes-cli", "hermes-cron", "hermes-discord", "hermes-telegram"} <= set(FULL_BUNDLES)
+    missing = {b: sorted(set(FORK_CORE_TOOLS) - set(resolve_toolset(b))) for b in FULL_BUNDLES}
+    assert not any(missing.values()), f"fork core tools missing: { {b: m for b, m in missing.items() if m} }"
 
 
 def test_a_platform_with_no_saved_toolset_list_keeps_its_skills_tools(open_gates):
