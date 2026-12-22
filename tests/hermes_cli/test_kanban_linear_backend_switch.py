@@ -546,8 +546,9 @@ def test_dispatcher_does_not_claim_a_card_it_cannot_confirm(tmp_path, monkeypatc
     with kb.connect_closing() as conn:
         tid = kb.create_task(conn, title="pending", assignee="lane-a")   # created behind the verbs: never flushed
         spawned = []
-        kb.dispatch_once(conn, spawn_fn=lambda task, ws, board=None: spawned.append(task.id) or None,
-                         board="default")
+        result = kb.dispatch_once(conn, spawn_fn=lambda task, ws, board=None: spawned.append(task.id) or None,
+                                  board="default")
+        assert result.claim_refusals == {tid: lo.REFUSE_PENDING}
         assert spawned == [] and kb.get_task(conn, tid).status == "ready"
     assert lo.REFUSE_PENDING in _claim_rejections(tid)
 

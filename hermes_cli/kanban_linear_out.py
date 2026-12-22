@@ -192,11 +192,13 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[
 
 
 class LinearOutRefused(RuntimeError):
-    """A kanban verb or operation refused on an enrolled board; ``code`` is the fixed reason."""
+    """A kanban verb or operation refused on an enrolled board; ``code`` is the fixed reason, ``detail`` the
+    exception behind it (class and message), when there was one."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, detail: str = "") -> None:
         super().__init__(message)
         self.code = code
+        self.detail = detail
 
 
 @dataclass(frozen=True)
@@ -1291,6 +1293,7 @@ class Gate:
     claim_snapshot: Optional[tuple] = None
     completed_blockers: tuple = ()
     claim_denied: Optional[str] = None
+    claim_denied_detail: str = ""   # LinearOutRefused.detail of that refusal
 
     def _enrollment(self, conn: sqlite3.Connection) -> cap.Enrollment:
         enr = cap.enrollment(conn)
@@ -1314,6 +1317,11 @@ class Gate:
         if unconfirmed(conn, task_id):
             return REFUSE_PENDING
         return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in _gating_parents(conn, task_id)) else None
+
+    def rejection(self, refusal: str) -> dict:
+        """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
+        detail = self.claim_denied_detail if refusal == self.claim_denied else ""
+        return {"reason": refusal, **({"detail": detail} if detail else {})}
 
     def refuse_hard_delete(self, task_id: str) -> None:
         """S1: cards on an enrolled board are never hard-deleted; archive is the only removal."""
@@ -1516,7 +1524,11 @@ def _observe_claim(conn, task_id, gate):
         tr = gate.transport.bind(conn)
         obs = tr.observe_native(linear_id(snapshot[2]))
     except Exception as exc:
-        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown") from exc
+        from agent.redact import redact_sensitive_text  # the detail reaches task events, the log and the inbox
+        # Redact before flattening: some of the redactor's rules match only at the start of a line.
+        message = " ".join(redact_sensitive_text(str(exc), force=True, redact_url_credentials=True).split())
+        detail = f"{type(exc).__name__}: {message[:160]}"
+        raise LinearOutRefused("linear_native_unknown", "linear_native_unknown", detail) from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")
     if any(not block.completed for block in obs.blocked_by):
@@ -1540,18 +1552,18 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Any, *, build: An
     if gate.claim_refusal(conn, task_id) in (REFUSE_PENDING, REFUSE_PARENT_PENDING):
         cards = [c for c in (task_id, *_gating_parents(conn, task_id)) if card_state(conn, c) == PENDING]
         _flush_bounded(board_path(conn), gate, cards)
-    refusal = gate.claim_refusal(conn, task_id)
+    refusal, detail = gate.claim_refusal(conn, task_id), ""
     if not refusal:
         try:
             gate = _observe_claim(conn, task_id, gate)
         except LinearOutRefused as exc:
-            refusal = exc.code
+            refusal, detail = exc.code, exc.detail
     if refusal:  # keep the rejection event in the normal atomic claim, even if a concurrent sync settles
-        gate = replace(gate, claim_denied=refusal)
+        gate = replace(gate, claim_denied=refusal, claim_denied_detail=detail)
     task = claim(conn, task_id, linear_out=gate, **kw)
     refusal = None if task is not None else gate.claim_refusal(conn, task_id)
     if refusal:
-        raise LinearOutRefused(refusal, f"cannot claim {task_id}: {refusal}")
+        raise LinearOutRefused(refusal, f"cannot claim {task_id}: {refusal}", detail)
     return task
 
 
