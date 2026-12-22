@@ -5,8 +5,12 @@ in host files that connect it, which stayed unguarded when each was removed in t
 
 * ``agent/tool_executor.py`` routes a context-engine tool call to the engine. Without it the model is offered
   ``lcm_grep`` and every call comes back as an unknown tool.
-* The transcript loaders pass ``include_timestamp=True``. Without it a resumed conversation enters the engine's
-  store stamped with the moment of the resume, so a search says last month's message was sent just now.
+* ``agent/agent_init.py`` starts the engine's session with the platform and chat. Without it every message is
+  stored as source ``unknown`` and a search by platform or chat finds nothing.
+* The API server's chat completions, ``hermes chat -Q --resume`` and the CLI's undo load the transcript with
+  ``include_timestamp=True``. Without it a resumed conversation enters the engine's store stamped with the
+  moment of the resume, so a search says last month's message was sent just now. (The gateway, API session and
+  ACP loaders pass it too; existing tests go red for those.)
 
 Each test runs a real ``AIAgent`` turn with ``context.engine: lcm``; only the model call is scripted.
 """
@@ -45,13 +49,13 @@ def _model_reply(output):
         "output": [output]})
 
 
-def _search_in_a_turn(db, monkeypatch, history):
+def _search_in_a_turn(db, monkeypatch, history, search=None, **agent_kwargs):
     """One user turn in which the model calls ``lcm_grep``; returns (tools offered, what the model got back)."""
     from run_agent import AIAgent
     offered = []
     script = [
         {"type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "completed", "name": "lcm_grep",
-         "arguments": json.dumps({"query": "heliotrope", "role": "user"})},
+         "arguments": json.dumps({"query": "heliotrope", "role": "user", **(search or {})})},
         {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "phase": "final_answer",
          "content": [{"type": "output_text", "text": "It is heliotrope.", "annotations": []}]},
     ]
@@ -63,7 +67,7 @@ def _search_in_a_turn(db, monkeypatch, history):
     agent = AIAgent(
         api_key="test-key", base_url="http://127.0.0.1:1/v1", provider="openai-compat", model="test-model",
         api_mode="codex_responses", max_iterations=4, quiet_mode=True, skip_context_files=True, skip_memory=True,
-        save_trajectories=False, session_db=db, session_id=SESSION)
+        save_trajectories=False, session_db=db, session_id=SESSION, **agent_kwargs)
     monkeypatch.setattr(agent, "_interruptible_streaming_api_call", model_call)
     monkeypatch.setattr(agent, "_interruptible_api_call", model_call)
     try:
@@ -83,19 +87,21 @@ def test_the_model_can_search_the_conversation_with_lcm_grep(db, monkeypatch):
     assert "heliotrope" in answer["results"][0]["snippet"]
 
 
+def test_a_discord_message_is_found_by_its_platform_and_chat(db, monkeypatch):
+    # RED if agent_init stops calling the engine's on_session_start: rows are stored as source "unknown", no chat.
+    chat = "agent:main:discord:group:1"
+    _, answer = _search_in_a_turn(
+        db, monkeypatch, [{"role": "user", "content": FACT}, {"role": "assistant", "content": "Noted."}],
+        search={"source": "discord"}, platform="discord", gateway_session_key=chat)
+    assert answer.get("total_results") == 1, f"a search limited to Discord missed a Discord message: {answer}"
+    assert answer["results"][0]["conversation_id"] == chat
+
+
 # ---- a conversation resumed on each surface keeps the time each message was sent ----
 
 
-async def _gateway(db):
-    from gateway.config import GatewayConfig
-    from gateway.session import SessionStore
-    store = SessionStore(sessions_dir=db.db_path.parent / "sessions", config=GatewayConfig())
-    store._db = db
-    return store.load_transcript(SESSION)
-
-
-async def _api(db, path, headers, body):
-    """The history the API server hands to the agent for a request on an existing session."""
+async def _api_chat_completions(db):
+    """The history the API server hands to the agent for a request that names an existing session."""
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "sk-canary"}))
@@ -110,20 +116,12 @@ async def _api(db, path, headers, body):
     adapter._run_agent = run_agent
     app = web.Application()
     app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
-    app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
     async with TestClient(TestServer(app)) as client:
-        response = await client.post(path, headers={"Authorization": "Bearer sk-canary", **headers}, json=body)
+        response = await client.post(
+            "/v1/chat/completions", headers={"Authorization": "Bearer sk-canary", "X-Hermes-Session-Id": SESSION},
+            json={"model": "hermes-agent", "messages": [{"role": "user", "content": "hi"}]})
         assert response.status == 200, await response.text()
     return seen[0]
-
-
-async def _api_chat_completions(db):
-    return await _api(db, "/v1/chat/completions", {"X-Hermes-Session-Id": SESSION},
-                      {"model": "hermes-agent", "messages": [{"role": "user", "content": "hi"}]})
-
-
-async def _api_session_chat(db):
-    return await _api(db, f"/api/sessions/{SESSION}/chat", {}, {"message": "hi"})
 
 
 async def _cli_resume(db):
@@ -144,15 +142,8 @@ async def _cli_after_undo(db):
     return cli.conversation_history
 
 
-async def _acp(db):
-    from types import SimpleNamespace
-
-    from acp_adapter.session import SessionManager
-    return SessionManager(agent_factory=lambda: SimpleNamespace(model="test-model"), db=db).get_session(SESSION).history
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize("load", [_gateway, _api_chat_completions, _api_session_chat, _cli_resume, _cli_after_undo, _acp])
+@pytest.mark.parametrize("load", [_api_chat_completions, _cli_resume, _cli_after_undo])
 async def test_a_resumed_message_is_found_under_the_day_it_was_sent(db, monkeypatch, load):
     # RED for the one surface whose loader stops asking state.db for timestamps.
     db.create_session(SESSION, source="acp", model="test-model")
