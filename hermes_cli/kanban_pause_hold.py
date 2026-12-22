@@ -553,7 +553,10 @@ def local_destination_wait(cache: dict) -> Optional[str]:
         why = destination_wait(host, cache)
         if why is not None:
             return why
-    return None
+    # The Studio agent pause (t_e48a3549) closes this host to every new worker run; never cached, so a resume applies
+    # to the next row.
+    from hermes_cli import studio_agent_pause
+    return studio_agent_pause.wait_reason()
 
 
 def held_destinations(names, cache: dict) -> dict:

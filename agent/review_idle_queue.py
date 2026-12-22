@@ -8,6 +8,9 @@ explicit /refine never defers). One slot per session, newest snapshot wins (a re
 the whole conversation, so coalescing is dedup, not loss); aged-out items (defer_max_age_s,
 default 30 min) dispatch regardless of idleness; in-memory best-effort like the immediate
 fork. Idle truth is the supervisor's /slots held for a settle window.
+
+The Studio agent pause (t_e48a3549) holds everything here, aged-out items too, and sends every other review here. On
+resume those reviews start one per poll interval, not all at once.
 """
 
 from __future__ import annotations
@@ -66,6 +69,7 @@ class _PendingReview:
     kwargs: Dict[str, Any]
     enqueued_at: float
     context: contextvars.Context
+    studio_paused: bool = False  # queued by the Studio agent pause: due as soon as it ends, idle or not
 
 
 class ReviewIdleQueue:
@@ -94,14 +98,14 @@ class ReviewIdleQueue:
                 self._quiet_since = self._now()
         self._wake.set()
 
-    def enqueue(self, agent: Any, session_key: str, kwargs: Dict[str, Any]) -> None:
+    def enqueue(self, agent: Any, session_key: str, kwargs: Dict[str, Any], *, studio_paused: bool = False) -> None:
         """Add (or replace — newest snapshot wins) a session's pending review, keeping the ORIGINAL
         enqueue time on coalesce so a busy session cannot push its age-out forever."""
         with self._lock:
             existing = self._pending.get(session_key)
             enqueued_at = existing.enqueued_at if existing is not None else self._now()
             self._pending[session_key] = _PendingReview(
-                agent, session_key, kwargs, enqueued_at, contextvars.copy_context())
+                agent, session_key, kwargs, enqueued_at, contextvars.copy_context(), studio_paused)
         self._ensure_thread()
         self._wake.set()
         logger.info("Background review deferred (session=%s, queued=%d)", session_key[-12:], len(self._pending))
@@ -124,13 +128,21 @@ class ReviewIdleQueue:
             return self._now() - self._quiet_since
 
     def _pop_dispatchable(self) -> Optional[_PendingReview]:
-        """Oldest aged-out item, else the oldest item once quiet+idle hold."""
+        """Oldest aged-out item, else the oldest item once quiet+idle hold; nothing under the Studio agent pause."""
+        from hermes_cli import studio_agent_pause
+
+        paused = studio_agent_pause.state() is not None
+        with self._lock:
+            held = list(self._pending) if paused else []
+        studio_agent_pause.sync_waiting("review", held)
+        if paused:
+            return None
         with self._lock:
             if not self._pending:
                 return None
             now = self._now()
             aged = [p for p in self._pending.values()
-                    if now - p.enqueued_at >= defer_max_age_s(p.kwargs.get("task_cfg"))]
+                    if p.studio_paused or now - p.enqueued_at >= defer_max_age_s(p.kwargs.get("task_cfg"))]
             candidate = min(aged, key=lambda p: p.enqueued_at) if aged else None
         if candidate is None and (self._quiet_for() < _IDLE_SETTLE_S or not self._server_idle()):
             return None
@@ -157,7 +169,7 @@ class ReviewIdleQueue:
                     item.context.run(self._dispatch, item)
             except Exception:  # noqa: BLE001 — dispatcher must survive anything
                 logger.warning("Deferred review dispatch failed", exc_info=True)
-            if item is None:
+            if item is None or item.studio_paused:
                 time.sleep(_POLL_INTERVAL_S)
 
     def _dispatch(self, item: _PendingReview) -> None:
