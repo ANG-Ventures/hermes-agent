@@ -33,19 +33,36 @@ def _wait_until(pred, timeout: float, interval: float = 0.05) -> bool:
     return pred()
 
 
+def _queued_beats(registry: ProcessRegistry, session_id: str) -> list:
+    return [e for e in list(registry.completion_queue.queue)
+            if e.get("type") == "heartbeat" and e["session_id"] == session_id]
+
+
 @pytest.mark.platforms("linux")
 def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypatch):
+    """The child blocks on files this test creates, so each line is released only after the state
+    before it was observed. The timeouts are hang backstops, not part of what is asserted; the first
+    beat also pays the redaction imports on the heartbeat thread, which takes seconds on a busy runner."""
     monkeypatch.setattr(pr, "HEARTBEAT_MIN_SECONDS", 1)
     monkeypatch.setattr(pr, "HEARTBEAT_TICK_SECONDS", 0.1)
     registry = ProcessRegistry()
-    session = registry.spawn_local("echo first; sleep 2.5; echo second; sleep 2.5", cwd=str(tmp_path))
-    session.notify_on_complete = True
-    assert registry.arm_heartbeat(session, 1) == 1
-
-    assert _wait_until(lambda: registry.poll(session.id)["status"] != "running", timeout=20)
-    # Give the completion event a moment to be enqueued after the reader observes EOF.
-    assert _wait_until(lambda: any(e.get("type") == "completion" for e in list(registry.completion_queue.queue)),
-                       timeout=5)
+    session = registry.spawn_local(
+        "gate() { until [ -e \"$1\" ]; do sleep 0.05; done; }; "
+        "gate armed; echo first; gate beat1; echo second; gate beat2",
+        cwd=str(tmp_path))
+    try:
+        session.notify_on_complete = True
+        # Output printed before arming belongs to no heartbeat, so "first" waits for the arm.
+        assert registry.arm_heartbeat(session, 1) == 1
+        (tmp_path / "armed").touch()
+        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 1, timeout=45), "no first beat"
+        (tmp_path / "beat1").touch()
+        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 2, timeout=45), "no second beat"
+        (tmp_path / "beat2").touch()
+        assert _wait_until(lambda: any(e.get("type") == "completion" for e in list(registry.completion_queue.queue)),
+                           timeout=45), "no completion"
+    finally:
+        registry.kill_process(session.id)  # no-op once exited; a failed wait must not leave the child gated
     events = _drain(registry.completion_queue)
     beats = [e for e in events if e["type"] == "heartbeat"]
     completion = [e for e in events if e["type"] == "completion"]
@@ -57,10 +74,20 @@ def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypat
     joined = "".join(b["output"] for b in beats)
     assert joined.count("first") == 1 and joined.count("second") == 1, [b["output"] for b in beats]
     assert len(completion) == 1
-    # Heartbeats never outlive the process: nothing after the completion notice.
+    # Heartbeats never outlive the process: nothing after the completion notice, even with output
+    # pending and the interval elapsed. Two beats of a still-running witness prove that the loop
+    # made a full pass over the exited session.
     assert events.index(completion[0]) > events.index(beats[-1])
-    assert not _wait_until(lambda: any(e.get("type") == "heartbeat" for e in list(registry.completion_queue.queue)),
-                           timeout=2.5)
+    session.append_output("late\n")
+    session._heartbeat_last = 0.0
+    witness = pr.ProcessSession(id="proc_witness", command="sleep 600", heartbeat_seconds=1)
+    with registry._lock:
+        registry._running[witness.id] = witness
+    for n in (1, 2):
+        witness.append_output("tick\n")
+        witness._heartbeat_last = 0.0
+        assert _wait_until(lambda: len(_queued_beats(registry, witness.id)) >= n, timeout=45), "loop stopped"
+    assert _queued_beats(registry, session.id) == []
 
 
 def test_a_tick_with_no_new_output_queues_nothing():
