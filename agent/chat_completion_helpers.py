@@ -5595,6 +5595,10 @@ class _StreamingCall(StreamingWaitMonitor):
             if upstream_provider is None and isinstance(getattr(chunk, "provider", None), str) and chunk.provider:
                 upstream_provider = chunk.provider  # OpenRouter stamps who served
                 _diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
+            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers)
+            if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
+                self._attempt_duet_headers = _late_receipt
+                response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(chunk, finish_reason)
                 usage_obj = usage or usage_obj

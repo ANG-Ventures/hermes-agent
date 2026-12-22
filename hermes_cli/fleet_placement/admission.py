@@ -867,13 +867,15 @@ def read_slice_memory(name: str = "kanbanw.slice", *, cgroup_root="/sys/fs/cgrou
 # ── the estimate-vs-actual ledger (the estimator itself is scripts/lib/work_estimate.py, t_9e395789) ──────────────
 def record_actual(path, *, job_class: str, host: str, cpus: float, ram_gb: float, gpu_mib: float = 0.0,
                   at: float, job_id: Optional[str] = None, estimated: Optional[Estimate] = None,
-                  cpu_s: Optional[float] = None, wall_s: Optional[float] = None) -> dict:
+                  cpu_s: Optional[float] = None, wall_s: Optional[float] = None,
+                  ram_peak_gb: Optional[float] = None) -> dict:
     """Append one measured peak to the history ledger (jsonl). ``estimated`` is kept on the row so the FWA status page
     can show estimate-vs-actual per class (a bad estimate is visible, not silent). ``cpu_s`` / ``wall_s`` (optional:
-    the run's cpu-seconds and wall seconds) feed work_estimate's cpu_s / wall_s; absent = not measured, never 0."""
+    the run's cpu-seconds and wall seconds) feed work_estimate's cpu_s / wall_s; absent = not measured, never 0.
+    ``ram_peak_gb`` (optional): the raw peak with reclaimable cache, beside ram_gb which leaves it out; no reader."""
     row = {"schema": SCHEMA, "class": job_class, "host": host, "cpus": round(float(cpus), 3),
            "ram_gb": round(float(ram_gb), 3), "gpu_mib": round(float(gpu_mib), 1), "at": float(at), "job_id": job_id}
-    for k, v in (("cpu_s", cpu_s), ("wall_s", wall_s)):
+    for k, v in (("cpu_s", cpu_s), ("wall_s", wall_s), ("ram_peak_gb", ram_peak_gb)):
         if v is not None:
             row[k] = round(float(v), 3)
     if estimated is not None:

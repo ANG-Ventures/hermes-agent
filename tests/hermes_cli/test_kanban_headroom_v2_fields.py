@@ -173,3 +173,27 @@ def test_probe_keeps_a_malformed_swap_field_malformed_and_refuses(field, bad):
     v = admission.admit(placement._sample_row(spec, s), admission.Estimate(cpus=1.0, ram_gb=3.0), [], host="h",
                         limits=placement._limits(spec), now=T0)
     assert not v.ok and "unmeasured:swap_return_gb" in v.reason and "absent" not in v.reason, v
+
+
+@pytest.mark.parametrize("some60, reason", [(74.0, "saturated:psi_mem_some60"), (4.0, ""), (None, ""), ("74", "")],
+                         ids=["stalled", "quiet", "not-reported", "malformed"])
+def test_probe_carries_psi_mem_avg60_and_answers_as_the_pressure_path(some60, reason):
+    """t_ea06b721 (Prism 87d9e6c3e81c): sample_fields()/sample_from_detail() dropped psi_mem_some60, so a pool host
+    left a memory stall on avg10 here while samples_from_pressure() still refused it. No reading = the avg10 rule."""
+    from hermes_cli.fleet_placement import admission
+
+    spec = placement.HostSpec(name="h", cores=16, threads=32, mem_total_gb=128, mem_reserve_gb=0, cores_reserve=0,
+                              ceilings={"kanban": 4}, aliases=())
+    row = {"at": T0 - 5, "os": "linux", "ncpu": 32, "cpu_busy": 0.1, "mem_available_gb": 80.0, "mem_total_gb": 128.0,
+           "load1": 30.0, "load5": 30.0, "system_pct": 2.0, "psi_cpu_some10": 1.0, "psi_mem_some10": 5.0,
+           "psi_io_some10": 0.0, **({} if some60 is None else {"psi_mem_some60": some60})}
+    probe = kh.sample_from_detail(_detail(**row))
+    pressure = placement.samples_from_pressure({"hosts": {"h": row}}, now=T0)["h"]
+
+    def verdict(s):
+        return admission.admit(placement._sample_row(spec, s), admission.Estimate(cpus=1.0, ram_gb=3.0), [], host="h",
+                               limits=placement._limits(spec), now=T0)
+
+    v = verdict(probe)
+    assert v.reason.startswith(reason) and v.ok is (not reason), v
+    assert (v.ok, v.reason) == (verdict(pressure).ok, verdict(pressure).reason)

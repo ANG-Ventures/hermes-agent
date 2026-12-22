@@ -3602,11 +3602,15 @@ def renew_many(items: List[tuple], *, path=None, now: Optional[float] = None, ad
 #: sampled there (Q4-A), ci = the runner container's docker stats at exit, prism = the review arm's container.
 ACTUAL_SOURCES = frozenset({("test-gate", "cgroup"),
                             ("kanban", "cgroup"), ("kanban", "pidtree"), ("athena", "cgroup"), ("athena", "pidtree"),
-                            ("ci", "docker"), ("prism", "docker")})
+                            ("ci", "docker"), ("prism", "docker"),
+                            ("worker-heavy", "pidtree")})     # t_c882e071: scripts/worker_heavy.py, on the lease host
 #: The t_d0c8e8f0 producers run off the lease's own process (CB-1's shape), so their actual must NAME the host it was
 #: measured on (``actual["host"]``) and that host must be the lease's: a measurement of another box is refused. The
 #: test-gate cgroup producer is the remote agent inside the lease's own scope (I-9 v0.1) and keeps its contract.
 HOST_BOUND_SOURCES = ACTUAL_SOURCES - {("test-gate", "cgroup")}
+#: t_c882e071: any pool worker may book as worker-heavy, so its measurement counts only for a class of its own
+#: namespace, never for one another consumer is priced by.
+WORKER_HEAVY_CLASS_PREFIX = "worker-heavy:"
 
 
 class ActualRefused(PlacementError):
@@ -3694,6 +3698,8 @@ def _release_ledger(reservation_id: str, *, path=None, now: Optional[float] = No
                     raise ActualRefused(f"actual_source {src} cannot measure host {r.get('host')} "
                                         f"for consumer {r.get('consumer')}"
                                         + (f" (measured on {actual.get('host')!r})" if pair in ACTUAL_SOURCES else ""))
+                if pair[0] == "worker-heavy" and not str(r.get("job_class")).startswith(WORKER_HEAVY_CLASS_PREFIX):
+                    raise ActualRefused(f"worker-heavy cannot measure class {r.get('job_class')}")
         live, lines = _prune(doc["rows"], now, admissions_path_for(p, admissions_path), root=root)
         rows, done, ok = [], [], False
         for r in live:
@@ -3753,8 +3759,8 @@ def record_usage(row: Mapping, actual: Mapping, *, now: float, path=None, root: 
             raise ValueError(f"actual must be finite numbers >= 0, not {dict(actual)!r}")
         vals = {k: float(v) for k, v in vals.items()}
         # the run's cpu-seconds / wall seconds (work_estimate's cpu_s / wall_s axes; a Prism review sends both,
-        # t_e3260e9f): finite numbers >= 0 only, absent or malformed = not measured
-        runs = {k: float(actual[k]) for k in ("cpu_s", "wall_s")
+        # t_e3260e9f) and a kanban run's raw memory peak: finite numbers >= 0 only, absent or malformed = not measured
+        runs = {k: float(actual[k]) for k in ("cpu_s", "wall_s", "ram_peak_gb")
                 if _num(actual.get(k)) and float(actual[k]) >= 0}
         # a door row's consumer is the pair identity <workload>@<host>: its class is the workload's (t_d0c8e8f0)
         klass = str(row.get("job_class") or job_class_for(str(row["consumer"]).split("@", 1)[0]))
