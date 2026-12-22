@@ -84,7 +84,8 @@ def remote(monkeypatch, tmp_path):
 
         def execute(self, command, cwd="", **_kw):
             done = subprocess.run(
-                ["bash", "-c", command.replace(WORKER_DIR, str(root))], capture_output=True, text=True,
+                ["bash", "-c", command.replace(WORKER_DIR, str(root))], text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,  # merged, as the ssh backend does
                 env={"PATH": "/usr/bin:/bin", "HOME": WORKER_DIR, **self.env})
             return {"output": done.stdout, "returncode": done.returncode}
 
@@ -236,6 +237,7 @@ def test_refused_terminal_policy_never_reads_the_host(worker_env, tmp_path):
     assert _stored(worker_env) == []
 
 
+@pytest.mark.platforms("posix")
 def test_remote_backend_permission_denied_is_not_an_empty_attachment(worker_env, remote):
     """Prism 6c1e275607c1: the pipeline's exit status hid a failed open."""
     import os
@@ -248,6 +250,18 @@ def test_remote_backend_permission_denied_is_not_an_empty_attachment(worker_env,
     out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/secret.txt"}))
     assert "unreadable" in out.get("error", ""), out
     assert _stored(worker_env) == []
+
+
+def test_remote_backend_stderr_never_lands_in_the_attachment(worker_env, remote):
+    """Prism 2117c402419c: stderr is merged into the payload, and ``TERM`` is valid base64."""
+    from tools import kanban_tools as kt, terminal_tool
+
+    (remote / "report.txt").write_bytes(b"abc")
+    terminal_tool._active_environments["default"].env = {
+        "BASH_FUNC_head%%": "() { echo TERM >&2; command head \"$@\"; }"}
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/report.txt"}))
+    assert out.get("ok") is True, out
+    assert _stored(worker_env) == [b"abc"]
 
 
 def test_remote_backend_read_error_midway_is_not_a_truncated_attachment(worker_env, remote):

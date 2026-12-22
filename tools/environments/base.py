@@ -339,8 +339,9 @@ class BaseEnvironment(ABC):
         # ``readlink -f`` output before any bytes move.
         result = self.execute(
             f"[ -f {quoted} ] && [ -r {quoted} ] && echo {marker} && "
-            # pipefail: a ``head`` that dies midway must not pass as a whole file.
-            f"(set -o pipefail; head -c {max_bytes + 1} < {quoted} | base64) && echo {marker}",
+            # pipefail: a ``head`` that dies midway must not pass as a whole file. Backends merge
+            # stderr into the output, and a short diagnostic can decode as valid base64.
+            f"(set -o pipefail; head -c {max_bytes + 1} < {quoted} | base64) 2>/dev/null && echo {marker}",
             timeout=_FETCH_TIMEOUT_SECONDS, rewrite_compound_background=False)
         output = result.get("output") or ""
         first, last = output.find(marker), output.rfind(marker)
