@@ -199,3 +199,52 @@ def test_config_selected_remote_backend_beats_stale_local_env(worker_env, remote
     out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/artifact.txt"}))
     assert out.get("ok") is True, out
     assert _stored(worker_env) == [b"worker bytes"]
+
+
+def test_scoped_profile_backend_beats_the_launch_profiles_local_env(worker_env, remote, tmp_path, monkeypatch):
+    """Prism 897adf217b4e: a routed ssh profile in a local-launched process must not read this host."""
+    from tools import kanban_tools as kt
+    from tools.terminal_scope import reset_terminal_scope, set_terminal_scope
+
+    monkeypatch.setenv("TERMINAL_ENV", "local")
+    host_dir = tmp_path / "same-path"
+    host_dir.mkdir()
+    (host_dir / "report.txt").write_bytes(b"host bytes")
+    monkeypatch.setitem(globals(), "WORKER_DIR", str(host_dir))
+    (remote / "report.txt").write_bytes(b"worker bytes")
+    token = set_terminal_scope({"TERMINAL_ENV": "ssh"})
+    try:
+        out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(host_dir / "report.txt")}))
+    finally:
+        reset_terminal_scope(token)
+    assert out.get("ok") is True, out
+    assert _stored(worker_env) == [b"worker bytes"]
+
+
+def test_refused_terminal_policy_never_reads_the_host(worker_env, tmp_path):
+    from tools import kanban_tools as kt
+    from tools.terminal_scope import TerminalPolicyRefusal, reset_terminal_scope, set_terminal_scope
+
+    src = tmp_path / "artifact.txt"
+    src.write_bytes(b"host bytes")
+    token = set_terminal_scope(TerminalPolicyRefusal("policy unavailable"))
+    try:
+        out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(src)}))
+    finally:
+        reset_terminal_scope(token)
+    assert "policy unavailable" in out.get("error", ""), out
+    assert _stored(worker_env) == []
+
+
+def test_remote_backend_permission_denied_is_not_an_empty_attachment(worker_env, remote):
+    """Prism 6c1e275607c1: the pipeline's exit status hid a failed open."""
+    import os
+    from tools import kanban_tools as kt
+
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    (remote / "secret.txt").write_bytes(b"x")
+    (remote / "secret.txt").chmod(0)
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/secret.txt"}))
+    assert "unreadable" in out.get("error", ""), out
+    assert _stored(worker_env) == []

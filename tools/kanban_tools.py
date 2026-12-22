@@ -1507,18 +1507,15 @@ def _handle_attach(args: dict, **kw) -> str:
            "expected_sha256 must be a non-empty hex SHA-256 string when supplied "
            "(omit it to attach a path unverified); nothing stored")
     if has_path:
-        # config.yaml ``terminal.backend`` is bridged into TERMINAL_ENV lazily, on
-        # first terminal use, and overrides a stale exported value.
-        try:
-            from tools.terminal_tool import _ensure_terminal_env_bridged
-            _ensure_terminal_env_bridged()
-        except Exception:
-            logger.debug("kanban_attach: terminal config bridge unavailable", exc_info=True)
-        backend = (os.environ.get("TERMINAL_ENV") or "local").strip().lower() or "local"
         # The bytes never pass through the model: a model re-emitting a file as
         # base64 transcribes it token by token and drops or invents characters on
         # larger payloads (t_31148bf8).
+        backend = "local"
         try:
+            # The terminal's own resolver: per-turn profile scope, config.yaml bridge, kanban
+            # placement. It raises when the profile's policy refuses a terminal.
+            from tools.terminal_tool import _get_env_config
+            backend = _get_env_config()["env_type"]
             if backend == "local":
                 data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
             else:
