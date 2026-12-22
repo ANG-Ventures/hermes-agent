@@ -28,7 +28,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Iterator, Optional
+from typing import Iterable, Iterator, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ _READ_CAP = 64 * 1024
 
 _warned_lock = threading.Lock()
 _warned: Optional[tuple] = None
+_warned_exempt: Optional[str] = None
 
 
 def _state_dir() -> Path:
@@ -114,6 +115,33 @@ def wait_reason() -> Optional[str]:
         return None
     text = " ".join(f"by {doc.get('by') or '?'}: {doc.get('reason') or 'no reason given'}".split())
     return f"{CODE} ({text[:200].replace('(', '[').replace(')', ']')})"
+
+
+def exempt_cron_jobs() -> Tuple[str, ...]:
+    """Config ``studio_agent_pause.exempt_cron_jobs``: ids or exact names of recurring agent cron jobs that run anyway.
+
+    A value that is not a list of non-empty strings exempts nothing, with one WARNING per bad value. Never raises.
+    """
+    global _warned_exempt
+    try:
+        from hermes_cli.config import load_config_readonly
+        section = load_config_readonly().get("studio_agent_pause")
+        value = section.get("exempt_cron_jobs") if isinstance(section, dict) else section
+        if value is None:
+            return ()
+        if isinstance(section, dict) and isinstance(value, list) and all(
+                isinstance(v, str) and v.strip() for v in value):
+            return tuple(value)
+        problem = f"{value!r} is not a list of job ids or names (quote an id that YAML reads as a number)"
+    except Exception as exc:
+        problem = f"config not read ({type(exc).__name__}: {exc})"
+    with _warned_lock:
+        if _warned_exempt == problem:
+            return ()
+        _warned_exempt = problem
+    logger.warning("studio_agent_pause.exempt_cron_jobs IGNORED: %s; the pause holds every recurring agent cron job",
+                   problem)
+    return ()
 
 
 def is_wait(reason) -> bool:

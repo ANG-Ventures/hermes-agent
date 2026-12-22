@@ -349,6 +349,31 @@ def test_studio_agent_pause_leaves_recurring_agent_jobs_due(home, vclock):
     assert started() == ["a", "a-once", "s"]
 
 
+def test_studio_agent_pause_exempt_cron_jobs_run(home, vclock):
+    """t_85bc3b5c: jobs listed by id or by name run while paused, another is held; unpaused, it runs too."""
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+
+    clock, control = vclock
+    by_id = _agent_job("brief")["id"]
+    _agent_job("mail triage")
+    _agent_job("other")
+    with (home / "config.yaml").open("a", encoding="utf-8") as fh:
+        fh.write(f'studio_agent_pause:\n  exempt_cron_jobs: ["{by_id}", "mail triage"]\n')
+    clock.advance(301)
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+
+    def started():
+        return sorted(r["name"] for r in map(json.loads, control.runs.read_text().splitlines()) if r["event"] == "start")
+
+    tick(verbose=False, sync=True)
+    assert started() == ["brief", "mail triage"]
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    assert started() == ["brief", "mail triage", "other"]
+
+
 def test_lane_locks_are_independent(home, vclock):
     from cron.lanes import TickOutcome
     from cron.scheduler import _get_lock_paths, tick
