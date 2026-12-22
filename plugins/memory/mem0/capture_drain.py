@@ -463,6 +463,17 @@ class CaptureDrainWorker:
             #     immediately (poison row; e.g. a malformed/oversized payload).
             # Everything else defaults to 'possibly_written' -> requeue forever + escalate, never dead.
             klass = _classify_add_error(e)
+            if _status_from_msg(f"{type(e).__name__} {e}".lower()) in (502, 503):
+                # The store's upstream (embedder) is down (t_313f7eb8): requeue without spending an
+                # attempt. The backoff grows with the row's age (base, up to the scrub cap) so a
+                # long outage does not re-run extraction every 30 s.
+                age = max(0.0, time.time() - float(row.get("created_at") or time.time()))
+                backoff = min(max(self._backoff, age / 2), self._scrub_backoff_cap_s)
+                self._q.mark_outage_retry(key, backoff_s=backoff, error=f"add-outage: {str(e)[:270]}")
+                self.stats["retried"] += 1
+                logger.warning("capture add hit a store outage (502/503); requeued without spending "
+                               "an attempt: %s", e)
+                return True
             if klass == "possibly_written":
                 backoff = min(self._backoff * (2 ** min(attempts - 1, 12)), self._scrub_backoff_cap_s)
                 self._q.mark_scrub_retry(key, backoff_s=backoff, error=f"add-ambiguous: {str(e)[:270]}")

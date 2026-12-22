@@ -296,6 +296,24 @@ class CaptureQueue:
         finally:
             conn.close()
 
+    def mark_outage_retry(self, key: str, *, backoff_s: float, error: str = "",
+                          now: Optional[float] = None) -> str:
+        """The store answered 502/503 (its embedder or another upstream is down): requeue WITHOUT
+        ++attempts, so an outage cannot spend the budget a later pre-send failure dead-letters on.
+        Sets the sticky add_committed (the add may have partly committed), so a later idem-check
+        failure never treats the row as unwritten. Always returns 'pending'."""
+        now = time.time() if now is None else now
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE capture_queue SET status='pending', next_attempt_at=?, leased_until=NULL, "
+                "add_committed=1, last_error=?, updated_at=? WHERE idem_key=?",
+                (now + backoff_s, error[:500], now, key),
+            )
+        finally:
+            conn.close()
+        return "pending"
+
     def mark_scrub_retry(self, key: str, *, backoff_s: float, error: str = "",
                          now: Optional[float] = None) -> str:
         """A POST-WRITE SCRUB failure: the add already succeeded but the row's scrub couldn't be
