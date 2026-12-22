@@ -645,16 +645,20 @@ class LinearTransport:
         """Every metadata record in a reply back to the plain index, in place; anything malformed refuses."""
         if isinstance(data, dict):
             meta = data.get("metadata")
-            if isinstance(meta, dict) and (meta.get("schema") != SCHEMA or not str(data.get("url", "")).startswith(
-                    f"{URL_ROOT}{self.namespace}/")):
-                return  # Team listings also carry other namespaces' attachments.
-            if isinstance(meta, dict) and ci.is_encoded(meta.get("comments")):
+            url = data.get("url")
+            if isinstance(url, str) and url.startswith(f"{URL_ROOT}{self.namespace}/"):
+                # Never mistake an unreadable owned attachment for a missing one: repair upserts by URL.
+                if (not isinstance(meta, dict) or meta.get("schema") != SCHEMA
+                        or not isinstance(meta.get("task_id"), str) or self._url(meta["task_id"]) != url
+                        or not ci.is_encoded(meta.get("comments"))):
+                    raise TransportRefused("comment_index_refused: unsupported_compact_record")
                 try:
                     meta["comments"] = ci.decode(meta["comments"])
                 except ci.IndexRefused as exc:
                     raise TransportRefused(f"comment_index_refused: {exc}") from None
-            elif isinstance(meta, dict) and "comments" in meta:
-                raise TransportRefused("comment_index_refused: unsupported_compact_index")
+                return
+            if "metadata" in data:
+                return  # Other namespaces' metadata is opaque.
             for v in data.values():
                 self._decode_reply(v)
         elif isinstance(data, list):

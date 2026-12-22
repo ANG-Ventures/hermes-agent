@@ -373,9 +373,32 @@ def test_compact_attribution_toggle(tmp_path, monkeypatch, all_assignees_spawnab
 def test_compact_refuses_unknown_index(bad):
     tr = object.__new__(lt.LinearTransport)
     tr.namespace = "ours"
-    node = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"schema": lt.SCHEMA, "comments": bad}}
+    node = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"task_id": "t_12345678", "schema": lt.SCHEMA, "comments": bad}}
     with pytest.raises(lt.TransportRefused, match="comment_index_refused"):
         tr._decode_reply(node)
+
+
+@pytest.mark.parametrize("damage", ["schema", "task_id", "missing_index", "null_meta"])
+def test_compact_never_repairs_over_unreadable_owned_record(tmp_path, monkeypatch, all_assignees_spawnable, damage):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + ATTR)
+    with contextlib.closing(conn):
+        _seed(conn, [1])
+    assert cli("linear-sync")["exit"] == 0
+    node, = next(iter(fake.issues.values()))["attachments"].values()
+    assert len(ci.decode(node["metadata"]["comments"])) == 1
+    if damage == "null_meta":
+        node["metadata"] = None
+    elif damage == "missing_index":
+        del node["metadata"]["comments"]
+    else:
+        node["metadata"][damage] = "hermes-kanban-linear/2" if damage == "schema" else "t_ffffffff"
+    before = json.dumps(node, sort_keys=True)
+    with contextlib.closing(kb.connect()) as c, kb.write_txn(c):
+        c.execute("UPDATE tasks SET assignee='lane-a' WHERE id='t_00000000'")
+    start = len(fake.requests)
+    step = cli("linear-sync")
+    assert not _ops(fake, start) and step["exit"] != 0
+    assert json.dumps(next(iter(next(iter(fake.issues.values()))["attachments"].values())), sort_keys=True) == before
 
 
 def test_compact_ignores_other_namespace_metadata():
@@ -389,7 +412,7 @@ def test_compact_ignores_other_namespace_metadata():
 def test_compact_transport_refuses_plain_index_on_the_wire():
     tr = object.__new__(lt.LinearTransport)                                  # no viewer query: the decoder only
     tr.namespace = "ours"
-    plain = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"schema": lt.SCHEMA, "comments": {}}}
+    plain = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"task_id": "t_12345678", "schema": lt.SCHEMA, "comments": {}}}
     with pytest.raises(lt.TransportRefused, match="comment_index_refused"):
         tr._decode_reply({"data": [plain]})
     other = {"metadata": {"schema": "other", "comments": {}}}
