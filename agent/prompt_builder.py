@@ -350,7 +350,7 @@ KANBAN_GUIDANCE = (
     "objects with a fleet mirror instead of copying the whole history.\n"
     "- **Deliverables.** Files a human wants go in `kanban_complete(artifacts=[<absolute paths>])` (top-level param; "
     "paths in `metadata` are NOT uploaded). Files must exist at completion.\n"
-    "- **Attachments.** Attach real files, not links: `kanban_attach` (base64) or `kanban_attach_url` (server-side "
+    "- **Attachments.** Attach real files, not links: `kanban_attach(path=...)` or `kanban_attach_url` (server-side "
     "http(s) fetch); 25 MB cap, own task only. `kanban_attachments` lists them; `kanban_attachment_read` returns "
     "one's bytes from any host (own card + parents, 64 KiB).\n"
     "- **Paging #alerts.** Only via `scripts/lib/episode_pager.py` or a whole-line `# alerts-pager-ok: <reason>`; else "

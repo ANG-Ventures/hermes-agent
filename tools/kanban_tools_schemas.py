@@ -326,7 +326,7 @@ KANBAN_COMMENT_SCHEMA = _schema(
 KANBAN_ATTACH_SCHEMA = _schema(
     "kanban_attach",
     (
-        "Attach a file to a task by passing its bytes inline (base64). "
+        "Attach a file to a task, by path (preferred) or inline base64. "
         "Use for genuine file artifacts the next worker or a human should "
         "be able to download — generated reports, images, exports. The "
         "file is stored as a real attachment (not a comment link) under "
@@ -739,10 +739,12 @@ _FORK_PROPERTIES: dict[str, dict[str, Any]] = {'KANBAN_LIST_SCHEMA': {'all': {'t
                                                                  'kanban_comment on foreign '
                                                                  'cards.'}},
  'KANBAN_ATTACH_SCHEMA': {'path': {'type': 'string',
-                                   'description': 'Absolute path of the file to attach, on the '
-                                                  'machine running the agent. Read byte-exact; no '
-                                                  'encoding needed. Pass this OR content_base64, '
-                                                  'not both.'},
+                                   'description': 'Absolute path of the file to attach, as your '
+                                                  'terminal sees it (also on a remote ssh/docker '
+                                                  'backend). Read byte-exact; no encoding needed. '
+                                                  'Over 25 MB is refused and nothing is stored: '
+                                                  'compress or split it. Pass this OR '
+                                                  'content_base64, not both.'},
                           'expected_sha256': {'type': 'string',
                                               'description': 'SHA-256 hex digest of the original '
                                                              'bytes. Required with content_base64; '
