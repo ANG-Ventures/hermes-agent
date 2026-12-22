@@ -963,6 +963,35 @@ def rearm_first_request(agent) -> None:
         agent._first_request_extra_headers, agent._fork_first_served, agent._fork_first_provisional = held[0], False, None
 
 
+# t_98d2b1cd: the claude-duet shim (claude-pool duet_bridge) keys one Duet room per conversation on the session id,
+# and after a compaction on the session it was compacted from, so the conversation continues in its own room instead
+# of opening a new one (about 0.08 USD a step against 1.1 to 2.1 USD for a room). Loopback only (127.0.0.1:18824).
+DUET_PROVIDER = "claude-duet"
+DUET_PARENT_HEADER = "x-hermes-session-parent"
+_DUET_FORK_TAGS = {"side_question": "side_question"}   # forks that share the parent's id and set no bridge suffix
+
+
+def _duet_session_headers(agent) -> dict:
+    """``x-hermes-session`` (and ``x-hermes-session-parent`` on the child of a compaction) for claude-duet.
+
+    A fork that shares its parent's session id never shares its room: the background review's ``-review`` suffix
+    (``_bridge_route_suffix``, as for claude-bpx), a delegate fork's own suffix, a /btw side question's tag. The parent
+    is sent only while the agent is still the child the compaction minted (``_compaction_parent`` = (child, parent)),
+    so a /new or a resumed other session never names it."""
+    sid = getattr(agent, "session_id", None)
+    if not isinstance(sid, str) or not sid:
+        return {}
+    suffix = getattr(agent, "_bridge_route_suffix", None) or _DUET_FORK_TAGS.get(
+        getattr(agent, "_memory_write_origin", None))
+    tag = f"-{suffix}" if isinstance(suffix, str) and suffix else ""
+    out = {"x-hermes-session": sid + tag}
+    link = getattr(agent, "_compaction_parent", None)
+    if isinstance(link, tuple) and len(link) == 2 and link[0] == sid and isinstance(link[1], str) and link[1] \
+            and link[1] != sid:
+        out[DUET_PARENT_HEADER] = link[1] + tag
+    return out
+
+
 def _pool_affinity_headers(agent, aux_task=None) -> dict:
     """Return the routing-only headers for the claude relay POOL: the x-hermes-session
     affinity id AND the x-hermes-lane / x-hermes-lane-src lane classification.
@@ -993,6 +1022,8 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
     ``aux_task`` (when this is called from the auxiliary-client path) drives the lane
     criticality split; a main turn passes ``aux_task=None``.
     """
+    if _provider_of(agent) == DUET_PROVIDER:
+        return _duet_session_headers(agent)   # session only: the duet shim has no lanes (t_98d2b1cd)
     if _on_affinity_relay(agent):
         sid = getattr(agent, "session_id", None)
         out = {}
