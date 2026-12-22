@@ -1,0 +1,167 @@
+"""Fork canary: the host lines the LCM context engine depends on (audit item P03).
+
+The engine is vendored under ``plugins/context_engine/lcm`` and well tested on its own; these are the lines
+in host files that connect it, which stayed unguarded when each was removed in turn:
+
+* ``agent/tool_executor.py`` routes a context-engine tool call to the engine. Without it the model is offered
+  ``lcm_grep`` and every call comes back as an unknown tool.
+* The transcript loaders pass ``include_timestamp=True``. Without it a resumed conversation enters the engine's
+  store stamped with the moment of the resume, so a search says last month's message was sent just now.
+
+Each test runs a real ``AIAgent`` turn with ``context.engine: lcm``; only the model call is scripted.
+"""
+
+import json
+from datetime import datetime, timezone
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+SESSION = "canary-lcm"
+FACT = "The Dunmore locker code word is heliotrope."
+SENT_AT = datetime(2025, 3, 4, 9, 30, tzinfo=timezone.utc).timestamp()
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    from hermes_state import SessionDB
+    home = tmp_path / "hermes-home"
+    home.mkdir()
+    (home / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **k: None)
+    session_db = SessionDB(db_path=home / "state.db")
+    yield session_db
+    session_db.close()
+
+
+def _model_reply(output):
+    from openai.types.responses import Response
+    return Response.model_validate({
+        "id": "resp_1", "object": "response", "created_at": 1.0, "model": "test-model", "status": "completed",
+        "usage": None, "error": None, "incomplete_details": None, "instructions": None, "metadata": {},
+        "parallel_tool_calls": True, "temperature": None, "tool_choice": "auto", "tools": [], "top_p": None,
+        "output": [output]})
+
+
+def _search_in_a_turn(db, monkeypatch, history):
+    """One user turn in which the model calls ``lcm_grep``; returns (tools offered, what the model got back)."""
+    from run_agent import AIAgent
+    offered = []
+    script = [
+        {"type": "function_call", "id": "fc_1", "call_id": "call_1", "status": "completed", "name": "lcm_grep",
+         "arguments": json.dumps({"query": "heliotrope", "role": "user"})},
+        {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed", "phase": "final_answer",
+         "content": [{"type": "output_text", "text": "It is heliotrope.", "annotations": []}]},
+    ]
+
+    def model_call(kwargs, **_):
+        offered.append({tool.get("name") for tool in kwargs["tools"]})
+        return _model_reply(script.pop(0))
+
+    agent = AIAgent(
+        api_key="test-key", base_url="http://127.0.0.1:1/v1", provider="openai-compat", model="test-model",
+        api_mode="codex_responses", max_iterations=4, quiet_mode=True, skip_context_files=True, skip_memory=True,
+        save_trajectories=False, session_db=db, session_id=SESSION)
+    monkeypatch.setattr(agent, "_interruptible_streaming_api_call", model_call)
+    monkeypatch.setattr(agent, "_interruptible_api_call", model_call)
+    try:
+        result = agent.run_conversation("What was the locker word?", conversation_history=history)
+    finally:
+        agent.close()
+    (answer,) = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
+    return offered[0], json.loads(answer)
+
+
+def test_the_model_can_search_the_conversation_with_lcm_grep(db, monkeypatch):
+    # RED if tool_executor stops routing context-engine tools, or the engine/tools are no longer attached.
+    offered, answer = _search_in_a_turn(
+        db, monkeypatch, [{"role": "user", "content": FACT}, {"role": "assistant", "content": "Noted."}])
+    assert "lcm_grep" in offered, "context.engine=lcm no longer offers its tools to the model"
+    assert answer.get("total_results") == 1, f"lcm_grep did not reach the engine: {answer}"
+    assert "heliotrope" in answer["results"][0]["snippet"]
+
+
+# ---- a conversation resumed on each surface keeps the time each message was sent ----
+
+
+async def _gateway(db):
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    store = SessionStore(sessions_dir=db.db_path.parent / "sessions", config=GatewayConfig())
+    store._db = db
+    return store.load_transcript(SESSION)
+
+
+async def _api(db, path, headers, body):
+    """The history the API server hands to the agent for a request on an existing session."""
+    from gateway.config import PlatformConfig
+    from gateway.platforms.api_server import APIServerAdapter
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "sk-canary"}))
+    adapter._session_db = db
+    seen = []
+
+    async def run_agent(**kwargs):
+        seen.append(kwargs["conversation_history"])
+        return {"final_response": "ok", "messages": [], "api_calls": 1}, {
+            "input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+    adapter._run_agent = run_agent
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", adapter._handle_chat_completions)
+    app.router.add_post("/api/sessions/{session_id}/chat", adapter._handle_session_chat)
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post(path, headers={"Authorization": "Bearer sk-canary", **headers}, json=body)
+        assert response.status == 200, await response.text()
+    return seen[0]
+
+
+async def _api_chat_completions(db):
+    return await _api(db, "/v1/chat/completions", {"X-Hermes-Session-Id": SESSION},
+                      {"model": "hermes-agent", "messages": [{"role": "user", "content": "hi"}]})
+
+
+async def _api_session_chat(db):
+    return await _api(db, f"/api/sessions/{SESSION}/chat", {}, {"message": "hi"})
+
+
+async def _cli_resume(db):
+    from cli import HermesCLI
+    cli = HermesCLI.__new__(HermesCLI)
+    cli.session_id, cli._session_db, cli.conversation_history = SESSION, db, []
+    cli._resumed, cli.tool_progress_mode, cli.agent = True, "off", None
+    cli._explicit_model_override = True  # as with ``-m``: keep the launch model
+    assert cli._load_resumed_history_late()
+    return cli.conversation_history
+
+
+async def _cli_after_undo(db):
+    from cli import HermesCLI
+    cli = HermesCLI.__new__(HermesCLI)
+    cli.session_id, cli._session_db, cli.conversation_history, cli.agent = SESSION, db, [], None
+    cli._reload_active_history_after_rewind()
+    return cli.conversation_history
+
+
+async def _acp(db):
+    from types import SimpleNamespace
+
+    from acp_adapter.session import SessionManager
+    return SessionManager(agent_factory=lambda: SimpleNamespace(model="test-model"), db=db).get_session(SESSION).history
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("load", [_gateway, _api_chat_completions, _api_session_chat, _cli_resume, _cli_after_undo, _acp])
+async def test_a_resumed_message_is_found_under_the_day_it_was_sent(db, monkeypatch, load):
+    # RED for the one surface whose loader stops asking state.db for timestamps.
+    db.create_session(SESSION, source="acp", model="test-model")
+    db.append_message(SESSION, "user", FACT, timestamp=SENT_AT)
+    db.append_message(SESSION, "assistant", "Noted.", timestamp=SENT_AT + 5)
+    history = await load(db)
+    assert [m["content"] for m in history] == [FACT, "Noted."]
+
+    _, answer = _search_in_a_turn(db, monkeypatch, history)
+    (hit,) = answer["results"]
+    found_at = datetime.fromtimestamp(hit["timestamp"], tz=timezone.utc)
+    assert found_at.date().isoformat() == "2025-03-04", f"the search dates a 2025-03-04 message {found_at:%Y-%m-%d}"
