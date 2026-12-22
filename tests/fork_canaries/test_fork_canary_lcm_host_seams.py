@@ -50,7 +50,7 @@ def _model_reply(output):
 
 
 def _search_in_a_turn(db, monkeypatch, history, search=None, **agent_kwargs):
-    """One user turn in which the model calls ``lcm_grep``; returns (tools offered, what the model got back)."""
+    """One user turn in which the model calls ``lcm_grep``; returns what the model got back."""
     from run_agent import AIAgent
     offered = []
     script = [
@@ -75,25 +75,27 @@ def _search_in_a_turn(db, monkeypatch, history, search=None, **agent_kwargs):
     finally:
         agent.close()
     (answer,) = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
-    return offered[0], json.loads(answer)
+    assert "lcm_grep" in offered[0], "context.engine=lcm no longer offers its tools to the model"
+    found = json.loads(answer)
+    assert "results" in found, f"lcm_grep did not reach the engine: {found}"
+    return found
 
 
 def test_the_model_can_search_the_conversation_with_lcm_grep(db, monkeypatch):
     # RED if tool_executor stops routing context-engine tools, or the engine/tools are no longer attached.
-    offered, answer = _search_in_a_turn(
+    answer = _search_in_a_turn(
         db, monkeypatch, [{"role": "user", "content": FACT}, {"role": "assistant", "content": "Noted."}])
-    assert "lcm_grep" in offered, "context.engine=lcm no longer offers its tools to the model"
-    assert answer.get("total_results") == 1, f"lcm_grep did not reach the engine: {answer}"
-    assert "heliotrope" in answer["results"][0]["snippet"]
+    (hit,) = answer["results"]
+    assert "heliotrope" in hit["snippet"]
 
 
 def test_a_discord_message_is_found_by_its_platform_and_chat(db, monkeypatch):
     # RED if agent_init stops calling the engine's on_session_start: rows are stored as source "unknown", no chat.
     chat = "agent:main:discord:group:1"
-    _, answer = _search_in_a_turn(
+    answer = _search_in_a_turn(
         db, monkeypatch, [{"role": "user", "content": FACT}, {"role": "assistant", "content": "Noted."}],
         search={"source": "discord"}, platform="discord", gateway_session_key=chat)
-    assert answer.get("total_results") == 1, f"a search limited to Discord missed a Discord message: {answer}"
+    assert len(answer["results"]) == 1, f"a search limited to Discord missed a Discord message: {answer}"
     assert answer["results"][0]["conversation_id"] == chat
 
 
@@ -152,7 +154,7 @@ async def test_a_resumed_message_is_found_under_the_day_it_was_sent(db, monkeypa
     history = await load(db)
     assert [m["content"] for m in history] == [FACT, "Noted."]
 
-    _, answer = _search_in_a_turn(db, monkeypatch, history)
+    answer = _search_in_a_turn(db, monkeypatch, history)
     (hit,) = answer["results"]
     found_at = datetime.fromtimestamp(hit["timestamp"], tz=timezone.utc)
     assert found_at.date().isoformat() == "2025-03-04", f"the search dates a 2025-03-04 message {found_at:%Y-%m-%d}"
