@@ -76,6 +76,11 @@ on:
         required: false
         type: boolean
         default: false
+      strict_acceptance:
+        description: "Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py)."
+        required: false
+        type: string
+        default: ''
   workflow_call:
     inputs:
       release:
@@ -291,7 +296,9 @@ jobs:
   tests:
     name: Python tests
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    # Its E2E jobs are lanes of their own: a lane the classifier sets must reach
+    # its job whatever `python` says (tests/ci/test_update_ci_routing.py).
+    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
     uses: ./.github/workflows/tests.yml
     with:
       # 2026-09-09: 12 -> 16. On the fork's hosted 4-vCPU runners every exit-143
@@ -326,16 +333,19 @@ jobs:
       changed_files: ${{ needs.detect.outputs.event_name == 'pull_request' && needs.detect.outputs.changed_files || '[]' }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
+      strict_acceptance: ${{ inputs.strict_acceptance || '' }}
 
   # macOS + Windows lanes. The main `tests` lane above is Linux-only, and
   # the OS-marked tests it collects are skipped there by design (see the
   # `_OS_MARKS` comment in tests/conftest.py) — this is where they run.
-  # Same `python` lane gate: if no Python changed, neither runs.
+  # Gated on `python` and on each lane it consumes: desktop_updater is set by
+  # TypeScript-only changes too (the Electron marker / result readers), and with
+  # `python` alone those never reached the Windows hand-off tests below.
   tests-os:
     name: OS-specific tests
     needs: detect
     # Every job in tests-os.yml is hosted macOS/Windows; hosted_os gates it (CI_HOSTED_OS_JOBS).
-    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.hosted_os == 'true'
+    if: needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true')
     uses: ./.github/workflows/tests-os.yml
     with:
       # The Windows lane spawns the real desktop-update hand-off script
@@ -345,17 +355,22 @@ jobs:
       # The unit-level macOS/Windows jobs. Off on a PR whose diff does not
       # touch the host-OS surface (scripts/ci/classify_changes.py::_is_os_tests_path);
       # always on for merge_group and push.
-      os_tests: ${{ needs.detect.outputs.os_tests == 'true' }}
+      # desktop_updater too: os-tests is the only job that reads it, so a TypeScript-only
+      # change to the hand-off's marker / result readers would otherwise run nothing here.
+      os_tests: ${{ needs.detect.outputs.os_tests == 'true' || needs.detect.outputs.desktop_updater == 'true' }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
+      strict_acceptance: ${{ inputs.strict_acceptance || '' }}
 
   lint:
     name: Python lints
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    # frontend too: the code-health ratchet in lint.yml also covers TypeScript.
+    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.frontend == 'true'
     uses: ./.github/workflows/lint.yml
     with:
       event_name: ${{ needs.detect.outputs.event_name }}
+      python: ${{ needs.detect.outputs.python == 'true' }}
 
   js-tests:
     name: JS & TS checks
@@ -436,8 +451,11 @@ jobs:
     needs: detect
     # apps/desktop/e2e/update: a real install.sh install + packaged Desktop,
     # first run, "Update now" hand-off/relaunch, concurrent-update refusal.
-    # Advisory until it has proven stable on CI: its shards run with continue-on-error, so a
-    # red shard shows on the PR but does not fail all-checks-pass.
+    # Required when it runs: a PR that touches the Desktop update path (the
+    # classifier's e2e_desktop_update lane) cannot merge on a red shard. Like
+    # the Linux e2e-upgrade shards and the Windows install + update journey
+    # (tests / tests-os, gated on e2e_upgrade), it is skipped — and the skip
+    # counts as success — when the PR does not touch that path.
     # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
     if: needs.detect.outputs.desktop == 'true' && needs.detect.outputs.e2e_desktop_update == 'true'
     uses: ./.github/workflows/e2e-desktop-update.yml
@@ -546,6 +564,10 @@ jobs:
   #   findings are advisory, but its execution is required.
   #
   # Branch protection should require ONLY this check.
+  #
+  # Fork: the check name stays unversioned (upstream calls it "... (v2)" for its
+  # protect-main ruleset). gateway/kanban_owner_wake.py matches this exact name,
+  # and ci-local.yaml has to publish the same one.
   #
   # Outputs ``needs-json`` — a compact ``{job_name: result}`` dict — so
   # the live comment poller can list failed jobs in the PR comment.

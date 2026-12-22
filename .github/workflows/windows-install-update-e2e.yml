@@ -14,8 +14,24 @@ name: Windows install + update E2E
 
 # t_868e850a: public mirror load guard -- self-triggers removed (push); dispatch-only until re-enabled on a card.
 on:
-  workflow_dispatch:
   workflow_call:
+    inputs:
+      strict_acceptance:
+        description: >-
+          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
+        type: string
+        required: false
+        default: ''
+  # An acceptance run of an integrated batch on its own: e.g.
+  # `gh workflow run windows-install-update-e2e.yml --ref <branch> -f strict_acceptance=upd-txn`.
+  workflow_dispatch:
+    inputs:
+      strict_acceptance:
+        description: >-
+          Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -31,7 +47,7 @@ jobs:
     name: Windows install.ps1 + hermes update E2E (${{ matrix.leg }})
     # Fork: no windows-latest-32-core pool in this org.
     runs-on: windows-latest
-    # One journey file per leg (6 legs). A file is one module-scoped fixture (install ->
+    # One journey file per leg (10 legs). A file is one module-scoped fixture (install ->
     # update -> turns), so a file is the smallest unit a leg can hold, and its floor is one
     # install.ps1. Measured per file over runs 37105724870, 37151309078, 37157739858
     # (timings.json, 2 files per runner): install.ps1 650-1212 s; post-install test time
@@ -67,12 +83,37 @@ jobs:
             file_timeout: '2700'
             idle_timeout: '3000'
             timeout: 59
+          # The four legs below came with upstream v0.21.6. No fork run has measured them on a
+          # 4-vCPU runner yet; re-fit the budgets from the first green runs.
+          # crash-cells: upstream allows 3600 s on 32 cores (~2100 s normal); 1.5x that here.
+          - leg: crash-cells
+            files: tests/e2e/core/windows_update/test_crash_cells.py
+            file_timeout: '5400'
+            idle_timeout: '5700'
+            timeout: 104
+          # One install each plus several real updates / gateway restarts: the spares budget.
+          - leg: pause-custody
+            files: tests/e2e/core/windows_update/test_pause_custody.py
+            file_timeout: '2700'
+            idle_timeout: '3000'
+            timeout: 59
+          - leg: pause-durable
+            files: tests/e2e/core/windows_update/test_pause_durable.py
+            file_timeout: '2700'
+            idle_timeout: '3000'
+            timeout: 59
+          # Two installs, one after the other, plus their updates.
+          - leg: update-lock-tree
+            files: tests/e2e/core/windows_update/test_update_lock_tree.py
+            file_timeout: '3600'
+            idle_timeout: '3900'
+            timeout: 74
     # 2x the measured p90 leg wall: 17 green legs over runs 37168966958, 37169022868,
     # 37170959667 had wall 650-1403 s (p90 1297 s), test step 494-1006 s (p90 812 s) and
     # setup (checkout + setup-pm) 89-565 s (565 s on a cold cache). The per-file timeout
     # (2x the test-step p90, rounded up) plus the cold setup max stays under this wall, so a
     # stuck file is killed and named before the job wall cancels the leg blind.
-    # spares overrides both budgets (see its matrix row).
+    # Legs with their own budgets override both (see their matrix rows).
     timeout-minutes: ${{ matrix.timeout || 44 }}
     steps:
       - name: Checkout code
@@ -97,6 +138,7 @@ jobs:
             -m "platforms and integration" -v --tb=short -rA
         env:
           HERMES_E2E_WINDOWS_INSTALL: '1'
+          HERMES_E2E_STRICT_ACCEPTANCE: ${{ inputs.strict_acceptance }}
           # Machine work dirs (serve.git, transcripts) stay short under runner.temp. The fake
           # user profiles live in C:\Users itself, where a real one does: the checkout carries
           # 159-character paths, so a deeper profile hits MAX_PATH where no user would (the
@@ -125,6 +167,22 @@ jobs:
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
+
+      - name: Every crash cell ran
+        # Fork: one journey file per leg, so only the crash leg can write the manifest.
+        if: matrix.leg == 'crash-cells'
+        # run_tests.sh passes a file whose tests were all deselected (pytest exit 5) or skipped,
+        # so a lost marker or opt-in would run zero crash cells green. The crash journey writes
+        # this manifest only when it ran (tests/e2e/core/windows_update/test_crash_cells.py).
+        shell: pwsh
+        env:
+          HERMES_E2E_ARTIFACTS: ${{ runner.temp }}\win-update-e2e
+        run: |
+          $manifest = Join-Path $env:HERMES_E2E_ARTIFACTS 'crash-cells-ran.txt'
+          if (-not (Test-Path -LiteralPath $manifest)) {
+            throw "test_crash_cells.py ran no crash cells: $manifest is missing"
+          }
+          Get-Content -LiteralPath $manifest
 
       - name: Upload transcripts, logs and receipts
         if: always()
