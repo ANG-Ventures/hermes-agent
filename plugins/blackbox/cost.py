@@ -171,6 +171,7 @@ def compute_turn_cost(
                 usage,
                 provider=call.get("billing_provider") or call.get("provider") or provider,
                 base_url=call.get("base_url") or base_url,
+                at=call.get("priced_at"),  # a historical turn's own time (reprice); None = now
                 **tier_kw,
             )
         except Exception:
