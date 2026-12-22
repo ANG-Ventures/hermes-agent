@@ -15,14 +15,20 @@ from hermes_cli import config
 from hermes_cli import kanban_db as kb
 
 
-def temp_kanban_home(tmp_path, monkeypatch) -> Path:
+def empty_home(tmp_path, monkeypatch, *clear: str) -> Path:
+    """An empty HERMES_HOME under ``tmp_path``, without the ``HERMES_KANBAN*`` and ``clear`` variables of this shell."""
     home = tmp_path / ".hermes"
     home.mkdir()
-    for key in [k for k in os.environ if k.startswith("HERMES_KANBAN_")]:
+    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", *clear))]:
         monkeypatch.delenv(key)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    return home
+
+
+def temp_kanban_home(tmp_path, monkeypatch) -> Path:
+    home = empty_home(tmp_path, monkeypatch)
     cfg = {"kanban": {"dispatch_interval_seconds": 1, "auto_decompose": False}}
     monkeypatch.setattr(config, "load_config", lambda: cfg)
     assert kb.kanban_db_path(board="default").is_relative_to(home)

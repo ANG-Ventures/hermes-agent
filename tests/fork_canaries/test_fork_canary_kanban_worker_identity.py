@@ -15,7 +15,6 @@ RED: drop the ``apply_pin_refusal_to_result`` call in ``_run_quiet_single_query`
 from __future__ import annotations
 
 import importlib.util
-import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +23,7 @@ import pytest
 
 import cli
 from hermes_cli import kanban_db as kb
+from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
 REQUEUE, COUNTED_FAILURE = 75, 1
 
@@ -67,12 +67,7 @@ def dashboard(tmp_path, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", "HERMES_PROFILE"))]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    empty_home(tmp_path, monkeypatch, "HERMES_PROFILE")
     kb.init_db()
     plugin = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
     spec = importlib.util.spec_from_file_location("fork_canary_kanban_plugin_api", plugin)

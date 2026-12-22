@@ -29,16 +29,12 @@ from tools.registry import registry
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_worker_pool as kwp
+from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", "HERMES_SESSION", "HERMES_PROFILE"))]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = empty_home(tmp_path, monkeypatch, "HERMES_SESSION", "HERMES_PROFILE")
     kb.init_db()
     kb.create_board("second")
     return home
@@ -122,6 +118,7 @@ def pool_host(home, tmp_path, monkeypatch):
         if not (isinstance(argv, list) and argv and argv[0] == "ssh"):
             return real_run(argv, *args, **kwargs)
         assert "worker@pool-a" in argv, argv
+        assert root in argv[-1], f"the payload names no workspace, so it is not run: {argv[-1]}"
         remote = argv[-1].replace(root, str(disk))
         return real_run(["sh", "-c", remote], env={**os.environ, "FLEET_WORKER_SESSION": "1"}, **kwargs)
 

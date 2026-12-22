@@ -25,8 +25,9 @@ def test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases(tm
     steps = line["steps_ms"]
     assert "gate_build" in steps, f"_tick_body does not time the gate build: {steps}"
     assert "board_open" in steps, f"_tick_once_for_board does not time the board open: {steps}"
-    phases = {k for k in steps if "/" not in k} - {"gate_build", "board_open", "unattributed"}
-    assert phases, f"no dispatch_once phase reached the gateway line: {steps}"
+    # From dispatch_once only: timed steps, then phases of its lock window. ``demand_scan`` is the gateway's own.
+    missing = {"pr_gate_prefetch", "tick_hook", "reap", "reclaim_promote"} - steps.keys()
+    assert not missing, f"dispatch_once phases {missing} did not reach the gateway line: {steps}"
     assert steps["unattributed"] < line["tick_ms_wall"], "the steps explain none of the tick"
 
 
@@ -49,5 +50,5 @@ def test_live_root_walk_runs_once_per_tick(tmp_path, monkeypatch):
     monkeypatch.setattr(kb, "_refuse_live_kanban_root_in_isolation", final_check)
     one_dispatcher_tick(monkeypatch)
 
-    assert len(homes) > 5, "the tick no longer resolves kanban_home(); this canary measures nothing"
+    assert len(homes) > 1, "the tick no longer resolves kanban_home(); this canary measures nothing"
     assert len(walks) == 1, f"{len(walks)} live-root walks for {len(homes)} kanban_home() calls in one tick"

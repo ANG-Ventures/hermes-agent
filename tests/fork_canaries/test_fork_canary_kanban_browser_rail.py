@@ -79,8 +79,8 @@ def test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser(m
 def test_browser_cdp_names_the_missing_rail_and_its_fix(monkeypatch):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
-        dead_port = s.getsockname()[1]
-    monkeypatch.setenv("BROWSER_CDP_URL", f"http://127.0.0.1:{dead_port}")
-    error = json.loads(registry.dispatch("browser_cdp", {"method": "Target.getTargets"}))["error"]
+        # Bound and never listening while the tool runs: refused, and no other process can take the port.
+        monkeypatch.setenv("BROWSER_CDP_URL", f"http://127.0.0.1:{s.getsockname()[1]}")
+        error = json.loads(registry.dispatch("browser_cdp", {"method": "Target.getTargets"}))["error"]
     assert error.startswith("BROWSER_RAIL_ABSENT: no browser session on "), error
     assert "Add the line `host: studio` to the card body" in error

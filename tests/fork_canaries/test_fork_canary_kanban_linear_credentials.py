@@ -9,8 +9,6 @@ RED: drop the ``kanban_mirror_sender`` import from either function: the command 
 from __future__ import annotations
 
 import argparse
-import os
-from pathlib import Path
 
 import pytest
 
@@ -18,18 +16,14 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_out as lo
+from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
 MISSING = "missing KANBAN_MIRROR_CLIENT_ID / KANBAN_MIRROR_CLIENT_SECRET"
 
 
 @pytest.fixture
 def enrolled_card(tmp_path, monkeypatch):
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", "KANBAN_MIRROR"))]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = empty_home(tmp_path, monkeypatch, "KANBAN_MIRROR")
     (home / "config.yaml").write_text(
         "kanban:\n  backend:\n    boards:\n      default: linear\n  linear:\n    boards:\n      default:\n"
         "        namespace: canary-ns\n        team_id: team\n        workspace_id: org\n", encoding="utf-8")

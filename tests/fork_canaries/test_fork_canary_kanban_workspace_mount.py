@@ -16,17 +16,13 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
+from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
 
 @pytest.fixture
 def volume(tmp_path, monkeypatch):
     """``workspaces_root`` on a volume that unmounts right after a workspace is made on it."""
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", "HERMES_SESSION"))]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = empty_home(tmp_path, monkeypatch, "HERMES_SESSION")
     root = tmp_path / "volume" / "workspaces"
     root.mkdir(parents=True)
     (home / "config.yaml").write_text(

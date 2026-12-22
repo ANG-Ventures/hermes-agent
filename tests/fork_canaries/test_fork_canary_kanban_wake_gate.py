@@ -13,8 +13,6 @@ RED: drop the ``gate_from_config`` import in ``_wake_downgrade_reason``, or the 
 from __future__ import annotations
 
 import asyncio
-import os
-from pathlib import Path
 
 import pytest
 
@@ -24,6 +22,7 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli.kanban_wake_gate import WakeGate
+from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
 
 class _Chat:
@@ -40,12 +39,7 @@ class _Chat:
 
 @pytest.fixture
 def blocked_card(tmp_path, monkeypatch):
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    for key in [k for k in os.environ if k.startswith(("HERMES_KANBAN", "HERMES_SESSION"))]:
-        monkeypatch.delenv(key)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    home = empty_home(tmp_path, monkeypatch, "HERMES_SESSION")
     (home / "config.yaml").write_text(
         "kanban:\n  wake_load_gate:\n    host_axis: load1\n    pause_above: 64\n    resume_below: 48\n"
         "    lane_headroom: false\n", encoding="utf-8")
