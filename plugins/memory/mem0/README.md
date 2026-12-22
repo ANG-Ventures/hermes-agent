@@ -4,8 +4,8 @@ Server-side LLM fact extraction with semantic search and hybrid multi-signal ret
 
 ## Requirements
 
-- The `mem0ai` SDK, prepared through PM by `hermes memory setup` when you select Mem0. Restart Hermes after preparation; do not install into its selected environment with pip.
-- Mem0 API key from [app.mem0.ai](https://app.mem0.ai)
+- Self-hosted server (`host` set): nothing extra. The provider talks REST with the standard library.
+- Mem0 Cloud (no `host`): a Mem0 API key from [app.mem0.ai](https://app.mem0.ai) and the `mem0ai` SDK (last pinned at 2.0.10) in Hermes's environment. Hermes no longer declares a `mem0` extra, so `hermes memory setup` does not install the SDK, and an SDK added by hand is lost when PM rebuilds the environment.
 
 ## Setup
 

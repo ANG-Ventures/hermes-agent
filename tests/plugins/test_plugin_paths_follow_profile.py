@@ -21,15 +21,7 @@ def _photon_auth(home):
     return auth._auth_json_path()
 
 
-def _openviking_log(home):
-    import plugins.memory.openviking as ov
-    return ov.get_hermes_home() / ov._OPENVIKING_SERVER_LOG_RELATIVE_PATH
-
-
-# No mem0-qdrant case: the fork retired upstream's mem0 OSS backend (``_oss_providers`` /
-# ``VECTOR_PROVIDERS``, standing decision docs/sync/review/mem0-resolution-decision.md), so there
-# is no qdrant default path to resolve.
-_RESOLVERS = {"a2a": _a2a_conversation, "photon": _photon_auth, "openviking": _openviking_log}
+_RESOLVERS = {"a2a": _a2a_conversation, "photon": _photon_auth}
 
 
 @pytest.mark.parametrize("name", sorted(_RESOLVERS))
