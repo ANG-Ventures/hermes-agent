@@ -212,7 +212,10 @@ class ProviderProfile:
     # (hermes_cli/auth_oauth_grants.uses_single_use_refresh_grants). The rest are carried for parity
     # with upstream (Desktop/dashboard cards, picker placement, catalog rows) and read by nothing yet.
     _: KW_ONLY
-    # True when the provider is pre-release / not for public listing (upstream discovery surfaces skip it).
+    # True when the provider is pre-release / not for public listing. Discovery surfaces (provider
+    # pickers, the setup provider list, the dashboard accounts tab) skip it unless ``listed()``
+    # says otherwise; resolution by name is untouched, so an explicit ``model.provider`` /
+    # ``hermes auth add <name>`` keeps working. Keyword-only here (upstream has it positional).
     hidden: bool = False
     # Opt-in: auxiliary calls forward an explicit max_tokens only on routes known to honor it.
     forwards_max_tokens: bool = False
@@ -437,6 +440,18 @@ class ProviderProfile:
         default, so rounding down to ``low`` would be the wrong neighbour). None = none.
         Only read for profiles with ``supports_reasoning_effort``."""
         return None
+
+    def listed(self) -> bool:
+        """Whether discovery surfaces may offer this provider.
+
+        Every non-``hidden`` profile is listed. A ``hidden`` (pre-release) one surfaces once the user
+        opted in by name (``hermes auth add <name>`` put a row in its credential pool), so the
+        pickers can then offer it. Reads auth.json only: it runs on every picker build.
+        """
+        if not self.hidden:
+            return True
+        from hermes_cli.auth import read_credential_pool  # lazy: providers/ must not import hermes_cli at load
+        return bool(read_credential_pool(self.name))
 
     def create_client(self, **client_kwargs: Any) -> Any | None:
         """Return a provider-specific client, or ``None`` for the standard one.

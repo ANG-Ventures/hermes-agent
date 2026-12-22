@@ -60,7 +60,7 @@ from agent.reasoning_summaries import (
     append_streamed_reasoning_detail, separate_glued_reasoning_blocks,
     streamed_reasoning_detail_text,
 )
-from agent.repetition_guard import is_repetition_dominated
+from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.fork_ext.relay_headers import (
     _pool_affinity_headers,
     _pool_lane,
@@ -2430,6 +2430,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         cache_scope_id=cache_scope_id, ollama_num_ctx=agent._ollama_num_ctx,
         provider_preferences=_prefs or None, openrouter_min_coding_score=agent.openrouter_min_coding_score,
         supports_reasoning=agent._supports_reasoning_extra_body(),
+        lmstudio_reasoning_options=agent._lmstudio_reasoning_options_cached() if _is_lmstudio else None,
         qwen_session_metadata=_qwen_meta,
         # Bridge sub-session isolation: forks that share the parent's
         # session_id (background-review) set _bridge_route_suffix so the
@@ -2460,7 +2461,6 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         fixed_temperature=_fixed_temp,
         omit_temperature=_omit_temp,
         github_reasoning_extra=agent._github_models_reasoning_extra_body() if _is_gh else None,
-        lmstudio_reasoning_options=agent._lmstudio_reasoning_options_cached() if _is_lmstudio else None,
         provider_name=agent.provider,
     ))
 
@@ -4141,6 +4141,8 @@ def try_activate_fallback(
 
         _switch_snapshot = None
         try:
+            # Inline, not ``route_binding.bind_route_entry``: the fork checks the lane door between client
+            # build and swap, snapshots for rollback, and applies per-entry effort / tier re-gating.
             from agent.auxiliary_client import resolve_provider_client
             from hermes_cli.fallback_config import resolve_entry_api_key
             # Pass the entry's base_url/api_key so custom endpoints (Ollama Cloud) resolve instead
@@ -4210,6 +4212,8 @@ def try_activate_fallback(
             agent._reasoning_echo_flag = bool(fb.get("reasoning_echo", False))
             if hasattr(agent, "_transport_cache"):
                 agent._transport_cache.clear()
+            from agent.turn_recovery import reset_codex_reasoning_replay
+            reset_codex_reasoning_replay(agent)  # the replay verdict belongs to the route being left (#61552)
             agent._fallback_activated = True
             agent._fallback_model_slot = _fb_slot or ""  # the turn row's model_slot on this rung
 
@@ -4388,6 +4392,12 @@ def _apply_fallback_reasoning_override(agent, fb: dict, fb_provider: str, fb_mod
             "Fallback %s/%s: failed to resolve reasoning_config; keeping current: %s",
             fb_provider, fb_model, _reasoning_err,
         )
+
+
+def _reresolve_fallback_reasoning_config(agent) -> None:
+    """``route_binding.bind_route_entry``'s effort step (per-turn routes such as the voice model), on the
+    fork's rule: only a per-MODEL override applies, never the global default over a live session effort."""
+    _apply_fallback_reasoning_override(agent, {}, agent.provider, agent.model)
 
 
 def _announce_fallback_switch(
@@ -5531,6 +5541,13 @@ class _StreamingCall(StreamingWaitMonitor):
         self._writer_token = self._attempt_request_client = self._attempt_stream_response = None
         from agent.chat_completion_helpers_relay import RelayChatAccumulator
         relay_response = RelayChatAccumulator()
+        # The raw channels, not the callback-delivered text: cron, subagents and callback-less
+        # gateway turns register no stream callback, so nothing else sees a loop mid-stream.
+        content_watch, reasoning_watch = RunawayStreamWatch(), RunawayStreamWatch()
+        # Own watch: the display takes one reasoning representation per chunk, but the plain
+        # field is persisted either way and need not mirror the details.
+        detail_watch = RunawayStreamWatch()
+        runaway = None
 
         def _open_stream(next_api_kwargs: dict[str, Any]):
             timeout = _httpx.Timeout(connect=conn_cap, read=read_timeout, write=base_timeout, pool=conn_cap)
@@ -5553,20 +5570,22 @@ class _StreamingCall(StreamingWaitMonitor):
             # Hermes interrupts the managed stream; Relay alone closes the provider stream.
             self.clients.set_stream_handle(stream)
 
+        def _close_half_read_stream(reason: str) -> None:
+            # A half-read SSE response stays checked out of the httpx pool and the finally
+            # would cache the client WITH the leaked connection: close on the owner first.
+            try:
+                stream.close()
+            except Exception:
+                # Still checked out: poison the slot so the finally really closes the pool.
+                if self._attempt_request_client is not None:
+                    self.agent._abort_request_openai_client(self._attempt_request_client, reason=reason)
+
         for chunk in _iter_provider_stream_chunks(stream, response=lambda: self._attempt_stream_response):
             # A content-free chunk (empty delta) proves liveness only; it must not reset the
             # delegate hung-child clock (fork #1617).
             self._count_chunk(_diag, chunk, heartbeat=not _chat_chunk_is_progress(chunk))
             if self.agent._interrupt_requested:
-                # A half-read SSE response stays checked out of the httpx pool and the finally
-                # would cache the client WITH the leaked connection: close on the owner first.
-                try:
-                    stream.close()
-                except Exception:
-                    # Still checked out: poison the slot so the finally really closes the pool.
-                    if self._attempt_request_client is not None:
-                        self.agent._abort_request_openai_client(
-                            self._attempt_request_client, reason="interrupt_stream_close_failed")
+                _close_half_read_stream("interrupt_stream_close_failed")
                 break
             if not self._stream_attempt_is_active(stream_attempt_id):
                 self._discard_stale_stream_chunk(stream_attempt_id, chunk)
@@ -5651,6 +5670,9 @@ class _StreamingCall(StreamingWaitMonitor):
             display_reasoning = detail_text or reasoning_text
             if display_reasoning:
                 self._emit_reasoning(display_reasoning)
+                if reasoning_watch.feed(reasoning_text) or detail_watch.feed(detail_text):
+                    runaway = "reasoning"
+                    break
             # Not routed to the live display: the transport promotes a sole-payload
             # refusal to content + ``content_filter`` and the loop surfaces it terminally.
             delta_refusal = getattr(delta, "refusal", None)
@@ -5666,6 +5688,9 @@ class _StreamingCall(StreamingWaitMonitor):
                 delta_content = content_splicer.feed(delta_content)
             if delta_content:
                 content_parts.append(delta_content)
+                if content_watch.feed(delta_content):
+                    runaway = "content"
+                    break
                 if tool_calls_acc:
                     self._route_suppressed_text(delta_content)
                 elif (pending_text_parts or _provider_stream_text_may_be_sse(delta_content)
@@ -5691,6 +5716,9 @@ class _StreamingCall(StreamingWaitMonitor):
                         # complete instead of silently discarding the action.
                         self.result["partial_tool_names"].append(name)
 
+        if runaway:
+            _close_half_read_stream("runaway_stream_close_failed")
+            self._log_runaway_cut(runaway)
         tool_calls.materialize()
         self._close_managed_stream()
         if self._stream_attempt_was_cancelled(stream_attempt_id):
@@ -5706,10 +5734,20 @@ class _StreamingCall(StreamingWaitMonitor):
             (self._route_suppressed_text if tool_calls_acc else self._emit_text)(content_tail)
         if stream.final_response is not None:
             return self._adopt_final_response(stream.final_response)
-        return self._finish_chat_stream(stream, role, content_parts, reasoning_parts, tool_calls_acc,
-            finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
+        response = self._finish_chat_stream(stream, role, content_parts, reasoning_parts, tool_calls_acc,
+            "length" if runaway else finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
             response_id=response_id, upstream_provider=upstream_provider, reasoning_details=reasoning_details,
             refusal_parts=refusal_parts, confab_notice=confab_notice_acc["value"])
+        if runaway:
+            # Cut, not finished: the length path ends the turn on this mark instead of continuing.
+            response._runaway_repetition = True
+        return response
+
+    def _log_runaway_cut(self, channel: str) -> None:
+        logger.warning(
+            "%sStream cut: the %s turned into a runaway repetition loop (model=%s, provider=%s).",
+            getattr(self.agent, "log_prefix", ""), channel, self.api_kwargs.get("model", "unknown"),
+            getattr(self.agent, "provider", "") or "unknown")
 
     def _adopt_final_response(self, final_response):
         """Adapter returned a completed response for ``stream=True``: switch the
@@ -5894,6 +5932,8 @@ class _StreamingCall(StreamingWaitMonitor):
         _stream_context = {"manager": None, "stream": None}
         base_final_message = None
         loop_stop_details = None
+        text_watch, thinking_watch = RunawayStreamWatch(), RunawayStreamWatch()
+        runaway = None
 
         from agent import relay_llm
         from agent.anthropic_adapter import normalize_stream_usage, sanitize_anthropic_kwargs
@@ -5969,10 +6009,16 @@ class _StreamingCall(StreamingWaitMonitor):
                             text = text_splicer.feed(text)
                         if text and not has_tool_use:
                             self._emit_text(text)
+                        if text_watch.feed(text):
+                            runaway = "content"
+                            break
                     elif delta_type == "thinking_delta" and getattr(delta, "thinking", ""):
                         thinking_text = thinking_splicer.feed(delta.thinking)
                         if thinking_text:
                             self._emit_reasoning(thinking_text)
+                        if thinking_watch.feed(thinking_text):
+                            runaway = "reasoning"
+                            break
             text_tail = text_splicer.flush()
             if text_tail and not has_tool_use:
                 self._emit_text(text_tail)
@@ -5980,7 +6026,7 @@ class _StreamingCall(StreamingWaitMonitor):
             if thinking_tail:
                 self._emit_reasoning(thinking_tail)
             raw_stream = _stream_context["stream"]
-            if not self.agent._interrupt_requested and raw_stream is not None:
+            if not self.agent._interrupt_requested and raw_stream is not None and not runaway:
                 if not saw_message_stop:
                     raise EmptyStreamError(
                         "Anthropic Messages stream ended before message_stop (possible upstream stream drop)."
@@ -6003,6 +6049,13 @@ class _StreamingCall(StreamingWaitMonitor):
 
         if self.agent._interrupt_requested:
             return None
+        if runaway:
+            self._log_runaway_cut(runaway)
+            # No message_stop, so no final message: the SDK's snapshot is what streamed so far.
+            message = accumulator.response(_stream_context["stream"].current_message_snapshot)
+            message.stop_reason = "max_tokens"
+            message._runaway_repetition = True  # same hand-off as the chat_completions wire
+            return message
         if base_final_message is not None:
             # Preserved thinking: what the API dropped from the replayed blocks, per turn.
             from agent.preserved_thinking import log_input_transformations
@@ -6353,22 +6406,13 @@ class _StreamingCall(StreamingWaitMonitor):
         if response is None or response is not self._attempt_stream_response:
             return
         try:
-            from agent.agent_runtime_helpers import (
-                _connection_candidates, _shutdown_socket, _socket_from_candidate,
-            )
-            exts = getattr(response, "extensions", None) or {}
-            direct = exts.get("network_stream") if isinstance(exts, dict) else None
-            for start in (direct, getattr(response, "stream", None)):
-                if start is None:
-                    continue
-                for candidate in _connection_candidates(start):
-                    sock = _socket_from_candidate(candidate)
-                    if sock is None:
-                        continue
-                    _shutdown_socket(sock)
-                    logger.info("Shut down the stale stream's socket to unblock the reader "
-                                "(attempt superseded; model=%s).", self.api_kwargs.get("model", "unknown"))
-                    return
+            from agent.agent_runtime_helpers import _shutdown_socket, _socket_from_response
+            sock = _socket_from_response(response)
+            if sock is not None:
+                _shutdown_socket(sock)
+                logger.info("Shut down the stale stream's socket to unblock the reader "
+                            "(attempt superseded; model=%s).", self.api_kwargs.get("model", "unknown"))
+                return
             logger.debug("Stale stream socket shutdown found no socket; pool sweep is the only abort")
         except Exception:
             logger.debug("Stale stream socket shutdown failed", exc_info=True)

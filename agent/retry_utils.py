@@ -606,3 +606,24 @@ def wait_for_local_relay(
         if probe():
             return True, waited
     return False, waited
+
+
+# A wait longer than this is one a person feels: a non-rate-limit Retry-After this long is announced
+# when it starts, and on the Nous free tier an attended session ends the turn instead of sitting through it.
+LIVE_RETRY_WAIT_CAP_S = 60.0
+# Anthropic Tier 1 input-token buckets reset in ~171s, so a 120s cap re-tripped the limit; 600s
+# covers realistic provider windows while still rejecting pathological values (#26293).
+RETRY_AFTER_CAP_S = 600.0
+
+
+def provider_retry_after_seconds(error: Any) -> Optional[float]:
+    """Provider-declared cooldown: the ``Retry-After`` header, else a ``retry_after`` body field
+    (top level or nested under ``error``). None when absent, unparseable or zero: a zero or expired
+    cooldown carries no usable wait, and treating it as one would hot-loop the provider."""
+    value = parse_retry_after_seconds(getattr(getattr(error, "response", None), "headers", None))
+    if value is None:
+        body = getattr(error, "body", None)
+        if isinstance(body, dict):
+            nested = body.get("error")
+            value = parse_retry_after_seconds((nested if isinstance(nested, dict) else body).get("retry_after"))
+    return value if value is not None and value > 0 else None

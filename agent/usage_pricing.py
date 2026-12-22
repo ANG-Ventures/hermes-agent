@@ -1901,6 +1901,17 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
     # 5-minute TTL, cache read = 0.1x input). NOTE: the AWS Price List API
     # had not published these SKUs machine-readably as of 2026-07 — these
     # are commercial-list snapshots pending an authoritative machine source.
+    # Opus 5 / 5.5 (#100848, upstream 0.21.6) and Fable 5.2 (in the offline Bedrock picker):
+    # billed at Anthropic's list rates, the same numbers as the direct "anthropic" rows above.
+    ("bedrock", "anthropic.claude-opus-5"): _snap(
+        "5.00", "25.00", "0.50", "6.25", version="anthropic-list-2026-09", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    ("bedrock", "anthropic.claude-opus-5-5"): _snap(
+        "4.00", "20.00", "0.20", "5.00", version="anthropic-list-2026-09", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
+    ("bedrock", "anthropic.claude-fable-5-2"): _snap(
+        "8.00", "40.00", "0.20", "10.00", version="anthropic-list-2026-11", url="https://aws.amazon.com/bedrock/pricing/",
+    ),
     (
         "bedrock",
         "anthropic.claude-opus-4-8",
