@@ -124,8 +124,7 @@
   {
     "feature": "systemd restart exits 0, darwin/launchd exits 75",
     "tests": [
-      "tests/gateway/test_gateway_shutdown.py::test_gateway_stop_systemd_service_restart_exits_cleanly",
-      "tests/gateway/test_gateway_shutdown.py::test_planned_service_exit_issues_no_restart_of_its_own"
+      "tests/gateway/test_gateway_shutdown.py::test_gateway_stop_systemd_service_restart_exits_cleanly"
     ],
     "paths": [
       "gateway/run.py",
@@ -139,7 +138,7 @@
     "surfaces": [
       "gateway"
     ],
-    "coverage_gap": "Partly closed 2026-12-22 (t_11272f83): test_planned_service_exit_issues_no_restart_of_its_own runs on macOS and asserts exit code 75 with no INVOCATION_ID. Still open: nothing goes red if only the darwin half of the condition is dropped, because a Mac has no INVOCATION_ID either. ACTION (fork-side only): a test that sets sys.platform to darwin AND INVOCATION_ID and asserts 75. Do NOT 'fix' this by porting the branch upstream."
+    "coverage_gap": "No test of this row runs on macOS: the registered one is skipif(darwin), because this deliberate divergence makes the systemd-0 variant false there. test_planned_service_exit_issues_no_restart_of_its_own asserts exit code 75 on both platforms but reads the ambient INVOCATION_ID, so it goes red under systemd-run --scope or a systemd service (measured t_11272f83, 2026-12-22); it is not registered until it clears that variable. ACTION (fork-side only): add monkeypatch.delenv(\"INVOCATION_ID\", raising=False) there and register it, plus a test that sets sys.platform to darwin AND INVOCATION_ID and asserts 75. Do NOT 'fix' this by porting the branch upstream."
   },
   {
     "feature": "hygiene compaction announces in-chat on success",
@@ -2805,9 +2804,10 @@
     "coverage_gap": "Removing the feature at these places turned no related test red (t_11272f83, 2026-12-22): agent/curator.py::_split_agent_tree. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
   },
   {
-    "feature": "Tool guardrails: per-turn caps deny only the capped tool, the turn continues",
+    "feature": "Tool guardrails: per-turn caps deny only the capped tool, the turn continues; a delegated child is told its iteration cap",
     "tests": [
-      "tests/tools/test_delegate_child_iteration_cap_note.py"
+      "tests/tools/test_delegate_child_iteration_cap_note.py",
+      "tests/agent/test_loop_cap_denial.py"
     ],
     "paths": [
       "run_agent.py",
@@ -2815,7 +2815,8 @@
       "tools/process_registry.py",
       "tools/process_registry_*.py",
       "tools/terminal_tool.py",
-      "tools/terminal_tool_*.py"
+      "tools/terminal_tool_*.py",
+      "agent/tool_guardrails.py"
     ],
     "why": "A per-turn tool cap ended the whole turn. Now the capped tool alone is refused and the turn continues. Audit t_11272f83, id A34.",
     "lifecycle": "upstream-intended",
@@ -2830,7 +2831,8 @@
     "feature": "History replays the bytes that were sent: tool results in call order, steered turns persisted as sent",
     "tests": [
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py",
-      "tests/agent/test_empty_tool_name_loop_dampening.py"
+      "tests/agent/test_empty_tool_name_loop_dampening.py",
+      "tests/agent/test_tool_result_call_order.py"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -2849,7 +2851,8 @@
     "feature": "Interrupt placeholders and failed-turn notices never replayed or delivered as a reply",
     "tests": [
       "tests/agent/test_empty_response_recovery_persistence.py",
-      "tests/acp_adapter/test_failed_turn_closure.py"
+      "tests/acp_adapter/test_failed_turn_closure.py",
+      "tests/agent/test_interrupt_placeholder_not_replayed.py"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -3016,11 +3019,13 @@
   {
     "feature": "Failover classes: malformed-conversation 400 never cascades; Retry-After honoured on 503/529",
     "tests": [
-      "tests/agent/test_retry_after_pool_exhausted.py"
+      "tests/agent/test_retry_after_pool_exhausted.py",
+      "tests/agent/test_error_classifier.py::TestClassifyApiError::test_400_unanswered_tool_use_is_malformed_conversation"
     ],
     "paths": [
       "agent/turn_recovery.py",
-      "agent/turn_recovery_*.py"
+      "agent/turn_recovery_*.py",
+      "agent/error_classifier.py"
     ],
     "why": "One malformed message array failed on every provider in the chain, and a relay's 503 with Retry-After was retried at once instead of waited out. Audit t_11272f83, id A42.",
     "lifecycle": "upstream-intended",
@@ -3434,7 +3439,7 @@
   {
     "feature": "model=auto pins a new cron to the creating agent's model",
     "tests": [
-      "tests/cron/test_cron_fallback_alert.py"
+      "tests/tools/test_cron_auto_model.py"
     ],
     "paths": [
       "agent/turn_context.py",
@@ -3450,7 +3455,8 @@
     "absorbed_date": null,
     "surfaces": [
       "cron"
-    ]
+    ],
+    "coverage_gap": "Removing the _publish_cron_auto_model(agent) call in agent/turn_context.py leaves tests/tools/test_cron_auto_model.py green (t_11272f83, 2026-12-22): the tests set the agent model themselves. ACTION: end-to-end canary, a real turn that creates a cron with model=auto."
   },
   {
     "feature": "User follow-ups and queued items survive a gateway restart (spool and one replay)",
@@ -3642,7 +3648,8 @@
     "feature": "Heartbeat and progress bubble name the tool in flight and its elapsed time; bubble re-binds after reconnect",
     "tests": [
       "tests/gateway/test_inflight_tool_status.py",
-      "tests/gateway/test_discord_liveness.py"
+      "tests/gateway/test_discord_liveness.py",
+      "tests/gateway/test_progress_bubble_reconnect.py"
     ],
     "paths": [
       "gateway/inflight_tool_status.py",
@@ -3967,7 +3974,8 @@
   {
     "feature": "channel_overrides '*' default and the PLATFORM TOKEN MISSING log",
     "tests": [
-      "tests/gateway/test_channel_overrides.py"
+      "tests/gateway/test_channel_overrides.py",
+      "tests/gateway/test_platform_token_missing_warning.py"
     ],
     "paths": [
       "gateway/run.py",
@@ -3977,7 +3985,8 @@
       "gateway/run_turn_*.py",
       "gateway/slash_commands.py",
       "gateway/slash_commands_*.py",
-      "gateway/slash_commands_model.py"
+      "gateway/slash_commands_model.py",
+      "gateway/config_env.py"
     ],
     "why": "A blank bot token kept a break-glass gateway's Discord leg dead for 17 days with no log line; '*' gives a platform one default override. Audit t_11272f83, id G23.",
     "lifecycle": "upstream-intended",
@@ -4054,7 +4063,8 @@
   {
     "feature": "Send targets: subagent and in-turn bare sends go to the origin chat, plugin commands get the channel",
     "tests": [
-      "tests/gateway/test_cron_session_contextvar.py"
+      "tests/gateway/test_cron_session_contextvar.py",
+      "tests/tools/test_send_message_origin.py"
     ],
     "paths": [
       "tools/send_message_tool.py"
@@ -4108,7 +4118,8 @@
     "feature": "Discord threads: thread_channels, 7-day archive, parent_chat_id on native slash events",
     "tests": [
       "tests/gateway/test_discord_thread_auto_archive_max.py",
-      "tests/gateway/test_discord_free_response.py"
+      "tests/gateway/test_discord_free_response.py",
+      "tests/gateway/test_discord_channel_prompts.py::TestResolveChannelPrompts::test_build_slash_event_thread_passes_parent_chat_id"
     ],
     "paths": [
       "plugins/platforms/discord/adapter.py",
@@ -4200,7 +4211,8 @@
   {
     "feature": "Telegram media download retry and timeouts, reconnect ladder knob",
     "tests": [
-      "tests/gateway/test_telegram_documents.py"
+      "tests/gateway/test_telegram_documents.py",
+      "tests/gateway/test_telegram_network_reconnect.py"
     ],
     "paths": [
       "plugins/platforms/telegram/adapter.py"
@@ -5228,11 +5240,13 @@
   {
     "feature": "MCP: a write refused with \"session not found\" is resent; in-flight call fails fast when its session is lost",
     "tests": [
-      "tests/tools/test_mcp_tool_session_expired.py"
+      "tests/tools/test_mcp_tool_session_expired.py",
+      "tests/tools/test_mcp_http_inflight_session_loss.py"
     ],
     "paths": [
       "tools/mcp_tool_handlers.py",
-      "tools/mcp_tool_transport.py"
+      "tools/mcp_tool_transport.py",
+      "tools/mcp_tool_health.py"
     ],
     "why": "After an MCP server restart a refused write was lost, and an in-flight call hung for the full tool timeout. Audit t_11272f83, id L10.",
     "lifecycle": "upstream-intended",
@@ -5247,7 +5261,9 @@
     "feature": "Tool contract: undeclared arguments rejected, write read-back, vision path aliases, parallel execute_code RPC",
     "tests": [
       "tests/tools/test_registry_unknown_args.py",
-      "tests/tools/test_code_kernel_parallel_rpc.py"
+      "tests/tools/test_code_kernel_parallel_rpc.py",
+      "tests/tools/test_file_operations.py::TestWriteFilePostWriteVerification::test_write_file_fails_when_content_clobbered",
+      "tests/tools/test_vision_native_fast_path.py::TestHandleVisionAnalyzeFastPath::test_path_aliases_resolve_like_image_url"
     ],
     "paths": [
       "tools/code_execution_rpc.py",
@@ -5256,7 +5272,9 @@
       "tools/code_kernel_*.py",
       "tools/registry.py",
       "tools/vision_tools.py",
-      "tools/vision_tools_*.py"
+      "tools/vision_tools_*.py",
+      "tools/file_operations.py",
+      "tools/file_operations_*.py"
     ],
     "why": "A misspelled argument was dropped in silence and the tool ran with defaults; a write that did not persist reported success. Audit t_11272f83, id L11.",
     "lifecycle": "upstream-intended",
@@ -5265,8 +5283,7 @@
     "surfaces": [
       "cli",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no related test red (t_11272f83, 2026-12-22): tools/vision_tools.py. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Browser Use route bound to the daemon's selected target for vault operations",
@@ -5887,7 +5904,8 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ]
+    ],
+    "coverage_gap": "The off-loop half has no working test. tests/gateway/test_no_agent_construction_on_event_loop.py scans gateway/run.py and gateway/slash_commands.py only, and the construction sites moved to gateway/run_turn.py and gateway/slash_commands_session.py. The 2026-10-01 parity merge (2d966948b0) already dropped asyncio.to_thread around _build_hyg_agent in gateway/run_turn.py with nothing red (t_11272f83, 2026-12-22). ACTION: restore it, and scan every gateway module."
   },
   {
     "feature": "Terminal backend: execution identity kept out of the shared shell snapshot; output survives a high stdout fd",
