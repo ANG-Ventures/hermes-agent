@@ -2698,6 +2698,8 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
 
     def record_rejected_compaction(self) -> None:
         """One ineffective strike for a pre-commit rejection; no real-usage arming or streak change (nothing committed)."""
+        # The pre-commit session-end hook has zeroed the in-memory count; the row still holds it.
+        self._load_ineffective_compression_count()
         self._record_ineffective_compression_verdict(self._ineffective_compression_count + 1)
         if not self.quiet_mode:
             logger.warning(
@@ -3570,10 +3572,11 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             saved_pct = 0.0
         self._last_compression_savings_pct = saved_pct
         still_over_threshold = post_request_tokens >= self.threshold_tokens
-        if still_over_threshold and saved_pct < 10:
-            self._ineffective_compression_count += 1
-        else:
-            self._ineffective_compression_count = 0
+        # The row is the count of record: the pre-commit session-end hook zeroes the in-memory copy, and the
+        # next attempt re-reads the row, so count from it and write the verdict back to it.
+        self._load_ineffective_compression_count()
+        ineffective = still_over_threshold and saved_pct < 10
+        self._record_ineffective_compression_verdict(self._ineffective_compression_count + 1 if ineffective else 0)
 
     def _prune_old_tool_results(
         self, messages: List[Dict[str, Any]], protect_tail_count: int,
