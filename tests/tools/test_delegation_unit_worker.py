@@ -725,3 +725,25 @@ def test_custom_base_url_env_on_the_parent_url_never_sends_the_config_endpoints_
     # The premise: the resolver itself binds A's key to B's URL (else this test proves nothing).
     bare = rp.resolve_runtime_provider(requested="custom", target_model="m")
     assert bare["base_url"].rstrip("/") == _PARENT_URL and bare["api_key"] == other_key
+
+
+def test_unit_records_the_host_each_child_ran_on(unit, monkeypatch):
+    from hermes_cli import kanban_db as kb
+    from tools import delegate_pool_placement as dpp
+
+    monkeypatch.setattr(dpp, "_unplaced_host", lambda: "mac-studio-m3u")
+
+    def factory(record, parent):
+        def runner():
+            dpp.acquire("sa-0", None)
+            dpp.child_host_recorder(dpp.Outcome("ace-ai", True))
+            return {"status": "completed", "summary": "s", "api_calls": 1}
+        return runner
+
+    assert duw.run(runner_factory=factory, parent_factory=_parent) == 0
+    with kb.connect_closing(board="delegations") as conn:
+        run = kb.latest_run(conn, unit.task_id)
+    assert run.metadata["child_placement"] == [
+        {"host": "mac-studio-m3u", "requested": False, "reason": None},
+        {"host": "ace-ai", "requested": True, "reason": None}]
+    assert dpp.child_host_recorder is None

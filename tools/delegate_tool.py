@@ -2716,7 +2716,10 @@ def _run_single_child(
         # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
         from tools import delegate_pool_placement as _dpp
 
-        _pool_lease, _pool_note = _dpp.acquire(child_task_id, getattr(child, "_delegate_placement", None))
+        _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
+            child_task_id, getattr(child, "_delegate_placement", None),
+            cancelled=lambda: getattr(child, "_interrupt_requested", False) is True)
+        child._placement_label = _pool_outcome.label
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             try:
@@ -4971,8 +4974,11 @@ def _delegate_task_impl(
         # status update. The files are retained (retention pruning happens on
         # future dispatches) — they double as the full-fidelity operational
         # record alongside the summary spill files.
+        _placement_labels = {_i: getattr(_c, "_placement_label", None) for _i, _t, _c in children}
         for entry in results:
             _idx = entry.get("task_index", -1)
+            if isinstance(_placement_labels.get(_idx), str):
+                entry["placement"] = _placement_labels[_idx]
             _w = (
                 live_writers[_idx]
                 if isinstance(_idx, int) and 0 <= _idx < len(live_writers)
@@ -5313,6 +5319,12 @@ def _delegate_task_impl(
                 # back in-process (t_7e0f9dab).
                 _runtime = kanban_launch_runtime(dispatch["delegation_id"], _KANBAN_LAUNCH_WAIT_SECONDS)
                 payload["runtime"] = _runtime or "kanban (spawn pending)"
+            from tools.delegate_pool_placement import dispatch_label
+
+            # Index-aligned with goals: where each child's terminal/file commands run.
+            payload["placement"] = [
+                "none (not started)" if str(_runtime or "").startswith("none") else dispatch_label(t.get("placement"))
+                for t in task_list]
             if _kanban is not None and (_runtime in (None, KANBAN_SPAWNED_RUNTIME)
                                         or str(_runtime).startswith("detached")):
                 payload["control_hint"] = (
@@ -5603,7 +5615,8 @@ DELEGATE_TASK_SCHEMA = {
                             "fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, "
                             "macOS tools) and must not edit your checkout (its edits stay on that host unless it "
                             "pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no "
-                            "host can be leased, the child runs here as usual and its goal says so.",
+                            "host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. "
+                            "The dispatch result's `placement` list says where each task runs.",
                             enum=["pool"],
                         ),
                         "sign_grant": _p(

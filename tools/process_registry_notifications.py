@@ -227,6 +227,7 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         header = (f"--- {icon} TASK {idx + 1}/{n}" + (f": {r_goal}" if r_goal else "") + f"  (status={r_status}"
                   + (f", api_calls={r['api_calls']}" if r.get("api_calls") else "")
                   + (f", {r['duration_seconds']}s" if r.get("duration_seconds") is not None else "")
+                  + (f", ran on {r['placement']}" if r.get("placement") else "")
                   + (", TRUNCATED: hit max_iterations — work may be incomplete" if r_truncated else "")
                   + (f", schema_valid={str(r['schema_valid']).lower()}" if "schema_valid" in r else ""))
         lines += ["", header + ") ---"]
