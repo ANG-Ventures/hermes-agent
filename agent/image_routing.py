@@ -380,6 +380,16 @@ def _lookup_supports_vision(
     return None
 
 
+def _profile_prefers_native_images(provider: str) -> bool:
+    """``ProviderProfile.native_images_over_aux_vision``: the lane's own model reads the pixels, so a
+    configured ``auxiliary.vision`` backend must not turn its images into text (claude-duet,
+    t_3c784b93). Only skips the aux-backend rule; the capability lookup must still say True."""
+    from providers import get_provider_profile
+
+    profile = get_provider_profile(provider) if provider else None
+    return profile is not None and getattr(profile, "native_images_over_aux_vision", False) is True
+
+
 def decide_image_input_mode(
     provider: str,
     model: str,
@@ -392,7 +402,8 @@ def decide_image_input_mode(
     mode_cfg = _coerce_mode(_dict_or_empty(_dict_or_empty(cfg).get("agent")).get("image_input_mode"))
     if mode_cfg != "auto":
         return mode_cfg
-    if _explicit_aux_vision_override(cfg):  # auto: an explicit auxiliary.vision backend wins
+    # auto: an explicit auxiliary.vision backend wins, unless the provider profile opts out of it
+    if _explicit_aux_vision_override(cfg) and not _profile_prefers_native_images(provider):
         return "text"
     # Keep the three-argument call contract for callers/tests that replace the lookup hook.
     extra = {"requested_provider": requested_provider} if requested_provider else {}

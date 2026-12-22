@@ -91,6 +91,12 @@ class ProviderProfile:
     # (e.g. Xiaomi MiMo, which returns 400 "text is not set").
     supports_vision_tool_messages: bool = True
 
+    # True when this lane's own model must read user images even with an explicit
+    # ``auxiliary.vision`` backend configured: in ``image_input_mode: auto`` that backend
+    # otherwise turns every image into a text description (agent/image_routing.py).
+    # Opt-in; it only lifts the aux-backend rule, ``supports_vision`` must still resolve True.
+    native_images_over_aux_vision: bool = False
+
     # Request SHAPES this lane cannot serve at all, independent of the model
     # (``"tools"``: a non-empty tools[]; ``"images"``: a native image part). A
     # relay face that answers such a request 400 declares it here (the claude-bpx

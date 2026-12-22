@@ -86,6 +86,26 @@ class TestDecideImageInputMode:
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
             assert decide_image_input_mode("anthropic", "claude-sonnet-4", None) == "native"
 
+    def test_profile_native_images_over_aux_vision_lifts_the_aux_rule(self):
+        """t_3c784b93: a lane whose own model reads the pixels (claude-duet) opts out of the
+        explicit-aux rule; only that rule is lifted, the capability verdict and the global
+        image_input_mode still decide."""
+        from providers.base import ProviderProfile
+
+        aux = {"auxiliary": {"vision": {"provider": "claude-alr", "model": "claude-sonnet-5-5"}}}
+        lane = ProviderProfile(name="lane-x", native_images_over_aux_vision=True)
+        plain = ProviderProfile(name="lane-y")
+        profiles = {"lane-x": lane, "lane-y": plain}
+        with patch("providers.get_provider_profile", side_effect=profiles.get):
+            with patch("agent.image_routing._lookup_supports_vision", return_value=True):
+                assert decide_image_input_mode("lane-x", "m", aux) == "native"
+                assert decide_image_input_mode("lane-y", "m", aux) == "text"
+                assert decide_image_input_mode(
+                    "lane-x", "m", {**aux, "agent": {"image_input_mode": "text"}}) == "text"
+            for verdict in (False, None):
+                with patch("agent.image_routing._lookup_supports_vision", return_value=verdict):
+                    assert decide_image_input_mode("lane-x", "m", aux) == "text"
+
 
 
 
