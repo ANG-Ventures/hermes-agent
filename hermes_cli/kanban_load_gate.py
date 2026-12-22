@@ -785,14 +785,18 @@ def _local_fleet_pressure(os_name: str, *, wall: float, now: float) -> dict:
 def sample_psi(root: str = "/proc/pressure") -> dict:
     """PSI ``some avg10`` for cpu / memory / io as ``psi_<x>_some10`` (Linux). An unreadable file is left out, so
     admission.admit() refuses it as unmeasured rather than reading 0; darwin has no /proc/pressure and admit()
-    exempts those axes there (Prism 8952c3f1bbe9 / 616c5f0203bd)."""
+    exempts those axes there (Prism 8952c3f1bbe9 / 616c5f0203bd). Memory also carries ``avg60`` as psi_mem_some60,
+    the reading admit() leaves a memory stall on (t_ea06b721); without one admit() uses avg10 alone."""
     out: dict = {}
     for res, key in (("cpu", "psi_cpu_some10"), ("memory", "psi_mem_some10"), ("io", "psi_io_some10")):
         try:
             with open(os.path.join(root, res), encoding="utf-8-sig") as fh:
                 for ln in fh:
                     if ln.startswith("some "):
-                        out[key] = float(dict(kv.split("=", 1) for kv in ln.split()[1:])["avg10"])
+                        vals = dict(kv.split("=", 1) for kv in ln.split()[1:])
+                        out[key] = float(vals["avg10"])
+                        if res == "memory" and "avg60" in vals:
+                            out["psi_mem_some60"] = float(vals["avg60"])
                         break
         except (OSError, ValueError, KeyError):
             continue

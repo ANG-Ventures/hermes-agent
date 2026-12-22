@@ -120,7 +120,8 @@ V2_FIELDS = ("d_threads", "runnable_ewma", "procs_running", "psi_cpu_some60")
 # kanban.admission: utilization axes (admission.admit; Prism a864560114d1). Absent = None = ``unmeasured:<axis>``.
 # ``ncpu`` is carried only when the pressure row has it: it is the denominator of that row's ``cpu_busy`` and,
 # when absent, the probe's own getconf count already in the detail row stands (never overwritten with None).
-UTIL_FIELDS = ("cpu_busy", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
+# ``psi_mem_some60`` is the exception: absent = no slow memory line, avg10 alone decides (t_ea06b721).
+UTIL_FIELDS = ("cpu_busy", "psi_mem_some60", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
                "procs", "maxproc")   # the process-table guard admit_class applies (Prism ce581503f8d8)
 # t_3ba7e819 swap telemetry (placement.SWAP_FIELDS; Prism e684d360c59e): dropped here, a ``mem_swap_return`` host
 # read ``unmeasured:swap_return_gb (absent)`` on every probe. Carried RAW, as placement's pressure-row path does: a
