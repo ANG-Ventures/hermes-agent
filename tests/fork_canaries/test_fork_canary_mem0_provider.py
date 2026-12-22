@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 import hermes_yaml as yaml
-from tests.fork_canaries._fake_mem0 import FakeMem0, wait_until, write_home
+from tests.fork_canaries._fake_mem0 import FakeMem0, assert_queue_in_temp_home, wait_until, write_home
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN_DIR = REPO_ROOT / "plugins" / "memory" / "mem0"
@@ -112,7 +112,7 @@ def test_configured_provider_is_the_forks_and_recall_reaches_the_model(agent, st
     assert search["user_id"] == "canary"
 
 
-def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, store, monkeypatch):
+def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, store, home, monkeypatch):
     from plugins.memory.mem0 import capture_pipeline
     monkeypatch.setattr(capture_pipeline, "_CONCLUDE_FIRST_DRAIN_DELAY_S", 0.0)  # 15 s in production
 
@@ -120,6 +120,7 @@ def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, s
     reply = json.loads(agent._memory_manager.handle_tool_call(
         "mem0_conclude", {"conclusion": "Ace keeps the spare key at the office."}))
     assert reply.get("queued") is True, f"the fact was lost instead of queued: {reply}"
+    assert_queue_in_temp_home(agent._memory_manager.get_provider("mem0"), home)
     assert wait_until(lambda: [r["memory"] for r in store.rows] == ["Ace keeps the spare key at the office."]), \
         "the queued fact never reached the store"
     landed = store.sent("POST", "/memories")[-1]

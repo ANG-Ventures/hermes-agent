@@ -6,8 +6,11 @@ Everything it receives is kept, so a canary asserts on what reached the store.
 
 import http.server
 import json
+import ntpath
+import posixpath
 import threading
 import time
+from pathlib import Path
 
 
 class FakeMem0:
@@ -93,8 +96,20 @@ def write_home(home, monkeypatch, store_url, **mem0_json):
         "host": store_url, "admin_api_key": "canary-admin-key", "user_id": "canary", "agent_id": "canary-agent",
         "rerank": "off", "prefetch_relevance_floor": {"enabled": False}, **mem0_json}), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    # The capture queue lives at ~/.hermes/state/mem0-capture, whatever HERMES_HOME says.
+    # The capture queue lives at ~/.hermes/state/mem0-capture, whatever HERMES_HOME says. "~" is HOME on POSIX
+    # and USERPROFILE on Windows; redirect both, or a run there drains the operator's real queue.
     monkeypatch.setenv("HOME", str(home.parent))
+    monkeypatch.setenv("USERPROFILE", str(home.parent))
+    for flavour in (posixpath, ntpath):
+        assert flavour.expanduser("~") == str(home.parent), f"{flavour.__name__}: ~ is not the temp home"
     for key in ("MEM0_API_KEY", "MEM0_HOST", "MEM0_ADMIN_API_KEY", "MEM0_USER_ID", "MEM0_AGENT_ID", "MEM0_CAPTURE",
                 "OPENAI_API_KEY"):
         monkeypatch.delenv(key, raising=False)
+
+
+def assert_queue_in_temp_home(provider, home):
+    """The capture queue file the provider really opened is the one under the temp home."""
+    pipeline = getattr(provider, "_capture_pipeline", None)
+    assert pipeline is not None, "the provider opened no capture queue"
+    opened = Path(pipeline._queue.db_path)
+    assert opened == home / "state" / "mem0-capture" / "capture_queue.db", f"capture queue outside the temp home: {opened}"

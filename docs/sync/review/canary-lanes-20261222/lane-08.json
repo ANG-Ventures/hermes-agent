@@ -74,7 +74,11 @@
         "existing": false
       },
       {
-        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_all_four_names",
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[browser_lease_release]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_every_fork_name",
         "existing": false
       },
       {
@@ -105,6 +109,12 @@
         "consumer": "toolsets.py::_HERMES_CORE_TOOLS (session_model)",
         "red": true,
         "failure": "hermes-cli: the model is no longer offered session_model",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (browser_lease_release)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered browser_lease_release",
         "guarded_by": "new canary"
       }
     ],

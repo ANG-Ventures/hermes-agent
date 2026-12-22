@@ -19,7 +19,7 @@ import sqlite3
 
 import pytest
 
-from tests.fork_canaries._fake_mem0 import FakeMem0, wait_until, write_home
+from tests.fork_canaries._fake_mem0 import FakeMem0, assert_queue_in_temp_home, wait_until, write_home
 
 # Assembled so the literal never looks like a live credential to a secret scanner.
 SECRET = "sk-" + "canary0123456789" * 2
@@ -41,13 +41,15 @@ def start(tmp_path, monkeypatch, store):
     managers = []
 
     def _start(**mem0_json):
-        write_home(tmp_path / "user" / ".hermes", monkeypatch, store.url, **{"capture": "auto", **mem0_json})
+        home = tmp_path / "user" / ".hermes"
+        write_home(home, monkeypatch, store.url, **{"capture": "auto", **mem0_json})
         provider = load_memory_provider("mem0")
         assert provider is not None and provider.is_available()
         manager = MemoryManager()
         manager.add_provider(provider)
         assert manager.initialize_for_agent(session_id="canary-session", platform="cli")
         managers.append((manager, provider))
+        assert_queue_in_temp_home(provider, home)
         return manager
 
     yield _start
