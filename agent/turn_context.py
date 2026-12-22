@@ -146,8 +146,8 @@ def compose_user_api_content(
 
 
 # Roles whose ``api_content`` sidecar replaces ``content`` on replay. Tool rows
-# carry one when a mid-turn /steer or the run-budget notice was appended after
-# the row was flushed (t_a17e2305).
+# carry one when the per-turn output budget replaced the result after the row
+# was flushed (t_a17e2305).
 _API_CONTENT_SIDECAR_ROLES = ("user", "assistant", "tool")
 
 
@@ -1713,7 +1713,7 @@ def build_api_messages(
     """Build the wire copy of ``messages`` for one API call plus the effective system
     message. Returns ``(api_messages, effective_system)``.
 
-    Prompt-cache invariant: historical user/assistant rows replay their ``api_content``
+    Prompt-cache invariant: historical rows replay their ``api_content``
     sidecar (the exact bytes sent live) so the prefix stays byte-stable; the current
     user turn reuses the prologue's stamp (or composes live when a caller bypassed the
     prologue). Ephemeral context (prefetch, ``pre_llm_call`` hooks,
@@ -1791,11 +1791,12 @@ def build_api_messages(
                     api_msg["content"] = _composed
         elif (
             isinstance(_api_content, str) and _api_content
-            and msg.get("role") in ("user", "assistant")
+            and msg.get("role") in _API_CONTENT_SIDECAR_ROLES
         ):
             # Historical row: replay the exact bytes sent live so the prompt-cache
             # prefix stays byte-stable. User rows carry the injection sidecar; user
-            # and assistant rows may carry a sanitize-divergence sidecar.
+            # and assistant rows may carry a sanitize-divergence sidecar; a tool row
+            # carries the spill reference that replaced its flushed output.
             api_msg["content"] = _api_content
         _relabel_replay_row(msg, api_msg, _tool_call_names)
 

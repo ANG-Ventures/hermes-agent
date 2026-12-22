@@ -21,8 +21,12 @@ turn N with the first request of turn N+1 using the blackbox comparator.
 
 import copy
 
+from agent.agent_runtime_helpers import _prepend_corruption_marker
+from agent.context_compressor import _estimate_msg_budget_tokens
+from agent.model_metadata import estimate_messages_tokens_rough
 from agent.prompt_builder import STEER_MARKER_OPEN
 from agent.tool_dispatch_helpers import make_tool_result_message
+from agent.tool_executor import _finalize_tool_batch
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
 from tests.agent.test_tool_call_incremental_persistence import (
     SessionDB,
@@ -30,9 +34,13 @@ from tests.agent.test_tool_call_incremental_persistence import (
     _make_agent,
     _mock_response,
     _mock_tool_call,
+    _no_swallowed_tool_repersist_failure,  # noqa: F401 - autouse here too
 )
+from tools.budget_config import BudgetConfig
+from tools.tool_result_storage import PERSISTED_OUTPUT_TAG
 from unittest.mock import patch
 
+BIG_OUTPUT = "BIG-OUTPUT-LINE\n" * 400
 STEER = "STEER-2B: in your final reply also include the word BANANA-2B."
 
 
@@ -47,7 +55,7 @@ def _reload(db_path, session_id):
         db.close()
 
 
-def _run_turn(agent, user_text, history, responses, *, steer=None):
+def _run_turn(agent, user_text, history, responses, *, steer=None, output='{"output": "ok"}', turn_budget=None):
     sent: list[dict] = []
     queue = list(responses)
 
@@ -61,10 +69,14 @@ def _run_turn(agent, user_text, history, responses, *, steer=None):
         if steer:
             assert agent.steer(steer)
         for tc in assistant_message.tool_calls:
-            messages.append(make_tool_result_message("web_search", '{"output": "ok"}', tc.id))
+            messages.append(make_tool_result_message("web_search", output, tc.id))
             # The real sequential executor flushes each result as it lands,
-            # BEFORE the end-of-batch steer delivery mutates it.
+            # BEFORE the end-of-batch output budget and steer delivery.
             agent._flush_messages_to_session_db(messages)
+        if turn_budget is not None:
+            _finalize_tool_batch(agent, messages, effective_task_id, len(assistant_message.tool_calls),
+                                 BudgetConfig(turn_budget=turn_budget))
+            return
         agent._apply_pending_steer_to_tool_results(messages, len(assistant_message.tool_calls))
 
     with (
@@ -82,7 +94,7 @@ def _turn_boundary_violations(prev_request, next_request):
     return [v for v in compare(prev_fp, next_fp, turn_boundary=True) if v["segment"] == "messages"]
 
 
-def _two_turns(tmp_path, *, steer):
+def _two_turns(tmp_path, *, steer=None, **tool_kwargs):
     agent = _make_agent()
     db_path = tmp_path / "state.db"
     session_id = "steer-cross-turn"
@@ -97,6 +109,7 @@ def _two_turns(tmp_path, *, steer):
             _mock_response(content="DONE"),
         ],
         steer=steer,
+        **tool_kwargs,
     )
     assert result_n["final_response"] == "DONE"
 
@@ -129,3 +142,55 @@ def test_steered_turn_reload_keeps_steer_and_prefix(tmp_path):
     assert any(m.get("role") == "user" and STEER in str(m.get("content")) for m in history)
     # ... and turn N+1 starts on the same cached prefix.
     assert _turn_boundary_violations(sent_n[-1], sent_n1[0]) == []
+
+
+def test_budget_replaced_tool_result_reload_replays_what_was_sent(tmp_path):
+    """The per-turn output budget swaps an already-flushed result for a spill reference. The reload must
+    replay the reference the model saw, not the full output (t_b659ba64)."""
+    sent_n, sent_n1, history = _two_turns(tmp_path, output=BIG_OUTPUT, turn_budget=1000)
+
+    tool_sent = [m for m in sent_n[-1]["messages"] if m.get("role") == "tool"][-1]["content"]
+    assert PERSISTED_OUTPUT_TAG in tool_sent and BIG_OUTPUT not in tool_sent
+    tool_row = [m for m in history if m.get("role") == "tool"][-1]
+    assert BIG_OUTPUT in tool_row["content"]  # the output as first written stays
+    assert tool_row["api_content"] == tool_sent
+    # The compaction estimators charge the reference that ships, not the stored output.
+    as_sent = {k: v for k, v in {**tool_row, "content": tool_sent}.items() if k != "api_content"}
+    assert estimate_messages_tokens_rough([tool_row]) == estimate_messages_tokens_rough([as_sent])
+    assert _estimate_msg_budget_tokens(tool_row) == _estimate_msg_budget_tokens(as_sent)
+    assert _turn_boundary_violations(sent_n[-1], sent_n1[0]) == []
+
+
+def test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only(tmp_path):
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "repersist")
+    try:
+        rows = [
+            {"role": "user", "content": "same"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": c, "type": "function", "function": {"name": "web_search", "arguments": "{}"}}
+                for c in ("c1", "c2")]},
+            make_tool_result_message("web_search", "same", "c1"),
+            make_tool_result_message("web_search", "same", "c2"),
+        ]
+        agent._flush_messages_to_session_db(rows)
+        for replacement in ("first", "second"):
+            rows[3]["content"] = replacement
+            agent._flush_messages_to_session_db(rows)
+            stored = db.get_messages("repersist")
+            assert [r["api_content"] for r in stored] == [None, None, None, replacement]
+            assert [r["content"] for r in stored][2:] == ["same", "same"]
+
+        user_id, _, _, tool_id = [r["id"] for r in stored]
+        assert db.set_tool_row_api_content("repersist", user_id, "x") == 0  # not a tool row
+        assert db.set_tool_row_api_content("other", tool_id, "x") == 0  # foreign session
+        assert db.deactivate_message("repersist", tool_id) == 1
+        assert db.set_tool_row_api_content("repersist", tool_id, "x") == 0  # archived
+    finally:
+        db.close()
+
+
+def test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar():
+    row = {"role": "tool", "tool_call_id": "c1", "content": "full", "api_content": "reference"}
+    _prepend_corruption_marker(row, "[marker]")
+    assert row["content"].startswith("[marker]") and "api_content" not in row

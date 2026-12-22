@@ -313,8 +313,8 @@ def _db_flush_repersist_in_place(agent, msg: Dict, flushed_row_ids: Dict[int, in
 
     * ``finish_reason="interrupt_close"`` (``close_interrupted_tool_sequence`` on a plain-text assistant
       tail): one targeted ``update_message_finish_reason`` so the resume discriminator survives reload.
-    * A flushed ``tool`` row whose content was replaced (the /steer marker or run-budget notice appended
-      after the per-result flush): stamp the sent bytes as the row's ``api_content`` sidecar so replay
+    * A flushed ``tool`` row whose content was replaced (the per-turn output budget swaps an oversized
+      result for a spill reference after the per-result flush): stamp the sent bytes as the row's ``api_content`` sidecar so replay
       sends what was sent and keeps the steer (t_a17e2305).
 
     Returns the content to APPEND as a new row when a pending user-row rewrite cannot land on its row
@@ -327,7 +327,9 @@ def _db_flush_repersist_in_place(agent, msg: Dict, flushed_row_ids: Dict[int, in
         sent = _persisted_content_projection(msg, msg.get("content"))
         try:
             if isinstance(sent, str) and sent:
-                agent._session_db.set_message_api_content(agent.session_id, row_id, sent)
+                if agent._session_db.set_tool_row_api_content(agent.session_id, row_id, sent) == 0:
+                    # Archived or foreign row: a retry on every later flush would match nothing either.
+                    logger.warning("tool api_content re-persist matched no active row (row=%s)", row_id)
             content_refs[row_id] = msg.get("content")
         except Exception as e:
             logger.warning("tool api_content re-persist failed (row=%s): %s", row_id, e)
