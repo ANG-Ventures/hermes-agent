@@ -355,8 +355,7 @@ def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
     no outbound Linear state at all (a fresh enrollment may pick). An enrollment, or a remote id map unenrol kept,
     with no stored row is an older one: 'plain'. Archived rows that disagree with each other: 'conflict' (matches no
     configuration, so every bind refuses)."""
-    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND "
-                                        "name LIKE 'kanban_linear_out%'")}
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     if "kanban_linear_out_format" in names:
         row = conn.execute("SELECT comment_index FROM kanban_linear_out_format").fetchone()
         if row:
