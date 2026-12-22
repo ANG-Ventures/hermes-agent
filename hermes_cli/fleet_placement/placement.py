@@ -3753,8 +3753,8 @@ def record_usage(row: Mapping, actual: Mapping, *, now: float, path=None, root: 
             raise ValueError(f"actual must be finite numbers >= 0, not {dict(actual)!r}")
         vals = {k: float(v) for k, v in vals.items()}
         # the run's cpu-seconds / wall seconds (work_estimate's cpu_s / wall_s axes; a Prism review sends both,
-        # t_e3260e9f): finite numbers >= 0 only, absent or malformed = not measured
-        runs = {k: float(actual[k]) for k in ("cpu_s", "wall_s")
+        # t_e3260e9f) and a kanban run's raw memory peak: finite numbers >= 0 only, absent or malformed = not measured
+        runs = {k: float(actual[k]) for k in ("cpu_s", "wall_s", "ram_peak_gb")
                 if _num(actual.get(k)) and float(actual[k]) >= 0}
         # a door row's consumer is the pair identity <workload>@<host>: its class is the workload's (t_d0c8e8f0)
         klass = str(row.get("job_class") or job_class_for(str(row["consumer"]).split("@", 1)[0]))
