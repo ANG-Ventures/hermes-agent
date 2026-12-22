@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +99,23 @@ class PoolHost:
                 f.write(json.dumps({**base, "MESSAGE_ID": kh._MSG_STARTED if user else kh._MSG_DEACTIVATED}) + "\n")
         self.note(unit, **kw)
 
+    def sampled(self, unit, *lines, boot=BOOT):
+        """What the scope's memory sampler left beside its register entry."""
+        (self.register / f"{boot}_{unit}.mem").write_text("".join(f"{x}\n" for x in lines))
+
+    def usage(self, unit, peak, procs=(), **stat):
+        """The scope's memory now; memory.stat holds more keys than these on a real host."""
+        d = self.tmp / "cg" / self.path(unit)[1:]
+        d.mkdir(parents=True, exist_ok=True)
+        keys = dict.fromkeys(("anon", "file", "kernel", "shmem", "inactive_anon", "active_anon", "inactive_file",
+                              "active_file", "slab_reclaimable", "slab_unreclaimable", "slab"), 0)
+        (d / "cgroup.procs").write_text("".join(f"{p}\n" for p in procs))
+        (d / "memory.stat").write_text("".join(f"{k} {v}\n" for k, v in {**keys, **stat}.items()))
+        (d / "memory.peak").write_text(f"{peak}\n")
+
+    def registered(self, register=None):
+        return sorted(p for p in (register or self.register).iterdir() if p.suffix == ".scope")
+
     def sh(self, script):
         for real, fake in (("/sys/fs/cgroup", "cg"), ("/proc/self/cgroup", "self"),
                            ("/proc/sys/kernel/random/boot_id", "boot")):
@@ -136,6 +155,106 @@ def test_the_incident_run_is_recorded_at_its_real_peak(host):
     assert got["ram_gb"] == round(44882407424 / GIB, 3) == 41.8    # pre-fix: 0.007
     assert got["cpu_s"] == pytest.approx(2626.565)
     assert got["wall_s"] == pytest.approx(6260, abs=5) and got["cpus"] == pytest.approx(0.42, abs=0.01)
+
+
+def test_reclaimable_cache_is_not_recorded_as_memory_the_run_needed(host):
+    """t_51264630: a worker session on ci-box peaked at 17.47 GiB, 14.96 of it page cache."""
+    host.ended("session-1.scope", int(17.47 * GIB), 9_000_000_000)
+    host.sampled("session-1.scope", "s", 5_000_000, 2 * GIB, f"e {int(17.47 * GIB)}")
+    got = measure(host)
+    assert (got["ram_gb"], got["ram_peak_gb"]) == (2.0, 17.47)
+    host.live("session-2.scope", 9 * GIB, 1_000_000)
+    host.sampled("session-2.scope", "s", 1 * GIB, "e 1", "s", 3 * GIB, f"e {9 * GIB}")
+    host.live("session-3.scope", 8 * GIB, 1_000_000)
+    host.sampled("session-3.scope", "s", 1 * GIB, f"e {8 * GIB}")
+    got = measure(host)
+    assert (got["ram_gb"], got["ram_peak_gb"]) == (4.0, 17.47)     # live siblings add, in both
+
+
+def test_the_incident_run_keeps_its_peak_when_it_was_process_memory(host):
+    host.ended("session-110165.scope", 44882407424, 219_053_000_000)
+    host.sampled("session-110165.scope", "s", 5_000_000, 44881000000, "e 44882407424")
+    assert measure(host)["ram_gb"] == pytest.approx(41.8, abs=0.01)
+
+
+@pytest.mark.parametrize("lines", [("s", GIB), ("s",), (), ("s", GIB, "s", 2 * GIB, "e 5")])
+def test_a_scope_whose_sampler_was_killed_is_charged_its_whole_peak(host, lines):
+    host.ended("session-1.scope", 17 * GIB, 9_000_000_000)
+    host.sampled("session-1.scope", *lines)
+    assert measure(host)["ram_gb"] == 17.0
+
+
+def test_a_sampler_still_running_at_release_counts_and_a_dead_one_does_not(host):
+    host.live("session-1.scope", 17 * GIB, 1_000_000)
+    host.sampled("session-1.scope", "s", 2 * GIB)
+    assert measure(host)["ram_gb"] == 17.0
+    mem = host.register / f"{BOOT}_session-1.scope.mem"
+    with subprocess.Popen(["flock", "-nF", str(mem), "cat"], stdin=subprocess.PIPE) as sampler:
+        while subprocess.run(["flock", "-n", str(mem), "true"]).returncode == 0:
+            time.sleep(0.01)
+        assert measure(host)["ram_gb"] == 2.0
+        sampler.stdin.close()
+
+
+def sampler_file(host, unit, until):
+    """The sampler's file once ``until(lines)`` holds; it looks once a second."""
+    f = host.register / f"{BOOT}_{unit}.mem"
+    end = time.monotonic() + 20
+    while time.monotonic() < end:
+        lines = f.read_text().split("\n")[:-1] if f.exists() else []
+        if until(lines):
+            return lines
+        time.sleep(0.02)
+    raise AssertionError(f"sampler file: {lines}")
+
+
+def test_a_command_starts_one_sampler_that_keeps_the_non_reclaimable_peak(host):
+    unit, reg = "session-11.scope", ssh_env._register_scope("run7")
+    cache = dict(active_file=2 * GIB, inactive_file=3 * GIB, slab_reclaimable=GIB)
+    host.enter(unit)
+    host.usage(unit, 7 * GIB, [os.getpid()], anon=GIB // 2, shmem=GIB // 4, kernel=GIB + GIB // 4, file=5 * GIB, **cache)
+    host.sh(reg)
+    sampler_file(host, unit, lambda x: x == ["s", str(GIB)])          # anon + shmem + kernel - slab_reclaimable
+    host.sh(reg)                                                      # a second command finds one running
+    host.usage(unit, 9 * GIB, [os.getpid()], anon=3 * GIB)
+    sampler_file(host, unit, lambda x: x[-1] == str(3 * GIB))
+    host.usage(unit, 9 * GIB, [os.getpid()], anon=GIB)                # freed: the maximum stays
+    time.sleep(1.2)
+    host.usage(unit, 9 * GIB, [], anon=0)                             # the last process ended
+    lines = sampler_file(host, unit, lambda x: x[-1].startswith("e"))
+    assert lines == ["s", str(GIB), str(3 * GIB), f"e {9 * GIB}"]
+
+
+def test_a_spike_between_two_looks_is_read_from_the_growth_of_the_peak(host):
+    unit, reg = "session-11.scope", ssh_env._register_scope("run7")
+    host.enter(unit)
+    master = host.tmp / "bin" / "sshd-session"                        # the ssh master holds a login session open
+    master.symlink_to(shutil.which("sleep"))
+    with subprocess.Popen([str(master), "60"]) as sshd:
+        host.usage(unit, 6 * GIB, [sshd.pid], anon=GIB, inactive_file=5 * GIB)
+        host.sh(reg)
+        sampler_file(host, unit, lambda x: x[-1:] == [f"e {6 * GIB}"])
+        sshd.kill()
+    host.usage(unit, 9 * GIB, [], anon=0, inactive_file=5 * GIB)      # 4 GiB came and went under 5 GiB of cache
+    host.sh(reg)
+    lines = sampler_file(host, unit, lambda x: x[-1] == f"e {9 * GIB}")
+    assert lines[3:] == ["s", str(4 * GIB), f"e {9 * GIB}"]
+    host.sh(reg)                                                      # nothing grew: nothing new is charged
+    assert sampler_file(host, unit, lambda x: x.count(f"e {9 * GIB}") == 2)[6:] == ["s", f"e {9 * GIB}"]
+
+
+def test_the_samplers_argv_never_holds_the_commands_text(host):
+    """A later ``pgrep -f <job>`` must not find a sampler that an earlier command started."""
+    unit = "session-11.scope"
+    host.enter(unit)
+    host.usage(unit, GIB, [os.getpid()], anon=GIB)
+    host.sh(ssh_env._register_scope("run7") + ": my-long-job-t51264630")
+    sampler_file(host, unit, lambda x: len(x) == 2)
+    found = [subprocess.run(["pgrep", "-f", x], capture_output=True, text=True).stdout.split()
+             for x in (f"hermes-mem .*{host.register}", "my-long-job-t51264630")]
+    assert found[0] and not found[1]
+    host.usage(unit, GIB, [])
+    sampler_file(host, unit, lambda x: x[-1].startswith("e"))
 
 
 def test_live_sibling_scopes_add_and_an_ended_one_does_not(host):
@@ -225,7 +344,7 @@ def test_every_command_registers_the_scope_it_runs_in_once(host):
         host.enter(unit)
         res = host.sh("set -u\n" + reg + 'echo "[${_vr_c-}${_vr_b-}${_vr_d-}${_vr_f-}]"')
         assert (res.stdout, res.stderr, res.returncode) == ("[]\n", "", 0)
-    assert sorted(p.name for p in host.register.iterdir()) == [f"{BOOT}_session-11.scope", f"{BOOT}_session-12.scope"]
+    assert [p.name for p in host.registered()] == [f"{BOOT}_session-11.scope", f"{BOOT}_session-12.scope"]
 
 
 def test_the_register_names_the_scope_the_command_runs_in(host):
@@ -242,7 +361,7 @@ def test_two_boards_runs_of_one_number_do_not_share_a_register(host):
     for task, unit in (("t_aaaaaaaa", "session-8.scope"), ("t_bbbbbbbb", "session-9.scope")):
         host.enter(unit)
         host.sh(ssh_env._register_scope(ssh_env.run_control_scope(7, task)))
-        os.utime(next(host.register.with_name(f"run7-{task}").iterdir()), (1, 1))
+        os.utime(host.registered(host.register.with_name(f"run7-{task}"))[0], (1, 1))
     host.master = True
     ssh_env.control_socket_path("ace", "ace-media", 22, "run7-t_bbbbbbbb").touch()
     got = kh.measure_run_footprint({**FP, "task_id": "t_bbbbbbbb"}, runner=host.ssh)
@@ -260,7 +379,7 @@ def test_a_card_id_is_never_shell_code_or_a_path_on_the_host(host, task):
     host.live("session-8.scope", 4 * GIB, 1_000_000, register=False)
     host.enter("session-8.scope")
     host.sh(ssh_env._register_scope(scope))
-    registered = next((host.register.parent / scope).iterdir())
+    registered, = host.registered(host.register.parent / scope)
     assert registered.parent.parent == host.register.parent and "." not in scope
     os.utime(registered, (1, 1))
     assert kh.measure_run_footprint({**FP, "task_id": task}, runner=host.ssh)["ram_gb"] == 4.0

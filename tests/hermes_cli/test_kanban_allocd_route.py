@@ -875,15 +875,15 @@ FP = {"host": "ace-media", "target": "kanbanw@ace-media", "port": 22, "run_id": 
 
 
 def test_measure_reads_the_runs_own_master(sock):
-    run, calls = _fake_ssh("live session-1.scope 1610612736 600000000 512\nrun 1200 259\n")
+    run, calls = _fake_ssh("live session-1.scope 1610612736 600000000 512 0\nrun 1200 259\n")
     got = kh.measure_run_footprint(FP, runner=run)
-    assert got == {"host": "ace-media", "cpus": 0.5, "ram_gb": 1.5, "cpu_s": 600.0, "wall_s": 1200.0, "gpu_mib": 512.0}
+    assert got == {"host": "ace-media", "cpus": 0.5, "ram_gb": 1.5, "ram_peak_gb": 1.5, "cpu_s": 600.0, "wall_s": 1200.0, "gpu_mib": 512.0}
     assert all(c[:3] == ["ssh", "-S", str(sock)] and "ControlMaster=no" in c for c in calls)
     assert calls[0][-3:] == ["-O", "check", "kanbanw@ace-media"]
 
 
 def test_measure_without_nvidia_smi_leaves_gpu_unmeasured(sock):
-    run, _ = _fake_ssh("live session-1.scope 1073741824 1000000 -\nrun 10 259\n")
+    run, _ = _fake_ssh("live session-1.scope 1073741824 1000000 - 0\nrun 10 259\n")
     assert "gpu_mib" not in kh.measure_run_footprint(FP, runner=run)
 
 
@@ -911,8 +911,8 @@ def _per_socket_ssh(alive):
         calls.append(argv)
         if "-O" in argv:
             return SimpleNamespace(returncode=0 if argv[2] in alive else 255, stdout="", stderr="")
-        return SimpleNamespace(returncode=0, stderr="", stdout="live session-1.scope 1073741824 1000000 -\n"
-                               "live session-2.scope 2147483648 199000000 256\nrun 400 259\n")
+        return SimpleNamespace(returncode=0, stderr="", stdout="live session-1.scope 1073741824 1000000 - 0\n"
+                               "live session-2.scope 2147483648 199000000 256 0\nrun 400 259\n")
     return run, calls
 
 
@@ -920,7 +920,7 @@ def test_measure_sums_the_execution_scope_with_the_plain_one(sock):
     _sibling(sock)
     run, calls = _per_socket_ssh({str(sock)})
     got = kh.measure_run_footprint(FP, runner=run)
-    assert got == {"host": "ace-media", "cpus": 0.5, "ram_gb": 3.0, "cpu_s": 200.0, "wall_s": 400.0, "gpu_mib": 256.0}
+    assert got == {"host": "ace-media", "cpus": 0.5, "ram_gb": 3.0, "ram_peak_gb": 3.0, "cpu_s": 200.0, "wall_s": 400.0, "gpu_mib": 256.0}
     assert [c[2] for c in calls] == [str(sock)] * 2      # one check, one read: the sibling is not asked again
 
 
@@ -956,7 +956,7 @@ def test_gpu_fragment_never_reports_a_failed_query_as_zero(tmp_path, smi, want):
 def test_measure_with_no_socket_never_runs_ssh(tmp_path, monkeypatch):
     import tempfile
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    run, calls = _fake_ssh("live session-1.scope 1 1 0\nrun 1 259\n")
+    run, calls = _fake_ssh("live session-1.scope 1 1 0 0\nrun 1 259\n")
     with pytest.raises(RuntimeError, match="no live ssh master"):
         kh.measure_run_footprint(FP, runner=run)
     assert calls == []
