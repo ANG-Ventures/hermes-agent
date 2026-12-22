@@ -368,3 +368,10 @@ def test_another_processes_sandbox_marker_does_not_break_a_local_terminals_brows
     ran = bts.run_fenced({"features": {"local": True}}, lambda: {"success": True})
     assert ran == {"success": True}
     assert sandbox_host._marker().exists(), "the marker belongs to the other process's screen"
+
+    # ... nor does it hide a screen this gateway runs itself
+    monkeypatch.setattr(placement, "_terminal_backend", lambda: "local")
+    monkeypatch.setattr(runtime, "_launcher_pid", lambda: 4242)
+    runtime.state_dir().mkdir(parents=True)
+    (runtime.state_dir() / "env").write_text("DISPLAY=:20\n")
+    assert runtime.published_env() == {"DISPLAY": ":20"}

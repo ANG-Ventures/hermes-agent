@@ -470,9 +470,10 @@ def published_env() -> Dict[str, str]:
 
     Pure file reads on the common path: this is called from every browser / cua-driver env builder, so it
     must not load config (that initializes HERMES_HOME). A sandbox-hosted screen leaves a host-side marker at
-    start; only its presence routes to the sandbox probe."""
+    start; it routes to the sandbox probe unless this process's terminal is local (then another process wrote it, and
+    this host's own screen is the one to read)."""
     from tools.bot_desktop import sandbox_host
-    if sandbox_host._read_marker():
+    if sandbox_host._read_marker() and placement._terminal_backend() != "local":
         return _sandbox_published_env()
     if _launcher_pid() is None:
         return {}
