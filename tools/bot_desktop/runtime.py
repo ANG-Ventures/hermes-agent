@@ -774,8 +774,13 @@ def _spawn_and_wait(sd: Path, wait_seconds: float) -> DesktopStatus:
 
 def _sandbox_env(*, create: bool):
     """The terminal environment hosting this profile's screen, or None. ``create=False`` for status probes
-    (a status call must never build a container)."""
-    return placement.terminal_environment(create=create)
+    (a status call must never build a container).
+
+    A local terminal hosts no sandbox screen. The marker lives in the profile's home, so a kanban worker on an ssh
+    pool host leaves one that the same profile's local gateway also reads; probing LocalEnvironment for it raised
+    "cannot exec argv" and failed every browser_navigate there (t_3c7b0ae4)."""
+    env = placement.terminal_environment(create=create)
+    return None if getattr(env, "is_local", False) else env
 
 
 def _start_in_sandbox(wait_seconds: float) -> DesktopStatus:
