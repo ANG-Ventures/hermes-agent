@@ -21,6 +21,11 @@ from hermes_cli.model_registry import slot_canonicalise, slot_store_note
 
 SONNET = "claude-sonnet-5-5"
 NOTE = f"stored as slot sonnet, currently id {SONNET}"
+# Cron and kanban writers also name the way to keep the literal (t_54244e72), in the terms of the
+# surface that shows the line: cronjob_manage has no force_model field, kanban_create has one.
+STORE_NOTE = f"{NOTE} (--force-model <reason> keeps the literal id)"
+CRON_NOTE = f"{NOTE} (`hermes cron edit <job> --model <id> --force-model <reason>` keeps the literal id)"
+KANBAN_TOOL_NOTE = f"{NOTE} (kanban_create field force_model=<reason> keeps the literal id)"
 
 
 def _write(root: Path, name: str, body) -> None:
@@ -88,7 +93,7 @@ def test_missing_view_keeps_literal(slots):
 
 
 def test_store_note(slots):
-    assert slot_store_note(SONNET, "sonnet") == NOTE
+    assert slot_store_note(SONNET, "sonnet") == STORE_NOTE
     assert slot_store_note("sonnet", "sonnet") is None
     assert slot_store_note(SONNET, SONNET) is None
 
@@ -210,8 +215,65 @@ def test_a_lane_rung_on_a_lane_that_lacks_the_slot_id_is_dropped(cron_store, slo
 def test_cron_tool_confirmation_line(cron_store):
     from tools import cronjob_tools as ct
     job = {"model": "sonnet"}
-    assert ct._model_canonicalised(SONNET, job) == NOTE
+    assert ct._model_canonicalised(SONNET, job) == CRON_NOTE
     assert ct._model_canonicalised("sonnet", job) is None
+
+
+def _cron_cli(*argv):
+    import argparse
+
+    from hermes_cli.cron import cron_command
+    from hermes_cli.subcommands.cron import build_cron_parser
+    parser = argparse.ArgumentParser()
+    build_cron_parser(parser.add_subparsers(dest="command"), cmd_cron=cron_command)
+    return cron_command(parser.parse_args(["cron", *argv]))
+
+
+def test_cron_cli_create_and_edit_name_the_way_to_keep_the_literal(cron_store, capsys):
+    """``cron create``/``cron edit --model <exact id>`` still store the slot, and the line says how
+    to keep the id; ``--force-model`` stores the literal and prints no line (t_54244e72)."""
+    jobs = cron_store
+    pin = ("--model", SONNET, "--provider", "claude-alr")
+    force = ("--force-model", "pin this exact id")
+
+    def model_after(*argv):
+        assert not _cron_cli(*argv)
+        [job] = jobs.load_jobs()
+        return job["id"], job["model"], capsys.readouterr().out
+
+    job_id, model, out = model_after("create", "every 1h", "p", *pin)
+    assert model == "sonnet" and f"  Model {CRON_NOTE}\n" in out
+    _, model, out = model_after("edit", job_id, *pin, *force)
+    assert model == SONNET and "stored as slot" not in out
+    _, model, out = model_after("edit", job_id, *pin)
+    assert model == "sonnet" and f"  Model {CRON_NOTE}\n" in out
+    jobs.remove_job(job_id)
+    capsys.readouterr()
+    _, model, out = model_after("create", "every 1h", "p", *pin, *force)
+    assert model == SONNET and "stored as slot" not in out
+
+
+def _dispatch(tool, **args):
+    """Call a tool the way the model does: through the registry, on its registered handler."""
+    import tools.cronjob_tools  # noqa: F401  registers cronjob_manage
+    import tools.kanban_tools  # noqa: F401  registers kanban_create
+    from tools.registry import registry
+    return json.loads(registry.dispatch(tool, args))
+
+
+def test_cron_tool_names_the_cli_command_that_keeps_the_literal(cron_store):
+    """``cronjob_manage`` drops ``force_model``, so its create and update replies name the CLI
+    command, and that command does keep the literal (Prism e79ba1b06351)."""
+    jobs = cron_store
+    pin = {"model": SONNET, "provider": "claude-alr"}
+    made = _dispatch("cronjob_manage", action="create", schedule="every 1h", prompt="p", **pin)
+    edited = _dispatch("cronjob_manage", action="update", job_id=made["job_id"], force_model="exact", **pin)
+    assert _stored(jobs, made["job_id"])["model"] == "sonnet"
+    for reply in (made, edited):
+        assert reply["success"] and reply["model_canonicalised"] == CRON_NOTE, reply
+        assert f"Model {CRON_NOTE}." in reply["message"], reply
+    assert not _cron_cli("edit", made["job_id"], "--model", SONNET, "--force-model", "exact")
+    assert _stored(jobs, made["job_id"])["model"] == SONNET
 
 
 # ── kanban card pins ─────────────────────────────────────────────────────────
@@ -261,9 +323,12 @@ def test_kanban_tool_create_says_so_and_retired_keeps_successor(slots, monkeypat
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
-    d = json.loads(kt._handle_create({"board": "default", "title": "pin", "assignee": "peer",
-                                      "model_override": SONNET}))
-    assert d["ok"] is True and d["model_canonicalised"] == NOTE, d
+    d = _dispatch("kanban_create", board="default", title="pin", assignee="peer", model=SONNET)
+    assert d["ok"] is True and d["model_canonicalised"] == KANBAN_TOOL_NOTE, d
+    # The field the note names keeps the literal, and then there is no note.
+    f = _dispatch("kanban_create", board="default", title="exact", assignee="peer", model=SONNET,
+                  force_model="exact id on purpose")
+    assert f["ok"] is True and "model_canonicalised" not in f, f
     # A retired id keeps today's rewrite: its successor is stored literally, with the rewrite note.
     _write(slots, "model-retired-ids.txt", "claude-sonnet-5 cutover=2026-11-01T00:00-08:00\n")
     _write(slots, "model-successors.json", {"successors": {"claude-sonnet-5": SONNET}})
@@ -273,6 +338,7 @@ def test_kanban_tool_create_says_so_and_retired_keeps_successor(slots, monkeypat
     conn = kb.connect()
     try:
         assert kb.get_task(conn, d["task_id"]).model_override == "sonnet"
+        assert kb.get_task(conn, f["task_id"]).model_override == SONNET
         assert kb.get_task(conn, r["task_id"]).model_override == SONNET
     finally:
         conn.close()
@@ -318,7 +384,7 @@ def test_batch_set_model_keeps_stdout_one_record_per_card(board, capsys):
     out, err = capsys.readouterr()
     lines = [line for line in out.splitlines() if line.strip()]
     assert len(lines) == 2 and all(line.startswith("t_") for line in lines), out
-    assert NOTE in err
+    assert err.count(f"Model {STORE_NOTE}\n") == 1, err
     assert kc.kanban_command(parser.parse_args(["kanban", "set-model", a, SONNET])) == 0
     out, _ = capsys.readouterr()
-    assert NOTE in out
+    assert f"Model {STORE_NOTE}\n" in out

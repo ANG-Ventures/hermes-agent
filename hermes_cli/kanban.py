@@ -1326,7 +1326,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
         from hermes_cli.model_registry import slot_store_note
         if (_canon := slot_store_note(getattr(args, "model_override", None), task.model_override)):
-            print(f"Model {_canon} (--force-model <reason> keeps the literal id)")
+            print(f"Model {_canon}")
         if auto_added:
             print(
                 f"Added skill {kb.MILESTONE_QA_SKILL} ([milestone] QA cards run "
@@ -2546,8 +2546,7 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
         # A batch keeps stdout one record per card, so the line goes to stderr there.
         from hermes_cli.model_registry import slot_canonicalise, slot_store_note
         if (_canon := slot_store_note(model, slot_canonicalise(model, provider)[0])):
-            print(f"Model {_canon} (--force-model <reason> keeps the literal id)",
-                  file=sys.stdout if single else sys.stderr)
+            print(f"Model {_canon}", file=sys.stdout if single else sys.stderr)
     for task_id, redispatched in applied:
         # `--reclaim` asked for a redispatch. If it did not happen, saying
         # `applies=next-dispatch` alone is technically true but reads as
@@ -4119,7 +4118,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 from hermes_cli.model_registry import slot_store_note
                 _stored = kb.SqliteRecordStore(conn).get_task(args.task_id)
                 if (_canon := slot_store_note(new_model, _stored.model_override if _stored else None)):
-                    print(f"Model {_canon} (--force-model <reason> keeps the literal id)")
+                    print(f"Model {_canon}")
         if do_result or do_fields:
             ok = kb.SqliteRecordStore(conn).edit_task(
                 args.task_id, title=title, body=body,

@@ -1729,7 +1729,7 @@ def _slot_note(requested, stored) -> Optional[str]:
     """``stored as slot X, currently id Y`` when the board kept the slot for the id asked for."""
     from hermes_cli.model_registry import slot_store_note
 
-    return slot_store_note(requested, stored)
+    return slot_store_note(requested, stored, keep="kanban_create field force_model=<reason>")
 
 
 @_kanban_handler("kanban_create")

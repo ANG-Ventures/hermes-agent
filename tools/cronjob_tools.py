@@ -1215,10 +1215,12 @@ def _action_create(a: Dict[str, Any]) -> str:
 
 def _model_canonicalised(requested: Any, job: Dict[str, Any]) -> Optional[str]:
     """``stored as slot X, currently id Y`` when the store kept the slot for the id asked for
-    (t_efde9d1a), else None."""
+    (t_efde9d1a), else None. The tool has no ``force_model`` field, so the line names the CLI
+    command; the job exists by now, so ``cron edit`` fits create too."""
     from hermes_cli.model_registry import slot_store_note
 
-    return slot_store_note(requested if isinstance(requested, str) else None, job.get("model"))
+    return slot_store_note(requested if isinstance(requested, str) else None, job.get("model"),
+                           keep="`hermes cron edit <job> --model <id> --force-model <reason>`")
 
 
 def _action_list(a: Dict[str, Any]) -> str:
