@@ -46,6 +46,7 @@ for line in open(os.environ["JOURNAL"]):
 class PoolHost:
     def __init__(self, tmp: Path):
         self.tmp, self.calls, self.master = tmp, [], True
+        self.login_shell = "bash"
         self.scopes = tmp / "cg" / "user.slice" / f"user-{os.getuid()}.slice"
         self.register = tmp / "home" / ".hermes-run" / "scopes" / "run7"
         for d in (self.scopes, self.register, tmp / "bin"):
@@ -102,7 +103,7 @@ class PoolHost:
             script = script.replace(real, str(self.tmp / fake))
         env = {"HOME": str(self.tmp / "home"), "JOURNAL": str(self.tmp / "journal"),
                "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}"}
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, encoding="utf-8")
+        return subprocess.run([self.login_shell, "-c", script], env=env, cwd=self.tmp, capture_output=True, text=True, encoding="utf-8")
 
     def ssh(self, argv, **kw):
         self.calls.append(argv)
@@ -246,6 +247,31 @@ def test_two_boards_runs_of_one_number_do_not_share_a_register(host):
     ssh_env.control_socket_path("ace", "ace-media", 22, "run7-t_bbbbbbbb").touch()
     got = kh.measure_run_footprint({**FP, "task_id": "t_bbbbbbbb"}, runner=host.ssh)
     assert got["ram_gb"] == 1.0
+
+
+@pytest.mark.parametrize("task", ["t_a; touch pwned", "$(touch pwned)", "../../../old"])
+def test_a_card_id_is_never_shell_code_or_a_path_on_the_host(host, task):
+    """Prism b37a4d9374ae: a board import keeps the ids of its archive, so a card id can be any string."""
+    scope = ssh_env.run_control_scope(7, task)
+    ssh_env.control_socket_path("ace", "ace-media", 22, scope).touch()
+    with pytest.raises(RuntimeError, match="no scope register"):
+        kh.measure_run_footprint({**FP, "task_id": task}, runner=host.ssh)
+    assert not list(host.tmp.rglob("pwned"))
+    host.live("session-8.scope", 4 * GIB, 1_000_000, register=False)
+    host.enter("session-8.scope")
+    host.sh(ssh_env._register_scope(scope))
+    registered = next((host.register.parent / scope).iterdir())
+    assert registered.parent.parent == host.register.parent and "." not in scope
+    os.utime(registered, (1, 1))
+    assert kh.measure_run_footprint({**FP, "task_id": task}, runner=host.ssh)["ram_gb"] == 4.0
+
+
+def test_the_read_does_not_depend_on_the_accounts_login_shell(host):
+    """Prism 828fb0d00f11: sshd hands the command to the login shell, which may be dash."""
+    host.login_shell = "sh"
+    host.live("session-1.scope", 1 * GIB, 1_000_000)
+    host.ended("fleetwork-41-ab.scope", 2 * GIB, 1_000_000_000)
+    assert measure(host)["ram_gb"] == 2.0
 
 
 def test_a_register_that_cannot_be_written_never_stops_the_command(host):

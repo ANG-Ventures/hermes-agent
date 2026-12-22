@@ -109,7 +109,10 @@ SCOPE_REGISTER_DIR = f"{_RUN_DIR}/scopes"
 
 def run_control_scope(run_id: int, task_id: str | None = None) -> str:
     """The control scope of one kanban run. Run ids are per board, card ids are not: with the card in it, two
-    boards' runs of the same number share neither an ssh master nor a scope register."""
+    boards' runs of the same number share neither an ssh master nor a scope register. It names a directory in
+    shell run on the host, and a board import keeps whatever card ids its archive holds: any other id is hashed."""
+    if task_id and not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        task_id = hashlib.sha256(task_id.encode("utf-8", "surrogatepass")).hexdigest()[:16]
     return f"run{int(run_id)}" + (f"-{task_id}" if task_id else "")
 
 

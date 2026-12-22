@@ -994,13 +994,16 @@ def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     Ended scopes are not added up: a reconnect replaces a scope, and the old one can outlive its successor's start
     by seconds (run 123649: 41.8 and 38.1 GB, 2 s of overlap), so a sum would book memory the run never held at
     once. cpu_s is the sum over all of them, wall_s the time since the run's first command."""
+    import shlex
     import subprocess
     from tools.environments.ssh import run_control_scope
     run = runner or subprocess.run
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FOOTPRINT_TIMEOUT_S,
               stdin=subprocess.DEVNULL)
     scope = run_control_scope(fp["run_id"], fp.get("task_id"))
-    proc = run(_footprint_argv(run, fp, scope, f"r={scope}; {_FOOTPRINT_SH}", kw), **kw)
+    # bash by name: sshd hands the command to the account's login shell, which need not be bash
+    script = "bash -c " + shlex.quote(f"r={shlex.quote(scope)}; {_FOOTPRINT_SH}")
+    proc = run(_footprint_argv(run, fp, scope, script, kw), **kw)
     lines = (proc.stdout or "").splitlines()
     rows = [line.split() for line in lines if not line.startswith("{")]
     live = [r[1:] for r in rows if len(r) == 5 and r[0] == "live"]
