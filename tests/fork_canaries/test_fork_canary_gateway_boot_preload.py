@@ -1,0 +1,126 @@
+"""Fork canary: ``start_gateway`` runs the boot preload, before MCP discovery and the runner.
+
+The preload (#1476, 2026-09-29) keeps a gateway on one code version when its checkout is moved under
+it. The 2026-10-03 parity sync took upstream's ``gateway/run.py`` and dropped the call; the module and
+its tests stayed green because they call it directly. On 2026-12-21 the unprotected gateway refused
+every automatic kanban claim on one board for 5 h 50 min. These tests drive the real ``start_gateway``.
+
+RED: in ``gateway/run.py::start_gateway`` delete the ``run_boot_preload`` try block (what upstream's
+copy of the file looks like), or move it below ``_discover_gateway_mcp_tools``.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from functools import partial
+from unittest.mock import AsyncMock
+
+import pytest
+
+from gateway import boot_preload, code_skew
+from gateway import run as gateway_run
+
+BOOT, MOVED = "a" * 10, "b" * 10
+REAL_PRELOAD = boot_preload.preload_first_party_modules
+
+
+@pytest.fixture
+def boot(monkeypatch, tmp_path):
+    """Everything around the preload stubbed; returns the ordered list of boot steps that ran."""
+    events: list[str] = []
+
+    class _Runner:
+        should_exit_cleanly, exit_reason, exit_code, adapters = True, None, None, {}
+
+        def __init__(self, config):
+            self.config = config
+
+        async def start(self):
+            events.append("runner.start")
+            return True
+
+        async def stop(self):
+            return None
+
+    async def _mcp(_config):
+        events.append("mcp")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv(boot_preload.PRELOAD_ENV, raising=False)
+    monkeypatch.setattr("gateway.run._host_attach_or_none", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.status.get_running_pid", lambda: None)
+    monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
+    monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_run, "GatewayRunner", _Runner)
+    monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: events.append("preload"))
+    monkeypatch.setattr(code_skew, "_boot_fingerprint", None)
+    monkeypatch.setattr(code_skew, "_fingerprint", lambda: f"git:refs/heads/main:{BOOT}")
+    yield events
+    from gateway import host_rendezvous as hr
+
+    hr.release_host_lock(hr.ROLE_GATEWAY)
+    hr.clear_record(hr.ROLE_GATEWAY)
+
+
+def _errors(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR and "PHASE=boot_preload" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_start_gateway_preloads_before_mcp_discovery_and_the_runner(boot, caplog):
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["preload", "mcp", "runner.start"]
+    assert not _errors(caplog)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["0", "false", "off"])
+async def test_the_off_switch_skips_the_preload_and_nothing_else(boot, monkeypatch, value):
+    monkeypatch.setenv(boot_preload.PRELOAD_ENV, value)
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["mcp", "runner.start"]
+
+
+@pytest.mark.asyncio
+async def test_the_gateway_starts_when_the_whole_preload_raises(boot, monkeypatch, caplog):
+    def _boom():
+        raise RuntimeError("walk exploded")
+
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", _boom)
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["mcp", "runner.start"]
+    assert any("Boot preload failed" in m and "walk exploded" in m for m in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_a_module_that_will_not_import_is_counted_and_the_gateway_starts(boot, monkeypatch, tmp_path, caplog):
+    pkg = "bootpre_canary_pkg"
+    (tmp_path / pkg).mkdir()
+    (tmp_path / pkg / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / pkg / "boom.py").write_text("raise RuntimeError('no')\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(boot_preload, "PRELOAD_PACKAGES", (pkg,))
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", partial(REAL_PRELOAD, tmp_path))
+    try:
+        with caplog.at_level(logging.INFO, logger="gateway.boot_preload"):
+            assert await gateway_run.start_gateway() is True
+    finally:
+        for name in [m for m in sys.modules if m.startswith(pkg)]:
+            del sys.modules[name]
+    assert boot == ["mcp", "runner.start"]
+    assert any(m.startswith("PHASE=boot_preload modules=1 failed=1 ") for m in caplog.messages)
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_that_moves_during_boot_is_one_error_line_naming_both_commits(boot, monkeypatch, caplog):
+    def _preload():
+        boot.append("preload")
+        monkeypatch.setattr(code_skew, "_fingerprint", lambda: f"git:refs/heads/main:{MOVED}")
+
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", _preload)
+    assert await gateway_run.start_gateway() is True
+    assert boot == ["preload", "mcp", "runner.start"]
+    (line,) = _errors(caplog)
+    assert BOOT in line and MOVED in line

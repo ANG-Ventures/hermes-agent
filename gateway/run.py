@@ -11810,6 +11810,15 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     _best_effort(_start_vault_mask, "Whole-vault secret mask did not start: %s")
     _ensure_windows_gateway_venv_imports()
 
+    # Import every first-party module now, so a later fast-forward of the checkout cannot hand a lazy
+    # import newer code than what is loaded (gateway/boot_preload.py). Before MCP discovery, which can
+    # block for up to 120s while the checkout moves. Worker thread; a failure here never stops the boot.
+    try:
+        from gateway.boot_preload import run_boot_preload
+        await loop.run_in_executor(None, run_boot_preload)
+    except Exception as e:
+        logger.warning("Boot preload failed, gateway starts without it: %s", e, exc_info=True)
+
     # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
     try:
         # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
