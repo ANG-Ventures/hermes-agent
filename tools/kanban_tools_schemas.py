@@ -187,8 +187,10 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "refused unless the reason also has a line starting 'Need:' (the "
                 "one decision or action), one starting 'Why:' (what it unblocks) "
                 "and one starting 'How to reply:' (the exact reply, e.g. A or B). "
-                "End with a line saying what ends the wait, e.g. "
-                "'unblock_when: ruling:<card>-<topic>'."
+                "Every kind except dependency and deferred is refused without a "
+                "line saying what ends the wait: 'unblock_when: <kind>:<arg>', "
+                "e.g. ruling:<card>-<topic>, pr_merged:<owner>/<repo>#<n>, "
+                "card_done:<t_id> or after:+6h."
         )),
         "kind": {
             "type": "string",

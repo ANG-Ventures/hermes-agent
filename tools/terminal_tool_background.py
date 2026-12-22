@@ -12,17 +12,11 @@ from typing import Any, List, Optional
 
 logger = logging.getLogger("tools.terminal_tool")
 
-# A silent background process (no notify_on_complete / watch_patterns) is right
-# only for servers/watchers; for bounded tasks the agent almost always wanted a
-# notification and forgot the flag, so nudge it (cheap false positive).
+# Launch without notify_on_complete / watch_patterns: say how to learn the outcome. Must agree with the
+# terminal description, which tells the model NOT to use notify=true for bounded jobs (t_4ae238cc).
 _SILENT_BACKGROUND_HINT = (
-    'background=true without notify_on_complete=true means this process runs SILENTLY — you '
-    'will not be told when it exits. If this is a bounded task (test suite, build, CI poller, '
-    'deploy, anything with a defined end), you almost certainly wanted notify_on_complete=true '
-    'so the system pings you on exit. Re-launch with notify_on_complete=true, or call '
-    "process(action='poll') / process(action='wait') yourself to learn the outcome. Only "
-    'ignore this hint for genuine long-lived processes that never exit (servers, watchers, '
-    'daemons).'
+    'Running in the background; no exit notice will be sent. Do not re-launch it. If it is a bounded job '
+    "(tests, build, deploy), collect the result with process(action='wait', session_id=...)."
 )
 
 # display.background_process_agent_notify=empty-success drops a completion that exits 0
