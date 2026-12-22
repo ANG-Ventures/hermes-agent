@@ -591,6 +591,47 @@ def stamp_correlation_headers(agent, api_kwargs):
     return route_id
 
 
+# t_10506713: which fleet relays' ``x-pool-served-by`` / ``x-pool-route-id`` are RECEIPTS. Any other
+# origin may send the same header names (an external API, a forged proxy); those are not trusted.
+# ``seat``: the claude-pool relays (by name, or by the relay origin their registry entries dial): the
+# value is a canonical sub key. ``opaque``: a fleet proxy lane (usage_pricing.NOTIONAL_PROXY_PROVIDERS)
+# on its registered provider profile's own endpoint: the value is the proxy's own credential token with
+# no safe sub-key mapping, kept as a separate raw receipt. ``""``: not a receipt.
+RECEIPT_SEAT, RECEIPT_OPAQUE = "seat", "opaque"
+OPAQUE_SERVED_BY_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+def _profile_origin(name) -> str:
+    try:
+        from providers import get_provider_profile
+
+        url = str(getattr(get_provider_profile(name), "base_url", "") or "")
+    except Exception:
+        return ""
+    return _relay_origin(url) if url.strip() else ""
+
+
+def receipt_relay_class(provider, base_url=None) -> str:
+    """``seat`` / ``opaque`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above)."""
+    from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
+
+    p = str(provider or "").strip().lower()
+    # Claude lanes keep today's contract: the pool relays, their pinned faces and the
+    # lane-grammar pinned boxes (plugins/model-providers/lane-names.json).
+    if (pool_capability_lane(p) or p in _POOL_AFFINITY_PROVIDERS or p == _CREDIT_LANE
+            or _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p) or fork_seat_lane(p)):
+        return RECEIPT_SEAT
+    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
+    if origin and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
+                                              | frozenset({_CREDIT_LANE})):
+        return RECEIPT_SEAT
+    from agent.usage_pricing import proxy_lane
+
+    if origin and proxy_lane(p) and origin == _profile_origin(p.split(":", 1)[-1].strip()):
+        return RECEIPT_OPAQUE
+    return ""
+
+
 def route_id_of(api_kwargs):
     """The harness route id stamped on ``api_kwargs`` (validated), else None."""
     if not isinstance(api_kwargs, dict):

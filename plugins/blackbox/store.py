@@ -269,6 +269,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             -- Who minted route_id (S7 D1): relay | harness | cli, derived from
             -- the id's prefix by relay_headers.route_id_origin. NULL with it.
             route_id_origin TEXT,
+            -- t_10506713: the raw x-pool-served-by of an opaque-receipt fleet relay
+            -- (a proxy's own credential token, or 'none' = no attempt served); it
+            -- has no safe sub-key mapping, so sub_key stays NULL. NULL elsewhere.
+            served_by_receipt TEXT,
             -- x-hermes-call-id sent on this attempt (bridge lanes only; the
             -- bridge journal logs it, cachehop joins on it). NULL elsewhere.
             call_id TEXT,
@@ -458,7 +462,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                       ("vendor", "TEXT"), ("served_provider", "TEXT"),
                       ("usage_invariant_violation", "TEXT"),
                       ("corrected_prompt_tokens", "INT"),
-                      ("upstream_requests", "INT"), ("usage_deferred", "INT")):
+                      ("upstream_requests", "INT"), ("usage_deferred", "INT"),
+                      ("served_by_receipt", "TEXT")):
         if col not in _api_existing:
             try:
                 conn.execute(f"ALTER TABLE turn_api_calls ADD COLUMN {col} {kind}")
@@ -1339,6 +1344,7 @@ def insert_api_call(
     usage: CanonicalUsage, sub_key: str | None, attribution: str,
     http_status: int | None = None, relay_synthetic: bool = False,
     route_id: str | None = None,
+    served_by_receipt: str | None = None,
     cache_write_5m: int | None = None,
     cache_write_1h: int | None = None,
     cache_ttl_requested: str | None = None,
@@ -1375,9 +1381,9 @@ def insert_api_call(
                 cache_write_1h, cache_ttl_requested, lane_family, call_id,
                 route_id_origin, vendor, served_provider,
                 usage_invariant_violation, corrected_prompt_tokens,
-                upstream_requests, usage_deferred
+                upstream_requests, usage_deferred, served_by_receipt
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?)
             """,
             (turn_id, seq, ts, provider, sub_key, model,
              _measured(usage, "input_tokens"), _measured(usage, "output_tokens"),
@@ -1388,7 +1394,8 @@ def insert_api_call(
              AUX_LANE_FAMILY if aux else lane_family(provider), call_id,
              _route_id_origin(route_id), *_route_columns(provider, model)[1:],
              usage_invariant_violation, _int_or_none(corrected_prompt_tokens),
-             _int_or_none(upstream_requests), 1 if usage_deferred else None),
+             _int_or_none(upstream_requests), 1 if usage_deferred else None,
+             served_by_receipt),
         )
         _refresh_cache_monitoring(conn, turn_id)
         if conn.execute("SELECT 1 FROM turns WHERE turn_id = ?", (turn_id,)).fetchone():
