@@ -963,6 +963,79 @@ def rearm_first_request(agent) -> None:
         agent._first_request_extra_headers, agent._fork_first_served, agent._fork_first_provisional = held[0], False, None
 
 
+# t_98d2b1cd: the claude-duet shim (claude-pool duet_bridge) keys one Duet room per conversation on the session id,
+# and after a compaction on the session it was compacted from, so the conversation continues in its own room instead
+# of opening a new one (about 0.08 USD a step against 1.1 to 2.1 USD for a room). Loopback only (127.0.0.1:18824).
+DUET_PROVIDER = "claude-duet"
+DUET_PARENT_HEADER = "x-hermes-session-parent"
+_DUET_FORK_TAGS = {"side_question": "side_question"}   # forks that share the parent's id and set no bridge suffix
+
+
+def _on_duet_shim(agent) -> bool:
+    """claude-duet by its resolved name (a ``custom`` runtime named by ``requested_provider`` too) AND dialing a
+    loopback shim: the session ids never leave the host (Prism 77854dd3e7c3)."""
+    if _lane_name(agent) != DUET_PROVIDER:
+        return False
+    url = _active_url(agent)
+    try:
+        host = (urlsplit(url).hostname or "").lower() if url else ""
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
+
+
+def _compression_parent_of(agent, sid):
+    """The session ``sid`` was compacted FROM, read once per id from the session store, for an agent that did not
+    perform the rotation itself (gateway /compress rotates on a temporary agent; a restart; Prism 07f86da7ce7b).
+    Only a compression edge counts: the parent ended with reason ``compression`` and the child is not a /branch,
+    /new or delegate child. Anything unreadable is no parent."""
+    cached = getattr(agent, "_duet_parent_lookup", None)
+    if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == sid:
+        return cached[1]
+    parent = None
+    db = getattr(agent, "_session_db", None)
+    try:
+        row = db.get_session(sid) if db is not None else None
+        pid = row.get("parent_session_id") if isinstance(row, dict) else None
+        if isinstance(pid, str) and pid and pid != sid and not (row.get("_branched_from") or row.get("_reset_from")):
+            cfg = row.get("model_config")
+            if isinstance(cfg, str) and cfg:
+                import json
+                cfg = json.loads(cfg)
+            if not (isinstance(cfg, dict) and cfg.get("_delegate_from")):
+                prow = db.get_session(pid)
+                if isinstance(prow, dict) and prow.get("end_reason") == "compression":
+                    parent = pid
+    except Exception:   # noqa: BLE001 - a routing header never breaks a turn
+        parent = None
+    agent._duet_parent_lookup = (sid, parent)
+    return parent
+
+
+def _duet_session_headers(agent) -> dict:
+    """``x-hermes-session`` (and ``x-hermes-session-parent`` on the child of a compaction) for claude-duet.
+
+    A fork that shares its parent's session id never shares its room: the background review's ``-review`` suffix
+    (``_bridge_route_suffix``, as for claude-bpx), a delegate fork's own suffix, a /btw side question's tag. The parent
+    is sent only while the agent is still the child the compaction minted (``_compaction_parent`` = (child, parent)),
+    so a /new or a resumed other session never names it."""
+    sid = getattr(agent, "session_id", None)
+    if not isinstance(sid, str) or not sid:
+        return {}
+    suffix = getattr(agent, "_bridge_route_suffix", None) or _DUET_FORK_TAGS.get(
+        getattr(agent, "_memory_write_origin", None))
+    tag = f"-{suffix}" if isinstance(suffix, str) and suffix else ""
+    out = {"x-hermes-session": sid + tag}
+    link = getattr(agent, "_compaction_parent", None)
+    if isinstance(link, tuple) and len(link) == 2 and link[0] == sid:
+        parent = link[1]
+    else:
+        parent = _compression_parent_of(agent, sid)
+    if isinstance(parent, str) and parent and parent != sid:
+        out[DUET_PARENT_HEADER] = parent + tag
+    return out
+
+
 def _pool_affinity_headers(agent, aux_task=None) -> dict:
     """Return the routing-only headers for the claude relay POOL: the x-hermes-session
     affinity id AND the x-hermes-lane / x-hermes-lane-src lane classification.
@@ -993,6 +1066,8 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
     ``aux_task`` (when this is called from the auxiliary-client path) drives the lane
     criticality split; a main turn passes ``aux_task=None``.
     """
+    if _on_duet_shim(agent):
+        return _duet_session_headers(agent)   # session only: the duet shim has no lanes (t_98d2b1cd)
     if _on_affinity_relay(agent):
         sid = getattr(agent, "session_id", None)
         out = {}

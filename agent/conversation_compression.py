@@ -3822,6 +3822,7 @@ def _publish_rotated_compaction(
         if isinstance(_handoff_message, dict):
             _handoff_message[_DB_PERSISTED_MARKER] = True
     agent.session_id = new_session_id
+    agent._compaction_parent = (new_session_id, old_session_id)   # claude-duet keeps its room (t_98d2b1cd)
     agent._db_flush_scan_prefix = None
     _rebind_session_context(agent.session_id)
     agent._session_db_created = True
