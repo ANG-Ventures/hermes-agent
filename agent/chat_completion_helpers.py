@@ -73,10 +73,13 @@ from agent.fork_ext.relay_headers import (
     note_main_turn_cache_split,
     note_main_turn_served_by,
     note_relay_streaming,
+    ELR_ROUTE_ID_RE,
     OPAQUE_SERVED_BY_RE,
+    RECEIPT_CREDIT,
     RECEIPT_OPAQUE,
     RECEIPT_SEAT,
     ROUTE_ID_RE,
+    credit_seat_ok,
     receipt_relay_class,
     route_id_of,
     stamp_call_id,
@@ -235,8 +238,9 @@ def _receipt_route_id(
     present, value = _single_receipt(headers, "x-pool-route-id") if receipt_class else (False, None)
     if not present:
         return route_id_of(api_kwargs)
-    if value is not None and (receipt_class == RECEIPT_SEAT or ROUTE_ID_RE.fullmatch(value)):
-        return value   # claude-pool ids verbatim as before; an opaque relay's must be S7
+    if value is not None and (receipt_class == RECEIPT_SEAT or (
+            ELR_ROUTE_ID_RE if receipt_class == RECEIPT_CREDIT else ROUTE_ID_RE).fullmatch(value)):
+        return value   # claude-pool ids verbatim as before; an opaque relay's must be S7; a credit relay's bare hex32
     if value != "none":   # "none" is the relay's own no-id token, not a defect
         if agent is not None:
             _note_api_call_recording_failure(agent)
@@ -384,6 +388,14 @@ def _route_identity(
     receipt_class = receipt_relay_class(provider, base_url)
     present, served_by = _single_receipt(headers, "x-pool-served-by") if receipt_class else (False, None)
     if present:
+        # t_9cf2cc83: a credit relay's seat only in its own role's grammar on its own lane.
+        if receipt_class == RECEIPT_CREDIT:
+            if credit_seat_ok(provider, served_by):
+                return served_by, "wire"
+            if agent is not None:
+                _note_api_call_recording_failure(agent)
+            logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
+            return None, "wire"
         if receipt_class == RECEIPT_SEAT and served_by and _POOL_SUB_KEY_RE.fullmatch(served_by):
             return served_by, "wire"
         # t_dc360cbd: the credit relay names its key ``credit:<persona>``; record it verbatim on that lane only.
@@ -812,7 +824,7 @@ def _emit_composite_api_call_records(
 
 def _record_failed_api_call(
     agent: Any, error: BaseException, api_kwargs: Optional[dict] = None,
-    dispatch: Optional[dict] = None,
+    dispatch: Optional[dict] = None, attempt_headers: Optional[dict] = None,
 ) -> None:
     response = getattr(error, "response", None)
     status = getattr(error, "status_code", None)
@@ -820,10 +832,15 @@ def _record_failed_api_call(
         status = getattr(response, "status_code", None)
     from tools.delegate_tool_fork import mark_fork_seed_refused
     mark_fork_seed_refused(agent, error)   # t_311416a3: route=refused before the record's cold-first-call check
+    # t_9cf2cc83: a stream that broke AFTER the relay committed its head raises a transport error with
+    # no response; that attempt's receipt is the head the stream opened with (``attempt_headers``).
+    headers = _snapshot_pool_headers(response)
+    if response is None and attempt_headers:
+        headers = dict(attempt_headers)
     _emit_api_call_record(
         agent,
         usage=None,
-        headers=_snapshot_pool_headers(response),
+        headers=headers,
         http_status=int(status) if isinstance(status, int) else None,
         api_kwargs=api_kwargs,
         dispatch=dispatch,
@@ -6185,7 +6202,8 @@ class _StreamingCall(StreamingWaitMonitor):
             return False
         # The transport made a real attempt: append its zero-token blackbox row before
         # retry/failover classification (interrupt-forced closes above are excluded).
-        _record_failed_api_call(self.agent, e, self.api_kwargs, self._dispatch)
+        _record_failed_api_call(self.agent, e, self.api_kwargs, self._dispatch,
+                                attempt_headers=getattr(self, "_attempt_pool_headers", None))
         self.result["failure_recorded"] = True
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader,

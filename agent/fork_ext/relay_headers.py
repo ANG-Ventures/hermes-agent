@@ -611,11 +611,59 @@ def _profile_origin(name) -> str:
     return _relay_origin(url) if url.strip() else ""
 
 
+# t_9cf2cc83: the API-credit relays (claude-pool credit_lane_relay / openai_credit_relay /
+# gemini_credit_relay, shared relay_attempts.py) answer every turn with ``x-pool-route-id`` = 32
+# lowercase hex minted per attempt (no h/c prefix: always relay-minted), and on a dispatched attempt
+# ``x-pool-served-by`` = ``<role>:<key>``. The role is fixed per relay (credit_roles.CREDIT_ROLES), so a
+# seat is valid only on ITS lane: a ``gemini-credit:`` seat on openai-elr is a wrong-role receipt, NULL.
+# ``credit``: a receipt from one of these lanes on its REGISTERED endpoint only (exact lane names, no
+# ``custom:`` or alias guessing); the value is recorded verbatim as sub_key, as claude-elr always was.
+RECEIPT_CREDIT = "credit"
+_ELR_KEY = r"[a-z0-9][a-z0-9_-]{0,63}"
+_ELR_SEAT_RES = {
+    _CREDIT_LANE: _CREDIT_SEAT_RE,
+    "openai-elr": re.compile(rf"^openai-credit:{_ELR_KEY}$"),
+    "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
+}
+ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _registered_origin(name) -> str:
+    """The origin the registry names for ``name``: its provider profile, else its auth registry entry."""
+    origin = _profile_origin(name)
+    if origin:
+        return origin
+    origins = _relay_origins_of(frozenset({name}))
+    return next(iter(origins)) if len(origins) == 1 else ""
+
+
+def credit_seat_ok(provider, seat) -> bool:
+    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
+    rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
+    return bool(rx) and isinstance(seat, str) and bool(rx.fullmatch(seat))
+
+
+def credit_receipt_trusted(provider, base_url=None) -> bool:
+    """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
+    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
+    origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
+    p = str(provider or "").strip().lower()
+    if p not in _ELR_SEAT_RES:
+        return False
+    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
+    registered = _registered_origin(p)
+    if p == _CREDIT_LANE and (not origin or not registered):
+        return True
+    return bool(origin) and origin == registered
+
+
 def receipt_relay_class(provider, base_url=None) -> str:
-    """``seat`` / ``opaque`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above)."""
+    """``seat`` / ``opaque`` / ``credit`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above)."""
     from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
 
     p = str(provider or "").strip().lower()
+    if p in _ELR_SEAT_RES:
+        return RECEIPT_CREDIT if credit_receipt_trusted(p, base_url) else ""
     # Claude lanes keep today's contract: the pool relays, their pinned faces and the
     # lane-grammar pinned boxes (plugins/model-providers/lane-names.json).
     if (pool_capability_lane(p) or p in _POOL_AFFINITY_PROVIDERS or p == _CREDIT_LANE
