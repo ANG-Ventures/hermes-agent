@@ -67,72 +67,75 @@ The plugin authenticates with `X-API-Key` and uses the server's `/search` and `/
 
 > Setting `host` routes to the self-hosted server automatically. Don't set `mode: oss` — OSS takes precedence and ignores `host`.
 
-## Backends: `mem0`, `dual`, `hindsight`
+## Backends: `mem0`, `hindsight`
 
-`backend` in `$HERMES_HOME/mem0.json` picks the store. It is read when a provider is built, so a change needs a
-new session (a gateway restart). Absent = `mem0`: no Hindsight request is made and no Hindsight file is created.
+Two keys in `$HERMES_HOME/mem0.json` pick the store. They are read when a provider is built, so a change needs a
+new session (a gateway restart). Both absent = mem0: no Hindsight request is made and its code is not imported.
 
-| `backend` | reads | writes | an outage |
-|---|---|---|---|
-| `mem0` (default) | mem0 | mem0 | as described in the rest of this file |
-| `dual` | mem0 | mem0 as today, and each write is also queued for Hindsight | either store: the other is unaffected, the missed writes land when it is back |
-| `hindsight` | Hindsight | Hindsight | automatic recall injects nothing and logs one line; `mem0_search` answers "store is DOWN"; saves and turns are queued |
+| step | `backend` | `recall_backend` | recall reads | writes go to |
+|---|---|---|---|---|
+| today (default) | `mem0` | absent | mem0 | mem0 |
+| read flip | `mem0` | `hindsight` | Hindsight | mem0 |
+| write flip | `hindsight` | absent | Hindsight | Hindsight |
 
 | key | default | |
 |---|---|---|
-| `backend` | `mem0` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `dual` without a self-hosted `host`) logs an ERROR and stays on `mem0` |
+| `backend`, `recall_backend` | `mem0`; the same as `backend` | an unusable value (unknown, `hindsight_host` not an http(s) URL, `recall_backend: mem0` with `backend: hindsight`) logs an ERROR and stays on mem0 for both |
 | `hindsight_host` | | base URL; `ca_bundle` applies to it too |
-| `hindsight_api_key` | | sent as `Authorization: Bearer` |
+| `hindsight_api_key` | | sent as a bearer token |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
-**Rollback:** set `backend` to `mem0` (or delete the key) and restart. mem0 had every write in `dual`, and nothing is
-migrated. After `hindsight`, mem0 lacks what was written since that flip; those writes are only in Hindsight. The
-Hindsight queue file stays on disk untouched and drains if `dual` or `hindsight` is set again. Go to `hindsight`
-through `dual`, once mem0's own queue is empty: `hindsight` does not drain it.
+**Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
+copies new, forgotten, deleted and superseded rows from mem0, on a short interval. Until its next run Hindsight does
+not have a new memory, and **still returns one that was just forgotten or deleted**. "Recall" is `mem0_search` and the
+automatic recall; `mem0_profile`, forget, delete and the duplicate checks before a save read mem0. When Hindsight
+fails or takes over 4 s (60% of `prefetch_wait_s` while a turn waits), that call reads mem0 instead and logs one line;
+after 5 failures in a row Hindsight is skipped for 2 minutes. Results carry the mem0 row id (`mem_id`, set by the
+import), so forget and delete work on them. A result without one has an id starting `hindsight:`, and forget and
+delete refuse it.
 
-How it works (`hindsight_backend.py`):
+**Rollback.** Delete both keys and restart; nothing is migrated. At the read flip nothing is lost. After the write flip
+nothing copies back: mem0 lacks what was written since, and those memories are only in Hindsight. Writes still queued
+for Hindsight stay in the queue file.
 
-- **Queues.** Hindsight has its own file per profile, `$HERMES_HOME/state/mem0-capture/hindsight_queue.db`, with its own
-  drain worker (`hindsight-capture-drain`),
-  retries and dead letters. Rows for one document are applied in order, so a forget cannot overtake its save. A wrong
-  key, bank or route (401/403/404) is retried, not dead-lettered; only Hindsight's own "not found" answer for a
-  document or fact counts as already gone. Inspect it like `capture_queue.db`. Nothing is dropped for age: writes
-  waiting over 7 days are counted in the capture stats (`pending_over_7d`) and logged as an ERROR once a day.
-- **Ids.** Every id is a Hindsight document id: an imported row keeps its mem0 id, a save made in `dual` uses the mem0
-  row id, a captured turn uses its capture key. The `id_map` table in the queue file (per profile) resolves mem0 ids whose
-  document has another id. In `dual`, a forget or delete of a row not imported yet waits in the queue for the import.
-- **One captured turn is one document.** mem0 stores a turn as several rows; forgetting or deleting any one of them
-  hides or deletes the whole turn's facts in Hindsight. Forget is reversible (`restore`).
-- **Forget and delete** in `hindsight` mode return ids and counts, never stored text (the by-filter preview too; read a
-  memory with `mem0_search`). A delete also takes the document's forgotten and superseded facts: they are moved back
-  from Hindsight's archive first, because its document delete leaves them there. If the delete then fails they are hidden again. The by-filter scope is every document
-  in the bank, including forgotten ones and ones that yielded no fact.
-- **Maintenance window.** A save journaled on `dual` or `hindsight` names its profile's home; replay sends it to that
-  profile's store, whichever profile closes the window.
-- **A save made in `dual` while mem0 is down** is stored in Hindsight under a key computed from user, agent, text and mem0
-  host. mem0's queue is shared by the profiles of a host, so any of them may land it in mem0; the profile that made the
-  save then maps the two, or drops the Hindsight copy when the mem0 row already has a document.
+**Order of the write flip.** Let `capture_queue.db` drain its mem0 rows, run a last catch-up, then set `backend`. Rows still
+queued for mem0 are kept but only a profile on `backend: mem0` drains them.
+
+On `backend: hindsight` (`hindsight_backend.py`):
+
+- **Queue.** The same `capture_queue.db`, drain worker, retries and `capture_retention` as mem0. A row's `target` is
+  `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key, bank or route (401/403/404) is
+  retried, not dead-lettered. Queued writes keep the date they were said on.
+- **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
+- **One captured turn is one document**: forgetting or deleting it takes all of the turn's facts. Forget is reversible.
+- **Forget and delete** drop a write of that memory that is still queued, so it cannot come back, and answer "still
+  being written" while one is being sent. They return ids and counts, never stored text (the by-filter preview too).
+  A delete also takes the document's forgotten and superseded facts, which Hindsight's own document delete leaves
+  in its archive.
+- **Credentials.** A turn whose extracted facts carry a secret has its document deleted. Hindsight also keeps the turn's
+  text, which this plugin does not scan: the store's own credential scan (mem0-selfhost-deploy) must cover it first.
+- **An outage**: automatic recall injects nothing and logs one line, `mem0_search` answers "store is DOWN", saves and
+  turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`. `keyword_search` has no
   equivalent (always on). Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
-  `prefetch_rerank_gap` fail open until they are calibrated for it.
-- **Saves** in `hindsight` mode are acknowledged at once and extracted by Hindsight in the background, so a new fact is
-  not recallable in the same second.
-- A captured turn whose facts carry a secret has its document deleted, because the document keeps the turn's text.
+  `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
+- **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
+- **mem0's maintenance window** does not refuse saves here. It still pauses the drain, so queued rows wait for it to close.
 
-Who loads this plugin, and what each mode means for them. The mode comes from the `mem0.json` of the profile
+Who loads this plugin, and what each step means for them. The keys come from the `mem0.json` of the profile
 (`HERMES_HOME`) they run under:
 
-| caller | loads it | `mem0` | `dual` | `hindsight` |
+| caller | loads it | today | read flip | write flip |
 |---|---|---|---|---|
-| gateway sessions, TUI, api_server | yes | today | mem0 reads, both written | Hindsight only |
-| CLI, `hermes -z`, kanban workers | if the profile's `memory.provider` is mem0; not with `--ignore-rules` | today | as the gateway. A process that exits before its Hindsight row lands leaves it queued for the next process of that profile | same; a direct save needs no drain |
-| cron agent jobs | yes (`skip_memory=False`) | today | as CLI | as CLI |
-| background review (`mem0_remember`) | own provider, rebuilt when `mem0.json` changes | today | dedup reads mem0, write goes to both; with mem0 down it reports an error and writes neither | dedup and write on Hindsight |
+| gateway sessions, TUI, api_server | yes | mem0 | recall Hindsight, writes mem0 | Hindsight only |
+| CLI, `hermes -z`, kanban workers | if the profile's `memory.provider` is mem0; not with `--ignore-rules` | mem0 | as the gateway | as the gateway; a queued row waits for the next process with that target |
+| cron agent jobs | yes (`skip_memory=False`) | mem0 | as CLI | as CLI |
+| background review (`mem0_remember`) | own provider, rebuilt when `mem0.json` changes | mem0 | mem0 (duplicate check and write) | Hindsight |
 | delegate children, the review fork's own agent, curator, batch runner, Feishu comments | no (`skip_memory=True`) | nothing | nothing | nothing |
-| `window.py replay` / `close` | client only | mem0 | mem0, then the Hindsight queue | Hindsight |
+| `window.py replay` / `close` | client only | mem0 | mem0 | mem0: replay before the last catch-up |
 | `hermes doctor`, `memory setup`, `config_schema.py`, `resolve_capture` importers | config only | no store call | no store call | no store call |
-| `scripts/mem0-destructive-e2e.py` | yes, by hand | mem0 | both: point it at scratch stores | Hindsight |
+| `scripts/mem0-destructive-e2e.py` | yes, by hand | mem0 | writes mem0, search Hindsight: expect stale reads | Hindsight: point it at a scratch bank |
 
 ## Capture router
 
