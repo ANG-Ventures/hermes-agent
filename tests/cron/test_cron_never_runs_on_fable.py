@@ -23,12 +23,14 @@ fallback_providers:
 """
 
 
-def _run(tmp_path, job, *, overloaded=(), config=_CONFIG):
+def _run(tmp_path, job, *, overloaded=(), config=_CONFIG, agent_kwargs=None):
     (tmp_path / "config.yaml").write_text(config, encoding="utf-8")
     served, alerts = [], []
 
     def make_agent(**kw):
         agent = MagicMock(_last_fallback_event=None)
+        if agent_kwargs is not None:
+            agent_kwargs.update(kw)
 
         def converse(*_a, **_k):
             steps = [(kw["provider"], kw["model"])]
@@ -68,12 +70,26 @@ def test_incident_2026_12_21_overloaded_opus_does_not_end_on_fable(tmp_path):
     assert "503" in error and "cron_fable_refused: claude-dtlr/claude-fable-5-2" in error
 
 
-@pytest.mark.parametrize("job", [{}, {"provider": "claude-alr", "model": "claude-fable-5-2"}],
-                         ids=["unpinned", "pinned"])
-def test_fable_primary_falls_to_the_next_other_step_and_says_so(tmp_path, job):
-    success, _error, served, alerts = _run(tmp_path, job)
+def test_incident_2026_12_15_row_without_model_or_provider_does_not_take_the_fable_main_model(tmp_path):
+    success, _error, served, alerts = _run(tmp_path, {"name": "mstr-dayplus-cron-tcc-test"})
     assert (success, served) == (True, [("claude-alr", "claude-opus-5-5")])
     assert len(alerts) == 1 and "crons never run on Fable" in alerts[0]
+
+
+def test_row_that_names_fable_falls_to_the_next_other_step(tmp_path):
+    success, _error, served, alerts = _run(tmp_path, {"provider": "claude-alr", "model": "claude-fable-5-2"})
+    assert (success, served) == (True, [("claude-alr", "claude-opus-5-5")])
+    assert len(alerts) == 1 and "crons never run on Fable" in alerts[0]
+
+
+@pytest.mark.parametrize("key", ["api_mode", "transport"])
+def test_promoted_step_keeps_its_configured_transport(tmp_path, key):
+    built = {}
+    _run(tmp_path, {}, agent_kwargs=built, config=f"""model: {{default: claude-fable-5-2, provider: claude-alr}}
+fallback_providers:
+  - {{provider: custom, model: claude-opus-5-5, base_url: 'https://relay.example.test/v1', {key}: anthropic_messages}}
+""")
+    assert (built["model"], built["api_mode"]) == ("claude-opus-5-5", "anthropic_messages")
 
 
 def test_declared_fable_step_is_skipped(tmp_path):
