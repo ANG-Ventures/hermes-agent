@@ -507,15 +507,17 @@ def slot_canonicalise(
     return slot, f"stored as slot {slot}, currently id {spec}"
 
 
-def slot_store_note(requested: Optional[str], stored: Optional[str]) -> Optional[str]:
+def slot_store_note(requested: Optional[str], stored: Optional[str],
+                    keep: str = "--force-model <reason>") -> Optional[str]:
     """The confirmation line for a writer whose store rewrote ``requested`` to the slot
-    ``stored`` (:func:`slot_canonicalise` ran below the caller), else None. Every such writer
-    (cron, kanban) takes ``--force-model``, so the line names it as the way to keep the id."""
+    ``stored`` (:func:`slot_canonicalise` ran below the caller), else None. ``keep`` is what the
+    reader of the line can use to keep the id: a flag of the CLI verb that printed it, or, from a
+    tool, the tool's own field or a full CLI command."""
     if not isinstance(requested, str) or not isinstance(stored, str) or stored == requested.strip():
         return None
     resolved, slot = slot_resolve(stored)
     return (f"stored as slot {slot}, currently id {resolved}"
-            " (--force-model <reason> keeps the literal id)") if slot else None
+            f" ({keep} keeps the literal id)") if slot else None
 
 
 def _parse_meta_view(data: Any) -> dict[str, dict]:
