@@ -2387,8 +2387,8 @@ def _bind_cron_delivery_target_hint(prompt: str, target: Optional[dict]) -> str:
         "and HERMES_CRON_AUTO_DELIVER_THREAD_ID. Never infer or hardcode a "
         "delivery target from task content or referenced work. "
         "Exception: a send that this job's own instructions explicitly tell you "
-        "to make to a named channel or recipient is allowed, in addition to "
-        "this target."
+        "to make to another named channel or recipient is allowed, in addition "
+        "to this target."
     )
     return f"[IMPORTANT: {routing}]\n\n{prompt}"
 

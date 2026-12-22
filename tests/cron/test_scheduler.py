@@ -2374,7 +2374,7 @@ class TestRunJobSessionPersistence:
         routing, _, cron_hint = hint.partition("You are running as a scheduled cron job.")
         for text in (routing, cron_hint):
             assert "own instructions" in text
-            assert "channel or recipient" in text
+            assert "named channel or recipient" in text
             assert "in addition to" in text
 
     def test_run_job_timeout_finalizes_original_session(self, tmp_path, monkeypatch):
