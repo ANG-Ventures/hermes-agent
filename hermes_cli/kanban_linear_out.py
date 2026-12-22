@@ -171,9 +171,13 @@ def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str
 
 
 LARGE_MAX_CARDS, LARGE_MAX_COMMENTS = 336, 1492
+# t_eb9d3edf: a large enrollment whose comment index travels compact (kanban_linear_comment_index). Measured at
+# the maximum body: 2,154 attributed comments with mixed labels = 237,831 metadata bytes (cap 261,077).
+COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS = 675, 2154
 
 
-def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[str]:
+def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
+                  attribution: bool = False) -> Optional[str]:
     """Refuse a fresh enrollment over its profile's active-first count limits, never truncate.
     The tentative exclusion rows used to count the cohort are rolled back."""
     from hermes_cli import kanban_mirror_egress as eg
@@ -184,10 +188,21 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False) -> Optional[
         cards, most = cap.linear_enrollment_size(conn)
     finally:
         conn.execute("ROLLBACK")
-    card_cap, comment_cap = (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS)
+    if compact and not large:
+        raise ValueError("compact comment index requires the large profile")
+    card_cap, comment_cap = ((COMPACT_MAX_CARDS, COMPACT_MAX_COMMENTS) if compact
+                             else (LARGE_MAX_CARDS, LARGE_MAX_COMMENTS) if large else (eg.MAX_CARDS, eg.MAX_COMMENTS))
     if cards > card_cap or most > comment_cap:
         return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
                 f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
+    if compact and attribution:
+        # Every card's distinct author labels, excluded cards included (over-counts, never under-counts).
+        from hermes_cli import kanban_linear_comment_index as ci
+        labels = conn.execute("SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(DISTINCT author) AS n "
+                              "FROM task_comments GROUP BY task_id)").fetchone()[0]
+        if labels > ci.MAX_LABELS:
+            return (f"refused ({REFUSE_TOO_LARGE}): up to {labels} distinct comment author label(s) on one card "
+                    f"(cap {ci.MAX_LABELS}); nothing enrolled, nothing sent")
     return None
 
 
