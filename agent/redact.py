@@ -2038,17 +2038,23 @@ _EGRESS_RULES = (
 )
 
 
+REDACTOR_FAILED = ("redactor_failed",)
+
+
 def egress_rules(text: str) -> tuple:
     """Which pattern rules make :func:`redact_for_egress` change ``text``, with the exact-value masks off: () when none
-    does, whatever this process knows or was served. ``other``: only the passes together do (the JSON structure pass),
-    or the redactor failed."""
+    does, whatever this process knows or was served. ``other``: only the passes together do (the JSON structure pass).
+    :data:`REDACTOR_FAILED`: that cannot be told."""
     off = _EXACT_OFF.set(True)
     try:
-        if redact_for_egress(text) == text:
+        out = redact_for_egress(text)
+        if out == text:
             return ()
+        if out == REDACTION_UNAVAILABLE:
+            return REDACTOR_FAILED
         return tuple(name for name, rule in _EGRESS_RULES if rule(text) != text) or ("other",)
     except Exception:
-        return ("other",)
+        return REDACTOR_FAILED
     finally:
         _EXACT_OFF.reset(off)
 

@@ -1238,8 +1238,10 @@ class LinearTransport:
         a record written before this keeps its (rewritten) ``body`` and reads as text that is not ours."""
         c = meta.get("card")
         for f in ("title", "body", _WIRE_BODY) if self.real_text and isinstance(c, dict) else ():
-            # t_a8b33652: a comment or link write sends the card's recorded text again; a value in it may be known by now
-            code = isinstance(c.get(f), str) and sr.verdict(c[f], lambda: True)
+            # t_a8b33652: a comment or link write sends the card's recorded text again; a value in it may be known by
+            # now, or have been and left the store since
+            code = isinstance(c.get(f), str) and (
+                sr.PATTERN if sr.known(self.conn, lo.text_hash(c[f])) else sr.verdict(c[f], lambda: True))
             if code:
                 raise TransportRefused(f"egress:{code}:{'title' if f == 'title' else 'body'}")
         if isinstance(c, dict) and "body" in c:

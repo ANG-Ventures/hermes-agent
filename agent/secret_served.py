@@ -190,10 +190,15 @@ def _forms(value: str, tokens: bool = True, notes: bool = False):
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
         if len(cand) < MIN_LEN:
             continue
-        for form in (cand, json.dumps(cand)[1:-1], json.dumps(cand, ensure_ascii=False)[1:-1]):
+        for form in _written(cand):
             if form not in seen:
                 seen.add(form)
                 yield form
+
+
+def _written(cand: str) -> tuple:
+    """``cand`` as it reads in plain text and inside JSON text."""
+    return cand, json.dumps(cand)[1:-1], json.dumps(cand, ensure_ascii=False)[1:-1]
 
 
 def _cache_dirs(root: Path) -> tuple:
@@ -804,11 +809,17 @@ def _stat_all(paths) -> tuple:
 
 def _served_needles(root: Path, dirs: tuple):
     """(token, class) of every value served to any session, by the class of its row. A row whose record is gone has
-    no value to look for; a row or a record that is there and cannot be read raises."""
+    no value to look for; a list, a row or a record that is there and cannot be read raises."""
     from agent import secret_needles as sn
-    seen = set()
-    for ledger in sorted((root / "state" / "secret-served").glob("*.jsonl")):
-        for line in ledger.read_bytes().decode("utf-8", "replace").splitlines():
+    ledgers, seen = root / "state" / "secret-served", set()
+    try:
+        names = sorted(os.listdir(ledgers))   # not glob: it reads a directory it may not list as an empty one
+    except FileNotFoundError:
+        names = []                            # nothing was served on this host yet
+    for name in names:
+        if not name.endswith(".jsonl"):
+            continue
+        for line in (ledgers / name).read_bytes().decode("utf-8", "replace").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -849,9 +860,9 @@ def _stores_needles(root: Path, dirs: tuple) -> tuple:
             raise ValueError("unreadable op-cache record")
         for tok, cls in needles.items():
             if cls in sn.PAGED:
-                forms.update((f, cls) for f in _forms(tok, tokens=False) if f not in forms)
-    for tok, cls in _served_needles(root, dirs):
-        forms.update((f, cls) for f in _forms(tok, tokens=False) if f not in forms)
+                forms.update((f, cls) for f in _written(tok) if f not in forms)
+    for tok, cls in _served_needles(root, dirs):   # whole: _forms would split a page's text into its noise lines again
+        forms.update((f, cls) for f in _written(tok) if f not in forms)
     return _trie_regex(forms), forms
 
 

@@ -896,7 +896,7 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         st = rev.payload.get("state") or {}
         texts = {"comment": st.get("body"), "author": st.get("author")}
     texts = texts or {}
-    return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "")
+    return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
 
 
 def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict, sent: Any = None) -> str:
@@ -926,8 +926,9 @@ def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict, sen
     return f"{rev.kind} {rev.key}: {SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
 
 
-def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str) -> str:
-    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back."""
+def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str, sent: Any = None) -> str:
+    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back.
+    ``sent``: as in :func:`_secret_remembered`."""
     field = refused.rpartition(SECRET_PATTERN_EGRESS)[2] if SECRET_PATTERN_EGRESS in refused else None
     if field in texts:
         with _txn(conn):
@@ -935,7 +936,7 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
             digest = text_hash(texts[field])
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
                          (rev.kind, digest if field == "author" else rev.key, field, digest))
-        sr.note_refused(conn, texts[field])
+        sr.note_refused(conn, texts[field], sent()[field] if sent else None)
     return refused
 
 

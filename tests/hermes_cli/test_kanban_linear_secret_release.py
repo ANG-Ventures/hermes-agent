@@ -255,7 +255,8 @@ def test_a_secret_class_served_to_any_session_refuses_the_text_in_every_process(
     ("quiet amber lantern", "say quiet amber lantern", "an amber lantern, quietly"),
     ("correcthorsebattery", "it is correcthorsebattery", "it is correct"),
     ("Issued 2026-10-27. Password Kd7Qx2mP9tLw4 Continue", "use Kd7Qx2mP9tLw4", "Continue since 2026-10-27. Password"),
-    ("Your login\nquiet amber lantern", "say quiet amber lantern", "Your Login")])
+    ("Your login\nquiet amber lantern", "say quiet amber lantern", "Your Login"),
+    ("Issued\n2026-12-22\nKd7Qx2mP9tLw4", "use Kd7Qx2mP9tLw4", "Meeting on 2026-12-22")])
 def test_a_page_secret_counts_whole_and_its_page_text_by_the_noise_rule(board, value, holds, free):
     _serve(value, "s-a", cls="page-secret")
     assert redact.known_secret_classes(holds) == ("page-secret",) and redact.known_secret_classes(free) == ()
@@ -334,7 +335,30 @@ def test_a_remembered_refusal_of_a_card_from_linear_is_judged_on_the_text_that_l
         conn.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_text (card TEXT, field TEXT, hash TEXT)")
         rev = lo.Revision("card", card, 1, "", lo._payload("card", card, lo.cap._state(conn, "card", card)))
         assert lo._refusal(conn, Transport(), rev).endswith(f"{lt.SECRET_PATTERN}:body")
-    assert _hashes(sr.KNOWN_TABLE) == {lo.text_hash(stored)}
+    assert _hashes(sr.KNOWN_TABLE) == {lo.text_hash(stored), lo.text_hash(f"plain {OPAQUE}")}
+
+
+def test_the_first_refusal_of_a_card_from_linear_records_the_value_in_the_text_that_leaves(board):
+    """Stored encoded, the value does not show; it is known now and gone from the store at the next flush."""
+    stored = "the stored, encoded form"
+    card = _card(body=stored)
+    record = kb.kanban_home() / "secrets" / "op-cache" / _vault(OPAQUE)
+
+    class Transport:
+        def refusal(self, rev, *, texts=True):
+            return lt.egress_refusal(self._wired(rev), real_text=True)
+
+        def _wired(self, rev):
+            state = {**rev.payload["state"], "body": f"plain {OPAQUE}"}
+            return lo.Revision(rev.kind, rev.key, rev.generation, rev.remote_id, {**rev.payload, "state": state})
+
+    with contextlib.closing(kb.connect()) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_text (card TEXT, field TEXT, hash TEXT)")
+        rev = lo.Revision("card", card, 1, "", lo._payload("card", card, lo.cap._state(conn, "card", card)))
+        assert lo._refusal(conn, Transport(), rev).endswith(f"{lt.SECRET_PATTERN}:body")
+        record.unlink()
+        assert redact.known_secret_classes(f"plain {OPAQUE}") == ()
+        assert lo._refusal(conn, Transport(), rev).endswith(f"{lt.SECRET_PATTERN}:body")
 
 
 # --- 2. release -----------------------------------------------------------------------------------------------------
@@ -519,6 +543,56 @@ def test_a_later_comment_does_not_send_a_card_text_that_became_known_again(board
     _edit(card, body="the key moved to the vault")
     steps = cli("linear-sync"), cli("linear-sync")                           # the edit goes first, then the comment
     assert steps[1]["exit"] == 0 and [c["body"] for c in board.comments.values()] == ["all fine"], steps
+
+
+def test_a_later_comment_does_not_send_a_card_text_barred_for_good(board):
+    """The value has left the store since: only the recorded hash still says the card's text holds one."""
+    body = f"the box answers to {OPAQUE}"
+    card = _card(body=body)
+    assert cli("linear-sync")["exit"] == 0
+    record = kb.kanban_home() / "secrets" / "op-cache" / _vault(OPAQUE)
+    assert "linear_known_secret" in _release(card)["stderr"]
+    record.unlink()
+    comment, n = _comment(card, "all fine"), len(board.requests)
+    assert f"pending {card}: comment {comment}: egress:{lt.SECRET_PATTERN}:body" in cli("linear-sync")["stdout"]
+    assert not MUTATING & set(_ops(board, n))
+
+
+def test_a_release_does_not_stand_in_for_a_redactor_that_fails(board, monkeypatch):
+    card = _card()
+    assert _release(card)["exit"] == 0
+    with monkeypatch.context() as m:
+        m.setattr(redact, "redact_sensitive_text", lambda *a, **k: 1 / 0)
+        assert redact.redact_for_egress(BODY) == redact.REDACTION_UNAVAILABLE
+        assert _refused(card, "title") in cli("linear-sync")["stdout"] and not board.issues
+        assert sr.verdict(BODY, lambda: True) == sr.PATTERN
+        assert "linear_secret_store_unreadable" in _release(card)["stderr"]
+        got = json.loads(cli("linear-secrets", "--json")["stdout"])
+        assert got["released"] == 0 and not any(t["releasable"] for t in got["texts"])
+    assert cli("linear-sync")["exit"] == 0 and _state(card) == lo.CONFIRMED  # the release itself was kept
+
+
+def test_a_served_directory_that_cannot_be_listed_is_not_an_empty_one(board):
+    ledgers = kb.kanban_home() / "state" / "secret-served"
+    assert redact.known_secret_classes("x") == ()                            # none yet: nothing was served
+    ledgers.parent.mkdir(exist_ok=True)
+    ledgers.write_text("", encoding="utf-8")                                 # fails to list for root too
+    assert redact.known_secret_classes("x") is None
+
+
+def test_the_suite_default_covers_only_a_home_without_stores(tmp_path, monkeypatch):
+    """``conftest._readable_secret_stores``: a store that is there and broken still refuses every text."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(ss, "_STORES_FILES_S", 0.0)
+    assert redact.known_secret_classes("x") == ()
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "secret-guard-off").touch()
+    assert redact.known_secret_classes("x") is None
+    (tmp_path / "state" / "secret-guard-off").unlink()
+    cache = tmp_path / "secrets" / "op-cache"
+    cache.mkdir(parents=True)
+    (cache / ("f" * 64 + ".json")).write_text("not json", encoding="utf-8")
+    assert redact.known_secret_classes("x") is None
 
 
 @pytest.mark.parametrize("broken", ["row", "record"])

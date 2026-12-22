@@ -22,13 +22,19 @@ def _isolate_kanban_process_registry(monkeypatch):
 @pytest.fixture(autouse=True)
 def _readable_secret_stores(request, monkeypatch):
     """Kanban egress refuses every text while the host's secret stores cannot be read (t_a8b33652), and a test home has
-    none: in the Linear unit suites a home without one reads as an empty one. ``test_kanban_linear_secret_release`` puts the
-    real answer back."""
+    none: in the Linear unit suites a home with no store at all reads as an empty one. A store that is there and
+    broken, or turned off, still refuses. ``test_kanban_linear_secret_release`` puts the real answer back."""
     if "test_kanban_linear_" not in request.module.__name__:
         return
-    from agent import redact
+    from agent import redact, secret_served
     real = redact.known_needles
-    monkeypatch.setattr(redact, "known_needles", lambda: real() or (None, {}))
+
+    def needles():
+        root = secret_served._fleet_root()
+        there = any((root / p).exists() for p in ("secrets/op-cache", "state/secret-served", "state/secret-guard-off"))
+        return real() if there else (None, {})
+
+    monkeypatch.setattr(redact, "known_needles", needles)
 
 
 @pytest.fixture(autouse=True)

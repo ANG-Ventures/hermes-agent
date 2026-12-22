@@ -46,9 +46,9 @@ def _has(conn: sqlite3.Connection, table: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone() is not None
 
 
-def known(conn: sqlite3.Connection, digest: str) -> bool:
+def known(conn: Optional[sqlite3.Connection], digest: str) -> bool:
     """A text of this hash was refused for a known secret value in it: barred for good."""
-    return _has(conn, KNOWN_TABLE) and conn.execute(
+    return conn is not None and _has(conn, KNOWN_TABLE) and conn.execute(
         f"SELECT 1 FROM {KNOWN_TABLE} WHERE hash = ?", (digest,)).fetchone() is not None
 
 
@@ -61,20 +61,24 @@ def _mark_known(conn: sqlite3.Connection, digest: str) -> None:
 
 def verdict(text: str, released: Optional[Callable[[], bool]] = None) -> str:
     """THE secret decision for one text about to leave: '' it may, else :data:`PATTERN` (a known secret value, or a
-    pattern match the operator has not ``released``) or :data:`UNREADABLE`. No session of the asking process counts."""
-    from agent.redact import egress_rules, known_secret_classes
+    pattern match the operator has not ``released``; no release covers a redactor that fails) or :data:`UNREADABLE`.
+    No session of the asking process counts."""
+    from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
     classes = known_secret_classes(text)
     if classes is None:
         return UNREADABLE
-    return PATTERN if classes or (egress_rules(text) and not (released and released())) else ""
+    rules = () if classes else egress_rules(text)
+    return PATTERN if classes or rules == REDACTOR_FAILED or (rules and not (released and released())) else ""
 
 
 def note_refused(conn: sqlite3.Connection, text: Optional[str], sent: Optional[str] = None) -> None:
-    """A text just refused: when it (as ``sent``) holds a known secret value, no process may ever release or send it."""
+    """A text just refused: when it holds a known secret value in the form that leaves (``sent``, default ``text``), no
+    process may ever release or send it, in either form."""
     from agent.redact import known_secret_classes
     from hermes_cli.kanban_linear_out import text_hash
     if text and known_secret_classes(sent or text):
-        _mark_known(conn, text_hash(text))
+        for form in {text, sent or text}:
+            _mark_known(conn, text_hash(form))
 
 
 def released(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:
@@ -135,7 +139,7 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
     """Record that ``field`` of ``card`` (``title`` | ``body`` | ``comment:<id>`` | ``author:<id>``) is a false match,
     for its exact current text. Raises ``LinearOutRefused`` with a fixed code; nothing is written then, but for the hash
     of a text found to hold a known secret value."""
-    from agent.redact import REDACTION_UNAVAILABLE, egress_rules, known_secret_classes, redact_for_egress
+    from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
     from hermes_cli import kanban_linear_out as lo
     where = f"{card} {field}"
 
@@ -163,7 +167,7 @@ def release(conn: sqlite3.Connection, card: str, field: str, *, reason: str, ope
             _mark_known(conn, digest)
             raise refuse("linear_known_secret", f"{where} holds a value a secret store knows; it is never releasable, "
                                                 "edit the text")
-        if classes is None or redact_for_egress(text) == REDACTION_UNAVAILABLE:
+        if classes is None or rules == REDACTOR_FAILED:
             raise refuse("linear_secret_store_unreadable", f"{where}: the secret stores or the redactor cannot be read "
                                                            "here, so the text cannot be shown to hold no real secret")
         if not rules:
@@ -181,7 +185,7 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
     ``{card, field, rules, known, length, state, releasable}``, never any part of the text. ``known``: the classes of
     the known secret values in it (``recorded``: refused for one that is gone from the stores). ``copy`` is a disposable
     clone of the board (``kanban_db_connect.linear_dry_run_copy``): a board not enrolled gets a fresh enrollment's cohort in it."""
-    from agent.redact import egress_rules, known_secret_classes
+    from agent.redact import REDACTOR_FAILED, egress_rules, known_secret_classes
     from hermes_cli import kanban_linear_out as lo
     with kb.write_txn(copy):
         if lo._owner_row(copy) is None:
@@ -203,13 +207,14 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
                       (card, f"author:{cid}", "comment", str(cid), "author", author)]
     out = []
     for card, label, kind, key, field, text in texts:
-        rules, classes = list(egress_rules(text or "")), known_secret_classes(text or "")
+        rules, classes = egress_rules(text or ""), known_secret_classes(text or "")
         if classes is None:
             raise lo.LinearOutRefused("linear_secret_store_unreadable", "the secret stores cannot be read here, and "
                                                                         "every text is refused until they can")
         classes = list(classes) or (["recorded"] if known(copy, lo.text_hash(text)) else [])
         if rules or classes:
-            out.append({"card": card, "field": label, "rules": rules, "known": classes, "length": len(text),
-                        "state": RELEASED if released(copy, kind, key, field, text) else REFUSED,
-                        "releasable": not classes and not (kind == "card" and _native(copy, card))})
+            judged = rules != REDACTOR_FAILED   # else no release is made or honoured
+            out.append({"card": card, "field": label, "rules": list(rules), "known": classes, "length": len(text),
+                        "state": RELEASED if judged and released(copy, kind, key, field, text) else REFUSED,
+                        "releasable": judged and not classes and not (kind == "card" and _native(copy, card))})
     return sorted(out, key=lambda t: (t["card"], t["field"]))
