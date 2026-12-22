@@ -273,7 +273,7 @@ Do NOT use cat/head/tail (use read_file), grep/rg/find/ls (use search_files), se
 
 Foreground (default): returns as soon as the command finishes; set timeout to the longest it may take.
 Background: background=true returns a session_id, for servers and for jobs longer than the foreground max. Never use &, nohup, setsid or disown. Collect a bounded job with process(action="wait", timeout=...) or process(action="log"); check a server's readiness in a separate call.
-Waiting: a single foreground sleep of up to 240 s is fine if you set a timeout longer than the sleep and within the foreground max. In a messaging-gateway session a foreground sleep loop is refused: run the loop with background=true and collect it with process(action="wait").
+Waiting: a single foreground sleep of up to 240 s is fine if you set a timeout longer than the sleep and within the foreground max. Never start a sleep with background=true, nor a sleep or polling loop, foreground or background: for a longer wait, check between single sleeps, or collect a bounded job with process(action="wait").
 Use 'workdir' for a per-command cwd, and trust the result's "cwd" field instead of prefixing every command with 'cd'.
 """
 
