@@ -465,6 +465,25 @@ def test_remote_removal_refuses_another_boards_workspace(pool_host):
         assert _rm(busy, pool_host, live, ws) is True
 
 
+def test_remote_removal_uses_the_most_specific_root(pool_host, monkeypatch):
+    """Prism c3bae016c477: with ``kanban.workspaces_root`` set to the default board's
+    legacy root, every other board's root is nested under the default board's."""
+    from hermes_cli import kanban_workspace_policy as kwpol
+    legacy = kb.kanban_home() / "kanban" / "workspaces"
+    monkeypatch.setattr(kwpol, "configured_root", lambda: (legacy, False))
+    kb.create_board(slug="busy", name="Busy")
+    ws = legacy / "busy" / "t_11111111"
+    with kb.connect_closing() as conn:
+        tid, _ = _stranded(conn, pool_host)
+        for foreign in (ws, ws.parent, legacy, legacy.parent):
+            assert kb._remote_scratch_root(conn, foreign) is None, foreign
+            assert _rm(conn, pool_host, tid, foreign) is False, foreign
+        assert kb._remote_scratch_root(conn, legacy / tid) == str(legacy)
+    assert pool_host.calls == []
+    with kb.connect_closing(board="busy") as busy:
+        assert kb._remote_scratch_root(busy, ws) == str(ws.parent)
+
+
 def test_gc_reclaims_stranded_remote_trees_and_asks_each_host_once(pool_host, capsys):
     import argparse
     from hermes_cli import kanban_ops
