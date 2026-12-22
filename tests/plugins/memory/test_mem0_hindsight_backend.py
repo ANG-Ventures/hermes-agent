@@ -79,8 +79,8 @@ class _Mem0(_Fake):
         self.rows = {}
         super().__init__()
 
-    def seed(self, mid, text, **metadata):
-        self.rows[mid] = {"id": mid, "memory": text, "metadata": metadata}
+    def seed(self, mid, text, agent_id=None, **metadata):
+        self.rows[mid] = {"id": mid, "memory": text, "metadata": metadata, "agent_id": agent_id}
 
     def handle(self, method, path, body, params):
         if (method, path) == ("POST", "/memories"):
@@ -89,7 +89,7 @@ class _Mem0(_Fake):
             ids = []
             for t in texts:
                 ids.append(str(uuid.uuid4()))
-                self.seed(ids[-1], t, **(body.get("metadata") or {}))
+                self.seed(ids[-1], t, body.get("agent_id"), **(body.get("metadata") or {}))
             return 200, {"results": [{"id": i} for i in ids]}
         if (method, path) == ("POST", "/search"):
             flt = body.get("filters") or {}
@@ -181,14 +181,17 @@ def stores(monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def make(stores):
+def make(stores, monkeypatch):
     mem0, hs, home = stores
 
-    def _make(backend=None, **extra):
+    def _make(backend=None, profile=None, **extra):
         cfg = {"host": mem0.url, "admin_api_key": "mem0-admin", "user_id": "ace", "agent_id": "apollo",
                "hindsight_host": hs.url, "hindsight_api_key": "hs-key", "capture": "auto",
                "destructive_tools_enabled": True, **({"backend": backend} if backend else {}), **extra}
-        (home / "mem0.json").write_text(json.dumps(cfg))
+        where = home / profile if profile else home
+        where.mkdir(exist_ok=True)
+        monkeypatch.setenv("HERMES_HOME", str(where))
+        (where / "mem0.json").write_text(json.dumps(cfg))
         provider = Mem0MemoryProvider()
         provider.initialize("session")
         return provider
@@ -830,6 +833,135 @@ def test_capture_stats_report_the_hindsight_pipeline(make):
     assert make("hindsight").capture_stats()["queue"]["pending"] == 0
 
 
+def _outage_save(p, mem0, text):
+    """mem0 down: the save is queued for both stores and its Hindsight copy lands."""
+    mem0.stop()
+    assert _call(p, "mem0_conclude", conclusion=text)["queued"] is True
+    _drain(_hs_pipe(p))
+    mem0.start()
+    p._consecutive_failures = 0
+
+
+def test_delete_keeps_what_the_handler_read(stores, make, monkeypatch):
+    mem0, hs, _ = stores
+    mem0.seed("m-1", "the NAS is at .9", capture_idem="k" * 64)
+    hs.retain({"document_id": "k" * 64, "content": "the NAS is at .9"})
+    p, reads, real = make("dual"), [], mem0.handle
+
+    def handle(method, path, body, params):  # only the first read of the row succeeds
+        if method == "GET":
+            reads.append(path)
+            if len(reads) > 1:
+                return 503, {}
+        return real(method, path, body, params)
+    monkeypatch.setattr(mem0, "handle", handle)
+    assert _call(p, "mem0_delete", memory_id="m-1")["deleted"] == 1
+    _drain(_hs_pipe(p))
+    assert hs.docs == {}
+
+
+def test_outage_saves_of_two_agents_are_told_apart(stores, make):
+    mem0, hs, _ = stores
+    a, b = make("dual", "a", agent_id="a"), make("dual", "b", agent_id="b")
+    for p in (a, b):
+        _outage_save(p, mem0, "the NAS is at .10")
+    rows = {}
+    for agent in ("a", "b"):  # both became mem0 rows, with no id map in the profile that deletes
+        rows[agent] = f"m-{agent}"
+        mem0.seed(rows[agent], "the NAS is at .10", agent)
+    docs = {next(t for t in i["tags"] if t.startswith("agent_id:"))[9:]: d for d, i in hs.docs.items()}
+    c = make("dual", "c", agent_id="c")
+    _call(c, "mem0_delete", memory_id=rows["a"])
+    _drain(_hs_pipe(c))
+    assert list(hs.docs) == [docs["b"]]
+
+
+def test_an_outage_save_without_facts_is_deleted_from_another_profile(stores, make):
+    mem0, hs, _ = stores
+    a = make("dual", "a")
+    _outage_save(a, mem0, "the NAS is at .10")
+    hs.facts.clear()
+    _drain(a._capture_pipeline)
+    (mid,) = mem0.rows
+    hs.retain({"document_id": mid, "content": "the NAS is at .10"})  # the import
+    b = make("dual", "b")
+    _call(b, "mem0_delete", memory_id=mid)
+    _drain(_hs_pipe(b))
+    assert hs.docs == {}
+
+
+def test_a_failed_delete_leaves_forgotten_facts_forgotten(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "the old door code"})
+    p = make("hindsight")
+    _call(p, "mem0_forget", memory_id="d", reason="moved")
+    hs.no_route = "DELETE"
+    assert _call(p, "mem0_delete", memory_id="d")["results"][0]["outcome"] == "fail"
+    assert hs.live("d") == []
+    assert _call(p, "mem0_forget", memory_id="d", restore=True)["result"] == "restored"  # reason kept
+
+
+def test_a_settled_duplicate_is_found_by_its_mem0_id_after_the_flip(stores, make):
+    mem0, hs, _ = stores
+    p = make("dual")
+    _outage_save(p, mem0, "the NAS is at .10")
+    _drain(p._capture_pipeline)
+    _drain(_hs_pipe(p))
+    (mid,) = mem0.rows
+    hs.retain({"document_id": mid, "content": "the NAS is at .10"})  # the import
+    _outage_save(p, mem0, "the NAS is at .10")
+    _drain(p._capture_pipeline)
+    _drain(_hs_pipe(p))
+    assert list(hs.docs) == [mid]
+    assert p._hindsight()._sql("SELECT * FROM id_map") == []
+    p._hindsight().map_ids([mid], "x" * 64)  # and a mapping whose document is gone does not hide it
+    assert _call(make("hindsight"), "mem0_delete", memory_id=mid)["deleted"] == 1
+    assert hs.docs == {}
+
+
+def test_a_dual_worker_never_copies_a_mem0_only_save_into_its_bank(stores, make):
+    mem0, hs, _ = stores
+    a, b = make("mem0", "a"), make("dual", "b", user_id="bob")
+    mem0.stop()
+    assert _call(a, "mem0_conclude", conclusion="a private note")["queued"] is True
+    mem0.start()
+    _drain(b._get_capture_pipeline())
+    _drain(_hs_pipe(b))
+    assert [r["memory"] for r in mem0.rows.values()] == ["a private note"]
+    assert hs.calls == [] and _hs_pipe(b)._queue.counts()["done"] == 0
+
+
+@pytest.mark.parametrize("drainer", ["dual", "mem0"])
+def test_an_outage_save_is_settled_in_the_profile_that_made_it(stores, make, drainer):
+    mem0, hs, _ = stores
+    b = make("dual", "b", pin_user_id=True, hindsight_bank="bank-b")
+    _call(b, "mem0_conclude", conclusion="the NAS is at .10")
+    _drain(_hs_pipe(b))
+    (mid,) = mem0.rows
+    _outage_save(b, mem0, "the NAS is at .10")
+    assert len(hs.docs) == 2
+    a = make(drainer, "a", pin_user_id=True, hindsight_bank="bank-a")
+    _drain(a._get_capture_pipeline())
+    if drainer == "dual":
+        assert _hs_pipe(a)._queue.counts()["done"] == _hs_pipe(a)._queue.counts()["pending"] == 0
+    _drain(_hs_pipe(b))
+    assert list(mem0.rows) == list(hs.docs) == [mid]
+    assert hs.banks == {"bank-b"}
+
+
+def test_a_turn_whose_retain_is_not_authorised_is_never_given_up(stores, make, monkeypatch):
+    _, hs, _ = stores
+    p, real = make("dual"), hs.handle
+    monkeypatch.setattr(hs, "handle", lambda method, path, *a: (
+        (403, {}) if (method, path.rsplit("/", 1)[-1]) == ("POST", "memories") else real(method, path, *a)))
+    p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
+    _drain(_hs_pipe(p))  # six attempts
+    assert _hs_pipe(p)._queue.counts()["pending"] == 1
+    monkeypatch.setattr(hs, "handle", real)
+    _drain(_hs_pipe(p))
+    assert len(hs.docs) == 1
+
+
 # ---------------------------------------------------------------- maintenance window
 @pytest.mark.parametrize("backend, in_mem0", [("dual", 1), ("hindsight", 0)])
 def test_window_replay_follows_the_backend(stores, make, backend, in_mem0):
@@ -880,3 +1012,39 @@ def test_window_replay_sends_each_row_to_its_own_profile(stores, make, monkeypat
             if c[0] == "POST" and c[1].endswith("/memories")}
     assert sent == {"bank-a": "fact of a", "bank-b": "fact of b"}
     assert [r["memory"] for r in mem0.rows.values()] == ["fact of c"]
+
+
+def test_window_replay_does_not_overwrite_a_document_that_is_there(stores, make):
+    mem0, hs, home = stores
+    p = make("dual")
+    p.remember("NAS is at .10", supersedes="NAS is at .9")
+    _drain(_hs_pipe(p))
+    (doc,) = hs.docs
+    before = hs.docs[doc]
+    entry = {"user_id": "ace", "agent_id": "apollo", "text": "NAS is at .10", "home": str(home)}
+    window.default_add_fn()(entry)
+    _drain(_hs_pipe(p))
+    assert hs.docs == {doc: before} and "Supersedes" in before["content"]
+    hs.docs.clear()  # missing: repaired with what mem0 has, not with the bare journal text
+    hs.facts.clear()
+    window.default_add_fn()(entry)
+    _drain(_hs_pipe(p))
+    assert hs.docs[doc]["content"] == before["content"] and hs.docs[doc]["metadata"]["supersedes"] == "NAS is at .9"
+
+
+def test_window_closes_from_a_profile_without_a_host_when_no_row_needs_it(stores, make, monkeypatch):
+    _, hs, home = stores
+    monkeypatch.setattr(window, "state_dir", lambda: home / "state")
+    make("hindsight", "a")
+    other = home / "other"
+    other.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other))
+    with pytest.raises(RuntimeError, match="no self-hosted host"):
+        window.default_add_fn()
+    row = {"user_id": "ace", "agent_id": "apollo", "text": "the NAS is at .10", "home": str(home / "a")}
+    window._append_journal(window.journal_path(), row)
+    assert window.close(window.default_add_fn()) == (1, 1) and len(hs.docs) == 1
+    window._append_journal(window.journal_path(), row)
+    window._append_journal(window.journal_path(), {**row, "home": ""})
+    with pytest.raises(RuntimeError, match="no self-hosted host"):
+        window.default_add_fn()

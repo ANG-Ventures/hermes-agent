@@ -30,7 +30,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from . import _FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client
 from .capture_drain import _classify_add_error
 from .capture_pipeline import CapturePipeline
-from .capture_queue import KIND_CONCLUDE
+from .capture_queue import KIND_CONCLUDE, CaptureQueue, conclude_idem_key
 
 logger = logging.getLogger(__name__)
 
@@ -105,8 +105,8 @@ class HindsightClient(_DirectRestMem0Client):
                 return None
             if e.code in (401, 403, 404):
                 # A wrong key, bank or route is ours to fix, not a verdict on the payload. Worded
-                # without "HTTP <code>" so the drain retries the row instead of dead-lettering it.
-                raise RuntimeError(f"Hindsight {method} refused: auth or route problem ({e.code})") from None
+                # without "HTTP <code>" and "refused": the drain gives up on a row for either.
+                raise RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})") from None
             # No response body: a 422 echoes the text it rejected.
             raise RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}") from None
 
@@ -206,7 +206,8 @@ class HindsightClient(_DirectRestMem0Client):
 
     def get(self, memory_id):
         """The document as one row, {} when there is none. Forgotten = its facts are all invalidated."""
-        doc = self._resolve(str(memory_id))
+        *mapped, own = self._docs(memory_id)
+        doc = next((d for d in mapped if self.document_exists(d)), own)
         facts, _ = self._facts(document_id=doc)
         forgotten = False
         if not facts:
@@ -228,13 +229,6 @@ class HindsightClient(_DirectRestMem0Client):
 
     def document_exists(self, doc: str) -> bool:
         return self._request("GET", self._doc_path(doc), missing_ok=True) is not None
-
-    def outage_saves(self, dedup_hash: str) -> List[str]:
-        """Documents of this exact fact that were saved while mem0 was down: named by a sha256 key,
-        because there was no mem0 row id yet."""
-        tag = {"tags": f"dedup_hash:{dedup_hash}", "tags_match": "any_strict"}
-        facts = self._facts(**tag)[0] + self._facts(**tag, state="invalidated")[0]
-        return list(dict.fromkeys(f["document_id"] for f in facts if len(f.get("document_id") or "") == 64))
 
     # ---- writes ------------------------------------------------------------
     def add(self, messages, *, user_id=None, agent_id=None, metadata=None, document_id=None,
@@ -289,7 +283,7 @@ class HindsightClient(_DirectRestMem0Client):
         else:
             raise ValueError("Hindsight update supports forget and restore only")
         for f in facts:
-            self._request("PATCH", f"{self._bank_path}/memories/{f['id']}", body=change, missing_ok=True)
+            self._set_state(f, change)
         return {"id": memory_id, "facts": len(facts)}
 
     def delete(self, memory_id, delete_linked=False):
@@ -301,12 +295,24 @@ class HindsightClient(_DirectRestMem0Client):
         """The document mapped to a mem0 row id, and the one an import may have made under the id."""
         return list(dict.fromkeys((self._resolve(str(memory_id)), str(memory_id))))
 
+    def _set_state(self, fact: dict, change: dict) -> None:
+        self._request("PATCH", f"{self._bank_path}/memories/{fact['id']}", body=change, missing_ok=True)
+
     def _delete_document(self, doc: str) -> None:
         # Hindsight's document delete leaves forgotten and superseded facts in its archive table, and
         # no route deletes them there: move them back first, so they go with the document.
-        for f in self._facts(document_id=doc, state="invalidated")[0]:
-            self._request("PATCH", f"{self._bank_path}/memories/{f['id']}", body={"state": "valid"}, missing_ok=True)
-        self._request("DELETE", self._doc_path(doc), missing_ok=True)
+        hidden = self._facts(document_id=doc, state="invalidated")[0]
+        try:
+            for f in hidden:
+                self._set_state(f, {"state": "valid"})
+            self._request("DELETE", self._doc_path(doc), missing_ok=True)
+        except Exception:
+            for f in hidden:  # the document stays: what was forgotten stays forgotten
+                try:
+                    self._set_state(f, {"state": "invalidated", "reason": f.get("invalidation_reason")})
+                except Exception as e:
+                    logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
+            raise
         if self._facts(document_id=doc, state="invalidated")[0]:
             raise RuntimeError("Hindsight kept archived facts of a deleted document")
 
@@ -384,10 +390,10 @@ class HindsightWriter:
         hit = self._sql("SELECT document_id FROM id_map WHERE mem0_id=?", (memory_id,))
         return hit[0][0] if hit else memory_id
 
-    def settle_conclude(self, mem0_id: str, document_id: str) -> None:
-        """mem0 already holds a save that was queued for both during its outage. Decided at drain
-        time, once the older writes of both documents have landed (``_apply``)."""
-        self._enqueue(f"settle:{uuid.uuid4()}", {"op": "settle", "doc": document_id, "alt_doc": mem0_id})
+    def origin(self, document_id: str) -> Dict[str, str]:
+        """Where a save's Hindsight copy goes: mem0's queue is shared by the profiles of a host, so
+        the one that lands the save in mem0 may have another bank and queue (``settle_outage_save``)."""
+        return {"doc": document_id, "queue": self._db, "target": self.target}
 
     # ---- enqueue -----------------------------------------------------------
     def start_pending(self) -> None:
@@ -413,13 +419,15 @@ class HindsightWriter:
         self.pipe._queue.enqueue(key, {**payload, "key": key}, kind=KIND_CONCLUDE, target=self.target)
         self.pipe.start()
 
-    def enqueue_add(self, text: str, metadata: dict, *, agent_id: str, doc: Optional[str] = None) -> None:
+    def enqueue_add(self, text: str, metadata: dict, *, agent_id: str, doc: Optional[str] = None,
+                    if_missing: bool = False) -> None:
         doc = doc or str(uuid.uuid5(_DOC_NAMESPACE, f"{agent_id}\x1f{' '.join(text.split())}"))
         meta = {"source_turn_at": _iso(None), **metadata}
-        self._enqueue(self._add_key(doc), {"op": "add", "doc": doc, "text": text, "agent_id": agent_id, "metadata": meta})
+        self._enqueue(self._add_key(doc), {"op": "add", "doc": doc, "text": text, "agent_id": agent_id, "metadata": meta,
+                                          "if_missing": if_missing})
 
     def enqueue_change(self, op: str, memory_id: str, *, text: Optional[str] = None,
-                       metadata: Optional[dict] = None) -> None:
+                       metadata: Optional[dict] = None, outage_doc: Optional[str] = None) -> None:
         """op ``update`` (forget / restore / scrub) or ``delete`` of a mem0 row id. ``metadata`` is
         the mem0 row's: it names the document of a row another host wrote (no local id_map entry)."""
         meta = metadata or {}
@@ -428,13 +436,14 @@ class HindsightWriter:
         reason = text if flags.get("forgotten") is True else None
         self._enqueue(f"{op}:{uuid.uuid4()}", {
             "op": op, "doc": str(memory_id), "text": reason, "metadata": flags,
-            "alt_doc": meta.get("capture_idem"), "dedup_hash": meta.get("dedup_hash")})
+            "alt_doc": meta.get("capture_idem"), "outage_doc": outage_doc})
 
     # ---- drain -------------------------------------------------------------
     def _docs(self, payload: dict) -> List[str]:
         """Every document id the row may be stored under, resolved now rather than at enqueue."""
         doc = payload["doc"]
-        ids = (doc,) if payload["op"] == "add" else (self.document_id(doc), doc, payload.get("alt_doc"))
+        ids = (doc,) if payload["op"] == "add" else (
+            self.document_id(doc), doc, payload.get("alt_doc"), payload.get("outage_doc"))
         return list(dict.fromkeys(i for i in ids if i))
 
     def _wait_for_older(self, payload: dict) -> bool:
@@ -456,20 +465,20 @@ class HindsightWriter:
     def _apply(self, payload: dict) -> None:
         op, doc, client = payload["op"], payload["doc"], self.client
         if op == "add":
-            client.add([{"role": "user", "content": payload["text"]}], agent_id=payload["agent_id"],
-                       metadata=payload["metadata"], document_id=doc, wait=True)
+            if not (payload.get("if_missing") and client.document_exists(doc)):
+                client.add([{"role": "user", "content": payload["text"]}], agent_id=payload["agent_id"],
+                           metadata=payload["metadata"], document_id=doc, wait=True)
         elif op == "settle":
             # The mem0 row has its own document: the outage copy is a duplicate that no forget by
             # mem0 id would reach. It has none: the outage copy is its document.
             if client.document_exists(payload["alt_doc"]):
                 client.delete(doc)
+                self._sql("DELETE FROM id_map WHERE document_id=?", (doc,))
             else:
                 self.map_ids([payload["alt_doc"]], doc)
         else:
             docs = self._docs(payload)
             held = [d for d in docs if client.document_exists(d)]
-            if payload.get("dedup_hash"):  # an outage save another profile or host queued
-                held += [d for d in client.outage_saves(payload["dedup_hash"]) if d not in held]
             for d in held:
                 if op == "delete":
                     client.delete(d)
@@ -485,24 +494,59 @@ class HindsightWriter:
         self._on_success()
 
 
+def settle_outage_save(origin: Dict[str, str], mem0_id: str) -> None:
+    """A save queued for both stores during a mem0 outage is now the mem0 row ``mem0_id``. Queued for
+    the profile that made the save, and decided when it drains, after the older writes of both
+    documents (``HindsightWriter._apply``)."""
+    key = f"settle:{uuid.uuid4()}"
+    CaptureQueue(origin["queue"]).enqueue(
+        key, {"op": "settle", "doc": origin["doc"], "alt_doc": mem0_id, "key": key},
+        kind=KIND_CONCLUDE, target=origin["target"])
+
+
 def dual_client_class(mirror: Callable[..., None]) -> type:
     """The mem0 client for backend ``dual``: reads untouched, each write also handed to ``mirror``
     (``Mem0MemoryProvider._mirror``, which never raises)."""
 
     class DualClient(_DirectRestMem0Client):
-        def add(self, messages, *, hindsight_doc=None, **kwargs):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._rows: Dict[str, dict] = {}
+
+        def add(self, messages, *, from_queue=False, **kwargs):
             response = super().add(messages, **kwargs)
             meta = kwargs.get("metadata") or {}
-            if meta.get("capture_idem"):
-                return response  # the turn has its own Hindsight row (sync_turn)
+            if from_queue or meta.get("capture_idem"):
+                return response  # has its own Hindsight row, or comes from a profile without Hindsight
             rows = response.get("results") if isinstance(response, dict) else response
             ids = [r.get("id") for r in rows or [] if isinstance(r, dict) and r.get("id")]
-            if hindsight_doc:  # queued during a mem0 outage: Hindsight already has it
-                mirror("map_ids", ids, hindsight_doc)
-            else:
-                mirror("enqueue_add", messages[0]["content"], meta,
-                       agent_id=kwargs.get("agent_id") or self._agent_id, doc=ids[0] if ids else None)
+            mirror("enqueue_add", messages[0]["content"], meta,
+                   agent_id=kwargs.get("agent_id") or self._agent_id, doc=ids[0] if ids else None)
             return response
+
+        def get(self, memory_id):
+            row = super().get(memory_id)
+            if isinstance(row, dict) and row:
+                if len(self._rows) >= 1000:
+                    self._rows.clear()
+                self._rows[str(memory_id)] = row
+            return row
+
+        def _known(self, memory_id) -> dict:
+            """The row as the forget or delete handler just read it: what names its documents is
+            gone from mem0 once the row is. {} when it cannot be read; the id alone still finds the
+            document of a save or an imported row."""
+            try:
+                return self._rows.pop(str(memory_id), None) or super().get(memory_id) or {}
+            except Exception:
+                return {}
+
+        def _outage_doc(self, row: dict) -> Optional[str]:
+            """The document of this row if it was saved while mem0 was down (``_queue_conclude``)."""
+            meta = row.get("metadata") or {}
+            text = meta.get("original_text") or row.get("memory")
+            agent = row.get("agent_id") or meta.get("agent_id") or self._agent_id
+            return conclude_idem_key(self._user_id, agent, text, self._host) if text else None
 
         def _changed(self, call, *change, **kwargs):
             try:
@@ -517,18 +561,16 @@ def dual_client_class(mirror: Callable[..., None]) -> type:
             return result
 
         def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
+            row = self._known(memory_id)
             return self._changed(
                 lambda: super(DualClient, self).update(memory_id, text=text, metadata=metadata),
-                "update", memory_id, text=text, metadata=metadata)
+                "update", memory_id, text=text, metadata=metadata, outage_doc=self._outage_doc(row))
 
         def delete(self, memory_id, delete_linked=False):
-            try:
-                row = self.get(memory_id)  # its metadata is gone once the row is
-            except Exception:
-                row = None  # the id alone still finds the document of a save or an imported row
+            row = self._known(memory_id)
             return self._changed(
                 lambda: super(DualClient, self).delete(memory_id, delete_linked=delete_linked),
-                "delete", memory_id, metadata=(row or {}).get("metadata"))
+                "delete", memory_id, metadata=row.get("metadata"), outage_doc=self._outage_doc(row))
 
     return DualClient
 
@@ -550,13 +592,14 @@ def window_add_fn(config: Dict[str, Any], backend: str, home: str,
         if backend == "hindsight":
             return writer.client.add([{"role": "user", "content": entry["text"]}], metadata=meta, wait=True)
         result = mem0_add(entry)
-        # Already in mem0 = maybe an earlier replay that failed right here, so it is queued as well:
-        # the same document again, never a second one. A captured turn's row has its turn's document.
+        # Already in mem0 = maybe an earlier replay that failed right here, so the row as mem0 has it
+        # is queued too, for a document that is missing only. A captured turn's row has its turn's.
         row = result.get("row") if isinstance(result, dict) else None
         ids = [r.get("id") for r in ([row] if row else Mem0MemoryProvider._unwrap_results(result))]
         held = (row or {}).get("metadata") or {}
         if not held.get("capture_idem"):
             doc = writer.document_id(ids[0]) if ids else None
-            writer.enqueue_add(entry["text"], meta, agent_id=agent, doc=doc)
+            writer.enqueue_add((row or {}).get("memory") or entry["text"], {**meta, **held}, agent_id=agent,
+                               doc=doc, if_missing=bool(row))
         return result
     return _add

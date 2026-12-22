@@ -260,13 +260,26 @@ def _home_add_fn(home: str) -> AddFn:
     return window_add_fn(cfg, backend, home, _mem0_add_fn(cfg) if backend == "dual" else None)
 
 
+def _only_homed_rows() -> bool:
+    """True when the journal has rows and each names its own profile, so this one's mem0 is not used."""
+    jp, homed = journal_path(), []
+    for path in (jp, jp.with_name(jp.name + REPLAYING_SUFFIX)):
+        if path.exists():
+            for line in filter(str.strip, path.read_text(encoding="utf-8-sig").splitlines()):
+                try:
+                    homed.append(bool(json.loads(line).get("home")))
+                except Exception:
+                    homed.append(False)
+    return bool(homed) and all(homed)
+
+
 def default_add_fn() -> AddFn:
     """A row with a ``home`` goes to that profile's store. One without was journaled on backend
     mem0 and goes to this profile's mem0."""
     from plugins.memory.mem0 import _load_config, _resolve_backend
     cfg = _load_config()
     fns: Dict[str, AddFn] = {}
-    if _resolve_backend(cfg)[0] != "hindsight":
+    if _resolve_backend(cfg)[0] != "hindsight" and (cfg.get("host") or not _only_homed_rows()):
         fns[""] = _mem0_add_fn(cfg)  # no host: refuse before anything is replayed
 
     def _add(entry: Dict[str, Any]) -> Any:

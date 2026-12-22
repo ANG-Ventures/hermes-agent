@@ -2013,7 +2013,10 @@ class Mem0MemoryProvider(MemoryProvider):
                    "queued_at": time.time()}
         key = conclude_idem_key(filters["user_id"], filters["agent_id"], conclusion, self._host)
         if self._backend == "dual":
-            payload["hindsight_doc"] = key  # mem0 has no row id yet: Hindsight stores it under this
+            try:  # mem0 has no row id yet: Hindsight stores it under this key
+                payload["hindsight"] = self._hindsight().origin(key)
+            except Exception as e:
+                logger.error("mem0 backend=dual: Hindsight queue unavailable: %s", _error_fields(e))
         try:
             pipe.enqueue_conclude(key, payload)
         except Exception as e:
@@ -2043,18 +2046,31 @@ class Mem0MemoryProvider(MemoryProvider):
         hits = self._unwrap_results(self._get_client().search_meta_filtered(
             payload.get("text", ""), {"dedup_hash": dedup_hash}, top_k=1))
         live = self._drop_forgotten(hits)
-        if live and self._backend == "dual" and payload.get("hindsight_doc"):
-            self._mirror("settle_conclude", self._mem_id(live[0]), payload["hindsight_doc"])
+        if live and payload.get("hindsight"):
+            self._settle_outage_save(payload["hindsight"], live)
         return bool(live)
+
+    def _settle_outage_save(self, origin: dict, rows: list) -> None:
+        """Tell the profile that queued a save for both stores which mem0 row it is. Never raises."""
+        try:
+            from .hindsight_backend import settle_outage_save
+            for mid in filter(None, (self._mem_id(m) for m in rows)):
+                settle_outage_save(origin, mid)
+        except Exception as e:
+            logger.error("mem0: outage save not settled in Hindsight: %s", _error_fields(e))
+        if self._backend != "mem0":
+            self._mirror("start_pending")
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
         """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
         self._check_queued_host(payload)
-        dual = {"hindsight_doc": payload.get("hindsight_doc")} if self._backend == "dual" else {}
-        self._get_client().add(
+        dual = {"from_queue": True} if self._backend == "dual" else {}
+        response = self._get_client().add(
             [{"role": "user", "content": payload["text"]}],
             user_id=payload.get("user_id"), agent_id=payload.get("agent_id"),
             metadata=dict(payload.get("metadata") or {}), infer=False, **dual)
+        if payload.get("hindsight"):
+            self._settle_outage_save(payload["hindsight"], self._unwrap_results(response))
         self._record_success()
 
     @staticmethod

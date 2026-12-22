@@ -105,10 +105,13 @@ How it works (`hindsight_backend.py`):
   hides or deletes the whole turn's facts in Hindsight. Forget is reversible (`restore`).
 - **Forget and delete** in `hindsight` mode return ids and counts, never stored text (the by-filter preview too; read a
   memory with `mem0_search`). A delete also takes the document's forgotten and superseded facts: they are moved back
-  from Hindsight's archive first, because its document delete leaves them there. The by-filter scope is every document
+  from Hindsight's archive first, because its document delete leaves them there. If the delete then fails they are hidden again. The by-filter scope is every document
   in the bank, including forgotten ones and ones that yielded no fact.
 - **Maintenance window.** A save journaled on `dual` or `hindsight` names its profile's home; replay sends it to that
   profile's store, whichever profile closes the window.
+- **A save made in `dual` while mem0 is down** is stored in Hindsight under a key computed from user, agent, text and mem0
+  host. mem0's queue is shared by the profiles of a host, so any of them may land it in mem0; the profile that made the
+  save then maps the two, or drops the Hindsight copy when the mem0 row already has a document.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`. `keyword_search` has no
   equivalent (always on). Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
