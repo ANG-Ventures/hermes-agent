@@ -493,7 +493,7 @@ def _starvation_inbox(verb: str, slug: str, text: str, *extra: str) -> "Optional
         result = subprocess.run(
             [sys.executable, str(script), verb, "--producer", f"kanban-dispatch:{slug}", *extra],
             input=f"{text}\n-# fault=no-spawns\n-# family=kanban-dispatch:{slug}",
-            text=True, capture_output=True, timeout=5,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -515,17 +515,21 @@ def _resolve_dispatch_starvation(slug: str) -> bool:
 class _BoardStarvation:
     """Zero-spawn episodes per board. Only a spawn, or no ready card, ends one (t_2ce8f50b).
 
-    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause or an
-    unreadable board neither advances nor resets it. The marker file outlives the gateway, so a restart that cures
-    the starvation still resolves the inbox item the old process opened.
+    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause, an
+    unreadable board or only ``requires:``-held ready cards neither advances nor resets it. The marker file
+    outlives the gateway, so a restart that cures the starvation still resolves the inbox item the old process opened.
     """
 
-    LIMIT_S = 1800
+    # Measured on the gateway's dispatcher lines, 2026-12-16 12:48 to 12-21 21:36 (5.4 days, 6,119 lines, this
+    # clock): 5 episodes over 30 min. Two were the t_2ce8f50b fault (house-voice, 232 and 64 min); three were the
+    # default board at 30, 37 and 35 min, each ending by itself. 45 min opens two items, both real.
+    LIMIT_S = 2700
 
     def __init__(self, var_dir) -> None:
         self._var = var_dir
         self._seconds: dict[str, float] = {}
         self._last: dict[str, float] = {}
+        self._open: set[str] = set()  # items this process opened, for when the marker cannot be written
 
     def since(self, slug: str, now: float) -> "Optional[float]":
         return now - self._seconds[slug] if slug in self._seconds else None
@@ -543,23 +547,26 @@ class _BoardStarvation:
         if self._seconds[slug] <= self.LIMIT_S or marker.exists():
             return
         minutes = self._seconds[slug] / 60
-        if not _file_dispatch_starvation(
-                slug, f"Kanban board [{slug}] dispatched no workers for {minutes:.0f}m with {message}"):
-            logger.warning("kanban dispatcher [%s]: starvation inbox item not opened; retrying next tick", slug)
-            return
+        if slug not in self._open:
+            if not _file_dispatch_starvation(
+                    slug, f"Kanban board [{slug}] dispatched no workers for {minutes:.0f}m with {message}"):
+                logger.warning("kanban dispatcher [%s]: starvation inbox item not opened; retrying next tick", slug)
+                return
+            self._open.add(slug)
         try:
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.touch()
-        except OSError as exc:  # the inbox folds the repeat add
+        except OSError as exc:
             logger.warning("kanban dispatcher [%s]: starvation marker not written: %s", slug, exc)
 
     def ended(self, slug: str) -> None:
         self._seconds.pop(slug, None)
         self._last.pop(slug, None)
         marker = self._var / f"dispatch-starved-{slug}"
-        if not marker.exists():
+        if slug not in self._open and not marker.exists():
             return
         if _resolve_dispatch_starvation(slug):
+            self._open.discard(slug)
             marker.unlink(missing_ok=True)
         else:
             logger.warning("kanban dispatcher [%s]: starvation inbox item not resolved; retrying next tick", slug)
@@ -4712,7 +4719,7 @@ class GatewayKanbanWatchersMixin:
                 _now = time.time()
                 if _total > 0 or (slug in _demand_read and _ready == 0):
                     _starvation.ended(slug)
-                elif _ready > 0 and _allowance:
+                elif _ready > _held_by_requires(res) and _allowance:
                     _starvation.starved(slug, _now, (
                         f"allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}"))
                 else:

@@ -1524,7 +1524,9 @@ def _observe_claim(conn, task_id, gate):
         tr = gate.transport.bind(conn)
         obs = tr.observe_native(linear_id(snapshot[2]))
     except Exception as exc:
-        detail = f"{type(exc).__name__}: {' '.join(str(exc).split())[:160]}"
+        from agent.redact import redact_sensitive_text  # the detail reaches task events, the log and the inbox
+        message = redact_sensitive_text(" ".join(str(exc).split()), force=True, redact_url_credentials=True)
+        detail = f"{type(exc).__name__}: {message[:160]}"
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown", detail) from exc
     if not obs.complete or obs.blocked_by is None:
         raise LinearOutRefused("linear_native_unknown", "linear_native_unknown")

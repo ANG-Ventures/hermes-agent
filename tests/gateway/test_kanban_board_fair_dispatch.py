@@ -153,7 +153,7 @@ def starvation(boards, monkeypatch, caplog):
 
     caplog.set_level(logging.INFO)
     boards.ready.update(default=0, **{"subs-ace": 4})
-    st = SimpleNamespace(now=10_000, allowance=16, pause=None, stopped=False, spawn=False,
+    st = SimpleNamespace(now=10_000, allowance=16, pause=None, stopped=False, spawn=False, held=0,
                          filed=[], resolved=[], resolve_ok=True)
     monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (st.allowance, st.pause))
     monkeypatch.setattr(watchers, "_kanban_dispatch_allowed", lambda: not st.stopped)
@@ -169,7 +169,9 @@ def starvation(boards, monkeypatch, caplog):
             res.spawned = [(tid, "alpha", "") for tid in CARDS]
             res.placed = [(tid, "gpu-box") for tid in CARDS]
         elif board == "subs-ace":
-            res.claim_refusals = dict.fromkeys(CARDS, REFUSAL)
+            res.claim_refusals = dict.fromkeys(CARDS[st.held:], REFUSAL)
+            res.placement_affinity = {tid: {"host": "none"} for tid in CARDS[:st.held]}
+            res.placement_waits = dict.fromkeys(CARDS[:st.held], "requires_unsatisfied:gpu")
         return res
 
     monkeypatch.setattr(kbd, "dispatch_once", dispatch)
@@ -199,9 +201,9 @@ def starvation(boards, monkeypatch, caplog):
 @pytest.mark.asyncio
 async def test_board_starvation_opens_one_item_and_a_remote_spawn_resolves_it(starvation, caplog):
     await starvation.run([
-        (0, {}, 0, 0), (1800, {}, 0, 0), (1801, {}, 1, 0), (1900, {}, 1, 0),
-        (2000, {"spawn": True}, 1, 1), (2060, {}, 1, 1),
-        (2100, {"spawn": False}, 1, 1), (3901, {}, 2, 1),
+        (0, {}, 0, 0), (2700, {}, 0, 0), (2701, {}, 1, 0), (2800, {}, 1, 0),
+        (2900, {"spawn": True}, 1, 1), (2960, {}, 1, 1),
+        (3000, {"spawn": False}, 1, 1), (5701, {}, 2, 1),
     ])
     slug, message = starvation.filed[0]
     assert slug == "subs-ace" and set(starvation.resolved) == {"subs-ace"}
@@ -216,11 +218,11 @@ async def test_board_starvation_opens_one_item_and_a_remote_spawn_resolves_it(st
 async def test_a_tick_without_allowance_neither_ends_nor_advances_the_episode(starvation, gap):
     back = {"allowance": 16, "pause": None, "stopped": False}
     await starvation.run([
-        (0, {}, 0, 0), (1200, {}, 0, 0),             # 20 starved minutes
-        (1260, gap, 0, 0),
-        (1320, back, 0, 0), (1900, {}, 0, 0),        # 31.7 min on the wall, 29.7 min starved
-        (1980, {}, 1, 0),                            # 20 + 11 starved minutes
-        (2040, gap, 1, 0), (2100, back, 1, 0),       # and a gap does not close the open item
+        (0, {}, 0, 0), (2100, {}, 0, 0),             # 35 starved minutes
+        (2160, gap, 0, 0),
+        (2220, back, 0, 0), (2800, {}, 0, 0),        # 46.7 min on the wall, 44.7 min starved
+        (2880, {}, 1, 0),                            # 35 + 11 starved minutes
+        (2940, gap, 1, 0), (3000, back, 1, 0),       # and a gap does not close the open item
     ])
 
 
@@ -231,19 +233,43 @@ async def test_no_ready_card_resolves_the_item_and_an_unreadable_board_does_not(
     def unreadable(conn, **kw):
         raise OSError("disk I/O error")
 
-    await starvation.run([(0, {}, 0, 0), (1801, {}, 1, 0)])
+    await starvation.run([(0, {}, 0, 0), (2701, {}, 1, 0)])
     monkeypatch.setattr(kb, "count_spawnable_demand", unreadable)
-    await starvation.run([(1860, {}, 1, 0)])
+    await starvation.run([(2760, {}, 1, 0)])
     monkeypatch.setattr(kb, "count_spawnable_demand", count)
     starvation.ready["subs-ace"] = 0
-    await starvation.run([(1920, {"resolve_ok": False}, 1, 1),   # a failed resolve is tried again
-                          (1980, {"resolve_ok": True}, 1, 2), (2040, {}, 1, 2)])
+    await starvation.run([(2820, {"resolve_ok": False}, 1, 1),   # a failed resolve is tried again
+                          (2880, {"resolve_ok": True}, 1, 2), (2940, {}, 1, 2)])
 
 
 @pytest.mark.asyncio
 async def test_a_restart_that_cures_the_starvation_resolves_the_old_item(starvation):
-    await starvation.run([(0, {}, 0, 0), (1801, {}, 1, 0)])
-    await starvation.run([(1900, {"spawn": True}, 1, 1)])  # a new watcher: nothing carried in memory
+    await starvation.run([(0, {}, 0, 0), (2701, {}, 1, 0)])
+    await starvation.run([(2800, {"spawn": True}, 1, 1)])  # a new watcher: nothing carried in memory
+
+
+@pytest.mark.asyncio
+async def test_only_requires_held_cards_hold_the_episode(starvation):
+    await starvation.run([
+        (0, {"held": 3}, 0, 0), (2100, {}, 0, 0),    # one card of four is not held: 35 starved minutes
+        (2160, {"held": 4}, 0, 0), (9000, {}, 0, 0),
+        (9060, {"held": 0}, 0, 0), (9640, {}, 0, 0), # 44.7 starved minutes
+        (9720, {}, 1, 0), (9780, {"held": 4}, 1, 0), # and an all-held tick does not close the open item
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_marker_write_still_resolves_the_item(starvation, monkeypatch):
+    touch = watchers.Path.touch
+
+    def fail(self, *a, **kw):
+        if self.name.startswith("dispatch-starved-"):
+            raise OSError("read-only file system")
+        return touch(self, *a, **kw)
+
+    monkeypatch.setattr(watchers.Path, "touch", fail)
+    await starvation.run([(0, {}, 0, 0), (2701, {}, 1, 0), (2760, {}, 1, 0),
+                          (2820, {"spawn": True}, 1, 1), (2880, {}, 1, 1)])
 
 
 def test_dispatch_starvation_opens_and_closes_one_inbox_item(monkeypatch):

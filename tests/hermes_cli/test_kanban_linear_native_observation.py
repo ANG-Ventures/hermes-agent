@@ -353,18 +353,28 @@ def test_a_claim_refusal_names_the_exception_behind_it(tmp_path, monkeypatch, al
             assert (payload["reason"], payload.get("detail")) == ("linear_native_unknown", detail)
 
 
-def test_a_claim_refusal_detail_is_one_bounded_line(monkeypatch):
+@pytest.mark.parametrize("message,shown", [
+    ("two\nlines " + "x" * 500, ("two lines " + "x" * 500)[:160]),
+    ("refused for ghp_" + "a1B2" * 9, None),
+    ("GET https://user:hunter2pass@linear.example/graphql failed", None),
+])
+def test_a_claim_refusal_detail_is_one_bounded_redacted_line(monkeypatch, message, shown):
     from types import SimpleNamespace
     from hermes_cli import kanban_linear_out as lo
 
     def bind(conn):
-        raise ValueError("two\nlines " + "x" * 500)
+        raise ValueError(message)
 
     monkeypatch.setattr(lo, "_claim_snapshot", lambda conn, tid: ("e", tid, "r", 1))
     with pytest.raises(lo.LinearOutRefused) as err:
         lo._observe_claim(None, "t_1", SimpleNamespace(enrollment_id="e", transport=SimpleNamespace(bind=bind)))
     assert err.value.code == str(err.value) == "linear_native_unknown"
-    assert err.value.detail == "ValueError: " + ("two lines " + "x" * 500)[:160]
+    assert err.value.detail.startswith("ValueError: ")
+    if shown:
+        assert err.value.detail == "ValueError: " + shown
+    else:
+        assert "a1B2" * 9 not in err.value.detail and "hunter2pass" not in err.value.detail
+        assert err.value.detail != "ValueError: " + message
 
 
 @pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])
