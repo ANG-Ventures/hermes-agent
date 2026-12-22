@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional
 
 from hermes_cli import kanban_db_capability_gap as _gap
+from hermes_cli import kanban_placement_failfast as _pff
 from hermes_cli import kanban_placement_reasons as _pr
 from hermes_cli import kanban_worker_pool as _kwp
 
@@ -263,8 +264,11 @@ def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float
             "(kind IN ('blocked', 'block_loop_detected') AND json_extract(payload,'$.kind') = 'needs_input')) "
             "ORDER BY gap DESC LIMIT 1", (*_R10_EVENTS, rid)).fetchone()
         # A question to the operator may name a file (turns.db): text alone is no gap.
+        # A placement refusal parked needs_input opens with its *_ABSENT line: still a gap.
         if ev is not None and not ev[1]:
-            continue
+            if not _pff.parse_absent(summary):
+                continue
+            ev = None
         # A COMPLETED run is half-done only on positive evidence: a capability
         # event on the run or its ERROR field. Its summary is never evidence:
         # healthy runs say "Updated kanban.db; all tests passed".
