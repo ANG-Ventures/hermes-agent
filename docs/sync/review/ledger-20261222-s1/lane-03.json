@@ -1,0 +1,40 @@
+{
+  "lane": "03",
+  "branch": "parity/s1/lane-03",
+  "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+  "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+  "resolved": [
+    "gateway/shutdown_flush.py",
+    "tests/tui_gateway/test_gui_surface_toolsets.py",
+    "tests/tui_gateway/test_inline_rpc_gil_starvation.py",
+    "tests/tui_gateway/test_tui_gateway_server.py",
+    "tests/hermes_cli/test_pty_session.py",
+    "tui_gateway/contracts/prompt_voice.py",
+    "tui_gateway/contracts/sessions.py",
+    "tui_gateway/methods_prompt.py",
+    "tui_gateway/methods_session.py",
+    "tui_gateway/methods_slash.py",
+    "tui_gateway/methods_tools.py",
+    "tui_gateway/server.py",
+    "tui_gateway/session_lifecycle.py",
+    "hermes_constants_scratch.py",
+    "hermes_state.py",
+    "hermes_state_messages.py",
+    "hermes_state_sessions.py",
+    "hermes_state_usage.py"
+  ],
+  "deleted": [
+    "tests/hermes_state/test_hermes_state.py"
+  ],
+  "extra_edits": [
+    "tests/test_hermes_state_search.py",
+    "tui_gateway/methods_session_branch.py",
+    "hermes_state_coverage.py"
+  ],
+  "followups": [
+    {"file": "agent/message_metadata.py", "needs": "keep fork names OVERSIZED_USER_PROMPT, UNANSWERED_VOICE_NOTE_KEY, WITHHELD_PROMPT"},
+    {"file": "agent/agent_runtime_helpers.py", "needs": "keep upstream's MERGED_DURABLE_ROWS stamp in repair_message_sequence"},
+    {"file": "agent/prompt_builder.py", "needs": "drop the ORG_ACTIVE_MARKER import; the merged agent/skill_utils.py no longer defines it"},
+    {"file": "docs/sync/fork-features.json", "needs": "a row and a drift check for the server.py overrides of split-module helpers"}
+  ]
+}

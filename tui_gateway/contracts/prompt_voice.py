@@ -35,6 +35,7 @@ class PromptSubmitParams(SessionParams):
     queued: bool | None = None  # client queue drain — the busy path must hold it, never redirect/steer
     surface: str | None = None  # a ClientSurface value; unknown values clear the surface
     voice_context: str | None = None  # recent spoken transcript, model input only (voice-live)
+    voice_turn: bool | None = None  # a spoken voice-conversation turn: runs on auxiliary.voice_chat
     # fork (turn_system_context capability, advertised on session.create/resume/info): per-turn trusted
     # metadata appended to the ephemeral system prompt for THIS turn only — never in the user text.
     system_context: str | None = None
