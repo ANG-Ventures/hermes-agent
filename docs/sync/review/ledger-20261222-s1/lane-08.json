@@ -1,0 +1,50 @@
+{
+ "lane": "08",
+ "branch": "parity/s1/lane-08",
+ "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+ "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+ "resolved": [
+  "agent/turn_tool_round.py",
+  "agent/message_metadata.py",
+  "tests/agent/test_shell_hooks.py",
+  "agent/coding_context.py",
+  "agent/turn_usage.py",
+  "tests/agent/test_turn_finalizer_interrupt_alternation.py",
+  "agent/context_compressor.py",
+  "agent/turn_iteration_prep.py",
+  "tests/agent/test_primary_runtime_restore.py",
+  "tests/agent/test_empty_response_recovery_persistence.py",
+  "tests/agent/test_verification_evidence.py",
+  "agent/compression_facade.py",
+  "agent/tool_executor.py",
+  "agent/turn_context.py",
+  "agent/shell_hooks.py",
+  "agent/agent_init.py",
+  "agent/message_sanitization.py",
+  "agent/conversation_loop.py",
+  "agent/turn_recovery.py",
+  "agent/turn_facade_lease.py",
+  "agent/conversation_compression.py",
+  "agent/prompt_builder.py",
+  "agent/agent_runtime_helpers.py"
+ ],
+ "deleted": [
+  "tests/agent/test_run_agent.py"
+ ],
+ "extra_edits": [
+  "agent/agent_init_fallback.py",
+  "agent/conversation_compression_telemetry.py",
+  "tests/run_agent/test_run_agent_tool_exec.py",
+  "tests/run_agent/test_run_agent_conversation.py"
+ ],
+ "followups": [
+  "tests/agent/test_turn_facade_lease.py (no lane, merged without a conflict) needs two upstream cases rewritten or it stalls CI. test_refresh_tick_sqlite_lock_keeps_the_turn: the merged refresh_tick retries inside the tick, so with the real clock it waits about 270 s and then fails; stub lease._backoff_wait and give the db a holder read. test_lock_tolerance_never_outlives_the_committed_row_expiry: its second half holds the write lock around refresh_tick() and expects an interrupt, but the row still names this holder, so the tick never returns. Keep the first half; in the second make the holder read fail (interrupt before expiry) or name a successor (interrupt). See the OPERATOR-DECISION in the ledger.",
+  "tests/agent/test_run_agent_interrupt_hook.py (no lane, new from upstream): delete it. It imports tests.agent.test_run_agent, which stays deleted, so it fails at collection. Its sequential and concurrent cases are ported into tests/run_agent/test_run_agent_tool_exec.py.",
+  "tests/agent/test_turn_user_intervened.py line 11 and tests/agent/test_reasoning_only_stop_persistence.py line 215 (no lane): import _mock_response from tests.run_agent._run_agent_helpers instead of tests.agent.test_run_agent.",
+  "Placeholder wording: upstream changed _INTERRUPTED_PLACEHOLDER from '[response interrupted]' to '[interrupt: no assistant output for this turn]'. Fork tests that pin the old literal should import the constant: tests/agent/test_interrupt_close_flag.py (32, 97), tests/agent/test_interrupt_placeholder_not_replayed.py (64, 91, 102, 194), tests/e2e/test_interrupt_close_owns_transcript_e2e.py (52), tests/gateway/test_resume_flag_roundtrip.py (52), tests/run_agent/test_resume_notice_append_only.py (96). tests/agent/test_replay_echo_retirement.py uses the old literal on purpose.",
+  "tests/agent/test_subagent_compact_skills.py line 53 and tests/tools/test_skill_manage_library_fallback.py line 152: they patch agent.prompt_builder.get_all_skills_dirs, which prompt_builder no longer imports (AttributeError). Patch agent.prompt_builder.get_skill_search_roots to return (tier, dir) pairs.",
+  "agent/voice_turn_route.py / agent/route_binding.py (no lane): reinstall_runtime_snapshot keeps the current reasoning_config when the snapshot holds an explicit None. restore_primary_runtime corrects that for the primary restore; the end of a voice turn does not, so a session with no reasoning config can keep the voice route's. Move the correction into reinstall_runtime_snapshot (test `\"reasoning_config\" in rt`).",
+  "docs/sync/fork-features.json (no lane): add agent/agent_init_fallback.py and agent/route_binding.py to the paths of rows 26 and 27; the announce dedupe field and the primary restore now run through them.",
+  "agent/message_sanitization.py: __all__ names _INTERRUPT_CLOSE_CONTENT, which is defined nowhere. Already so on the fork tip; left alone. `from agent.message_sanitization import *` would fail."
+ ]
+}

@@ -12,8 +12,9 @@ import json
 import logging
 import re
 from functools import partial
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER, hidden_interrupt_placeholder_row
 from agent.message_metadata import DB_ROW_SNAPSHOT
 from agent.vision_message_prep import _provider_model_key
 
@@ -410,8 +411,14 @@ def close_interrupted_tool_sequence(
     ``finalize_turn`` closes this on the happy interrupt path, but the
     retry/backoff/error interrupt aborts in ``conversation_loop`` ``return``
     early and never reach it — this shared helper closes the sequence on all of
-    them. ``final_response`` is usually empty on an interrupt, so an explicit
-    placeholder is used rather than an empty-content assistant turn.
+    them.
+
+    Only the placeholder closes silently: with no real text (or just an interrupt
+    placeholder) the row is hidden from the user: ``api_content`` carries the
+    LLM-visible text (substituted at API-build time by ``substitute_api_content``),
+    ``content=""`` + ``display_kind="hidden"`` keep it out of rendered transcripts.
+    A caller-supplied banner (truncation notices, partial-delivery text) stays
+    visible: it is the turn's only user-facing explanation.
 
     Mutates ``messages`` in place. Returns True if a closing turn was appended.
     """
@@ -439,15 +446,14 @@ def close_interrupted_tool_sequence(
     from agent.message_metadata import append_message
 
     text = text.strip()
-    row: dict = {"role": "assistant", "content": text}
     # Exact template match: a partial answer that only opens with the words is kept as the answer.
-    if not text or is_exact_interrupt_placeholder(text):
+    if not text or text == _INTERRUPTED_PLACEHOLDER or is_exact_interrupt_placeholder(text):
         # No partial text: the interrupt placeholder is cancellation metadata, and a model that
         # sees it as its own prior reply copies it (2026-12-20). Hidden row, empty visible content,
         # a neutral api_content (same shape as the redirect / runaway-repetition placeholder).
-        from agent.agent_runtime_helpers import _INTERRUPTED_PLACEHOLDER
-
-        row.update(content="", display_kind="hidden", api_content=_INTERRUPTED_PLACEHOLDER)
+        row = hidden_interrupt_placeholder_row()
+    else:
+        row = {"role": "assistant", "content": text}
     row.update(_interrupt_close=True, finish_reason=_INTERRUPT_CLOSE_FINISH_REASON)
     append_message(messages, row)
     return True
@@ -455,7 +461,7 @@ def close_interrupted_tool_sequence(
 
 def neutralize_interrupt_placeholder_rows(history: list) -> list:
     """Replay copy of ``history`` where any plain assistant row whose content is exactly an interrupt
-    placeholder carries the neutral ``[response interrupted]`` instead. Rows stored before the hidden
+    placeholder carries the neutral ``_INTERRUPTED_PLACEHOLDER`` instead. Rows stored before the hidden
     close shape (and rows a model wrote by copying one) stop reaching the provider as prose. Every
     other key, including the ``interrupt_close`` flags resume relies on, is kept. Native Responses
     message items (``codex_message_items``, replayed in place of ``content``) get the same text swap.
@@ -707,7 +713,7 @@ __all__ = [
     "strip_images_for_rejecting_model",
     # call_id policy owners
     "deterministic_call_id", "coalesce_tool_call_id", "tool_call_id_variants",
-    "tool_result_id_variants", "uniquify_tool_call_ids",
+    "tool_result_id_variants", "uniquify_tool_call_ids", "normalize_provider_tool_call_ids",
     # reasoning_content policy owners
     "reasoning_echo_family", "matches_reasoning_echo_family", "needs_reasoning_echo",
     "stale_thinking_reaches_wire", "apply_reasoning_content_policy", "reapply_reasoning_echo",
@@ -780,16 +786,19 @@ def coalesce_tool_call_id(tc: Any) -> str:
     return ""
 
 
-def uniquify_tool_call_ids(tool_calls: list) -> list:
-    """Ensure every tool call in one assistant turn has a distinct id.
+def uniquify_tool_call_ids(tool_calls: list, taken: Iterable[str] = ()) -> list:
+    """Ensure every tool call in one assistant turn has an id no other call in the session has.
 
-    Some providers reuse one id across a batch; the pre-API sanitizer then keeps only the
-    first call/result pair per id and strict providers reject duplicates. Later collisions
-    get a deterministic ``<id>_d<n>`` suffix (never uuid4 — cache-prefix stability). Mutates
-    entries (SDK models / SimpleNamespace / dicts) in place. Blank ids are left for the
-    deterministic fallback in ``build_assistant_message``.
+    Some providers reuse one id across a batch, and some name every call ``call_0`` turn after
+    turn; the pre-API sanitizer then keeps only the first call/result pair per id, strict
+    providers reject duplicates, and the desktop binds a tool card to the wrong call. ``taken``
+    is the ids already in this session's history: they are never rewritten (prompt cache), so
+    the incoming call is renamed instead. Collisions get a deterministic ``<id>_d<n>`` suffix
+    (never uuid4 — cache-prefix stability). Mutates entries (SDK models / SimpleNamespace /
+    dicts) in place. Blank ids are left for the deterministic fallback in
+    ``build_assistant_message``.
     """
-    seen: set = set()
+    seen: set = set(taken)
     for tc in tool_calls or []:
         # Same coalescing rule as coalesce_tool_call_id, tolerant of non-string ids.
         raw = _tc_field(tc, "call_id") or _tc_field(tc, "id") or ""
@@ -816,10 +825,52 @@ def uniquify_tool_call_ids(tool_calls: list) -> list:
             continue
         _fn_name = _tc_field(_tc_field(tc, "function"), "name") or "?"
         logger.warning(
-            "Model reused tool call id %s within one turn; renamed the duplicate to %s (tool=%s) to keep "
-            "call/result pairing lossless.", cid, new_id, _fn_name,
+            "Model reused tool call id %s; renamed the duplicate to %s (tool=%s) to keep call/result "
+            "pairing lossless.", cid, new_id, _fn_name,
         )
     return tool_calls
+
+
+_PROVIDER_TOOL_ID_PREFIXES = ("chatcmpl-tool-",)
+
+def normalize_provider_tool_call_ids(tool_calls: list) -> list:
+    """Rewrite known provider ids when a parallel batch would be rejected on replay.
+
+    The digest is deterministic so persisted messages and prompt-cache prefixes remain
+    stable. Composite Responses ids retain their response-item half.
+    """
+    if len(tool_calls or []) < 2:
+        return tool_calls
+    # Gate on the effective id serialization and result pairing use (stripped, blank call_id
+    # falls back to id), not on raw fields.
+    if not all(coalesce_tool_call_id(tc).startswith(_PROVIDER_TOOL_ID_PREFIXES) for tc in tool_calls):
+        return tool_calls
+    logger.warning("Normalized provider-minted parallel tool-call ids for replay compatibility")
+    for tc in tool_calls:
+        # Rewrite each field's call half separately: ``id`` may carry the response-item
+        # half while ``call_id`` is bare, and that half must survive.
+        for key in ("id", "call_id"):
+            value = _tc_field(tc, key)
+            if not isinstance(value, str):
+                continue
+            primary, sep, item = value.strip().partition("|")
+            primary = primary.strip()
+            if not primary.startswith(_PROVIDER_TOOL_ID_PREFIXES):
+                continue
+            # surrogatepass: provider JSON can carry lone surrogates; strict utf-8 would raise,
+            # and errors=replace would collapse distinct ids onto one digest.
+            digest = hashlib.sha256(primary.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+            _set_provider_tool_id(tc, key, f"call_{digest}{sep}{item}")
+    return tool_calls
+
+
+def _set_provider_tool_id(tc: Any, key: str, value: str) -> None:
+    # transports.types.ToolCall exposes call_id as a read-only view of provider_data;
+    # write the backing value so id and call_id stay in agreement.
+    if isinstance(getattr(type(tc), key, None), property) and isinstance(getattr(tc, "provider_data", None), dict):
+        tc.provider_data[key] = value
+    else:
+        _tc_set(tc, key, value)
 
 
 # -- reasoning_content policy: single owner of strip-vs-re-pad; adapters keep only SYNTAX --
@@ -888,6 +939,10 @@ def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_u
     """
     if (api_mode or "") == "codex_responses":
         return False
+    if (api_mode or "") == "anthropic_messages":
+        from agent.anthropic_thinking_policy import native_anthropic_preserves_prior_thinking
+        if native_anthropic_preserves_prior_thinking(base_url, model):
+            return True
     if needs_reasoning_echo(provider, model, base_url):
         return True
     if (api_mode or "") != "anthropic_messages":
@@ -896,6 +951,58 @@ def stale_thinking_reaches_wire(api_mode: Any, provider: Any, model: Any, base_u
 
     enabled, window, _ = resolve_preserve_thinking(provider, requested_provider, base_url)
     return enabled and window == WINDOW_CONTIGUOUS
+
+
+def native_anthropic_accounting_projection(messages: Any) -> tuple[Any, tuple[str, ...]]:
+    """Return the native Anthropic wire shadow plus readable replay thinking out-of-band.
+
+    Canonical history may retain storage-only reasoning alongside signed replay carriers.
+    Native conversion prefers ordered anthropic_content_blocks over reasoning_details and
+    never sends reasoning itself. The generic message estimator therefore receives only
+    ordinary wire-shaped fields, while readable thinking is returned separately for the
+    explicit Anthropic accounting seam. Opaque signature/data bytes are never priced.
+    """
+    if not isinstance(messages, list):
+        return messages, ()
+
+    from agent.anthropic_message_convert import assistant_replay_carrier
+
+    projected = []
+    replayed_thinking: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            projected.append(message)
+            continue
+
+        # Mirror _convert_assistant_message's actual inputs instead of starting
+        # from canonical storage. Context selection is allowed to return canonical
+        # rows, which can contain timestamp/finish_reason/api_content and other
+        # local metadata that native Anthropic never sees.
+        shadow = {"role": "assistant"}
+        for key in ("content", "tool_calls", "reasoning_content", "cache_control"):
+            if key in message:
+                shadow[key] = message[key]
+        # Canonical input (preflight, tail walk) still holds the api_content sidecar that
+        # build_api_messages substitutes into content; post-build input already carries it in
+        # content. Charge it either way: an ordered turn, or a context-selection clone the
+        # converter reads raw, then overcounts, never undercounts.
+        sidecar = message.get("api_content")
+        if isinstance(sidecar, str) and sidecar:
+            shadow["content"] = sidecar
+
+        _, carrier = assistant_replay_carrier(message)
+        # The converter ignores reasoning_content for an ordered turn and only injects it when the
+        # details carrier holds no thinking, so it must not be charged in addition to the carrier.
+        if carrier:
+            shadow.pop("reasoning_content", None)
+
+        replayed_thinking.extend(
+            block["thinking"]
+            for block in carrier
+            if block.get("type") == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"]
+        )
+        projected.append(shadow)
+    return projected, tuple(replayed_thinking)
 
 
 def apply_reasoning_content_policy(source_msg: dict, api_msg: dict, needs_thinking_pad: bool) -> None:
