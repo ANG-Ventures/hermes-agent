@@ -316,36 +316,55 @@ def test_incomplete_native_graph(fake, case):
         assert not obs.complete and obs.blocked_by is None
 
 
-@pytest.mark.parametrize("card_count", [1, 4])
-def test_claim_with_pre_deploy_settings_module(tmp_path, monkeypatch, all_assignees_spawnable, fake, card_count):
-    """A running dispatcher may still have the pre-#1179 settings module in memory."""
+@pytest.mark.parametrize("case,cards", [("raised", 1), ("raised", 4), ("incomplete", 1)])
+def test_a_claim_refusal_names_the_exception_behind_it(tmp_path, monkeypatch, all_assignees_spawnable, fake,
+                                                       case, cards):
+    """t_2ce8f50b: the gateway held the pre-#1179 settings module, so ``bind`` raised, and the refusal said only
+    ``linear_native_unknown``. One card is an earlier tick, four the 17:48:51 one (quota 4, allowance 16)."""
+    import json
+    import types
     from hermes_cli import kanban_db as kb, kanban_backend_setting as settings
+    from hermes_cli.kanban_mirror_egress import synthetic_text
     from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
     from tests.hermes_cli.test_kanban_linear_transport import _rid
     from tests.hermes_cli.test_kanban_linear_w5 import cli
 
     _linear_home(tmp_path, monkeypatch, fake)
-    # One card on earlier ticks, four at 17:48:51 (quota=4, allowance=16).
-    from hermes_cli.kanban_mirror_egress import synthetic_text
-    cards = [_id(cli("create", synthetic_text(i, 3), "--assignee", "lane-a", "--json"))
-             for i in range(card_count)]
+    tids = [_id(cli("create", synthetic_text(i, 3), "--assignee", "lane-a", "--json")) for i in range(cards)]
     with kb.connect_closing() as conn:
-        for tid in cards:
+        for tid in tids:
             iid = _rid(conn, "card", tid)
-            fake.native[iid] = _issue(iid=iid)
-    # Keep the real config parser intact (its old version produced the same
-    # enrollment keys), but make the transport see the old module interface.
-    from types import SimpleNamespace
-    monkeypatch.setattr(lt, "settings", SimpleNamespace(**{
-        k: v for k, v in vars(settings).items() if k != "MORATORIUM_INTAKE_KEY"
-    }))
+            fake.native[iid] = _issue(iid=iid, more=case == "incomplete")
+    detail = None
+    if case == "raised":
+        old = types.ModuleType(settings.__name__)
+        vars(old).update({k: v for k, v in vars(settings).items() if k != "MORATORIUM_INTAKE_KEY"})
+        monkeypatch.setattr(lt, "settings", old)
+        detail = (f"AttributeError: module '{settings.__name__}' has no attribute 'MORATORIUM_INTAKE_KEY'")
     with kb.connect_closing() as conn:
-        result = kb.dispatch_once(conn, board="default", spawn_limit=card_count, reconcile_orphans=False,
+        result = kb.dispatch_once(conn, board="default", spawn_limit=cards, reconcile_orphans=False,
                                   spawn_fn=lambda task, ws, board=None: None)
-        assert result.claim_refusals == {}
-        assert {task_id for task_id, _, _ in result.spawned} == set(cards)
-        assert all(kb.get_task(conn, tid).status == "running" for tid in cards)
-    assert lt.NATIVE_OBSERVATION_OP in fake.ops()
+        line = "linear_native_unknown" + (f" ({detail})" if detail else "")
+        assert result.spawned == [] and result.claim_refusals == dict.fromkeys(tids, line)
+        for tid in tids:
+            assert kb.get_task(conn, tid).status == "ready"
+            payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? "
+                                              "AND kind='claim_rejected' ORDER BY id DESC", (tid,)).fetchone()[0])
+            assert (payload["reason"], payload.get("detail")) == ("linear_native_unknown", detail)
+
+
+def test_a_claim_refusal_detail_is_one_bounded_line(monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_linear_out as lo
+
+    def bind(conn):
+        raise ValueError("two\nlines " + "x" * 500)
+
+    monkeypatch.setattr(lo, "_claim_snapshot", lambda conn, tid: ("e", tid, "r", 1))
+    with pytest.raises(lo.LinearOutRefused) as err:
+        lo._observe_claim(None, "t_1", SimpleNamespace(enrollment_id="e", transport=SimpleNamespace(bind=bind)))
+    assert err.value.code == str(err.value) == "linear_native_unknown"
+    assert err.value.detail == "ValueError: " + ("two lines " + "x" * 500)[:160]
 
 
 @pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])

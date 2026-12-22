@@ -19,6 +19,7 @@ import asyncio
 import contextvars
 import math
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -480,20 +481,85 @@ def _dispatch_starvation_reasons(res) -> str:
     return "; ".join(entries) or ("dispatch_unavailable" if res is None else "no_gate_reported")
 
 
-def _file_dispatch_starvation(slug: str, message: str) -> bool:
-    """Write to the fleet inbox, without paging or escalating later."""
+def _starvation_inbox(verb: str, slug: str, text: str, *extra: str) -> "Optional[str]":
+    """Run one agent-inbox.py verb for the board's starvation item; its stdout, or None when it failed.
+
+    The fault stamp is the item's identity, so the closing receipt finds it whatever the refusals said.
+    """
     from hermes_constants import get_default_hermes_root
 
     script = get_default_hermes_root() / "scripts" / "agent-inbox.py"
     try:
         result = subprocess.run(
-            [sys.executable, str(script), "add", "--producer", f"kanban-dispatch:{slug}",
-             "--sev", "warn", "--record-only"],
-            input=message, text=True, capture_output=True, timeout=5,
+            [sys.executable, str(script), verb, "--producer", f"kanban-dispatch:{slug}", *extra],
+            input=f"{text}\n-# fault=no-spawns\n-# family=kanban-dispatch:{slug}",
+            text=True, capture_output=True, timeout=5,
         )
-        return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _file_dispatch_starvation(slug: str, message: str) -> bool:
+    """Open the board's inbox item. False when none is open (a planned-down window holds it): retry."""
+    out = _starvation_inbox("add", slug, message, "--sev", "warn")
+    return bool(out and re.match(r"[0-9a-f]{12}: ", out))
+
+
+def _resolve_dispatch_starvation(slug: str) -> bool:
+    """Close the board's inbox item; an item triage already resolved is fine."""
+    return _starvation_inbox(
+        "receipt", slug, f"✅ Kanban board [{slug}] dispatches again or has no ready card") is not None
+
+
+class _BoardStarvation:
+    """Zero-spawn episodes per board. Only a spawn, or no ready card, ends one (t_2ce8f50b).
+
+    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause or an
+    unreadable board neither advances nor resets it. The marker file outlives the gateway, so a restart that cures
+    the starvation still resolves the inbox item the old process opened.
+    """
+
+    LIMIT_S = 1800
+
+    def __init__(self, var_dir) -> None:
+        self._var = var_dir
+        self._seconds: dict[str, float] = {}
+        self._last: dict[str, float] = {}
+
+    def since(self, slug: str, now: float) -> "Optional[float]":
+        return now - self._seconds[slug] if slug in self._seconds else None
+
+    def hold(self, slug: str) -> None:
+        self._last.pop(slug, None)
+
+    def starved(self, slug: str, now: float, message: str) -> None:
+        self._seconds[slug] = self._seconds.get(slug, 0.0) + max(0.0, now - self._last.get(slug, now))
+        self._last[slug] = now
+        marker = self._var / f"dispatch-starved-{slug}"
+        if self._seconds[slug] <= self.LIMIT_S or marker.exists():
+            return
+        minutes = self._seconds[slug] / 60
+        if not _file_dispatch_starvation(
+                slug, f"Kanban board [{slug}] dispatched no workers for {minutes:.0f}m with {message}"):
+            logger.warning("kanban dispatcher [%s]: starvation inbox item not opened; retrying next tick", slug)
+            return
+        try:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        except OSError as exc:  # the inbox folds the repeat add
+            logger.warning("kanban dispatcher [%s]: starvation marker not written: %s", slug, exc)
+
+    def ended(self, slug: str) -> None:
+        self._seconds.pop(slug, None)
+        self._last.pop(slug, None)
+        marker = self._var / f"dispatch-starved-{slug}"
+        if not marker.exists():
+            return
+        if _resolve_dispatch_starvation(slug):
+            marker.unlink(missing_ok=True)
+        else:
+            logger.warning("kanban dispatcher [%s]: starvation inbox item not resolved; retrying next tick", slug)
 
 
 def _format_lane_expiry(lane, route, successor="profile default") -> str:
@@ -4297,8 +4363,7 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_load_gate as _klg
         from hermes_cli import kanban_placement_reasons as _kpr
         _board_rr = {"tick": 0}
-        _board_starved_since: dict[str, float] = {}
-        _board_starvation_filed: set[str] = set()
+        _starvation = _BoardStarvation(_kb.kanban_home() / "var")
 
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify
@@ -4544,6 +4609,7 @@ class GatewayKanbanWatchersMixin:
             _requeue_note = _host_recovery_note(load_gate)
             _tick_spawned = 0
             _demand: list[tuple[str, int]] = []
+            _demand_read: set[str] = set()  # boards whose ready count is real, not a 0 for "unread"
             _demand_t0 = time.monotonic()
             if _allowance is not None and not _spawn_paused:
                 _review_on = _kbd.review_dispatch_enabled()
@@ -4569,6 +4635,7 @@ class GatewayKanbanWatchersMixin:
                             default_assignee=default_assignee,
                             include_review=_review_on,
                         )
+                        _demand_read.add(slug)
                     except Exception:
                         _n = 0
                     finally:
@@ -4639,24 +4706,19 @@ class GatewayKanbanWatchersMixin:
                         _ready if _total == 0 else 0, _allowance,
                         _held_by_requires(res), reasons,
                     )
-                if _ready > 0 and _total == 0 and _allowance and not _spawn_paused:
-                    now = time.time()
-                    since = _board_starved_since.setdefault(slug, now)
-                    if now - since > 1800 and slug not in _board_starvation_filed:
-                        message = (f"Kanban board [{slug}] dispatched no workers for {(now - since) / 60:.0f}m "
-                                   f"with allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}")
-                        if _file_dispatch_starvation(slug, message):
-                            _board_starvation_filed.add(slug)
-                        else:
-                            logger.warning("kanban dispatcher [%s]: starvation inbox write failed", slug)
+                _now = time.time()
+                if _total > 0 or (slug in _demand_read and _ready == 0):
+                    _starvation.ended(slug)
+                elif _ready > 0 and _allowance:
+                    _starvation.starved(slug, _now, (
+                        f"allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}"))
                 else:
-                    _board_starved_since.pop(slug, None)
-                    _board_starvation_filed.discard(slug)
+                    _starvation.hold(slug)
                 _board_stats[slug] = {
                     "ready": _ready,
                     "quota": _quota,
                     "spawned": _n,
-                    "starved_since": _board_starved_since.get(slug),
+                    "starved_since": _starvation.since(slug, _now),
                 }
             if _allowance is not None and not _spawn_paused:
                 load_gate.boards = {

@@ -267,7 +267,7 @@ class DispatchResult:
     spawned: list[tuple[str, str, str]] = field(default_factory=list)
     """List of ``(task_id, assignee, workspace_path)`` triples."""
     claim_refusals: dict[str, str] = field(default_factory=dict)
-    """Card id -> claim-door refusal, separate from host placement holds."""
+    """Card id -> claim-door refusal code, then ``(ExceptionClass: message)`` when the door raised."""
     spawn_routes: dict[str, str] = field(default_factory=dict)
     """Effective ``provider/model`` route for each task spawned this tick."""
     spawn_route_sources: dict[str, str] = field(default_factory=dict)
@@ -9074,7 +9074,8 @@ def _dispatch_once_locked(
             code = str(getattr(exc, "code", ""))
             if not code.startswith("linear_"):
                 raise
-            result.claim_refusals[row["id"]] = code
+            detail = getattr(exc, "detail", "")
+            result.claim_refusals[row["id"]] = f"{code} ({detail})" if detail else code
             claimed = None
         if claimed is None:
             if placed_host is not None:
@@ -9678,7 +9679,8 @@ def _dispatch_once_locked(
             code = str(getattr(exc, "code", ""))
             if not code.startswith("linear_"):
                 raise
-            result.claim_refusals[row["id"]] = code
+            detail = getattr(exc, "detail", "")
+            result.claim_refusals[row["id"]] = f"{code} ({detail})" if detail else code
             claimed = None
         if claimed is None:
             if _review_origin_host is not None:

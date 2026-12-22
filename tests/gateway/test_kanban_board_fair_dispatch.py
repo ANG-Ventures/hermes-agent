@@ -142,57 +142,120 @@ async def test_quota_a_board_cannot_use_passes_to_the_next_board(boards, monkeyp
     assert first_tick["subs-ace"][3] == 1, boards.calls
 
 
-@pytest.mark.asyncio
-async def test_board_starvation_files_once_and_remote_spawn_ends_episode(boards, monkeypatch, caplog):
+CARDS = ["t_1dd8b5d8", "t_0c3b4407", "t_cb1d6ae2", "t_138ed5f8"]
+REFUSAL = "linear_native_unknown (AttributeError: module 'settings' has no attribute 'MORATORIUM_INTAKE_KEY')"
+
+
+@pytest.fixture
+def starvation(boards, monkeypatch, caplog):
+    """The 17:48:51 tick (ready=4, quota=4, allowance=16), replayed at chosen times through the real watcher loop."""
+    import time
+
     caplog.set_level(logging.INFO)
     boards.ready.update(default=0, **{"subs-ace": 4})
-    monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (16, None))
-    clock = SimpleNamespace(now=10_000)
-    import time
-    monkeypatch.setattr(watchers, "time", SimpleNamespace(**{**vars(time), "time": lambda: clock.now}))
-    inbox = Mock(return_value=True)
-    monkeypatch.setattr(watchers, "_file_dispatch_starvation", inbox)
-    remote_spawn = False
-    cards = ["t_1dd8b5d8", "t_0c3b4407", "t_cb1d6ae2", "t_138ed5f8"]
+    st = SimpleNamespace(now=10_000, allowance=16, pause=None, spawn=False, filed=[], resolved=[], resolve_ok=True)
+    monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (st.allowance, st.pause))
+    monkeypatch.setattr(watchers, "time", SimpleNamespace(**{**vars(time), "time": lambda: st.now}))
+    monkeypatch.setattr(watchers, "_file_dispatch_starvation",
+                        lambda slug, message: st.filed.append((slug, message)) or True)
+    monkeypatch.setattr(watchers, "_resolve_dispatch_starvation",
+                        lambda slug: st.resolved.append(slug) or st.resolve_ok)
 
     def dispatch(conn, *, board=None, **kw):
         res = kb.DispatchResult()
-        if board == "subs-ace":
-            if remote_spawn:
-                res.spawned = [(tid, "alpha", "") for tid in cards]
-                res.placed = [(tid, "gpu-box") for tid in cards]
-            else:
-                res.claim_refusals = dict.fromkeys(cards, "linear_native_unknown")
+        if board == "subs-ace" and st.spawn:
+            res.spawned = [(tid, "alpha", "") for tid in CARDS]
+            res.placed = [(tid, "gpu-box") for tid in CARDS]
+        elif board == "subs-ace":
+            res.claim_refusals = dict.fromkeys(CARDS, REFUSAL)
         return res
 
     monkeypatch.setattr(kbd, "dispatch_once", dispatch)
-    b = runner()
-    task = asyncio.create_task(b._kanban_dispatcher_watcher())
-    try:
-        _, resume = await boards.clock.paused(task)  # initial wiring delay
-        resume.set_result(None)
-        _, resume = await boards.clock.paused(task)  # first tick completed
-        opened = clock.now
-        for offset, spawn, expected in [(1800, False, 0), (1801, False, 1), (1900, False, 1),
-                                        (2000, True, 1), (2100, False, 1), (3901, False, 2)]:
-            clock.now = opened + offset
-            remote_spawn = spawn
-            resume.set_result(None)
+
+    async def run(steps):
+        """Each step: (seconds since start, state changes, items filed so far, items resolved so far)."""
+        b = runner()
+        task = asyncio.create_task(b._kanban_dispatcher_watcher())
+        sleeps = 1  # one initial wiring delay, then the 2 s interval sleeps in two 1 s slices
+        try:
             _, resume = await boards.clock.paused(task)
-            resume.set_result(None)  # the 2 s interval sleeps in two 1 s slices
-            _, resume = await boards.clock.paused(task)
-            assert inbox.call_count == expected
-    finally:
-        await cancel(task, b)
-    assert all(f"{tid}=linear_native_unknown" in inbox.call_args.args[1] for tid in cards)
+            for offset, changes, filed, resolved in steps:
+                st.now = 10_000 + offset
+                vars(st).update(changes)
+                for _ in range(sleeps):
+                    resume.set_result(None)
+                    _, resume = await boards.clock.paused(task)  # the last one: the tick completed
+                sleeps = 2
+                assert (len(st.filed), len(st.resolved)) == (filed, resolved), offset
+        finally:
+            await cancel(task, b)
+
+    st.run, st.ready = run, boards.ready
+    return st
+
+
+@pytest.mark.asyncio
+async def test_board_starvation_opens_one_item_and_a_remote_spawn_resolves_it(starvation, caplog):
+    await starvation.run([
+        (0, {}, 0, 0), (1800, {}, 0, 0), (1801, {}, 1, 0), (1900, {}, 1, 0),
+        (2000, {"spawn": True}, 1, 1), (2060, {}, 1, 1),
+        (2100, {"spawn": False}, 1, 1), (3901, {}, 2, 1),
+    ])
+    slug, message = starvation.filed[0]
+    assert slug == "subs-ace" and set(starvation.resolved) == {"subs-ace"}
+    assert all(f"{tid}={REFUSAL}" in message for tid in CARDS)
     assert "ready=4 quota=4 spawned=4 starved=0" in caplog.text
-    assert "ready=4 quota=4 spawned=0 starved=4" in caplog.text
+    line = next(r.getMessage() for r in caplog.records if "ready=4 quota=4 spawned=0 starved=4" in r.getMessage())
+    assert all(f"{tid}={REFUSAL}" in line for tid in CARDS)
 
 
-def test_dispatch_starvation_uses_inbox_only(monkeypatch):
-    run = Mock(return_value=SimpleNamespace(returncode=0, stdout="inbox-id: resolved count=1"))
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [{"allowance": 0}, {"pause": "host load"}])
+async def test_a_tick_without_allowance_neither_ends_nor_advances_the_episode(starvation, gap):
+    back = {"allowance": 16, "pause": None}
+    await starvation.run([
+        (0, {}, 0, 0), (1200, {}, 0, 0),             # 20 starved minutes
+        (1260, gap, 0, 0),
+        (1320, back, 0, 0), (1900, {}, 0, 0),        # 31.7 min on the wall, 29.7 min starved
+        (1980, {}, 1, 0),                            # 20 + 11 starved minutes
+        (2040, gap, 1, 0), (2100, back, 1, 0),       # and a gap does not close the open item
+    ])
+
+
+@pytest.mark.asyncio
+async def test_no_ready_card_resolves_the_item_and_an_unreadable_board_does_not(starvation, monkeypatch):
+    count = kb.count_spawnable_demand
+
+    def unreadable(conn, **kw):
+        raise OSError("disk I/O error")
+
+    await starvation.run([(0, {}, 0, 0), (1801, {}, 1, 0)])
+    monkeypatch.setattr(kb, "count_spawnable_demand", unreadable)
+    await starvation.run([(1860, {}, 1, 0)])
+    monkeypatch.setattr(kb, "count_spawnable_demand", count)
+    starvation.ready["subs-ace"] = 0
+    await starvation.run([(1920, {"resolve_ok": False}, 1, 1),   # a failed resolve is tried again
+                          (1980, {"resolve_ok": True}, 1, 2), (2040, {}, 1, 2)])
+
+
+@pytest.mark.asyncio
+async def test_a_restart_that_cures_the_starvation_resolves_the_old_item(starvation):
+    await starvation.run([(0, {}, 0, 0), (1801, {}, 1, 0)])
+    await starvation.run([(1900, {"spawn": True}, 1, 1)])  # a new watcher: nothing carried in memory
+
+
+def test_dispatch_starvation_opens_and_closes_one_inbox_item(monkeypatch):
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout="0123456789ab: open count=1\n"))
     monkeypatch.setattr(watchers.subprocess, "run", run)
+    stamp = "\n-# fault=no-spawns\n-# family=kanban-dispatch:house-voice"
     assert watchers._file_dispatch_starvation("house-voice", "dispatch stalled")
-    assert run.call_args.args[0][2:] == ["add", "--producer", "kanban-dispatch:house-voice",
-                                        "--sev", "warn", "--record-only"]
-    assert run.call_args.kwargs["input"] == "dispatch stalled"
+    assert run.call_args.args[0][2:] == ["add", "--producer", "kanban-dispatch:house-voice", "--sev", "warn"]
+    assert run.call_args.kwargs["input"] == "dispatch stalled" + stamp
+    assert watchers._resolve_dispatch_starvation("house-voice")
+    assert run.call_args.args[0][2:] == ["receipt", "--producer", "kanban-dispatch:house-voice"]
+    assert run.call_args.kwargs["input"].startswith("✅ ") and run.call_args.kwargs["input"].endswith(stamp)
+    run.return_value.stdout = "held: agent log /x\n"   # planned-down window: nothing is open yet
+    assert not watchers._file_dispatch_starvation("house-voice", "dispatch stalled")
+    run.return_value.returncode = 3                    # split disabled
+    assert not watchers._file_dispatch_starvation("house-voice", "dispatch stalled")
+    assert not watchers._resolve_dispatch_starvation("house-voice")
