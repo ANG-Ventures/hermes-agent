@@ -1,0 +1,243 @@
+[
+  {
+    "id": "C02",
+    "feature": "Cron runtime fields in runtime_state.db; jobs.json + db copied, restored and moved as one pair",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[list]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[id-keyed]",
+        "existing": false
+      },
+      {
+        "id": "tests/hermes_cli/test_profile_distribution.py::TestInstall::test_install_pauses_shipped_cron_jobs_and_skips_runtime_state",
+        "existing": true
+      },
+      {
+        "id": "tests/hermes_cli/test_profile_distribution.py::TestUpdate::test_update_merges_cron_jobs_without_losing_local_state",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_store_pair_lint.py::test_no_pair_file_handling_outside_store_pair",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "hermes_cli/profile_distribution.py::_merge_cron_store",
+        "producer": "cron.store_pair",
+        "removed": "read_definitions(src) -> []",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[list]",
+          "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[id-keyed]",
+          "tests/hermes_cli/test_profile_distribution.py::TestInstall::test_install_pauses_shipped_cron_jobs_and_skips_runtime_state",
+          "tests/hermes_cli/test_profile_distribution.py::TestUpdate::test_update_merges_cron_jobs_without_losing_local_state"
+        ],
+        "failure": "AssertionError: the shipped cron job did not reach the installed profile"
+      },
+      {
+        "consumer": "hermes_cli/profile_distribution.py::_merge_cron_store",
+        "producer": "cron.store_pair",
+        "removed": "read_definitions(src) -> load_jobs() on the author's own store (existing tests stayed green)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[id-keyed]"
+        ],
+        "failure": "AssertionError: profile install wrote to the author's own cron store: ['jobs.json', 'runtime_state.db-shm', 'runtime_state.db-wal']"
+      },
+      {
+        "consumer": "hermes_cli/profile_distribution.py::_merge_cron_store",
+        "producer": "cron.store_pair",
+        "removed": "read_definitions(src) -> json.loads(src.read_text())['jobs'] (existing tests stayed green)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[id-keyed]"
+        ],
+        "failure": "AttributeError: 'str' object has no attribute 'get'"
+      },
+      {
+        "consumer": "hermes_cli/profile_distribution.py::_merge_cron_store",
+        "producer": "cron.store_pair",
+        "removed": "reverted to the body before #2331 (inline private copy; same result for the user, so only the lint goes red)",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_store_pair_lint.py::test_no_pair_file_handling_outside_store_pair"
+        ],
+        "failure": "AssertionError: I4: only cron/store_pair.py may copy/move/replace/rename/open-for-write jobs.json or runtime_state.db"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "C05",
+    "feature": "Cron deliveries to #alerts and #logs take the audience split, digest spool and once-a-day fallback notice",
+    "nodeids": [
+      {
+        "id": "tests/gateway/test_route_notice_alerts_mute.py::test_route_notice_in_logs_writes_agent_log_and_posts_nothing",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_cron_alerts_audience_gate.py::test_agent_audience_alerts_row_goes_to_inbox_not_posted",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_cron_logs_audience_gate.py::test_agent_row_writes_one_log_row_and_posts_nothing",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_cron_logs_digest_gate.py::test_green_no_agent_logs_row_is_spooled_not_posted",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_wake_budget_and_digest.py::test_deadman_page_for_a_queued_card_takes_no_slot_and_is_recorded_once",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_kanban_wake_coalescing.py::test_cap_refusal_files_one_inbox_item_per_episode",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/response_filters.py::write_route_notice_agent_log",
+        "producer": "cron.fork_ext.alerts_audience_gate",
+        "removed": "fleet library lookup -> None; also its call in gateway/run_turn_runner.py removed",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_route_notice_alerts_mute.py::test_route_notice_in_logs_writes_agent_log_and_posts_nothing"
+        ],
+        "failure": "assert 0 == 1 (agent-log rows)"
+      },
+      {
+        "consumer": "cron/scheduler_delivery.py::_deliver_result",
+        "producer": "cron.fork_ext.alerts_audience_gate",
+        "removed": "maybe_inbox branch disabled",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_cron_alerts_audience_gate.py::test_agent_audience_alerts_row_goes_to_inbox_not_posted"
+        ],
+        "failure": "AssertionError: Expected 'mock' to not have been called. Called 1 times. (the line was posted to #alerts)"
+      },
+      {
+        "consumer": "gateway/wake.py::record_deadman_suppression",
+        "producer": "cron.fork_ext.alerts_audience_gate",
+        "removed": "fleet library lookup -> None; also its call in gateway/run_busy.py removed",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_wake_budget_and_digest.py::test_deadman_page_for_a_queued_card_takes_no_slot_and_is_recorded_once"
+        ],
+        "failure": "AssertionError: [] (no agent-inbox item)"
+      },
+      {
+        "consumer": "gateway/wake.py::record_wake_refusal",
+        "producer": "cron.fork_ext.alerts_audience_gate",
+        "removed": "fleet library lookup -> None; also its call in gateway/run_busy.py removed",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_kanban_wake_coalescing.py::test_cap_refusal_files_one_inbox_item_per_episode"
+        ],
+        "failure": "AssertionError: [] (no agent-inbox item)"
+      },
+      {
+        "consumer": "cron/scheduler_delivery.py::_deliver_result",
+        "producer": "cron.fork_ext.logs_audience_gate",
+        "removed": "logs_audience(...) -> None",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_cron_logs_audience_gate.py::test_agent_row_writes_one_log_row_and_posts_nothing"
+        ],
+        "failure": "AssertionError: Expected 'mock' to not have been called. Called 1 times. (the line was posted to #logs)"
+      },
+      {
+        "consumer": "cron/scheduler_delivery.py::_deliver_result",
+        "producer": "cron.fork_ext.logs_digest_gate",
+        "removed": "maybe_spool branch disabled",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_cron_logs_digest_gate.py::test_green_no_agent_logs_row_is_spooled_not_posted"
+        ],
+        "failure": "AssertionError: Expected 'mock' to not have been called. Called 1 times. (the line was posted to #logs)"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "C08",
+    "feature": "Per-job fallback chain pinned to the job's provider, cross-provider opt-in with a loud alert, per-job api_max_retries",
+    "nodeids": [
+      {
+        "id": "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_uses_job_declared_chain",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_without_job_chain_keeps_global_chain",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_cron_pinned_job_fallback.py::test_pinned_job_dns_blip_does_not_land_on_the_global_chain",
+        "existing": true
+      },
+      {
+        "id": "tests/cron/test_codex_execution_paths.py::test_cron_per_job_api_max_retries_override",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "cron/scheduler.py::_job_fallback_chain",
+        "producer": "commit 6ae6cbe84",
+        "removed": "body replaced by upstream's scoped_fallback_chain rule (the job's own chain ignored)",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_uses_job_declared_chain",
+          "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_without_job_chain_keeps_global_chain"
+        ],
+        "failure": "AssertionError: [blocked_config] provider credential missing: Codex credential is in cooldown."
+      },
+      {
+        "consumer": "cron/scheduler.py::_job_fallback_chain",
+        "producer": "commit 6ae6cbe84",
+        "removed": "the job's own `fallback` ignored, global chain used",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_uses_job_declared_chain"
+        ],
+        "failure": "AssertionError: assert 'global-pool' not in ['openai-codex', 'global-pool']"
+      },
+      {
+        "consumer": "cron/scheduler.py::_job_fallback_chain",
+        "producer": "commit 6ae6cbe84",
+        "removed": "pin filter removed",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_cron_pinned_job_fallback.py::test_pinned_job_dns_blip_does_not_land_on_the_global_chain"
+        ],
+        "failure": "assert True is False (the pinned job ran on the global chain)"
+      },
+      {
+        "consumer": "cron/scheduler.py::_filter_fallback_chain_for_pinned_job",
+        "producer": "cross-provider opt-in",
+        "removed": "allow_cross_provider_fallback ignored",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_uses_job_declared_chain"
+        ],
+        "failure": "AssertionError: RuntimeError: Codex credential is in cooldown."
+      },
+      {
+        "consumer": "cron/scheduler.py (per-job api_max_retries block)",
+        "producer": "per-job api_max_retries",
+        "removed": "job.get('api_max_retries') -> None",
+        "red": true,
+        "red_by": [
+          "tests/cron/test_codex_execution_paths.py::test_cron_per_job_api_max_retries_override"
+        ],
+        "failure": "assert 3 == 6"
+      }
+    ],
+    "not_covered": []
+  }
+]
