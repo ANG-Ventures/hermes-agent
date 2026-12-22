@@ -156,3 +156,48 @@ async def test_a_resumed_message_is_found_under_the_day_it_was_sent(db, monkeypa
     (hit,) = answer["results"]
     found_at = datetime.fromtimestamp(hit["timestamp"], tz=timezone.utc)
     assert found_at.date().isoformat() == "2025-03-04", f"the search dates a 2025-03-04 message {found_at:%Y-%m-%d}"
+
+
+# ---- the host's two "did this tool change anything?" tables know the engine's tools ----
+
+
+@pytest.fixture
+def lcm_calls(db):
+    """One in-flight call per tool the engine offers."""
+    from agent.memory_manager import normalize_tool_schema
+    from plugins.context_engine import load_context_engine
+    engine = load_context_engine("lcm")
+    try:
+        names = sorted(normalize_tool_schema(schema)["name"] for schema in engine.get_tool_schemas())
+    finally:
+        engine.shutdown()
+    assert "lcm_grep" in names
+    return [{"id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": "{}"}}
+            for i, name in enumerate(names)]
+
+
+def test_a_restart_during_an_lcm_search_tells_the_agent_to_run_it_again(db, lcm_calls):
+    # RED if gateway/auto_resume.py drops the lcm_* names from its read-only list.
+    from gateway.auto_resume import assess_interrupted_turn, describe_inflight_tool_calls
+    db.create_session(SESSION, source="discord", model="test-model")
+    db.append_message(SESSION, "user", "find the locker word")
+    db.append_message(SESSION, "assistant", "", tool_calls=lcm_calls)
+    rows = db.get_messages_as_conversation(SESSION)
+    note = describe_inflight_tool_calls(rows)
+    assert "lcm_" in note and "may have taken effect" not in note, note
+    assessment = assess_interrupted_turn(db.get_messages(SESSION))
+    assert assessment.auto_eligible, assessment
+
+
+def test_a_turn_that_only_searched_lcm_does_not_restart_the_goal_loop(db, lcm_calls, monkeypatch):
+    # RED if hermes_cli/goal_turn_effects.py drops the lcm_* rows: a search counts as a write.
+    from hermes_cli import goals
+    from hermes_cli.goal_turn_effects import turn_effect_for_result
+    monkeypatch.setattr(goals, "_DB_CACHE", {})
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more to do", False, None, False))
+    goal = goals.GoalManager(SESSION)
+    goal.set("land the queue")
+    messages = [{"role": "user", "content": "[kanban] card changed"},
+                {"role": "assistant", "content": "", "tool_calls": lcm_calls}]
+    decision = goal.evaluate_after_turn("seen", turn_effect=turn_effect_for_result({"history_offset": 1}, messages))
+    assert not decision["should_continue"], f"a read-only turn queued another goal turn: {decision}"
