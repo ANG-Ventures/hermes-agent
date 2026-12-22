@@ -417,3 +417,47 @@ def test_add_committed_flag_blocks_deadletter_after_reap_reset(q):
     assert q.counts()["dead"] == 0                 # add_committed prevented abandonment despite attempts=0
     assert store.add_calls == 0
     assert any("IDEM-CHECK STUCK" in a for a in alerts), f"expected escalation, got {alerts}"
+
+
+
+def test_embedder_outage_502_503_requeues_without_spending_attempts(q):
+    """t_313f7eb8: the mem0 server answers 502 (upstream_error) when its embedder fails, e.g. the
+    openai-elr embeddings door's 503 embeddings_pool_unavailable. Such an outage must not burn the
+    row's attempt budget: once outage retries had spent it, ONE pre-send failure (mem0 recreated
+    during the switch-on) dead-lettered the turn. No AMBIGUOUS escalation for an outage either."""
+    import time as _t
+    alerts = []
+    errors = [RuntimeError("Mem0 self-host REST POST /memories failed: HTTP 502 Bad Gateway: upstream"),
+              RuntimeError("Mem0 self-host REST POST /memories failed: HTTP 503 Service Unavailable")] * 3
+    errors.append(ConnectionRefusedError("connection refused"))
+    store = FakeStore()
+    orig_add = store.add
+
+    def add(messages, kwargs):
+        if errors:
+            raise errors.pop(0)
+        return orig_add(messages, kwargs)
+    store.add = add
+    w = make_worker(q, store, max_attempts=5, backoff_base_s=30.0, alert_fn=alerts.append)
+    key = _enq(q, "User prefers dark mode.")
+
+    def row():
+        return q._connect().execute("SELECT * FROM capture_queue WHERE idem_key=?", (key,)).fetchone()
+
+    w.drain_once()
+    r = row()
+    assert r["attempts"] == 0, "an outage 502 spent an attempt"
+    assert round(r["next_attempt_at"] - r["updated_at"]) == 30        # fresh row: base backoff
+    for _ in range(5):                                                # 2 more 502s, 3 503s
+        q._connect().execute("UPDATE capture_queue SET next_attempt_at=0, created_at=? WHERE idem_key=?",
+                             (_t.time() - 4 * 3600, key))             # the outage is 4 h old
+        w.drain_once()
+        r = row()
+        assert r["status"] == "pending" and r["attempts"] == 0, "an outage 502/503 spent an attempt"
+    assert round(r["next_attempt_at"] - r["updated_at"]) == 3600      # long outage: capped backoff
+    q._connect().execute("UPDATE capture_queue SET next_attempt_at=0 WHERE idem_key=?", (key,))
+    w.drain_once()                                                    # connection refused (pre-send)
+    assert q.counts()["dead"] == 0 and row()["attempts"] == 1
+    assert not any("AMBIGUOUS" in a for a in alerts) and w.stats["scrub_dead"] == 0
+    q._connect().execute("UPDATE capture_queue SET next_attempt_at=0 WHERE idem_key=?", (key,))
+    assert w.drain_once() is True and q.counts()["done"] == 1
