@@ -8,9 +8,10 @@ OLD dependencies already cached in ``sys.modules`` -> ``ImportError: cannot
 import name ...`` on every call through that path (Aegis, 2026-09-28:
 ``agent.chat_completion_helpers`` new, ``agent.fork_ext.relay_headers`` old).
 
-``preload_first_party_modules()`` runs at the end of gateway startup, while the
-tree on disk still matches what booted, and imports every module under the
-first-party roots.  Every later lazy import then hits ``sys.modules`` instead of
+``run_boot_preload()`` is called by ``gateway.run.start_gateway`` before MCP
+discovery, while the tree on disk still matches what booted, and imports every
+module under the first-party roots.  ``HERMES_GATEWAY_BOOT_PRELOAD=0`` turns it off
+(read at boot).  Every later lazy import then hits ``sys.modules`` instead of
 disk.  It is deliberately a deterministic walk, not a curated list: a new lazy
 import site is covered the moment its target lives under a walked root.
 ``tests/gateway/test_boot_preload.py`` pins that with an AST lint.
@@ -27,7 +28,7 @@ from __future__ import annotations
 
 import importlib
 import logging
-
+import os
 import sys
 import time
 from pathlib import Path
@@ -36,6 +37,8 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+PRELOAD_ENV = "HERMES_GATEWAY_BOOT_PRELOAD"  # 0/false/no/off disables; default on
 
 # First-party packages (mirrors [tool.setuptools.packages.find] in pyproject.toml).
 PRELOAD_PACKAGES: tuple[str, ...] = (
@@ -239,3 +242,21 @@ def preload_first_party_modules(project_root: Path = _PROJECT_ROOT) -> dict:
         "skipped": skipped,
         "elapsed_ms": elapsed_ms,
     }
+
+
+def run_boot_preload() -> None:
+    """Gateway boot entry point: preload unless switched off, then check the checkout held still.
+
+    The commit is compared with the one ``start_gateway`` recorded on entry. If it changed, this
+    process already mixes two versions; that is one ERROR line and nothing else happens.
+    """
+    if os.environ.get(PRELOAD_ENV, "").strip().lower() in {"0", "false", "no", "off"}:
+        logger.info("PHASE=boot_preload off (%s)", PRELOAD_ENV)
+        return
+    preload_first_party_modules()
+    from gateway.code_skew import detect_code_skew
+
+    moved = detect_code_skew()
+    if moved:
+        logger.error(
+            "PHASE=boot_preload checkout moved during boot: %s -> %s; this process may mix both versions", *moved)
