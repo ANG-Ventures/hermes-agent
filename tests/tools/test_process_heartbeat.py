@@ -81,7 +81,8 @@ def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypat
     session.append_output("late\n")
     session._heartbeat_last = 0.0
     witness = pr.ProcessSession(id="proc_witness", command="sleep 600", heartbeat_seconds=1)
-    registry._running[witness.id] = witness
+    with registry._lock:
+        registry._running[witness.id] = witness
     for n in (1, 2):
         witness.append_output("tick\n")
         witness._heartbeat_last = 0.0
