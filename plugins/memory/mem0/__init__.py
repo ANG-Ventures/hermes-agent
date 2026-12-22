@@ -422,6 +422,24 @@ def _load_config() -> dict:
     return config
 
 
+def _resolve_backend(config: Optional[dict]) -> tuple:
+    """(backend, problem) from mem0.json ``backend``: "mem0" (absent = this), "dual", "hindsight".
+    A value that cannot work (unknown, no hindsight_host, dual without a self-hosted mem0) stays
+    on "mem0" and names the problem."""
+    cfg = config or {}
+    value = str(cfg.get("backend") or "mem0").strip().lower()
+    problem = ""
+    if value == "mem0":
+        return value, problem
+    if value not in ("dual", "hindsight"):
+        problem = "not one of mem0, dual, hindsight"
+    elif not str(cfg.get("hindsight_host") or "").strip():
+        problem = "hindsight_host is not set"
+    elif value == "dual" and not str(cfg.get("host") or "").strip():
+        problem = "dual needs a self-hosted mem0 host"
+    return ("mem0" if problem else value), problem
+
+
 def _url_origin(url: str) -> str:
     """scheme://host[:port] of a URL, for logs: userinfo, path and query are dropped (a configured
     host may carry credentials). Never raises."""
@@ -449,6 +467,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
+
+    _LABEL = "Mem0 self-host REST"
 
     def __init__(self, host: str, admin_api_key: str, agent_id: str, user_id: str = "",
                  ca_bundle: str = "", key_refresh: Optional[Callable[[], Optional[str]]] = None):
@@ -531,7 +551,7 @@ class _DirectRestMem0Client:
                       params: Optional[dict] = None,
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
-                      deadline: Optional[float] = None) -> Any:
+                      deadline: Optional[float] = None, timeout: float = 30) -> Any:
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -558,18 +578,18 @@ class _DirectRestMem0Client:
                     extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
             else:
                 if follow_redirects:
-                    opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
+                    opened = urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
                 else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
                     opened = urllib.request.build_opener(
                         urllib.request.HTTPSHandler(context=self._ssl_context),
-                        _NoRedirectHandler()).open(req, timeout=30)
+                        _NoRedirectHandler()).open(req, timeout=timeout)
                 with opened as resp:
                     raw = resp.read()
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
                 raise
             raise RuntimeError(
-                f"Mem0 self-host REST {method} {path} failed: {e.reason}"
+                f"{self._LABEL} {method} {path} failed: {e.reason}"
             ) from e
 
         if not raw:
@@ -578,7 +598,7 @@ class _DirectRestMem0Client:
             return json.loads(raw.decode("utf-8"))
         except ValueError as e:
             raise RuntimeError(
-                f"Mem0 self-host REST {method} {path} returned invalid JSON"
+                f"{self._LABEL} {method} {path} returned invalid JSON"
             ) from e
 
     def add(self, messages, **kwargs):
@@ -863,6 +883,11 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def __init__(self):
         self._config = None
+        # mem0.json `backend`: mem0 (default) | dual | hindsight, read once at initialize().
+        # On mem0 nothing in hindsight_backend runs.
+        self._backend = "mem0"
+        self._hindsight_writer = None
+        self._hindsight_lock = threading.Lock()
         self._client = None
         self._client_lock = threading.Lock()
         self._api_key = ""
@@ -935,6 +960,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def is_available(self) -> bool:
         cfg = _load_config()
+        if _resolve_backend(cfg)[0] == "hindsight":
+            return True
         host = str(cfg.get("host", "") or "").strip()
         if host:
             return bool(str(cfg.get("admin_api_key", "") or "").strip())
@@ -974,8 +1001,15 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._client_lock:
             if self._client is not None:
                 return self._client
+            if self._backend == "hindsight":
+                self._client = self._hindsight().client
+                return self._client
             if self._host:
-                self._client = _DirectRestMem0Client(
+                client_cls = _DirectRestMem0Client
+                if self._backend == "dual":
+                    from .hindsight_backend import dual_client_class
+                    client_cls = dual_client_class(self._mirror)
+                self._client = client_cls(
                     self._host, self._admin_api_key, self._agent_id, self._user_id,
                     ca_bundle=self._ca_bundle, key_refresh=self._reread_admin_key_if_rotated,
                 )
@@ -1009,6 +1043,31 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._client
             except ImportError:
                 raise RuntimeError("mem0 package not installed. Run: pip install mem0ai")
+
+    def _hindsight(self):
+        """The Hindsight side (client, its own queue and drain worker). Never called on backend mem0."""
+        with self._hindsight_lock:
+            if self._hindsight_writer is None:
+                from .hindsight_backend import HindsightWriter
+                only = self._backend == "hindsight"
+                self._hindsight_writer = HindsightWriter(
+                    self._config, user_id=self._user_id, agent_id=self._agent_id,
+                    write_filters=self._write_filters(write_kind="auto"),
+                    capture_on_fn=lambda: capture_is_on(self._live_capture()),
+                    # dual: Hindsight's outage never moves mem0's breaker, nor the reverse.
+                    breaker_open_fn=self._is_breaker_open if only else None,
+                    on_success=self._record_success if only else None,
+                    router=self._build_capture_router() if only else None)
+            return self._hindsight_writer
+
+    def _mirror(self, op: str, *args, **kwargs) -> None:
+        """Hand one write to the Hindsight side's durable queue. Never raises, so a Hindsight fault
+        cannot fail a turn or, in dual, a mem0 write."""
+        try:
+            getattr(self._hindsight(), op)(*args, **kwargs)
+        except Exception as e:
+            logger.error("mem0 backend=%s: Hindsight %s failed locally, Hindsight will miss it: %s",
+                         self._backend, op, _error_fields(e))
 
     def _reread_admin_key_if_rotated(self) -> Optional[str]:
         """401 hook for the self-host client: re-stat mem0.json and, ONLY if its mtime moved since
@@ -1580,6 +1639,16 @@ class Mem0MemoryProvider(MemoryProvider):
             self._orig_sender_id = None
             self._orig_lane = None
         self._agent_id = self._config.get("agent_id", "hermes")
+        self._backend, problem = _resolve_backend(self._config)
+        if problem:
+            logger.error("mem0: configured backend ignored, staying on mem0: %s", problem)
+        if self._backend != "mem0":
+            from agent.redact import register_credential_redaction_value
+            if hs_key := str(self._config.get("hindsight_api_key") or "").strip():
+                register_credential_redaction_value("mem0.hindsight_api_key", hs_key)
+            logger.info("mem0: backend=%s for this process (pid %s)", self._backend, os.getpid())
+        if self._backend == "hindsight":  # the one store this provider talks to and names in errors
+            self._host = str(self._config["hindsight_host"]).strip().rstrip("/")
         # G9: only the two shipped arms survive config loading. Legacy booleans and
         # retired external-provider enums become OFF before lazy client construction.
         self._rerank = normalize_rerank_arm(self._config.get("rerank", RERANK_OFF))
@@ -1618,6 +1687,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._rerank = RERANK_OFF
                 self._rerank_incidents = None
                 logger.error("mem0 rerank disabled: incident detector failed to initialize: %s", e)
+        if self._backend == "hindsight":
+            # Hindsight reranks inside the recall and returns no `_rerank` block: without this the
+            # mem0 incident detector would report every recall as a rerank failure.
+            self._rerank_incidents = None
         # keyword_search: hybrid BM25+semantic toggle. Resolved here at init (config/env
         # floor) and threaded to the client search call at BOTH enumerated call-sites so
         # setting `keyword_search: true` in mem0.json actually reaches the wire (the
@@ -1723,7 +1796,10 @@ class Mem0MemoryProvider(MemoryProvider):
         # warms the pipeline when a queue file exists (it may hold concludes from a prior outage).
         try:
             from .capture_pipeline import default_queue_path
-            if capture_is_on(self._capture) or os.path.exists(default_queue_path()):
+            if self._backend != "mem0":
+                self._mirror("start_pending")  # drain what its own queue still holds
+            if self._backend != "hindsight" and (
+                    capture_is_on(self._capture) or os.path.exists(default_queue_path())):
                 self._get_capture_pipeline()
         except Exception as e:
             logger.debug("mem0 capture: startup pipeline warm-up skipped (non-fatal): %s", e)
@@ -1923,15 +1999,28 @@ class Mem0MemoryProvider(MemoryProvider):
         metadata = dict(filters["metadata"])
         metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
         self._conclude_metadata(metadata)
+        if self._backend == "hindsight":
+            try:
+                self._hindsight().enqueue_add(conclusion, metadata, agent_id=filters["agent_id"])
+            except Exception as e:
+                logger.warning("mem0_conclude could not be queued (fact NOT stored): %s", _error_fields(e))
+                return None
+            logger.warning("mem0_conclude queued for retry (Hindsight unreachable: %s)", reason[:200])
+            return json.dumps({"result": "queued (store unreachable); will land when Hindsight is back",
+                               "queued": True})
         payload = {"text": conclusion, "user_id": filters["user_id"],
                    "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
                    "queued_at": time.time()}
         key = conclude_idem_key(filters["user_id"], filters["agent_id"], conclusion, self._host)
+        if self._backend == "dual":
+            metadata["hindsight_doc"] = key  # mem0 has no row id yet: Hindsight stores it under this
         try:
             pipe.enqueue_conclude(key, payload)
         except Exception as e:
             logger.warning("mem0_conclude could not be queued (fact NOT stored): %s", e)
             return None
+        if self._backend == "dual":
+            self._mirror("enqueue_add", conclusion, metadata, agent_id=filters["agent_id"], doc=key)
         logger.warning("mem0_conclude queued for retry (store unreachable: %s)", reason[:200])
         return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
                            "queued": True})
@@ -1953,7 +2042,10 @@ class Mem0MemoryProvider(MemoryProvider):
             return False
         hits = self._unwrap_results(self._get_client().search_meta_filtered(
             payload.get("text", ""), {"dedup_hash": dedup_hash}, top_k=1))
-        return bool(self._drop_forgotten(hits))
+        live = self._drop_forgotten(hits)
+        if live and self._backend == "dual" and payload["metadata"].get("hindsight_doc"):
+            self._mirror("map_ids", [self._mem_id(m) for m in live], payload["metadata"]["hindsight_doc"])
+        return bool(live)
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
         """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
@@ -2446,6 +2538,8 @@ class Mem0MemoryProvider(MemoryProvider):
                             self._prefetch_result = text
                 except Exception as e:
                     self._record_failure()
+                    if self._backend == "hindsight":
+                        logger.warning("hindsight recall failed, nothing injected: %s", _error_fields(e))
                     logger.debug("Mem0 prefetch failed: %s", e)
 
             # Phase 2b: gbrain document leg (flag-gated). INV-4a/INV-7: the mem0 leg
@@ -2610,6 +2704,12 @@ class Mem0MemoryProvider(MemoryProvider):
         """Lazy-build the A-lite capture pipeline (queue + drain worker + gate-version guard +
         cross-process bgr interlock). Composed, not inlined — see capture_pipeline.py. Built once,
         degrade-safe: on any construction error, returns None and capture stays off (INV-3)."""
+        if self._backend == "hindsight":
+            try:
+                return self._hindsight().pipe
+            except Exception as e:
+                logger.warning("hindsight capture pipeline unavailable (capture disabled): %s", e)
+                return None
         pipe = getattr(self, "_capture_pipeline", None)
         if pipe is not None:
             # If capture was OFF at build time (worker not started) and has since been flipped ON,
@@ -2667,6 +2767,8 @@ class Mem0MemoryProvider(MemoryProvider):
                     raise RuntimeError(
                         f"capture scrub read hit the {_CAPTURE_SCRUB_MAX_ROWS}-row cap for "
                         f"capture_idem={key!r}; cannot prove the page is complete — failing closed")
+                if self._backend == "dual":  # so a forget by mem0 id finds this turn's document
+                    self._mirror("map_ids", [r.get("id") for r in rows], key)
                 return [{"id": r.get("id", ""), "memory": r.get("memory", "")}
                         for r in rows]
 
@@ -2781,6 +2883,17 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.debug("mem0 sync_turn: assistant content truncated %d->%d chars to fit size cap "
                          "(user fact preserved)", len(assistant_content), budget)
             assistant_content = assistant_content[:budget]
+        if self._backend != "mem0":
+            # In dual: before mem0's own enqueue and independent of it, under the key mem0's row for
+            # this turn carries (capture_idem).
+            ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
+            self._mirror(
+                "enqueue_turn", user_content, assistant_content, session_id=session_id or "default",
+                turn_ordinal=ordinal, key_host=self._host, turn_at=turn_user_at,
+                provenance_fn=lambda: self._turn_provenance(session_id, turn_user_at))
+            if self._backend == "hindsight":
+                self._capture_turn_ordinal = ordinal
+                return
         pipe = self._get_capture_pipeline()
         if pipe is None:
             return
@@ -2812,7 +2925,10 @@ class Mem0MemoryProvider(MemoryProvider):
         if pipe is None:
             return {"capture": self._capture, "pipeline": "not-built"}
         try:
-            return {"capture": self._capture, **pipe.stats()}
+            out = {"capture": self._capture, **pipe.stats()}
+            if self._backend == "dual":
+                out["hindsight"] = self._hindsight().pipe.stats()
+            return out
         except Exception as e:
             return {"capture": self._capture, "error": str(e)[:120]}
 
@@ -2897,6 +3013,9 @@ class Mem0MemoryProvider(MemoryProvider):
             # Reranked: never rerank the deep pool (that tripled latency). The reranked
             # top_k search is unchanged and an un-reranked deep fetch runs beside it.
             deep_k = max(top_k, self._temporal_overfetch) if window else top_k
+            native: Dict[str, Any] = {}
+            if self._backend == "hindsight":  # it ranks by the window itself: no deep pool, no boost
+                deep_k, native = top_k, {"temporal_window": window}
             # One question = one recall_events row set: the deep leg is sent with
             # X-Mem0-No-Recall-Log, and runs only when the store is known to honour it for
             # this key (admin key). Otherwise it is skipped and the reranked search stands
@@ -2914,7 +3033,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 response = client.search(
                     query=query, filters=self._read_filters(), rerank=rerank,
                     rerank_deadline_ms=self._rerank_deadline_ms if rerank else None,
-                    keyword_search=self._keyword_search, top_k=fetch_k)
+                    keyword_search=self._keyword_search, top_k=fetch_k, **native)
                 self._observe_rerank_response(response, requested=rerank)
                 results = self._drop_forgotten(self._unwrap_results(response))
                 self._record_success()
@@ -2925,7 +3044,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         logger.debug("Mem0 temporal deep fetch dropped (%s)", type(e).__name__)
                         pool = []
                     results = self._merge_temporal(results, pool, window)
-                elif window is not None:
+                elif window is not None and not native:
                     results = self._apply_temporal_boost(results, window)
                 results = results[:top_k]
                 # INV-7/AC4: explicit search fans out to the gbrain document leg
@@ -3162,6 +3281,11 @@ class Mem0MemoryProvider(MemoryProvider):
         truncated set as the whole store.
         """
         page = self._DESTRUCTIVE_LIST_LIMIT
+        if self._backend == "hindsight":  # its list route caps a page at 1,000: the client pages
+            rows, complete = client.list_scope(page)
+            if not complete:
+                raise self.ScopeTruncated(len(rows))
+            return rows
         rows, seen = [], set()
         for _ in range(self._DESTRUCTIVE_MAX_PAGES):
             kw = {"filters": self._read_filters(), "limit": page}
@@ -3493,6 +3617,11 @@ class Mem0MemoryProvider(MemoryProvider):
                            "irreversible": True})
 
     def shutdown(self) -> None:
+        if self._hindsight_writer is not None:
+            try:
+                self._hindsight_writer.pipe.stop()
+            except Exception as e:
+                logger.debug("Hindsight capture pipeline failed during shutdown: %s", e)
         capture_pipeline = getattr(self, "_capture_pipeline", None)
         if capture_pipeline is not None:
             try:

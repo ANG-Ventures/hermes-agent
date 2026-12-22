@@ -37,6 +37,11 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "api_key": _STR,
     "ca_bundle": _STR,
     "mode": _STR,
+    # store switch (README "Backends"); absent = mem0
+    "backend": _STR,
+    "hindsight_host": _STR,
+    "hindsight_api_key": _STR,
+    "hindsight_bank": _STR,  # absent = the user_id
     # identity
     "user_id": _STR,
     "agent_id": _STR,
@@ -150,6 +155,7 @@ def gbrain_block(cfg: Any) -> Tuple[str, Any]:
 RETIRED = {"mem0_qmd", "qmd", "qmd_total_deadline_s"}
 CAPTURE_VALUES = {"auto", "on", "true", "1", "off", "manual", "false", "0"}
 RERANK_VALUES = {"off", "builtin"}
+BACKEND_VALUES = {"mem0", "dual", "hindsight"}
 
 
 def _truthy(v: Any) -> bool:
@@ -204,8 +210,19 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
                 require(b, block, sk)
             except MissingConfigKey as e:
                 out.append(("error", e.key, "required when the block is enabled: no default"))
+    backend = str(cfg.get("backend") or "mem0").strip().lower()
+    hs_host = str(cfg.get("hindsight_host") or "").strip()
+    if backend not in BACKEND_VALUES:
+        out.append(("error", "backend", f"unknown backend, want one of {sorted(BACKEND_VALUES)}"))
+    elif backend != "mem0" and not hs_host.startswith(("http://", "https://")):
+        out.append(("error", "hindsight_host", "dual and hindsight need an http:// or https:// host: "
+                                               "the provider stays on mem0"))
     host = str(cfg.get("host") or "").strip()
-    if host:
+    if backend == "dual" and not host and "MEM0_HOST" not in env_keys:
+        out.append(("error", "host", "backend dual needs a self-hosted mem0 host"))
+    if backend == "hindsight" and hs_host:
+        pass  # mem0 is not contacted: its connection keys may be absent
+    elif host:
         if not host.startswith(("http://", "https://")):
             out.append(("error", "host", "must start with http:// or https://"))
         if not (str(cfg.get("admin_api_key") or "").strip() or "MEM0_ADMIN_API_KEY" in env_keys):

@@ -253,12 +253,15 @@ class CapturePipeline:
 
     def enqueue_turn(self, user_content: str, assistant_content: str, *,
                      session_id: str = "", turn_ordinal: int = 0,
-                     provenance: Optional[Dict[str, Any]] = None) -> bool:
+                     provenance: Optional[Dict[str, Any]] = None,
+                     key_host: Optional[str] = None) -> bool:
         """The ONLY synchronous step (INV-3): a tiny durable INSERT. Returns True if enqueued.
         Degrade-safe: any failure is swallowed (never breaks the turn).
 
         provenance: the source_* metadata the drain stamps on every fact this turn yields
-        (capture_provenance switch). None (switch off) leaves the payload byte-identical."""
+        (capture_provenance switch). None (switch off) leaves the payload byte-identical.
+        key_host: host mixed into the key instead of this pipeline's target (backend dual: the
+        Hindsight row carries the key mem0's row for the same turn has)."""
         if not self.active:
             return False
         try:
@@ -269,7 +272,7 @@ class CapturePipeline:
                 from capture_queue import idem_key
                 from capture_router import active_home, active_profile_name
             key = idem_key(session_id, turn_ordinal, user_content, assistant_content,
-                           host=self._target)
+                           host=self._target if key_host is None else key_host)
             # Stamp the originating profile and home HERE, on the turn thread: the drain thread does
             # not inherit the per-request home ContextVar, so it cannot resolve them later. The
             # home (not the label) is what the experience lane reads its config from.

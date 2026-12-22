@@ -204,11 +204,12 @@ AddFn = Callable[[Dict[str, Any]], Any]
 
 def default_add_fn() -> AddFn:
     """Direct ``POST /memories {infer:false}``: never the plugin tool path, so the flag is bypassed."""
-    from plugins.memory.mem0 import _DirectRestMem0Client, _load_config
+    from plugins.memory.mem0 import _DirectRestMem0Client, _load_config, _resolve_backend
     cfg = _load_config()
-    if not cfg.get("host"):
+    backend = _resolve_backend(cfg)[0]
+    if not cfg.get("host") and backend != "hindsight":
         raise RuntimeError("mem0 window replay: no self-hosted host configured (MEM0_HOST / mem0.json)")
-    client = _DirectRestMem0Client(host=cfg["host"], admin_api_key=cfg.get("admin_api_key", ""),
+    client = _DirectRestMem0Client(host=cfg.get("host", ""), admin_api_key=cfg.get("admin_api_key", ""),
                                    agent_id=cfg.get("agent_id", ""), ca_bundle=cfg.get("ca_bundle", ""))
     readers: Dict[str, Any] = {}   # dedup lookups are user-scoped (search_meta_filtered sends user_id)
 
@@ -234,6 +235,9 @@ def default_add_fn() -> AddFn:
         return client.add([{"role": "user", "content": entry["text"]}],
                           user_id=entry.get("user_id"), agent_id=entry.get("agent_id"),
                           infer=False, metadata={"write_kind": "deliberate", "dedup_hash": dedup_hash})
+    if backend != "mem0":
+        from .hindsight_backend import window_add_fn
+        return window_add_fn(cfg, backend, _add)
     return _add
 
 
