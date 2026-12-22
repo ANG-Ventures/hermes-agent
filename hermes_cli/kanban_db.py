@@ -22794,6 +22794,8 @@ def count_spawnable_demand(
     per-tick load-gate allowance across boards (t_f78d1938). Deliberately a
     superset of what :func:`dispatch_once` will actually spawn: an
     under-count here would give a board a zero quota.
+    ``no_worker`` cards are left out: :func:`_drop_no_worker_rows` removes them
+    from every tick, so counting one kept an idle board "starved" for ever.
     """
     try:
         from hermes_cli.profiles import profile_exists
@@ -22803,7 +22805,7 @@ def count_spawnable_demand(
     rows = conn.execute(
         "SELECT assignee, status, COUNT(*) AS n FROM tasks "
         f"WHERE status IN ({','.join('?' * len(statuses))}) "
-        "    AND claim_lock IS NULL GROUP BY assignee, status",
+        "    AND claim_lock IS NULL AND COALESCE(no_worker, 0) = 0 GROUP BY assignee, status",
         tuple(statuses),
     ).fetchall()
     total = 0
