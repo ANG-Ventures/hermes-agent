@@ -1105,6 +1105,16 @@ _SPECS = [
         _arg("--stands", required=True, choices=("agent", "person"),
              help="Whose text stands: agent (sent over Linear's on the next flush) or person (Linear's applied here)"),
     ], help="Linear backend: clear a card's recorded conflict once its Linear text reads stable (exit 2: refused)"),
+    _cmd("linear-secrets", [_json_flag()],
+         help="Linear backend: list every text of the migration set the secret redactor would change (card, field, rule, "
+              "length, released or refused), never the text. Local and read-only; the board need not be enrolled"),
+    _cmd("linear-release-secret", [
+        _arg("task_id", metavar="CARD"),
+        _arg("--field", required=True, metavar="title|body|comment:<id>|author:<id>",
+             help="The one text to release, as linear-secrets names it"),
+        _arg("--reason", required=True, help="Why it is no secret (at least 20 characters); kept with the release"),
+    ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
+            "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

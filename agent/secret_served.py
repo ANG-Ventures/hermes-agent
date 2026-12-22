@@ -33,6 +33,7 @@ already showed is never changed: the session store masks what it STORES, the for
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -598,6 +599,7 @@ def clear_served_values() -> None:
         _SWITCH_CACHE.clear()
         _VAULT.clear()
         _VAULT_DIR_FORMS.clear()
+        _STORES.clear()
 
 
 # ── Whole-vault exact-value mask (t_68a28e58) ────────────────────────────────────────────────────────
@@ -777,3 +779,77 @@ def vault_max_len() -> int:
     except Exception:
         return 0
     return int(entry.get("max_len") or 0) if entry else 0
+
+
+# ── Does any secret store know a value in this text (t_a8b33652) ─────────────────────────────────────
+# Asked before an operator may release a text the redactor's PATTERNS refuse, and again before each send of it.
+# Wider than the live masks: every session's served list (the asking process has another session, or none), and
+# op-cache values of a class nobody named. Read fresh whenever a file of the stores changed, and fail closed.
+KNOWN_SECRET, STORES_UNREADABLE = "known_secret", "secret_store_unreadable"
+_STORES: dict = {}  # (fleet root, cache dirs) -> (signature, compiled matcher | None)
+
+
+def _stores_signature(root: Path, dirs: tuple) -> tuple:
+    sig, caches = [], 0
+    for d in (*dirs, root / "state" / "secret-served"):
+        try:
+            entries = list(os.scandir(d))
+        except FileNotFoundError:
+            continue
+        caches += d in dirs
+        for e in entries:
+            with contextlib.suppress(FileNotFoundError):  # replaced since the listing
+                st = e.stat()
+                sig.append((e.path, st.st_mtime_ns, st.st_size, st.st_ino))
+    if not caches:
+        raise FileNotFoundError("no op cache on this host")
+    return tuple(sorted(sig))
+
+
+def _stores_matcher(root: Path, dirs: tuple):
+    from agent import secret_needles as sn
+    cfg, _ = sn.load_classes(root)  # no table: every field is unclassed, and an unclassed value counts here
+    forms: set = set()
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        needles, bad = sn.build_needles(d, cfg)
+        if bad:
+            raise ValueError("unreadable op-cache record")
+        forms.update(f for tok in needles for f in _forms(tok, tokens=False))
+    capped = ("list_too_large", "cap_reached")
+    before = [WARNINGS.get(k, 0) for k in capped]
+    for ledger in sorted((root / "state" / "secret-served").glob("*.jsonl")):
+        got = _load(ledger, dirs)
+        if got is None:
+            raise ValueError("unreadable served list")
+        forms.update(got[0])
+    if before != [WARNINGS.get(k, 0) for k in capped]:
+        raise ValueError("a served list was cut")
+    return _trie_regex(forms)
+
+
+def stores_refusal(text: str) -> str:
+    """'' when no value of any store occurs in ``text``; else :data:`KNOWN_SECRET`, or :data:`STORES_UNREADABLE`
+    when that cannot be told (guard off, no op cache here, an unreadable record). Never raises."""
+    prev = getattr(_LOCAL, "busy", False)
+    _LOCAL.busy = True  # a log line emitted while loading uses what is cached
+    try:
+        root = _fleet_root()
+        if (root / "state" / "secret-guard-off").exists():
+            return STORES_UNREADABLE
+        # the fleet cache too, whatever OP_CACHE_DIR the asking process has
+        dirs = tuple(dict.fromkeys((*_cache_dirs(root), root / "secrets" / "op-cache")))
+        key, sig = (str(root), dirs), _stores_signature(root, dirs)
+        with _LOCK:
+            held = _STORES.get(key)
+        if held is None or held[0] != sig:
+            held = (sig, _stores_matcher(root, dirs))
+            with _LOCK:
+                _STORES[key] = held
+        return KNOWN_SECRET if held[1] is not None and held[1].search(text) else ""
+    except Exception:
+        _count("stores_unreadable")
+        return STORES_UNREADABLE
+    finally:
+        _LOCAL.busy = prev

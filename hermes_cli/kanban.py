@@ -455,8 +455,9 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:   # linear-sync --dry-run opens its board read-only itself: no init or migration here
-            if not read_only and not (action == "linear-sync" and getattr(args, "dry_run", False)):
+        try:   # linear-sync --dry-run and linear-secrets open their board read-only: no init or migration here
+            if not read_only and action != "linear-secrets" and not (
+                    action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
         except Exception as exc:
@@ -721,7 +722,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "archive", "dispatch", "admit", "studio-override", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
-    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume",
+    "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -6010,6 +6011,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if out.status != lo.CONFIRMED:
             held += 1
             print(f"{out.status} {card}: {out.reason or 'newer local change'}")
+    if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
+        states = list(tr.secret_texts.values())
+        print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
     if checkpoint_on and not held:
         try:
             generation = checkpoint.publish(conn, board, enr, capture, tr)
@@ -6148,6 +6152,43 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
     return 0 if out.status == lo.CONFIRMED else 3
 
 
+def _cmd_linear_secrets(args: argparse.Namespace) -> int:
+    """:func:`kanban_linear_secret_release.triage` on a scratch copy of the board: no request, no local change, and no
+    part of any listed text in the output."""
+    refusal = _web_chat_child_refusal("linear-secrets")
+    if refusal:
+        return _err(refusal)
+    from hermes_cli import kanban_linear_secret_release as sr
+    if not kb.kanban_db_path().exists():
+        return _err("kanban: linear-secrets: no board database to read", 2)
+    with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
+        texts = sr.triage(copy)
+    counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED)}
+    if getattr(args, "json", False):
+        print(json.dumps({**counts, "texts": texts}, indent=2))
+        return 0
+    for t in texts:
+        print(f"{t['card']} {t['field']} rules={','.join(t['rules'])} length={t['length']} {t['state']}")
+    print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]}; no text is shown, read the card")
+    return 0
+
+
+def _cmd_linear_release_secret(args: argparse.Namespace) -> int:
+    """:func:`kanban_linear_secret_release.release`; the next linear-sync sends the text. Exit 2: refused by name."""
+    refusal = _web_chat_child_refusal("linear-release-secret")
+    if refusal:
+        return _err(refusal)
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
+    with kbc.connect_closing() as conn:
+        try:
+            got = sr.release(conn, args.task_id, args.field, reason=args.reason, operator=_profile_author())
+        except lo.LinearOutRefused as exc:
+            return _err(f"kanban: linear-release-secret: {exc.code}: {exc}", 2)
+    print(f"released {got['card']} {got['field']} (rules={','.join(got['rules'])} length={got['length']}): this exact "
+          "text may leave; any edit voids the release")
+    return 0
+
+
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
@@ -6181,6 +6222,7 @@ _HANDLERS = {
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
+    "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
 }
 
 
@@ -6214,7 +6256,8 @@ Read-only commands are safe while an agent is running.\
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume",
-                                      "linear-sync", "linear-unenrol", "linear-release"})
+                                      "linear-sync", "linear-unenrol", "linear-release",
+                                      "linear-secrets", "linear-release-secret"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

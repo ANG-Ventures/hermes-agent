@@ -59,6 +59,7 @@ from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 
@@ -202,11 +203,13 @@ def _request_size(op: str, doc: str, variables: dict) -> int:
     return len(json.dumps({"query": doc, "variables": variables, "operationName": op}).encode())
 
 
-def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False) -> str:
+def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False,
+             released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
     :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
-    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value."""
+    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value.
+    ``released(field, value)``: did the operator release exactly this value (:meth:`LinearTransport._released`)."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
@@ -217,7 +220,7 @@ def _project(field: str, text: Any, real_text: bool = False, *, large: bool = Fa
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
         from agent.redact import redact_for_egress
-        if redact_for_egress(value) != value:
+        if redact_for_egress(value) != value and not (released and released(field, value)):
             raise TransportRefused(f"egress:{SECRET_PATTERN}:{field}")
         return value
     try:
@@ -227,7 +230,7 @@ def _project(field: str, text: Any, real_text: bool = False, *, large: bool = Fa
 
 
 def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = False, large: bool = False,
-                   attribution_on: bool = False) -> str:
+                   attribution_on: bool = False, released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress decision for ``rev`` with no request: '' when every text and kind of it may leave, else
     ``"<kind> <key>: <code>"``. ``texts=False``: a card's title and description are not judged (Linear holds them).
     ``attribution_on`` (the board's ``comment_attribution`` approval): a comment's author and created_at are judged
@@ -238,14 +241,14 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
         st = rev.payload.get("state") or {}
         if rev.kind == "card":
             if texts:
-                _project("title", st.get("title"), real_text)
-                _project("body", st.get("body"), real_text, large=large)
+                _project("title", st.get("title"), real_text, released=released)
+                _project("body", st.get("body"), real_text, large=large, released=released)
             if st.get("status") not in eg.STATUSES:
                 raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         elif rev.kind == "comment":
-            _project("comment", st.get("body"), real_text)
+            _project("comment", st.get("body"), real_text, released=released)
             if attribution_on:
-                attribution(st.get("author"), st.get("created_at"))
+                attribution(st.get("author"), st.get("created_at"), released)
         elif rev.payload.get("deleted") is True:
             lo.removed_kind(rev.key, rev.payload)
         elif "deleted" in rev.payload or st.get("kind") not in eg.LINK_KINDS:
@@ -446,15 +449,23 @@ CREATED_AT_MAX = 4_102_444_800   # 2100-01-01 UTC in epoch seconds: a stored cre
 _AUTHOR = re.compile(r"(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.:/-]{0,%d}" % (AUTHOR_MAX - 1))
 
 
-def attribution(author: Any, created_at: Any) -> tuple:
+def attribution(author: Any, created_at: Any, released: Optional[Callable[[str, str], bool]] = None) -> tuple:
     """The exact stored ``(author, created_at)`` of a comment as it may leave, else :class:`TransportRefused`
     (``egress:attribution_unapproved:<field>``, never the value). The privacy check is the runtime's own secret
-    redactor (``agent.redact.redact_for_egress``) plus the label shape above; nothing is redacted or truncated."""
+    redactor (``agent.redact.redact_for_egress``) plus the label shape above; nothing is redacted or truncated.
+    ``released``: as in :func:`_project`."""
+    attribution_shape(author, created_at)
+    from agent.redact import redact_for_egress
+    if redact_for_egress(author) != author and not (released and released("author", author)):
+        raise TransportRefused(f"egress:{SECRET_PATTERN}:author")
+    return author, created_at
+
+
+def attribution_shape(author: Any, created_at: Any) -> tuple:
+    """The label and time shape alone: all a READ of a recorded entry asks. The label is in Linear already, and a
+    cold host cannot tell an operator-released one (t_a8b33652) from any other; nothing is sent on this answer."""
     if not isinstance(author, str) or not _AUTHOR.fullmatch(author):
         raise TransportRefused(f"egress:{ATTRIBUTION_UNAPPROVED}:author")
-    from agent.redact import redact_for_egress
-    if redact_for_egress(author) != author:
-        raise TransportRefused(f"egress:{SECRET_PATTERN}:author")
     if type(created_at) is not int or not 0 < created_at <= CREATED_AT_MAX:
         raise TransportRefused(f"egress:{ATTRIBUTION_UNAPPROVED}:created_at")
     return author, created_at
@@ -463,14 +474,14 @@ def attribution(author: Any, created_at: Any) -> tuple:
 def entry_attribution(entry: Any) -> Optional[tuple]:
     """The ONE strict parser of an index entry's attribution (recovery, checkpoint read-back and the upgrade all use
     it): None when the entry carries neither ``a`` nor ``t``; else both, on an exact-v1 entry, judged by
-    :func:`attribution` (a str label, an int created_at: an equal float or a bool never passes). Else refused."""
+    :func:`attribution_shape` (a str label, an int created_at: an equal float or a bool never passes). Else refused."""
     if not isinstance(entry, dict):
         raise TransportRefused("comment_index_mismatch")
     if ATTRIBUTION_AUTHOR not in entry and ATTRIBUTION_TIME not in entry:
         return None
     if COMMENT_EXACT_V1 not in entry:
         raise TransportRefused("attribution_on_legacy_entry")
-    return attribution(entry.get(ATTRIBUTION_AUTHOR), entry.get(ATTRIBUTION_TIME))
+    return attribution_shape(entry.get(ATTRIBUTION_AUTHOR), entry.get(ATTRIBUTION_TIME))
 
 
 def entry_is(entry: Any, remote_id: str, body: str, attr: Optional[tuple]) -> bool:
@@ -555,6 +566,7 @@ class LinearTransport:
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
         self.owned: set = set()  # issue ids read inside the team or created there: the only write targets
+        self.secret_texts: dict = {}   # t_a8b33652: (kind, key, field) -> released | refused, this run's decisions
         self.last_refusal = ""  # why the last send raised: the caller's pending reason
         self._expect: dict = {}  # (kind, remote id) -> (payload sent, loose fields): read() waits for it
         self._states: dict = {}
@@ -1358,7 +1370,7 @@ class LinearTransport:
         the pending reason (also kept in ``last_refusal``). ``kanban_linear_out.flush`` asks it before any read or
         send of the revision. ``texts=False``: a card's title and description are not judged (Linear holds them)."""
         self.last_refusal = egress_refusal(self._wired(rev), texts=texts, real_text=self.real_text, large=self.large,
-                                           attribution_on=self.attribution)
+                                           attribution_on=self.attribution, released=self._released(rev.kind, rev.key))
         if not self.last_refusal:
             if rev.kind == "link":
                 reason = lo.link_scope(self.conn, rev.key, allow_removed=rev.payload.get("deleted") is True)
@@ -1368,6 +1380,16 @@ class LinearTransport:
             if reason:
                 self.last_refusal = f"{rev.kind} {rev.key}: {reason}"
         return self.last_refusal
+
+    def _released(self, kind: str, key: str) -> Callable[[str, str], bool]:
+        """t_a8b33652: ``(field, value) -> bool`` for the key's texts, asked only about a value the redactor would
+        change: True when the operator released exactly that value and no secret store knows any part of it."""
+        def ask(field: str, value: str) -> bool:
+            ok = sr.released(self.conn, kind, key, field, value)
+            if ok:
+                self.secret_texts[(kind, key, field)] = sr.RELEASED
+            return ok
+        return ask
 
     def _wired(self, rev: lo.Revision) -> lo.Revision:
         """``rev`` with a card's title and body in their Linear form (:meth:`_wire`): what egress judges."""
@@ -1422,8 +1444,9 @@ class LinearTransport:
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
-        title = _project("title", wt, self.real_text)
-        body = _project("body", wb, self.real_text, large=self.large)
+        released = self._released("card", rev.key)
+        title = _project("title", wt, self.real_text, released=released)
+        body = _project("body", wb, self.real_text, large=self.large, released=released)
         if st["status"] not in eg.STATUSES:
             raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
         iid = linear_id(rev.remote_id)
@@ -1563,11 +1586,11 @@ class LinearTransport:
 
     def _send_comment(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
-        body = _project("comment", st["body"], self.real_text)
+        body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
         card = st["task_id"]
         issue = self._card_issue(card)
         iid, cid = issue["id"], linear_id(rev.remote_id)
-        expected = comment_entry(cid, body, self._attribution(st))
+        expected = comment_entry(cid, body, self._attribution(rev.key, st))
         meta = self._comment_meta(issue, card)
         index = meta["comments"]
         if rev.key in index and index[rev.key] != expected:
@@ -1603,8 +1626,9 @@ class LinearTransport:
             if local is None or self._issue_tuple(issue) != ack[:4]:
                 raise TransportRefused(f"card_record_unverified:{card}")
             title, body = self._wire(card, local["title"], local["body"])
-            expected = {"id": card, "title": _project("title", title, self.real_text),
-                        "body": _project("body", body, self.real_text, large=self.large),
+            released = self._released("card", card)
+            expected = {"id": card, "title": _project("title", title, self.real_text, released=released),
+                        "body": _project("body", body, self.real_text, large=self.large, released=released),
                         "status": local["status"], "priority": local["priority"]}
             if meta["card"] != expected:
                 raise TransportRefused(f"card_record_unverified:{card}")
@@ -1613,14 +1637,14 @@ class LinearTransport:
     def _publish_comment(self, rev: lo.Revision, expected_meta: dict) -> None:
         st = rev.payload["state"]
         card, cid = st["task_id"], linear_id(rev.remote_id)
-        body = _project("comment", st["body"], self.real_text)
+        body = _project("comment", st["body"], self.real_text, released=self._released("comment", rev.key))
         node = self._comment(cid)
         if node is None:
             return  # no proof yet; final read/retry will leave it pending, not create a second id
         issue = self._verify_comment(node, cid, self._card_iid(card), body)
         meta = self._comment_meta(issue, card)
         iid = issue["id"]
-        index, expected = meta["comments"], comment_entry(cid, body, self._attribution(st))
+        index, expected = meta["comments"], comment_entry(cid, body, self._attribution(rev.key, st))
         if rev.key not in index:
             # A simulated index write on this issue already checked the provider base in this phase.
             if iid not in self._sim_issues and self._comment_record_metadata(issue, card) != expected_meta[iid]:
@@ -1819,7 +1843,8 @@ class LinearTransport:
             return None
         try:
             card = local["task_id"]
-            body = _project("comment", local.get("body"), self.real_text)
+            released = self._released("comment", key)
+            body = _project("comment", local.get("body"), self.real_text, released=released)
             issue = self._verify_comment(node, cid, self._card_iid(card), body)
             index = self._comment_binding(issue, card).get("comments", {})
             if isinstance(index, dict) and key not in index:
@@ -1830,7 +1855,7 @@ class LinearTransport:
             # t_d94d416c: an attributed entry must carry this comment's exact stored author label and created_at
             # (whatever the board's current opt-in says: what was confirmed is what the receipt binds).
             attributed = isinstance(entry, dict) and (ATTRIBUTION_AUTHOR in entry or ATTRIBUTION_TIME in entry)
-            attr = attribution(local.get("author"), local.get("created_at")) if attributed else None
+            attr = attribution(local.get("author"), local.get("created_at"), released) if attributed else None
             exact = entry_is(entry, cid, body, attr)   # strict: an equal float or bool never certifies
             if not exact and not (
                     entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
@@ -1842,9 +1867,10 @@ class LinearTransport:
             return payload  # retained legacy index: operational acknowledgement only
         return _CheckpointReadback(payload, comment_record(card, int(key), cid, body, attr))
 
-    def _attribution(self, st: dict) -> Optional[tuple]:
+    def _attribution(self, key: str, st: dict) -> Optional[tuple]:
         """The comment's ``(author, created_at)`` for its index entry on an opted-in board, else None."""
-        return attribution(st.get("author"), st.get("created_at")) if self.attribution else None
+        return attribution(st.get("author"), st.get("created_at"),
+                           self._released("comment", key)) if self.attribution else None
 
     def attribution_cards(self) -> list:
         """t_d94d416c: ``[(card, [comment keys])]``, every mapped comment of every included card, grouped so the
@@ -1877,8 +1903,9 @@ class LinearTransport:
         if held:
             return held.rpartition(": ")[2]
         try:
-            _project("comment", local.get("body"), self.real_text)
-            attribution(local.get("author"), local.get("created_at"))
+            released = self._released("comment", key)
+            _project("comment", local.get("body"), self.real_text, released=released)
+            attribution(local.get("author"), local.get("created_at"), released)
         except TransportRefused as exc:
             lo._secret_remember(self.conn, rev, texts, f"comment {key}: {exc.code}")
             return exc.code
@@ -1916,8 +1943,9 @@ class LinearTransport:
             if code:
                 refused[key] = code
                 continue
-            want[key] = (linear_id(rid), _project("comment", local["body"], self.real_text),
-                         attribution(local["author"], local["created_at"]))
+            released = self._released("comment", key)
+            want[key] = (linear_id(rid), _project("comment", local["body"], self.real_text, released=released),
+                         attribution(local["author"], local["created_at"], released))
         if not want:
             return done, refused
         issue = self._read_retry(lambda: self._issue(iid))

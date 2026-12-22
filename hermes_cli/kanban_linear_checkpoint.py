@@ -536,8 +536,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
         _require(rid, f"card {tid}: missing confirmed issue identity")
         try:
             title, body = tr._wire(tid, title, body)
-            title = lt._project("title", title, tr.real_text, large=tr.large)
-            body = lt._project("body", body, tr.real_text, large=tr.large)
+            released = tr._released("card", tid)
+            title = lt._project("title", title, tr.real_text, large=tr.large, released=released)
+            body = lt._project("body", body, tr.real_text, large=tr.large, released=released)
         except lt.TransportRefused as exc:
             raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
         iid = lt.linear_id(rid)
@@ -560,7 +561,8 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
             continue  # provider-native comments have no migrated identity/index
         _require(rid, f"comment {key}: missing confirmed identity")
         try:
-            body = lt._project("comment", body, tr.real_text)
+            released = tr._released("comment", key)
+            body = lt._project("comment", body, tr.real_text, released=released)
         except lt.TransportRefused as exc:
             raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
@@ -573,7 +575,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
                                                       projection_proof(lt.comment_record(
                                                           tid, cid, lt.linear_id(rid), body, tuple(stored))))):
             try:
-                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored))
+                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored, released))
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)

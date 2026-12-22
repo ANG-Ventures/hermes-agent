@@ -19,6 +19,7 @@ from urllib.parse import unquote_plus
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.secret_served import redact_served_in_log, redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
 from agent.secret_served import redact_vault_values, vault_max_len  # t_68a28e58: whole-vault exact values
+from agent.secret_served import KNOWN_SECRET, STORES_UNREADABLE, stores_refusal  # t_a8b33652
 
 logger = logging.getLogger(__name__)
 
@@ -1987,6 +1988,50 @@ def redact_for_egress(text: str) -> str:
     if "earer" in text:
         text = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
     return text
+
+
+def holds_known_secret(text: str) -> bool:
+    """True when the exact-value masks of THIS process change ``text`` (a value it registered, served or cached)."""
+    return redact_registered_vault_values(text) != text
+
+
+def known_secret_refusal(text: str) -> str:
+    """'' only when neither this process nor any secret store on this host knows a value in ``text``; else
+    ``KNOWN_SECRET`` or ``STORES_UNREADABLE``. A pattern match alone is not a known secret."""
+    try:
+        return KNOWN_SECRET if holds_known_secret(text) else stores_refusal(text)
+    except Exception:
+        return STORES_UNREADABLE
+
+
+# The passes of :func:`redact_for_egress` by name, each run on the raw text on its own. Names say the kind of rule,
+# never a part of the match (a vendor prefix is one).
+_EGRESS_RULES = (
+    (KNOWN_SECRET, redact_registered_vault_values),
+    ("vendor_key", lambda t: _ZHIPU_API_KEY_RE.sub("", _PREFIX_RE.sub("", _mask_control_split_tokens(
+        _elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, t), _mask_token)))),
+    ("ssn_or_otp_seed", _redact_ssn_and_otp_seeds),
+    ("assignment", _redact_assignments),
+    ("auth_header", lambda t: _SECRET_HEADER_RE.sub("", _AUTH_HEADER_RE.sub("", t))),
+    ("bot_token", lambda t: _TELEGRAM_RE.sub("", t)),
+    ("private_key", lambda t: _PRIVATE_KEY_RE.sub("", t)),
+    ("url_credential", lambda t: _redact_url_credentials(t, False)),
+    ("jwt", lambda t: _JWT_RE.sub("", t)),
+    ("form_body", _redact_form_body),
+    ("phone_number", lambda t: _SIGNAL_PHONE_RE.sub("", t)),
+    ("bearer", lambda t: _BEARER_RESIDUE_RE.sub("", t)),
+)
+
+
+def egress_rules(text: str) -> tuple:
+    """Which rules make :func:`redact_for_egress` change ``text``: () exactly when it does not. ``other``: only the
+    passes together do (the JSON structure pass), or the redactor failed."""
+    if redact_for_egress(text) == text:
+        return ()
+    try:
+        return tuple(name for name, rule in _EGRESS_RULES if rule(text) != text) or ("other",)
+    except Exception:
+        return ("other",)
 
 
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)

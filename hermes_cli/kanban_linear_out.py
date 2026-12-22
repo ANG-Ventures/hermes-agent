@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -129,7 +129,8 @@ _SCHEMA = (
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
-              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format")
+              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
+              sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -896,7 +897,9 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
 
 def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> str:
     """E1: the remembered secret_pattern refusal of a text of ``rev`` about to be sent ('' when none), whatever this
-    process's redactor says. A row whose field now holds a different text is dropped."""
+    process's redactor says. A row whose field now holds a different text is dropped. A text the operator released
+    (t_a8b33652, :func:`kanban_linear_secret_release.settle`) is not held; every other one stays as it was."""
+    passed = sr.settle(conn, rev.kind, rev.key, texts)
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'"
                         ).fetchone():
         return ""
@@ -904,9 +907,10 @@ def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> 
                         (rev.kind, rev.key)).fetchall()
     # Author labels recur across comments. Keep the refusal by value even after
     # the original comment is renamed; a different label is evaluated afresh.
-    if rev.kind == "comment" and texts.get("author") and conn.execute(
+    if rev.kind == "comment" and texts.get("author") and "author" not in passed and conn.execute(
             "SELECT 1 FROM kanban_linear_out_secret WHERE kind='comment' AND field='author' AND hash=?",
             (text_hash(texts["author"]),)).fetchone():
+        sr.note_refused(conn, texts["author"])
         return f"comment {rev.key}: {SECRET_PATTERN_EGRESS}author"
     rows = [(f, h) for f, h in rows if f != "author"]  # old per-comment rows also stay blocked by value
     stale = [f for f, h in rows if f not in texts or text_hash(texts[f]) != h]
@@ -914,7 +918,9 @@ def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> 
         with _txn(conn):
             conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?",
                              [(rev.kind, rev.key, f) for f in stale])
-    hit = [f for f, _ in rows if f not in stale]
+    hit = [f for f, _ in rows if f not in stale and f not in passed]
+    for f in hit:
+        sr.note_refused(conn, texts[f])
     return f"{rev.kind} {rev.key}: {SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
 
 
@@ -927,6 +933,7 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
             digest = text_hash(texts[field])
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
                          (rev.kind, digest if field == "author" else rev.key, field, digest))
+        sr.note_refused(conn, texts[field])
     return refused
 
 
@@ -1017,6 +1024,8 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+        if SECRET_PATTERN_EGRESS in refused:
+            getattr(transport, "secret_texts", {})[(kind, key, refused.rpartition(":")[2])] = sr.REFUSED
         # a refused card revision stops the card; a comment or link is independent of the card's own fields
         return ("stop", (PENDING, refused)) if kind == "card" else ("skip", refused)
     return "send", rev
