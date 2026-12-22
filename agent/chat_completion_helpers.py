@@ -624,6 +624,7 @@ def _emit_aux_api_call_record(
     api_mode: str,
     route_id: Optional[str] = None,
     pool_headers: Optional[dict[str, str]] = None,
+    base_url: Optional[str] = None,
 ) -> None:
     """Ledger one auxiliary-model call under the turn that made it.
 
@@ -641,7 +642,7 @@ def _emit_aux_api_call_record(
             return
         sub_key, _ = _route_identity(
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
-            codex_from_agent=False,
+            codex_from_agent=False, base_url=base_url,
         )
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
@@ -746,6 +747,9 @@ def _record_successful_api_call(
     note_main_turn_served_by(agent, provider, headers)
     note_main_turn_cache_split(agent, getattr(response, "usage", None))
     note_fork_first_response(agent, headers, getattr(response, "usage", None))
+    if not isinstance(headers, dict):
+        # t_9cf2cc83: a Codex Responses result's receipt, consumed by the ledger row only.
+        headers = getattr(response, "_codex_receipt_headers", None)
     seq = _emit_api_call_record(
         agent,
         usage=getattr(response, "usage", None),
@@ -835,7 +839,10 @@ def _record_failed_api_call(
     # t_9cf2cc83: a stream that broke AFTER the relay committed its head raises a transport error with
     # no response; that attempt's receipt is the head the stream opened with (``attempt_headers``).
     headers = _snapshot_pool_headers(response)
-    if response is None and attempt_headers:
+    if response is None and not attempt_headers:
+        # t_9cf2cc83: the Codex Responses runtime tags its cut/interrupted attempt's head here.
+        attempt_headers = getattr(error, "_attempt_pool_headers", None)
+    if response is None and isinstance(attempt_headers, dict) and attempt_headers:
         headers = dict(attempt_headers)
     _emit_api_call_record(
         agent,
