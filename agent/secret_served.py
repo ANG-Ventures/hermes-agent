@@ -794,7 +794,8 @@ def vault_max_len() -> int:
 # new or replaced record or list changes its directory); each file (a row appended to a list) once a second.
 _PAGE_CLASS = "page-secret"  # a value born on a web page (hermes-home scripts/lib/served_register.py)
 _STORES_FILES_S = 1.0
-# (fleet root, cache dirs) -> (directory stats, file stats, monotonic, (compiled matcher | None, {form: class}))
+# (fleet root, cache dirs) -> (directory stats, file stats, monotonic, (compiled matcher | None, {form: class}),
+#                              {path of every record a served row names: its stat})
 _STORES: dict = {}
 
 
@@ -807,9 +808,20 @@ def _stat_all(paths) -> tuple:
     return tuple(sorted(out))
 
 
-def _served_needles(root: Path, dirs: tuple):
+def _record_stat(path: str):
+    """What tells one state of a served row's record from the next (None: not there). Not through a link, like the
+    read."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return st.st_ctime_ns, st.st_size, st.st_ino
+
+
+def _served_needles(root: Path, dirs: tuple, records: dict):
     """(token, class) of every value served to any session, by the class of its row. A row whose record is gone has
-    no value to look for; a list, a row or a record that is there and cannot be read raises."""
+    no value to look for; a list, a row or a record that is there and cannot be read raises. Each record's stat, taken
+    before it is read, goes in ``records``: a row may name one outside every cache directory."""
     from agent import secret_needles as sn
     ledgers, seen = root / "state" / "secret-served", set()
     try:
@@ -830,6 +842,8 @@ def _served_needles(root: Path, dirs: tuple):
             if (cls, paths) in seen:
                 continue
             seen.add((cls, paths))
+            for p in paths:
+                records.setdefault(p, _record_stat(p))
             value = next((v for v in (_read_record_value(p, quiet=True) for p in paths) if v is not None), None)
             if value is None:
                 if not paths or any(os.path.lexists(p) for p in paths):
@@ -845,7 +859,7 @@ def _served_needles(root: Path, dirs: tuple):
             yield from ((p, cls) for p in sorted({value.strip()} | parts) if len(p) >= sn.MIN_LEN)
 
 
-def _stores_needles(root: Path, dirs: tuple) -> tuple:
+def _stores_needles(root: Path, dirs: tuple, records: dict) -> tuple:
     from agent import secret_needles as sn
     cfg, ok = sn.load_classes(root)
     if not ok:  # without the table no field has a class, so nothing would count
@@ -861,7 +875,8 @@ def _stores_needles(root: Path, dirs: tuple) -> tuple:
         for tok, cls in needles.items():
             if cls in sn.PAGED:
                 forms.update((f, cls) for f in _written(tok) if f not in forms)
-    for tok, cls in _served_needles(root, dirs):   # whole: _forms would split a page's text into its noise lines again
+    # whole: _forms would split a page's text into its noise lines again
+    for tok, cls in _served_needles(root, dirs, records):
         forms.update((f, cls) for f in _written(tok) if f not in forms)
     return _trie_regex(forms), forms
 
@@ -883,8 +898,10 @@ def known_needles():
             held = _STORES.get(key)
         if held is None or held[0] != top or time.monotonic() - held[2] >= _STORES_FILES_S:
             now, files = time.monotonic(), _stat_all(p for d in (ledgers, *dirs) for p in d.glob("*.json*"))
-            same = held is not None and held[0] == top and held[1] == files
-            held = (top, files, now, held[3] if same else _stores_needles(root, dirs))
+            same = (held is not None and held[0] == top and held[1] == files
+                    and all(_record_stat(p) == st for p, st in held[4].items()))
+            records = held[4] if same else {}
+            held = (top, files, now, held[3] if same else _stores_needles(root, dirs, records), records)
             with _LOCK:
                 _STORES[key] = held
         return held[3]

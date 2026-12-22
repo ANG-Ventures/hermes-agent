@@ -121,6 +121,14 @@ def _native(conn: sqlite3.Connection, card: str) -> bool:
         "SELECT 1 FROM linear_intake_receipts WHERE task_id = ? AND purged_at IS NULL", (card,)).fetchone() is not None
 
 
+def _as_sent(conn: sqlite3.Connection, card: str, title: Any, body: Any) -> tuple:
+    """``(title, body)`` in the form sync judges: of a card taken in from Linear, the receipt's own text."""
+    from hermes_cli.kanban_linear_transport import LocalWire
+    row = conn.execute("SELECT workspace_id, team_id FROM linear_intake_receipts WHERE task_id = ? AND purged_at IS NULL",
+                       (card,)).fetchone() if _native(conn, card) and _has(conn, "kanban_linear_out_sent") else None
+    return LocalWire(conn, *row)._wire(card, title, body) if row else (title, body)
+
+
 def _text(conn: sqlite3.Connection, card: str, kind: str, key: str, field: str) -> Optional[str]:
     """The current local text of the field exactly as a send carries it; None: no such text on ``card``."""
     from hermes_cli import kanban_linear_out as lo
@@ -199,6 +207,7 @@ def triage(copy: sqlite3.Connection) -> list[dict]:
     texts = []   # (card, --field, kind, key, field, text)
     for card, title, body in source.cards:
         if card not in excluded:
+            title, body = _as_sent(copy, card, title, body)
             for name, text in lo._text_values({"title": title, "body": body}).items():
                 texts.append((card, name, "card", card, name, text))
     for cid, card, body, author, _created in source.comments:

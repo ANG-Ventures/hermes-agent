@@ -1243,7 +1243,11 @@ class LinearTransport:
             code = isinstance(c.get(f), str) and (
                 sr.PATTERN if sr.known(self.conn, lo.text_hash(c[f])) else sr.verdict(c[f], lambda: True))
             if code:
-                raise TransportRefused(f"egress:{code}:{'title' if f == 'title' else 'body'}")
+                field = "title" if f == "title" else "body"
+                if code == sr.PATTERN:   # a known value: barred for good, as stored here and as recorded there
+                    local = lo._text_values(cap._state(self.conn, "card", card) or {})
+                    sr.note_refused(self.conn, self._unwire(card, local, field, c[f]), c[f])
+                raise TransportRefused(f"egress:{code}:{field}")
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
         if self.large:
@@ -2333,6 +2337,13 @@ class LinearTransport:
                 raise LinearError("Comments: read failed")
             nodes += conn_["nodes"]
         return nodes
+
+
+class LocalWire(LinearTransport):
+    """Only :meth:`_wire`, which reads the board's own tables: no token and no request (``linear-secrets``)."""
+
+    def __init__(self, conn: sqlite3.Connection, workspace: str, team_id: str) -> None:
+        self.conn, self.workspace, self.team_id = conn, workspace, team_id
 
 
 class DryRunTransport(LinearTransport):
