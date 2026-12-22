@@ -167,6 +167,11 @@ def ineligible_reason(*, durable_spec: Optional[Dict[str, Any]], children: List[
         return "backend_unreadable"
     if backend not in ELIGIBLE_BACKENDS:
         return f"backend_{backend or 'unknown'}"
+    # A unit's runner is a new agent process on this host. In-process, its children wait for pool hosts instead.
+    from hermes_cli import studio_agent_pause
+
+    if studio_agent_pause.state() is not None:
+        return studio_agent_pause.CODE
     if not dispatcher_live_on_host():
         return "no_dispatcher"
     if not cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):

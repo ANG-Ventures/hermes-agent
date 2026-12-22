@@ -370,6 +370,13 @@ class LoadGate:
             self.state, self.allowance, self.last_reason = "saturated", 0, paused
             self.band, self.spill_reason = "spilling", "kind_paused"
             return 0, paused
+        # The Studio agent pause (t_e48a3549): no local allowance, so portable cards go to the pool in every band.
+        from hermes_cli import studio_agent_pause
+        paused = studio_agent_pause.wait_reason()
+        if paused:
+            self.state, self.allowance, self.last_reason = "saturated", 0, paused
+            self.band, self.spill_reason = "spilling", studio_agent_pause.CODE
+            return 0, paused
         # the re-date cutoff is taken BEFORE utilization_context() reads MemAvailable: a resident reading or growth
         # report written after the RAM read must read newer than the sample, never credited against it (Prism
         # bf9ef2464745)

@@ -6010,7 +6010,7 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
-def get_due_jobs(lane: str = "all") -> List[Dict[str, Any]]:
+def get_due_jobs(lane: str = "all", *, hold_recurring_agents: bool = False) -> List[Dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
     burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
@@ -6021,11 +6021,15 @@ def get_due_jobs(lane: str = "all") -> List[Dict[str, Any]]:
 
     ``lane`` (``"all"`` | ``"agent"`` | ``"script"``, cron/lanes.py) limits the scan to one lane's
     jobs; records of the other lane are left untouched (no claim, no re-anchor, no requeue).
+
+    ``hold_recurring_agents`` (the Studio agent pause, t_e48a3549) leaves recurring agent jobs untouched the same way:
+    each stays due and fires once after the resume. A one-shot agent job still runs: held past its grace it would be
+    dropped, and it is usually a reminder somebody asked for.
     """
     if lane not in ("all", "agent", "script"):
         raise ValueError(f"unknown cron lane {lane!r}")
     with _jobs_lock():
-        return _get_due_jobs_locked(lane)
+        return _get_due_jobs_locked(lane, hold_recurring_agents)
 
 
 @dataclass
@@ -6578,7 +6582,7 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     return True
 
 
-def _get_due_jobs_locked(lane: str = "all") -> List[Dict[str, Any]]:
+def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: bool = False) -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.lanes import job_lane
 
@@ -6600,6 +6604,8 @@ def _get_due_jobs_locked(lane: str = "all") -> List[Dict[str, Any]]:
     # claim, a requeue or a re-anchored next_run_at on them. Store-wide hygiene above runs in both.
     if lane != "all":
         jobs = [j for j in jobs if job_lane(j) == lane]
+    if hold_recurring_agents:
+        jobs = [j for j in jobs if job_lane(j) == "script" or (j.get("schedule") or {}).get("kind") == "once"]
 
     due = []
     requeue_fired: List[Any] = []

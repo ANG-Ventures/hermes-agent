@@ -4862,6 +4862,8 @@ def _book_local_start(conn: sqlite3.Connection, claimed: Task) -> Optional[str]:
         paused = _kh.local_kind_pause()
     except _placement.PlacementError as exc:
         raise LocalLedgerUnavailable(f"local start refused: kind pause unreadable: {exc}") from exc
+    from hermes_cli import studio_agent_pause as _sap
+    paused = paused or _sap.wait_reason()       # it began between the tick's fence and this start
     if paused:
         raise LocalLedgerUnavailable(f"local start refused: {paused}")
     if not local_ledger_enabled():
@@ -9915,6 +9917,9 @@ def _dispatch_once_locked(
             _record_placement_waits(conn, _types.SimpleNamespace(placement_waits=_review_deny_waits,
                                                                  placement_affinity={}, spawned=[]),
                                     {}, dry_run)
+        from hermes_cli import studio_agent_pause as _sap
+        _sap.sync_waiting("kanban", [t for t, why in result.placement_waits.items() if _sap.is_wait(why) or (
+            _sap.is_wait(spawn_paused) and _pr.take_refusal_code(why) == _pr.LOCAL_FULL)], key=str(board or "default"))
         if result.placement_waits:
             try:
                 from hermes_cli.kanban_studio_allowlist import notify_holds
