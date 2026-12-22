@@ -82,13 +82,68 @@ Markers (all four tokens), compile, and names against both sides. `missing` is a
 `dup` a name defined more often than on either side; `extra` is the one new helper:
 
 ```
-[exit 255 without the completion marker: the command exited 255 itself or the ssh connection to ace@ci-box closed; no remote process is left]
+hermes_cli/cli_session_mixin.py: markers=0 compiles=yes names=41 missing=[] extra=[] dup={} fork_only=4 upstream_only=0 gone_by_upstream=2 gone_by_fork=0
+hermes_cli/_subprocess_compat.py: markers=0 compiles=yes names=31 missing=[] extra=[] dup={} fork_only=0 upstream_only=3 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/commands_platforms.py: markers=0 compiles=yes names=25 missing=[] extra=[] dup={} fork_only=3 upstream_only=0 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/profiles.py: markers=0 compiles=yes names=126 missing=[] extra=[] dup={} fork_only=2 upstream_only=8 gone_by_upstream=1 gone_by_fork=0
+hermes_cli/tools_config.py: markers=0 compiles=yes names=60 missing=[] extra=[] dup={} fork_only=0 upstream_only=1 gone_by_upstream=1 gone_by_fork=0
+hermes_cli/version_info.py: markers=0 compiles=yes names=14 missing=[] extra=[] dup={} fork_only=1 upstream_only=0 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/main.py: markers=0 compiles=yes names=118 missing=[] extra=[] dup={} fork_only=6 upstream_only=1 gone_by_upstream=2 gone_by_fork=0
+hermes_cli/plugins.py: markers=0 compiles=yes names=154 missing=[] extra=[] dup={} fork_only=6 upstream_only=2 gone_by_upstream=1 gone_by_fork=0
+hermes_cli/_launchers.py: markers=0 compiles=yes names=39 missing=[] extra=['_published_store'] dup={} fork_only=6 upstream_only=4 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/cli_loops_mixin.py: markers=0 compiles=yes names=52 missing=[] extra=[] dup={} fork_only=2 upstream_only=1 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/worktree_ops.py: markers=0 compiles=yes names=50 missing=[] extra=[] dup={} fork_only=0 upstream_only=4 gone_by_upstream=0 gone_by_fork=0
+tests/hermes_cli/conftest.py: markers=0 compiles=yes names=23 missing=[] extra=[] dup={} fork_only=10 upstream_only=2 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/oneshot.py: markers=0 compiles=yes names=23 missing=[] extra=[] dup={} fork_only=1 upstream_only=0 gone_by_upstream=0 gone_by_fork=0
+tests/hermes_cli/test_config_check_diagnostics.py: markers=0 compiles=yes names=4 missing=[] extra=[] dup={} fork_only=0 upstream_only=0 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/cli_chat_turn_mixin.py: markers=0 compiles=yes names=18 missing=[] extra=[] dup={} fork_only=0 upstream_only=1 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/config.py: markers=0 compiles=yes names=207 missing=[] extra=[] dup={} fork_only=9 upstream_only=2 gone_by_upstream=4 gone_by_fork=0
+hermes_cli/config_defaults.py: markers=0 compiles=yes names=5 missing=[] extra=[] dup={} fork_only=0 upstream_only=0 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/backup.py: markers=0 compiles=yes names=94 missing=[] extra=[] dup={} fork_only=25 upstream_only=1 gone_by_upstream=0 gone_by_fork=0
+hermes_cli/cli_commands_mixin.py: markers=0 compiles=yes names=116 missing=[] extra=[] dup={} fork_only=0 upstream_only=0 gone_by_upstream=26 gone_by_fork=0
+hermes_cli/update_cmd.py: markers=0 compiles=yes names=72 missing=[] extra=[] dup={} fork_only=1 upstream_only=13 gone_by_upstream=1 gone_by_fork=0
 ```
 
 Count of each name touched (file, text, lines containing it):
 
 ```
-[exit 255 without the completion marker: the command exited 255 itself or the ssh connection to ace@ci-box closed; no remote process is left]
+hermes_cli/cli_session_mixin.py | transfer_session_yolo( | 1
+hermes_cli/cli_session_mixin.py | _carry_route_known( | 1
+hermes_cli/cli_chat_turn_mixin.py | transfer_session_yolo( | 1
+hermes_cli/cli_chat_turn_mixin.py | _carry_route_known( | 1
+hermes_cli/cli_commands_mixin.py | with_session_yolo( | 1
+hermes_cli/cli_commands_mixin.py |  transfer_session_yolo( | 1
+hermes_cli/cli_commands_mixin.py | _carry_route_known( | 1
+hermes_cli/_subprocess_compat.py | GIT_OPTIONAL_LOCKS" | 1
+hermes_cli/_subprocess_compat.py | env or noninteractive_git_env() | 1
+hermes_cli/commands_platforms.py | initiate-setup | 1
+hermes_cli/profiles.py | release_setup_copy( | 2
+hermes_cli/profiles.py | store_pair.scrub( | 2
+hermes_cli/profiles.py | drop_profile_role | 0
+hermes_cli/tools_config.py | _DEFAULT_OFF_TOOLSETS = | 1
+hermes_cli/version_info.py | status_command = [ | 1
+hermes_cli/main.py | _recover_update_debts_on_startup() | 1
+hermes_cli/plugins.py | "pre_approval_request" | 1
+hermes_cli/plugins.py | "on_turn_abandoned" | 1
+hermes_cli/_launchers.py | publication=True) | 4
+hermes_cli/worktree_ops.py | def _worktree_is_dirty | 1
+hermes_cli/oneshot.py | _LIVE_AGENT = None | 2
+hermes_cli/oneshot.py | _close_agent(agent, session_db | 2
+hermes_cli/oneshot.py | relay_session_id = None | 1
+hermes_cli/cli_chat_turn_mixin.py | _voice_turn_pending | 1
+hermes_cli/config.py | VALID_REASONING_EFFORTS, get | 1
+hermes_cli/config.py | mkstemp_beside | 2
+hermes_cli/config.py | dotenv_revoked( | 2
+hermes_cli/config_defaults.py | "_config_version":  | 1
+hermes_cli/config_defaults.py | "restart_drain_timeout":  | 1
+hermes_cli/backup.py | _KEPT_CACHE_SUBDIRS = | 1
+hermes_cli/backup.py | auth_restore_failed = False | 1
+hermes_cli/backup.py | store_pair.restore( | 2
+hermes_cli/update_cmd.py | _record_stop(stop_class) | 1
+hermes_cli/update_cmd.py | _manual_rollback_remedy( | 3
+hermes_cli/update_cmd.py | def _rollback_if_pulled_syntax_error | 1
+hermes_cli/update_cmd.py | no_prompt_git_kwargs as | 1
+hermes_cli/update_cmd.py | import hint_value | 1
 ```
 
 Counts above 1 are separate uses: release_setup_copy and store_pair.scrub run on clone and on import;
