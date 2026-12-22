@@ -1,0 +1,4158 @@
+{
+ "slice": 1,
+ "integration_branch": "sync/upstream-parity-20261222",
+ "commits": {
+  "ours": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+  "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+  "merge_base": "612d8e44a2334b03aa7728afa65abf10581c8635"
+ },
+ "merge_command": "git merge --no-commit --no-ff 818c13be1dc4fd28987e1e881a9408224afd4535",
+ "git_version": "2.53.0",
+ "git_config": "defaults; rerere off, no merge.* or diff.* overrides",
+ "conflict_fingerprint": {
+  "command": "git ls-files -u | sha256sum",
+  "sha256": "04ea59d0d611627a7ed71570d51f58837ef8efb4e7327e1d0cfd4b2b8a61e182"
+ },
+ "totals": {
+  "unmerged_files": 230,
+  "hunks": 418,
+  "remaining_files": 205,
+  "remaining_hunks": 387
+ },
+ "kinds_legend": "from a diff3 re-merge of the same three blobs: add = both sides added, base empty; fdel = fork side empty; udel = upstream side empty; sem = both sides changed base text. Counts can differ slightly from marker hunks.",
+ "lane_00": {
+  "name": "prepass",
+  "branch": "parity/s1/lane-00-prepass",
+  "resolved": [
+   "apps/desktop/e2e/core/lineage-compaction-prompt.spec.ts",
+   "apps/desktop/e2e/core/lineage-rotation.spec.ts",
+   "apps/desktop/electron/desktop-profile.test.ts",
+   "apps/desktop/electron/main.ts",
+   "apps/desktop/electron/profile-migration.test.ts",
+   "apps/desktop/electron/profile-migration.ts",
+   "apps/desktop/electron/window-connection-route.test.ts",
+   "apps/desktop/electron/window-connection-route.ts",
+   "apps/desktop/src/app/settings/constants.ts",
+   "apps/desktop/src/components/desktop-install-overlay.test.tsx",
+   "apps/desktop/src/components/desktop-install-overlay.tsx",
+   "apps/desktop/src/lib/desktop-slash-registry.json",
+   "apps/desktop/src/plugins/hermes-bots/group-round-prompt.ts",
+   "apps/desktop/src/plugins/kanban/api.default-notify.test.ts",
+   "apps/desktop/src/plugins/kanban/api.ts",
+   "apps/desktop/src/plugins/kanban/board-switcher-placement.test.tsx",
+   "apps/desktop/src/plugins/kanban/board-switcher.test.tsx",
+   "apps/desktop/src/plugins/kanban/board-switcher.tsx",
+   "apps/desktop/src/plugins/kanban/board.tsx",
+   "apps/desktop/src/plugins/kanban/types.ts",
+   "apps/shared/src/gateway-contract.generated.ts",
+   "apps/shared/src/gateway-contract.openrpc.json",
+   "contributors/emails/drexux0@gmail.com",
+   "contributors/emails/prathamesh290504@gmail.com",
+   "contributors/emails/theoldwizard123@pm.me",
+   "contributors/emails/yo@soymarketing.org",
+   "locales/af.yaml",
+   "locales/ar.yaml",
+   "locales/de.yaml",
+   "locales/en.yaml",
+   "locales/es.yaml",
+   "locales/fr.yaml",
+   "locales/ga.yaml",
+   "locales/hu.yaml",
+   "locales/it.yaml",
+   "locales/ja.yaml",
+   "locales/ko.yaml",
+   "locales/pt.yaml",
+   "locales/ru.yaml",
+   "locales/tr.yaml",
+   "locales/uk.yaml",
+   "locales/zh-hant.yaml",
+   "locales/zh.yaml",
+   "tests/agent/test_context_compressor.py",
+   "website/static/api/model-catalog.json"
+  ],
+  "deleted": []
+ },
+ "lanes": [
+  {
+   "lane": "01",
+   "name": "unbundled",
+   "branch": "parity/s1/lane-01",
+   "files": [
+    "evals/memory/honcho_current_query.py",
+    "plugins/memory/honcho/__init__.py",
+    "plugins/memory/honcho/oauth.py",
+    "plugins/memory/mem0/README.md",
+    "plugins/memory/mem0/__init__.py",
+    "tests/honcho_plugin/test_auth_recovery.py",
+    "tests/honcho_plugin/test_pin_peer_name.py",
+    "tests/honcho_plugin/test_session.py",
+    "tests/plugins/memory/test_memory_lazy_install.py",
+    "tests/plugins/memory/test_openviking_provider.py",
+    "tests/tools/test_tirith_security.py",
+    "tools/tirith_security.py",
+    "tests/plugins/test_plugin_paths_follow_profile.py",
+    "tests/plugins/memory/test_provider_threads_inherit_profile.py",
+    "tests/tools/test_spawn_site_child_env.py",
+    "tests/plugins/memory/test_multiplex_memory_identity_scope.py",
+    "tests/agent/test_memory_user_id.py",
+    "agent/memory_manager.py"
+   ],
+   "file_count": 18,
+   "hunks": 10,
+   "conflict_lines": 342,
+   "per_file": {
+    "evals/memory/honcho_current_query.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "plugins/memory/honcho/__init__.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "plugins/memory/honcho/oauth.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "plugins/memory/mem0/README.md": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "plugins/memory/mem0/__init__.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/honcho_plugin/test_auth_recovery.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/honcho_plugin/test_pin_peer_name.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/honcho_plugin/test_session.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/plugins/memory/test_memory_lazy_install.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/plugins/memory/test_openviking_provider.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/tools/test_tirith_security.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tools/tirith_security.py": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "tests/plugins/test_plugin_paths_follow_profile.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/plugins/memory/test_provider_threads_inherit_profile.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "tests/tools/test_spawn_site_child_env.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "tests/plugins/memory/test_multiplex_memory_identity_scope.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "tests/agent/test_memory_user_id.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "agent/memory_manager.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "add": 2,
+      "sem": 3
+     }
+    }
+   },
+   "notes": {
+    "evals/memory/honcho_current_query.py": "upstream deleted, fork modified. Imports plugins.memory.honcho, which left core (7e53b3ef82, plugin-catalog/honcho.yaml). Fork delta only follows a fork rename in agent/turn_context.py. Proposed: accept the deletion.",
+    "plugins/memory/honcho/__init__.py": "upstream deleted, fork modified. Provider moved to plugin-catalog/honcho.yaml (7e53b3ef82); its sibling modules are already auto-deleted, so this file cannot import alone. Fork deltas: identity memo keyed on file content, -inf clock seed. Proposed: accept the deletion and record both deltas as fixes to offer the catalog plugin.",
+    "plugins/memory/honcho/oauth.py": "upstream deleted, fork modified. Same move as honcho/__init__.py. Fork delta: reauth memo keyed on content (#1241). Proposed: accept the deletion, record the delta.",
+    "plugins/memory/mem0/README.md": "upstream deleted, fork modified. Documents the fork provider. Keep the fork file.",
+    "plugins/memory/mem0/__init__.py": "upstream deleted, fork modified. Upstream 781334eea4 moved ITS mem0 to plugin-catalog/mem0.yaml (mem0ai/mem0 repo). The fork provider is a separate implementation (+3,431 lines, about 60 fork commits; standing decision docs/sync/review/mem0-resolution-decision.md). Keep the fork file whole. The logic did not move anywhere usable. A bundled copy wins over the catalog in find_provider_dir, so keeping it also stops memory_provider_migration.py from installing the catalog one.",
+    "tests/honcho_plugin/test_auth_recovery.py": "upstream deleted, fork modified. Subject left core with honcho. Follows the honcho decision.",
+    "tests/honcho_plugin/test_pin_peer_name.py": "upstream deleted, fork modified. Subject left core with honcho. Follows the honcho decision.",
+    "tests/honcho_plugin/test_session.py": "upstream deleted, fork modified. Subject left core with honcho. Follows the honcho decision.",
+    "tests/plugins/memory/test_memory_lazy_install.py": "upstream deleted, fork modified (781334eea4). Reads the mem0 and supermemory bundled providers; supermemory is gone. Check which cases still have a subject in the fork mem0, else accept the deletion.",
+    "tests/plugins/memory/test_openviking_provider.py": "upstream deleted, fork modified (05eecbcd97). openviking moved to plugin-catalog/openviking.yaml and is auto-deleted. Fork delta is test timing only. Proposed: accept the deletion.",
+    "tests/tools/test_tirith_security.py": "upstream deleted, fork modified (68dd992769). Follows tools/tirith_security.py.",
+    "tools/tirith_security.py": "upstream deleted, fork modified. Scanner removed from core (68dd992769, 911da42e9e); the two shapes only it caught moved to tools/approval_detection.py, and config migration 50 drops security.tirith_*. Fork delta is one -inf clock seed. Proposed: accept the deletion, then grep the merged tree for leftover tirith callers.",
+    "tests/tools/test_spawn_site_child_env.py": "same shape: the fork side of the hunk is the openviking helper, whose subject is deleted.",
+    "tests/agent/test_memory_user_id.py": "the fork is a text superset only because upstream deleted 5 tests whose provider left core. Drop those 5, keep the 4 fork-added tests."
+   },
+   "extra_edits": [],
+   "moved_functions": [],
+   "restore_from_fork": [
+    "plugins/memory/mem0/plugin.yaml"
+   ],
+   "registry_features": []
+  },
+  {
+   "lane": "02",
+   "name": "cron",
+   "branch": "parity/s1/lane-02",
+   "files": [
+    "cron/incidents.py",
+    "tests/cron/test_jobs_shrink_merge.py",
+    "hermes_cli/cron.py",
+    "cron/scheduler_tick.py",
+    "cron/executions.py",
+    "cron/scheduler.py",
+    "cron/jobs.py"
+   ],
+   "file_count": 7,
+   "hunks": 26,
+   "conflict_lines": 804,
+   "per_file": {
+    "cron/incidents.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/cron/test_jobs_shrink_merge.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_cli/cron.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "cron/scheduler_tick.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1,
+      "sem": 2
+     }
+    },
+    "cron/executions.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 3
+     }
+    },
+    "cron/scheduler.py": {
+     "status": "UU",
+     "hunks": 7,
+     "kinds": {
+      "add": 1,
+      "udel": 1,
+      "sem": 5
+     }
+    },
+    "cron/jobs.py": {
+     "status": "UU",
+     "hunks": 9,
+     "kinds": {
+      "add": 3,
+      "udel": 1,
+      "sem": 5
+     }
+    }
+   },
+   "notes": {},
+   "extra_edits": [],
+   "moved_functions": [],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 56,
+     "feature": "cron claim heartbeats and fire_claim_fence ownership check run off _jobs_lock (sqlite mode)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "cron/jobs.py"
+     ]
+    },
+    {
+     "row": 64,
+     "feature": "cron runtime-mirror flush is single-flight per process and double-checked under _jobs_lock (no herd re-reading jobs.json)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "cron/jobs.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "03",
+   "name": "state-tui",
+   "branch": "parity/s1/lane-03",
+   "files": [
+    "tests/hermes_state/test_hermes_state.py",
+    "gateway/shutdown_flush.py",
+    "hermes_constants_scratch.py",
+    "tui_gateway/methods_slash.py",
+    "tui_gateway/methods_tools.py",
+    "tui_gateway/methods_prompt.py",
+    "tests/tui_gateway/test_tui_gateway_server.py",
+    "tui_gateway/contracts/prompt_voice.py",
+    "tests/tui_gateway/test_inline_rpc_gil_starvation.py",
+    "tui_gateway/session_lifecycle.py",
+    "tests/hermes_cli/test_pty_session.py",
+    "tests/tui_gateway/test_gui_surface_toolsets.py",
+    "hermes_state.py",
+    "tui_gateway/contracts/sessions.py",
+    "hermes_state_messages.py",
+    "tui_gateway/server.py",
+    "hermes_state_sessions.py",
+    "hermes_state_usage.py",
+    "tui_gateway/methods_session.py"
+   ],
+   "file_count": 19,
+   "hunks": 31,
+   "conflict_lines": 615,
+   "per_file": {
+    "tests/hermes_state/test_hermes_state.py": {
+     "status": "DU",
+     "hunks": 0
+    },
+    "gateway/shutdown_flush.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_constants_scratch.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tui_gateway/methods_slash.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tui_gateway/methods_tools.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tui_gateway/methods_prompt.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/tui_gateway/test_tui_gateway_server.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tui_gateway/contracts/prompt_voice.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/tui_gateway/test_inline_rpc_gil_starvation.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tui_gateway/session_lifecycle.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/hermes_cli/test_pty_session.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/tui_gateway/test_gui_surface_toolsets.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_state.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tui_gateway/contracts/sessions.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 2
+     }
+    },
+    "hermes_state_messages.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "udel": 1,
+      "sem": 3
+     }
+    },
+    "tui_gateway/server.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "udel": 1,
+      "sem": 2
+     }
+    },
+    "hermes_state_sessions.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "hermes_state_usage.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "tui_gateway/methods_session.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "fdel": 1,
+      "udel": 1,
+      "sem": 3
+     }
+    }
+   },
+   "notes": {
+    "tests/hermes_state/test_hermes_state.py": "fork deleted (split into tests/test_hermes_state_*.py), upstream modified. Keep deleted. Port 2 new tests (test_title_conflict_yields_only_to_ended_empty_visible_holder, test_repair_keeps_highest_ranked_newest_title) and the changed title-repair assertions into the split file that holds TestSessionTitle.",
+    "tests/tui_gateway/test_tui_gateway_server.py": "the two asserts are independent (nothing pre-warmed; built agent is closed). Keep both."
+   },
+   "extra_edits": [
+    "tui_gateway/methods_session_branch.py",
+    "hermes_state_coverage.py",
+    "tests/test_hermes_state_messages.py",
+    "tests/test_hermes_state_search.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "SessionMessagesMixin._resolve_carried_row_ids",
+     "from_file": "hermes_state_messages.py",
+     "now_in": [
+      "hermes_state_coverage.py"
+     ]
+    },
+    {
+     "function": "_build_branch_agent",
+     "from_file": "tui_gateway/methods_session.py",
+     "now_in": [
+      "tui_gateway/methods_session_branch.py"
+     ]
+    },
+    {
+     "function": "_branch_live",
+     "from_file": "tui_gateway/methods_session.py",
+     "now_in": [
+      "tui_gateway/methods_session_branch.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 31,
+     "feature": "gateway contracts accept the fork warm-client wire (session.create cache_scope, prompt.submit room) — frozen from pipecat-house-voice",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "tui_gateway/contracts/prompt_voice.py",
+      "tui_gateway/contracts/sessions.py"
+     ]
+    },
+    {
+     "row": 55,
+     "feature": "SessionDB periodic PASSIVE WAL checkpoint runs on its own connection, off SessionDB._lock",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_state.py",
+      "hermes_state_messages.py",
+      "hermes_state_sessions.py",
+      "hermes_state_usage.py"
+     ]
+    },
+    {
+     "row": 68,
+     "feature": "gateway sends the reply before post-turn hooks (/goal judge, loop tick) run; a goal stopped, paused, replaced or re-evaluated during the send or judge gets no stale continuation",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_state.py",
+      "hermes_state_messages.py",
+      "hermes_state_sessions.py",
+      "hermes_state_usage.py"
+     ]
+    },
+    {
+     "row": 74,
+     "feature": "/model <effort word> (and /m high, /m med --global) sets reasoning effort instead of switching model",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_constants_scratch.py",
+      "tui_gateway/methods_slash.py",
+      "tui_gateway/methods_tools.py",
+      "tui_gateway/server.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "04",
+   "name": "kanban",
+   "branch": "parity/s1/lane-04",
+   "files": [
+    "tools/kanban_tools_schemas.py",
+    "hermes_cli/kanban.py",
+    "gateway/kanban_watchers.py",
+    "hermes_cli/kanban_boards.py",
+    "gateway/kanban_watchers_dispatcher.py",
+    "hermes_cli/kanban_ops.py",
+    "plugins/kanban/dashboard/plugin_api.py",
+    "tests/tools/test_kanban_tools.py",
+    "optional-skills/creative/kanban-video-orchestrator/scripts/monitor.py",
+    "tools/kanban_tools.py",
+    "tests/hermes_cli/test_kanban_goal_mode.py",
+    "hermes_cli/kanban_db_connect.py",
+    "hermes_cli/kanban_db_workspace.py",
+    "hermes_cli/kanban_db.py"
+   ],
+   "file_count": 14,
+   "hunks": 32,
+   "conflict_lines": 1607,
+   "per_file": {
+    "tools/kanban_tools_schemas.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "hermes_cli/kanban.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "gateway/kanban_watchers.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/kanban_boards.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "gateway/kanban_watchers_dispatcher.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    "hermes_cli/kanban_ops.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "plugins/kanban/dashboard/plugin_api.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "tests/tools/test_kanban_tools.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "optional-skills/creative/kanban-video-orchestrator/scripts/monitor.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "tools/kanban_tools.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "tests/hermes_cli/test_kanban_goal_mode.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_cli/kanban_db_connect.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1,
+      "sem": 2
+     }
+    },
+    "hermes_cli/kanban_db_workspace.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "add": 1,
+      "sem": 8
+     }
+    },
+    "hermes_cli/kanban_db.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "sem": 8
+     }
+    }
+   },
+   "notes": {
+    "hermes_cli/kanban_db.py": "upstream moved board metadata and lifecycle to kanban_db_boards.py, made an explicit board outrank the env pin, and requires board.json for board identity. Workers depend on the env pin; check every fork caller."
+   },
+   "extra_edits": [
+    "hermes_cli/kanban_db_boards.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "read_board_metadata",
+     "from_file": "hermes_cli/kanban_db.py",
+     "now_in": [
+      "hermes_cli/kanban_db_boards.py"
+     ]
+    },
+    {
+     "function": "write_board_metadata",
+     "from_file": "hermes_cli/kanban_db.py",
+     "now_in": [
+      "hermes_cli/kanban_db_boards.py"
+     ]
+    },
+    {
+     "function": "list_boards",
+     "from_file": "hermes_cli/kanban_db.py",
+     "now_in": [
+      "hermes_cli/kanban_db_boards.py",
+      "plugins/kanban/dashboard/plugin_api.py"
+     ]
+    },
+    {
+     "function": "remove_board",
+     "from_file": "hermes_cli/kanban_db.py",
+     "now_in": [
+      "hermes_cli/kanban_db_boards.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 1,
+     "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/kanban_watchers.py",
+      "gateway/kanban_watchers_dispatcher.py"
+     ]
+    },
+    {
+     "row": 37,
+     "feature": "kanban notify_suppress: withhold the home session's own close echo, incl. Discord threads (t_4c7da648 #1901, t_d654c294)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/kanban_watchers.py",
+      "gateway/kanban_watchers_dispatcher.py"
+     ]
+    },
+    {
+     "row": 38,
+     "feature": "kanban owner-wake: kanban events give the owning operator session a turn; one wake per event with the notifier (t_1ae0c35b, t_b1d26df7)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/kanban_watchers.py",
+      "gateway/kanban_watchers_dispatcher.py"
+     ]
+    },
+    {
+     "row": 39,
+     "feature": "kanban-wake-contract: one kanban event -> exactly N owner turns across notifier + owner-wake + notify_suppress (t_0ea2883c; #1901, #2019, #2021)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/kanban_watchers.py",
+      "gateway/kanban_watchers_dispatcher.py"
+     ]
+    },
+    {
+     "row": 63,
+     "feature": "kanban dispatcher tick hot path: memoised git toplevel/remotes per workspace, stat-keyed board-home config parse, fork-free macOS _pid_alive, orphan sweep once per window",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/kanban_db.py",
+      "hermes_cli/kanban_db_connect.py",
+      "hermes_cli/kanban_db_workspace.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "05",
+   "name": "cli",
+   "branch": "parity/s1/lane-05",
+   "files": [
+    "hermes_cli/cli_session_mixin.py",
+    "hermes_cli/_subprocess_compat.py",
+    "hermes_cli/commands_platforms.py",
+    "hermes_cli/profiles.py",
+    "hermes_cli/tools_config.py",
+    "hermes_cli/version_info.py",
+    "hermes_cli/main.py",
+    "hermes_cli/plugins.py",
+    "hermes_cli/_launchers.py",
+    "hermes_cli/cli_loops_mixin.py",
+    "hermes_cli/worktree_ops.py",
+    "tests/hermes_cli/conftest.py",
+    "hermes_cli/oneshot.py",
+    "tests/hermes_cli/test_config_check_diagnostics.py",
+    "hermes_cli/cli_chat_turn_mixin.py",
+    "hermes_cli/config.py",
+    "hermes_cli/config_defaults.py",
+    "hermes_cli/backup.py",
+    "hermes_cli/cli_commands_mixin.py",
+    "hermes_cli/update_cmd.py"
+   ],
+   "file_count": 20,
+   "hunks": 33,
+   "conflict_lines": 451,
+   "per_file": {
+    "hermes_cli/cli_session_mixin.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_cli/_subprocess_compat.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/commands_platforms.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/profiles.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/tools_config.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/version_info.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/main.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/plugins.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/_launchers.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/cli_loops_mixin.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/worktree_ops.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tests/hermes_cli/conftest.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "hermes_cli/oneshot.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tests/hermes_cli/test_config_check_diagnostics.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "hermes_cli/cli_chat_turn_mixin.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "hermes_cli/config.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "hermes_cli/config_defaults.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "hermes_cli/backup.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1,
+      "sem": 2
+     }
+    },
+    "hermes_cli/cli_commands_mixin.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "add": 1,
+      "sem": 3
+     }
+    },
+    "hermes_cli/update_cmd.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "add": 1,
+      "sem": 3
+     }
+    }
+   },
+   "notes": {
+    "hermes_cli/config_defaults.py": "restart_drain_timeout stays at the fork value 180 (upstream 0). _config_version must become 50, or upstream migration 50 never runs. Keep the FORK-ONLY block that sits inside the same hunk."
+   },
+   "extra_edits": [],
+   "moved_functions": [],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 17,
+     "feature": "slash commands /undo and /redo (half-turn rewind with redo branch)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/commands_platforms.py"
+     ]
+    },
+    {
+     "row": 18,
+     "feature": "slash command /branch (alias /fork) incl. Discord context-inheriting thread spawn",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/commands_platforms.py"
+     ]
+    },
+    {
+     "row": 19,
+     "feature": "slash command /merge (fold a branch summary into its parent session)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/commands_platforms.py"
+     ]
+    },
+    {
+     "row": 20,
+     "feature": "slash command /fast (OpenAI Priority Processing / Anthropic Fast Mode toggle)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/commands_platforms.py"
+     ]
+    },
+    {
+     "row": 32,
+     "feature": "per-turn no-first-byte wall budget across the fallback chain (#1890 933500a32)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/config_defaults.py"
+     ]
+    },
+    {
+     "row": 41,
+     "feature": "delegation fallback_providers: auto / pinned-child chain contract",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/config.py",
+      "hermes_cli/config_defaults.py"
+     ]
+    },
+    {
+     "row": 42,
+     "feature": "internal-turn silence: a long reply beside a NO_REPLY line is delivered, not swallowed",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/config_defaults.py"
+     ]
+    },
+    {
+     "row": 48,
+     "feature": "/queue verbs on every surface + /stop holds the queue + /queue run release + bare `rm` lists / `rm all` clears",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/cli_loops_mixin.py"
+     ]
+    },
+    {
+     "row": 50,
+     "feature": "Fork slash shortcuts: /s -> /stop, /st -> /steer, /m -> /model, /r -> /reasoning (plus /q -> /queue) as registry aliases",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/commands_platforms.py"
+     ]
+    },
+    {
+     "row": 51,
+     "feature": "/goal continuation re-fires only after a turn that changed state (write-class tool call) or a human message; read-only/no-tool wakes leave the next nudge to the idle check-in (t_c4ac59ae)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/config_defaults.py"
+     ]
+    },
+    {
+     "row": 73,
+     "feature": "goal/loop orphan GC: a reset rotation (/new, /reset, suspended auto-reset, compression-exhausted reset) retires the replaced session's ACTIVE /goal and /loop as 'superseded', and an hourly reaper on the goal idle-wake watcher retires active rows that no routed key holds and that were idle >= goals.orphan_gc_days (default 7, 0 = off) as 'orphaned'; retire never deletes (/goal resume restores)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/config_defaults.py"
+     ]
+    },
+    {
+     "row": 75,
+     "feature": "Claude relay lanes replay tool-call arguments in the provider's generated key order (send-path canonicalization keeps compact separators, drops sort_keys there); every other lane keeps upstream's sorted bytes; prompt_caching.keep_tool_arg_order: false sorts everywhere",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/config_defaults.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "06",
+   "name": "gateway",
+   "branch": "parity/s1/lane-06",
+   "files": [
+    "plugins/platforms/photon/cli.py",
+    "gateway/display_config.py",
+    "gateway/platforms/webhook.py",
+    "tests/gateway/test_choice_picker.py",
+    "tests/gateway/test_status.py",
+    "gateway/run.py",
+    "tests/gateway/test_internal_event_pin_wiring.py",
+    "gateway/slash_commands_model.py",
+    "tests/gateway/test_fast_command.py",
+    "tests/gateway/test_compress_command.py",
+    "evals/gateway_failure_ownership/probe.py",
+    "gateway/run_adapters.py",
+    "gateway/run_voice.py",
+    "gateway/run_turn_runner.py",
+    "gateway/run_turn.py",
+    "plugins/platforms/matrix/adapter.py",
+    "tests/gateway/test_voice_command.py",
+    "gateway/run_inbound.py",
+    "plugins/platforms/discord/adapter.py"
+   ],
+   "file_count": 19,
+   "hunks": 35,
+   "conflict_lines": 2931,
+   "per_file": {
+    "plugins/platforms/photon/cli.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "gateway/display_config.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "gateway/platforms/webhook.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/gateway/test_choice_picker.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/gateway/test_status.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "gateway/run.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/gateway/test_internal_event_pin_wiring.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "gateway/slash_commands_model.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tests/gateway/test_fast_command.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/gateway/test_compress_command.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "evals/gateway_failure_ownership/probe.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "gateway/run_adapters.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "gateway/run_voice.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "gateway/run_turn_runner.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "gateway/run_turn.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "plugins/platforms/matrix/adapter.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1,
+      "sem": 2
+     }
+    },
+    "tests/gateway/test_voice_command.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "udel": 2,
+      "sem": 1
+     }
+    },
+    "gateway/run_inbound.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "add": 1,
+      "udel": 1,
+      "sem": 2
+     }
+    },
+    "plugins/platforms/discord/adapter.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "add": 1,
+      "fdel": 1,
+      "udel": 1,
+      "sem": 3
+     }
+    }
+   },
+   "notes": {},
+   "extra_edits": [
+    "plugins/platforms/discord/adapter_component_auth.py",
+    "gateway/run_plugin_injection.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "GatewayInboundMixin._dispatch_plugin_message_injection",
+     "from_file": "gateway/run_inbound.py",
+     "now_in": [
+      "gateway/run_plugin_injection.py"
+     ]
+    },
+    {
+     "function": "_component_check_auth",
+     "from_file": "plugins/platforms/discord/adapter.py",
+     "now_in": [
+      "plugins/platforms/discord/adapter_component_auth.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 0,
+     "feature": "Discord typing cadence, owner-matched stop and in-flight refresh survive adapter replacement without a tool-progress event",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 1,
+     "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 3,
+     "feature": "chat model pins and cross-session reply mismatch announcements",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py",
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 5,
+     "feature": "systemd restart exits 0, darwin/launchd exits 75",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 6,
+     "feature": "hygiene compaction announces in-chat on success",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 17,
+     "feature": "slash commands /undo and /redo (half-turn rewind with redo branch)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 18,
+     "feature": "slash command /branch (alias /fork) incl. Discord context-inheriting thread spawn",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py",
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 19,
+     "feature": "slash command /merge (fold a branch summary into its parent session)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py",
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 20,
+     "feature": "slash command /fast (OpenAI Priority Processing / Anthropic Fast Mode toggle)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 21,
+     "feature": "discord free-response channels: scalar coercion + quoted-bot-mention exemption",
+     "lifecycle": "absorbed",
+     "files": [
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 25,
+     "feature": "gateway runtime footer fork fields: provider_model, context_full, reasoning",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 26,
+     "feature": "model/provider transitions announce once on the originating chat surface",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py",
+      "gateway/slash_commands_model.py"
+     ]
+    },
+    {
+     "row": 27,
+     "feature": "reasoning-effort-only changes announce with symmetric before/after identity",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 39,
+     "feature": "kanban-wake-contract: one kanban event -> exactly N owner turns across notifier + owner-wake + notify_suppress (t_0ea2883c; #1901, #2019, #2021)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 42,
+     "feature": "internal-turn silence: a long reply beside a NO_REPLY line is delivered, not swallowed",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 45,
+     "feature": "gateway persists the inbound platform_message_id on the user row (restart backfill / re-delivery dedupe authority)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 46,
+     "feature": "resume-pending guidance consumes the boot scheduler's per-session disposition (auto/always resumes continue, in-flight tool calls named)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 48,
+     "feature": "/queue verbs on every surface + /stop holds the queue + /queue run release + bare `rm` lists / `rm all` clears",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_inbound.py"
+     ]
+    },
+    {
+     "row": 51,
+     "feature": "/goal continuation re-fires only after a turn that changed state (write-class tool call) or a human message; read-only/no-tool wakes leave the next nudge to the idle check-in (t_c4ac59ae)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py"
+     ]
+    },
+    {
+     "row": 52,
+     "feature": "turn-lease flush window: an inbound while the previous turn still holds the turn lease (slot released, persist/deliver running) is queued, not dispatched; stale holder = invalidated, not superseded; a lease rejection holds the prompts queued behind it (t_d659b247)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_inbound.py"
+     ]
+    },
+    {
+     "row": 61,
+     "feature": "Discord admission reuses one process-wide PairingStore; split-dir pairing migration runs once per (home, active) per process",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "plugins/platforms/discord/adapter.py"
+     ]
+    },
+    {
+     "row": 68,
+     "feature": "gateway sends the reply before post-turn hooks (/goal judge, loop tick) run; a goal stopped, paused, replaced or re-evaluated during the send or judge gets no stale continuation",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_inbound.py"
+     ]
+    },
+    {
+     "row": 69,
+     "feature": "a command the busy path would reject (/model, /reasoning, /moa...) sent while /stop is still tearing the turn down waits (bounded 120 s) for the slot release and then runs on the idle path, instead of replying 'Agent is running, wait or /stop first'; a stop that outlives the bound gets an honest 'still finishing' reply",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run_inbound.py"
+     ]
+    },
+    {
+     "row": 70,
+     "feature": "/stop's durable user-stopped marker reads only the newest message row (get_messages latest=True limit=1), and every stop logs PHASE=stop_stages (per-stage time + default-pool queue) and rowid_s/store_s on PHASE=user_stopped",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    },
+    {
+     "row": 74,
+     "feature": "/model <effort word> (and /m high, /m med --global) sets reasoning effort instead of switching model",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "gateway/run_inbound.py"
+     ]
+    },
+    {
+     "row": 76,
+     "feature": "the gateway imports every first-party module at boot, before MCP discovery, so a checkout moved under it cannot mix code versions; HERMES_GATEWAY_BOOT_PRELOAD=0 turns it off",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "gateway/run.py",
+      "gateway/run_adapters.py",
+      "gateway/run_inbound.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_voice.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "07",
+   "name": "tools",
+   "branch": "parity/s1/lane-07",
+   "files": [
+    "tests/tools/test_delegation_recovery_diagnostics.py",
+    "tools/mcp_tool_handlers.py",
+    "tools/mcp_tool_transport.py",
+    "tools/tts_tool.py",
+    "tools/skill_usage.py",
+    "tools/skills_hub_github.py",
+    "tools/tour_tool.py",
+    "tools/voice_mode.py",
+    "tools/computer_use/tool.py",
+    "tools/browser_use_cli.py",
+    "tests/tools/test_browser_real_profile.py",
+    "tools/vision_tools.py",
+    "tools/delegate_tool.py",
+    "tools/skill_manager_guards.py",
+    "tools/delegation_live_log.py",
+    "tools/skill_manager_tool.py",
+    "tools/process_registry.py",
+    "tools/skills_tool.py"
+   ],
+   "file_count": 18,
+   "hunks": 36,
+   "conflict_lines": 983,
+   "per_file": {
+    "tests/tools/test_delegation_recovery_diagnostics.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tools/mcp_tool_handlers.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/mcp_tool_transport.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/tts_tool.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "tools/skill_usage.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/skills_hub_github.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/tour_tool.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/voice_mode.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/computer_use/tool.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/browser_use_cli.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/tools/test_browser_real_profile.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tools/vision_tools.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tools/delegate_tool.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tools/skill_manager_guards.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tools/delegation_live_log.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 4
+     }
+    },
+    "tools/skill_manager_tool.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "sem": 4
+     }
+    },
+    "tools/process_registry.py": {
+     "status": "UU",
+     "hunks": 6,
+     "kinds": {
+      "add": 1,
+      "udel": 1,
+      "sem": 4
+     }
+    },
+    "tools/skills_tool.py": {
+     "status": "UU",
+     "hunks": 7,
+     "kinds": {
+      "add": 1,
+      "udel": 1,
+      "sem": 5
+     }
+    }
+   },
+   "notes": {
+    "tools/skill_manager_guards.py": "upstream e3d2e57c9e DELETED _background_review_write_guard so background review may edit every skill. The fork put its manifest pin and skills.shared scope inside that function. Re-attach both to the new flow; taking upstream drops the pin silently. If the two policies cannot both hold, flag it for the operator."
+   },
+   "extra_edits": [
+    "tools/process_registry_termination.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "_background_review_write_guard",
+     "from_file": "tools/skill_manager_guards.py",
+     "now_in": []
+    },
+    {
+     "function": "ProcessRegistry._terminate_host_pid",
+     "from_file": "tools/process_registry.py",
+     "now_in": [
+      "tools/process_registry_termination.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 2,
+     "feature": "delegated process completion preserves human route and execution ownership",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "tools/process_registry.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "08",
+   "name": "agent-loop",
+   "branch": "parity/s1/lane-08",
+   "files": [
+    "tests/agent/test_run_agent.py",
+    "agent/turn_tool_round.py",
+    "agent/message_metadata.py",
+    "tests/agent/test_shell_hooks.py",
+    "agent/coding_context.py",
+    "agent/turn_usage.py",
+    "tests/agent/test_turn_finalizer_interrupt_alternation.py",
+    "agent/context_compressor.py",
+    "agent/turn_iteration_prep.py",
+    "tests/agent/test_primary_runtime_restore.py",
+    "tests/agent/test_empty_response_recovery_persistence.py",
+    "tests/agent/test_verification_evidence.py",
+    "agent/compression_facade.py",
+    "agent/tool_executor.py",
+    "agent/turn_context.py",
+    "agent/shell_hooks.py",
+    "agent/agent_init.py",
+    "agent/message_sanitization.py",
+    "agent/conversation_loop.py",
+    "agent/turn_recovery.py",
+    "agent/turn_facade_lease.py",
+    "agent/conversation_compression.py",
+    "agent/prompt_builder.py",
+    "agent/agent_runtime_helpers.py"
+   ],
+   "file_count": 24,
+   "hunks": 54,
+   "conflict_lines": 1255,
+   "per_file": {
+    "tests/agent/test_run_agent.py": {
+     "status": "DU",
+     "hunks": 0
+    },
+    "agent/turn_tool_round.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    "agent/message_metadata.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/agent/test_shell_hooks.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "agent/coding_context.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/turn_usage.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/agent/test_turn_finalizer_interrupt_alternation.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/context_compressor.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/turn_iteration_prep.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/agent/test_primary_runtime_restore.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/agent/test_empty_response_recovery_persistence.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/agent/test_verification_evidence.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "agent/compression_facade.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "agent/tool_executor.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 2
+     }
+    },
+    "agent/turn_context.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "agent/shell_hooks.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "agent/agent_init.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "udel": 1,
+      "sem": 2
+     }
+    },
+    "agent/message_sanitization.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "agent/conversation_loop.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 1,
+      "sem": 3
+     }
+    },
+    "agent/turn_recovery.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 4
+     }
+    },
+    "agent/turn_facade_lease.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "add": 2,
+      "sem": 4
+     }
+    },
+    "agent/conversation_compression.py": {
+     "status": "UU",
+     "hunks": 6,
+     "kinds": {
+      "add": 2,
+      "udel": 1,
+      "sem": 5
+     }
+    },
+    "agent/prompt_builder.py": {
+     "status": "UU",
+     "hunks": 7,
+     "kinds": {
+      "udel": 1,
+      "sem": 6
+     }
+    },
+    "agent/agent_runtime_helpers.py": {
+     "status": "UU",
+     "hunks": 7,
+     "kinds": {
+      "add": 1,
+      "udel": 2,
+      "sem": 4
+     }
+    }
+   },
+   "notes": {
+    "tests/agent/test_run_agent.py": "fork deleted (split into tests/run_agent/test_run_agent_*.py), upstream modified. Keep deleted. Port: (1) the cancelled-hook test moved upstream to tests/agent/test_run_agent_interrupt_hook.py (arrives by itself; the fork copy is in tests/run_agent/test_run_agent_tool_exec.py); (2) add the _custom_providers answer_in_reasoning line to test_reasoning_only_local_clean_stop_returns_immediately in tests/run_agent/test_run_agent_conversation.py."
+   },
+   "extra_edits": [
+    "agent/conversation_compression_telemetry.py",
+    "agent/agent_init_fallback.py",
+    "tests/run_agent/test_run_agent_tool_exec.py",
+    "tests/run_agent/test_run_agent_conversation.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "_init_fallback_chain",
+     "from_file": "agent/agent_init.py",
+     "now_in": [
+      "agent/agent_init_fallback.py"
+     ]
+    },
+    {
+     "function": "_emit_compression_attempt_telemetry",
+     "from_file": "agent/conversation_compression.py",
+     "now_in": [
+      "agent/conversation_compression_telemetry.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 26,
+     "feature": "model/provider transitions announce once on the originating chat surface",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/agent_runtime_helpers.py"
+     ]
+    },
+    {
+     "row": 27,
+     "feature": "reasoning-effort-only changes announce with symmetric before/after identity",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/agent_runtime_helpers.py"
+     ]
+    },
+    {
+     "row": 28,
+     "feature": "Claude Code CLI subscription usage caps classify as a quota, not a transport fault",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/agent_runtime_helpers.py",
+      "agent/conversation_loop.py"
+     ]
+    },
+    {
+     "row": 32,
+     "feature": "per-turn no-first-byte wall budget across the fallback chain (#1890 933500a32)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/turn_context.py"
+     ]
+    },
+    {
+     "row": 33,
+     "feature": "relay deploy-drain sleep is credited against the no-first-byte wall budget (#1894 d4f54eae5)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "agent/turn_recovery.py"
+     ]
+    },
+    {
+     "row": 45,
+     "feature": "gateway persists the inbound platform_message_id on the user row (restart backfill / re-delivery dedupe authority)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/turn_context.py"
+     ]
+    },
+    {
+     "row": 54,
+     "feature": "LCM MessageStore.close() is mutually exclusive with every connection use (typed StoreClosed after close), and an AIAgent's context-engine shutdown requested mid-turn is deferred to the end of that turn",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "agent/turn_facade_lease.py"
+     ]
+    },
+    {
+     "row": 66,
+     "feature": "a relay-summed prompt reading right after a usage-less reply is billed but never adopted as the context size (compressor, usage anchor, meter)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/turn_usage.py"
+     ]
+    },
+    {
+     "row": 75,
+     "feature": "Claude relay lanes replay tool-call arguments in the provider's generated key order (send-path canonicalization keeps compact separators, drops sort_keys there); every other lane keeps upstream's sorted bytes; prompt_caching.keep_tool_arg_order: false sorts everywhere",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "agent/agent_init.py",
+      "agent/conversation_loop.py"
+     ]
+    }
+   ]
+  },
+  {
+   "lane": "09",
+   "name": "ci-docs-web",
+   "branch": "parity/s1/lane-09",
+   "files": [
+    ".github/workflows/review-labels.yml",
+    "web/package.json",
+    "hermes_cli/web_routers/skills.py",
+    "web/src/pages/FilesPage.tsx",
+    "website/docs/developer-guide/cron-internals.md",
+    "website/docs/user-guide/features/delegation.md",
+    "tests/scripts/install/test_install_sh_shell_path.py",
+    "website/docs/user-guide/configuration.md",
+    ".github/workflows/e2e-desktop-update.yml",
+    "scripts/run_tests.sh",
+    ".github/workflows/pm-bundle.yml",
+    ".github/workflows/termux-verify.yml",
+    ".github/actions/detect-changes/action.yml",
+    ".github/workflows/nix.yml",
+    "tests/ci/test_desktop_bundle_smoke.py",
+    "website/docs/developer-guide/context-compression-and-caching.md",
+    ".github/workflows/install-e2e.yml",
+    "hermes_cli/web_server_files.py",
+    "web/src/lib/api.ts",
+    "tests/ci/test_live_comment.py",
+    ".github/CODEOWNERS",
+    "tests/hermes_cli/test_web_server_files.py",
+    "website/docs/user-guide/features/hooks.md",
+    "hermes_cli/web_routers/files.py",
+    ".github/workflows/tests.yml",
+    "tests/fixtures/resolution_allowlist.json",
+    "scripts/run_tests_parallel.py",
+    ".github/workflows/lint.yml",
+    ".github/workflows/windows-install-update-e2e.yml",
+    ".github/workflows/label-rerun.yml",
+    "scripts/ci/classify_changes.py",
+    ".github/workflows/ci.yaml",
+    "tests/ci/test_classify_changes.py"
+   ],
+   "file_count": 33,
+   "hunks": 61,
+   "conflict_lines": 1189,
+   "per_file": {
+    ".github/workflows/review-labels.yml": {
+     "status": "UD",
+     "hunks": 0
+    },
+    "web/package.json": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/web_routers/skills.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "web/src/pages/FilesPage.tsx": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "website/docs/developer-guide/cron-internals.md": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "website/docs/user-guide/features/delegation.md": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/scripts/install/test_install_sh_shell_path.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "website/docs/user-guide/configuration.md": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    ".github/workflows/e2e-desktop-update.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "scripts/run_tests.sh": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    ".github/workflows/pm-bundle.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    ".github/workflows/termux-verify.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    ".github/actions/detect-changes/action.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    ".github/workflows/nix.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/ci/test_desktop_bundle_smoke.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "udel": 1
+     }
+    },
+    "website/docs/developer-guide/context-compression-and-caching.md": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    ".github/workflows/install-e2e.yml": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    "hermes_cli/web_server_files.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "web/src/lib/api.ts": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/ci/test_live_comment.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "fdel": 1
+     }
+    },
+    ".github/CODEOWNERS": {
+     "status": "AA",
+     "hunks": 1
+    },
+    "tests/hermes_cli/test_web_server_files.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "website/docs/user-guide/features/hooks.md": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "hermes_cli/web_routers/files.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    ".github/workflows/tests.yml": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "tests/fixtures/resolution_allowlist.json": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 2
+     }
+    },
+    "scripts/run_tests_parallel.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    ".github/workflows/lint.yml": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    ".github/workflows/windows-install-update-e2e.yml": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "fdel": 1,
+      "sem": 2
+     }
+    },
+    ".github/workflows/label-rerun.yml": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "udel": 2,
+      "sem": 1
+     }
+    },
+    "scripts/ci/classify_changes.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "add": 1,
+      "udel": 4,
+      "sem": 1
+     }
+    },
+    ".github/workflows/ci.yaml": {
+     "status": "UU",
+     "hunks": 6,
+     "kinds": {
+      "udel": 3,
+      "sem": 3
+     }
+    },
+    "tests/ci/test_classify_changes.py": {
+     "status": "UU",
+     "hunks": 10,
+     "kinds": {
+      "udel": 2,
+      "sem": 8
+     }
+    }
+   },
+   "notes": {
+    ".github/workflows/review-labels.yml": "upstream deleted, fork modified. Upstream 059efe8b29 replaced the ci-reviewed label gate with .github/CODEOWNERS and deleted scripts/ci/emit_review_status.py (auto-deleted here, and this workflow still calls it). Fork delta is runner routing plus an action bump. Decide together with the ci_review outputs in classify_changes.py and detect-changes/action.yml: either the whole label gate goes, or restore the script too.",
+    ".github/CODEOWNERS": "both added, independent files. The fork copy is a record that is deliberately not enforced (owner ruling 2026-10-10 in its header). Keep the fork text and @Kyzcreig owners; no @NousResearch team may appear, it does not exist for this repo.",
+    "tests/fixtures/resolution_allowlist.json": "hand-kept list with reasons, not a generated file. Union, then drop rows whose symbol no longer exists."
+   },
+   "extra_edits": [],
+   "moved_functions": [],
+   "restore_from_fork": [],
+   "registry_features": []
+  },
+  {
+   "lane": "10",
+   "name": "agent-models",
+   "branch": "parity/s1/lane-10",
+   "files": [
+    "agent/command_token_source.py",
+    "hermes_cli/model_switch_providers.py",
+    "hermes_cli/provider_catalog.py",
+    "agent/bedrock_adapter.py",
+    "agent/codex_responses_adapter.py",
+    "hermes_cli/auth_nous.py",
+    "plugins/web/firecrawl/provider.py",
+    "agent/credential_pool.py",
+    "tests/agent/test_anthropic_thinking_disable.py",
+    "providers/base.py",
+    "tests/hermes_cli/test_gpt6_tiers_registration.py",
+    "tests/agent/test_run_agent_codex_responses.py",
+    "agent/credential_pool_plugin.py",
+    "tests/agent/test_model_metadata.py",
+    "tests/agent/test_usage_pricing.py",
+    "tests/hermes_cli/test_inventory_pricing.py",
+    "agent/retry_utils.py",
+    "tests/agent/transports/test_chat_completions.py",
+    "hermes_cli/models.py",
+    "hermes_cli/auth_codex.py",
+    "hermes_cli/models_catalog_static.py",
+    "agent/transports/codex_app_server_session.py",
+    "agent/anthropic_message_convert.py",
+    "agent/reasoning_effort.py",
+    "agent/usage_pricing.py",
+    "agent/codex_runtime.py",
+    "agent/anthropic_adapter.py",
+    "hermes_cli/auth_oauth_pkce_plugin.py",
+    "agent/model_metadata.py",
+    "agent/auxiliary_client.py",
+    "agent/transports/chat_completions.py",
+    "hermes_cli/inventory.py",
+    "agent/chat_completion_helpers.py"
+   ],
+   "file_count": 33,
+   "hunks": 69,
+   "conflict_lines": 2237,
+   "per_file": {
+    "agent/command_token_source.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/model_switch_providers.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/provider_catalog.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/bedrock_adapter.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/codex_responses_adapter.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "hermes_cli/auth_nous.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "plugins/web/firecrawl/provider.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/credential_pool.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/agent/test_anthropic_thinking_disable.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "providers/base.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/hermes_cli/test_gpt6_tiers_registration.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "tests/agent/test_run_agent_codex_responses.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "sem": 1
+     }
+    },
+    "agent/credential_pool_plugin.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/agent/test_model_metadata.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/agent/test_usage_pricing.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/hermes_cli/test_inventory_pricing.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "agent/retry_utils.py": {
+     "status": "UU",
+     "hunks": 1,
+     "kinds": {
+      "add": 1
+     }
+    },
+    "tests/agent/transports/test_chat_completions.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "fdel": 2
+     }
+    },
+    "hermes_cli/models.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "hermes_cli/auth_codex.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "hermes_cli/models_catalog_static.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "agent/transports/codex_app_server_session.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "agent/anthropic_message_convert.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 4
+     }
+    },
+    "agent/reasoning_effort.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "add": 1,
+      "sem": 1
+     }
+    },
+    "agent/usage_pricing.py": {
+     "status": "UU",
+     "hunks": 2,
+     "kinds": {
+      "sem": 2
+     }
+    },
+    "agent/codex_runtime.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "agent/anthropic_adapter.py": {
+     "status": "UU",
+     "hunks": 3,
+     "kinds": {
+      "sem": 3
+     }
+    },
+    "hermes_cli/auth_oauth_pkce_plugin.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "add": 1,
+      "sem": 3
+     }
+    },
+    "agent/model_metadata.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "add": 1,
+      "sem": 3
+     }
+    },
+    "agent/auxiliary_client.py": {
+     "status": "UU",
+     "hunks": 4,
+     "kinds": {
+      "sem": 4
+     }
+    },
+    "agent/transports/chat_completions.py": {
+     "status": "UU",
+     "hunks": 5,
+     "kinds": {
+      "add": 1,
+      "fdel": 1,
+      "udel": 1,
+      "sem": 4
+     }
+    },
+    "hermes_cli/inventory.py": {
+     "status": "UU",
+     "hunks": 6,
+     "kinds": {
+      "add": 1,
+      "sem": 5
+     }
+    },
+    "agent/chat_completion_helpers.py": {
+     "status": "UU",
+     "hunks": 7,
+     "kinds": {
+      "add": 1,
+      "sem": 6
+     }
+    }
+   },
+   "notes": {
+    "tests/hermes_cli/test_gpt6_tiers_registration.py": "real contract clash on gpt-6.1-sol 900k (fork: base slug is eligible, measured; upstream: opt-in variant only). Resolve together with agent/model_metadata.py, agent/usage_pricing.py and hermes_cli/models*.py in this lane."
+   },
+   "extra_edits": [
+    "agent/auxiliary_task_config.py"
+   ],
+   "moved_functions": [
+    {
+     "function": "_get_auxiliary_task_config",
+     "from_file": "agent/auxiliary_client.py",
+     "now_in": [
+      "agent/auxiliary_task_config.py"
+     ]
+    }
+   ],
+   "restore_from_fork": [],
+   "registry_features": [
+    {
+     "row": 3,
+     "feature": "chat model pins and cross-session reply mismatch announcements",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 26,
+     "feature": "model/provider transitions announce once on the originating chat surface",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 27,
+     "feature": "reasoning-effort-only changes announce with symmetric before/after identity",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 28,
+     "feature": "Claude Code CLI subscription usage caps classify as a quota, not a transport fault",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 29,
+     "feature": "model-provider plugin discovery never runs at import (lazy _PROVIDER_PREFIXES / URL map / CANONICAL_PROVIDERS / _PROVIDER_LABELS / _KNOWN_PROVIDER_NAMES)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/model_metadata.py",
+      "hermes_cli/models.py",
+      "hermes_cli/models_catalog_static.py"
+     ]
+    },
+    {
+     "row": 30,
+     "feature": "provider-registry generation seam (hermes_cli/provider_seam.py): the nine provider-registry containers are copy-on-write facades, and refresh() triggers run before provider recognition (registry-pins v0.2 hot registration)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "hermes_cli/auth_codex.py",
+      "hermes_cli/auth_nous.py",
+      "hermes_cli/auth_oauth_pkce_plugin.py",
+      "hermes_cli/model_switch_providers.py",
+      "hermes_cli/models.py",
+      "hermes_cli/models_catalog_static.py",
+      "hermes_cli/provider_catalog.py"
+     ]
+    },
+    {
+     "row": 32,
+     "feature": "per-turn no-first-byte wall budget across the fallback chain (#1890 933500a32)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 34,
+     "feature": "same-model wall-budget skip removed; budget cut carries lane/elapsed_s/pool_headers and banner class no_first_byte_budget (#1920 9c3d78e1f)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 40,
+     "feature": "HTTP-200 refusal floor: banner + route-changes log name the seat, route, and Anthropic stop_details category/explanation (t_5d79bfea, t_a123064d)",
+     "lifecycle": "upstream-intended",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 44,
+     "feature": "model-switch registry pins: inline provider-PROFILE aliases switch to their profile; the picker binds ONE provider_seam snapshot per listing",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "hermes_cli/model_switch_providers.py"
+     ]
+    },
+    {
+     "row": 49,
+     "feature": "fallback banner: one cause record per failover, a timer never becomes the cause; relay seat/route/quota window carried onto every failover row (t_94a2b0e4)",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    },
+    {
+     "row": 75,
+     "feature": "Claude relay lanes replay tool-call arguments in the provider's generated key order (send-path canonicalization keeps compact separators, drops sort_keys there); every other lane keeps upstream's sorted bytes; prompt_caching.keep_tool_arg_order: false sorts everywhere",
+     "lifecycle": "fork-permanent",
+     "files": [
+      "agent/chat_completion_helpers.py"
+     ]
+    }
+   ]
+  }
+ ],
+ "verification": {
+  "auto_merged_registry_features": [
+   {
+    "row": 0,
+    "feature": "Discord typing cadence, owner-matched stop and in-flight refresh survive adapter replacement without a tool-progress event",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/platforms/base.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 1,
+    "feature": "wake headers name their kind from producer metadata: '🔔 kanban wake · review · t_X', '🔔 goal wake · check-in 1/3', loop/delegation/process/restart/watcher/heartbeat/webhook; the card id comes only from card_id metadata, never the wake text",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/kanban_watchers_notifier.py",
+     "gateway/platforms/event.py",
+     "gateway/run_goals.py",
+     "gateway/run_startup.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py",
+     "locales/af.tui.yaml",
+     "locales/ar.tui.yaml",
+     "locales/de.tui.yaml",
+     "locales/es.tui.yaml",
+     "locales/fr.tui.yaml",
+     "locales/ga.tui.yaml",
+     "locales/hu.tui.yaml",
+     "locales/it.tui.yaml",
+     "locales/ja.tui.yaml",
+     "locales/ko.tui.yaml",
+     "locales/pt.tui.yaml",
+     "locales/ru.tui.yaml",
+     "locales/tr.tui.yaml",
+     "locales/uk.tui.yaml",
+     "locales/zh-hant.tui.yaml",
+     "locales/zh.tui.yaml"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 2,
+    "feature": "delegated process completion preserves human route and execution ownership",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "agent/delegation_context.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 3,
+    "feature": "chat model pins and cross-session reply mismatch announcements",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "gateway/session.py",
+     "gateway/session_transcript.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 4,
+    "feature": "cron-subagent approval gate reads ContextVar not raw env",
+    "lifecycle": "absorbed",
+    "changed_by_both": [
+     "tools/approval.py",
+     "tools/approval_detection.py"
+    ],
+    "changed_by_upstream_only": [
+     "tools/approval_context.py",
+     "tools/approval_gateway_wait.py",
+     "tools/approval_prompt.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 5,
+    "feature": "systemd restart exits 0, darwin/launchd exits 75",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 6,
+    "feature": "hygiene compaction announces in-chat on success",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 7,
+    "feature": "messaging + moa toolsets present",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "tools/send_message_tool.py",
+     "toolsets.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 8,
+    "feature": "telegram polling never drops pending updates on recovery",
+    "lifecycle": "absorbed",
+    "changed_by_both": [
+     "plugins/platforms/telegram/adapter.py",
+     "plugins/platforms/telegram/telegram_network.py",
+     "plugins/platforms/telegram/update_admission.py"
+    ],
+    "changed_by_upstream_only": [
+     "plugins/platforms/telegram/inline_picker.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 16,
+    "feature": "compute-host turn isolation (supervisor, delta/control protocol, synthetic heavy turn, AC-4 certify harness)",
+    "lifecycle": "absorbed",
+    "changed_by_both": [
+     "scripts/iso-certify.py",
+     "tui_gateway/compute_host.py"
+    ],
+    "changed_by_upstream_only": [
+     "tui_gateway/compute_host_bridge.py",
+     "tui_gateway/host_supervisor.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 17,
+    "feature": "slash commands /undo and /redo (half-turn rewind with redo branch)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "cli.py",
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "hermes_cli/commands.py",
+     "hermes_cli/commands_completion.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 18,
+    "feature": "slash command /branch (alias /fork) incl. Discord context-inheriting thread spawn",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "cli.py",
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "hermes_cli/commands.py",
+     "hermes_cli/commands_completion.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 19,
+    "feature": "slash command /merge (fold a branch summary into its parent session)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "hermes_cli/commands.py",
+     "hermes_cli/commands_completion.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 20,
+    "feature": "slash command /fast (OpenAI Priority Processing / Anthropic Fast Mode toggle)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "hermes_cli/commands.py",
+     "hermes_cli/commands_completion.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [
+      "tests/gateway/test_fast_command.py"
+     ],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 22,
+    "feature": "telegram intake sentinel makes silent inbound update drops visible",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "plugins/platforms/telegram/adapter.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 23,
+    "feature": "cron refuses provably cross-vendor model/provider pairs at create/update time",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "tools/cronjob_tools.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": [
+      "tests/tools/test_cronjob_tools.py"
+     ]
+    }
+   },
+   {
+    "row": 25,
+    "feature": "gateway runtime footer fork fields: provider_model, context_full, reasoning",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 26,
+    "feature": "model/provider transitions announce once on the originating chat surface",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py",
+     "gateway/slash_commands.py",
+     "gateway/slash_commands_session.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 27,
+    "feature": "reasoning-effort-only changes announce with symmetric before/after identity",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 28,
+    "feature": "Claude Code CLI subscription usage caps classify as a quota, not a transport fault",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "agent/error_classifier.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 29,
+    "feature": "model-provider plugin discovery never runs at import (lazy _PROVIDER_PREFIXES / URL map / CANONICAL_PROVIDERS / _PROVIDER_LABELS / _KNOWN_PROVIDER_NAMES)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "providers/__init__.py"
+    ],
+    "changed_by_upstream_only": [
+     "hermes_cli/models_pricing.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 30,
+    "feature": "provider-registry generation seam (hermes_cli/provider_seam.py): the nine provider-registry containers are copy-on-write facades, and refresh() triggers run before provider recognition (registry-pins v0.2 hot registration)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "hermes_cli/auth.py",
+     "hermes_cli/auth_commands.py",
+     "hermes_cli/auth_oauth_grants.py",
+     "hermes_cli/auth_xai.py",
+     "hermes_cli/model_switch.py",
+     "hermes_cli/runtime_provider.py",
+     "providers/__init__.py"
+    ],
+    "changed_by_upstream_only": [
+     "hermes_cli/auth_device_flow.py",
+     "hermes_cli/auth_error_copy.py",
+     "hermes_cli/auth_minimax.py",
+     "hermes_cli/models_pricing.py",
+     "hermes_cli/runtime_provider_backends.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 32,
+    "feature": "per-turn no-first-byte wall budget across the fallback chain (#1890 933500a32)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "agent/error_classifier.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 33,
+    "feature": "relay deploy-drain sleep is credited against the no-first-byte wall budget (#1894 d4f54eae5)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "agent/turn_recovery_autorecover.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 36,
+    "feature": "confirmed long relay quota exhaustion advances the native fallback chain instead of sleeping (#1979 4c80b2a9b)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "agent/turn_api_error.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 37,
+    "feature": "kanban notify_suppress: withhold the home session's own close echo, incl. Discord threads (t_4c7da648 #1901, t_d654c294)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/kanban_watchers_notifier.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 38,
+    "feature": "kanban owner-wake: kanban events give the owning operator session a turn; one wake per event with the notifier (t_1ae0c35b, t_b1d26df7)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/kanban_watchers_notifier.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 39,
+    "feature": "kanban-wake-contract: one kanban event -> exactly N owner turns across notifier + owner-wake + notify_suppress (t_0ea2883c; #1901, #2019, #2021)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/kanban_watchers_notifier.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 40,
+    "feature": "HTTP-200 refusal floor: banner + route-changes log name the seat, route, and Anthropic stop_details category/explanation (t_5d79bfea, t_a123064d)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "agent/turn_truncation.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 41,
+    "feature": "delegation fallback_providers: auto / pinned-child chain contract",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "hermes_cli/config_providers.py",
+     "hermes_cli/fallback_config.py",
+     "tools/delegate_tool_config.py"
+    ],
+    "changed_by_upstream_only": [
+     "hermes_cli/config_migrations.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 42,
+    "feature": "internal-turn silence: a long reply beside a NO_REPLY line is delivered, not swallowed",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 43,
+    "feature": "whatsapp opt-in gate: a display/behaviour key in whatsapp: never auto-enables the adapter; a dead writer's platforms entries are dropped on every status write (t_83ff59d4)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_startup.py",
+     "gateway/status.py",
+     "plugins/platforms/whatsapp/adapter.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 44,
+    "feature": "model-switch registry pins: inline provider-PROFILE aliases switch to their profile; the picker binds ONE provider_seam snapshot per listing",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "hermes_cli/model_switch.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 45,
+    "feature": "gateway persists the inbound platform_message_id on the user row (restart backfill / re-delivery dedupe authority)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 46,
+    "feature": "resume-pending guidance consumes the boot scheduler's per-session disposition (auto/always resumes continue, in-flight tool calls named)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 49,
+    "feature": "fallback banner: one cause record per failover, a timer never becomes the cause; relay seat/route/quota window carried onto every failover row (t_94a2b0e4)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "agent/turn_api_error.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 50,
+    "feature": "Fork slash shortcuts: /s -> /stop, /st -> /steer, /m -> /model, /r -> /reasoning (plus /q -> /queue) as registry aliases",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "hermes_cli/commands.py",
+     "hermes_cli/commands_completion.py",
+     "ui-tui/src/app/slash/commands/ops.ts"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 51,
+    "feature": "/goal continuation re-fires only after a turn that changed state (write-class tool call) or a human message; read-only/no-tool wakes leave the next nudge to the idle check-in (t_c4ac59ae)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/run_goals.py",
+     "hermes_cli/goals.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 52,
+    "feature": "turn-lease flush window: an inbound while the previous turn still holds the turn lease (slot released, persist/deliver running) is queued, not dispatched; stale holder = invalidated, not superseded; a lease rejection holds the prompts queued behind it (t_d659b247)",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 53,
+    "feature": "idle-TTL-evicted AIAgent closes its per-agent LCM context-engine clone (release_clients/close -> _shutdown_context_engine)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "run_agent.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 54,
+    "feature": "LCM MessageStore.close() is mutually exclusive with every connection use (typed StoreClosed after close), and an AIAgent's context-engine shutdown requested mid-turn is deferred to the end of that turn",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "agent/turn_facade.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 55,
+    "feature": "SessionDB periodic PASSIVE WAL checkpoint runs on its own connection, off SessionDB._lock",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "hermes_state_common.py",
+     "hermes_state_compression.py",
+     "hermes_state_dbfile.py",
+     "hermes_state_gateway.py",
+     "hermes_state_maintenance.py",
+     "hermes_state_portability.py",
+     "hermes_state_schema.py",
+     "hermes_state_titles.py"
+    ],
+    "changed_by_upstream_only": [
+     "hermes_state_identity.py",
+     "hermes_state_ids.py",
+     "hermes_state_search.py",
+     "hermes_state_telegram.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 57,
+    "feature": "gateway GoalManager/LoopManager construction and get_meta never run on the event loop (executor hops in async defs)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_goals.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 59,
+    "feature": "gateway_health._safe_profile caches the active profile name per home key (no realpath per heartbeat)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "agent/monitoring/gateway_health_export.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 60,
+    "feature": "global LogRecord factory resolves the hermes home once per raw path (lru_cache), not per log record",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "hermes_logging.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 61,
+    "feature": "Discord admission reuses one process-wide PairingStore; split-dir pairing migration runs once per (home, active) per process",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/pairing.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 62,
+    "feature": "async-delegation registry: stamp-keyed read cache (shared read-only object, private copy for writers) and compaction of DELIVERED terminal outbox bodies",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [],
+    "changed_by_upstream_only": [
+     "tools/async_delegation_recovery_hints.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 68,
+    "feature": "gateway sends the reply before post-turn hooks (/goal judge, loop tick) run; a goal stopped, paused, replaced or re-evaluated during the send or judge gets no stale continuation",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/platforms/base.py",
+     "gateway/run_goals.py",
+     "hermes_cli/goals.py",
+     "hermes_state_common.py",
+     "hermes_state_compression.py",
+     "hermes_state_dbfile.py",
+     "hermes_state_gateway.py",
+     "hermes_state_maintenance.py",
+     "hermes_state_portability.py",
+     "hermes_state_schema.py",
+     "hermes_state_titles.py"
+    ],
+    "changed_by_upstream_only": [
+     "hermes_state_identity.py",
+     "hermes_state_ids.py",
+     "hermes_state_search.py",
+     "hermes_state_telegram.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 69,
+    "feature": "a command the busy path would reject (/model, /reasoning, /moa...) sent while /stop is still tearing the turn down waits (bounded 120 s) for the slot release and then runs on the idle path, instead of replying 'Agent is running, wait or /stop first'; a stop that outlives the bound gets an honest 'still finishing' reply",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py"
+    ],
+    "changed_by_upstream_only": [
+     "locales/af.tui.yaml",
+     "locales/ar.tui.yaml",
+     "locales/de.tui.yaml",
+     "locales/es.tui.yaml",
+     "locales/fr.tui.yaml",
+     "locales/ga.tui.yaml",
+     "locales/hu.tui.yaml",
+     "locales/it.tui.yaml",
+     "locales/ja.tui.yaml",
+     "locales/ko.tui.yaml",
+     "locales/pt.tui.yaml",
+     "locales/ru.tui.yaml",
+     "locales/tr.tui.yaml",
+     "locales/uk.tui.yaml",
+     "locales/zh-hant.tui.yaml",
+     "locales/zh.tui.yaml"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 70,
+    "feature": "/stop's durable user-stopped marker reads only the newest message row (get_messages latest=True limit=1), and every stop logs PHASE=stop_stages (per-stage time + default-pool queue) and rowid_s/store_s on PHASE=user_stopped",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 71,
+    "feature": "busy /stop runs the async-delegation cancel off the event loop and fails open: a TimeoutError on state/async-delegations.lock no longer escapes /stop before the marker, adapter interrupt and slot release",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 72,
+    "feature": "mark_user_stopped / clear_user_stopped persist with the single-entry routing UPSERT (_save_entry), not the whole-index rewrite plus sessions.json mirror; still durable before the method returns",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/session.py",
+     "gateway/session_transcript.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 73,
+    "feature": "goal/loop orphan GC: a reset rotation (/new, /reset, suspended auto-reset, compression-exhausted reset) retires the replaced session's ACTIVE /goal and /loop as 'superseded', and an hourly reaper on the goal idle-wake watcher retires active rows that no routed key holds and that were idle >= goals.orphan_gc_days (default 7, 0 = off) as 'orphaned'; retire never deletes (/goal resume restores)",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_goals.py",
+     "hermes_cli/goals.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 74,
+    "feature": "/model <effort word> (and /m high, /m med --global) sets reasoning effort instead of switching model",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "cli.py",
+     "hermes_constants.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 75,
+    "feature": "Claude relay lanes replay tool-call arguments in the provider's generated key order (send-path canonicalization keeps compact separators, drops sort_keys there); every other lane keeps upstream's sorted bytes; prompt_caching.keep_tool_arg_order: false sorts everywhere",
+    "lifecycle": "fork-permanent",
+    "changed_by_both": [
+     "agent/turn_request_assembly.py"
+    ],
+    "changed_by_upstream_only": [],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   },
+   {
+    "row": 76,
+    "feature": "the gateway imports every first-party module at boot, before MCP discovery, so a checkout moved under it cannot mix code versions; HERMES_GATEWAY_BOOT_PRELOAD=0 turns it off",
+    "lifecycle": "upstream-intended",
+    "changed_by_both": [
+     "gateway/run_agent_cache.py",
+     "gateway/run_config_loaders.py",
+     "gateway/run_goals.py",
+     "gateway/run_shutdown.py",
+     "gateway/run_startup.py",
+     "gateway/run_topics.py"
+    ],
+    "changed_by_upstream_only": [
+     "gateway/run_profile_reconcile.py",
+     "gateway/run_turn_runner_clarify_delivery.py"
+    ],
+    "canary_tests": {
+     "conflicted": [],
+     "auto_merged_or_upstream_changed": []
+    }
+   }
+  ],
+  "auto_merged_changed_by_both": [
+   ".github/workflows/bootstrap-installer-build.yml",
+   ".github/workflows/desktop-bundled-release.yml",
+   ".github/workflows/docker.yml",
+   ".github/workflows/lockfile-diff.yml",
+   ".github/workflows/plugin-catalog-ci.yml",
+   ".github/workflows/stable-release.yml",
+   ".github/workflows/supply-chain-audit.yml",
+   ".github/workflows/tests-os.yml",
+   ".github/workflows/windows-venv-e2e.yml",
+   ".gitignore",
+   "acp_adapter/tools.py",
+   "agent/anthropic_credentials.py",
+   "agent/background_review.py",
+   "agent/client_lifecycle.py",
+   "agent/context_compressor_summary.py",
+   "agent/context_references.py",
+   "agent/conversation_compression_manual.py",
+   "agent/curator.py",
+   "agent/deadline.py",
+   "agent/delegation_context.py",
+   "agent/error_classifier.py",
+   "agent/fast_mode.py",
+   "agent/image_routing.py",
+   "agent/interrupt_control.py",
+   "agent/kanban_stop.py",
+   "agent/moa_loop.py",
+   "agent/monitoring/cron_health.py",
+   "agent/monitoring/gateway_health_export.py",
+   "agent/native_compaction.py",
+   "agent/prompt_cache_scope.py",
+   "agent/redact.py",
+   "agent/relay_llm.py",
+   "agent/relay_runtime.py",
+   "agent/session_activity.py",
+   "agent/skill_utils.py",
+   "agent/status_output.py",
+   "agent/system_prompt.py",
+   "agent/tool_dispatch_helpers.py",
+   "agent/transports/codex.py",
+   "agent/transports/hermes_tools_mcp_server.py",
+   "agent/turn_api_call.py",
+   "agent/turn_api_error.py",
+   "agent/turn_empty_response.py",
+   "agent/turn_facade.py",
+   "agent/turn_failure_copy.py",
+   "agent/turn_final_response.py",
+   "agent/turn_finalizer.py",
+   "agent/turn_request_assembly.py",
+   "agent/turn_retry_state.py",
+   "agent/turn_tool_validation.py",
+   "agent/turn_truncation.py",
+   "agent/verification_evidence.py",
+   "agent/verify/runner.py",
+   "agent/web_search_registry.py",
+   "apps/desktop/electron/main.ts",
+   "apps/desktop/electron/profile-migration.ts",
+   "apps/desktop/src/app/settings/constants.ts",
+   "apps/desktop/src/components/desktop-install-overlay.test.tsx",
+   "apps/desktop/src/lib/desktop-slash-registry.json",
+   "apps/desktop/src/plugins/hermes-bots/group-round-prompt.ts",
+   "cli-config.yaml.example",
+   "cli.py",
+   "contributors/emails/jacob.hausler@gmail.com",
+   "cron/occurrences.py",
+   "cron/scheduler_delivery.py",
+   "cron/scheduler_ownership.py",
+   "cron/scheduler_prompt.py",
+   "gateway/AGENTS.md",
+   "gateway/authz_mixin.py",
+   "gateway/config.py",
+   "gateway/config_env.py",
+   "gateway/config_loader.py",
+   "gateway/control_socket.py",
+   "gateway/host_rendezvous.py",
+   "gateway/kanban_watchers_notifier.py",
+   "gateway/pairing.py",
+   "gateway/platforms/api_server.py",
+   "gateway/platforms/base.py",
+   "gateway/platforms/event.py",
+   "gateway/platforms/helpers.py",
+   "gateway/relay/adapter.py",
+   "gateway/restart.py",
+   "gateway/run_agent_cache.py",
+   "gateway/run_config_loaders.py",
+   "gateway/run_goals.py",
+   "gateway/run_shutdown.py",
+   "gateway/run_startup.py",
+   "gateway/run_topics.py",
+   "gateway/session.py",
+   "gateway/session_transcript.py",
+   "gateway/slash_commands.py",
+   "gateway/slash_commands_session.py",
+   "gateway/status.py",
+   "gateway/turn_context.py",
+   "hermes_cli/auth.py",
+   "hermes_cli/auth_commands.py",
+   "hermes_cli/auth_oauth_grants.py",
+   "hermes_cli/auth_xai.py",
+   "hermes_cli/backup_restore.py",
+   "hermes_cli/browser_connect.py",
+   "hermes_cli/cli_agent_setup_mixin.py",
+   "hermes_cli/cli_info_mixin.py",
+   "hermes_cli/cli_init_mixin.py",
+   "hermes_cli/cli_model_switch_mixin.py",
+   "hermes_cli/cli_single_query.py",
+   "hermes_cli/cli_tui_mixin.py",
+   "hermes_cli/cli_voice_mixin.py",
+   "hermes_cli/codex_models.py",
+   "hermes_cli/commands.py",
+   "hermes_cli/commands_completion.py",
+   "hermes_cli/config_providers.py",
+   "hermes_cli/context_switch_guard.py",
+   "hermes_cli/doctor_tools.py",
+   "hermes_cli/env_loader.py",
+   "hermes_cli/fallback_config.py",
+   "hermes_cli/gateway.py",
+   "hermes_cli/gateway_migrate.py",
+   "hermes_cli/gitlock.py",
+   "hermes_cli/goal_command.py",
+   "hermes_cli/goals.py",
+   "hermes_cli/kanban_output.py",
+   "hermes_cli/local_runtime/catalog.py",
+   "hermes_cli/main_desktop.py",
+   "hermes_cli/model_setup_flows.py",
+   "hermes_cli/model_switch.py",
+   "hermes_cli/observability/schemas/hermes.shared_metrics.v3.schema.json",
+   "hermes_cli/plugins_dispatch.py",
+   "hermes_cli/plugins_loader.py",
+   "hermes_cli/profile_distribution.py",
+   "hermes_cli/runtime_provider.py",
+   "hermes_cli/session_lost_and_found.py",
+   "hermes_cli/sessions_cmd.py",
+   "hermes_cli/setup.py",
+   "hermes_cli/subcommands/backup.py",
+   "hermes_cli/update_cmd_fleet.py",
+   "hermes_cli/update_cmd_git.py",
+   "hermes_cli/voice.py",
+   "hermes_cli/web_git.py",
+   "hermes_cli/web_models.py",
+   "hermes_cli/web_routers/models.py",
+   "hermes_cli/web_routers/sessions.py",
+   "hermes_cli/web_routers/status.py",
+   "hermes_cli/web_server.py",
+   "hermes_cli/web_server_config.py",
+   "hermes_cli/web_server_lifecycle.py",
+   "hermes_cli/worktree_gc.py",
+   "hermes_constants.py",
+   "hermes_logging.py",
+   "hermes_platform/host/facts.py",
+   "hermes_state_common.py",
+   "hermes_state_compression.py",
+   "hermes_state_dbfile.py",
+   "hermes_state_gateway.py",
+   "hermes_state_maintenance.py",
+   "hermes_state_portability.py",
+   "hermes_state_schema.py",
+   "hermes_state_titles.py",
+   "model_tools.py",
+   "plugins/context_engine/__init__.py",
+   "plugins/cron_providers/__init__.py",
+   "plugins/memory/__init__.py",
+   "plugins/memory/mem0/_backend.py",
+   "plugins/memory/mem0/_openai_llm.py",
+   "plugins/memory/mem0/_oss_providers.py",
+   "plugins/memory/mem0/_setup.py",
+   "plugins/platforms/line/adapter.py",
+   "plugins/platforms/photon/adapter.py",
+   "plugins/platforms/slack/adapter.py",
+   "plugins/platforms/telegram/adapter.py",
+   "plugins/platforms/telegram/telegram_network.py",
+   "plugins/platforms/telegram/update_admission.py",
+   "plugins/platforms/wecom/adapter.py",
+   "plugins/platforms/whatsapp/adapter.py",
+   "plugins/web/keyless_mcp.py",
+   "pm/cli.py",
+   "pm/environments.py",
+   "pm/lock.json",
+   "providers/__init__.py",
+   "pyproject.toml",
+   "run_agent.py",
+   "scripts/ci/live_comment.py",
+   "scripts/iso-certify.py",
+   "scripts/release.py",
+   "scripts/smoke_nemo_relay_shared_metrics.py",
+   "tests/acp_adapter/test_failed_turn_closure.py",
+   "tests/acp_adapter/test_session.py",
+   "tests/agent/test_anthropic_adapter.py",
+   "tests/agent/test_auxiliary_client.py",
+   "tests/agent/test_bedrock_adapter.py",
+   "tests/agent/test_codex_aux_timeout_fd_ownership.py",
+   "tests/agent/test_compression_attempt_telemetry.py",
+   "tests/agent/test_compression_rotation_state.py",
+   "tests/agent/test_error_classifier.py",
+   "tests/agent/test_failed_turn_chat_copy.py",
+   "tests/agent/test_i18n.py",
+   "tests/agent/test_init_fallback_on_exhausted_pool.py",
+   "tests/agent/test_kanban_stop.py",
+   "tests/agent/test_message_sequence_repair.py",
+   "tests/agent/test_model_metadata_local_ctx.py",
+   "tests/agent/test_openai_ultrafast.py",
+   "tests/agent/test_partial_stream_finish_reason.py",
+   "tests/agent/test_reasoning_only_stop_persistence.py",
+   "tests/agent/test_redact.py",
+   "tests/agent/test_relay_llm.py",
+   "tests/agent/test_sanitiser_escalation.py",
+   "tests/agent/test_save_url_image.py",
+   "tests/agent/test_steer.py",
+   "tests/agent/test_tool_call_guardrail_runtime.py",
+   "tests/agent/test_turn_facade_lease.py",
+   "tests/agent/test_welcome_error_identity.py",
+   "tests/agent/transports/test_codex_transport.py",
+   "tests/ci/test_stable_release_graph.py",
+   "tests/conftest.py",
+   "tests/cron/test_cleanup_timeout.py",
+   "tests/cron/test_cron_incidents.py",
+   "tests/cron/test_jobs.py",
+   "tests/cron/test_scheduler.py",
+   "tests/e2e/core/delivery/_pending_fixes.py",
+   "tests/e2e/core/platforms/_helpers.py",
+   "tests/e2e/core/providers/_catalog_helpers.py",
+   "tests/e2e/core/upgrade/_helpers.py",
+   "tests/e2e/core/upgrade/git/test_truthful_outcome.py",
+   "tests/e2e/core/upgrade/hosts/_hosts.py",
+   "tests/e2e/core/upgrade/test_fresh_process_entrypoints.py",
+   "tests/e2e/core/windows_update/_machine.py",
+   "tests/gateway/conftest.py",
+   "tests/gateway/test_completion_admission.py",
+   "tests/gateway/test_discord_connect.py",
+   "tests/gateway/test_discord_slash_commands.py",
+   "tests/gateway/test_display_null_turn_wiring.py",
+   "tests/gateway/test_gateway_platform_event_hook.py",
+   "tests/gateway/test_kanban_wake_acceptance.py",
+   "tests/gateway/test_line_plugin.py",
+   "tests/gateway/test_multiplex_process_memo_scope.py",
+   "tests/gateway/test_platform_reconnect.py",
+   "tests/gateway/test_runner_startup_failures.py",
+   "tests/gateway/test_session_api.py",
+   "tests/gateway/test_slack.py",
+   "tests/gateway/test_telegram_conflict.py",
+   "tests/gateway/test_telegram_format.py",
+   "tests/gateway/test_update_streaming.py",
+   "tests/gateway/test_whatsapp_cloud.py",
+   "tests/gateway/test_whatsapp_connect.py",
+   "tests/hermes_cli/test_anon_auth_core.py",
+   "tests/hermes_cli/test_api_key_providers.py",
+   "tests/hermes_cli/test_backup.py",
+   "tests/hermes_cli/test_catalog_json.py",
+   "tests/hermes_cli/test_cli_init.py",
+   "tests/hermes_cli/test_codex_models.py",
+   "tests/hermes_cli/test_desktop_build_lock.py",
+   "tests/hermes_cli/test_gateway_service.py",
+   "tests/hermes_cli/test_goal_dispatch.py",
+   "tests/hermes_cli/test_inventory.py",
+   "tests/hermes_cli/test_kanban_boards.py",
+   "tests/hermes_cli/test_kanban_cli.py",
+   "tests/hermes_cli/test_kanban_core_functionality.py",
+   "tests/hermes_cli/test_kanban_gc_retention.py",
+   "tests/hermes_cli/test_kanban_worktree_teardown.py",
+   "tests/hermes_cli/test_model_validation.py",
+   "tests/hermes_cli/test_plugin_install_ref.py",
+   "tests/hermes_cli/test_relay_shared_metrics.py",
+   "tests/hermes_cli/test_relay_shared_metrics_runtime.py",
+   "tests/hermes_cli/test_runtime_provider_resolution.py",
+   "tests/hermes_cli/test_update_existing_branch_baseline.py",
+   "tests/hermes_cli/test_update_finish.py",
+   "tests/hermes_cli/test_update_zip_completion.py",
+   "tests/hermes_cli/test_version_info.py",
+   "tests/hermes_cli/test_web_server.py",
+   "tests/hermes_cli/test_web_server_session_search.py",
+   "tests/hermes_cli/test_web_server_ws_ping.py",
+   "tests/hermes_state/test_session_turn_lease.py",
+   "tests/plugins/image_gen/test_openai_codex_provider.py",
+   "tests/plugins/memory/test_mem0_backend.py",
+   "tests/plugins/memory/test_mem0_backend_integration.py",
+   "tests/plugins/memory/test_mem0_providers.py",
+   "tests/plugins/memory/test_mem0_setup.py",
+   "tests/plugins/memory/test_mem0_v3.py",
+   "tests/plugins/test_kanban_board_lifecycle_api.py",
+   "tests/plugins/test_kanban_dashboard_plugin.py",
+   "tests/pm/test_activation_setup.py",
+   "tests/pm/test_windows_build_deps.py",
+   "tests/providers/test_named_custom_reasoning.py",
+   "tests/providers/test_provider_registry.py",
+   "tests/scripts/desktop_update/test_desktop_update_windows_timestamp.py",
+   "tests/scripts/install/test_install_ps1_staged_git.py",
+   "tests/scripts/test_run_tests_parallel.py",
+   "tests/test_hermes_logging.py",
+   "tests/test_scratch_dir.py",
+   "tests/test_tests_tree_layout.py",
+   "tests/tools/test_approval.py",
+   "tests/tools/test_approval_config_readonly.py",
+   "tests/tools/test_browser_use_cli.py",
+   "tests/tools/test_computer_use.py",
+   "tests/tools/test_cronjob_tools.py",
+   "tests/tools/test_delegate.py",
+   "tests/tools/test_file_operations.py",
+   "tests/tools/test_finite_delegation_outcomes.py",
+   "tests/tools/test_mcp_image_content.py",
+   "tests/tools/test_mcp_liveness.py",
+   "tests/tools/test_mcp_stability.py",
+   "tests/tools/test_mcp_tool.py",
+   "tests/tools/test_mcp_tool_issue_948.py",
+   "tests/tools/test_process_registry.py",
+   "tests/tools/test_process_registry_list_exit.py",
+   "tests/tools/test_skill_manager_tool.py",
+   "tests/tools/test_skills_hub.py",
+   "tests/tools/test_voice_mode.py",
+   "tests/tools/test_web_keyless_fallback.py",
+   "tests/tui_gateway/test_protocol.py",
+   "tests/tui_gateway/test_tui_gateway_queue_on_busy.py",
+   "tools/AGENTS.md",
+   "tools/approval.py",
+   "tools/approval_detection.py",
+   "tools/browser_supervisor.py",
+   "tools/browser_tool.py",
+   "tools/browser_tool_lifecycle.py",
+   "tools/browser_tool_real_profile.py",
+   "tools/browser_tool_session.py",
+   "tools/computer_use/cua_backend_capture.py",
+   "tools/connectors/catalog_tool.py",
+   "tools/connectors/tool.py",
+   "tools/credential_files.py",
+   "tools/cronjob_job_args.py",
+   "tools/cronjob_tools.py",
+   "tools/delegate_tool_child_run.py",
+   "tools/delegate_tool_config.py",
+   "tools/delegate_tool_dispatch.py",
+   "tools/environments/base.py",
+   "tools/environments/local.py",
+   "tools/environments/local_env_policy.py",
+   "tools/file_operations.py",
+   "tools/file_operations_common.py",
+   "tools/file_operations_search.py",
+   "tools/file_tools.py",
+   "tools/file_tools_write_guards.py",
+   "tools/mcp_tool_agent.py",
+   "tools/mcp_tool_config.py",
+   "tools/mcp_tool_errors.py",
+   "tools/memory_tool.py",
+   "tools/memory_tool_store.py",
+   "tools/self_repo_guard.py",
+   "tools/send_message_tool.py",
+   "tools/skill_manager_batch.py",
+   "tools/terminal_tool.py",
+   "tools/terminal_tool_result.py",
+   "tools/tool_result_storage.py",
+   "tools/tool_search.py",
+   "tools/transcription_cloud.py",
+   "tools/transcription_tools.py",
+   "tools/web_tools.py",
+   "tools/web_tools_rescue.py",
+   "tools/write_approval.py",
+   "toolsets.py",
+   "tui_gateway/compute_host.py",
+   "tui_gateway/methods_complete.py",
+   "tui_gateway/methods_config.py",
+   "tui_gateway/methods_config_set.py",
+   "tui_gateway/model_switch.py",
+   "tui_gateway/prompt_turn.py",
+   "tui_gateway/session_auto_continue.py",
+   "tui_gateway/session_compression.py",
+   "tui_gateway/session_workdir.py",
+   "tui_gateway/slash_worker.py",
+   "ui-tui/src/app/slash/commands/ops.ts",
+   "ui-tui/src/gatewayTypes.ts",
+   "utils.py",
+   "uv.lock",
+   "website/docs/reference/cli-commands.md",
+   "website/docs/reference/environment-variables.md",
+   "website/docs/reference/optional-skills-catalog.md",
+   "website/docs/reference/package-management.md",
+   "website/docs/reference/slash-commands.md",
+   "website/docs/reference/tools-reference.md",
+   "website/docs/reference/toolsets-reference.md",
+   "website/docs/user-guide/configuring-models.md",
+   "website/docs/user-guide/features/cron.md",
+   "website/docs/user-guide/features/curator.md",
+   "website/docs/user-guide/features/goals.md",
+   "website/docs/user-guide/features/skills.md",
+   "website/docs/user-guide/features/web-search.md",
+   "website/docs/user-guide/messaging/discord.md",
+   "website/docs/user-guide/messaging/index.md",
+   "website/docs/user-guide/messaging/telegram.md",
+   "website/i18n/zh-Hans/docusaurus-plugin-content-docs/current/reference/environment-variables.md"
+  ],
+  "auto_deleted_no_conflict": [
+   "apps/shared/src/catalog-browse.ts",
+   "hermes_cli/mcp_app_detection.py",
+   "hermes_cli/subcommands/sync.py",
+   "plugin-catalog/browserpaw.yaml",
+   "plugin-catalog/clawchat.yaml",
+   "plugin-catalog/compact-reasoning-label.yaml",
+   "plugin-catalog/grill-tab.yaml",
+   "plugin-catalog/herdr-auto-reconcile.yaml",
+   "plugin-catalog/hermes-evolve.yaml",
+   "plugin-catalog/hermes-kame-api-rotation.yaml",
+   "plugin-catalog/hermes-tag.yaml",
+   "plugin-catalog/localsend.yaml",
+   "plugin-catalog/or-picker.yaml",
+   "plugin-catalog/self-wake.yaml",
+   "plugin-catalog/session-styler.yaml",
+   "plugin-catalog/voice-call-timeout.yaml",
+   "plugin-catalog/volcengine-voice.yaml",
+   "plugins/memory/honcho/README.md",
+   "plugins/memory/honcho/cli.py",
+   "plugins/memory/honcho/client.py",
+   "plugins/memory/honcho/client_cache.py",
+   "plugins/memory/honcho/config_schema.py",
+   "plugins/memory/honcho/dialectic.py",
+   "plugins/memory/honcho/oauth_flow.py",
+   "plugins/memory/honcho/plugin.yaml",
+   "plugins/memory/honcho/recall_sync.py",
+   "plugins/memory/honcho/session.py",
+   "plugins/memory/honcho/session_auth.py",
+   "plugins/memory/honcho/session_context.py",
+   "plugins/memory/honcho/session_migration.py",
+   "plugins/memory/honcho/session_peers.py",
+   "plugins/memory/honcho/tool_schemas.py",
+   "plugins/memory/mem0/plugin.yaml",
+   "plugins/memory/openviking/README.md",
+   "plugins/memory/openviking/__init__.py",
+   "plugins/memory/openviking/_setup.py",
+   "plugins/memory/openviking/plugin.yaml",
+   "plugins/memory/supermemory/README.md",
+   "plugins/memory/supermemory/__init__.py",
+   "plugins/memory/supermemory/plugin.yaml",
+   "plugins/platforms/homeassistant/__init__.py",
+   "plugins/platforms/homeassistant/adapter.py",
+   "plugins/platforms/homeassistant/plugin.yaml",
+   "scripts/_hermes-python",
+   "scripts/ci/emit_review_status.py",
+   "tests/agent/test_org_skill_namespace.py",
+   "tests/ci/test_emit_review_status.py",
+   "tests/gateway/test_homeassistant.py",
+   "tests/hermes_cli/test_mcp_app_detection.py",
+   "tests/hermes_cli/test_mcp_catalog_discovery.py",
+   "tests/hermes_cli/test_web_memory_providers_honcho_write.py",
+   "tests/honcho_plugin/__init__.py",
+   "tests/honcho_plugin/conftest.py",
+   "tests/honcho_plugin/test_a2a_sessions.py",
+   "tests/honcho_plugin/test_async_memory.py",
+   "tests/honcho_plugin/test_cli.py",
+   "tests/honcho_plugin/test_client.py",
+   "tests/honcho_plugin/test_client_identity_isolation.py",
+   "tests/honcho_plugin/test_empty_profile_hint.py",
+   "tests/honcho_plugin/test_identity_signature.py",
+   "tests/honcho_plugin/test_network_isolation.py",
+   "tests/honcho_plugin/test_oauth.py",
+   "tests/honcho_plugin/test_oauth_flow.py",
+   "tests/honcho_plugin/test_peers_map.py",
+   "tests/honcho_plugin/test_query_rewrite.py",
+   "tests/honcho_plugin/test_recall_sync.py",
+   "tests/honcho_plugin/test_save_messages.py",
+   "tests/honcho_plugin/test_session_ai_peer_prefix.py",
+   "tests/honcho_plugin/test_session_routing_integration.py",
+   "tests/honcho_plugin/test_shutdown.py",
+   "tests/honcho_plugin/test_turn_author_peers.py",
+   "tests/openviking_plugin/test_openviking.py",
+   "tests/plugins/memory/test_honcho_cli_peers.py",
+   "tests/plugins/memory/test_honcho_config_schema.py",
+   "tests/plugins/memory/test_openviking_endpoint_always_blocked.py",
+   "tests/plugins/memory/test_openviking_optional_peer.py",
+   "tests/plugins/memory/test_openviking_shutdown.py",
+   "tests/plugins/memory/test_supermemory_provider.py",
+   "tests/plugins/test_honcho_client_concurrency.py",
+   "tests/plugins/test_honcho_client_config.py",
+   "tests/plugins/test_honcho_session_cache_bounds.py",
+   "tests/plugins/test_honcho_session_context.py",
+   "tests/plugins/test_honcho_startup_fail_open.py",
+   "tests/plugins/test_honcho_summary_sanitize.py",
+   "tests/scripts/test_hermes_python_prologue.py",
+   "tests/tools/test_computer_use_vision_routing.py",
+   "tests/tools/test_homeassistant_tool.py",
+   "tests/tools/test_skills_sync_client.py",
+   "tests/tools/test_tirith_verdicts.py",
+   "tools/computer_use/vision_routing.py",
+   "tools/homeassistant_tool.py",
+   "tools/skills_sync_client.py",
+   "tools/skills_sync_client_org.py",
+   "tools/skills_sync_client_wire.py",
+   "tui_gateway/onboarding_personalization.py",
+   "website/docs/developer-guide/onboarding-recommendations.md"
+  ]
+ },
+ "assembly_regenerate": [
+  "python scripts/gen_gateway_contracts.py",
+  "python scripts/build_model_catalog.py",
+  "python scripts/dump_desktop_slash_registry.py",
+  "uv lock (then uv lock --check)"
+ ]
+}

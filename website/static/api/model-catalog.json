@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-21T21:17:02Z",
+  "updated_at": "2026-10-07T20:50:08Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -13,10 +13,6 @@
       },
       "models": [
         {
-          "id": "anthropic/claude-fable-5.2",
-          "description": ""
-        },
-        {
           "id": "anthropic/claude-fable-5.1",
           "description": ""
         },
@@ -25,16 +21,8 @@
           "description": ""
         },
         {
-          "id": "anthropic/claude-opus-5.6",
-          "description": ""
-        },
-        {
           "id": "anthropic/claude-opus-5.5",
           "description": ""
-        },
-        {
-          "id": "anthropic/claude-opus-5.5-fast",
-          "description": "2x price, higher output speed"
         },
         {
           "id": "anthropic/claude-opus-5",
@@ -51,10 +39,6 @@
         {
           "id": "anthropic/claude-opus-4.8-fast",
           "description": "2x price, higher output speed"
-        },
-        {
-          "id": "anthropic/claude-sonnet-5.6",
-          "description": ""
         },
         {
           "id": "anthropic/claude-sonnet-5.5",
@@ -254,6 +238,14 @@
           "description": ""
         },
         {
+          "id": "upstage/solar-pro4",
+          "description": ""
+        },
+        {
+          "id": "upstage/solar-mini4",
+          "description": ""
+        },
+        {
           "id": "openrouter/pareto-code",
           "description": "auto-routes to cheapest coder meeting openrouter.min_coding_score"
         },
@@ -290,6 +282,10 @@
           "description": "free"
         },
         {
+          "id": "inclusionai/ling-3.0-flash:free",
+          "description": "free"
+        },
+        {
           "id": "nvidia/nemotron-3.5-lightning:free",
           "description": "free"
         },
@@ -309,9 +305,6 @@
         "note": "The entry labeled \"default\": true is the model Hermes silently lands on when the user never picked one."
       },
       "models": [
-        {
-          "id": "anthropic/claude-fable-5.2"
-        },
         {
           "id": "anthropic/claude-fable-5.1"
         },
@@ -462,6 +455,12 @@
         },
         {
           "id": "sakana/fugu-ultra"
+        },
+        {
+          "id": "upstage/solar-pro4"
+        },
+        {
+          "id": "upstage/solar-mini4"
         },
         {
           "id": "stealth/space-bunny-alpha"
