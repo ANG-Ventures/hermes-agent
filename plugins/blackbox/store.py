@@ -1909,8 +1909,12 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
     conn = _connect()
     try:
         conn.execute("PRAGMA busy_timeout=5000")  # INV-8: wait, don't error, on a live writer
+        # A legacy ledger can predate ts_start/ts_end (_ensure_schema does not add them): such a
+        # row has no stored time, which the dated-rate guard below treats as unbounded.
+        cols = {c[1] for c in conn.execute("PRAGMA table_info(turns)")}
+        ts_cols = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("ts_start", "ts_end"))
         sel = (
-            "SELECT turn_id, model, provider, model_slot, ts_start, ts_end, "
+            f"SELECT turn_id, model, provider, model_slot, {ts_cols}, "
             "COALESCE(input_tokens,0) AS i, COALESCE(output_tokens,0) AS o, "
             "COALESCE(cache_read,0) AS cr, COALESCE(cache_write,0) AS cw, "
             "COALESCE(output_tokens_unknown,0) AS ou, "
@@ -1965,12 +1969,18 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
                 continue
             # Real-token: the rate in force at the turn's own time (t_21b8107b). A dated pricing
             # row bills a different rate on each side of its superseded_at; when the stored
-            # interval (or a missing one: ts 0/NULL) spans a change, no single rate applies.
-            start, end = _turn_time(r["ts_start"]), _turn_time(r["ts_end"])
-            lo, hi = (start or end, end or start) if (start or end) else (_EPOCH, None)
+            # interval spans a change, no single rate applies. A missing end (ts 0/NULL) is
+            # unbounded on its side: epoch for the start, now for the end.
+            lo = _turn_time(r["ts_start"]) or _EPOCH
+            hi = _turn_time(r["ts_end"])
             entry = get_pricing_entry(r["model"], provider=r["provider"], at=lo)
             if entry != get_pricing_entry(r["model"], provider=r["provider"], at=hi):
                 continue  # the interval does not identify one rate → still_unknown
+            # A per-request context tier bills each request by its own prompt; summed totals
+            # over the threshold cannot say which requests crossed it (Prism 76fdb134c55d).
+            tier = getattr(entry, "tier_threshold_tokens", None)
+            if tier is not None and r["i"] + r["cr"] + r["cw"] > tier:
+                continue
             # Route-purity gate (INV-9 / RC-A).
             if route.billing_mode not in _PURE_BILLING_MODES:
                 # A notional relay (openai-codex → official_models_api) consults the
