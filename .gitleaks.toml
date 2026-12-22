@@ -127,6 +127,65 @@ paths = [
   '''tests/tui_gateway/test_cross_process_orphan_ownership\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_multi_profile_hosting_fail_closed\.py''',  # upstream test fixture (fake credential literal)
   '''ui-tui/src/__tests__/useSessionLifecycleStoredSid\.test\.ts''',  # upstream test fixture (fake credential literal)             # Algolia DocSearch SEARCH-ONLY apiKey — public by design in every Docusaurus site
+  # Pre-mapped for the 2026-12-22 parity sync (t_0ab59cfa): upstream files between fork base 05fb9c9f14 and
+  # target 8868ca718c that gitleaks 8.18.4 (CI pin) flags. Every hit was read; none is a live credential.
+  '''apps/desktop/e2e/core/webapp-browser-client-logs\.spec\.ts''',  # fake `e2e_api_ticket_secret_...` proving log redaction
+  '''apps/desktop/electron/linux-appimage-guard\.test\.ts''',  # version directory names (`0.24.0-retained`), not keys
+  '''apps/desktop/scripts/notarize-dmg\.test\.mjs''',  # fake PEM block, body `test-inline...`
+  '''apps/desktop/src/lib/browser-client-logs\.test\.ts''',  # fake JWT and `err_tok_secret_12345` redaction fixtures
+  '''apps/desktop/src/lib/browser-desktop-bridge\.test\.ts''',  # fake `boundary_secret_777` redaction fixture
+  '''apps/docs/content/en/user-guide/features/voice-mode\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''apps/docs/content/en/user-guide/messaging/discord\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''apps/docs/content/en/user-guide/messaging/index\.md''',  # example Mattermost user id in MATTERMOST_ALLOWED_USERS
+  '''apps/docs/content/en/user-guide/messaging/mattermost\.md''',  # example Mattermost user id in MATTERMOST_ALLOWED_USERS
+  '''apps/docs/content/en/user-guide/security\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''apps/docs/content/zh-Hans/user-guide/features/voice-mode\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''apps/docs/content/zh-Hans/user-guide/messaging/discord\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''apps/docs/content/zh-Hans/user-guide/messaging/index\.md''',  # example Mattermost user id in MATTERMOST_ALLOWED_USERS
+  '''apps/docs/content/zh-Hans/user-guide/messaging/mattermost\.md''',  # example Mattermost user id in MATTERMOST_ALLOWED_USERS
+  '''apps/docs/content/zh-Hans/user-guide/security\.md''',  # example Discord user id in DISCORD_ALLOWED_USERS
+  '''tests/agent/redaction/test_cdp_path\.py''',  # sequential fake CDP token
+  '''tests/agent/test_bedrock_anthropic_foreign_reasoning\.py''',  # fake AKIA...TEST access key id
+  '''tests/agent/test_fallback_restore_codex_early_reopen\.py''',  # `test-key-12345678` constructor stub
+  '''tests/agent/test_file_safety_outbound\.py''',  # fake OpenSSH block for the outbound-file scanner
+  '''tests/agent/test_memory_sync_redaction\.py''',  # synthetic opaque key in a redaction test
+  '''tests/agent/test_plugin_live_notes_delivery\.py''',  # 12-char synthetic secret
+  '''tests/agent/test_redact_credential_stores\.py''',  # AWS documentation example key id
+  '''tests/agent/test_redact_discord\.py''',  # fake bot token (id part is base64 of 123456789012345678)
+  '''tests/agent/test_redact_leak_shapes\.py''',  # synthetic secret_id / OAuth token shapes for the redactor
+  '''tests/agent/test_redact_secret_sources\.py''',  # 12-char synthetic secret
+  '''tests/agent/test_redact_sendgrid\.py''',  # synthetic SendGrid key halves for the redactor
+  '''tests/agent/test_redact_spaced_cfg\.py''',  # `abc123def456` password fixture
+  '''tests/agent/test_redact_structured\.py''',  # `abc123def456ghi` fixtures
+  '''tests/agent/test_redact_tavily_keys\.py''',  # sequential fake tvly- key
+  '''tests/agent/test_redact_webhooks\.py''',  # sequential-hex fake webhook secret
+  '''tests/agent/test_secret_scope_tokenizer\.py''',  # PEM markers around `line one` / `line two`
+  '''tests/agent/test_trajectory_persistence_redaction\.py''',  # `opaqueheader1234` fixture
+  '''tests/agent/transports/test_provider_wire_snapshot\.py''',  # model name `qwen3.5-plus`, not a key
+  '''tests/ci/test_macos_notary_auth_preflight\.py''',  # PEM markers around an f-string body
+  '''tests/contracts/workers/test_worker_executions_contract\.py''',  # `wrong-secret-0123456789abcd` negative fixture
+  '''tests/fixtures/provider_wire_snapshot\.json''',  # `pck_...` prompt-cache keys (content hashes) in a recorded wire snapshot
+  '''tests/fixtures/provider_wire_snapshot_variants\.json''',  # same `pck_...` prompt-cache keys
+  '''tests/gateway/relay/test_relay_transient_recovery\.py''',  # synthetic relay token
+  '''tests/gateway/test_chat_egress_phone_opt_in\.py''',  # fake RSA block and sequential key for the egress redactor
+  '''tests/gateway/test_kanban_result_exit\.py''',  # generated fake PEM and sequential token tail
+  '''tests/gateway/test_local_create_alias_retry\.py''',  # fake `sk-nev...` key
+  '''tests/gateway/test_session_results\.py''',  # fake JWT for the masking test
+  '''tests/gateway/test_stream_consumer_secret_holdback\.py''',  # synthetic tokens, empty PEM markers, synthetic zhipu id
+  '''tests/hermes_cli/test_auth_oauth_pkce_plugin\.py''',  # `ya29.existing-keep` stub
+  '''tests/hermes_cli/test_custom_entry_shadow_key_env\.py''',  # `sibling-key-C-0123456789` stub
+  '''tests/hermes_cli/test_mcp_cli_journeys\.py''',  # sequential fake tokens
+  '''tests/hermes_cli/test_model_options_stale_usage\.py''',  # fake `sk-or-...` key
+  '''tests/hermes_cli/test_plugins_install_scan\.py''',  # synthetic token the install scanner must find
+  '''tests/hermes_cli/test_update_channel_packaged_hints\.py''',  # descending-hex `fedcba9876543210` stub
+  '''tests/scripts/test_release_r2_downloads\.py''',  # AWS documentation example key id
+  '''tests/terminal_backends/test_profile_key_env_scrub\.py''',  # fake sk- key for the env scrub test
+  '''tests/tools/test_browser_use_cli\.py''',  # fake PEM block for output redaction
+  '''tests/tools/test_delegated_output_redaction\.py''',  # PEM with body base64("synthetic...")
+  '''tests/tools/test_hosted_host_disclosure\.py''',  # synthetic secret
+  '''tests/tui_gateway/test_diagnostics_share_nous\.py''',  # `h158_sesstok_canary_9876543210` canary
+  '''tests/tui_gateway/test_vault_preview_fill\.py''',  # `synthetic-isolated-fill-pw-150283`
+  '''web/src/components/BackendMigrationCard\.engine\.fixture\.ts''',  # recorded migration-plan confirmation token (`expect_token`), a plan hash
 ]
 # Regex allowlist — SOURCE files keep full scanning EXCEPT public OAuth *client
 # IDs* (client IDs are sent in browser auth flows — public by design, not
@@ -139,4 +198,7 @@ regexTarget = "line"
 regexes = [
   '''_OAUTH_CLIENT_ID\s*=\s*["'][^"']+["']''',
   '''client_id\s*=\s*["']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}["']?''',
+  # 2026-12-22 parity sync (t_0ab59cfa): two shipped source files, matched by exact value so the files stay scanned.
+  '''API_REJECTED_401 = "api_rejected_401"''',                      # hermes_cli/provider_auth_health.py enum member
+  '''HANDOFF_KEY_INFO = 'shortcake-passkey-handoff-v1';''',        # scripts/whatsapp-bridge/passkey_flow.js public HKDF label
 ]
