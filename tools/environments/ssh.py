@@ -104,6 +104,7 @@ _RUN_DIR = "$HOME/.hermes-run"
 
 
 # One file per systemd scope a kanban run's commands ran in: <run scope>/<boot id>_<unit>.scope, holding its cgroup path.
+# Beside it <...>.scope.mem: what _MEM_SAMPLER_SH measured there.
 SCOPE_REGISTER_DIR = f"{_RUN_DIR}/scopes"
 
 
@@ -116,18 +117,52 @@ def run_control_scope(run_id: int, task_id: str | None = None) -> str:
     return f"run{int(run_id)}" + (f"-{task_id}" if task_id else "")
 
 
+# t_51264630: the memory a scope needed, without what the kernel gives back. memory.peak counts page and inode cache, and
+# neither the kernel nor systemd keeps a peak of the rest, so it is read while the commands run: once a second
+# anon + shmem + kernel - slab_reclaimable of memory.stat, and, when memory.peak grew since the last look, that peak minus
+# the reclaimable part (a spike shorter than a second still counts). $1 = cgroup directory, $2 = the file it appends to:
+# "s" at a start, bytes at each new maximum, "e <memory.peak>" at the end. An "s" without its "e" says it was killed.
+# One per scope (flock). It ends, after a last look, when only sshd and itself are left in the scope. Builtins only.
+_MEM_SAMPLER_SH = r"""d=$1 f=$2 m=0 P=0 C=0
+while read -r x y; do case $x in s) ;; e) P=$y;; *) (( x > m )) && m=$x;; esac; done < "$f"
+echo s >> "$f"
+exec 4<> <(:)
+v() { x=${s#*$nl$1 }; x=${x%%$nl*}; }
+nl=$'\n'
+while :; do
+  busy=; mapfile -t q < "$d/cgroup.procs"
+  for p in "${q[@]}"; do
+    [[ $p != $$ ]] && read -r c < "/proc/$p/comm" && [[ $c != sshd* ]] && { busy=1; break; }
+  done
+  read -r -d "" s < "$d/memory.stat"; s=$nl$s; read -r p < "$d/memory.peak" || exit
+  v slab_reclaimable; r=$x; v anon; n=$x; v shmem; ((n += x)); v kernel; ((n += x - r))
+  v active_file; ((r += x)); v inactive_file; ((r += x))
+  (( p > P && p - (r > C ? r : C) > n )) && n=$((p - (r > C ? r : C)))
+  P=$p C=$r
+  (( n > m + m / 128 )) && { m=$n; echo "$m" >> "$f"; }
+  [[ $busy ]] || break
+  read -rt 1 -u 4
+done
+echo "e $P" >> "$f"
+"""
+
+
 def _register_scope(control_scope: str) -> str:
     """Shell that notes which systemd scope this command runs in, for the run ``control_scope`` (t_af354475).
     That is the login session of the ssh master it rode, or wherever the worker shell moved it. A run has many:
     a master idle past ControlPersist or dropped by a stalled host is replaced, and the kernel's memory.peak goes
-    with its scope. The release reads the run's peak from every scope named here (kanban_headroom). Builtins only
-    once registered; a host without scopes (macOS) registers nothing."""
+    with its scope. The release reads the run's peak from every scope named here (kanban_headroom). A host without
+    scopes (macOS) registers nothing. Then it starts the scope's memory sampler, which does nothing if one runs:
+    in its own session, so a kill of the command's process group leaves it, and exec'd, so its argv never holds
+    the command's text (a later ``pgrep -f``)."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
         return ""
     return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
             f'[[ $_vr_c == 0::/user.slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
             '_vr_f="$_vr_d/${_vr_b}_${_vr_c##*/}" && '
-            '{ [ -s "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && echo "${_vr_c#0::}" > "$_vr_f"); }; } 2>/dev/null || :; '
+            '{ [ -s "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && echo "${_vr_c#0::}" > "$_vr_f"); } && '
+            f'(setsid flock -nF "$_vr_f.mem" bash -pc {shlex.quote(_MEM_SAMPLER_SH)} hermes-mem '
+            '"/sys/fs/cgroup${_vr_c#0::}" "$_vr_f.mem" </dev/null >/dev/null 2>&1 &); } 2>/dev/null || :; '
             'unset _vr_b _vr_c _vr_d _vr_f\n')
 
 

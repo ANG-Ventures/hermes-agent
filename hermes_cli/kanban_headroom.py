@@ -929,6 +929,8 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
 # scope (tools.environments.ssh._register_scope) and the release reads every registered one: a live scope from its
 # cgroup (memory.peak, cpu.stat), an ended one from the resource record systemd journals when the scope stops.
 # A scope that can be read from neither makes the whole run unmeasured: a partial peak is never recorded.
+# t_51264630: those peaks count page and inode cache, which the kernel gives back. The need is what the scope's sampler
+# saw of the rest (ssh._MEM_SAMPLER_SH); a scope without a complete sample is charged its whole peak.
 FOOTPRINT_SOURCE = "cgroup"
 FOOTPRINT_TIMEOUT_S = 8
 # systemd journals no resource record for a unit that used <= 64 MiB and <= 1 s of CPU (src/core/unit.c,
@@ -945,8 +947,9 @@ _FOOTPRINT_GPU_SH = (
 # manager logs its scopes' deactivation at debug level, so there "started" is what proves the journal knew the scope).
 _MSG_RESOURCES, _MSG_DEACTIVATED, _MSG_STARTED = (
     "ae8f7b866b0347b9af31fe1c80b127c0", "7ad2d189f7e94e70a38c781354912448", "39f53479d3a045ac8e11786248231fbf")
-# Prefixed with r=<register name>. Prints "live <unit> <peak bytes> <cpu usec> <gpu MiB>" or "gone <boot id> <unit>" per
-# registered scope, the journal's records of the gone ones as JSON lines, then "run <age s> <systemd version>".
+# Prefixed with r=<register name>. Prints "live <file> <peak bytes> <cpu usec> <gpu MiB> <1 = its sampler runs>" or
+# "gone <file>" per registered scope (<file> = <boot id>_<unit>), "mem <file>.mem <bytes> <starts without an end>" per
+# sampled one, the journal's records of the gone ones as JSON lines, then "run <age s> <systemd version>".
 # Registers of runs older than 14 days are dropped here.
 _FOOTPRINT_SH = (
     'cd "$HOME/.hermes-run/scopes/$r" 2>/dev/null || { echo "no scope register"; exit 3; }; '
@@ -959,8 +962,10 @@ _FOOTPRINT_SH = (
     'if [ "${f%%_*}" = "$boot" ] && [ -d "$d" ] && p=$(cat "$d/memory.peak" 2>/dev/null) && '
     'w=$(sed -n "s/^usage_usec //p" "$d/cpu.stat" 2>/dev/null) && [ -n "$w" ]; then '
     + _FOOTPRINT_GPU_SH +
-    'echo "live $u $p $w ${g:--}"; else echo "gone ${f%%_*} $u"; '
+    'h=0; [ ! -e "$f.mem" ] || flock -n "$f.mem" true || h=1; echo "live $f $p $w ${g:--} $h"; else echo "gone $f"; '
     'case "$c" in */user@*) usr="$usr \\"$u\\"";; *) sys="$sys UNIT=$u";; esac; fi; done; '
+    'awk \'$1=="s"{o[FILENAME]++;next} $1=="e"{o[FILENAME]--;next} $1+0>m[FILENAME]{m[FILENAME]=$1+0} '
+    'END{for(f in m) printf "mem %s %.0f %d\\n",f,m[f],o[f]}\' *.scope.mem 2>/dev/null; '
     '[ -z "$sys" ] || j MESSAGE_ID=' + _MSG_DEACTIVATED + ' _PID=1 $sys; '
     # one scope per command there: naming hundreds of units to journalctl took over 8 s, filtering its output 0.1 s
     '[ -z "$usr" ] || j MESSAGE_ID=' + _MSG_STARTED + ' _UID="$(id -u)" | grep -F -f <(printf "%s\\n" $usr); '
@@ -989,11 +994,12 @@ def run_footprint_target(conn, task_id: str, run_id: Optional[int]) -> Optional[
 def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     """The run's measured use on its pool host (``actual`` for alloc_client.release). Raises on any failure.
 
-    Reads every scope the run registered. ram_gb is the largest of: each ended scope's peak, and the sum of the
-    live scopes' peaks (sibling masters run side by side, Prism c6c346b2d8e2: an upper bound of their joint peak).
+    Reads every scope the run registered. ram_gb is the largest of: each ended scope's need, and the sum of the
+    live scopes' needs (sibling masters run side by side, Prism c6c346b2d8e2: an upper bound of their joint peak).
     Ended scopes are not added up: a reconnect replaces a scope, and the old one can outlive its successor's start
     by seconds (run 123649: 41.8 and 38.1 GB, 2 s of overlap), so a sum would book memory the run never held at
-    once. cpu_s is the sum over all of them, wall_s the time since the run's first command."""
+    once. cpu_s is the sum over all of them, wall_s the time since the run's first command. A scope's need is its
+    sampled non-reclaimable peak, else its memory.peak; ram_peak_gb is ram_gb's sum over memory.peak alone."""
     import shlex
     import subprocess
     from tools.environments.ssh import run_control_scope
@@ -1006,34 +1012,41 @@ def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     proc = run(_footprint_argv(run, fp, scope, script, kw), **kw)
     lines = (proc.stdout or "").splitlines()
     rows = [line.split() for line in lines if not line.startswith("{")]
-    live = [r[1:] for r in rows if len(r) == 5 and r[0] == "live"]
-    gone = [r[1:] for r in rows if len(r) == 3 and r[0] == "gone"]
+    live = [r[1:] for r in rows if len(r) == 6 and r[0] == "live"]
+    gone = [r[1] for r in rows if len(r) == 2 and r[0] == "gone"]
     if proc.returncode != 0 or not (live or gone) or len(rows[-1]) != 3 or rows[-1][0] != "run":
         raise RuntimeError(f"footprint read rc={proc.returncode}: {(proc.stdout or proc.stderr or '').strip()[:160]}")
+    sampled = {r[1][:-len(".mem")]: (int(r[2]), int(r[3])) for r in rows if len(r) == 4 and r[0] == "mem"}
+
+    def need(scope: str, peak: int, sampling: bool = False) -> int:
+        most, unended = sampled.get(scope, (peak, 0))
+        return min(peak, most) if unended <= int(sampling) else peak    # a killed sampler missed the rest
     ended = _ended_scopes(gone, [json.loads(line) for line in lines if line.startswith("{")], int(rows[-1][2]))
-    peak = max([sum(int(r[1]) for r in live)] + [p for p, _ in ended])
-    cpu_s = (sum(int(r[2]) for r in live) + sum(c for _, c in ended)) / 1e6
+    raw = max([sum(int(r[1]) for r in live)] + [p for _, p, _ in ended])
+    peak = max([sum(need(r[0], int(r[1]), r[4] == "1") for r in live)] + [need(n, p) for n, p, _ in ended])
+    cpu_s = (sum(int(r[2]) for r in live) + sum(c for _, _, c in ended)) / 1e6
     wall = int(rows[-1][1])
     if wall <= 0:
         raise RuntimeError(f"run age {wall}s")
     actual: Dict[str, Any] = {"host": fp["host"], "cpus": round(cpu_s / wall, 3), "ram_gb": round(peak / 2 ** 30, 3),
-                              "cpu_s": round(cpu_s, 3), "wall_s": float(wall)}
+                              "ram_peak_gb": round(raw / 2 ** 30, 3), "cpu_s": round(cpu_s, 3), "wall_s": float(wall)}
     gpus = [float(r[3]) for r in live if r[3] != "-"]
     if gpus:
         actual["gpu_mib"] = sum(gpus)
     return actual
 
 
-def _ended_scopes(gone: List[List[str]], records: List[Mapping], systemd: int) -> List[Tuple[int, int]]:
-    """``(peak bytes, cpu usec)`` of each ended scope ``[boot id, unit]``, from the journal's ``records`` of them."""
+def _ended_scopes(gone: List[str], records: List[Mapping], systemd: int) -> List[Tuple[str, int, int]]:
+    """``(scope, peak bytes, cpu usec)`` of each ended scope ``<boot id>_<unit>``, from the journal's ``records``."""
     seen = {(r["_BOOT_ID"], r.get("USER_UNIT") or r.get("UNIT"), r["MESSAGE_ID"] == _MSG_RESOURCES): r for r in records}
     out, lost = [], []
-    for boot, unit in gone:
+    for scope in gone:
+        boot, _, unit = scope.partition("_")
         res = seen.get((boot.replace("-", ""), unit, True))
         if res and "MEMORY_PEAK" in res:                      # journaled from systemd 256 on
-            out.append((int(res["MEMORY_PEAK"]), int(res.get("CPU_USAGE_NSEC", 0)) // 1000))
+            out.append((scope, int(res["MEMORY_PEAK"]), int(res.get("CPU_USAGE_NSEC", 0)) // 1000))
         elif res is None and systemd >= 256 and (boot.replace("-", ""), unit, False) in seen:
-            out.append((_UNLOGGED_PEAK_BYTES, 0))
+            out.append((scope, _UNLOGGED_PEAK_BYTES, 0))
         else:
             lost.append(unit)
     if lost:
