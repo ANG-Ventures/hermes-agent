@@ -518,6 +518,24 @@ def test_r10_a_healthy_completed_summary_is_not_evidence(home):
         assert rep["green"], rep
 
 
+@pytest.mark.parametrize("block_event", ["blocked", "block_loop_detected"])
+def test_r10_a_needs_input_question_naming_a_file_is_not_a_gap(home, block_event):
+    """t_93562afa (run 124179): an operator question that names turns.db is not a
+    capability gap; a needs_input run WITH a capability event still is."""
+    with kb.connect_closing() as conn:
+        a, b, c = _cards(conn, PORTABLE, 3)
+        question = "Which turns.db retention do you want: 30 or 90 days?"
+        asked = _run(conn, a, outcome="blocked", summary=question)
+        gap = _run(conn, b, outcome="blocked", summary=question, event="worker_capability_gap")
+        capability = _run(conn, c, outcome="blocked", summary="turns.db not on this host")
+        for tid, rid, kind in ((a, asked, "needs_input"), (b, gap, "needs_input"), (c, capability, "capability")):
+            conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?,?,?,?,?)",
+                         (tid, rid, block_event, json.dumps({"kind": kind}), int(time.time())))
+        conn.commit()
+        hits = gates.missing_capability_runs(conn, time.time() - 3600, time.time() + 1)
+        assert sorted(h["run_id"] for h in hits) == sorted([gap, capability])
+
+
 def test_i1_records_without_placement_default_are_red(home):
     """Apollo review 8111932ced7d: a field-less (half-migrated) record is
     counted invalid, never silently excluded by the remote-only filters."""

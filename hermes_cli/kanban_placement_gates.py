@@ -269,6 +269,11 @@ def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float
             continue
         if ev is None and outcome not in ("blocked", "gave_up", "crashed", "completed"):
             continue
+        # A question to the operator may name a file (turns.db): text alone is no gap.
+        if ev is None and conn.execute(
+                "SELECT 1 FROM task_events WHERE run_id = ? AND kind IN ('blocked', 'block_loop_detected') "
+                "AND json_extract(payload,'$.kind') = 'needs_input' LIMIT 1", (rid,)).fetchone():
+            continue
         out.append({"run_id": rid, "task_id": tid, "host": host, "outcome": outcome,
                     "ended_at": ended, "half_done": outcome == "completed",
                     "signal": ev[0] if ev else hit.group(0)})
