@@ -54,6 +54,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from hermes_cli import kanban_backend_setting as settings
+from hermes_cli import kanban_linear_comment_index as ci
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
@@ -283,29 +284,41 @@ class Unbound:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
     def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
-        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent)."""
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent).
+        t_eb9d3edf: the comment index format stored at enrollment must equal the configured one, checked before the
+        viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
         e = self.enrollment
+        large, compact = self._large(), self._compact()
+        if conn is not None:
+            stored = lo.stored_index_format(conn)
+            if stored is not None and stored != lo.index_format(compact):
+                raise TransportRefused(f"comment_index_format_mismatch: stored {stored}, configured "
+                                       f"{lo.index_format(compact)}")
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
-            large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
-            verify_creator=settings.MORATORIUM_INTAKE_KEY in e)
+            large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
+            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact)
 
     def _large(self) -> bool:
         e = self.enrollment
         if settings.ENROLLMENT_PROFILE_KEY not in e:
             return False
-        if (e[settings.ENROLLMENT_PROFILE_KEY] != settings.LARGE_ENROLLMENT
+        if (e[settings.ENROLLMENT_PROFILE_KEY] not in (settings.LARGE_ENROLLMENT, settings.COMPACT_ENROLLMENT)
                 or e.get("real_text") is not True or not settings.send_deferred(e)):
             raise TransportRefused("invalid_enrollment_profile")
         return True
 
+    def _compact(self) -> bool:
+        return self._large() and self.enrollment[settings.ENROLLMENT_PROFILE_KEY] == settings.COMPACT_ENROLLMENT
+
     def bind_recovery(self) -> "LinearTransport":
-        """Open a viewer-verified inventory reader without access to any SQLite connection."""
+        """Open a viewer-verified inventory reader without access to any SQLite connection. A compact board's reader
+        decodes ci2 and refuses a plain index; a plain board's reader refuses ci2 (see ``_decode_reply``)."""
         e = self.enrollment
         large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=large, large=large)
+                               real_text=large, large=large, compact_index=self._compact())
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -523,14 +536,19 @@ class LinearTransport:
     def __init__(self, conn: Optional[sqlite3.Connection], team_id: str, namespace: str, token_source: Callable[[], str],
                  workspace_id: str, *, post: Callable = lc.http_post, sleep: Callable = time.sleep,
                  real_text: bool = False, intake: bool = False, large: bool = False,
-                 attribution: bool = False, verify_creator: bool = False) -> None:
+                 attribution: bool = False, verify_creator: bool = False, compact_index: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
         self.post, self.sleep = post, sleep
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
+        if compact_index and not large:
+            raise TransportRefused("compact_index_requires_large_enrollment")
         self.large = large
+        # t_eb9d3edf: the comment index travels as ``ci2:`` (kanban_linear_comment_index) on the wire only; every
+        # reader and writer above _request sees the plain dict. Off: the plain dict on the wire, as before.
+        self.compact_index = compact_index
         self.real_text = real_text   # the board's real_text approval: egress judges text by caps + secret patterns
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
@@ -595,10 +613,57 @@ class LinearTransport:
         code = reason.partition(": ")[2] or reason
         return code.startswith((REQUEST_TOO_LARGE, METADATA_TOO_LARGE, COMMENT_INDEX_TOO_LARGE))
 
-    @staticmethod
-    def _check_request_size(op: str, doc: str, variables: dict) -> None:
-        if _request_size(op, doc, variables) > LARGE_REQUEST_BYTES:
+    def _check_request_size(self, op: str, doc: str, variables: dict) -> None:
+        if _request_size(op, doc, self._wire_variables(variables)) > LARGE_REQUEST_BYTES:
             raise TransportRefused(f"{REQUEST_TOO_LARGE}:{op} (cap {LARGE_REQUEST_BYTES})")
+
+    def _wire_meta(self, meta: Any) -> Any:
+        """The metadata record as it goes on the wire: the comment index encoded when this board opted in."""
+        if (not self.compact_index or not isinstance(meta, dict) or meta.get("schema") != SCHEMA
+                or "comments" not in meta):
+            return meta
+        index = meta["comments"]
+        if not isinstance(index, dict):
+            raise TransportRefused("comment_index_refused: not_a_dict")
+        try:
+            return {**meta, "comments": ci.encode(index)}
+        except ci.LabelLimitExceeded as exc:
+            raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} ({exc})") from None
+        except ci.IndexRefused as exc:
+            raise TransportRefused(f"comment_index_refused: {exc}") from None
+
+    def _wire_variables(self, variables: dict) -> dict:
+        if not self.compact_index:
+            return variables
+        out = dict(variables)
+        for k, v in variables.items():
+            if isinstance(v, dict) and "metadata" in v:
+                out[k] = {**v, "metadata": self._wire_meta(v["metadata"])}
+        return out
+
+    def _decode_reply(self, data: Any) -> None:
+        """Every metadata record in a reply back to the plain index, in place; anything malformed refuses."""
+        if isinstance(data, dict):
+            meta = data.get("metadata")
+            url = data.get("url")
+            if isinstance(url, str) and url.startswith(f"{URL_ROOT}{self.namespace}/"):
+                # Never mistake an unreadable owned attachment for a missing one: repair upserts by URL.
+                if (not isinstance(meta, dict) or meta.get("schema") != SCHEMA
+                        or not isinstance(meta.get("task_id"), str) or self._url(meta["task_id"]) != url
+                        or not ci.is_encoded(meta.get("comments"))):
+                    raise TransportRefused("comment_index_refused: unsupported_compact_record")
+                try:
+                    meta["comments"] = ci.decode(meta["comments"])
+                except ci.IndexRefused as exc:
+                    raise TransportRefused(f"comment_index_refused: {exc}") from None
+                return
+            if "metadata" in data:
+                return  # Other namespaces' metadata is opaque.
+            for v in data.values():
+                self._decode_reply(v)
+        elif isinstance(data, list):
+            for v in data:
+                self._decode_reply(v)
 
     def _post(self, url, body, headers, timeout):
         if len(body) > LARGE_REQUEST_BYTES:
@@ -609,6 +674,7 @@ class LinearTransport:
         """The one network request: ``(data, lower-cased error text, first path element of every error)``."""
         if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
             doc = doc.replace(_ISSUE_CREATOR, _ISSUE_CREATOR_VERIFIED)
+        variables = self._wire_variables(variables)
         for _ in range(3):
             if self.token is None:
                 self.token = self.token_source()
@@ -632,6 +698,8 @@ class LinearTransport:
                 continue
             if r.data is None:
                 raise LinearError(f"{op}: no answer (HTTP {r.status})")
+            if self.compact_index:
+                self._decode_reply(r.data)
             return r.data, r.error, r.paths
         raise LinearError(f"{op}: rate limited")
 
@@ -833,7 +901,7 @@ class LinearTransport:
 
     def _write_requests(self, queued: list, order: list):
         doc, variables, aliases = self._batch_document(queued, order)
-        if not self.large or _request_size("WriteBatch", doc, variables) <= LARGE_REQUEST_BYTES:
+        if not self.large or _request_size("WriteBatch", doc, self._wire_variables(variables)) <= LARGE_REQUEST_BYTES:
             yield "WriteBatch", doc, variables, aliases
         elif len(order) == 1:
             # Aliasing itself adds bytes. Each unaliased operation passed preflight before simulation.
@@ -1157,9 +1225,10 @@ class LinearTransport:
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
         if self.large:
-            if len(meta.get("comments", {})) > lo.LARGE_MAX_COMMENTS:
-                raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {lo.LARGE_MAX_COMMENTS})")
-            if len(json.dumps(meta).encode()) > LARGE_METADATA_BYTES:
+            count_cap = lo.COMPACT_MAX_COMMENTS if self.compact_index else lo.LARGE_MAX_COMMENTS
+            if len(meta.get("comments", {})) > count_cap:
+                raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} (cap {count_cap})")
+            if len(json.dumps(self._wire_meta(meta)).encode()) > LARGE_METADATA_BYTES:
                 raise TransportRefused(f"{METADATA_TOO_LARGE} (cap {LARGE_METADATA_BYTES})")
         variables = {"input": {"issueId": issue_id, "url": self._url(card),
                                "title": "kanban card", "metadata": meta}}

@@ -22,6 +22,9 @@ written or sent.
 For new enrollments, ``kanban.linear.boards.<slug>.enrollment_profile: large`` opts into the
 bounded larger cohort. It requires ``real_text: {approved_ref: "<message id>"}`` and ``send: deferred``.
 Without the opt-in the stock limits apply. The profile is not a Linear quota guarantee.
+``enrollment_profile: compact`` (t_eb9d3edf) is the large profile with the same prerequisites plus the compact ci2
+comment index on the wire (kanban_linear_comment_index). The format is fixed at enrollment and stored on the board;
+config that later disagrees with it refuses every bind, it never re-formats existing records.
 
 A verb path imports this module only after its own config pre-check saw a board written
 ``linear``; on every other board the verbs run with no resolver work.
@@ -171,6 +174,8 @@ def send_deferred(entry: Any) -> bool:
 
 ENROLLMENT_PROFILE_KEY = "enrollment_profile"
 LARGE_ENROLLMENT = "large"
+COMPACT_ENROLLMENT = "compact"   # t_eb9d3edf: large + the ci2 comment index; opt-in, new enrollments only
+_PROFILES = (LARGE_ENROLLMENT, COMPACT_ENROLLMENT)
 
 
 def recovery_checkpoint(entry: Any) -> bool:
@@ -187,11 +192,17 @@ def large_enrollment(entry: Any) -> bool:
     """Validate the board owner's explicit opt-in; never fall back to stock on a malformed opt-in."""
     if not isinstance(entry, dict) or ENROLLMENT_PROFILE_KEY not in entry:
         return False
-    if entry[ENROLLMENT_PROFILE_KEY] != LARGE_ENROLLMENT:
-        raise ValueError(f"{ENROLLMENT_PROFILE_KEY} must be exactly {LARGE_ENROLLMENT!r}")
+    profile = entry[ENROLLMENT_PROFILE_KEY]
+    if profile not in _PROFILES:
+        raise ValueError(f"{ENROLLMENT_PROFILE_KEY} must be exactly {LARGE_ENROLLMENT!r} or {COMPACT_ENROLLMENT!r}")
     if not real_text_approved(entry) or not send_deferred(entry):
-        raise ValueError(f"{ENROLLMENT_PROFILE_KEY}: {LARGE_ENROLLMENT} requires approved real_text and send: deferred")
+        raise ValueError(f"{ENROLLMENT_PROFILE_KEY}: {profile} requires approved real_text and send: deferred")
     return True
+
+
+def compact_enrollment(entry: Any) -> bool:
+    """t_eb9d3edf: True only for a valid ``enrollment_profile: compact`` (every large prerequisite holds)."""
+    return large_enrollment(entry) and entry[ENROLLMENT_PROFILE_KEY] == COMPACT_ENROLLMENT
 
 
 def linear_board_entry(section: dict, board: str) -> Any:
@@ -285,7 +296,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({"send": SEND_DEFERRED} if send_deferred(entry) else {})
             | ({ATTRIBUTION_KEY: True} if comment_attribution_approved(entry) else {})
             | ({CHECKPOINT_KEY: True} if checkpoint else {})
-            | ({ENROLLMENT_PROFILE_KEY: LARGE_ENROLLMENT} if large else {})
+            | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({MORATORIUM_INTAKE_KEY: pinned} if MORATORIUM_INTAKE_KEY in entry else {})
             | ({INTAKE_SCOPE_KEY: DEDICATED_TEAM} if entry.get(INTAKE_SCOPE_KEY) == DEDICATED_TEAM else {}))
