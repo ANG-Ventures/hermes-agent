@@ -815,10 +815,11 @@ class ProcessRegistry(ProcessCheckpointMixin):
             "started_at": session.started_at,
         }
         _redact_process_result(notification)
-        # The process can exit while the beat is built. ``exited`` is set before ``_move_to_finished``
-        # takes this lock, and the completion is queued after it, so no beat can follow the completion.
+        # The process can exit while the beat is built. ``_move_to_finished`` takes the session out of
+        # ``_running`` under this lock and queues the completion after it, so no beat can follow the
+        # completion, whichever exit path ran and whether or not it set ``exited`` first.
         with self._lock:
-            if not session.exited:
+            if not session.exited and self._running.get(session.id) is session:
                 self.completion_queue.put(notification)
 
     @staticmethod
