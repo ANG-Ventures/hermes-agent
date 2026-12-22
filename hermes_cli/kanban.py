@@ -28,6 +28,7 @@ kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_swarm as ks
+from hermes_cli import kanban_workflow
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _STATUS_ICONS, _TASK_DICT_FIELDS,
     _bulk_apply, _err, _fmt_counts, _fmt_ts, _json_out, _obj_dict, _print_json,
@@ -5043,7 +5044,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
             )
         print()
     print("By status:")
-    for k in ("triage", "todo", "scheduled", "ready", "running", "blocked", "done"):
+    for k in kanban_workflow.DEFAULT_WORKFLOW.keys():
         n = stats["by_status"].get(k, 0)
         # ``triage`` is the only status that CANNOT clear itself — it exists
         # because an automated unblocker already gave up. Printed flush with
@@ -5458,7 +5459,7 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
         # --all-boards sweeps every board on disk: enumeration, not addressing.
         # The extent spans the body so the `connect_closing(board=slug)` below
         # is covered too.
-        for meta in kb.enumerating_each(kb.list_boards()):
+        for meta in kb.enumerating_each(kb.list_boards(include_archived=False)):
             slug = str(meta.get("slug") or "").strip()
             if not slug:
                 continue
@@ -5541,7 +5542,7 @@ def _cmd_notify_repair_dedupe(args: argparse.Namespace) -> int:
     if getattr(args, "all_boards", False):
         slugs = [
             str(m.get("slug") or "").strip()
-            for m in kb.enumerating_each(kb.list_boards())
+            for m in kb.enumerating_each(kb.list_boards(include_archived=False))
         ]
         slugs = [s for s in slugs if s]
     else:

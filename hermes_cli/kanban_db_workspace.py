@@ -70,32 +70,43 @@ def _canon_within(child: str, owner: str) -> bool:
     return child == owner or child.startswith(owner.rstrip(os.sep) + os.sep)
 
 
-# Statuses after which a child no longer needs its parent's workspace artifacts.
+# Statuses after which a task no longer needs a workspace: a child stops
+# needing its parent's handoff artifacts, and a sharer stops holding a dir.
 _TERMINAL_STATUSES = ("done", "archived", "failed", "cancelled")
-_TERMINAL_SQL = "('done', 'archived', 'failed', 'cancelled')"
+_TERMINAL_STATUSES_SQL = "('done', 'archived', 'failed', 'cancelled')"
 # The link key (any kind; main before Phase 2b-i), its deferrers named for
 # the retention_shadow payload.
 _LINK_DEFERRERS_SQL = (
     "SELECT l.child_id, l.kind FROM task_links l "
     "JOIN tasks t ON t.id = l.child_id "
-    f"WHERE l.parent_id = ? AND t.status NOT IN {_TERMINAL_SQL} "
+    f"WHERE l.parent_id = ? AND t.status NOT IN {_TERMINAL_STATUSES_SQL} "
     "ORDER BY l.child_id"
 )
 # The workspace_of key (spec §2.5 item 2): a declared reader of this card's dir.
 _WORKSPACE_OF_ACTIVE_SQL = (
-    f"SELECT 1 FROM tasks c WHERE c.workspace_of = ? AND c.status NOT IN {_TERMINAL_SQL} LIMIT 1"
+    f"SELECT 1 FROM tasks c WHERE c.workspace_of = ? AND c.status NOT IN {_TERMINAL_STATUSES_SQL} LIMIT 1"
 )
 _WORKSPACE_ROW_SQL = "SELECT workspace_kind, workspace_path, branch_name FROM tasks WHERE id = ?"
 
 
 def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProcess:
-    """``git -C repo_root args``; never raises on a non-zero exit."""
+    """``git -C repo_root args``; never raises on a non-zero exit.
+
+    :func:`noninteractive_repo_git_env` (GHSA-7x36-8jrh-v4pw): the dispatcher runs ``worktree add``
+    unattended, which executes the repo's hooks, ``core.fsmonitor`` and smudge filters.
+    """
+    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
+    env = noninteractive_repo_git_env(repo_root)
+    if env is None:
+        return subprocess.CompletedProcess(["git", "-C", str(repo_root), *args], 1, "", FILTER_DISCOVERY_FAILED)
     return subprocess.run(
         ["git", "-C", str(repo_root), *args],
         capture_output=True,
         text=True, encoding='utf-8', errors='replace',
         timeout=timeout,
         check=False,
+        stdin=subprocess.DEVNULL,
+        env=env,
     )
 
 
@@ -152,7 +163,7 @@ def live_path_index(conn: sqlite3.Connection) -> list:
             for r in conn.execute(
                 "SELECT id, workspace_kind, workspace_path FROM tasks "
                 "WHERE workspace_path IS NOT NULL AND workspace_path != '' "
-                f"AND status NOT IN {_TERMINAL_SQL}")]
+                f"AND status NOT IN {_TERMINAL_STATUSES_SQL}")]
 
 
 def workspace_shared(conn: sqlite3.Connection, task_id: str, path: Optional[str], *,
@@ -328,6 +339,193 @@ def _workspace_reader_of(conn: sqlite3.Connection, task_id: str) -> Optional[str
     except sqlite3.Error:
         return None
     return (row[0] or None) if row else None
+
+
+_TERMINAL_TASK_SQL = (
+    f"SELECT 1 FROM tasks WHERE id = ? AND status IN {_TERMINAL_STATUSES_SQL}"
+)
+
+
+def _is_terminal_task(conn: sqlite3.Connection, task_id: str) -> bool:
+    return conn.execute(_TERMINAL_TASK_SQL, (task_id,)).fetchone() is not None
+
+
+_OTHER_LIVE_PATHS_SQL = (
+    "SELECT workspace_path FROM tasks "
+    "WHERE id != ? AND workspace_path IS NOT NULL "
+    f"AND status NOT IN {_TERMINAL_STATUSES_SQL}"
+)
+# Sibling boards mint their own ids, so the id being cleaned up here can
+# name a different live task there. Do not exclude it.
+_ANY_LIVE_PATHS_SQL = (
+    "SELECT workspace_path FROM tasks "
+    "WHERE workspace_path IS NOT NULL "
+    f"AND status NOT IN {_TERMINAL_STATUSES_SQL}"
+)
+
+
+def _conn_uses_path(
+    conn: sqlite3.Connection, task_id: str, key: str, *, exclude_task_id: bool = True
+) -> bool:
+    if exclude_task_id:
+        rows = conn.execute(_OTHER_LIVE_PATHS_SQL, (task_id,)).fetchall()
+    else:
+        rows = conn.execute(_ANY_LIVE_PATHS_SQL).fetchall()
+    for row in rows:
+        other = row["workspace_path"]
+        if not other:
+            continue
+        try:
+            other_key = _path_key(Path(other).expanduser().resolve(strict=False))
+        except OSError:
+            continue
+        if other_key == key:
+            return True
+    return False
+
+
+def _sibling_board_db_files(conn: sqlite3.Connection) -> list[Path]:
+    """Every other board's ``kanban.db``. Raises ``OSError`` when the set is unknown.
+
+    ``kanban_db_path`` follows ``HERMES_KANBAN_DB`` and would collapse every
+    slug onto the pinned file, so the scan uses the on-disk layout: the
+    default board at ``<home>/kanban.db`` and named boards at
+    ``<home>/kanban/boards/<slug>/kanban.db``.
+    """
+    from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+    current_file = _main_db_file(conn)
+    current = Path(current_file).resolve() if current_file else None
+    candidates = [_kb.kanban_home() / "kanban.db"]
+    root = _kb.boards_root()
+    if root.is_dir():
+        for child in root.iterdir():
+            if child.is_dir():
+                candidates.append(child / "kanban.db")
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if current is not None and resolved == current:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        found.append(resolved)
+    return found
+
+
+def _other_board_uses_path(db_file: Path, task_id: str, key: str) -> bool:
+    uri = db_file.as_uri() + "?mode=ro"
+    other = sqlite3.connect(uri, uri=True, timeout=1.0)
+    try:
+        other.row_factory = sqlite3.Row
+        if other.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone() is None:
+            # A phantom board DB (0-byte or foreign file, 2026-09-18/09-27/09-29) holds no cards.
+            # Reading it as "unknown" would keep every workspace of every board forever.
+            return False
+        return _conn_uses_path(other, task_id, key, exclude_task_id=False)
+    finally:
+        other.close()
+
+
+def _workspace_in_use_by_other(
+    conn: sqlite3.Connection, task_id: str, path: Path | str
+) -> Optional[str]:
+    """Why *path* must be kept: ``"shared"``, ``"unknown"``, or None when free.
+
+    ``gc``, completion and deferred parent cleanup used to ``rmtree`` a shared
+    ``workspace_path`` as soon as one of its tasks went terminal. Compare the
+    resolved path: a row may store ``~`` or a symlinked spelling.
+
+    The connection covers one board. A ready task on a named board can point
+    at the same directory. If that set of databases cannot be read, refuse
+    the delete (``"unknown"``) and log the board DB that failed, so one broken
+    sibling DB is not reported as a live sharer.
+    """
+    try:
+        key = _path_key(Path(path).expanduser().resolve(strict=False))
+    except OSError as exc:
+        _kb._log.warning("Cannot resolve workspace %s for task %s: %s", path, task_id, exc)
+        return "unknown"
+    if not key:
+        return None
+    try:
+        if _conn_uses_path(conn, task_id, key):
+            return "shared"
+    except sqlite3.Error as exc:
+        _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
+        return "unknown"
+    try:
+        siblings = _sibling_board_db_files(conn)
+    except OSError as exc:
+        _kb._log.warning("Cannot list kanban boards for task %s: %s", task_id, exc)
+        return "unknown"
+    for db_file in siblings:
+        try:
+            if _other_board_uses_path(db_file, task_id, key):
+                return "shared"
+        except (OSError, sqlite3.Error) as exc:
+            _kb._log.warning(
+                "Cannot read board db %s for task %s: %s", db_file, task_id, exc,
+            )
+            return "unknown"
+    return None
+
+
+def _defer_shared_workspace_cleanup(
+    conn: sqlite3.Connection, task_id: str, path: Path | str
+) -> bool:
+    """Skip removal and record why, when *path* may still be used by a live task.
+
+    Called by the two deletion lanes themselves (``kanban_db.safe_remove_workspace_dir`` and
+    :func:`_cleanup_worktree_workspace`), after their live-owner and retention checks, so completion, deferred
+    parent cleanup, ``gc`` and every other caller get it. What it adds to
+    :func:`workspace_shared` is the OTHER boards: that relation reads one board."""
+    reason = _workspace_in_use_by_other(conn, task_id, path)
+    if reason is None:
+        return False
+    if reason == "shared":
+        _kb._log.warning(
+            "Deferring workspace cleanup for task %s: %s is still used by "
+            "another non-terminal task",
+            task_id, path,
+        )
+    else:
+        _kb._log.warning(
+            "Deferring workspace cleanup for task %s: cannot tell whether "
+            "another task still uses %s",
+            task_id, path,
+        )
+    try:
+        with _kb.write_txn(conn, allow_nested=True):
+            _kb._append_event(
+                conn, task_id, "workspace_cleanup_deferred_shared",
+                {"path": str(path), "reason": reason},
+            )
+    except Exception:  # the record is best-effort; the refusal is not
+        _kb._log.debug("kanban: shared-workspace event write failed for %s", task_id, exc_info=True)
+    return True
+
+
+def _defer_shared_worktree_cleanup(
+    conn: sqlite3.Connection, task_id: str, path: Path | str
+) -> bool:
+    """Defer removing a linked worktree another live task may still use.
+
+    Only a real linked worktree is ever removed, so the sharing scan runs just
+    for those.
+    """
+    wt = Path(path).expanduser()
+    return (
+        wt.is_dir()
+        and _is_linked_worktree_checkout(wt)
+        and _defer_shared_workspace_cleanup(conn, task_id, path)
+    )
 
 
 def _lexical_path(path: Path | str) -> Path:
@@ -612,6 +810,13 @@ def _cleanup_worktree_workspace(
                 wp, task_id, reason, ",".join(owners),
             )
             return
+        # ...and a non-terminal card on ANY board that still points here.
+        if conn is not None and _defer_shared_worktree_cleanup(conn, task_id, wp):
+            _kb._audit_workspace_deletion(
+                wp, task_id=task_id, reason=reason, allowed=False,
+                detail="used-by-another-nonterminal-card",
+            )
+            return
         common = _git_common_dir(wp)
         if common is None or common.name != ".git":
             _kb._audit_workspace_deletion(
@@ -626,7 +831,7 @@ def _cleanup_worktree_workspace(
                 detail="is-the-main-checkout",
             )
             return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp)) or _worktree_has_unpushed_commits(str(wp)):
+        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
             _kb._audit_workspace_deletion(
                 wp, task_id=task_id, reason=reason, allowed=False,
                 detail="dirty-or-unpushed",
@@ -722,24 +927,23 @@ def _try_cleanup_parent_workspaces(conn: sqlite3.Connection, task_id: str) -> No
         ).fetchall()]
         for parent_id in parents:
             row = conn.execute(_WORKSPACE_ROW_SQL, (parent_id,)).fetchone()
-            status = conn.execute("SELECT status FROM tasks WHERE id = ?", (parent_id,)).fetchone()
             if (
                 not row
-                or status is None or status[0] not in _TERMINAL_STATUSES
                 or row["workspace_kind"] not in _REMOVABLE_KINDS
                 or not row["workspace_path"]
+                or not _is_terminal_task(conn, parent_id)
                 or _retention_defers(conn, parent_id)
             ):
                 continue
-            from hermes_cli.kanban_survivor import remove_workspace_dir  # noqa: F401 (choke point below)
-            # All children done (``_has_active_children`` above) — safe to clean up parent workspace
+            # All children done (``_retention_defers`` above) — safe to clean up parent workspace
+            ws_path = row["workspace_path"]
             if row["workspace_kind"] == "worktree":
                 _cleanup_worktree_workspace(
-                    parent_id, row["workspace_path"], row["branch_name"],
+                    parent_id, ws_path, row["branch_name"],
                     conn=conn, reason="deferred_parent_cleanup",
                 )
                 continue
-            wp = Path(row["workspace_path"])
+            wp = Path(ws_path)
             if wp.is_dir():
                 _kb.safe_remove_workspace_dir(
                     wp,
@@ -858,18 +1062,22 @@ def _git_common_dir(path: Path) -> Optional[Path]:
     return _git_abs_path(path, "--git-common-dir")
 
 
-def _git_dir(path: Path) -> Optional[Path]:
-    return _git_abs_path(path, "--git-dir")
-
-
 def _git_current_branch(path: Path) -> Optional[str]:
     return _kb._git_out(path, "branch", "--show-current")
 
 
 def _is_linked_worktree_checkout(path: Path) -> bool:
-    git_dir = _git_dir(path)
-    common_dir = _git_common_dir(path)
-    return git_dir is not None and common_dir is not None and git_dir != common_dir
+    """True when *path* is a linked worktree (git-dir differs from common-dir).
+
+    One ``rev-parse`` call answers both directories.
+    """
+    out = _kb._git_out(
+        path, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
+    )
+    lines = out.splitlines() if out else []
+    return len(lines) == 2 and (
+        Path(lines[0]).resolve(strict=False) != Path(lines[1]).resolve(strict=False)
+    )
 
 
 def _nearest_existing_path(path: Path) -> Path:

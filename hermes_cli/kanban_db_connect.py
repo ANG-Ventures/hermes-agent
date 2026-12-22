@@ -1239,6 +1239,54 @@ def read_scope(enabled=True):
         _READ_ONLY.reset(token)
 
 
+def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
+    """Refuse to create a fresh DB for a board that is not live.
+
+    ``board=None`` (or ``default``) is unaffected — except that a None board
+    can still *resolve* through the context board (``--board`` scope,
+    ``scoped_current_board``) or a ``HERMES_KANBAN_DB`` pin to a named board dir;
+    an ``archived`` tombstone in that dir gets the same refusal. For any other
+    slug whose DB file does not exist yet, opening it would mkdir the board
+    directory and leave an empty DB-only stub — exactly how archived boards
+    (moved to ``_archived/`` with an ``archived`` tombstone ``board.json``) and
+    hard-deleted boards (no directory left at all) used to reappear as empty
+    active boards via stale dashboard/gateway read paths (#43243). Creation
+    is the job of :func:`kanban_db.create_board` (which writes the metadata
+    first); read paths get an actionable error instead of a resurrected board.
+    """
+    if path.exists():
+        return  # existing DB: a plain open, never a resurrection
+    if board is None or _kb._kanban_path_override("HERMES_KANBAN_DB"):
+        # The path was named by the pin (it outranks ``board``) or by the
+        # context board, not by this slug: refuse only an ``archived``
+        # tombstone beside it (a fresh home has no board.json next to its
+        # kanban.db, so creation still self-heals).
+        tombstone = path.parent / "board.json"
+        if tombstone.exists():
+            import json
+            try:
+                raw = json.loads(tombstone.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                return
+            if isinstance(raw, dict) and raw.get("archived"):
+                raise ValueError(
+                    f"kanban board {path.parent.name!r} is archived; "
+                    "refusing to recreate its database"
+                )
+        return
+    try:
+        slug = _kb._normalize_board_slug(board)
+    except ValueError:
+        return  # malformed slug: let the later open surface the error
+    if not slug or slug == _kb.DEFAULT_BOARD:
+        return
+    meta = _kb.read_board_metadata(slug)
+    if meta.get("archived"):
+        raise ValueError(f"kanban board {slug!r} is archived; refusing to recreate its database")
+    if not _kb.board_metadata_path(slug).exists():
+        raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
+
+
 def _connect_readonly(path):
     from hermes_cli.sqlite_safe_read import connect_tracked
 
@@ -1306,6 +1354,7 @@ def connect(
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
         return _kb._connect_delegated_child(path)
+    _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, skip the
@@ -1436,6 +1485,7 @@ def init_db(
         return path
     _kb._assert_live_board_write_allowed(path)  # before the mkdir, not after
     _kb._refuse_noncanonical_board_path(path)
+    _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
     with _INIT_LOCK:
