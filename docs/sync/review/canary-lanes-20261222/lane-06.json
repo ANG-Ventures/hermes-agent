@@ -306,6 +306,20 @@
     "red": true,
     "failure": "AssertionError: _tick_once_for_board does not time the board open",
     "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::dispatch_once",
+    "removed": "the fold of its steps into the open tick scope (not in the audit's list)",
+    "red": true,
+    "failure": "AssertionError: dispatch_once phases {pr_gate_prefetch, tick_hook, reap, reclaim_promote} did not reach the gateway line",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::dispatch_once",
+    "removed": "the add of its lock-window phases (not in the audit's list)",
+    "red": true,
+    "failure": "AssertionError: dispatch_once phases {reap, reclaim_promote} did not reach the gateway line",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
    }
   ],
   "not_covered": []

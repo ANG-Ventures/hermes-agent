@@ -4,8 +4,9 @@
 (``_tick_body``), ``board_open`` (``_tick_once_for_board``) and every ``dispatch_once`` phase, collected by the
 scope ``_tick_once`` opens. Inside that scope ``kanban_db.kanban_home`` walks the live root once, not per call.
 
-RED: drop the ``step``/``add``/``scope`` call in any of those three functions, or call
-``_refuse_nested_non_profile_home`` directly in ``kanban_home``.
+RED: drop the ``step``/``add``/``scope`` call in any of those three functions, stop ``dispatch_once`` folding its
+steps into the open scope or adding its lock-window phases, or call ``_refuse_nested_non_profile_home`` directly in
+``kanban_home``.
 """
 from __future__ import annotations
 
