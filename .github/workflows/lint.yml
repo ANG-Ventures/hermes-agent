@@ -329,7 +329,7 @@ jobs:
         run: python scripts/check_pause_hold_route_entries.py --selftest && python scripts/check_pause_hold_route_entries.py
 
       # Every place that starts an agent asks the Studio agent pause first, or is a row that says why it does not
-      #.
+      # (t_e48a3549).
       - name: Forbid agent starts that ignore the Studio agent pause
         run: python scripts/check_studio_agent_pause_sites.py --selftest && python scripts/check_studio_agent_pause_sites.py
 
