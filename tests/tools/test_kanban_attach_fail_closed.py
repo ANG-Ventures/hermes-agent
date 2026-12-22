@@ -85,7 +85,7 @@ def remote(monkeypatch, tmp_path):
         def execute(self, command, cwd="", **_kw):
             done = subprocess.run(
                 ["bash", "-c", command.replace(WORKER_DIR, str(root))], capture_output=True, text=True,
-                env={"PATH": "/usr/bin:/bin", "HOME": WORKER_DIR})
+                env={"PATH": "/usr/bin:/bin", "HOME": WORKER_DIR, **self.env})
             return {"output": done.stdout, "returncode": done.returncode}
 
     monkeypatch.setenv("TERMINAL_ENV", "ssh")
@@ -247,4 +247,16 @@ def test_remote_backend_permission_denied_is_not_an_empty_attachment(worker_env,
     (remote / "secret.txt").chmod(0)
     out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/secret.txt"}))
     assert "unreadable" in out.get("error", ""), out
+    assert _stored(worker_env) == []
+
+
+def test_remote_backend_read_error_midway_is_not_a_truncated_attachment(worker_env, remote):
+    """Prism 2117c402419c: ``head`` failing after a prefix was hidden by ``base64``'s exit 0."""
+    from tools import kanban_tools as kt, terminal_tool
+
+    (remote / "report.bin").write_bytes(b"whole report")
+    terminal_tool._active_environments["default"].env = {
+        "BASH_FUNC_head%%": "() { command head -c 5; echo 'head: Input/output error' >&2; return 1; }"}
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/report.bin"}))
+    assert "could not read" in out.get("error", ""), out
     assert _stored(worker_env) == []
