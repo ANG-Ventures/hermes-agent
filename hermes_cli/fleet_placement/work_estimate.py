@@ -24,7 +24,8 @@ outlier run never is, Prism 351931a4ea67); never reduced to fit a host. Oversize
 admission with a typed resource-fit reason; rows age out by TIME (CLASS_USAGE_WINDOW_S, the
 read_history cut; constraint 3), never by count alone. Too few rows there: the class across the fleet; too few
 anywhere: the seed (the consumer's declared number is only a cold-start prior). Never below FLOOR (a class that
-measures ~0 still reserves something).
+measures ~0 still reserves something). One exception (t_c882e071): a ``worker-heavy:<tool>`` class with fewer than
+MIN_ROWS runs books its smallest measured run, or nothing when it has none: no seed, no floor.
 
 The table: footprint_table() is that same estimate for every (class, host) the ledger holds, the ONE measured
 footprint per (class, host) every consumer books (allocd GET /footprints/<host>; scripts/class-footprint-honesty.py
@@ -57,6 +58,7 @@ WINDOW = 50                  # over its last N runs on that host (doctrine rule 
 MIN_ROWS = 10                # nearest-rank p90 must not equal one isolated maximum during cold start
 HOST_ROWS_FACTOR = 2         # a pooled sub-class's host p90 needs 2 x MIN_ROWS host rows (p90 of 20 = 3rd largest)
 FLOOR = {"cpus": 0.1, "ram_gb": 0.25, "gpu_mib": 0.0}   # never below (a measured ~0 still reserves something)
+SMALLEST_RUN_CONSUMER = "worker-heavy"                   # below MIN_ROWS: its smallest measured run, never a guess
 CLASS_USAGE_REL = Path("var") / "placement" / "class-usage.jsonl"
 CLASS_USAGE_WINDOW_S = 14 * 86400.0
 
@@ -263,6 +265,14 @@ def _estimate(klass, host, history, seed, *, p, window, min_rows):
                 step = _step_floor(last, ax, v[ax])
                 if step is not None:
                     v[ax] = step
+    if source == "seed" and base == SMALLEST_RUN_CONSUMER:
+        # ruling 2026-12-22 on t_c882e071: a heavy tool with fewer than MIN_ROWS measured runs books the smallest of
+        # them, and nothing at all when it has none. No seed and no floor: neither was measured. Smallest = least
+        # memory, then least CPU, and every axis comes from that one run (Prism 6ef250153fd7), never a mix of runs.
+        runs = [{ax: float(r[ax]) if _num(r.get(ax)) else 0.0 for ax in AXES} for r in _class_rows(history, klass)[0]
+                if all(_num(r.get(ax)) and r[ax] >= 0 for ax in ("cpus", "ram_gb"))]
+        least = min(runs, key=lambda r: (r["ram_gb"], r["cpus"]), default=dict.fromkeys(AXES, 0.0))
+        return Estimate(**least, source=f"min:{klass}@fleet n={len(runs)}"), []
     if source == "seed":
         return (dataclasses.replace(seed, cpus=max(FLOOR["cpus"], seed.cpus), ram_gb=max(FLOOR["ram_gb"], seed.ram_gb),
                                     gpu_mib=max(FLOOR["gpu_mib"], seed.gpu_mib), source="seed"), list(AXES))
