@@ -7561,7 +7561,7 @@ def _build_call_kwargs(
     from agent.fork_ext.gemini_bridge_claims import claim_headers
     _claims = claim_headers(provider, task)
     # S7 D1: the aux call's harness route id, fleet lanes only.
-    _claims.update(_aux_route_headers(provider))
+    _claims.update(_aux_route_headers(provider, base_url))
     if _claims:
         kwargs["extra_headers"] = _claims
     # Conversation affinity (OpenCode relay, opt-in custom-provider header) — same key as the main
@@ -8918,8 +8918,9 @@ def call_llm(
         _record_aux_call_cost(response, route_info, streamed=bool(stream))
         if not stream:
             from agent.aux_accounting import record_aux_api_call
-            record_aux_api_call(response, task, route_info, route_id=aux_route.id_for(route_info.get("provider")),
-                                pool_headers=aux_route.pool_headers())
+            record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
+                                route_id=aux_route.id_for(route_info.get("provider")),
+                                pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response
     finally:
         if latency_info is not None:
@@ -9256,8 +9257,9 @@ async def async_call_llm(
             )
         outcome = "ok"
         from agent.aux_accounting import record_aux_api_call
-        record_aux_api_call(response, task, route_info, route_id=aux_route.id_for(route_info.get("provider")),
-                            pool_headers=aux_route.pool_headers())
+        record_aux_api_call(response, task, dict(route_info, receipt_origin=aux_route.origin),
+                            route_id=aux_route.id_for(route_info.get("provider")),
+                            pool_headers=aux_route.pool_headers(route_info.get("provider")))
         return response
     finally:
         # Same duration contract as the sync path: an engine that summarises on the async client

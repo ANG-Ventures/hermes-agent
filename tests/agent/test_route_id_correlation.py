@@ -336,20 +336,22 @@ def test_store_migrates_an_existing_db_without_the_column(tmp_path, monkeypatch)
 
 # ---- t_f2fc31f6: the aux scope keeps the relay's x-pool-served-by -----------
 
-def test_aux_scope_records_served_by_of_the_served_response_only():
+def test_aux_scope_records_served_by_of_the_served_response_only(monkeypatch):
+    monkeypatch.setattr(rh, "registry_relay_receipt", lambda p, origin: p == "claude-bpr" and origin == "http://127.0.0.1:80")
     with rh.aux_route_scope() as route:
         kw = ac._build_call_kwargs("claude-bpr", "m", [{"role": "user", "content": "x"}], task="compression")
         req = httpx.Request("POST", "http://127.0.0.1/v1/x", headers=dict(kw.get("extra_headers") or {}))
         rh.note_aux_http_response(httpx.Response(200, request=req, headers={"x-pool-served-by": "sub-vps-7"}))
-        assert route.pool_headers() == {"x-pool-served-by": "sub-vps-7"}
+        assert route.pool_headers("claude-bpr") == {"x-pool-served-by": "sub-vps-7"}
         # a fallback attempt rebuilds kwargs: the failed attempt's seat must not leak onto it
         ac._build_call_kwargs("openrouter", "m", [{"role": "user", "content": "x"}], task="compression")
-        assert route.pool_headers() == {}
+        assert route.pool_headers("claude-bpr") == {}
         rh.note_aux_http_response(httpx.Response(200, request=req))
-        assert route.pool_headers() == {}
+        assert route.pool_headers("claude-bpr") == {}
 
 
 def test_aux_call_hands_served_by_to_the_recorder(monkeypatch):
+    monkeypatch.setattr(rh, "registry_relay_receipt", lambda p, origin: p == "claude-bpr" and origin == "http://127.0.0.1:80")
     got = []
     monkeypatch.setattr("agent.aux_accounting.record_aux_api_call",
                         lambda response, task, route_info, route_id=None, pool_headers=None: got.append(pool_headers))
