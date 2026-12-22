@@ -353,4 +353,5 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                     os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
-            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded))
+            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded),
+            cp.withheld_count(witness) if witness is not None else "unknown")
