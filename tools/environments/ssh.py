@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -100,6 +101,25 @@ _RUN_MARK = "hermes-run-"
 
 
 _RUN_DIR = "$HOME/.hermes-run"
+
+
+# One empty file per login session a kanban run's commands ran in: <run scope>/<boot id>_session-N.scope.
+SCOPE_REGISTER_DIR = f"{_RUN_DIR}/scopes"
+
+
+def _register_scope(control_scope: str) -> str:
+    """Shell that notes which logind session scope this command runs in, for the run ``control_scope``
+    (t_af354475). A run has as many sessions as it had ssh masters: one idle past ControlPersist or
+    dropped by a stalled host is replaced, and the kernel's memory.peak goes with its scope. The release
+    reads the run's peak from every scope named here (kanban_headroom). Builtins only once registered;
+    a host without a session scope (macOS) registers nothing."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
+        return ""
+    return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
+            f'[[ $_vr_c == 0::*/session-*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
+            '_vr_f="$_vr_d/${_vr_b}_${_vr_c##*/}" && '
+            '{ [ -e "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && : > "$_vr_f"); }; } 2>/dev/null; '
+            'unset _vr_b _vr_c _vr_d _vr_f\n')
 
 
 def _run_pidfile(token: str) -> str:
@@ -235,6 +255,7 @@ class SSHEnvironment(BaseEnvironment):
     # they stay out of the remote snapshot under multiplex.
     _profile_scoped_passthrough = True
     _sudo_nopasswd_probe_supported = True
+    control_scope = ""
 
     def __init__(self, host: str, user: str, cwd: str = "~",
                  timeout: int = 60, port: int = 22, key_path: str = "",
@@ -243,6 +264,7 @@ class SSHEnvironment(BaseEnvironment):
         super().__init__(cwd=cwd, timeout=timeout)
         self.host, self.user, self.port, self.key_path = host, user, port, key_path
         self.log_file = log_file
+        self.control_scope = control_scope
         self.control_dir = Path(tempfile.gettempdir()) / "hermes-ssh"
         self.control_dir.mkdir(parents=True, exist_ok=True)
         # Short, deterministic socket name: the path must stay under macOS's 104-byte sun_path
@@ -507,7 +529,7 @@ class SSHEnvironment(BaseEnvironment):
         # Capture XDG from the SSH login shell, the same context used by the kill command.
         # Bash startup (including login profiles and BASH_ENV) may set a different value.
         remote = ('_vr_runtime=$1; shift\n' + _run_preamble(token, "_vr_runtime")
-                  + 'unset _vr_runtime\n' + self._guarded(_placed_kanban_exports()
+                  + 'unset _vr_runtime\n' + _register_scope(self.control_scope) + self._guarded(_placed_kanban_exports()
                                                          + prepend_unset(cmd_string, unset_names)))
         # Read XDG in POSIX sh, not the user's login shell or Bash startup files.
         # exec keeps the original SSH process group and the final argv is still the Bash script.

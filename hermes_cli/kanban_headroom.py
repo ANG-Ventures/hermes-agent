@@ -921,13 +921,18 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
     return release_alloc(rid, actual=actual)
 
 
-# t_26acfaa2 (FWA footprints): a placed run's tools all ride ONE ssh ControlMaster per run
-# (kanban_worker_hosts.placement_env TERMINAL_SSH_CONTROL_SCOPE), so on the pool host every command the run made
-# ran inside that connection's logind session scope. At release one more command over the same master reads that
-# scope: memory.peak (peak RAM of the run's commands), cpu.stat usage_usec over the session's age (cpus = average
-# cores, plus cpu_s / wall_s), and nvidia-smi memory of the scope's live pids. No live master = no measurement.
+# t_26acfaa2 (FWA footprints): on the pool host every command of a placed run ran inside the logind session scope of
+# the ssh master it rode. t_af354475: a run has MANY such scopes (a master idle past ControlPersist, or dropped by a
+# stalled host, is replaced), and the one alive at release is often a fresh, empty one: run 123649 peaked at 41.8 GB
+# in a scope that had ended and was recorded as 0.007 GB. So each command registers its scope
+# (tools.environments.ssh._register_scope) and the release reads every registered one by name: a live scope from its
+# cgroup (memory.peak, cpu.stat), an ended one from the resource record systemd journals when the scope stops.
+# A scope that can be read from neither makes the whole run unmeasured: a partial peak is never recorded.
 FOOTPRINT_SOURCE = "cgroup"
 FOOTPRINT_TIMEOUT_S = 8
+# systemd journals no resource record for a unit that used <= 64 MiB and <= 1 s of CPU (src/core/unit.c,
+# MENTIONWORTHY_*), so a scope that ended without one is charged that bound.
+_UNLOGGED_PEAK_BYTES = 64 * 2 ** 20
 # g = MiB of GPU memory the scope's pids hold, or "-" (unmeasured) when nvidia-smi is absent or fails: its exit
 # status is read before awk, so a failed query is never summed into a false 0 (Prism 79ecb88fb021).
 _FOOTPRINT_GPU_SH = (
@@ -935,12 +940,28 @@ _FOOTPRINT_GPU_SH = (
     'q=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null); then '
     'g=$(printf "%s\\n" "$q" | awk -F", *" \'NR==FNR{a[$1];next} ($1 in a){s+=$2} END{print s+0}\' '
     '"$d/cgroup.procs" -) || g=-; fi; ')
+# One line per registered scope, "live|ended <unit> <peak bytes> <cpu usec> <gpu MiB>", then "run <age s>". MESSAGE_IDs:
+# ae8f = unit resources, 7ad2 = unit deactivated successfully. MEMORY_PEAK is journaled from systemd 256 on; an older
+# host's ended scope prints "-" (unmeasured). Registers of runs older than 14 days are dropped here.
 _FOOTPRINT_SH = (
-    'c=$(sed -n "s/^0:://p" /proc/self/cgroup); d=/sys/fs/cgroup$c; '
-    'case "$c" in */session-*.scope) ;; *) echo "no session scope: $c"; exit 3;; esac; '
-    'p=$(cat "$d/memory.peak") && u=$(sed -n "s/^usage_usec //p" "$d/cpu.stat") && '
-    'e=$(ps -o etimes= -p "$(head -n1 "$d/cgroup.procs")") || exit 4; ' + _FOOTPRINT_GPU_SH +
-    'echo "fp $p $u $e ${g:--}"')
+    'cd "$HOME/.hermes-run/scopes/%s" 2>/dev/null || { echo "no scope register"; exit 3; }; '
+    'find .. -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf -- {} + 2>/dev/null; '
+    'j() { journalctl -q -n 1 -o cat --output-fields="$1" _PID=1 _BOOT_ID="$b" UNIT="$u" MESSAGE_ID="$2" 2>/dev/null; }; '
+    'now=$(date +%%s); old=$now; boot=$(cat /proc/sys/kernel/random/boot_id) || exit 4; '
+    'for f in *_session-*.scope; do [ -f "$f" ] || continue; '
+    'u=${f#*_}; b=$(printf %%s "${f%%%%_*}" | tr -d -); t=$(stat -c %%Y "$f") || exit 4; '
+    '[ "$t" -ge "$old" ] || old=$t; '
+    'd=/sys/fs/cgroup/user.slice/user-$(id -u).slice/$u; '
+    'if [ "${f%%%%_*}" = "$boot" ] && p=$(cat "$d/memory.peak" 2>/dev/null) && '
+    'c=$(sed -n "s/^usage_usec //p" "$d/cpu.stat" 2>/dev/null) && [ -n "$c" ]; then '
+    + _FOOTPRINT_GPU_SH.replace("%", "%%") +
+    'echo "live $u $p $c ${g:--}"; else '
+    'p=$(j MEMORY_PEAK ae8f7b866b0347b9af31fe1c80b127c0); c=$(j CPU_USAGE_NSEC ae8f7b866b0347b9af31fe1c80b127c0); '
+    'if [ -z "$p$c" ] && [ -n "$(j UNIT 7ad2d189f7e94e70a38c781354912448)" ] && '
+    '[ "$(systemctl --version | sed -n "1s/^systemd \\([0-9]*\\).*/\\1/p")" -ge 256 ]; then '
+    f'p={_UNLOGGED_PEAK_BYTES}; c=0; fi; '
+    'echo "ended $u ${p:--} $([ -n "$c" ] && echo $((c / 1000)) || echo -) -"; fi; done; '
+    'echo "run $((now - old))"')
 
 
 def run_footprint_target(conn, task_id: str, run_id: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -964,55 +985,53 @@ def run_footprint_target(conn, task_id: str, run_id: Optional[int]) -> Optional[
 def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     """The run's measured use on its pool host (``actual`` for alloc_client.release). Raises on any failure.
 
-    A placed run's commands ride a SendEnv sibling master, not only the plain one (Prism c6c346b2d8e2;
-    ``SSHEnvironment._control_socket_for``), and each master is its own session scope. Every live master of
-    the run is read and summed: ram_gb is the sum of the scopes' peaks (an upper bound of their joint peak),
-    cpu_s the sum, wall_s the oldest. A master that is gone took its scope with it and is skipped."""
+    Reads every session scope the run registered. ram_gb is the largest of: each ended scope's peak, and the sum
+    of the live scopes' peaks (sibling masters run side by side, Prism c6c346b2d8e2: an upper bound of their joint
+    peak). An ended scope is not added to its successor's: a reconnect replaced it. cpu_s is the sum over all of
+    them, wall_s the time since the run's first command."""
     import subprocess
-    from tools.environments.ssh import control_socket_path, control_sockets
     run = runner or subprocess.run
-    user, _, ssh_host = str(fp["target"]).partition("@")
-    plain = control_socket_path(user, ssh_host, int(fp["port"]), f"run{int(fp['run_id'])}")
-    socks = [s for s in control_sockets(plain) if s.exists()]
-    if not socks:
-        raise RuntimeError(f"no live ssh master for run {fp['run_id']} ({plain.name})")
-    reads, errors = [], []
-    for sock in socks:
-        try:
-            reads.append(_read_master(run, sock, fp))
-        except RuntimeError as exc:
-            errors.append(f"{sock.name}: {exc}")
-    if not reads:
-        raise RuntimeError("; ".join(errors))
-    peak, usage_us, wall = sum(r[0] for r in reads), sum(r[1] for r in reads), max(r[2] for r in reads)
-    cpu_s = usage_us / 1e6
+    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FOOTPRINT_TIMEOUT_S,
+              stdin=subprocess.DEVNULL)
+    proc = run(_footprint_argv(run, fp, _FOOTPRINT_SH % f"run{int(fp['run_id'])}", kw), **kw)
+    rows = [line.split() for line in (proc.stdout or "").splitlines()]
+    live = [r for r in rows if len(r) == 5 and r[0] == "live"]
+    ended = [r for r in rows if len(r) == 5 and r[0] == "ended"]
+    if proc.returncode != 0 or not (live or ended) or len(rows[-1]) != 2 or rows[-1][0] != "run":
+        raise RuntimeError(f"footprint read rc={proc.returncode}: {(proc.stdout or proc.stderr or '').strip()[:160]}")
+    lost = [r[1] for r in live + ended if "-" in r[2:4]]
+    if lost:
+        raise RuntimeError(f"no recorded peak for {', '.join(lost)}: the run's peak is unknown")
+    peak = max([sum(int(r[2]) for r in live)] + [int(r[2]) for r in ended])
+    cpu_s, wall = sum(int(r[3]) for r in live + ended) / 1e6, int(rows[-1][1])
+    if wall <= 0:
+        raise RuntimeError(f"run age {wall}s")
     actual: Dict[str, Any] = {"host": fp["host"], "cpus": round(cpu_s / wall, 3), "ram_gb": round(peak / 2 ** 30, 3),
                               "cpu_s": round(cpu_s, 3), "wall_s": float(wall)}
-    gpus = [r[3] for r in reads if r[3] is not None]
+    gpus = [float(r[4]) for r in live if r[4] != "-"]
     if gpus:
-        actual["gpu_mib"] = float(sum(gpus))
+        actual["gpu_mib"] = sum(gpus)
     return actual
 
 
-def _read_master(run, sock: Path, fp: Mapping) -> Tuple[int, int, int, Optional[float]]:
-    """``(peak bytes, usage usec, session age s, gpu MiB or None)`` of one live master's session scope."""
-    import subprocess
-    base = ["ssh", "-S", str(sock), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
-    if int(fp["port"]) != 22:
-        base += ["-p", str(int(fp["port"]))]
-    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FOOTPRINT_TIMEOUT_S, stdin=subprocess.DEVNULL)
-    # a dead master would make ssh connect afresh and measure a NEW session: only a master that answers is read
-    if run(base + ["-O", "check", fp["target"]], **kw).returncode != 0:
-        raise RuntimeError(f"ssh master for run {fp['run_id']} is not running")
-    proc = run(base + [fp["target"], _FOOTPRINT_SH], **kw)
-    out = (proc.stdout or "").strip().splitlines()
-    parts = out[-1].split() if out else []
-    if proc.returncode != 0 or len(parts) != 5 or parts[0] != "fp":
-        raise RuntimeError(f"footprint read rc={proc.returncode}: {(proc.stdout or proc.stderr or '').strip()[:160]}")
-    peak, usage_us, wall = int(parts[1]), int(parts[2]), int(parts[3])
-    if wall <= 0:
-        raise RuntimeError(f"session age {wall}s")
-    return peak, usage_us, wall, (None if parts[4] == "-" else float(parts[4]))
+def _footprint_argv(run, fp: Mapping, script: str, kw: Mapping) -> List[str]:
+    """ssh argv for ``script`` on the run's host: over a master of the run that still answers, else a fresh worker
+    login (a finished worker closes its masters; the scopes are read by name, so any session can read them)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_worker_pool as kwp
+    from tools.environments.ssh import control_socket_path, control_sockets
+    user, _, ssh_host = str(fp["target"]).partition("@")
+    for sock in control_sockets(control_socket_path(user, ssh_host, int(fp["port"]), f"run{int(fp['run_id'])}")):
+        base = ["ssh", "-S", str(sock), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
+        if int(fp["port"]) != 22:
+            base += ["-p", str(int(fp["port"]))]
+        if sock.exists() and run(base + ["-O", "check", fp["target"]], **kw).returncode == 0:
+            return base + [fp["target"], script]
+    pool = kwp.read_pool(kb.kanban_home() / "fleet", kanban_cfg=kb._board_home_kanban_cfg())
+    host = next((h for h in pool.pool_hosts if h.name == fp["host"] and h.target == fp["target"]), None)
+    if host is None:
+        raise RuntimeError(f"no live ssh master for run {fp['run_id']} and {fp['target']} is not a pool login")
+    return kwp._ssh_argv(host, script)
 
 
 def release_reservation(rid: str, root: Optional[Path] = None) -> bool:
