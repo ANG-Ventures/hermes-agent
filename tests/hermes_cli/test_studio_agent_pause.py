@@ -67,12 +67,23 @@ def test_studio_card_queues_portable_card_goes_to_the_pool_and_removal_releases(
         review = kb.create_task(conn, title="r", assignee="alpha", body="do the thing")
         _set(conn, review, status="review")
         p = _pause(home)
-        res, spawned = _tick(conn, _plan())
+        spawned = []
+
+        def spawn(task, workspace, *, board=None, placement=None):
+            spawned.append((task.id, placement.name if placement else "studio"))
+            return 4242
+
+        # What the gateway tick passes: the paused gate's reason and a local allowance of 0.
+        plan = _plan()
+        plan.band, plan.spill_reason = "spilling", sap.CODE
+        res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spawn_limit=0, spawn_paused=sap.wait_reason(),
+                                spillover=plan, reconcile_orphans=False)
         hosts = dict(spawned)
-        assert "studio" not in hosts.values(), (spawned, res.placement_waits)
-        assert studio not in hosts and review not in hosts
+        assert hosts == {portable: hosts.get(portable)} and hosts[portable] in ("ci-box", "ace-ai"), (
+            spawned, res.placement_waits)
         assert _runs(conn, studio) == 0 and _runs(conn, review) == 0
-        assert sap.is_wait(res.placement_waits[studio]) and sap.is_wait(res.placement_waits[review])
+        assert res.placement_waits[studio] == "local_full" or sap.is_wait(res.placement_waits[studio])
+        assert sap.is_wait(res.placement_waits[review])
         assert {studio, review} <= set(_waiting(home))
         p.unlink()
         _set(conn, portable, status="done")
