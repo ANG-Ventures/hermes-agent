@@ -333,6 +333,22 @@ def test_compact_reenrollment_preserves_format_and_ids(tmp_path, monkeypatch, al
         assert (set(fake.issues), set(fake.comments)) == original
 
 
+def test_compact_growing_label_table_is_size_refusal():
+    tr = object.__new__(lt.LinearTransport)
+    tr.compact_index = True
+    index = _index(65, labels=["a"])
+    for n, entry in enumerate(index.values()):
+        entry["a"] = f"lane-{n}"
+    meta = {"schema": lt.SCHEMA, "comments": index}
+    last = index.popitem()
+    assert ci.is_encoded(tr._wire_meta(meta)["comments"])
+    index[last[0]] = last[1]
+    with pytest.raises(lt.TransportRefused) as err:
+        tr._wire_meta(meta)
+    assert tr.size_refused(str(err.value))
+    assert "too_many_labels" in str(err.value)
+
+
 def test_compact_ignores_other_namespace_metadata():
     tr = object.__new__(lt.LinearTransport)
     tr.namespace = "ours"

@@ -627,6 +627,8 @@ class LinearTransport:
             raise TransportRefused("comment_index_refused: not_a_dict")
         try:
             return {**meta, "comments": ci.encode(index)}
+        except ci.LabelLimitExceeded as exc:
+            raise TransportRefused(f"{COMMENT_INDEX_TOO_LARGE} ({exc})") from None
         except ci.IndexRefused as exc:
             raise TransportRefused(f"comment_index_refused: {exc}") from None
 

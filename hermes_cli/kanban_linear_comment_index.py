@@ -31,6 +31,10 @@ class IndexRefused(ValueError):
     pass
 
 
+class LabelLimitExceeded(IndexRefused):
+    """A growing record exceeded the per-card attribution label budget."""
+
+
 def is_encoded(value) -> bool:
     return isinstance(value, str) and value.startswith(PREFIX)
 
@@ -117,7 +121,7 @@ def encode(index: dict) -> str:
                 lab_ix[a] = len(table)
                 table.append(a)
     if len(table) > MAX_LABELS:
-        raise IndexRefused(f"too_many_labels ({len(table)} > {MAX_LABELS})")
+        raise LabelLimitExceeded(f"too_many_labels ({len(table)} > {MAX_LABELS})")
     out = bytearray([VERSION, F_ATTR if attributed else 0])
     if attributed:
         _uv(len(table), out)
