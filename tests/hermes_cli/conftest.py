@@ -20,6 +20,18 @@ def _isolate_kanban_process_registry(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _readable_secret_stores(request, monkeypatch):
+    """Kanban egress refuses every text while the host's secret stores cannot be read (t_a8b33652), and a test home has
+    none: in the Linear unit suites a home without one reads as an empty one. ``test_kanban_linear_secret_release`` puts the
+    real answer back."""
+    if "test_kanban_linear_" not in request.module.__name__:
+        return
+    from agent import redact
+    real = redact.known_needles
+    monkeypatch.setattr(redact, "known_needles", lambda: real() or (None, {}))
+
+
+@pytest.fixture(autouse=True)
 def _no_dangling_staged_refs(request, monkeypatch):
     """Post-condition on every request_review / complete_task / block_task:
     no committed row names a staged attachment copy that is gone (t_f577ddd5).

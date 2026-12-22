@@ -781,75 +781,104 @@ def vault_max_len() -> int:
     return int(entry.get("max_len") or 0) if entry else 0
 
 
-# ── Does any secret store know a value in this text (t_a8b33652) ─────────────────────────────────────
-# Asked before an operator may release a text the redactor's PATTERNS refuse, and again before each send of it.
-# Wider than the live masks: every session's served list (the asking process has another session, or none), and
-# op-cache values of a class nobody named. Read fresh whenever a file of the stores changed, and fail closed.
-KNOWN_SECRET, STORES_UNREADABLE = "known_secret", "secret_store_unreadable"
-_STORES: dict = {}  # (fleet root, cache dirs) -> (signature, compiled matcher | None)
+# ── The known secret values of this host, the same for every process (t_a8b33652) ────────────────────
+# What kanban egress refuses for good. Not the live masks: those hold whatever THIS session was served, usernames and
+# short labels included, so the answer changed with the asking process. A value counts here only when the vault's own
+# policy (agent.secret_needles) calls it a secret: a paged class and a token of MIN_LEN or more chars, prose noise off.
+# ``unknown`` is not a paged class. Asked for every text, so a call stats the table and the store directories only (a
+# new or replaced record or list changes its directory); each file (a row appended to a list) once a second.
+_PAGE_CLASS = "page-secret"  # a value born on a web page (hermes-home scripts/lib/served_register.py)
+_STORES_FILES_S = 1.0
+# (fleet root, cache dirs) -> (directory stats, file stats, monotonic, (compiled matcher | None, {form: class}))
+_STORES: dict = {}
 
 
-def _stores_signature(root: Path, dirs: tuple) -> tuple:
-    sig, caches = [], 0
-    for d in (*dirs, root / "state" / "secret-served"):
-        try:
-            entries = list(os.scandir(d))
-        except FileNotFoundError:
-            continue
-        caches += d in dirs
-        for e in entries:
-            with contextlib.suppress(FileNotFoundError):  # replaced since the listing
-                st = e.stat()
-                sig.append((e.path, st.st_mtime_ns, st.st_size, st.st_ino))
-    if not caches:
-        raise FileNotFoundError("no op cache on this host")
-    return tuple(sorted(sig))
+def _stat_all(paths) -> tuple:
+    out = []
+    for p in paths:
+        with contextlib.suppress(FileNotFoundError):  # absent, or replaced since the listing
+            st = os.stat(p)
+            out.append((str(p), st.st_mtime_ns, st.st_size, st.st_ino))
+    return tuple(sorted(out))
 
 
-def _stores_matcher(root: Path, dirs: tuple):
+def _served_needles(root: Path, dirs: tuple):
+    """(token, class) of every value served to any session, by the class of its row. A row whose record is gone has
+    no value to look for; a row or a record that is there and cannot be read raises."""
     from agent import secret_needles as sn
-    cfg, _ = sn.load_classes(root)  # no table: every field is unclassed, and an unclassed value counts here
-    forms: set = set()
+    seen = set()
+    for ledger in sorted((root / "state" / "secret-served").glob("*.jsonl")):
+        for line in ledger.read_bytes().decode("utf-8", "replace").splitlines():
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            cls = row.get("class")
+            if cls not in (*sn.PAGED, _PAGE_CLASS):
+                continue
+            paths = _record_paths(dirs, row)
+            if (cls, paths) in seen:
+                continue
+            seen.add((cls, paths))
+            value = next((v for v in (_read_record_value(p, quiet=True) for p in paths) if v is not None), None)
+            if value is None:
+                if not paths or any(os.path.lexists(p) for p in paths):
+                    raise ValueError("unreadable served record")
+                continue
+            if cls != _PAGE_CLASS:
+                yield from ((tok, cls) for tok in sn.needle_tokens(value, cls))
+                continue
+            # The registered value counts whole. Its lines, and its words when it holds a digit (_load), are page text:
+            # prose, so a date or a plain word among them is noise (on 2026-12-22 one date refused 4 live comments).
+            words = value.split() if any(ch.isdigit() for ch in value) else ()
+            parts = {ln.strip() for ln in (*value.splitlines(), *words) if not sn._noise(ln.strip())}
+            yield from ((p, cls) for p in sorted({value.strip()} | parts) if len(p) >= sn.MIN_LEN)
+
+
+def _stores_needles(root: Path, dirs: tuple) -> tuple:
+    from agent import secret_needles as sn
+    cfg, ok = sn.load_classes(root)
+    if not ok:  # without the table no field has a class, so nothing would count
+        raise ValueError("unreadable class table")
+    dirs = tuple(d for d in dirs if d.is_dir())
+    if not dirs:
+        raise FileNotFoundError("no op cache on this host")
+    forms: dict = {}
     for d in dirs:
-        if not d.is_dir():
-            continue
         needles, bad = sn.build_needles(d, cfg)
         if bad:
             raise ValueError("unreadable op-cache record")
-        forms.update(f for tok in needles for f in _forms(tok, tokens=False))
-    capped = ("list_too_large", "cap_reached")
-    before = [WARNINGS.get(k, 0) for k in capped]
-    for ledger in sorted((root / "state" / "secret-served").glob("*.jsonl")):
-        got = _load(ledger, dirs)
-        if got is None:
-            raise ValueError("unreadable served list")
-        forms.update(got[0])
-    if before != [WARNINGS.get(k, 0) for k in capped]:
-        raise ValueError("a served list was cut")
-    return _trie_regex(forms)
+        for tok, cls in needles.items():
+            if cls in sn.PAGED:
+                forms.update((f, cls) for f in _forms(tok, tokens=False) if f not in forms)
+    for tok, cls in _served_needles(root, dirs):
+        forms.update((f, cls) for f in _forms(tok, tokens=False) if f not in forms)
+    return _trie_regex(forms), forms
 
 
-def stores_refusal(text: str) -> str:
-    """'' when no value of any store occurs in ``text``; else :data:`KNOWN_SECRET`, or :data:`STORES_UNREADABLE`
-    when that cannot be told (guard off, no op cache here, an unreadable record). Never raises."""
+def known_needles():
+    """(compiled matcher | None, {form: class}) of every known secret value of this host; None when that cannot be
+    told (guard off, no op cache or class table here, an unreadable record). Never raises."""
     prev = getattr(_LOCAL, "busy", False)
     _LOCAL.busy = True  # a log line emitted while loading uses what is cached
     try:
         root = _fleet_root()
         if (root / "state" / "secret-guard-off").exists():
-            return STORES_UNREADABLE
+            return None
         # the fleet cache too, whatever OP_CACHE_DIR the asking process has
         dirs = tuple(dict.fromkeys((*_cache_dirs(root), root / "secrets" / "op-cache")))
-        key, sig = (str(root), dirs), _stores_signature(root, dirs)
+        ledgers, key = root / "state" / "secret-served", (str(root), dirs)
+        top = _stat_all((root / "config" / "secret-classes.json", ledgers, *dirs))
         with _LOCK:
             held = _STORES.get(key)
-        if held is None or held[0] != sig:
-            held = (sig, _stores_matcher(root, dirs))
+        if held is None or held[0] != top or time.monotonic() - held[2] >= _STORES_FILES_S:
+            now, files = time.monotonic(), _stat_all(p for d in (ledgers, *dirs) for p in d.glob("*.json*"))
+            same = held is not None and held[0] == top and held[1] == files
+            held = (top, files, now, held[3] if same else _stores_needles(root, dirs))
             with _LOCK:
                 _STORES[key] = held
-        return KNOWN_SECRET if held[1] is not None and held[1].search(text) else ""
+        return held[3]
     except Exception:
         _count("stores_unreadable")
-        return STORES_UNREADABLE
+        return None
     finally:
         _LOCAL.busy = prev

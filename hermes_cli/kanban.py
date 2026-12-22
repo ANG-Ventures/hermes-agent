@@ -6158,17 +6158,21 @@ def _cmd_linear_secrets(args: argparse.Namespace) -> int:
     refusal = _web_chat_child_refusal("linear-secrets")
     if refusal:
         return _err(refusal)
-    from hermes_cli import kanban_linear_secret_release as sr
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr
     if not kb.kanban_db_path().exists():
         return _err("kanban: linear-secrets: no board database to read", 2)
-    with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
-        texts = sr.triage(copy)
+    try:
+        with kbc.connect_closing(readonly=True) as conn, kbc.linear_dry_run_copy(conn) as copy:
+            texts = sr.triage(copy)
+    except lo.LinearOutRefused as exc:
+        return _err(f"kanban: linear-secrets: {exc.code}: {exc}", 2)
     counts = {s: sum(t["state"] == s for t in texts) for s in (sr.RELEASED, sr.REFUSED)}
     if getattr(args, "json", False):
         print(json.dumps({**counts, "texts": texts}, indent=2))
         return 0
     for t in texts:
-        print(f"{t['card']} {t['field']} rules={','.join(t['rules'])} length={t['length']} {t['state']}")
+        print(f"{t['card']} {t['field']} rules={','.join(t['rules']) or '-'} known={','.join(t['known']) or '-'} "
+              f"length={t['length']} {t['state']} releasable={'yes' if t['releasable'] else 'no'}")
     print(f"secret texts: released={counts[sr.RELEASED]} refused={counts[sr.REFUSED]}; no text is shown, read the card")
     return 0
 

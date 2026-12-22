@@ -1,15 +1,19 @@
 """t_a8b33652: ``linear-secrets`` (local triage, no value printed) and ``linear-release-secret`` (hash-bound release).
 
 The secret redactor refuses card text that only looks like a credential. The operator may release ONE exact text;
-an edit voids it, and a text holding a value any secret store knows is refused at the release and again at the send.
+an edit voids it, and a text holding a known secret value is refused at the release and again at the send. What is known
+(ruling R1) is what the vault's own policy calls a secret, the same in every process, not what a session was served.
 Offline: Linear is W1's recorded fake. Every value here is made up.
 """
 from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -17,12 +21,13 @@ import agent.redact as redact
 from agent import secret_served as ss
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_linear_intake as kli
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, FAKE_SECRET, _board, _dump, _ops
-from tests.hermes_cli.test_kanban_linear_transport import NS, TEAM
+from tests.hermes_cli.test_kanban_linear_transport import NS, ORG, TEAM
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -30,7 +35,8 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board syn
 REAL = f'{{approved_ref: "{APPROVED}"}}'
 BODY = f"Example key in the docs: {FAKE_SECRET}."          # pattern match only: no store holds it
 OPAQUE = "TestOnlyOpaqueValue77"                           # made up: no pattern matches it, only a store knows it
-SERVED = "Kd7Qx2m"                                         # made up: too short for the vault needles, a served one
+SERVED = "Kd7Qx2mP9tLw4"                                   # made up: only a served list names it
+LABEL = "Kestrel7Display"                                  # made up: served too, but the vault calls it no secret
 WHY = "documentation example, not a live key"
 MUTATING = {"IssueCreate", "IssueUpdate", "CommentCreate", "AttachmentCreate"}
 
@@ -43,13 +49,13 @@ def board(tmp_path, monkeypatch, all_assignees_spawnable):
     fake = RecoveryLinear()
     _inject(monkeypatch, fake)
     _board(tmp_path, monkeypatch, real_text=REAL).close()
-    (kb.kanban_home() / "secrets" / "op-cache").mkdir(parents=True)
-    (kb.kanban_home() / "config").mkdir(exist_ok=True)
     (kb.kanban_home() / "config" / "secret-classes.json").write_text(
         json.dumps({"never_print_names": {"password": "password"}}), encoding="utf-8")
     kb.operator_token_path().parent.mkdir(parents=True, exist_ok=True)
     kb.operator_token_path().write_text("operator-token-synthetic", encoding="utf-8")
     monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "operator-token-synthetic")
+    monkeypatch.setattr(redact, "known_needles", ss.known_needles)           # the real stores, not conftest's
+    monkeypatch.setattr(ss, "_STORES_FILES_S", 0.0)
     ss.clear_served_values()
     yield fake
     ss.clear_served_values()
@@ -79,8 +85,20 @@ def _state(card) -> str:
         return lo.card_state(conn, card)
 
 
-def _refused(card, field="body") -> str:
-    return f"pending {card}: card {card}: egress:{lt.SECRET_PATTERN}:{field}"
+def _refused(card, field="body", code=lt.SECRET_PATTERN) -> str:
+    return f"pending {card}: card {card}: egress:{code}:{field}"
+
+
+def _plant(kind, key, field, text) -> None:
+    """A row of ``kanban_linear_out_secret`` as the old rule wrote it."""
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute(lo.SECRET_SCHEMA)
+        conn.execute("INSERT INTO kanban_linear_out_secret VALUES (?, ?, ?, ?)", (kind, key, field, lo.text_hash(text)))
+
+
+def _hashes(table) -> set:
+    with contextlib.closing(kb.connect()) as conn:
+        return {r[0] for r in conn.execute(f"SELECT hash FROM {table}")} if sr._has(conn, table) else set()
 
 
 _N = [0]
@@ -95,12 +113,14 @@ def _vault(value, field="password") -> str:
     return name
 
 
-def _serve(value, session) -> None:
-    """``value`` was served to ``session`` by op-cached-read."""
-    ledger = kb.kanban_home() / "state" / "secret-served" / f"{session}.jsonl"
+def _serve(value, session, cls="credential") -> str:
+    """``value`` was served to ``session`` by op-cached-read as a ``cls`` value; its record's name (a field the class
+    table does not name, so only the served list says what it is)."""
+    ledger, name = kb.kanban_home() / "state" / "secret-served" / f"{session}.jsonl", _vault(value, field="server")
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    ledger.write_text(json.dumps({"cache_file": _vault(value, field="server"), "class": "credential"}) + "\n",
-                      encoding="utf-8")
+    with ledger.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"cache_file": name, "class": cls}) + "\n")
+    return name
 
 
 def _no_part_of(secret, *steps, size=5) -> bool:
@@ -128,7 +148,8 @@ def test_triage_lists_the_cohort_of_a_never_enrolled_board_and_prints_no_part_of
     assert by["body"]["length"] == len(BODY) and by["body"]["rules"] == ["vendor_key"]
     assert by[f"comment:{comment}"]["rules"] == ["assignment"]
     assert all(t["state"] == "refused" for t in got["texts"]) and got["refused"] == 4 and got["released"] == 0
-    assert f"{card} body rules=vendor_key length={len(BODY)} refused" in plain["stdout"], plain
+    assert all(t["known"] == [] and t["releasable"] is True for t in got["texts"])
+    assert f"{card} body rules=vendor_key known=- length={len(BODY)} refused releasable=yes" in plain["stdout"], plain
     assert _no_part_of(FAKE_SECRET, step, plain) and "Example key" not in step["stdout"] + plain["stdout"]
     with contextlib.closing(kb.connect()) as conn:
         assert _dump(conn) == before and lo.linear_settings(conn) is None
@@ -141,19 +162,179 @@ def test_triage_names_a_known_value_and_a_released_text(board):
     _vault(OPAQUE)
     assert _release(card)["exit"] == 0
     got = json.loads(cli("linear-secrets", "--json")["stdout"])
-    assert {(t["card"], t["state"], tuple(t["rules"])) for t in got["texts"]} == {
-        (card, "released", ("vendor_key",)), (known, "refused", ("known_secret",))}
+    assert {(t["card"], t["state"], *t["rules"], *t["known"], t["releasable"]) for t in got["texts"]} == {
+        (card, "released", "vendor_key", True), (known, "refused", "password", False)}
     assert (got["released"], got["refused"]) == (1, 1)
+    assert f"{known} body rules=- known=password length=" in cli("linear-secrets")["stdout"]
+
+
+_TRIAGE = """import json, sys
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+from agent.redact import redact_for_egress
+print(json.dumps([cli("linear-secrets", "--json"), redact_for_egress(sys.argv[1]) != sys.argv[1]]))"""
+
+
+def test_two_processes_with_different_sessions_print_the_same_list(board):
+    """R1 rule 4: the operator's shell (served a username) and the sync cron (no session) answer alike."""
+    label = _card(title="Label", body=f"the wall screen is {LABEL}")          # not a secret: in neither list
+    both, known = _card(body=f"{BODY} on {LABEL}"), _card(title="Known", body=f"it is {SERVED}")
+    _serve(LABEL, "s-shell", cls="unknown")
+    _serve(SERVED, "s-elsewhere", cls="password")
+    out, root = [], Path(__file__).parents[2]
+    for session in ({"HERMES_SESSION_ID": "s-shell"}, {}):
+        run = subprocess.run([sys.executable, "-c", _TRIAGE, f"see {LABEL}"], capture_output=True, text=True, cwd=root,
+                             env={**os.environ, "PYTHONPATH": str(root), **session}, timeout=120)
+        assert run.returncode == 0, run.stderr
+        out.append(json.loads(run.stdout.splitlines()[-1]))
+    (shell, shell_masks), (cron, cron_masks) = out
+    assert (shell_masks, cron_masks) == (True, False)                        # the live masks do differ
+    assert shell == cron and shell["exit"] == 0, out
+    got = json.loads(shell["stdout"])["texts"]
+    assert {(t["card"], *t["rules"], *t["known"], t["releasable"]) for t in got} == {
+        (both, "vendor_key", True), (known, "password", False)} and label not in shell["stdout"]
+
+
+def test_triage_says_when_the_stores_cannot_be_read(board):
+    _card()
+    (kb.kanban_home() / "config" / "secret-classes.json").unlink()
+    step = cli("linear-secrets")
+    assert step["exit"] == 2 and "linear_secret_store_unreadable" in step["stderr"], step
 
 
 @pytest.mark.parametrize("text", [
     BODY, "eyJ" + "a" * 30 + "." + "b" * 20, "Authorization: Bearer " + "q1W2" * 8, "x-api-key: abcdef",
     "Bearer " + "q1W2" * 8, "postgres://u:pw123@db/x", "https://" + "tok3n" * 4 + "@github.com/x", "call +14155550123",
-    "ssn 123-45-6789", "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "12345678:" + "Ab3" * 12,
+    "ssn 123-45-6789", "-----" + "BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----", "12345678:" + "Ab3" * 12,
     "API_KEY=" + "Ab3" * 8, "password: hunter2", '{"token": "' + "Ab3" * 8 + '"}', "a=1&token=zzz",
     '{\n "ssn": [\n  123456789\n ]\n}', "Nothing here.", "a plain list: 1, 2, 3"])
 def test_a_rule_is_named_exactly_when_the_redactor_changes_the_text(text):
     assert bool(redact.egress_rules(text)) == (redact.redact_for_egress(text) != text)
+
+
+@pytest.mark.parametrize("text", [
+    f'{{\n "{LABEL}": 1,\n "ssn": [\n  123456789\n ]\n}}', f'{{"ssn": "{LABEL}"}}', f"API_KEY={LABEL}", f"see {LABEL}",
+    BODY])
+def test_the_pattern_rules_do_not_depend_on_what_the_session_was_served(board, monkeypatch, text):
+    before = redact.egress_rules(text)
+    _serve(LABEL, "s-here", cls="unknown")
+    monkeypatch.setenv("HERMES_SESSION_ID", "s-here")
+    assert redact.redact_for_egress(f"see {LABEL}") != f"see {LABEL}"         # every other caller keeps the mask
+    assert redact.egress_rules(text) == before
+
+
+# --- ruling R1: a known secret is what the vault calls one, in every process ----------------------------------------
+
+@pytest.mark.parametrize("value,cls", [(LABEL, "unknown"), (LABEL, ""), (LABEL, "unclassified"), ("Kd7Qx2m", "password"),
+                                       ("Kestrelville", "card")])
+def test_a_value_merely_served_to_the_asking_session_does_not_refuse_a_text(board, monkeypatch, value, cls):
+    body = f"the wall screen is {value}"
+    card = _card(body=body)
+    _serve(value, "s-here", cls=cls)
+    monkeypatch.setenv("HERMES_SESSION_ID", "s-here")
+    assert redact.redact_for_egress(body) != body
+    assert "linear_not_refused" in _release(card)["stderr"]
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and _state(card) == lo.CONFIRMED, step
+    assert [i["description"] for i in board.issues.values()] == [body]
+
+
+@pytest.mark.parametrize("cls", ["password", "credential", "otp", "notes", "identity", "recovery", "pin", "key", "card",
+                                 "page-secret"])
+def test_a_secret_class_served_to_any_session_refuses_the_text_in_every_process(board, monkeypatch, cls):
+    body = f"it is {SERVED} today"
+    card = _card(body=body)
+    _serve(SERVED, "s-elsewhere", cls=cls)
+    for session in ("", "s-here"):
+        monkeypatch.setenv("HERMES_SESSION_ID", session)
+        assert redact.known_secret_classes(body) == (cls,)
+        assert _refused(card) in cli("linear-sync")["stdout"]
+    assert SERVED not in board.sent_text() and _hashes(sr.KNOWN_TABLE) == {lo.text_hash(body)}
+
+
+@pytest.mark.parametrize("value,holds,free", [
+    ("quiet amber lantern", "say quiet amber lantern", "an amber lantern, quietly"),
+    ("correcthorsebattery", "it is correcthorsebattery", "it is correct"),
+    ("Issued 2026-10-27. Password Kd7Qx2mP9tLw4 Continue", "use Kd7Qx2mP9tLw4", "Continue since 2026-10-27. Password"),
+    ("Your login\nquiet amber lantern", "say quiet amber lantern", "Your Login")])
+def test_a_page_secret_counts_whole_and_its_page_text_by_the_noise_rule(board, value, holds, free):
+    _serve(value, "s-a", cls="page-secret")
+    assert redact.known_secret_classes(holds) == ("page-secret",) and redact.known_secret_classes(free) == ()
+
+
+def test_a_known_value_written_with_json_escapes_is_refused(board):
+    _vault(OPAQUE)
+    body = '{"note": "x", "v": "\\u0054' + OPAQUE[1:] + '"}'
+    assert OPAQUE not in body and json.loads(body)["v"] == OPAQUE
+    assert redact.known_secret_classes(body) == ("password",)
+    card = _card(body=body)
+    assert _refused(card) in cli("linear-sync")["stdout"] and not board.issues
+
+
+def test_a_list_row_appended_and_a_record_changed_in_place_are_seen(board):
+    text = f"{SERVED} {OPAQUE}"
+    _serve("Unrelated9Value", "s-a")
+    record = kb.kanban_home() / "secrets" / "op-cache" / _vault("Another9Value")
+    assert redact.known_secret_classes(text) == ()
+    _serve(SERVED, "s-a")
+    assert redact.known_secret_classes(text) == ("credential",)
+    record.write_text(json.dumps({"ref": "op://v/item/password", "value": OPAQUE}), encoding="utf-8")
+    assert redact.known_secret_classes(text) == ("credential", "password")
+
+
+@pytest.mark.parametrize("released", [False, True])
+def test_a_remembered_refusal_is_judged_again(board, released):
+    """R1 rule 3: rows written under the old rule (the refusing session was merely served the value) go; a row whose
+    text holds a real secret, or an unreleased pattern match, stays."""
+    label, secret = f"the wall screen is {LABEL}", f"the box password is {SERVED}"
+    clean, held, pattern = _card(body=label), _card(title="Held", body=secret), _card(title="Pattern")
+    comment = _comment(clean, "fine", author=LABEL)
+    for row in (("card", clean, "body", label), ("card", held, "body", secret), ("card", pattern, "body", BODY),
+                ("comment", lo.text_hash(LABEL), "author", LABEL)):
+        _plant(*row)
+    _serve(LABEL, "s-old", cls="unknown")
+    name = _serve(SERVED, "s-old", cls="password")
+    if released:
+        assert _release(pattern)["exit"] == 0
+    out = cli("linear-sync")["stdout"]
+    assert _refused(held) in out and _refused(clean) not in out and (_refused(pattern) in out) is not released
+    assert _state(clean) == lo.CONFIRMED and f"comment {comment}" not in out
+    assert {i["description"] for i in board.issues.values()} == {label, *([BODY] if released else [])}
+    assert _hashes("kanban_linear_out_secret") == {lo.text_hash(secret), lo.text_hash(BODY)}
+    assert _hashes(sr.KNOWN_TABLE) == {lo.text_hash(secret)}
+    (kb.kanban_home() / "secrets" / "op-cache" / name).unlink()              # the value leaves the store: still barred
+    assert _refused(held) in cli("linear-sync")["stdout"] and SERVED not in board.sent_text()
+    got = {t["card"]: t for t in json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]}
+    assert got[held]["known"] == ["recorded"] and got[held]["releasable"] is False and clean not in got
+
+
+def test_a_remembered_refusal_stays_while_the_stores_cannot_be_read(board):
+    body = f"the wall screen is {LABEL}"
+    card = _card(body=body)
+    _plant("card", card, "body", body)
+    (kb.kanban_home() / "secrets" / "op-cache" / ("f" * 64 + ".json")).write_text("not json", encoding="utf-8")
+    assert _refused(card) in cli("linear-sync")["stdout"] and not board.issues
+    assert _hashes("kanban_linear_out_secret") == {lo.text_hash(body)} and not _hashes(sr.KNOWN_TABLE)
+
+
+def test_a_remembered_refusal_of_a_card_from_linear_is_judged_on_the_text_that_leaves(board):
+    stored = "the stored, encoded form"
+    card = _card(body=stored)
+    _plant("card", card, "body", stored)
+    _vault(OPAQUE)
+
+    class Transport:
+        def refusal(self, rev, *, texts=True):
+            return ""
+
+        def _wired(self, rev):
+            state = {**rev.payload["state"], "body": f"plain {OPAQUE}"}
+            return lo.Revision(rev.kind, rev.key, rev.generation, rev.remote_id, {**rev.payload, "state": state})
+
+    with contextlib.closing(kb.connect()) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS kanban_linear_out_text (card TEXT, field TEXT, hash TEXT)")
+        rev = lo.Revision("card", card, 1, "", lo._payload("card", card, lo.cap._state(conn, "card", card)))
+        assert lo._refusal(conn, Transport(), rev).endswith(f"{lt.SECRET_PATTERN}:body")
+    assert _hashes(sr.KNOWN_TABLE) == {lo.text_hash(stored)}
 
 
 # --- 2. release -----------------------------------------------------------------------------------------------------
@@ -182,6 +363,36 @@ def test_a_release_sends_exactly_that_text_and_the_card_becomes_claimable(board)
     assert cli("claim", card)["exit"] == 0
 
 
+def test_a_body_with_the_kernel_origin_header_is_released_and_sent_without_it(board, monkeypatch):
+    """The hash the release records is the hash the send path compares: the body as Linear gets it, header off."""
+    card = _card(body=f"origin: discord chat 1 session s-1\n\n{BODY}")
+    assert _release(card)["exit"] == 0
+    asked, real = [], sr.released
+
+    def spy(conn, kind, key, field, text):
+        asked.append((kind, key, field, lo.text_hash(text), real(conn, kind, key, field, text)))
+        return asked[-1][-1]
+
+    monkeypatch.setattr(sr, "released", spy)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and _state(card) == lo.CONFIRMED, step
+    assert [i["description"] for i in board.issues.values()] == [BODY] and "origin:" not in board.sent_text()
+    (recorded,) = _hashes(sr.TABLE)
+    assert asked and set(asked) == {("card", card, "body", recorded, True)} and recorded == lo.text_hash(BODY)
+
+
+def test_a_card_bound_to_a_linear_issue_is_refused_by_name(board):
+    card = _card()
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute(kli._DDL)
+        conn.execute("INSERT INTO linear_intake_receipts (enrollment_id, workspace_id, team_id, issue_id, task_id,"
+                     " created_at) VALUES ('e', ?, ?, 'i', ?, 1)", (ORG, TEAM, card))
+    step = _release(card)
+    assert step["exit"] == 2 and "linear_native_text" in step["stderr"] and not _hashes(sr.TABLE), step
+    (text,) = json.loads(cli("linear-secrets", "--json")["stdout"])["texts"]
+    assert text["releasable"] is False and text["known"] == []
+
+
 def test_an_edit_voids_the_release_even_when_the_text_comes_back(board):
     card = _card()
     assert _release(card)["exit"] == 0
@@ -193,6 +404,24 @@ def test_an_edit_voids_the_release_even_when_the_text_comes_back(board):
     _edit(card, body=BODY)
     assert _refused(card) in cli("linear-sync")["stdout"]
     assert FAKE_SECRET not in board.sent_text() and not board.issues
+
+
+def test_an_edit_refused_for_its_origin_line_voids_the_release_too(board):
+    card = _card()
+    assert _release(card)["exit"] == 0
+    _edit(card, body="origin: one\n\norigin: two\n\nmore")
+    assert lo.ORIGIN_LINE_EGRESS in cli("linear-sync")["stdout"] and not _hashes(sr.TABLE)
+    _edit(card, body=BODY)
+    assert _refused(card) in cli("linear-sync")["stdout"] and not board.issues
+
+
+def test_the_largest_comment_id_can_be_released(board):
+    card, big = _card(body="clean"), 2 ** 63 - 1
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?, ?, 'lane-a', ?, 1)",
+                     (big, card, BODY))
+    assert _release(card, f"comment:{big}")["exit"] == 0
+    assert "linear_release_field" in _release(card, f"comment:{big + 1}")["stderr"]
 
 
 def test_a_release_covers_one_field_of_one_card(board):
@@ -247,7 +476,7 @@ def test_a_known_value_is_refused_by_name(board, monkeypatch, where):
     assert _refused(card) in cli("linear-sync")["stdout"] and value not in board.sent_text()
 
 
-@pytest.mark.parametrize("where", ["vault", "another_session", "guard_off", "no_store"])
+@pytest.mark.parametrize("where", ["vault", "another_session", "guard_off", "no_store", "no_class_table"])
 def test_a_release_is_not_honoured_once_the_value_is_known_or_the_stores_cannot_be_read(board, where):
     value = SERVED if where == "another_session" else OPAQUE
     card = _card(body=f"{BODY} and {value}")
@@ -259,10 +488,55 @@ def test_a_release_is_not_honoured_once_the_value_is_known_or_the_stores_cannot_
     elif where == "guard_off":
         (kb.kanban_home() / "state").mkdir(exist_ok=True)
         (kb.kanban_home() / "state" / "secret-guard-off").touch()
-    else:
+    elif where == "no_store":
         (kb.kanban_home() / "secrets" / "op-cache").rmdir()
-    assert _refused(card) in cli("linear-sync")["stdout"]
+    else:
+        (kb.kanban_home() / "config" / "secret-classes.json").unlink()
+    unreadable = where not in ("vault", "another_session")                   # then no text at all may leave
+    assert (_refused(card, "title", sr.UNREADABLE) if unreadable else _refused(card)) in cli("linear-sync")["stdout"]
+    assert _hashes(sr.KNOWN_TABLE) == (set() if unreadable else {lo.text_hash(f"{BODY} and {value}")})
+    assert not _hashes("kanban_linear_out_secret")                           # unreadable says nothing about the text
     assert not MUTATING & set(_ops(board)) and value not in board.sent_text()
+
+
+def test_a_value_found_by_the_release_verb_first_stays_barred(board):
+    card = _card(body=f"{BODY} and {OPAQUE}")
+    record = kb.kanban_home() / "secrets" / "op-cache" / _vault(OPAQUE)
+    assert "linear_known_secret" in _release(card)["stderr"]                 # no sync has seen the text yet
+    record.unlink()
+    assert "linear_known_secret" in _release(card)["stderr"]
+    assert _refused(card) in cli("linear-sync")["stdout"] and OPAQUE not in board.sent_text()
+
+
+def test_a_later_comment_does_not_send_a_card_text_that_became_known_again(board):
+    """The issue's record carries the card's text, so a comment or link write sends it again."""
+    card = _card(body=f"{BODY} and {OPAQUE}")
+    assert _release(card)["exit"] == 0 and cli("linear-sync")["exit"] == 0
+    _vault(OPAQUE)
+    comment, n = _comment(card, "all fine"), len(board.requests)
+    assert f"pending {card}: comment {comment}: egress:{lt.SECRET_PATTERN}:body" in cli("linear-sync")["stdout"]
+    assert not MUTATING & set(_ops(board, n))
+    _edit(card, body="the key moved to the vault")
+    steps = cli("linear-sync"), cli("linear-sync")                           # the edit goes first, then the comment
+    assert steps[1]["exit"] == 0 and [c["body"] for c in board.comments.values()] == ["all fine"], steps
+
+
+@pytest.mark.parametrize("broken", ["row", "record"])
+def test_a_served_row_or_record_that_cannot_be_read_refuses_every_text(board, tmp_path, broken):
+    card = _card()
+    _serve(SERVED, "s-a")
+    elsewhere = tmp_path / "elsewhere.json"                                  # a record outside the scanned caches
+    ledger = kb.kanban_home() / "state" / "secret-served" / "s-a.jsonl"
+    row = json.dumps({"cache_path": str(elsewhere), "class": "credential"})
+    ledger.write_text(row + "\n", encoding="utf-8")
+    assert redact.known_secret_classes("x") == ()                            # a record that is gone: nothing to look for
+    if broken == "record":
+        elsewhere.write_text("not json", encoding="utf-8")
+        ss.clear_served_values()
+    else:
+        ledger.write_text(row[:-4] + "\n", encoding="utf-8")
+    assert redact.known_secret_classes("x") is None
+    assert "linear_secret_store_unreadable" in _release(card)["stderr"]
 
 
 def test_the_stores_must_be_readable_to_release(board):

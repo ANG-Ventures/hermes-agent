@@ -187,7 +187,7 @@ def linear_id(remote_id: str) -> str:
     return str(uuid.UUID(bytes=uuid.UUID(remote_id).bytes, version=4))
 
 
-SECRET_PATTERN = "secret_pattern"   # a real-text field the runtime's secret redactor would change
+SECRET_PATTERN = sr.PATTERN   # a real-text field with a secret pattern or a known secret value in it
 # B2: the caps on a real_text board (Linear accepts far more); a synthetic board keeps the mirror egress caps
 REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT = 50_000, 20_000
 LARGE_BODY_CHARS = 62_616
@@ -203,12 +203,19 @@ def _request_size(op: str, doc: str, variables: dict) -> int:
     return len(json.dumps({"query": doc, "variables": variables, "operationName": op}).encode())
 
 
+def _no_secret(field: str, value: str, released: Optional[Callable[[str, str], bool]]) -> None:
+    """Refuse ``value`` unless :func:`kanban_linear_secret_release.verdict` lets it leave."""
+    code = sr.verdict(value, released and (lambda: released(field, value)))
+    if code:
+        raise TransportRefused(f"egress:{code}:{field}")
+
+
 def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False,
              released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's ``real_text`` approval): any text within the real-text caps (body :data:`REAL_TEXT_MAX_BODY`, comment
-    :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless ``agent.redact.redact_for_egress`` (the
-    runtime's one secret-pattern list, fail closed) would change it. A refusal names the field, never the value.
+    :data:`REAL_TEXT_MAX_COMMENT`, title the egress cap) passes unless :func:`_no_secret` refuses it (a pattern of the
+    runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
     ``released(field, value)``: did the operator release exactly this value (:meth:`LinearTransport._released`)."""
     caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
@@ -219,9 +226,7 @@ def _project(field: str, text: Any, real_text: bool = False, *, large: bool = Fa
         value = "" if value is None and field == "body" else value
         if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
-        from agent.redact import redact_for_egress
-        if redact_for_egress(value) != value and not (released and released(field, value)):
-            raise TransportRefused(f"egress:{SECRET_PATTERN}:{field}")
+        _no_secret(field, value, released)
         return value
     try:
         return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
@@ -451,13 +456,11 @@ _AUTHOR = re.compile(r"(?=[^A-Za-z]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.:/-]{0,%d}" 
 
 def attribution(author: Any, created_at: Any, released: Optional[Callable[[str, str], bool]] = None) -> tuple:
     """The exact stored ``(author, created_at)`` of a comment as it may leave, else :class:`TransportRefused`
-    (``egress:attribution_unapproved:<field>``, never the value). The privacy check is the runtime's own secret
-    redactor (``agent.redact.redact_for_egress``) plus the label shape above; nothing is redacted or truncated.
+    (``egress:attribution_unapproved:<field>``, never the value). The privacy check is :func:`_no_secret` plus the
+    label shape above; nothing is redacted or truncated.
     ``released``: as in :func:`_project`."""
     attribution_shape(author, created_at)
-    from agent.redact import redact_for_egress
-    if redact_for_egress(author) != author and not (released and released("author", author)):
-        raise TransportRefused(f"egress:{SECRET_PATTERN}:author")
+    _no_secret("author", author, released)
     return author, created_at
 
 
@@ -1234,6 +1237,11 @@ class LinearTransport:
         depth, and no other key), so the card's exact body travels as ``src``. :meth:`_meta` reads it back as ``body``;
         a record written before this keeps its (rewritten) ``body`` and reads as text that is not ours."""
         c = meta.get("card")
+        for f in ("title", "body", _WIRE_BODY) if self.real_text and isinstance(c, dict) else ():
+            # t_a8b33652: a comment or link write sends the card's recorded text again; a value in it may be known by now
+            code = isinstance(c.get(f), str) and sr.verdict(c[f], lambda: True)
+            if code:
+                raise TransportRefused(f"egress:{code}:{'title' if f == 'title' else 'body'}")
         if isinstance(c, dict) and "body" in c:
             meta = {**meta, "card": {**{k: v for k, v in c.items() if k != "body"}, _WIRE_BODY: c["body"]}}
         if self.large:

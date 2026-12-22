@@ -19,7 +19,7 @@ from urllib.parse import unquote_plus
 from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENAMES
 from agent.secret_served import redact_served_in_log, redact_served_values, served_max_len  # t_14d686fc: loaded once, never mid-turn
 from agent.secret_served import redact_vault_values, vault_max_len  # t_68a28e58: whole-vault exact values
-from agent.secret_served import KNOWN_SECRET, STORES_UNREADABLE, stores_refusal  # t_a8b33652
+from agent.secret_served import known_needles  # t_a8b33652
 
 logger = logging.getLogger(__name__)
 
@@ -104,20 +104,28 @@ def redact_registered_vault_values(text: str) -> str:
     """Exact-substring scrub of every vault secret / configured credential registered for the current profile,
     every value served this session, and every never-print op-cache value (t_68a28e58). Valid JSON in stays
     valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``)."""
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or _EXACT_OFF.get():
         return text
     return _exact_json_guard(text)
+
+
+_EXACT_OFF = contextvars.ContextVar("redact_exact_off", default=False)  # set only by egress_rules (t_a8b33652)
+
+
+def _registered_values(min_fill: int = 0) -> list:
+    """The values registered for the current profile; ``min_fill``: leave out shorter vault fills (a CVC)."""
+    with _VAULT_REDACTION_LOCK:
+        scope = _vault_scope()
+        values = {v for v in (_VAULT_REDACTION_VALUES.get(scope) or ()) if len(v) >= min_fill}
+        for current in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values():
+            values.update(_redaction_forms(current))
+    return sorted(values, key=len, reverse=True)  # longest first: a substring never shadows its superstring
 
 
 def _exact_masker():
     """The exact-value passes as one function, with the registered values read once (a JSON walk calls it
     per string)."""
-    with _VAULT_REDACTION_LOCK:
-        scope = _vault_scope()
-        values = {*(_VAULT_REDACTION_VALUES.get(scope) or ())}
-        for current in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values():
-            values.update(_redaction_forms(current))
-        values = sorted(values, key=len, reverse=True)  # longest first: a substring never shadows its superstring
+    values = _registered_values()
 
     def mask(text: str) -> str:
         for value in values:
@@ -131,14 +139,14 @@ def _exact_masker():
 _EXACT_MASK_OUTSIDE_ESCAPE_RE = re.compile(r"(?<!\\)(?:«redacted-vault-secret»|«redacted-served-secret»)")
 
 
-def _exact_json_guard(text: str) -> str:
+def _exact_json_guard(text: str, exact=None) -> str:
     """The exact-value masks, JSON-aware. A raw match can start inside an escape (``\\n`` then a value
     that begins with ``n``) and break the document (Prism 7d2d5807b9d5), and a value written with escapes
     (``\\u004f``, ``\\/``) has no raw match at all (Prism 0f5fdd26f188). So when the raw result no longer
     parses, or the input holds a backslash, each decoded string (keys included) is masked and the document
     is written back in its own layout. A value spanning JSON syntax stays masked even when that breaks the
     document (masked beats parseable, Prism 21ae4e934ebc)."""
-    exact = _exact_masker()
+    exact = exact or _exact_masker()
     out = exact(text)
     body = text.strip()
     if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:
@@ -1990,24 +1998,31 @@ def redact_for_egress(text: str) -> str:
     return text
 
 
-def holds_known_secret(text: str) -> bool:
-    """True when the exact-value masks of THIS process change ``text`` (a value it registered, served or cached)."""
-    return redact_registered_vault_values(text) != text
+def known_secret_classes(text: str):
+    """The classes of the known secret values in ``text`` (names only), () when it holds none, None when the stores
+    cannot be read. Every process of this host answers alike (``secret_served.known_needles``), plus ``registered``
+    for a credential registered in this one. A pattern match, or a value merely served to a session, is not one."""
+    store = known_needles()
+    if store is None:
+        return None
+    (rx, classes), own, found = store, _registered_values(min_fill=8), set()
 
+    def look(t: str) -> str:
+        found.update(classes[m.group(0)] for m in (rx.finditer(t) if rx else ()))
+        if any(v in t for v in own):
+            found.add("registered")
+        return t
 
-def known_secret_refusal(text: str) -> str:
-    """'' only when neither this process nor any secret store on this host knows a value in ``text``; else
-    ``KNOWN_SECRET`` or ``STORES_UNREADABLE``. A pattern match alone is not a known secret."""
     try:
-        return KNOWN_SECRET if holds_known_secret(text) else stores_refusal(text)
+        _exact_json_guard(text, look)   # shows ``look`` the text and, when it is JSON with escapes, its decoded strings
     except Exception:
-        return STORES_UNREADABLE
+        return None
+    return tuple(sorted(found))
 
 
-# The passes of :func:`redact_for_egress` by name, each run on the raw text on its own. Names say the kind of rule,
-# never a part of the match (a vendor prefix is one).
+# The pattern passes of :func:`redact_for_egress` by name, each run on the raw text on its own. Names say the kind of
+# rule, never a part of the match (a vendor prefix is one).
 _EGRESS_RULES = (
-    (KNOWN_SECRET, redact_registered_vault_values),
     ("vendor_key", lambda t: _ZHIPU_API_KEY_RE.sub("", _PREFIX_RE.sub("", _mask_control_split_tokens(
         _elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, t), _mask_token)))),
     ("ssn_or_otp_seed", _redact_ssn_and_otp_seeds),
@@ -2024,14 +2039,18 @@ _EGRESS_RULES = (
 
 
 def egress_rules(text: str) -> tuple:
-    """Which rules make :func:`redact_for_egress` change ``text``: () exactly when it does not. ``other``: only the
-    passes together do (the JSON structure pass), or the redactor failed."""
-    if redact_for_egress(text) == text:
-        return ()
+    """Which pattern rules make :func:`redact_for_egress` change ``text``, with the exact-value masks off: () when none
+    does, whatever this process knows or was served. ``other``: only the passes together do (the JSON structure pass),
+    or the redactor failed."""
+    off = _EXACT_OFF.set(True)
     try:
+        if redact_for_egress(text) == text:
+            return ()
         return tuple(name for name, rule in _EGRESS_RULES if rule(text) != text) or ("other",)
     except Exception:
         return ("other",)
+    finally:
+        _EXACT_OFF.reset(off)
 
 
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)
