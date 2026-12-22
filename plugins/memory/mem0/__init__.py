@@ -433,8 +433,8 @@ def _resolve_backend(config: Optional[dict]) -> tuple:
         return value, problem
     if value not in ("dual", "hindsight"):
         problem = "not one of mem0, dual, hindsight"
-    elif not str(cfg.get("hindsight_host") or "").strip():
-        problem = "hindsight_host is not set"
+    elif not str(cfg.get("hindsight_host") or "").strip().startswith(("http://", "https://")):
+        problem = "hindsight_host is not an http:// or https:// URL"
     elif value == "dual" and not str(cfg.get("host") or "").strip():
         problem = "dual needs a self-hosted mem0 host"
     return ("mem0" if problem else value), problem
@@ -1051,7 +1051,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 from .hindsight_backend import HindsightWriter
                 only = self._backend == "hindsight"
                 self._hindsight_writer = HindsightWriter(
-                    self._config, user_id=self._user_id, agent_id=self._agent_id,
+                    self._config, home=self._admin_key_path.parent, user_id=self._user_id, agent_id=self._agent_id,
                     write_filters=self._write_filters(write_kind="auto"),
                     capture_on_fn=lambda: capture_is_on(self._live_capture()),
                     # dual: Hindsight's outage never moves mem0's breaker, nor the reverse.
@@ -2013,7 +2013,7 @@ class Mem0MemoryProvider(MemoryProvider):
                    "queued_at": time.time()}
         key = conclude_idem_key(filters["user_id"], filters["agent_id"], conclusion, self._host)
         if self._backend == "dual":
-            metadata["hindsight_doc"] = key  # mem0 has no row id yet: Hindsight stores it under this
+            payload["hindsight_doc"] = key  # mem0 has no row id yet: Hindsight stores it under this
         try:
             pipe.enqueue_conclude(key, payload)
         except Exception as e:
@@ -2043,17 +2043,18 @@ class Mem0MemoryProvider(MemoryProvider):
         hits = self._unwrap_results(self._get_client().search_meta_filtered(
             payload.get("text", ""), {"dedup_hash": dedup_hash}, top_k=1))
         live = self._drop_forgotten(hits)
-        if live and self._backend == "dual" and payload["metadata"].get("hindsight_doc"):
-            self._mirror("map_ids", [self._mem_id(m) for m in live], payload["metadata"]["hindsight_doc"])
+        if live and self._backend == "dual" and payload.get("hindsight_doc"):
+            self._mirror("settle_conclude", self._mem_id(live[0]), payload["hindsight_doc"])
         return bool(live)
 
     def _land_queued_conclude(self, payload: Dict[str, Any]) -> None:
         """The direct verbatim POST for a queued conclude: infer=false, no gate, no model."""
         self._check_queued_host(payload)
+        dual = {"hindsight_doc": payload.get("hindsight_doc")} if self._backend == "dual" else {}
         self._get_client().add(
             [{"role": "user", "content": payload["text"]}],
             user_id=payload.get("user_id"), agent_id=payload.get("agent_id"),
-            metadata=dict(payload.get("metadata") or {}), infer=False)
+            metadata=dict(payload.get("metadata") or {}), infer=False, **dual)
         self._record_success()
 
     @staticmethod
@@ -2889,7 +2890,8 @@ class Mem0MemoryProvider(MemoryProvider):
             ordinal = getattr(self, "_capture_turn_ordinal", 0) + 1
             self._mirror(
                 "enqueue_turn", user_content, assistant_content, session_id=session_id or "default",
-                turn_ordinal=ordinal, key_host=self._host, turn_at=turn_user_at,
+                turn_ordinal=ordinal, key_host=self._host if self._backend == "dual" else None,
+                turn_at=turn_user_at,
                 provenance_fn=lambda: self._turn_provenance(session_id, turn_user_at))
             if self._backend == "hindsight":
                 self._capture_turn_ordinal = ordinal
@@ -2922,12 +2924,14 @@ class Mem0MemoryProvider(MemoryProvider):
     def capture_stats(self) -> Dict[str, Any]:
         """Observability for the daily digest: certified?, gate version, queue depth, drain counters."""
         pipe = getattr(self, "_capture_pipeline", None)
+        if self._backend == "hindsight":
+            pipe = self._hindsight_writer
         if pipe is None:
             return {"capture": self._capture, "pipeline": "not-built"}
         try:
             out = {"capture": self._capture, **pipe.stats()}
             if self._backend == "dual":
-                out["hindsight"] = self._hindsight().pipe.stats()
+                out["hindsight"] = self._hindsight().stats()
             return out
         except Exception as e:
             return {"capture": self._capture, "error": str(e)[:120]}
@@ -2943,7 +2947,9 @@ class Mem0MemoryProvider(MemoryProvider):
             # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
             # before the breaker and the client so a down store never drops the fact.
             from . import window
-            refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"])
+            # The journal is host-wide: off mem0, the row names its home so replay finds its store.
+            origin = {} if self._backend == "mem0" else {"home": str(self._admin_key_path.parent.absolute())}
+            refused = window.refuse_conclude(self._user_id, self._agent_id, args["conclusion"], **origin)
             if refused is not None:
                 return refused
 
@@ -3348,6 +3354,11 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return None
 
+    def _was(self, text: str) -> dict:
+        """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
+        document, and a copy outside the store would outlive its deletion."""
+        return {} if self._backend == "hindsight" else {"was": _trunc(text)}
+
     # --- forget handler ------------------------------------------------------
 
     def _handle_forget(self, client, args: dict) -> str:
@@ -3384,12 +3395,12 @@ class Mem0MemoryProvider(MemoryProvider):
             meta.update({"forgotten": True, "forgotten_at": time.time(),
                          "forgotten_by": self._agent_id, "original_text": original})
             self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                 "was": _trunc(original), "outcome": "pending"})
+                                 **self._was(original), "outcome": "pending"})
             try:
                 client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "forgotten", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
             except Exception as e:
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3427,7 +3438,8 @@ class Mem0MemoryProvider(MemoryProvider):
         client.update(mid, text=original, metadata=meta)
         self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, "outcome": "ok"})
         self._record_success()
-        return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid, "text": _trunc(original)})
+        return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid,
+                           **({"text": _trunc(original)} if self._was(original) else {})})
 
     # --- delete handler ------------------------------------------------------
 
@@ -3460,13 +3472,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 continue
             original = m.get("memory", "")
             self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                 "was": _trunc(original), "delete_linked": delete_linked,
+                                 **self._was(original), "delete_linked": delete_linked,
                                  "outcome": "pending"})
             try:
                 client.delete(mid, delete_linked=delete_linked)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
@@ -3551,7 +3563,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
-            preview = [{"id": self._mem_id(m), "memory": _trunc(m.get("memory", ""))}
+            preview = [{"id": self._mem_id(m),
+                        **({"memory": _trunc(m.get("memory", ""))} if self._was("") else {})}
                        for m in matches[:25]]
             minted = self._mint_token(ids) if ids else None
             resp = {
@@ -3598,12 +3611,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 continue
             original = m.get("memory", "")
             self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                 "was": _trunc(original), "outcome": "pending"})
+                                 **self._was(original), "outcome": "pending"})
             try:
                 client.delete(mid)
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3617,17 +3630,18 @@ class Mem0MemoryProvider(MemoryProvider):
                            "irreversible": True})
 
     def shutdown(self) -> None:
-        if self._hindsight_writer is not None:
-            try:
-                self._hindsight_writer.pipe.stop()
-            except Exception as e:
-                logger.debug("Hindsight capture pipeline failed during shutdown: %s", e)
+        deadline = time.monotonic() + 5.0  # both drains share it
         capture_pipeline = getattr(self, "_capture_pipeline", None)
         if capture_pipeline is not None:
             try:
                 capture_pipeline.stop()
             except Exception as e:
                 logger.debug("Mem0 capture pipeline failed during shutdown: %s", e)
+        if self._hindsight_writer is not None:
+            try:
+                self._hindsight_writer.pipe.stop(timeout=max(0.0, deadline - time.monotonic()))
+            except Exception as e:
+                logger.debug("Hindsight capture pipeline failed during shutdown: %s", e)
         future = self._prefetch_future
         if future and not future.done():
             try:

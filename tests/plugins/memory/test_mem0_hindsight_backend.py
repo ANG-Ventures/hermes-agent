@@ -8,13 +8,16 @@ import http.server
 import json
 import logging
 import re
+import subprocess
+import sys
 import threading
 import urllib.parse
 import uuid
+from pathlib import Path
 
 import pytest
 
-from plugins.memory.mem0 import Mem0MemoryProvider, _resolve_backend
+from plugins.memory.mem0 import Mem0MemoryProvider, _DirectRestMem0Client, _resolve_backend
 from plugins.memory.mem0 import capture_pipeline as cp
 from plugins.memory.mem0 import config_schema, hindsight_backend, window
 from plugins.memory.mem0.capture_drain import CaptureDrainWorker
@@ -106,7 +109,7 @@ class _Hindsight(_Fake):
     """v1.3.2 routes the client uses. Extraction = one fact per non-empty line."""
 
     def __init__(self):
-        self.docs, self.facts = {}, {}
+        self.docs, self.facts, self.banks, self.no_route = {}, {}, set(), None
         super().__init__()
 
     def retain(self, item):
@@ -127,10 +130,11 @@ class _Hindsight(_Fake):
         if (method, path) == ("POST", "/ext/fleet/recall"):
             return 200, {"results": [{**f, "scores": {"final": 0.5}} for f in self.facts.values()
                                      if f["state"] == "valid"]}
-        m = re.fullmatch(r"/v1/default/banks/ace/(memories|documents)(?:/(.+))?", path)
-        if not m:
-            return 404, {}
-        kind, rest = m.groups()
+        m = re.fullmatch(r"/v1/default/banks/([^/]+)/(memories|documents)(?:/(.+))?", path)
+        if not m or method == self.no_route:
+            return 404, {"detail": "Not Found"}
+        bank, kind, rest = m.groups()
+        self.banks.add(bank)
         if kind == "memories" and method == "POST":
             assert all(isinstance(v, str) for i in body["items"] for v in i["metadata"].values())
             for item in body["items"]:
@@ -143,12 +147,20 @@ class _Hindsight(_Fake):
             off, lim = int(params.get("offset", 0)), min(1000, int(params.get("limit", 100)))
             return 200, {"items": hits[off:off + lim], "total": len(hits), "limit": lim, "offset": off}
         if kind == "memories" and method == "PATCH":
+            if rest not in self.facts:
+                return 404, {"detail": f"Memory unit '{rest}' not found"}
             self.facts[rest].update(state=body["state"], invalidation_reason=body.get("reason"))
             return 200, self.facts[rest]
+        if rest is None:  # the document list, two to a page
+            ids = sorted(self.docs)
+            at = int(params.get("cursor", 0))
+            more = {"next_cursor": str(at + 2)} if at + 2 < len(ids) else {}
+            return 200, {"items": [{"id": i} for i in ids[at:at + 2]], "total": len(ids), **more}
         if rest not in self.docs:
-            return 404, {}
-        if method == "DELETE":
-            self.facts = {k: f for k, f in self.facts.items() if f["document_id"] != rest}
+            return 404, {"detail": "Document not found"}
+        if method == "DELETE":  # the archive of invalidated facts is left alone
+            self.facts = {k: f for k, f in self.facts.items()
+                          if f["document_id"] != rest or f["state"] == "invalidated"}
             return 200, {"document_id": self.docs.pop(rest)["document_id"]}
         return 200, {"id": rest, "original_text": self.docs[rest]["content"]}
 
@@ -156,7 +168,6 @@ class _Hindsight(_Fake):
 @pytest.fixture
 def stores(monkeypatch, tmp_path):
     monkeypatch.setattr(cp, "_DEFAULT_QUEUE_PATH", str(tmp_path / "q" / "mem0.db"))
-    monkeypatch.setattr(hindsight_backend, "_DEFAULT_QUEUE_PATH", str(tmp_path / "q" / "hindsight.db"))
     monkeypatch.setattr(cp, "_CONCLUDE_FIRST_DRAIN_DELAY_S", 0.0)
     monkeypatch.setattr(CaptureDrainWorker, "start", lambda self: None)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -223,12 +234,36 @@ def test_default_backend_never_contacts_hindsight(stores, make, backend):
     p.shutdown()
     assert mem0.calls and hs.calls == []
     assert p._hindsight_writer is None
-    assert not (home / "q" / "hindsight.db").exists()
+    assert not Path(hindsight_backend.queue_path(home)).exists()
+
+
+def test_default_backend_never_imports_the_hindsight_module(stores):
+    mem0, hs, home = stores
+    (home / "mem0.json").write_text(json.dumps({
+        "host": mem0.url, "admin_api_key": "k", "user_id": "ace", "hindsight_host": hs.url, "capture": "auto"}))
+    code = """
+import json, sys
+from plugins.memory.mem0 import Mem0MemoryProvider, capture_pipeline, window
+capture_pipeline._DEFAULT_QUEUE_PATH = sys.argv[1]
+p = Mem0MemoryProvider()
+p.initialize("s")
+p.sync_turn("a", "b", session_id="s")
+print(p.handle_tool_call("mem0_conclude", {"conclusion": "the NAS is at .10"}))
+window.default_add_fn()({"user_id": "ace", "agent_id": "a", "text": "the UPS is a PR3000"})
+p.capture_stats()
+p.shutdown()
+assert not [m for m in sys.modules if "hindsight_backend" in m]
+"""
+    out = subprocess.run([sys.executable, "-c", code, str(home / "q" / "sub.db")], capture_output=True, text=True,
+                         timeout=60, cwd=str(Path(hindsight_backend.__file__).parents[3]))
+    assert out.returncode == 0, out.stderr
+    assert "Fact stored." in out.stdout and hs.calls == []
 
 
 @pytest.mark.parametrize("cfg, problem", [
     ({"backend": "hindsigth", "hindsight_host": "http://h"}, "not one of"),
     ({"backend": "hindsight"}, "hindsight_host"),
+    ({"backend": "hindsight", "hindsight_host": "nas:8888"}, "hindsight_host"),
     ({"backend": "dual", "hindsight_host": "http://h"}, "self-hosted mem0"),
 ])
 def test_unusable_backend_stays_on_mem0_and_names_the_problem(cfg, problem):
@@ -287,6 +322,142 @@ def test_dual_turn_is_captured_by_both_and_forgettable_by_mem0_id(stores, make):
     assert doc not in hs.docs
 
 
+def test_dual_delete_waits_for_a_turn_that_has_not_landed(stores, make):
+    mem0, hs, _ = stores
+    p = make("dual")
+    hs.stop()
+    p.sync_turn("my DNS is AdGuard", "noted", session_id="s")
+    pipe = _hs_pipe(p)
+    turn = pipe._queue._connect().execute("SELECT idem_key FROM capture_queue").fetchone()[0]
+    mem0.seed("m-1", "my DNS is AdGuard", capture_idem=turn)  # captured, no id_map entry here
+    _call(p, "mem0_delete", memory_id="m-1")
+    hs.start()
+    conn = pipe._queue._connect()  # the turn backed off, the delete is due first
+    conn.execute("UPDATE capture_queue SET next_attempt_at=next_attempt_at+3600 WHERE idem_key=?", (turn,))
+    conn.close()
+    pipe._worker.drain_once()
+    assert pipe._queue.counts()["pending"] == 2
+    _drain(pipe)
+    assert pipe._queue.counts()["pending"] == 0 and hs.docs == {}
+
+
+def test_dual_reissued_save_leaves_no_second_document(stores, make):
+    mem0, hs, _ = stores
+    p = make("dual")
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    _drain(_hs_pipe(p))
+    (mid,) = mem0.rows
+    mem0.stop()
+    assert _call(p, "mem0_conclude", conclusion="the NAS is at .10")["queued"] is True
+    _drain(_hs_pipe(p))
+    assert len(hs.docs) == 2
+    mem0.start()
+    p._consecutive_failures = 0
+    _drain(p._capture_pipeline)
+    _drain(_hs_pipe(p))
+    assert list(mem0.rows) == [mid] and list(hs.docs) == [mid]
+    _call(p, "mem0_delete", memory_id=mid)
+    _drain(_hs_pipe(p))
+    assert hs.docs == {}
+
+
+def test_dual_reissued_save_keeps_the_document_of_the_first_outage(stores, make):
+    mem0, hs, _ = stores
+    p = make("dual")
+    for _ in range(2):  # the second outage finds the row that the first one's save became
+        mem0.stop()
+        _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+        _drain(_hs_pipe(p))
+        mem0.start()
+        p._consecutive_failures = 0
+        _drain(p._capture_pipeline)
+        _drain(_hs_pipe(p))
+        assert len(mem0.rows) == len(hs.docs) == 1
+    _call(p, "mem0_forget", memory_id=next(iter(mem0.rows)))
+    _drain(_hs_pipe(p))
+    assert hs.live(next(iter(hs.docs))) == []
+
+
+def test_dual_forget_finds_the_outage_save_of_another_profile(stores, make):
+    mem0, hs, home = stores
+    p = make("dual")
+    mem0.stop()
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    _drain(_hs_pipe(p))
+    mem0.start()
+    p._consecutive_failures = 0
+    _drain(p._capture_pipeline)
+    (mid,), (doc,) = mem0.rows, hs.docs
+    Path(hindsight_backend.queue_path(home)).unlink()  # = a profile whose id map has no such row
+    q = make("dual")
+    hs.retain({"document_id": mid, "content": "the NAS is at .10"})  # and the import brought it over too
+    _call(q, "mem0_forget", memory_id=mid)
+    _drain(_hs_pipe(q))
+    assert hs.live(doc) == hs.live(mid) == []
+
+
+def test_dual_delete_does_not_depend_on_the_lookup(stores, make, monkeypatch):
+    mem0, hs, _ = stores
+    p = make("dual")
+    _call(p, "mem0_conclude", conclusion="the NAS is at .10")
+    _drain(_hs_pipe(p))
+    (mid,) = mem0.rows
+    client = p._get_client()
+    monkeypatch.setattr(client, "get", lambda i: (_ for _ in ()).throw(TimeoutError("read timed out")))
+    client.delete(mid)
+    _drain(_hs_pipe(p))
+    assert mem0.rows == {} and hs.docs == {}
+
+
+def test_queue_is_per_profile(stores, make, monkeypatch):
+    _, _, home = stores
+    a = make("dual")
+    monkeypatch.setenv("HERMES_HOME", str(home / "b"))
+    (home / "b").mkdir()
+    (home / "b" / "mem0.json").write_text((home / "mem0.json").read_text())
+    b = Mem0MemoryProvider()
+    b.initialize("session")
+    paths = [_hs_pipe(p)._queue.db_path for p in (a, b)]
+    assert paths == [str(h / "state" / "mem0-capture" / "hindsight_queue.db") for h in (home, home / "b")]
+
+
+def test_writes_waiting_over_a_week_are_counted_and_logged_once_a_day(stores, make, caplog):
+    mem0, hs, _ = stores
+    mem0.seed("old-row", "the NAS is at .9")
+    p = make("dual")
+    _call(p, "mem0_forget", memory_id="old-row")
+    assert p.capture_stats()["hindsight"]["pending_over_7d"] == 0
+    p._hindsight()._sql("UPDATE capture_queue SET created_at=created_at-8*86400")
+    for _ in range(3):  # each a new process: the once-a-day mark is in the file
+        q = make("dual")
+        _drain(_hs_pipe(q))
+    assert q.capture_stats()["hindsight"]["pending_over_7d"] == 1
+    lines = [r for r in caplog.records if "more than 7 days" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.ERROR]
+    q._hindsight()._sql("UPDATE marks SET at=at-86401")
+    make("dual")
+    assert len([r for r in caplog.records if "more than 7 days" in r.getMessage()]) == 2
+
+
+def test_shutdown_joins_both_drains_against_one_deadline(make, monkeypatch):
+    p = make("dual")
+    p._get_capture_pipeline()
+    clock, given = [1000.0], {}
+    monkeypatch.setattr("plugins.memory.mem0.time.monotonic", lambda: clock[0])
+
+    def stop(name, spent):
+        def _stop(timeout=5.0):
+            given[name] = timeout
+            clock[0] += spent
+        return _stop
+    monkeypatch.setattr(p._capture_pipeline, "stop", stop("mem0", 4.0))
+    monkeypatch.setattr(_hs_pipe(p), "stop", stop("hindsight", 1.0))
+    p.shutdown()
+    assert given == {"mem0": 5.0, "hindsight": 1.0}
+    assert _hs_pipe(p)._worker._thread_name == "hindsight-capture-drain"
+    assert p._capture_pipeline._worker._thread_name == "mem0-capture-drain"
+
+
 def test_dual_hindsight_outage_costs_mem0_nothing_and_catches_up(stores, make):
     mem0, hs, _ = stores
     p = make("dual")
@@ -320,6 +491,7 @@ def test_dual_mem0_outage_does_not_hold_up_hindsight_or_duplicate_later(stores, 
     _drain(p._capture_pipeline)
     _drain(_hs_pipe(p))
     assert len(mem0.rows) == 3 and len(hs.docs) == 2
+    assert not [r for r in mem0.rows.values() if "hindsight_doc" in r["metadata"]]
     mid = next(m for m, r in mem0.rows.items() if r["memory"] == "the NAS is at .10")
     doc = next(d for d, i in hs.docs.items() if i["content"] == "the NAS is at .10")
     assert doc != mid
@@ -530,14 +702,181 @@ def test_by_filter_scope_reads_past_the_list_page_cap(stores, make, monkeypatch)
     assert "truncated" in _call(p, "mem0_forget", filter="fact 1499")["error"]
 
 
+def test_purge_scope_holds_forgotten_and_factless_documents(stores, make):
+    _, hs, _ = stores
+    for i in range(20):
+        hs.retain({"document_id": f"d{i}", "content": f"fact {i}"})
+    hs.retain({"document_id": "gone", "content": "the old door code"})
+    hs.retain({"document_id": "bare", "content": ""})
+    p = make("hindsight")
+    _call(p, "mem0_forget", memory_id="gone")
+    out = _call(p, "mem0_delete", filter="door code")
+    assert (out["count"], out["total_in_scope"]) == (1, 22)
+    assert _call(p, "mem0_delete", filter="door code", confirm_token=out["confirm_token"])["deleted"] == 1
+    assert "gone" not in hs.docs and "bare" in {r["id"] for r in p._client.list_scope(100)[0]}
+    assert p._client.list_scope(3)[1] is False
+
+
+def test_delete_takes_the_archived_facts_too(stores, make):
+    _, hs, _ = stores
+    hs.retain({"document_id": "d", "content": "old value\nnew value"})
+    next(iter(hs.facts.values())).update(state="invalidated", invalidation_reason="superseded_by:x")
+    p = make("hindsight")
+    assert _call(p, "mem0_delete", memory_id="d")["deleted"] == 1
+    assert hs.docs == {} and hs.facts == {}
+
+
+def test_a_missing_route_is_not_a_missing_document(stores, make):
+    _, hs, _ = stores
+    p = make("hindsight")
+    hs.no_route = "DELETE"
+    p.sync_turn(f"the token is {SECRET}", "noted", session_id="s")
+    _drain(_hs_pipe(p))
+    assert _hs_pipe(p)._queue.counts()["pending"] == 1  # still to be scrubbed
+    hs.no_route = None
+    _drain(_hs_pipe(p))
+    assert hs.docs == {} and _hs_pipe(p)._queue.counts()["done"] == 1
+    hs.retain({"document_id": "d", "content": "the NAS is at .10"})
+    hs.no_route = "PATCH"
+    assert _call(p, "mem0_forget", memory_id="d")["results"][0]["outcome"] == "fail"
+
+
+def test_raw_turn_text_never_reaches_the_tool_result_or_the_ledger(stores, make):
+    _, hs, home = stores
+    hs.retain({"document_id": "d", "content": f"the token is {SECRET}"})
+    hs.facts.clear()
+    p = make("hindsight")
+    reply = p.handle_tool_call("mem0_delete", {"memory_id": "d"})
+    assert json.loads(reply)["deleted"] == 1 and hs.docs == {}
+    assert SECRET not in reply and SECRET not in (home / "mem0-destructive-ledger.jsonl").read_text()
+
+
+def test_forget_and_delete_return_no_stored_text(stores, make):
+    _, hs, home = stores
+    for i in range(9):
+        hs.retain({"document_id": f"d{i}", "content": f"door code {i}"})
+    p = make("hindsight")
+    replies = [p.handle_tool_call("mem0_forget", a) for a in (
+        {"memory_id": "d1"}, {"memory_id": "d1", "restore": True}, {"filter": "door code 2"})]
+    dry = p.handle_tool_call("mem0_delete", {"filter": "door code 3"})
+    assert json.loads(dry)["preview"] == [{"id": "d3"}]
+    replies += [dry, p.handle_tool_call("mem0_delete", {
+        "filter": "door code 3", "confirm_token": json.loads(dry)["confirm_token"]})]
+    assert "d3" not in hs.docs and "error" not in "".join(replies)
+    assert "door code" not in "".join(replies) + (home / "mem0-destructive-ledger.jsonl").read_text()
+
+
+def test_dual_delete_passes_delete_linked_on(stores, make, monkeypatch):
+    mem0, _, _ = stores
+    mem0.seed("m-1", "the NAS is at .9")
+    p, seen = make("dual"), []
+    monkeypatch.setattr(_DirectRestMem0Client, "delete",
+                        lambda self, mid, delete_linked=False: seen.append((mid, delete_linked)))
+    _call(p, "mem0_delete", memory_id="m-1", delete_linked=True)
+    assert seen == [("m-1", True)]
+
+
+def test_get_all_honours_an_agent_filter(stores, make):
+    _, hs, _ = stores
+    for agent in ("a", "b"):
+        hs.retain({"document_id": agent, "content": f"fact of {agent}", "tags": [f"agent_id:{agent}"]})
+    rows = make("hindsight")._get_client().get_all(filters={"agent_id": "a"})["results"]
+    assert [r["id"] for r in rows] == ["a"]
+
+
+def test_a_fixed_bank_needs_a_pinned_user(stores, make):
+    def banks(**cfg):
+        make("hindsight", hindsight_bank="team", **cfg)
+        out = []
+        for sender in ("ace", "bob"):
+            p = Mem0MemoryProvider()
+            p.initialize("session", user_id=sender)
+            out.append(p._get_client().bank)
+        return out
+    assert banks() == ["ace", "bob"]
+    assert banks(pin_user_id=True) == ["team", "team"]
+    assert config_schema.validate({"backend": "hindsight", "hindsight_host": "http://h", "hindsight_bank": "team",
+                                   "user_id": "ace"})[0][1] == "hindsight_bank"
+
+
+def test_the_same_save_queued_for_two_banks_lands_in_both(stores, make):
+    _, hs, _ = stores
+    providers = [make("hindsight", user_id=u) for u in ("ace", "bob")]
+    hs.stop()
+    for p in providers:
+        assert _call(p, "mem0_conclude", conclusion="the office opens at nine")["queued"] is True
+    hs.start()
+    for p in providers:
+        p._consecutive_failures = 0
+        _drain(_hs_pipe(p))
+    retained = [c[1].split("/")[4] for c in hs.calls if c[0] == "POST" and c[1].endswith("/memories")]
+    assert sorted(retained) == ["ace", "bob"]
+
+
+def test_rerank_gate_and_gap_keep_every_hindsight_row(stores, make):
+    _, hs, _ = stores
+    for i in range(3):
+        hs.retain({"document_id": f"d{i}", "content": f"NAS fact {i}"})
+    p = make("hindsight", prefetch_rerank_gate={"enabled": True, "min_rerank": 5.0},
+             prefetch_rerank_gap={"enabled": True, "max_gap": 0.1})
+    assert p._rerank_gate_enabled()
+    p.queue_prefetch("where is the storage box these days")
+    p._prefetch_future.result(timeout=10)
+    text = p.prefetch("where is the storage box these days")
+    assert all(f"NAS fact {i}" in text for i in range(3))
+
+
+def test_capture_stats_report_the_hindsight_pipeline(make):
+    assert make("hindsight").capture_stats()["queue"]["pending"] == 0
+
+
 # ---------------------------------------------------------------- maintenance window
 @pytest.mark.parametrize("backend, in_mem0", [("dual", 1), ("hindsight", 0)])
 def test_window_replay_follows_the_backend(stores, make, backend, in_mem0):
     mem0, hs, _ = stores
     p = make(backend)
     window.default_add_fn()({"user_id": "ace", "agent_id": "apollo", "text": "the NAS is at .10",
-                             "ts": "2026-12-20T00:00:00Z"})
+                             "ts": "2026-12-20T00:00:00Z", "home": str(stores[2])})
     _drain(_hs_pipe(p))
     assert len(mem0.rows) == in_mem0
     (item,) = hs.docs.values()
     assert item["content"] == "the NAS is at .10" and item["timestamp"] == "2026-12-20T00:00:00Z"
+
+
+def test_window_replay_again_queues_the_mirror_it_missed(stores, make, monkeypatch):
+    mem0, hs, home = stores
+    p = make("dual")
+    entry = {"user_id": "ace", "agent_id": "apollo", "text": "the NAS is at .10", "home": str(home)}
+    with monkeypatch.context() as m:
+        m.setattr(hindsight_backend.HindsightWriter, "enqueue_add",
+                  lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError):
+            window.default_add_fn()(entry)
+    for _ in range(2):
+        window.default_add_fn()(entry)
+        _drain(_hs_pipe(p))
+    assert len(mem0.rows) == 1 and list(hs.docs) == list(mem0.rows)
+
+
+def test_window_replay_sends_each_row_to_its_own_profile(stores, make, monkeypatch):
+    mem0, hs, home = stores
+    monkeypatch.setattr(window, "state_dir", lambda: home / "state")
+    window.write_flag(window.window_flag_path(), minutes=5, reason="t")
+    for name, backend in (("a", "hindsight"), ("b", "hindsight"), ("c", "mem0")):
+        d = home / name
+        d.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(d))
+        (d / "mem0.json").write_text(json.dumps({
+            "host": mem0.url, "admin_api_key": "k", "user_id": "ace", "agent_id": name, "backend": backend,
+            "hindsight_host": hs.url, "hindsight_bank": f"bank-{name}", "pin_user_id": True}))
+        p = Mem0MemoryProvider()
+        p.initialize("session")
+        assert "journaled" in _call(p, "mem0_conclude", conclusion=f"fact of {name}")["result"]
+    rows = [json.loads(ln) for ln in window.journal_path().read_text().splitlines()]
+    assert [r.get("home") for r in rows] == [str(home / "a"), str(home / "b"), None]
+    monkeypatch.setenv("HERMES_HOME", str(home / "a"))
+    assert window.close(window.default_add_fn()) == (3, 3)
+    sent = {c[1].split("/")[4]: c[2]["items"][0]["content"] for c in hs.calls
+            if c[0] == "POST" and c[1].endswith("/memories")}
+    assert sent == {"bank-a": "fact of a", "bank-b": "fact of b"}
+    assert [r["memory"] for r in mem0.rows.values()] == ["fact of c"]

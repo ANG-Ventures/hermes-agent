@@ -161,8 +161,10 @@ class CaptureDrainWorker:
         # This worker's own HERMES_HOME, for the foreign_home_seen detector only (rows are processed
         # the same either way). None = resolve it here, in the constructing provider's context.
         home: Optional[str] = None,
+        thread_name: str = "mem0-capture-drain",
     ):
         self._q = queue
+        self._thread_name = thread_name
         self._home_real = _realpath_or_empty(home if home is not None else _own_home())
         # Every profile on the machine shares one queue file, but a worker can only land rows in
         # its own mem0 host. So leasing, the outstanding count and drain ownership are all scoped
@@ -259,7 +261,7 @@ class CaptureDrainWorker:
                 target=self._loop,
                 args=(stop_event,),
                 daemon=True,
-                name="mem0-capture-drain",
+                name=self._thread_name,
             )
             _ACTIVE_DRAINS[self._queue_key] = self
             self._thread.start()

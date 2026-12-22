@@ -100,6 +100,7 @@ class CapturePipeline:
         conclude_exists_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
         target: str = "",   # the mem0 host this provider writes to; scopes the shared queue file
         retention: Optional[Dict[str, Any]] = None,  # mem0.json capture_retention; None => off
+        thread_name: str = "mem0-capture-drain",
     ):
         try:
             from .capture_queue import CaptureQueue
@@ -148,6 +149,7 @@ class CapturePipeline:
             # Conclude rows are deliberate writes the agent already made; they drain regardless.
             turn_rows_allowed=lambda: self.active,
             target=self._target,
+            thread_name=thread_name,
         )
         self._concludes = conclude_add_fn is not None and conclude_exists_fn is not None
         self._started = False
@@ -245,10 +247,10 @@ class CapturePipeline:
             logger.warning("mem0 capture retention check failed (non-fatal): %s", e)
             return None
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 5.0) -> None:
         with self._lock:
             if self._started:
-                self._worker.stop()
+                self._worker.stop(timeout=timeout)
                 self._started = False
 
     def enqueue_turn(self, user_content: str, assistant_content: str, *,

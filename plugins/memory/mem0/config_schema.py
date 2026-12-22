@@ -217,6 +217,8 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
     elif backend != "mem0" and not hs_host.startswith(("http://", "https://")):
         out.append(("error", "hindsight_host", "dual and hindsight need an http:// or https:// host: "
                                                "the provider stays on mem0"))
+    if cfg.get("hindsight_bank") and not _truthy(cfg.get("pin_user_id", False)):
+        out.append(("error", "hindsight_bank", "ignored without pin_user_id: the bank is each sender's user_id"))
     host = str(cfg.get("host") or "").strip()
     if backend == "dual" and not host and "MEM0_HOST" not in env_keys:
         out.append(("error", "host", "backend dual needs a self-hosted mem0 host"))

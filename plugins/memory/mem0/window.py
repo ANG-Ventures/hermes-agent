@@ -157,27 +157,28 @@ def write_flag(path: Path, *, minutes: float, reason: str, now: Optional[float] 
 
 
 # ---- conclude gate (called by the provider) -------------------------------------------------
-def refuse_conclude(user_id: str, agent_id: str, text: str) -> Optional[str]:
+def refuse_conclude(user_id: str, agent_id: str, text: str, home: str = "") -> Optional[str]:
     """If the window flag is active: journal the fact and return the tool JSON (result when journaled, error when not); else None.
 
     The flag read and the append happen under the journal lock, so ``close()`` (which removes
     the flags under the same lock) cannot finish while a refused fact is still unwritten."""
     try:
         with _journal_lock():
-            return _refuse_locked(user_id, agent_id, text)
+            return _refuse_locked(user_id, agent_id, text, home)
     except OSError as e:  # lock unusable (state dir broken): keep the pre-lock behaviour
         logger.error("mem0 window: journal lock unavailable, proceeding unlocked: %s", e)
-        return _refuse_locked(user_id, agent_id, text)
+        return _refuse_locked(user_id, agent_id, text, home)
 
 
-def _refuse_locked(user_id: str, agent_id: str, text: str) -> Optional[str]:
+def _refuse_locked(user_id: str, agent_id: str, text: str, home: str = "") -> Optional[str]:
     active, data = flag_active(window_flag_path())
     if not active:
         return None
     until = (data or {}).get("expires_at", "the window closes")
     try:
         _append_journal(journal_path(), {"user_id": user_id, "agent_id": agent_id,
-                                         "text": text, "ts": _iso(time.time())})
+                                         "text": text, "ts": _iso(time.time()),
+                                         **({"home": home} if home else {})})
     except Exception as e:
         logger.error("mem0 window: journal append FAILED, fact not kept: %s", e)
         return json.dumps({"error": f"mem0 maintenance window, re-issue after {until} "
@@ -202,14 +203,12 @@ def _append_journal(path: Path, entry: Dict[str, Any]) -> None:
 AddFn = Callable[[Dict[str, Any]], Any]
 
 
-def default_add_fn() -> AddFn:
+def _mem0_add_fn(cfg: Dict[str, Any]) -> AddFn:
     """Direct ``POST /memories {infer:false}``: never the plugin tool path, so the flag is bypassed."""
-    from plugins.memory.mem0 import _DirectRestMem0Client, _load_config, _resolve_backend
-    cfg = _load_config()
-    backend = _resolve_backend(cfg)[0]
-    if not cfg.get("host") and backend != "hindsight":
+    from plugins.memory.mem0 import _DirectRestMem0Client
+    if not cfg.get("host"):
         raise RuntimeError("mem0 window replay: no self-hosted host configured (MEM0_HOST / mem0.json)")
-    client = _DirectRestMem0Client(host=cfg.get("host", ""), admin_api_key=cfg.get("admin_api_key", ""),
+    client = _DirectRestMem0Client(host=cfg["host"], admin_api_key=cfg.get("admin_api_key", ""),
                                    agent_id=cfg.get("agent_id", ""), ca_bundle=cfg.get("ca_bundle", ""))
     readers: Dict[str, Any] = {}   # dedup lookups are user-scoped (search_meta_filtered sends user_id)
 
@@ -231,13 +230,50 @@ def default_add_fn() -> AddFn:
             entry["text"], {"dedup_hash": dedup_hash}, top_k=1)
         live = Mem0MemoryProvider._drop_forgotten(Mem0MemoryProvider._unwrap_results(hits))
         if live:
-            return {"skipped": "already stored"}
+            return {"skipped": "already stored", "row": live[0]}
         return client.add([{"role": "user", "content": entry["text"]}],
                           user_id=entry.get("user_id"), agent_id=entry.get("agent_id"),
                           infer=False, metadata={"write_kind": "deliberate", "dedup_hash": dedup_hash})
-    if backend != "mem0":
-        from .hindsight_backend import window_add_fn
-        return window_add_fn(cfg, backend, _add)
+    return _add
+
+
+def _home_add_fn(home: str) -> AddFn:
+    """The add for rows journaled by the profile at ``home``: its config, its backend as of now."""
+    from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+    from plugins.memory.mem0 import _load_config, _resolve_backend
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    if not os.path.isdir(home):
+        raise RuntimeError(f"journal row names a profile home that is gone: {home}")
+    home_token = set_hermes_home_override(home)
+    try:
+        scope_token = set_secret_scope(build_profile_secret_scope(Path(home)), profile_home=home)
+        try:
+            cfg = _load_config()
+        finally:
+            reset_secret_scope(scope_token)
+    finally:
+        reset_hermes_home_override(home_token)
+    backend = _resolve_backend(cfg)[0]
+    if backend == "mem0":
+        return _mem0_add_fn(cfg)
+    from .hindsight_backend import window_add_fn
+    return window_add_fn(cfg, backend, home, _mem0_add_fn(cfg) if backend == "dual" else None)
+
+
+def default_add_fn() -> AddFn:
+    """A row with a ``home`` goes to that profile's store. One without was journaled on backend
+    mem0 and goes to this profile's mem0."""
+    from plugins.memory.mem0 import _load_config, _resolve_backend
+    cfg = _load_config()
+    fns: Dict[str, AddFn] = {}
+    if _resolve_backend(cfg)[0] != "hindsight":
+        fns[""] = _mem0_add_fn(cfg)  # no host: refuse before anything is replayed
+
+    def _add(entry: Dict[str, Any]) -> Any:
+        home = str(entry.get("home") or "")
+        if home not in fns:
+            fns[home] = _home_add_fn(home) if home else _mem0_add_fn(cfg)
+        return fns[home](entry)
     return _add
 
 
