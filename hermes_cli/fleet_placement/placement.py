@@ -981,6 +981,7 @@ class Sample:
     runnable_ewma: Optional[float] = None     # EWMA (~60 s) of procs_running - 1: R-state only, so net of D-state
     procs_running: Optional[float] = None     # instantaneous /proc/stat procs_running (used when no EWMA)
     psi_cpu_some60: Optional[float] = None    # PSI cpu some avg60 (v2 closes at >= 25 when measured)
+    psi_mem_some60: Optional[float] = None    # PSI mem some avg60: admission.admit leaves a memory stall on it (t_d6f4796f)
 
     @property
     def occupancy(self) -> tuple:
@@ -1144,7 +1145,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
 
 
 SWAP_FIELDS = ("swap_total_gb", "swap_used_gb", "swap_return_gb")   # t_3ba7e819
-_UTIL_NUM_AXES = ("cpu_busy", "ncpu", "mem_total_gb", "psi_io_some10", "procs", "maxproc", "gpu_free_mib")
+_UTIL_NUM_AXES = ("cpu_busy", "ncpu", "mem_total_gb", "psi_mem_some60", "psi_io_some10", "procs", "maxproc", "gpu_free_mib")
 
 
 def _power_fields(p) -> dict:
@@ -1577,8 +1578,8 @@ def speed_alpha(job: Optional["Job"]) -> float:
 
 def _sample_row(spec: HostSpec, sample: Sample) -> dict:
     row = {k: getattr(sample, k) for k in ("at", "os", "ncpu", "cpu_busy", "mem_available_gb", "mem_total_gb",
-                                            "psi_cpu_some10", "psi_cpu_some60", "psi_mem_some10", "psi_io_some10",
-                                            "procs", "maxproc", "gpu_free_mib", "slo_breach",
+                                            "psi_cpu_some10", "psi_cpu_some60", "psi_mem_some10", "psi_mem_some60",
+                                            "psi_io_some10", "procs", "maxproc", "gpu_free_mib", "slo_breach",
                                             "fleet_cpus", "fleet_ram_gb", *SWAP_FIELDS)}
     row["host"] = spec.name
     if row["mem_total_gb"] is None:
@@ -3239,7 +3240,8 @@ def _not_yet_journaled(f, lines: List[dict]) -> List[dict]:
     byte ``_from`` (the journal size before its first append), so a lost OR a landed-but-unacknowledged append ends as
     exactly one line. Callers hold the ledger flock, so the check and the append are one step.
     A line counts only when it parses and its ``line_id`` IS the key (t_1e5701d1, 5f10fec47e05): a torn or glued
-    line that merely contains the key does not."""
+    line that merely contains the key does not. A whole record missing only its final newline (the last line of
+    the journal) counts too: the caller's append writes that newline (0d2d170029bf, t_ffe5afaf)."""
     once = [x for x in lines if "_from" in x]
     if not once:
         return lines
@@ -3248,7 +3250,7 @@ def _not_yet_journaled(f, lines: List[dict]) -> List[dict]:
         fh.buffer.seek(start if f.stat().st_size >= start else 0)      # a rotated journal: scan the new one whole
         missing = {x["line_id"] for x in once}
         for line in fh.buffer:
-            if line.endswith(b"\n") and any(json.dumps(k).encode() in line for k in missing):
+            if any(json.dumps(k).encode() in line for k in missing):
                 try:
                     got = json.loads(line)
                 except ValueError:
