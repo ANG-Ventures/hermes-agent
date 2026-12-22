@@ -24,6 +24,11 @@ MSG = "cmsg_01WutQRCXPuYyJQPRvCVaVi1QsdfoT1Ti2LZTuKbocdcu1"
 CHAN = "chan_01WutQRCXPuYyJQPRvCVaVi1"
 MSG2 = "cmsg_01TTZZPMakK88bqqMvYA8eeDALhzBXsFeopKkb1FVpoXrG"
 CHAN2 = "chan_01TTZZPMakK88bqqMvYA8eeD"
+# t_21b1116c: the first turn on the native transport (20261222_112406_b7fff6): the message is the event's UUID, and its
+# second answer was streamed, so its head named no message and no spend
+NCHAN = "chan_01Kd1dcLa66rxZf4GeVxpvCH"
+NMSG = "3c1ec8c0-5ffe-5a6f-b648-2b965933a9a0"
+NMSG2 = "b2d5c1de-90a1-5c6e-8f10-6a3c2e1d4f77"
 
 
 def _headers(spent="1.1737", seat="sub-vps-14", channel=CHAN, message=MSG, repeat=None):
@@ -60,6 +65,9 @@ def _call(receipt=..., output_tokens=3, provider="claude-duet", model="duet"):
     (_headers(spent="1e-400"), _rid(), "spent_out_of_range"),      # float() is 0.0: would store $0
     (_headers(message="cmsg_other"), _rid(), "identity_mismatch"),   # headers of another body
     (_headers(channel="room-1"), _rid(), "identity_invalid"),
+    (_headers(message="stream-1"), _rid("stream-1"), "identity_invalid"),
+    (_headers(message=NMSG[:-1]), _rid(NMSG[:-1]), "identity_invalid"),
+    (_headers(message=NMSG), _rid(NMSG2), "identity_mismatch"),
     (_headers(seat=""), _rid(), "identity_invalid"),
     (_headers(repeat="yes"), _rid(), "repeat_invalid"),
     (_headers(repeat="1"), _rid(), "repeat"),
@@ -70,6 +78,17 @@ def test_only_a_well_formed_bound_positive_receipt_is_accepted(headers, rid, rea
         "1.1737", "sub-vps-14", CHAN, MSG) and good["source"] == "x-duet-spent-usd"
     r = dr.parse(headers, rid)
     assert r["ok"] is False and r["reason"] == reason
+
+
+@pytest.mark.parametrize("message", [NMSG, NMSG.replace("-", "")])
+def test_a_native_transport_receipt_is_accepted_and_counted_once(message):
+    one = dr.parse(_headers(spent="1.1977", channel=NCHAN, message=message), _rid(message))
+    assert one["ok"] and (one["message"], one["spent_usd"]) == (message, "1.1977")
+    two = dr.parse(_headers(spent="0.0567", channel=NCHAN, message=NMSG2), _rid(NMSG2))
+    replay = dr.parse(_headers(spent="1.1977", channel=NCHAN, message=message, repeat="1"), _rid(message))
+    for calls in ([one, two], [one, dict(one), two, replay]):
+        assert compute_turn_cost("opus-t", "claude-duet", None, [_call(r, model="opus-t") for r in calls])[:2] == (
+            pytest.approx(1.2544), "actual")
 
 
 # ----------------------------------------------------------------------------------------- pricing
@@ -407,3 +426,60 @@ def test_streaming_response_keeps_the_receipt_headers(shim, tmp_path, monkeypatc
     if expect:
         r = dr.receipt_for_response(resp, provider, "duet")
         assert r["ok"] and r["spent_usd"] == "1.1737"
+
+
+def _live_answer(late, head_channel=NCHAN):
+    """Loopback stand-in for duet_provider.LiveAnswer: the head names the room only, the closing chunk has the receipt."""
+    class Live(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            base = {"id": "chatcmpl-0123456789abcdef0123456789abcdef", "object": "chat.completion.chunk", "created": 1,
+                    "model": "opus-t"}
+            events = [dict(base, choices=[{"index": 0, "delta": {"role": "assistant", "content": "ok."},
+                                           "finish_reason": None}])]
+            events += [dict(base, choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            **({"duet_receipt": r} if r else {})) for r in late]
+            events.append(dict(base, choices=[], usage={"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}))
+            self.send_response(200)
+            for k, v in {"Content-Type": "text/event-stream", "x-duet-seat": "sub-vps-14",
+                         "x-duet-channel": head_channel, "x-duet-room": "reused"}.items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write("".join("data: %s\n\n" % json.dumps(e) for e in events).encode() + b"data: [DONE]\n\n")
+    return Live
+
+
+LATE = _headers(spent="0.0567", channel=NCHAN, message=NMSG2)
+
+
+@pytest.mark.parametrize("late,head_channel,spent,reason", [
+    ([LATE], NCHAN, "0.0567", None),
+    ([LATE, dict(LATE, **{dr.SPENT: "9"})], NCHAN, "0.0567", None),        # one receipt per answer: the first
+    ([dict(LATE, **{dr.SPENT: ""})], NCHAN, None, "spent_missing"),        # the shim could not tell the spend
+    ([LATE], CHAN, None, "identity_invalid"),                              # another room's receipt
+    ([None], NCHAN, None, "identity_invalid"),                             # a shim from before the closing receipt
+])
+def test_a_really_streamed_answer_takes_the_receipt_of_its_closing_chunk(tmp_path, monkeypatch, late, head_channel,
+                                                                         spent, reason):
+    from unittest.mock import patch
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _live_answer(late, head_channel))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    a = _agent(tmp_path, monkeypatch, model="opus-t")
+    try:
+        with patch("run_agent.AIAgent._create_request_openai_client",
+                   return_value=_client("http://127.0.0.1:%d/v1" % srv.server_address[1])), \
+                patch("run_agent.AIAgent._close_request_openai_client"):
+            resp = a._interruptible_streaming_api_call(
+                {"model": "opus-t", "messages": [{"role": "user", "content": "hi"}]})
+    finally:
+        a.close()
+        srv.shutdown()
+        srv.server_close()
+    r = dr.receipt_for_response(resp, "claude-duet", "opus-t")
+    assert resp.choices[0].message.content == "ok." and (r["spent_usd"], r["reason"]) == (spent, reason)
+    if spent:
+        assert r["ok"] and r["message"] == NMSG2 and resp.id == _rid(NMSG2)
