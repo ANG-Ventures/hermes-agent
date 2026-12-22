@@ -781,7 +781,7 @@ def salvage_grown_transcript(
         if msg.get("role") == "tool" and index not in keep_tools:
             content = msg.get("content")
             if isinstance(content, str) and len(content) > _PRUNE_MIN_CHARS:
-                msg["content"] = _PRUNED_TOOL_PLACEHOLDER
+                msg = out[index] = _rewritten(msg, _PRUNED_TOOL_PLACEHOLDER)
         content = msg.get("content")
         if (
             isinstance(content, str)
@@ -3430,7 +3430,7 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
                 continue
             h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
             if h in content_hashes:
-                result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
+                result[i] = _rewritten(msg, "[Duplicate tool output — same content as a more recent call]")
                 pruned += 1
             content_hashes.add(h)
         return pruned
@@ -3463,7 +3463,7 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
             _skill = _json_dict(tool_args).get("name", "")
             if isinstance(_skill, str) and _skill.lower() in protected_skills:
                 return False
-        result[idx] = {**msg, "content": _summarize_tool_result(tool_name, tool_args, content)}
+        result[idx] = _rewritten(msg, _summarize_tool_result(tool_name, tool_args, content))
         return True
 
     def _tail_soft_ceiling(self, token_budget: int) -> int:

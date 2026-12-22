@@ -22,7 +22,7 @@ turn N with the first request of turn N+1 using the blackbox comparator.
 import copy
 
 from agent.agent_runtime_helpers import _prepend_corruption_marker
-from agent.context_compressor import _estimate_msg_budget_tokens
+from agent.context_compressor import ContextCompressor, _estimate_msg_budget_tokens, salvage_grown_transcript
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.prompt_builder import STEER_MARKER_OPEN
 from agent.tool_dispatch_helpers import make_tool_result_message
@@ -188,6 +188,25 @@ def test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only(tmp_path):
         assert db.set_tool_row_api_content("repersist", tool_id, "x") == 0  # archived
     finally:
         db.close()
+
+
+def test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar():
+    """Dedupe, demotion and salvage replace the body; a kept sidecar would replay instead of it."""
+    def tool(call_id):
+        return {"role": "tool", "tool_call_id": call_id, "content": BIG_OUTPUT, "api_content": f"reference {call_id}"}
+
+    rows = [tool("c1"), tool("c2")]
+    assert ContextCompressor._dedupe_tool_results(rows) == 1
+    assert "api_content" not in rows[0]
+    assert rows[1] == tool("c2")  # not rewritten: still replays what was sent
+
+    assert ContextCompressor._demote_tool_result_at(rows, 1, {"c2": ("web_search", "{}")}, 200)
+    assert rows[1]["content"] != BIG_OUTPUT and "api_content" not in rows[1]
+
+    source = [{"role": "user", "content": "go"}, *(tool(f"c{i}") for i in range(8))]
+    salvaged = salvage_grown_transcript(source, source, budget=10**6)
+    assert salvaged[1]["content"] != BIG_OUTPUT and "api_content" not in salvaged[1]
+    assert salvaged[-1] == source[-1]
 
 
 def test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar():

@@ -1374,8 +1374,6 @@ class SessionMessagesMixin:
 
         Fork-only, and deliberately NOT :meth:`set_message_api_content`: that one is upstream's, matches user
         rows only, and replaced a fork method of the same name in a parity merge (t_b659ba64)."""
-        if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-            return 0
         return self._write_rowcount(
             "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? AND role = 'tool' AND active = 1",
             (_scrub_surrogates(api_content), row_id, session_id))
