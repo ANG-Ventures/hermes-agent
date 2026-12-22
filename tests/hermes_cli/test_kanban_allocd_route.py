@@ -726,7 +726,7 @@ def test_run_end_release_carries_actual_source_and_host(home, allocd, monkeypatc
         kb.complete_task(conn, tid, summary="done")
     finally:
         conn.close()
-    assert seen == [{"host": host, "target": target, "port": 22, "run_id": run_id}]
+    assert seen == [{"host": host, "target": target, "port": 22, "run_id": run_id, "task_id": tid}]
     [req] = _releases(allocd, rid)
     assert req["actual_source"] == kh.FOOTPRINT_SOURCE == "cgroup"
     assert req["actual"]["host"] == host and req["actual"]["ram_gb"] == 1.25
@@ -811,7 +811,7 @@ def test_door_run_release_carries_actual_through_the_lifecycle_sweep(home, alloc
 
     tid, run_id, grant, host, target, released = _door_run_ended(home, monkeypatch, measure)
     assert grant["consumer"] == f"kanban@{host}"
-    assert seen == [{"host": host, "target": target, "port": 22, "run_id": run_id}]
+    assert seen == [{"host": host, "target": target, "port": 22, "run_id": run_id, "task_id": tid}]
     [req] = _releases(allocd, grant["reservation_id"])
     assert req["consumer"] == f"kanban@{host}"
     assert req["actual_source"] == kh.FOOTPRINT_SOURCE == "cgroup"
@@ -875,7 +875,7 @@ FP = {"host": "ace-media", "target": "kanbanw@ace-media", "port": 22, "run_id": 
 
 
 def test_measure_reads_the_runs_own_master(sock):
-    run, calls = _fake_ssh("live session-1.scope 1610612736 600000000 512\nrun 1200\n")
+    run, calls = _fake_ssh("live session-1.scope 1610612736 600000000 512\nrun 1200 259\n")
     got = kh.measure_run_footprint(FP, runner=run)
     assert got == {"host": "ace-media", "cpus": 0.5, "ram_gb": 1.5, "cpu_s": 600.0, "wall_s": 1200.0, "gpu_mib": 512.0}
     assert all(c[:3] == ["ssh", "-S", str(sock)] and "ControlMaster=no" in c for c in calls)
@@ -883,7 +883,7 @@ def test_measure_reads_the_runs_own_master(sock):
 
 
 def test_measure_without_nvidia_smi_leaves_gpu_unmeasured(sock):
-    run, _ = _fake_ssh("live session-1.scope 1073741824 1000000 -\nrun 10\n")
+    run, _ = _fake_ssh("live session-1.scope 1073741824 1000000 -\nrun 10 259\n")
     assert "gpu_mib" not in kh.measure_run_footprint(FP, runner=run)
 
 
@@ -912,7 +912,7 @@ def _per_socket_ssh(alive):
         if "-O" in argv:
             return SimpleNamespace(returncode=0 if argv[2] in alive else 255, stdout="", stderr="")
         return SimpleNamespace(returncode=0, stderr="", stdout="live session-1.scope 1073741824 1000000 -\n"
-                               "live session-2.scope 2147483648 199000000 256\nrun 400\n")
+                               "live session-2.scope 2147483648 199000000 256\nrun 400 259\n")
     return run, calls
 
 
@@ -956,7 +956,7 @@ def test_gpu_fragment_never_reports_a_failed_query_as_zero(tmp_path, smi, want):
 def test_measure_with_no_socket_never_runs_ssh(tmp_path, monkeypatch):
     import tempfile
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
-    run, calls = _fake_ssh("live session-1.scope 1 1 0\nrun 1\n")
+    run, calls = _fake_ssh("live session-1.scope 1 1 0\nrun 1 259\n")
     with pytest.raises(RuntimeError, match="no live ssh master"):
         kh.measure_run_footprint(FP, runner=run)
     assert calls == []

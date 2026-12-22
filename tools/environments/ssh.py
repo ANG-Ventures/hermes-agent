@@ -103,22 +103,28 @@ _RUN_MARK = "hermes-run-"
 _RUN_DIR = "$HOME/.hermes-run"
 
 
-# One empty file per login session a kanban run's commands ran in: <run scope>/<boot id>_session-N.scope.
+# One file per systemd scope a kanban run's commands ran in: <run scope>/<boot id>_<unit>.scope, holding its cgroup path.
 SCOPE_REGISTER_DIR = f"{_RUN_DIR}/scopes"
 
 
+def run_control_scope(run_id: int, task_id: str | None = None) -> str:
+    """The control scope of one kanban run. Run ids are per board, card ids are not: with the card in it, two
+    boards' runs of the same number share neither an ssh master nor a scope register."""
+    return f"run{int(run_id)}" + (f"-{task_id}" if task_id else "")
+
+
 def _register_scope(control_scope: str) -> str:
-    """Shell that notes which logind session scope this command runs in, for the run ``control_scope``
-    (t_af354475). A run has as many sessions as it had ssh masters: one idle past ControlPersist or
-    dropped by a stalled host is replaced, and the kernel's memory.peak goes with its scope. The release
-    reads the run's peak from every scope named here (kanban_headroom). Builtins only once registered;
-    a host without a session scope (macOS) registers nothing."""
+    """Shell that notes which systemd scope this command runs in, for the run ``control_scope`` (t_af354475).
+    That is the login session of the ssh master it rode, or wherever the worker shell moved it. A run has many:
+    a master idle past ControlPersist or dropped by a stalled host is replaced, and the kernel's memory.peak goes
+    with its scope. The release reads the run's peak from every scope named here (kanban_headroom). Builtins only
+    once registered; a host without scopes (macOS) registers nothing."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", control_scope or ""):
         return ""
     return ('{ read -r _vr_c < /proc/self/cgroup && read -r _vr_b < /proc/sys/kernel/random/boot_id && '
-            f'[[ $_vr_c == 0::*/session-*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
+            f'[[ $_vr_c == 0::/user.slice/*.scope ]] && _vr_d="{SCOPE_REGISTER_DIR}/{control_scope}" && '
             '_vr_f="$_vr_d/${_vr_b}_${_vr_c##*/}" && '
-            '{ [ -e "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && : > "$_vr_f"); }; } 2>/dev/null; '
+            '{ [ -s "$_vr_f" ] || (umask 077; mkdir -p "$_vr_d" && echo "${_vr_c#0::}" > "$_vr_f"); }; } 2>/dev/null || :; '
             'unset _vr_b _vr_c _vr_d _vr_f\n')
 
 

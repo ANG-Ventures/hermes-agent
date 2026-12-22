@@ -9,8 +9,10 @@ and journal, so the pre-fix reader fails here with the incident's own number.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -27,14 +29,18 @@ FP = {"host": "ace-media", "target": "ace@ace-media", "port": 22, "run_id": 7}
 GIB = 2 ** 30
 FRESH = "session-110968.scope"     # the session the release itself lands in
 
-JOURNALCTL = r"""#!/bin/sh
-# one file per ended unit: <boot without dashes>.<unit>.<message id>.<field>
-for a in "$@"; do case "$a" in
-  _BOOT_ID=*) b=${a#*=};; UNIT=*) u=${a#*=};; MESSAGE_ID=*) m=${a#*=};; --output-fields=*) f=${a#*=};;
-esac; done
-cat "$JOURNAL/$b.$u.$m.$f" 2>/dev/null
-"""
-RESOURCES, DEACTIVATED = "ae8f7b866b0347b9af31fe1c80b127c0", "7ad2d189f7e94e70a38c781354912448"
+# journalctl's own match rule: values of one field are alternatives, different fields must all match
+JOURNALCTL = """#!%s
+import collections, json, os, sys
+want = collections.defaultdict(set)
+for a in sys.argv[1:]:
+    if not a.startswith("-") and "=" in a:
+        want[a.split("=", 1)[0]].add(a.split("=", 1)[1])
+for line in open(os.environ["JOURNAL"]):
+    rec = json.loads(line)
+    if all(rec.get(k) in v for k, v in want.items()):
+        print(line, end="")
+""" % sys.executable
 
 
 class PoolHost:
@@ -42,8 +48,11 @@ class PoolHost:
         self.tmp, self.calls, self.master = tmp, [], True
         self.scopes = tmp / "cg" / "user.slice" / f"user-{os.getuid()}.slice"
         self.register = tmp / "home" / ".hermes-run" / "scopes" / "run7"
-        for d in (self.scopes, self.register, tmp / "journal", tmp / "bin"):
+        for d in (self.scopes, self.register, tmp / "bin"):
             d.mkdir(parents=True)
+        self.manager = f"/user.slice/user-{os.getuid()}.slice"
+        self.fleetwork = f"{self.manager}/user@{os.getuid()}.service/fleetwork.slice"
+        (tmp / "journal").write_text("")
         (tmp / "boot").write_text(BOOT + "\n")
         for name, body in {"journalctl": JOURNALCTL, "nvidia-smi": "#!/bin/sh\nexit 9\n",
                            "systemctl": "#!/bin/sh\necho 'systemd 259 (259.5-0ubuntu3)'\n"}.items():
@@ -52,29 +61,39 @@ class PoolHost:
         self.live(FRESH, int(0.007 * GIB), 1_000_000, register=False)
         self.enter(FRESH)
 
+    def path(self, unit):
+        return f"{self.fleetwork if unit.startswith('fleetwork-') else self.manager}/{unit}"
+
     def enter(self, unit):
-        (self.tmp / "self").write_text(f"0::/user.slice/user-{os.getuid()}.slice/{unit}\n")
+        (self.tmp / "self").write_text(f"0::{self.path(unit)}\n")
 
     def note(self, unit, age_s=600, boot=BOOT):
         f = self.register / f"{boot}_{unit}"
-        f.touch()
+        f.write_text(self.path(unit) + "\n")
         t = f.stat().st_mtime - age_s
         os.utime(f, (t, t))
 
     def live(self, unit, peak, usec, register=True):
-        d = self.scopes / unit
-        d.mkdir()
+        d = self.tmp / "cg" / self.path(unit)[1:]
+        d.mkdir(parents=True)
         (d / "memory.peak").write_text(f"{peak}\n")
         (d / "cpu.stat").write_text(f"usage_usec {usec}\nuser_usec 1\n")
         (d / "cgroup.procs").write_text(f"{os.getpid()}\n")
         if register:
             self.note(unit)
 
-    def ended(self, unit, peak=None, nsec=None, *, deactivated=True, **kw):
-        for mid, field, v in ((RESOURCES, "MEMORY_PEAK", peak), (RESOURCES, "CPU_USAGE_NSEC", nsec),
-                              (DEACTIVATED, "UNIT", unit if deactivated else None)):
-            if v is not None:
-                (self.tmp / "journal" / f"{BOOT.replace('-', '')}.{unit}.{mid}.{field}").write_text(f"{v}\n")
+    def ended(self, unit, peak=None, nsec=None, *, known=True, **kw):
+        """What systemd 259 journals for a scope that stopped: its use, if worth a mention, from the manager that ran
+        it; and that it was there (system manager: "deactivated"; user manager: only "started")."""
+        user = unit.startswith("fleetwork-")
+        base = {"_BOOT_ID": BOOT.replace("-", ""), "_COMM": "systemd", "USER_UNIT" if user else "UNIT": unit,
+                "_PID": "13333" if user else "1", "_UID": str(os.getuid()) if user else "0"}
+        use = {k: str(v) for k, v in (("MEMORY_PEAK", peak), ("CPU_USAGE_NSEC", nsec)) if v is not None}
+        with open(self.tmp / "journal", "a") as f:
+            if use:
+                f.write(json.dumps({**base, "MESSAGE_ID": kh._MSG_RESOURCES, **use}) + "\n")
+            if known:
+                f.write(json.dumps({**base, "MESSAGE_ID": kh._MSG_STARTED if user else kh._MSG_DEACTIVATED}) + "\n")
         self.note(unit, **kw)
 
     def sh(self, script):
@@ -127,14 +146,38 @@ def test_live_sibling_scopes_add_and_an_ended_one_does_not(host):
     assert "gpu_mib" not in got                                    # nvidia-smi failed: unmeasured, never 0
 
 
-def test_an_ended_scope_systemd_logged_nothing_for_is_charged_the_log_threshold(host):
-    host.ended("session-4.scope")
+@pytest.mark.parametrize("unit", ["session-4.scope", "fleetwork-41-ab.scope"])
+def test_an_ended_scope_systemd_logged_nothing_for_is_charged_the_log_threshold(host, unit):
+    host.ended(unit)
     assert measure(host)["ram_gb"] == round(kh._UNLOGGED_PEAK_BYTES / GIB, 3)
+
+
+def test_a_fleetwork_scope_is_read_live_and_ended(host):
+    """t_85df3241: on hosts with systemd-oomd the worker shell runs each command in a scope of its own under
+    user@<uid>.service/fleetwork.slice, and the user manager journals it."""
+    host.live("session-1.scope", 1 * GIB, 1_000_000)
+    host.live("fleetwork-40-aa.scope", 2 * GIB, 1_000_000)
+    assert measure(host)["ram_gb"] == 3.0
+    host.ended("fleetwork-41-ab.scope", 44882407424, 9_000_000_000)
+    got = measure(host)
+    assert got["ram_gb"] == 41.8 and got["cpu_s"] == 11.0
+
+
+def test_a_run_of_many_commands_is_read_in_one_journal_pass(host):
+    for i in range(300):
+        host.ended(f"fleetwork-{i}-ab.scope", (i + 1) * 2 ** 20 * 100, 2_000_000_000)
+    count = host.tmp / "calls"
+    real = host.tmp / "bin" / "journalctl"
+    real.rename(real.with_name("journalctl.real"))
+    real.write_text(f'#!/bin/sh\necho x >> {count}\nexec {real}.real "$@"\n')
+    real.chmod(0o755)
+    assert measure(host)["ram_gb"] == round(300 * 100 / 1024, 3)
+    assert count.read_text().count("x") == 1
 
 
 @pytest.mark.parametrize("lost", [
     dict(peak=None, nsec=9_000_000_000),            # systemd < 256 journals CPU only
-    dict(deactivated=False),                        # no record at all (rotated journal, no read access)
+    dict(known=False),                        # no record at all (rotated journal, no read access)
 ])
 def test_one_unreadable_scope_makes_the_run_unmeasured(host, lost):
     host.live("session-1.scope", 1 * GIB, 1_000_000)
@@ -184,11 +227,38 @@ def test_every_command_registers_the_scope_it_runs_in_once(host):
     assert sorted(p.name for p in host.register.iterdir()) == [f"{BOOT}_session-11.scope", f"{BOOT}_session-12.scope"]
 
 
+def test_the_register_names_the_scope_the_command_runs_in(host):
+    unit = "fleetwork-4134342-aF0z.scope"
+    host.enter(unit)
+    host.sh(ssh_env._register_scope("run7"))
+    assert (host.register / f"{BOOT}_{unit}").read_text() == f"{host.fleetwork}/{unit}\n"
+
+
+def test_two_boards_runs_of_one_number_do_not_share_a_register(host):
+    """Prism 4fa6dfbe3d3f: run ids are per board."""
+    host.live("session-8.scope", 4 * GIB, 1_000_000, register=False)
+    host.live("session-9.scope", 1 * GIB, 1_000_000, register=False)
+    for task, unit in (("t_aaaaaaaa", "session-8.scope"), ("t_bbbbbbbb", "session-9.scope")):
+        host.enter(unit)
+        host.sh(ssh_env._register_scope(ssh_env.run_control_scope(7, task)))
+        os.utime(next(host.register.with_name(f"run7-{task}").iterdir()), (1, 1))
+    host.master = True
+    ssh_env.control_socket_path("ace", "ace-media", 22, "run7-t_bbbbbbbb").touch()
+    got = kh.measure_run_footprint({**FP, "task_id": "t_bbbbbbbb"}, runner=host.ssh)
+    assert got["ram_gb"] == 1.0
+
+
+def test_a_register_that_cannot_be_written_never_stops_the_command(host):
+    (host.register.parent / "run8").write_text("")                # a file where the register directory goes
+    res = host.sh("set -e\n" + ssh_env._register_scope("run8") + "echo ok")
+    assert (res.stdout, res.stderr, res.returncode) == ("ok\n", "", 0)
+
+
 def test_no_session_scope_registers_nothing_and_says_nothing(host):
     (host.tmp / "self").unlink()                                  # macOS: no /proc
-    res = host.sh(ssh_env._register_scope("run7") + "echo ok")
+    res = host.sh("set -e\n" + ssh_env._register_scope("run7") + "echo ok")
     assert (res.stdout, res.stderr) == ("ok\n", "")
-    host.enter("../../init.scope")
+    (host.tmp / "self").write_text("0::/init.scope\n")
     host.sh(ssh_env._register_scope("run7"))
     assert list(host.register.iterdir()) == []
     assert ssh_env._register_scope("") == ssh_env._register_scope("a/../b") == ""

@@ -921,11 +921,12 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
     return release_alloc(rid, actual=actual)
 
 
-# t_26acfaa2 (FWA footprints): on the pool host every command of a placed run ran inside the logind session scope of
-# the ssh master it rode. t_af354475: a run has MANY such scopes (a master idle past ControlPersist, or dropped by a
-# stalled host, is replaced), and the one alive at release is often a fresh, empty one: run 123649 peaked at 41.8 GB
-# in a scope that had ended and was recorded as 0.007 GB. So each command registers its scope
-# (tools.environments.ssh._register_scope) and the release reads every registered one by name: a live scope from its
+# t_26acfaa2 (FWA footprints): on the pool host every command of a placed run ran inside a systemd scope: the logind
+# session of the ssh master it rode, or, where the worker shell gives fleet work its own slice (t_85df3241), a scope of
+# its own under user@<uid>.service/fleetwork.slice. t_af354475: a run has MANY such scopes (a master idle past
+# ControlPersist, or dropped by a stalled host, is replaced), and the one alive at release is often a fresh, empty one:
+# run 123649 peaked at 41.8 GB in a scope that had ended and was recorded as 0.007 GB. So each command registers its
+# scope (tools.environments.ssh._register_scope) and the release reads every registered one: a live scope from its
 # cgroup (memory.peak, cpu.stat), an ended one from the resource record systemd journals when the scope stops.
 # A scope that can be read from neither makes the whole run unmeasured: a partial peak is never recorded.
 FOOTPRINT_SOURCE = "cgroup"
@@ -940,28 +941,30 @@ _FOOTPRINT_GPU_SH = (
     'q=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null); then '
     'g=$(printf "%s\\n" "$q" | awk -F", *" \'NR==FNR{a[$1];next} ($1 in a){s+=$2} END{print s+0}\' '
     '"$d/cgroup.procs" -) || g=-; fi; ')
-# One line per registered scope, "live|ended <unit> <peak bytes> <cpu usec> <gpu MiB>", then "run <age s>". MESSAGE_IDs:
-# ae8f = unit resources, 7ad2 = unit deactivated successfully. MEMORY_PEAK is journaled from systemd 256 on; an older
-# host's ended scope prints "-" (unmeasured). Registers of runs older than 14 days are dropped here.
+# MESSAGE_IDs of systemd's records: a unit's resources; a system unit deactivated successfully; a unit started (a user
+# manager logs its scopes' deactivation at debug level, so there "started" is what proves the journal knew the scope).
+_MSG_RESOURCES, _MSG_DEACTIVATED, _MSG_STARTED = (
+    "ae8f7b866b0347b9af31fe1c80b127c0", "7ad2d189f7e94e70a38c781354912448", "39f53479d3a045ac8e11786248231fbf")
+# Prefixed with r=<register name>. Prints "live <unit> <peak bytes> <cpu usec> <gpu MiB>" or "gone <boot id> <unit>" per
+# registered scope, the journal's records of the gone ones as JSON lines, then "run <age s> <systemd version>".
+# Registers of runs older than 14 days are dropped here.
 _FOOTPRINT_SH = (
-    'cd "$HOME/.hermes-run/scopes/%s" 2>/dev/null || { echo "no scope register"; exit 3; }; '
+    'cd "$HOME/.hermes-run/scopes/$r" 2>/dev/null || { echo "no scope register"; exit 3; }; '
     'find .. -mindepth 1 -maxdepth 1 -type d -mtime +14 -exec rm -rf -- {} + 2>/dev/null; '
-    'j() { journalctl -q -n 1 -o cat --output-fields="$1" _PID=1 _BOOT_ID="$b" UNIT="$u" MESSAGE_ID="$2" 2>/dev/null; }; '
-    'now=$(date +%%s); old=$now; boot=$(cat /proc/sys/kernel/random/boot_id) || exit 4; '
-    'for f in *_session-*.scope; do [ -f "$f" ] || continue; '
-    'u=${f#*_}; b=$(printf %%s "${f%%%%_*}" | tr -d -); t=$(stat -c %%Y "$f") || exit 4; '
-    '[ "$t" -ge "$old" ] || old=$t; '
-    'd=/sys/fs/cgroup/user.slice/user-$(id -u).slice/$u; '
-    'if [ "${f%%%%_*}" = "$boot" ] && p=$(cat "$d/memory.peak" 2>/dev/null) && '
-    'c=$(sed -n "s/^usage_usec //p" "$d/cpu.stat" 2>/dev/null) && [ -n "$c" ]; then '
-    + _FOOTPRINT_GPU_SH.replace("%", "%%") +
-    'echo "live $u $p $c ${g:--}"; else '
-    'p=$(j MEMORY_PEAK ae8f7b866b0347b9af31fe1c80b127c0); c=$(j CPU_USAGE_NSEC ae8f7b866b0347b9af31fe1c80b127c0); '
-    'if [ -z "$p$c" ] && [ -n "$(j UNIT 7ad2d189f7e94e70a38c781354912448)" ] && '
-    '[ "$(systemctl --version | sed -n "1s/^systemd \\([0-9]*\\).*/\\1/p")" -ge 256 ]; then '
-    f'p={_UNLOGGED_PEAK_BYTES}; c=0; fi; '
-    'echo "ended $u ${p:--} $([ -n "$c" ] && echo $((c / 1000)) || echo -) -"; fi; done; '
-    'echo "run $((now - old))"')
+    'now=$(date +%s); boot=$(cat /proc/sys/kernel/random/boot_id) && '
+    'old=$(stat -c %Y -- *_*.scope | sort -n | head -n 1) && [ -n "$old" ] || exit 4; '
+    'j() { journalctl -q -o json --since="@$((old - 60))" --output-fields=UNIT,USER_UNIT,MESSAGE_ID,MEMORY_PEAK,'
+    'CPU_USAGE_NSEC _COMM=systemd MESSAGE_ID=' + _MSG_RESOURCES + ' "$@" 2>/dev/null; }; sys=; usr=; '
+    'for f in *_*.scope; do [ -s "$f" ] && read -r c < "$f" || continue; u=${f#*_}; d=/sys/fs/cgroup$c; '
+    'if [ "${f%%_*}" = "$boot" ] && [ -d "$d" ] && p=$(cat "$d/memory.peak" 2>/dev/null) && '
+    'w=$(sed -n "s/^usage_usec //p" "$d/cpu.stat" 2>/dev/null) && [ -n "$w" ]; then '
+    + _FOOTPRINT_GPU_SH +
+    'echo "live $u $p $w ${g:--}"; else echo "gone ${f%%_*} $u"; '
+    'case "$c" in */user@*) usr="$usr \\"$u\\"";; *) sys="$sys UNIT=$u";; esac; fi; done; '
+    '[ -z "$sys" ] || j MESSAGE_ID=' + _MSG_DEACTIVATED + ' _PID=1 $sys; '
+    # one scope per command there: naming hundreds of units to journalctl took over 8 s, filtering its output 0.1 s
+    '[ -z "$usr" ] || j MESSAGE_ID=' + _MSG_STARTED + ' _UID="$(id -u)" | grep -F -f <(printf "%s\\n" $usr); '
+    'echo "run $((now - old)) $(systemctl --version | sed -n "1s/^systemd \\([0-9]*\\).*/\\1/p")"')
 
 
 def run_footprint_target(conn, task_id: str, run_id: Optional[int]) -> Optional[Dict[str, Any]]:
@@ -979,49 +982,70 @@ def run_footprint_target(conn, task_id: str, run_id: Optional[int]) -> Optional[
     if not (isinstance(host, str) and host and isinstance(target, str) and "@" in target):
         return None
     port = doc.get("ssh_port", 22)
-    return {"host": host, "target": target, "port": port if isinstance(port, int) else 22, "run_id": int(run_id)}
+    return {"host": host, "target": target, "port": port if isinstance(port, int) else 22, "run_id": int(run_id),
+            "task_id": task_id}
 
 
 def measure_run_footprint(fp: Mapping, *, runner=None) -> Dict[str, Any]:
     """The run's measured use on its pool host (``actual`` for alloc_client.release). Raises on any failure.
 
-    Reads every session scope the run registered. ram_gb is the largest of: each ended scope's peak, and the sum
-    of the live scopes' peaks (sibling masters run side by side, Prism c6c346b2d8e2: an upper bound of their joint
-    peak). An ended scope is not added to its successor's: a reconnect replaced it. cpu_s is the sum over all of
-    them, wall_s the time since the run's first command."""
+    Reads every scope the run registered. ram_gb is the largest of: each ended scope's peak, and the sum of the
+    live scopes' peaks (sibling masters run side by side, Prism c6c346b2d8e2: an upper bound of their joint peak).
+    Ended scopes are not added up: a reconnect replaces a scope, and the old one can outlive its successor's start
+    by seconds (run 123649: 41.8 and 38.1 GB, 2 s of overlap), so a sum would book memory the run never held at
+    once. cpu_s is the sum over all of them, wall_s the time since the run's first command."""
     import subprocess
+    from tools.environments.ssh import run_control_scope
     run = runner or subprocess.run
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=FOOTPRINT_TIMEOUT_S,
               stdin=subprocess.DEVNULL)
-    proc = run(_footprint_argv(run, fp, _FOOTPRINT_SH % f"run{int(fp['run_id'])}", kw), **kw)
-    rows = [line.split() for line in (proc.stdout or "").splitlines()]
-    live = [r for r in rows if len(r) == 5 and r[0] == "live"]
-    ended = [r for r in rows if len(r) == 5 and r[0] == "ended"]
-    if proc.returncode != 0 or not (live or ended) or len(rows[-1]) != 2 or rows[-1][0] != "run":
+    scope = run_control_scope(fp["run_id"], fp.get("task_id"))
+    proc = run(_footprint_argv(run, fp, scope, f"r={scope}; {_FOOTPRINT_SH}", kw), **kw)
+    lines = (proc.stdout or "").splitlines()
+    rows = [line.split() for line in lines if not line.startswith("{")]
+    live = [r[1:] for r in rows if len(r) == 5 and r[0] == "live"]
+    gone = [r[1:] for r in rows if len(r) == 3 and r[0] == "gone"]
+    if proc.returncode != 0 or not (live or gone) or len(rows[-1]) != 3 or rows[-1][0] != "run":
         raise RuntimeError(f"footprint read rc={proc.returncode}: {(proc.stdout or proc.stderr or '').strip()[:160]}")
-    lost = [r[1] for r in live + ended if "-" in r[2:4]]
-    if lost:
-        raise RuntimeError(f"no recorded peak for {', '.join(lost)}: the run's peak is unknown")
-    peak = max([sum(int(r[2]) for r in live)] + [int(r[2]) for r in ended])
-    cpu_s, wall = sum(int(r[3]) for r in live + ended) / 1e6, int(rows[-1][1])
+    ended = _ended_scopes(gone, [json.loads(line) for line in lines if line.startswith("{")], int(rows[-1][2]))
+    peak = max([sum(int(r[1]) for r in live)] + [p for p, _ in ended])
+    cpu_s = (sum(int(r[2]) for r in live) + sum(c for _, c in ended)) / 1e6
+    wall = int(rows[-1][1])
     if wall <= 0:
         raise RuntimeError(f"run age {wall}s")
     actual: Dict[str, Any] = {"host": fp["host"], "cpus": round(cpu_s / wall, 3), "ram_gb": round(peak / 2 ** 30, 3),
                               "cpu_s": round(cpu_s, 3), "wall_s": float(wall)}
-    gpus = [float(r[4]) for r in live if r[4] != "-"]
+    gpus = [float(r[3]) for r in live if r[3] != "-"]
     if gpus:
         actual["gpu_mib"] = sum(gpus)
     return actual
 
 
-def _footprint_argv(run, fp: Mapping, script: str, kw: Mapping) -> List[str]:
+def _ended_scopes(gone: List[List[str]], records: List[Mapping], systemd: int) -> List[Tuple[int, int]]:
+    """``(peak bytes, cpu usec)`` of each ended scope ``[boot id, unit]``, from the journal's ``records`` of them."""
+    seen = {(r["_BOOT_ID"], r.get("USER_UNIT") or r.get("UNIT"), r["MESSAGE_ID"] == _MSG_RESOURCES): r for r in records}
+    out, lost = [], []
+    for boot, unit in gone:
+        res = seen.get((boot.replace("-", ""), unit, True))
+        if res and "MEMORY_PEAK" in res:                      # journaled from systemd 256 on
+            out.append((int(res["MEMORY_PEAK"]), int(res.get("CPU_USAGE_NSEC", 0)) // 1000))
+        elif res is None and systemd >= 256 and (boot.replace("-", ""), unit, False) in seen:
+            out.append((_UNLOGGED_PEAK_BYTES, 0))
+        else:
+            lost.append(unit)
+    if lost:
+        raise RuntimeError(f"no recorded peak for {', '.join(lost[:5])} ({len(lost)} scopes): the run's peak is unknown")
+    return out
+
+
+def _footprint_argv(run, fp: Mapping, scope: str, script: str, kw: Mapping) -> List[str]:
     """ssh argv for ``script`` on the run's host: over a master of the run that still answers, else a fresh worker
     login (a finished worker closes its masters; the scopes are read by name, so any session can read them)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_worker_pool as kwp
     from tools.environments.ssh import control_socket_path, control_sockets
     user, _, ssh_host = str(fp["target"]).partition("@")
-    for sock in control_sockets(control_socket_path(user, ssh_host, int(fp["port"]), f"run{int(fp['run_id'])}")):
+    for sock in control_sockets(control_socket_path(user, ssh_host, int(fp["port"]), scope)):
         base = ["ssh", "-S", str(sock), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4"]
         if int(fp["port"]) != 22:
             base += ["-p", str(int(fp["port"]))]
