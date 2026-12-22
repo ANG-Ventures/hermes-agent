@@ -3,7 +3,7 @@
 Surfaces, all in files upstream owns:
 
 * ``hermes_cli/main.py`` registers the hidden ``delegation-unit`` command the kanban dispatcher spawns;
-* ``gateway/run_notifications.py`` drains finished units back into the chat that asked;
+* ``gateway/run_notifications.py`` drains finished units back into the chat that asked, from its watcher loop;
 * ``tools/delegate_tool.py`` runs a unit in its own process when ``delegation.detached_background`` is on;
 * ``agent/model_metadata.py`` and ``agent/client_lifecycle.py`` pass endpoint URLs through
   ``async_delegation_store.redact_url`` before logging them.
@@ -14,6 +14,7 @@ or a password in a base_url lands in ``agent.log``.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -60,19 +61,49 @@ def test_the_dispatchers_command_line_runs_the_unit(unit, monkeypatch, capsys): 
     assert "delegation-unit" not in parser.format_help(), "an internal command is listed in --help"
 
 
-def test_the_gateway_delivers_a_finished_units_answer(unit):  # noqa: F811
-    """RED-PROVABLE: in ``_drain_kanban_delegation_cards`` drop the ``drain_profile`` call: the finished unit's
-    answer stays on disk and the chat never hears back."""
+def test_the_gateway_delivers_a_finished_units_answer(unit, monkeypatch):  # noqa: F811
+    """RED-PROVABLE: drop the ``_drain_kanban_delegation_cards`` call from ``_async_delegation_watcher`` (its only
+    production caller), or the ``drain_profile`` call inside it: the finished unit's answer stays on disk and the
+    chat never hears back."""
+    from gateway import admitted_completion_sweep
     from gateway.run_notifications import GatewayNotificationsMixin
 
+    delivered, ticks = [], []
+
     class Gateway(GatewayNotificationsMixin):
+        _running = True
+
         def _current_boot_id(self):
             return "200:2.0"
 
+        def _sweep_orphaned_completion_ledgers(self):  # a different recovery path; it must not deliver the unit
+            pass
+
+        def _enrich_async_delegation_routing(self, evt):  # needs the session store
+            pass
+
+        async def _drain_watch_notifications(self, _queue):  # process pattern events
+            pass
+
+        async def _deliver_async_delegation_group(self, group):  # boundary: the platform adapter
+            delivered.extend(group)
+            return True
+
+    gateway = Gateway()
+
+    async def _sleep(_delay):  # the start-up wait, then one pass of the loop
+        ticks.append(_delay)
+        gateway._running = len(ticks) < 2
+
+    async def _no_sweep(_gateway):
+        return None
+
     assert duw.run(runner_factory=Model().factory, parent_factory=_parent) == 0
     _completions()
-    Gateway()._drain_kanban_delegation_cards()
-    assert [e["summary"] for e in _completions() if e.get("delegation_id") == unit.did] == ["unit answer"]
+    monkeypatch.setattr(admitted_completion_sweep, "sweep_admitted_completions", _no_sweep)
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    asyncio.run(gateway._async_delegation_watcher(interval=0))
+    assert [e["summary"] for e in delivered if e.get("delegation_id") == unit.did] == ["unit answer"]
 
 
 def test_a_detached_unit_runs_outside_the_gateway_process(home, tmp_path, monkeypatch):  # noqa: F811

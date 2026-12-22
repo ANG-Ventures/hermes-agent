@@ -22,6 +22,14 @@
       {
         "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_without_a_task_starts_no_turn",
         "existing": false
+      },
+      {
+        "id": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_live_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
       }
     ],
     "consumers": [
@@ -64,10 +72,34 @@
         "failure": "AssertionError: the schema retry credited the child with the parent's tool calls",
         "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_schema_retry_of_a_fork_child_reports_only_its_own_work",
         "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_run_single_child",
+        "removed": "the fork_run_inputs call",
+        "red": true,
+        "failure": "assert 'PARENT-ONLY-OUTPUT kestrel 12 percent' in '[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"verify the canary\", \"cache_control\": {\"type\": \"ephemeral\", \"ttl\": \"1h\"}}]}]'",
+        "red_test": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_run_single_child._run_with_thread_capture",
+        "removed": "strip_inherited_from_result, first turn",
+        "red": true,
+        "failure": "AssertionError: [{'tool': 'terminal', 'args_bytes': 29, 'input_summary': {'argument_keys': ['command'], 'targets': {}}, 'result_bytes': 37, ...}]",
+        "red_test": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_apply_output_schema",
+        "removed": "strip_inherited_from_result, after a schema retry",
+        "red": true,
+        "failure": "AssertionError: the live schema retry credited the child with the parent's tool calls",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_live_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
       }
     ],
     "not_covered": [],
-    "note": "The three tools/delegate_tool_child_run.py consumers are not on the production path today: delegate_tool._run_single_child is the live supervisor and has its own copies of these calls (existing tests in tests/tools/test_delegate_tool_fork_evidence.py). The canaries drive _ChildRun directly. In _validate_child_output_schema the strip is a second guard: the retry passes no history, so the test makes the retry return the inherited rows."
+    "note": "The three tools/delegate_tool_child_run.py consumers are not on the production path today; the canaries drive _ChildRun directly. delegate_tool._run_single_child is the live supervisor and has its own copies of these calls. tests/tools/test_delegate_tool_fork_evidence.py holds its fork_run_inputs call and its first-turn strip, but stays green (4 passed) when the strip after a schema retry in _apply_output_schema is removed; test_live_schema_retry_of_a_fork_child_reports_only_its_own_work holds that one. In both schema-retry paths the strip is a second guard: the retry passes no history, so the tests make the retry return the inherited rows."
   },
   {
     "id": "L02",
@@ -118,6 +150,14 @@
       {
         "consumer": "gateway/run_notifications.py::GatewayNotificationsMixin._drain_kanban_delegation_cards",
         "removed": "the drain_profile call",
+        "red": true,
+        "failure": "AssertionError: assert [] == ['unit answer']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
+        "existing": false
+      },
+      {
+        "consumer": "gateway/run_notifications.py::GatewayNotificationsMixin._async_delegation_watcher",
+        "removed": "the _drain_kanban_delegation_cards call (its only production caller)",
         "red": true,
         "failure": "AssertionError: assert [] == ['unit answer']",
         "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",

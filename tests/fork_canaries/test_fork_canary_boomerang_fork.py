@@ -5,9 +5,11 @@ Surfaces: ``cli.py`` ``_handle_boomerang_command`` (what the classic CLI runs af
 Upstream owns both files. A merge that takes upstream's side leaves ``/boomerang`` printing nothing useful,
 or a fork child that starts cold, or a child whose result claims the parent's old tool calls as its own.
 
-The live supervisor is ``delegate_tool._run_single_child``; its three call sites are held by
-``tests/tools/test_delegate_tool_fork_evidence.py``. ``_ChildRun`` is upstream's supervisor, importable but not
-called in production today: a merge that switches back to it must find the fork behaviour already there.
+The live supervisor is ``delegate_tool._run_single_child``. ``tests/tools/test_delegate_tool_fork_evidence.py``
+holds its ``fork_run_inputs`` call and its first-turn strip. It does not hold the strip after a schema retry
+(``delegate_tool._apply_output_schema``); ``test_live_schema_retry_...`` below does. ``_ChildRun`` is upstream's
+supervisor, importable but not called in production today: a merge that switches back to it must find the fork
+behaviour already there.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from run_agent import AIAgent
-from tests.tools.test_delegate_tool_fork_evidence import _PARENT_TOOL_OUTPUT, _parent_with_tool_round
+from tests.tools.test_delegate_tool_fork_evidence import _PARENT_TOOL_OUTPUT, _delegate, _parent_with_tool_round
 from tests.tools.test_delegate_tool_fork_mode import _anthropic_response, _build, _patches
 from tools.delegate_tool_child_run import _build_result_entry, _ChildRun, _SchemaOutcome, _validate_child_output_schema
 
@@ -116,3 +118,27 @@ def test_schema_retry_of_a_fork_child_reports_only_its_own_work(provider):
     entry = _build_result_entry(child, result, 0, 1.0, outcome)
     assert len(requests) == 2 and entry["schema_valid"] is True, entry
     assert entry["tool_trace"] == [], "the schema retry credited the child with the parent's tool calls"
+
+
+def test_live_schema_retry_of_a_fork_child_reports_only_its_own_work(monkeypatch):
+    """RED-PROVABLE: drop the ``strip_inherited_from_result`` line in ``delegate_tool._apply_output_schema``.
+
+    Same second guard as above, on the path ``delegate_task`` runs today: the correction turn is made to return
+    the inherited rows."""
+    parent = _parent_with_tool_round()
+    real_turn, retries = AIAgent.run_conversation, []
+
+    def _turn(self, user_message, **kw):
+        history = getattr(self, "_fork_history", None)
+        if history and "conversation_history" not in kw:
+            retries.append(user_message)
+            kw["conversation_history"] = copy.deepcopy(history)
+        return real_turn(self, user_message, **kw)
+
+    monkeypatch.setattr(AIAgent, "run_conversation", _turn)
+    schema = {"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}}
+    out, _requests, _hooks = _delegate(parent, replies=("not json", '{"ok": true}'), inherit_context=True,
+                                       inherit_mode="fork", output_schema=schema)
+    entry = out["results"][0]
+    assert len(retries) == 1 and entry["schema_valid"] is True, entry
+    assert entry["tool_trace"] == [], "the live schema retry credited the child with the parent's tool calls"
