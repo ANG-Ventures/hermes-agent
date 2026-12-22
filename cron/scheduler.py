@@ -53,6 +53,7 @@ from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
 from cron.fork_ext import scheduler_ext
 from cron.fork_ext import logs_digest_gate  # noqa: F401  (re-export parity with fork/main)
+from cron.fork_ext import fable_refusal
 from cron.fork_ext import fallback_notice_gate
 from agent.interrupt_compat import request_hard_interrupt
 from agent.delegation_context import (
@@ -2784,6 +2785,7 @@ class _CronJobConfig:
     model_cfg: Any
     cron_default_provider: str
     model_slot: str = ""  # the slot ``model`` resolved from (``sol``), '' for a literal id
+    route: Optional[fable_refusal.CronRoute] = None  # set once by _resolve_cron_agent_setup
 
 
 def _load_cron_job_config(job: dict, job_id: str, job_name: str) -> _CronJobConfig:
@@ -2933,12 +2935,15 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
     global config (None lets resolve_runtime_provider read it). A pinned job has no chain here
     (``_job_fallback_chain``): its resolve failure is the job's failure."""
     from hermes_cli.runtime_provider import (
-        resolve_runtime_provider, format_runtime_provider_error)
+        _parse_api_mode, resolve_runtime_provider, format_runtime_provider_error)
     from hermes_cli.auth import AuthError
 
     model = jc.model
     requested = job.get("provider") or jc.cron_default_provider or None
+    route = getattr(jc, "route", None)
     try:
+        if route is not None and route.primary_refused is not None:
+            raise route.primary_refused
         # Do NOT pass HERMES_INFERENCE_PROVIDER as `requested`: it would override persisted config
         # and resurrect stale providers for unpinned jobs.
         runtime_kwargs = {
@@ -2954,13 +2959,14 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         # OAuth refresh); anything else re-raises.
         is_auth = isinstance(resolve_exc, AuthError)
         is_transient_net = _is_transient_provider_resolve_error(resolve_exc)
-        if not (is_auth or is_transient_net):
+        is_refused = isinstance(resolve_exc, fable_refusal.CronFableRefused)
+        if not (is_auth or is_transient_net or is_refused):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
-        chain = _job_fallback_chain(job, jc.cfg) or []
+        chain = (route.chain if route is not None else _job_fallback_chain(job, jc.cfg)) or []
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
-            job_id, "auth" if is_auth else "transient network", resolve_exc,
+            job_id, "refused" if is_refused else "auth" if is_auth else "transient network", resolve_exc,
             "trying fallback" if chain else (
                 "not falling back: the job is pinned" if _job_route_pinned(job) else "no fallback configured"))
         for entry in chain:
@@ -2980,6 +2986,9 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
                 if fb_api_key:
                     fb_kwargs["explicit_api_key"] = fb_api_key
                 runtime = resolve_runtime_provider(**fb_kwargs)
+                # The entry's own wire wins, as in the live fallback walker (_fallback_api_mode_hint).
+                runtime["api_mode"] = (
+                    _parse_api_mode(entry.get("api_mode") or entry.get("transport")) or runtime.get("api_mode"))
                 # Named custom entries resolve to the bare "custom" billing class; keep the configured
                 # identity so job sessions record the provider name (#98739).
                 runtime["provider"] = effective_runtime_provider(entry, runtime)
@@ -3622,6 +3631,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     if setup.blocked is not None:
         return setup
 
+    # The one place the run's whole route (primary + every fallback step) is settled.
+    jc.route = fable_refusal.admit(job_id, jc.model, _job_fallback_chain(job, _cfg))
     setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     # The slot rides beside the resolved id for the turn row only; a resolve-time fallback rung
@@ -3632,7 +3643,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     )
     # Mid-run provider ladder: same rule as resolution above, so a pinned job cannot be swapped
     # onto the global chain by a 5xx/429 either.
-    setup.fallback_model = _job_fallback_chain(job, _cfg)
+    setup.fallback_model = jc.route.chain
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)
@@ -3740,6 +3751,7 @@ def run_job(
     logger.info("Prompt: %s", prompt[:100])
 
     agent = None
+    jc: Optional[_CronJobConfig] = None
     model = ""
     _session_db = None
     _audit: Optional[_FireAudit] = None
@@ -3764,6 +3776,12 @@ def run_job(
         agent = _construct_cron_agent(
             AIAgent, job, _cfg, setup, workdir=scope.workdir, session_id=_cron_session_id,
             session_db=_session_db)
+        if jc.route is not None and jc.route.primary_refused is not None:
+            # No agent existed when the primary was refused: record the switch for the fallback alert.
+            agent._last_fallback_event = {
+                "old_provider": job.get("provider"), "old_model": jc.model,
+                "new_provider": setup.runtime.get("provider"), "new_model": setup.model,
+                "reason_label": fable_refusal.REASON}
         _audit = _FireAudit(job, job_id, model)
         prompt = _bind_cron_delivery_target_hint(prompt, _resolve_delivery_target(job))
 
@@ -3807,6 +3825,8 @@ def run_job(
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}"
+        if jc is not None and jc.route is not None:
+            error_msg += jc.route.failure_note()
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
         # Cowork-style unreachable-model re-run (cron/unreachable_retry.py): flag failures where
         # the model was never reached (transient network/DNS, zero API calls) so the bookkeeping
