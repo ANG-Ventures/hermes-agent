@@ -1030,11 +1030,14 @@ def _local_ledger_op(op: str, rid: str, consumer: str, why: str, t0: float, fn, 
 
 
 def release(reservation_id: str, *, consumer: str, timeout: float = TIMEOUT_S, actual: Optional[Mapping] = None,
-            actual_source: Optional[str] = None, root: Optional[Path] = None) -> bool:
+            actual_source: Optional[str] = None, strict: bool = False, root: Optional[Path] = None) -> bool:
     """End a reservation; allocd first, the same ledger in-process when allocd is unreachable AND this is allocd's
     host. Idempotent. ``consumer`` is required and must be the reservation's owner. Raises ``Refused`` on a terminal
     answer (never released behind allocd's back). ``actual`` + ``actual_source`` (FWA spec I-9): the job's measured
-    use and who measured it, sent on both routes; a source the allow-list refuses still ends the lease, unrecorded."""
+    use and who measured it, sent on both routes; a source the allow-list refuses still ends the lease, unrecorded.
+    False is allocd's 410 (the row is gone) OR a release NOT RUN (allocd unreachable from a non-router host, slow, a
+    wedged local lock). ``strict=True`` (renew's contract, t_e1babc4a): the not-run case raises ``Unreachable``, so
+    False is only allocd's own answer."""
     t0 = time.monotonic()
     rid = _current(reservation_id, root=root)
     owner = _owner(rid, consumer, root=root)
@@ -1058,7 +1061,10 @@ def release(reservation_id: str, *, consumer: str, timeout: float = TIMEOUT_S, a
         refused = out.get("actual_refused") if isinstance(out, dict) else None
     except Unreachable as exc:
         slow = _allocd_slow(exc, t0, "release", consumer, reservation=rid, root=root)
-        ok = False if slow else bool(_local_ledger_op("release", rid, consumer, str(exc), t0, _local, root=root))
+        res = None if slow else _local_ledger_op("release", rid, consumer, str(exc), t0, _local, root=root)
+        if res is None and strict:
+            raise                     # not run: the caller keeps the reservation id and retries
+        ok = bool(res)
     _FALLBACK_ISSUED.pop(_state_key(rid, root), None)
     if ok:
         _OWNER.pop(_state_key(rid, root), None)
@@ -1150,3 +1156,43 @@ def renew(reservation_id: str, *, ttl_s: float, consumer: str, timeout: float = 
     if not ok and _state_key(rid, root) in _FALLBACK_ISSUED:
         return _readmit(rid, owner, ttl_s, timeout, root=root)
     return ok
+
+
+def commit(consumer: str, *, host: str, job_id: str, commit_gb: float, ttl_s: float = 900.0,
+           timeout: float = TIMEOUT_S, root: Optional[Path] = None) -> dict:
+    """t_e1babc4a: claim ``commit_gb`` GiB on ``host`` for a delayed VM start (POST /commit, allocd's
+    placement.commit_claim; the producer protocol is in placement.py). -> {reservation_id, host, commit_gb, reason} |
+    {refused: True, reason} for allocd's 409. Never the in-process fallback: a claim is allocd's decision alone, so an
+    allocd that does not answer is Unreachable (a garbled 200 too) and a 4xx (403 unminted consumer, 400) is Refused.
+    The claim is the caller's to renew(), observe() and release() under the same ``consumer``."""
+    tok = _token(consumer, root=root)
+    body = {"consumer": consumer, "host": host, "job_id": job_id, "commit_gb": commit_gb, "ttl_s": ttl_s}
+    if (_fleet_root(root=root) / ROUTER_OFF_REL).exists():
+        raise Unreachable("router-off file present")
+    code, out = _call("/commit", body, timeout=timeout, token=tok, root=root)
+    if code == 409:
+        return {"refused": True, "reason": str((out if isinstance(out, dict) else {}).get("reason") or "refused")}
+    rid = out.get("reservation_id") if isinstance(out, dict) else None
+    gb = out.get("commit_gb") if isinstance(out, dict) else None
+    if code != 200 or not isinstance(rid, str) or not rid or out.get("host") != host:
+        raise Unreachable(f"invalid commit receipt (HTTP {code})")
+    # a grant is the amount asked: a 200 whose commit_gb is missing or short is no grant (865bfbe56166)
+    if not isinstance(gb, (int, float)) or isinstance(gb, bool) or gb < commit_gb:
+        raise Unreachable(f"invalid commit receipt (HTTP {code}): commit_gb {gb!r}, asked {commit_gb!r}")
+    _OWNER[_state_key(rid, root)] = consumer
+    return {"reservation_id": rid, "host": host, "commit_gb": gb, "reason": out.get("reason") or ""}
+
+
+def observe(reservation_id: str, *, consumer: str, resident_gb: float, at: Optional[float] = None,
+            timeout: float = TIMEOUT_S, root: Optional[Path] = None) -> dict:
+    """t_e1babc4a: one reading of a claim's committed guests' resident GiB (POST /commit/observe). -> {balance_gb,
+    readings, until}. A claim that is gone (expired or released) is allocd's 400 "no live commitment": Refused, with
+    that text in the message (the producer must then cancel its guests). Unreachable for transport or a garbled 200."""
+    rid = _current(reservation_id, root=root)
+    owner = _owner(rid, consumer, root=root)
+    code, out = _call("/commit/observe", {"reservation_id": rid, "consumer": owner, "resident_gb": resident_gb,
+                                          "at": time.time() if at is None else at},
+                      timeout=timeout, token=_token(owner, root=root), root=root)
+    if code != 200 or not isinstance(out, dict) or not isinstance(out.get("balance_gb"), (int, float)):
+        raise Unreachable(f"invalid observe receipt (HTTP {code})")
+    return out
