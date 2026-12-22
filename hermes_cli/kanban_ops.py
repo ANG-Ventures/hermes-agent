@@ -808,7 +808,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 def _gc_remote_hosts(rows) -> dict:
     """``{task_id: host}`` for the rows whose tree still holds files on a pool host.
 
-    One ssh per host and 500 paths. Nothing on the Studio records that a remote
+    One ssh per host and 200 paths. Nothing on the Studio records that a remote
     tree is gone, so without this each gc would ssh once per card that ever ran
     remotely. An unreachable host or unreadable path is left for the next gc."""
     from hermes_cli import kanban_worker_pool as kwp
@@ -822,8 +822,8 @@ def _gc_remote_hosts(rows) -> dict:
                     by_host.setdefault(host.name, (host, []))[1].append(row)
     held = {}
     for host, host_rows in by_host.values():
-        for i in range(0, len(host_rows), 500):
-            chunk = host_rows[i:i + 500]
+        for i in range(0, len(host_rows), 200):
+            chunk = host_rows[i:i + 200]
             try:
                 sample = kwp.probe_host(host, workspace_paths=[r["workspace_path"] for r in chunk])
             except kwp.HostKeyChanged:
@@ -903,13 +903,17 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         ).fetchall()
     if dry_run:
         would = []
+        remote_hosts = _gc_remote_hosts(rows)
         for row in rows:
             if row["workspace_kind"] not in ("scratch", "worktree"):
                 continue
             p = row["workspace_path"] or (
                 str(scratch_root / row["id"]) if row["workspace_kind"] == "scratch" else None
             )
-            if p and Path(p).is_dir():
+            host = remote_hosts.get(row["id"])
+            if host:
+                would.append((row["id"], f"{p} remote={host.name}"))
+            elif p and Path(p).is_dir():
                 would.append((row["id"], p))
         for tid, p in would:
             print(f"would-try {tid} {p}")

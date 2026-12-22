@@ -415,7 +415,7 @@ def test_remote_removal_does_not_need_the_studio_placeholder(pool_host):
         assert not (pool_host.disk / tid).exists()
         held, held_ws = _stranded(conn, pool_host, loose=True)
         assert _rm(conn, pool_host, held, held_ws) is False
-        assert (pool_host.disk / held / "report.md").read_text(encoding="utf-8") == "only copy"
+        assert (pool_host.disk / held / "report.md").read_text(encoding="utf-8-sig") == "only copy"
 
 
 @pytest.mark.parametrize("above", ["", ".."])
@@ -429,7 +429,7 @@ def test_remote_removal_ignores_a_finished_row_at_the_workspaces_root(pool_host,
              workspace_path=str(ws.parent / above))
         assert _rm(conn, pool_host, tid, ws) is False  # a LIVE broad row still owns it
         assert (pool_host.disk / tid).is_dir() and pool_host.calls == []
-        assert f"overlapping-owner owner={broad}" in kb.workspace_deletion_log_path().read_text(encoding="utf-8")
+        assert f"overlapping-owner owner={broad}" in kb.workspace_deletion_log_path().read_text(encoding="utf-8-sig")
         _set(conn, broad, status="archived")
         assert _rm(conn, pool_host, tid, ws) is True
     assert not (pool_host.disk / tid).exists()
@@ -447,6 +447,24 @@ def test_remote_removal_still_refuses_outside_a_workspace(pool_host):
     assert pool_host.calls == [] and (pool_host.disk / tid).is_dir()
 
 
+def test_remote_removal_refuses_another_boards_workspace(pool_host):
+    """Prism 65c46ffac812: a stale path on this board names a live card's tree on another."""
+    kb.create_board(slug="busy", name="Busy")
+    with kb.connect_closing(board="busy") as busy:
+        live = _mk(busy, "running elsewhere")
+        ws = kb.workspaces_root(board="busy") / live
+        _set(busy, live, status="running", workspace_kind="scratch", workspace_path=str(ws))
+    with kb.connect_closing() as conn:
+        tid, _ = _stranded(conn, pool_host)
+        _set(conn, tid, workspace_path=str(ws))
+        assert _rm(conn, pool_host, tid, ws) is False
+    with kb.connect_closing(board="busy") as busy:
+        assert _rm(busy, pool_host, live, ws) is False
+        assert pool_host.calls == []
+        _set(busy, live, status="done")
+        assert _rm(busy, pool_host, live, ws) is True
+
+
 def test_gc_reclaims_stranded_remote_trees_and_asks_each_host_once(pool_host, capsys):
     import argparse
     from hermes_cli import kanban_ops
@@ -455,7 +473,13 @@ def test_gc_reclaims_stranded_remote_trees_and_asks_each_host_once(pool_host, ca
         held, _ = _stranded(conn, pool_host, loose=True)
         for _i in range(3):
             _stranded(conn, pool_host, on_disk=False)
-    args = argparse.Namespace(event_retention_days=0, log_retention_days=0)
+    args = argparse.Namespace(event_retention_days=0, log_retention_days=0, dry_run=True)
+    assert kanban_ops._cmd_gc(args) == 0
+    preview = capsys.readouterr().out
+    assert "GC dry-run: 2 workspace candidate(s)" in preview and f"{tid} remote=ace-ai" in preview
+    assert (pool_host.disk / tid).is_dir() and len(pool_host.calls) == 1
+    pool_host.calls.clear()
+    args.dry_run = False
     assert kanban_ops._cmd_gc(args) == 0
     assert "GC complete: 1 workspace(s)" in capsys.readouterr().out
     assert not (pool_host.disk / tid).exists() and (pool_host.disk / held).is_dir()

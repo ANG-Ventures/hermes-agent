@@ -14863,9 +14863,9 @@ def _remote_spellings_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
 
 
-def _at_or_above(path: str, root: Optional[str]) -> bool:
+def _at_or_above(path: str, root: str) -> bool:
     """Lexical: *path* is the managed workspaces *root* itself or an ancestor of it."""
-    return root is not None and (root + os.sep).startswith(os.path.normpath(path).rstrip(os.sep) + os.sep)
+    return (root + os.sep).startswith(os.path.normpath(path).rstrip(os.sep) + os.sep)
 
 
 def safe_remove_workspace_dir(
@@ -14909,8 +14909,7 @@ def safe_remove_workspace_dir(
         )
         return False
     if remote_host is not None:
-        remote_root = _remote_scratch_root(path)
-        if conn is None or not task_id or (remote_root is None and not _is_managed_scratch_path(Path(path))):
+        if conn is None or not task_id or (remote_root := _remote_scratch_root(conn, path)) is None:
             return False
         if _task_has_live_run(conn, task_id):
             return False

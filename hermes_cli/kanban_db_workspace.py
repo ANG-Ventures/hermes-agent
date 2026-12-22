@@ -397,17 +397,18 @@ def _managed_scratch_roots() -> list[tuple[Path, Optional[str], Path]]:
     return roots
 
 
-def _remote_scratch_root(path: Path | str) -> Optional[str]:
-    """The managed root *path* is lexically a STRICT descendant of, else ``None``.
+def _remote_scratch_root(conn: sqlite3.Connection, path: Path | str) -> Optional[str]:
+    """The managed root of *conn*'s board that *path* is lexically a STRICT descendant of, else ``None``.
 
     For a workspace on a POOL HOST. The Studio's copy is only a placeholder that
     its own cleanup removes, so :func:`_is_managed_scratch_path` (inode identity,
-    False for a missing path) says nothing about it. The deepest root wins; the
-    remote deleter itself refuses a symlinked or non-canonical path."""
+    False for a missing path) says nothing about it. Another board's workspace is
+    refused: the caller reads liveness and owners from *conn* only. The remote
+    deleter itself refuses a symlinked or non-canonical path."""
     p = os.path.normpath(str(path))
-    found = [r for _resolved, _board, spelled in _managed_scratch_roots()
-             if p.startswith((r := os.path.normpath(str(spelled))) + os.sep)]
-    return max(found, key=len, default=None)
+    return next((r for _resolved, board, spelled in _managed_scratch_roots()
+                 if p.startswith((r := os.path.normpath(str(spelled))) + os.sep)
+                 and board and _kb._conn_is_board(conn, board)), None)
 
 
 def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
