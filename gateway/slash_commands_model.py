@@ -988,7 +988,7 @@ class GatewayModelCommandsMixin:
         source = self._agent_route_source(session_key)
         if source is None:
             return "this session has no routing origin; ask the user to type /fast instead"
-        ctx = await self._fast_route_context(MessageEvent(text=f"/fast {value}", source=source), session_key)
+        ctx = await self._fast_route_context(source, session_key)
         if ctx is None:
             return t("gateway.fast.preference_unavailable", route="<unreadable>")
         return self._fast_selection_refusal(tier, False, ctx)
@@ -1355,6 +1355,7 @@ class GatewayModelCommandsMixin:
         # clamps is shown as "ultra (sends max on this route)" instead of a distinct level (#61634).
         from agent.reasoning_effort import effort_display_label
         from gateway.run import _load_gateway_config
+        from hermes_cli.codex_runtime_switch import get_current_runtime
         _session_route = ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {})
         _model_cfg = {}
         with contextlib.suppress(Exception):  # fail-open on config read errors, like /model does
@@ -1362,6 +1363,7 @@ class GatewayModelCommandsMixin:
         _route = (
             _session_route.get("provider") or _model_cfg.get("provider"),
             _session_model or _model_cfg.get("default") or _model_cfg.get("model"),
+            get_current_runtime({"model": _model_cfg}),
         )
         if rc is None:
             level, current_effort = t("gateway.reasoning.level_default"), "medium"
@@ -1470,7 +1472,7 @@ class GatewayModelCommandsMixin:
             base_url=base_url,
         )
 
-    async def _fast_route_context(self, event: MessageEvent, session_key: str) -> Optional[dict]:
+    async def _fast_route_context(self, source, session_key: str) -> Optional[dict]:
         """Resolve the session's route (persisted session preference > channel > config) and its
         Fast verdicts without checking out credentials; None when the persisted route is unreadable."""
         from gateway.run import _load_gateway_config
@@ -1481,7 +1483,7 @@ class GatewayModelCommandsMixin:
         if lookup.state == "unavailable":
             return None
         model, provider, api_mode = self._resolve_configured_session_route_identity(
-            source=event.source, session_key=session_key, user_config=user_config,
+            source=source, session_key=session_key, user_config=user_config,
             persisted_route_lookup=lookup,
         )
         route = f"{provider or '<unknown>'}/{model or '<unset>'}"
@@ -1490,7 +1492,7 @@ class GatewayModelCommandsMixin:
             # cpa's verdict is bound to the endpoint the session's turns actually use: read it from
             # the turn's own resolver, never the global config the session may override (t_73729dda).
             base_url = await asyncio.to_thread(
-                self._fast_session_cpa_endpoint, event.source, session_key, user_config, lookup, model)
+                self._fast_session_cpa_endpoint, source, session_key, user_config, lookup, model)
         if base_url is False:
             capability = ultrafast_capability = self._fast_cpa_indeterminate(route)
         else:
@@ -1624,10 +1626,13 @@ class GatewayModelCommandsMixin:
         route; session-scoped unless ``--global`` (persists agent.service_tier, parity with /model)."""
         # The /reasoning parser strips --global (any position) and normalizes unicode dashes.
         args, persist_global = self._parse_reasoning_command_args(event.get_command_args().strip().lower())
-        session_key = self._session_key_for_source(event.source)
+        # Normalized like /model and /reasoning (#30479): the tier override must land under the key
+        # the next turn reads, and the eligibility check must see that turn's route.
+        source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
+        session_key = self._session_key_for_source(source)
         tier = self._resolve_session_service_tier(session_key=session_key)
         self._service_tier = tier
-        ctx = await self._fast_route_context(event, session_key)
+        ctx = await self._fast_route_context(source, session_key)
         if ctx is None:
             return t("gateway.fast.preference_unavailable", route="<unreadable>")
         if args and args != "status":
