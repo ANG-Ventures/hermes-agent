@@ -185,7 +185,7 @@ def test_nonlinear_request_cost_route_left_null(store, real_pricing_fn, monkeypa
 
     real_get = store_mod.get_pricing_entry
 
-    def fake_get(model, provider=None, base_url=None, api_key=None):
+    def fake_get(model, provider=None, base_url=None, api_key=None, at=None):
         entry = real_get(model, provider=provider, base_url=base_url)
         if entry is None:
             return None
@@ -268,3 +268,45 @@ def test_no_manifest_when_nothing_changed(store, real_pricing_fn, tmp_path):
     store.reprice_unpriced(real_pricing_fn, apply=True)   # nothing left → no new manifest
     manifests = list((Path(tmp_path) / "blackbox").glob("reprice-run-*.json"))
     assert len(manifests) == 1, f"expected exactly one manifest, got {len(manifests)}"
+
+
+# ── Dated pricing rows (t_21b8107b, Prism f75407325d48 on #1187) ─────────────
+# A NULL-cost turn is repriced at the rate in force at the TURN's time, not today's.
+# gemini-4-argon: $2/$10 through 2026-11-30, $4/$20 from 2026-12-01 00:00 UTC.
+
+def _seed_at(store, turn_id, ts_start, ts_end, **kw):
+    from plugins.blackbox.record import TurnRecord
+
+    store.insert_turn(TurnRecord(
+        turn_id=turn_id, provider="google", model="gemini-4-argon",
+        input_tokens=100_000, output_tokens=10_000, ts_start=ts_start, ts_end=ts_end, **kw,
+    ))
+
+
+def _ts(text):
+    from datetime import datetime
+
+    return datetime.fromisoformat(text).timestamp()
+
+
+def test_reprice_prices_each_side_of_a_superseded_at_boundary_at_its_own_rate(store):
+    from plugins.blackbox.commands import _handle_reprice
+
+    _seed_at(store, "before", _ts("2026-11-30T12:00:00+00:00"), _ts("2026-11-30T12:01:00+00:00"))
+    _seed_at(store, "after", _ts("2026-12-02T12:00:00+00:00"), _ts("2026-12-02T12:01:00+00:00"))
+    out = _handle_reprice(["--apply"])
+    assert "repriced=2" in out and "still_unknown=0" in out, out
+    assert store.get_turn("before")["cost_usd"] == pytest.approx(0.30)
+    assert store.get_turn("after")["cost_usd"] == pytest.approx(0.60)
+
+
+def test_reprice_leaves_null_when_the_stored_interval_spans_a_rate_change(store):
+    from plugins.blackbox.commands import _handle_reprice
+
+    # straddles the boundary, and a legacy row with no timestamps (ts 0) on a dated row
+    _seed_at(store, "straddle", _ts("2026-11-30T23:59:00+00:00"), _ts("2026-12-01T00:01:00+00:00"))
+    _seed_at(store, "no_time", 0.0, 0.0)
+    out = _handle_reprice(["--apply"])
+    assert "repriced=0" in out and "still_unknown=2" in out, out
+    assert store.get_turn("straddle")["cost_usd"] is None
+    assert store.get_turn("no_time")["cost_usd"] is None

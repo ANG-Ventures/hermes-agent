@@ -1882,6 +1882,14 @@ def _unresolved_slot_row(model: Any, model_slot: Any) -> bool:
         return False
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _turn_time(ts: Any) -> datetime | None:
+    """A stored turn timestamp (epoch seconds) as UTC; 0/NULL = not recorded."""
+    return datetime.fromtimestamp(float(ts), timezone.utc) if ts else None
+
+
 def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = None) -> dict:
     """Re-price turns whose cost_usd is NULL. Returns the pinned status schema
     ``{scanned, repriced, zeroed, still_unknown}`` (RC-F).
@@ -1902,7 +1910,7 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
     try:
         conn.execute("PRAGMA busy_timeout=5000")  # INV-8: wait, don't error, on a live writer
         sel = (
-            "SELECT turn_id, model, provider, model_slot, "
+            "SELECT turn_id, model, provider, model_slot, ts_start, ts_end, "
             "COALESCE(input_tokens,0) AS i, COALESCE(output_tokens,0) AS o, "
             "COALESCE(cache_read,0) AS cr, COALESCE(cache_write,0) AS cw, "
             "COALESCE(output_tokens_unknown,0) AS ou, "
@@ -1955,8 +1963,15 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
                 # Zero-token → costless → priced_zero, regardless of route.
                 candidates.append((r["turn_id"], 0.0, "priced_zero", dict(_ZERO_PERCLASS), True))
                 continue
-            # Real-token: route-purity gate (INV-9 / RC-A).
-            entry = get_pricing_entry(r["model"], provider=r["provider"])
+            # Real-token: the rate in force at the turn's own time (t_21b8107b). A dated pricing
+            # row bills a different rate on each side of its superseded_at; when the stored
+            # interval (or a missing one: ts 0/NULL) spans a change, no single rate applies.
+            start, end = _turn_time(r["ts_start"]), _turn_time(r["ts_end"])
+            lo, hi = (start or end, end or start) if (start or end) else (_EPOCH, None)
+            entry = get_pricing_entry(r["model"], provider=r["provider"], at=lo)
+            if entry != get_pricing_entry(r["model"], provider=r["provider"], at=hi):
+                continue  # the interval does not identify one rate → still_unknown
+            # Route-purity gate (INV-9 / RC-A).
             if route.billing_mode not in _PURE_BILLING_MODES:
                 # A notional relay (openai-codex → official_models_api) consults the
                 # curated snapshot BEFORE any live catalog (#650). When the resolved
@@ -1975,6 +1990,7 @@ def reprice_unpriced(pricing_fn, *, apply: bool = False, limit: int | None = Non
                 "output_tokens": r["o"],
                 "cache_read_tokens": r["cr"],
                 "cache_write_tokens": r["cw"],
+                "at": lo,
             }
             cost, status, perclass = pricing_fn(r["model"], r["provider"], tokens)
             if cost is None or status not in ("estimated", "actual", "included", "priced_zero"):

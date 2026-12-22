@@ -3412,10 +3412,11 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 def get_pricing_entry(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    api_key: Optional[str] = None, at: Optional[datetime] = None,
 ) -> Optional[PricingEntry]:
+    """``at``: the time the rate must be in force (a historical turn's own time); None = now."""
     return _effective_pricing_entry(
-        _resolve_pricing_entry(model_name, provider, base_url, api_key)
+        _resolve_pricing_entry(model_name, provider, base_url, api_key), at
     )
 
 
@@ -3843,8 +3844,10 @@ def estimate_usage_cost(
     tier_prompt_tokens: Optional[int] = None,
     tier_last_usage: Optional[CanonicalUsage] = None,
     tier_requests: Optional[int] = None,
+    at: Optional[datetime] = None,
 ) -> CostResult:
-    """``tier_prompt_tokens``: the LAST request's own prompt when ``usage`` bills several requests
+    """``at``: price at the rate in force then (a historical turn's own time); None = now.
+    ``tier_prompt_tokens``: the LAST request's own prompt when ``usage`` bills several requests
     (a multi-request relay, t_caa85ee7); None = ``usage`` is one request. On a context-tiered route
     the bill is priced per request where the payload allows it (``tier_last_usage`` = the last
     request's own buckets, ``tier_requests`` = N) and is UNKNOWN where it does not (t_044f701c)."""
@@ -3870,13 +3873,15 @@ def estimate_usage_cost(
         return CostResult(amount_usd=None, status="unknown", source="none", label="n/a",
                           notes=("usage unavailable from provider; turn is unpriceable",))
 
-    entry = get_pricing_entry(model_name, provider=provider, base_url=base_url, api_key=api_key)
+    entry = get_pricing_entry(
+        model_name, provider=provider, base_url=base_url, api_key=api_key, at=at
+    )
     if route.provider == "anthropic" and _served_fast(usage):
         entry = _anthropic_fast_mode_entry(route.model)
         if not entry:
             return _unknown_cost("official_docs_snapshot", "fast-mode pricing unavailable for model")
     if route.provider == "openai" and _served_openai_tier(usage) == "ultrafast":
-        entry = _effective_pricing_entry(_OPENAI_ULTRAFAST_PRICING.get(route.model))
+        entry = _effective_pricing_entry(_OPENAI_ULTRAFAST_PRICING.get(route.model), at)
         if not entry:
             return _unknown_cost("official_docs_snapshot", "ultrafast pricing unavailable for model")
     if not entry:

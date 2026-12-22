@@ -282,6 +282,8 @@ def _handle_reprice(flags: list[str]) -> str:
                     output_tokens=tok["output_tokens"],
                     cache_read_tokens=tok["cache_read_tokens"],
                     cache_write_tokens=tok["cache_write_tokens"],
+                    # the turn's own time: a dated pricing row bills the rate in force then
+                    priced_at=tok.get("at"),
                 )
             ],
         )
