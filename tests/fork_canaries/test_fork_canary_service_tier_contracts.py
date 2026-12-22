@@ -81,6 +81,6 @@ async def test_api_request_tier_is_dropped_on_a_route_that_does_not_sell_it():
     """RED-PROVABLE: in ``_create_agent`` set ``tier_overrides`` from the parsed word without
     ``service_tier_request_overrides`` (the route gate)."""
     runtime = {"provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
-               "api_mode": "chat_completions", "api_key": "test-key-12345678"}
+               "api_mode": "chat_completions", "api_key": "test-key-1234567890"}
     seen = await _post(runtime, "moonshotai/kimi-k3", "fast")
     assert "service_tier" not in seen and "service_tier" not in (seen.get("extra_body") or {})

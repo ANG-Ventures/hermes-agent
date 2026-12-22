@@ -43,12 +43,26 @@ def outside_tool():
         registry.deregister(name)
 
 
-@pytest.mark.parametrize("calls", [1, 2], ids=["sequential", "concurrent"])
-def test_out_of_scope_call_is_blocked_before_plugins_and_never_runs(monkeypatch, outside_tool, calls):
+@pytest.mark.parametrize("calls,pool_workers", [(1, 0), (2, 2)], ids=["sequential", "concurrent"])
+def test_out_of_scope_call_is_blocked_before_plugins_and_never_runs(monkeypatch, outside_tool, calls, pool_workers):
     """RED-PROVABLE: in ``_dispatch_authorized_once`` replace
-    ``pre_tool_block_from_builtin_gate(agent, ref.name, scope_block)`` with ``None``."""
+    ``pre_tool_block_from_builtin_gate(agent, ref.name, scope_block)`` with ``None`` (both rows); pass ``None``
+    for ``pc.scope_block`` in ``_ConcurrentBatch.run_worker`` (concurrent row only) or in the sequential loop's
+    ``_run_sequential_call`` (sequential row only)."""
+    from agent import tool_dispatch_helpers, tool_executor
     from run_agent import AIAgent
     from hermes_cli.plugins import get_plugin_manager
+
+    # The planner runs only parallel-safe tools in a batch; opt the fixture tool in, as an MCP server config does.
+    monkeypatch.setattr(tool_dispatch_helpers, "_is_mcp_tool_parallel_safe", lambda name: name == OUTSIDE)
+    workers: list = []
+    dispatch_worker = tool_executor._ConcurrentBatch._dispatch_worker
+
+    def counted(self, index, *args, **kwargs):
+        workers.append(index)
+        return dispatch_worker(self, index, *args, **kwargs)
+
+    monkeypatch.setattr(tool_executor._ConcurrentBatch, "_dispatch_worker", counted)
 
     asked: list = []
     outcomes: list = []
@@ -73,6 +87,7 @@ def test_out_of_scope_call_is_blocked_before_plugins_and_never_runs(monkeypatch,
         result = agent.run_conversation("use the tool")
 
     assert result["final_response"] == "done"
+    assert len(workers) == pool_workers, "the calls did not take the executor path this row names"
     replies = [m["content"] for m in result["messages"] if m.get("role") == "tool"]
     assert len(replies) == calls
     assert all(f"'{OUTSIDE}' is not available in this session" in r for r in replies), replies

@@ -359,6 +359,16 @@
     "consumer": "agent/tool_executor.py::_dispatch_authorized_once",
     "red": true,
     "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call'] == []"
+   },
+   {
+    "consumer": "agent/tool_executor.py::_ConcurrentBatch.run_worker (scope_block handed to _dispatch_worker; [concurrent] row only)",
+    "red": true,
+    "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call', 'tool_call'] == []"
+   },
+   {
+    "consumer": "agent/tool_executor.py sequential loop (scope_block handed to _run_sequential_call; [sequential] row only)",
+    "red": true,
+    "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call'] == []"
    }
   ],
   "not_covered": [],
