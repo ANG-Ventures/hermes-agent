@@ -21,6 +21,7 @@ import pytest
 from tests.e2e.core.parity._drive_gateway import (
     TURN_TIMEOUT, _append_env, _await_own_api_server, _free_loopback_port, _http, _log_tail, _spawn, _stop)
 from tests.e2e.core.parity._helpers import build_parity_home, kill_tagged
+from tests.e2e.environ_snapshot import environ_snapshot
 from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -56,10 +57,12 @@ pytestmark = [
 
 
 def _git(tree: Path, *args: str) -> None:
+    # Without GIT_*: an inherited GIT_DIR/GIT_INDEX_FILE (a git hook) would aim this at the real repo.
+    env = {k: v for k, v in environ_snapshot().items() if not k.startswith("GIT_")}
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
          "-c", "core.hooksPath=/dev/null", *args],
-        cwd=tree, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+        cwd=tree, env=env, check=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
 
 
 def _copy_tree(tree: Path) -> None:
@@ -106,8 +109,8 @@ def _first_executed_after_move(tmp_path: Path, env: dict[str, str]) -> set[str]:
         try:
             base = f"http://127.0.0.1:{port}"
             assert _await_own_api_server(proc, base, key), "lost the port race"
-            _move_checkout(tree)
             before = log.read_text(encoding="utf-8").splitlines()
+            _move_checkout(tree)
             for name, args in TURNS:
                 prompt = "hello" if args is None else f"CALL {name} now"
                 status, raw = _http(
