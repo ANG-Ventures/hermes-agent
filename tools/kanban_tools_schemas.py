@@ -183,9 +183,12 @@ KANBAN_BLOCK_SCHEMA = _schema(
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
         "reason": _prop("string", (
-                "What you need answered or what stopped you, in one or "
-                "two sentences. Don't paste the whole conversation; the "
-                "human has the board and can ask follow-ups via comments."
+                "What stopped you, in one or two sentences. kind=needs_input is "
+                "refused unless the reason also has a line starting 'Need:' (the "
+                "one decision or action), one starting 'Why:' (what it unblocks) "
+                "and one starting 'How to reply:' (the exact reply, e.g. A or B). "
+                "End with a line saying what ends the wait, e.g. "
+                "'unblock_when: ruling:<card>-<topic>'."
         )),
         "kind": {
             "type": "string",
