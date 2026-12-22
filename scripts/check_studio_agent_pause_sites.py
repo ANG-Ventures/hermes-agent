@@ -116,9 +116,16 @@ def _functions(tree: ast.AST) -> Iterator[ast.AST]:
     return (n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)))
 
 
+def _runs_agent(text: str) -> bool:
+    """An argv word (``codex``, ``/usr/bin/claude``) or a shell line whose command is one (``codex exec ...``)."""
+    words = text.split("\n", 1)[0].split()
+    command = words[0].rsplit("/", 1)[-1] if words else ""
+    return command in AGENT_WORDS or (command == "hermes" and not AGENT_WORDS.isdisjoint(words))
+
+
 def _names_agent_command(func: ast.AST) -> bool:
     for n in ast.walk(func):
-        if isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in AGENT_WORDS:
+        if isinstance(n, ast.Constant) and isinstance(n.value, str) and _runs_agent(n.value):
             return True
         if isinstance(n, ast.Name) and n.id in ARGV_HELPERS:
             return True
@@ -132,7 +139,7 @@ def _kind(call: ast.Call, func) -> str:
         return "agent"
     spawn = name in SPAWN_FUNCS or (name in SUBPROCESS_FUNCS and isinstance(f, ast.Attribute)
                                     and isinstance(f.value, ast.Name) and "subprocess" in f.value.id)
-    return "proc" if spawn and func is not None and _names_agent_command(func) else ""
+    return "proc" if spawn and _names_agent_command(call if func is None else func) else ""
 
 
 def find_sites(root: Path) -> Counter:
@@ -206,6 +213,10 @@ def selftest() -> List[str]:
     cases = [
         ("gated site is green", _GATED_SRC, row, 0),
         ("new process site is red", _GATED_SRC + 'def new():\n    subprocess.Popen(["codex", "exec"])\n', row, 1),
+        ("shell line is red", _GATED_SRC + 'def new():\n    subprocess.run("codex exec -", shell=True)\n', row, 1),
+        ("hermes shell line is red", _GATED_SRC + 'def new():\n    subprocess.run("hermes -p x chat -q hi", shell=True)\n', row, 1),
+        ("full path is red", _GATED_SRC + 'def new():\n    subprocess.run(["/usr/bin/claude", "-p"])\n', row, 1),
+        ("module-level start is red", _GATED_SRC + 'subprocess.run(["codex", "exec"])\n', row, 1),
         ("new AIAgent site is red", _GATED_SRC + "def new():\n    return AIAgent(model=1)\n", row, 1),
         ("second start in a known function is red",
          _GATED_SRC.replace('["hermes", "chat"])', '["hermes", "chat"]); subprocess.Popen(["hermes", "chat"])'), row, 1),
