@@ -2127,6 +2127,35 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
     }
 
 
+def seat_history(platform: str, chat_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    """Which seat served each recorded call of one conversation (t_6bc0c975), oldest first.
+
+    Read-only. One row per physical call of the conversation's finished turns (a turn's
+    calls appear once its ``turns`` row lands); a MoA virtual parent row is skipped, its
+    children are listed. ``sub_key`` and ``served_by_receipt`` are returned exactly as the
+    producer receipts wrote them: nothing here infers a seat from a pin, host or timing,
+    so a call without a receipt shows both as None. ``limit`` keeps the NEWEST calls.
+    """
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM (
+                SELECT c.turn_id, c.seq, c.ts, c.provider, c.model, c.sub_key,
+                       c.served_by_receipt, c.route_id, c.route_id_origin, c.http_status,
+                       c.attribution, t.is_subagent
+                FROM turns t
+                JOIN turn_api_calls c ON c.turn_id = t.turn_id
+                WHERE t.platform = ? AND t.chat_id = ?
+                  AND NOT (c.sub_harness IS NOT NULL AND c.parent_call_id IS NULL)
+                ORDER BY c.ts DESC, c.turn_id DESC, c.seq DESC
+                LIMIT ?
+            ) ORDER BY ts, turn_id, seq
+            """,
+            (platform or "", chat_id or "", int(limit)),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def top_turns(n: int = 5, since_days: int = 30) -> list[dict[str, Any]]:
     cutoff = time.time() - (int(since_days) * 86400)
     with _connect() as conn:
