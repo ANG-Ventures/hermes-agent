@@ -126,6 +126,7 @@ paths = [
   '''tests/scripts/test_release_channels\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_cross_process_orphan_ownership\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_multi_profile_hosting_fail_closed\.py''',  # upstream test fixture (fake credential literal)
+  '''tests/agent/test_operator_cpa_replay\.py''',  # t_10506713: CPA receipts replay (inert loopback rig, test/cpa_served_attempt_test.go); `auth_index` = 16-hex opaque seat index, not a credential
   '''ui-tui/src/__tests__/useSessionLifecycleStoredSid\.test\.ts''',  # upstream test fixture (fake credential literal)             # Algolia DocSearch SEARCH-ONLY apiKey — public by design in every Docusaurus site
 ]
 # Regex allowlist — SOURCE files keep full scanning EXCEPT public OAuth *client
