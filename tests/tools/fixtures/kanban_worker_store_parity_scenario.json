@@ -436,6 +436,26 @@
    }
   },
   {
+   "id": "tool_schedule_refused_nothing_wakes_it",
+   "surface": "tool",
+   "tool": "kanban_schedule",
+   "args": {
+    "reason": "come back later"
+   },
+   "env": {
+    "HERMES_KANBAN_TASK": "{C}",
+    "HERMES_KANBAN_RUN_ID": "{run:C}",
+    "HERMES_PROFILE": "oracle-worker",
+    "HERMES_KANBAN_DB": "{home}/kanban.db"
+   },
+   "expect": {
+    "tool_ok": false,
+    "status": {
+     "C": "running"
+    }
+   }
+  },
+  {
    "id": "tool_block_refused_loud",
    "surface": "tool",
    "tool": "kanban_block",

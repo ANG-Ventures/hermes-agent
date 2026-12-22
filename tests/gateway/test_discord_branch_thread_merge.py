@@ -227,6 +227,8 @@ class TestBranchDiscordThread:
 
         Adapter = getattr(adapter_mod, "DiscordPlatformAdapter", None) or getattr(adapter_mod, "DiscordAdapter")
         a = object.__new__(Adapter)
+        a.config = SimpleNamespace(extra={})
+        a._semantic_thread_renames = adapter_mod.SemanticThreadRenames()
         a._get_effective_topic = lambda ch, is_thread=False: None
         a._resolve_channel_prompt = lambda cid, pid=None: None
         # capture what build_source produces, but return a real SessionSource

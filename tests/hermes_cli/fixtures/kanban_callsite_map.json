@@ -2820,6 +2820,35 @@
      "kind": "store"
     }
    ],
+   "_handle_schedule": [
+    {
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "tools.kanban_tools._ok_landed",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional_1"
+    },
+    {
+     "callee": "tools.kanban_tools._board",
+     "count": 1,
+     "kind": "open"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.get_task",
+     "count": 1,
+     "kind": "store"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.schedule_task",
+     "count": 1,
+     "kind": "store"
+    }
+   ],
    "_handle_show": [
     {
      "callee": "hermes_cli.kanban_archive_read.archived_rows",

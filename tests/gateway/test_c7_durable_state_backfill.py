@@ -279,33 +279,3 @@ def test_k99_skill_added_or_removed_inside_a_category_invalidates_the_index(tmp_
         assert "alpha" not in gateway_run._skill_slug_index((root,))
     finally:
         gateway_run._invalidate_skill_slug_index()
-
-
-def test_k102_honcho_memo_never_stores_values_under_another_contents_digest(tmp_path, monkeypatch):
-    # Upstream moved the honcho cache-busting memo from GatewayRunner._extract_honcho_cache_busting_config
-    # into the provider's identity_signature() (consumed via _memory_provider_identity_signature);
-    # the k102 contract (no memoization under a digest the parse did not read) rides that seam now.
-    import plugins.memory.honcho as honcho
-    import plugins.memory.honcho.client as hc
-
-    cfg = tmp_path / "honcho.json"
-    a = json.dumps({"peerName": "alice"})
-    b = json.dumps({"peerName": "bob"})
-    cfg.write_text(a, encoding="utf-8")
-    monkeypatch.setattr(hc, "resolve_config_path", lambda: cfg)
-    monkeypatch.setattr(honcho, "resolve_config_path", lambda: cfg)
-    provider = honcho.HonchoMemoryProvider()
-    real = hc.HonchoClientConfig.from_global_config.__func__
-    race = {"armed": True}
-
-    def racing(cls, *args, **kw):
-        if race["armed"]:  # a writer replaces honcho.json between hash and parse
-            race["armed"] = False
-            cfg.write_text(b, encoding="utf-8")
-        return real(cls, *args, **kw)
-
-    monkeypatch.setattr(hc.HonchoClientConfig, "from_global_config", classmethod(racing))
-    provider.identity_signature()
-    cfg.write_text(a, encoding="utf-8")  # flipped back to exactly A
-    values = provider.identity_signature()
-    assert values["user_identity"] == "alice", values

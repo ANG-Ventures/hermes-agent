@@ -278,7 +278,7 @@ jobs:
   tests:
     name: Python tests
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
     uses: ./.github/workflows/tests.yml
     with:
       # 2026-09-09: 12 -> 16. On the fork's hosted 4-vCPU runners every exit-143
@@ -322,7 +322,7 @@ jobs:
     name: OS-specific tests
     needs: detect
     # Every job in tests-os.yml is hosted macOS/Windows; hosted_os gates it (CI_HOSTED_OS_JOBS).
-    if: needs.detect.outputs.python == 'true' && needs.detect.outputs.hosted_os == 'true'
+    if: needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true')
     uses: ./.github/workflows/tests-os.yml
     with:
       # The Windows lane spawns the real desktop-update hand-off script
@@ -332,17 +332,18 @@ jobs:
       # The unit-level macOS/Windows jobs. Off on a PR whose diff does not
       # touch the host-OS surface (scripts/ci/classify_changes.py::_is_os_tests_path);
       # always on for merge_group and push.
-      os_tests: ${{ needs.detect.outputs.os_tests == 'true' }}
+      os_tests: ${{ needs.detect.outputs.os_tests == 'true' || needs.detect.outputs.desktop_updater == 'true' }}
       e2e: ${{ needs.detect.outputs.e2e == 'true' }}
       e2e_upgrade: ${{ needs.detect.outputs.e2e_upgrade == 'true' }}
 
   lint:
     name: Python lints
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.frontend == 'true'
     uses: ./.github/workflows/lint.yml
     with:
       event_name: ${{ needs.detect.outputs.event_name }}
+      python: ${{ needs.detect.outputs.python == 'true' }}
 
   js-tests:
     name: JS & TS checks

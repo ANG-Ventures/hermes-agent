@@ -53,7 +53,7 @@ class TestCodexBuildKwargs:
             reasoning_config=reasoning,
             github_reasoning_extra=ReasoningParamsMixin._github_models_reasoning_extra_body(agent),
         )
-        assert kw.get("reasoning") == ({"effort": expected} if expected else None)
+        assert kw.get("reasoning") == ({"effort": expected, "summary": "auto"} if expected else None)
 
     def test_astra_direct_request_applies_model_contract_after_overrides(self, transport):
         kw = transport.build_kwargs(
@@ -354,7 +354,7 @@ class TestCodexBuildKwargs:
             system, transport.convert_tools(tools), _cache_scope_from_session_id("s1"))
         if is_codex_backend:
             assert kw["instructions"] == later["instructions"] == _CODEX_INSTRUCTIONS_STUB
-            assert kw["input"][0] == {"role": "developer", "content": [{"type": "input_text", "text": system}]}
+            assert kw["input"][0] == {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": system}]}
             assert later["input"][: len(kw["input"])] == kw["input"]  # call N is a prefix of call N+1
         else:
             assert kw["instructions"] == system

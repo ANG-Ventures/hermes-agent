@@ -8,7 +8,6 @@ import json
 from typing import Any
 from urllib.parse import urlparse
 
-from agent.lmstudio_reasoning import resolve_lmstudio_effort
 from agent.confab_notice import CONFAB_NOTICE_KEY, extract_confab_notice
 from agent.reasoning_effort import (
     OPENAI_COMPAT_WIRE_EFFORTS, EffortRoute, clamp_reasoning_config, has_reasoning_control,
@@ -259,7 +258,7 @@ def _model_consumes_thought_signature(model: Any) -> bool:
 
 def _route_replays_reasoning_details(base_url: Any) -> bool:
     """True when the target route reads replayed ``reasoning_details`` (OpenRouter's unified
-    reasoning array, also consumed by the Nous Portal).
+    reasoning array).
 
     Every other chat-completions endpoint either ignores the field or, when its schema is
     strict (Groq, Mistral, Cerebras, opencode relays: ``property 'reasoning_details' is
@@ -267,10 +266,16 @@ def _route_replays_reasoning_details(base_url: Any) -> bool:
     request with HTTP 400/422 — so a reasoning turn produced earlier in the session wedges every
     later turn once the model is switched (#70233). The stored history keeps the field; only the
     wire copy drops it.
+
+    The Nous Portal read the field too (multi-turn reasoning continuity), but it enforces a
+    cumulative replayed-reasoning budget: replaying stored reasoning_details wedges long
+    sessions with a non-retryable 400 (#118182), so the Portal now strips like every other
+    route. Stored history keeps the field, so a route that genuinely replays it (OpenRouter,
+    #129037) still receives it.
     """
     from utils import base_url_host_matches
 
-    return base_url_host_matches(base_url, "openrouter.ai") or base_url_host_matches(base_url, "nousresearch.com")
+    return base_url_host_matches(base_url, "openrouter.ai")
 
 
 def _has_replayable_thought_signature(extra_content: Any) -> bool:
@@ -489,6 +494,7 @@ class ChatCompletionsTransport(ProviderTransport):
 
         # Top-level ``reasoning_effort``: the caller hands the transport the route's vocabulary
         # (``effort_route``, an EffortRoute) — no provider-name branch decides who gets the field.
+        # LM Studio's per-model ``allowed_options`` are its profile's job (plugins/model-providers/lmstudio).
         thinking_off = isinstance(reasoning_config, dict) and reasoning_config.get("enabled") is False
         effort_route = params.get("effort_route")
         if isinstance(effort_route, EffortRoute):
@@ -497,12 +503,6 @@ class ChatCompletionsTransport(ProviderTransport):
                 api_kwargs["reasoning_effort"] = _effort
         else:
             effort_route = None
-        # LM Studio publishes per-model ``allowed_options``; a level it cannot honor is omitted.
-        lmstudio_options = params.get("lmstudio_reasoning_options")
-        if lmstudio_options is not None and supports_reasoning:
-            _lm_effort = resolve_lmstudio_effort(reasoning_config, lmstudio_options)
-            if _lm_effort is not None:
-                api_kwargs["reasoning_effort"] = _lm_effort
 
         extra_body: dict[str, Any] = {}
         is_openrouter = params.get("is_openrouter", False)
@@ -517,8 +517,7 @@ class ChatCompletionsTransport(ProviderTransport):
         if effort_route is not None and effort_route.thinking_toggle:
             extra_body["thinking"] = {"type": "disabled" if thinking_off else "enabled"}
 
-        # LM Studio is handled above via top-level reasoning_effort.
-        if supports_reasoning and lmstudio_options is None:
+        if supports_reasoning:
             if params.get("is_github_models", False):
                 if params.get("github_reasoning_extra") is not None:
                     extra_body["reasoning"] = params["github_reasoning_extra"]
@@ -559,12 +558,17 @@ class ChatCompletionsTransport(ProviderTransport):
         # Profiles fronting several backends override get_max_tokens() per model.
         _apply_max_tokens(api_kwargs, model, reasoning_config, params, profile_max=profile.get_max_tokens(model))
 
+        # LM Studio's probed allowed_options ride only when present, so plugin hooks written
+        # against the older keyword set (no ``**context``) keep working.
+        _lm_options = params.get("lmstudio_reasoning_options")
+        _bridge_suffix = params.get("bridge_route_suffix")  # fork sub-session routing: same only-when-present rule
         extra_body_from_profile, top_level_from_profile = profile.build_api_kwargs_extras(
             reasoning_config=reasoning_config, supports_reasoning=params.get("supports_reasoning", False),
             qwen_session_metadata=params.get("qwen_session_metadata"), model=model,
             base_url=params.get("base_url"), ollama_num_ctx=params.get("ollama_num_ctx"),
             session_id=params.get("session_id"), cache_scope_id=params.get("cache_scope_id"),
-            bridge_route_suffix=params.get("bridge_route_suffix"),
+            **({"lmstudio_reasoning_options": _lm_options} if _lm_options is not None else {}),
+            **({"bridge_route_suffix": _bridge_suffix} if _bridge_suffix is not None else {}),
         )
         api_kwargs.update(top_level_from_profile)
 

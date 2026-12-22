@@ -245,6 +245,7 @@ def _extract_pdftotext(data: bytes) -> Optional[Tuple[List[str], str]]:
         proc = subprocess.run(
             ["pdftotext", "-layout", path, "-"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=PDFTOTEXT_TIMEOUT_SECONDS,
         )
     finally:

@@ -1,5 +1,7 @@
 """Unit tests for agent.turn_facade_lease (admission + lease bracket)."""
+import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 from agent.turn_facade_lease import (
@@ -117,6 +119,147 @@ def test_timeout_and_interrupt_early_results():
     admission = _admit(agent)
     assert admission.early_result["interrupted"] is True
     assert admission.early_result["interrupt_message"] == "stop"
+
+
+def _active_lease(db):
+    agent = _agent(db)
+    calls = []
+    agent.interrupt = lambda msg, **kw: calls.append(msg)
+    lease = DurableTurnLease(agent, db, "s1", "h")
+    lease.turn_active = True
+    return lease, calls
+
+
+def test_refresh_tick_sqlite_lock_keeps_the_turn():
+    db = _Db()
+
+    def locked(session_id, holder, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    attempts = [locked, locked, lambda *a, **k: True]
+    db.refresh_session_turn_lease = lambda *a, **k: attempts.pop(0)(*a, **k)
+    lease, calls = _active_lease(db)
+    # Fork: the tick retries inside itself; the backoff is stubbed so the test never sleeps.
+    lease._backoff_wait = lambda seconds: False
+
+    # False would cancel the refresher; a lock is a retried write, not a lost lease.
+    assert lease.refresh_tick() is None
+    assert attempts == []
+    assert calls == []
+    assert lease.interrupt_message is None
+    assert lease.stop.is_set() is False
+
+
+class _MovingClock:
+    """Wall clock that runs at real speed from a chosen instant, so the store's expiry stamps and
+    the lease's deadline arithmetic see the same time while real lock waits elapse."""
+
+    def __init__(self, at):
+        self._at, self._anchor = at, time.monotonic()
+
+    def time(self):
+        return self._at + (time.monotonic() - self._anchor)
+
+    def set(self, at):
+        self._at, self._anchor = at, time.monotonic()
+
+
+def test_lock_tolerance_never_outlives_the_committed_row_expiry(tmp_path, monkeypatch):
+    """Real SessionDB + a real second-connection write lock. The local deadline never runs past the
+    row's committed expiry (a renewal that waited for the lock). Fork (operator ruling 2026-12-22):
+    a renewal still locked near expiry keeps the turn while the row names this holder, stops it once
+    the row names a successor, and stops it BEFORE expiry when ownership cannot be read."""
+    import hermes_state
+    import hermes_state_compression
+    from agent import turn_facade_lease
+
+    clock = _MovingClock(1000.0)
+    fake_time = SimpleNamespace(time=clock.time, monotonic=time.monotonic, sleep=time.sleep)
+    monkeypatch.setattr(turn_facade_lease, "time", fake_time)
+    monkeypatch.setattr(hermes_state_compression, "time", fake_time)
+
+    path = tmp_path / "state.db"
+    db = hermes_state.SessionDB(path)
+    db.create_session("s1", source="test")
+    assert db.try_acquire_session_turn_lease("s1", "h")
+    events = []
+    agent = SimpleNamespace(session_id="s1", interrupt=lambda msg, **kw: events.append((clock.time(), msg)))
+    lease = DurableTurnLease(agent, db, "s1", "h", expires_at=db.session_turn_lease_expires_at("s1", "h"))
+    lease.turn_active = True
+
+    def row_expiry() -> float:
+        committed = db.session_turn_lease_expires_at("s1", "h")
+        assert committed is not None, "the turn lost its lease row"
+        return committed
+
+    def write_lock():
+        conn = sqlite3.connect(path, timeout=0)
+        conn.execute("BEGIN IMMEDIATE")
+        return conn
+
+    # A renewal that waits on the lock still succeeds, and the deadline it adopts is not later than
+    # the expiry the store committed (stamped before the wait). The lock is released only once the
+    # renewal has provably been refused by it (its first retry sleep), never on a timer.
+    clock.set(1060.0)
+    admitted_expiry = row_expiry()
+    blocker = write_lock()
+    refused = threading.Event()
+    real_retry_sleep = db._sleep_before_write_retry
+
+    def retry_sleep(deadline, patience_s):
+        refused.set()
+        return real_retry_sleep(deadline, patience_s)
+
+    monkeypatch.setattr(db, "_sleep_before_write_retry", retry_sleep)
+    worker = threading.Thread(target=lease.refresh_tick)
+    worker.start()
+    assert refused.wait(10), "renewal never reached the locked write"
+    blocker.rollback()
+    blocker.close()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert events == []
+    assert row_expiry() > admitted_expiry, "the delayed renewal must have renewed the row"
+    assert lease._authority_deadline <= row_expiry()
+
+    # Near expiry with the lock held throughout. Backoffs are stubbed and capped, so a tick that never
+    # returns fails here instead of stalling the run.
+    real_owner = lease._row_owner_while_locked
+    waits = []
+
+    def backoff(seconds):
+        waits.append(seconds)
+        assert len(waits) < 5, "refresh_tick kept retrying"
+        return False
+
+    def locked_tick(owner_reads):
+        """One tick near expiry under the write lock; ownership reads follow ``owner_reads``."""
+        events.clear()
+        waits.clear()
+        monkeypatch.setattr(lease, "_backoff_wait", backoff)
+        monkeypatch.setattr(lease, "_row_owner_while_locked", lambda: owner_reads.pop(0)())
+        clock.set(row_expiry() - 3.0)
+        blocker = write_lock()
+        try:
+            return lease.refresh_tick()
+        finally:
+            blocker.rollback()
+            blocker.close()
+
+    # The row still names this holder (real WAL read): retried, not interrupted. Then a successor.
+    assert locked_tick([real_owner, lambda: False]) is False
+    assert len(waits) == 1
+    assert [msg for _, msg in events] == ["Session turn lease lost; stopping to protect the transcript."]
+
+    # Ownership unreadable: stop while the row is still unexpired.
+    lease.interrupt_message = None
+    assert locked_tick([lambda: None]) is False
+    assert waits == []
+    assert [msg for _, msg in events] == [
+        "Session turn lease could not be refreshed; stopping to protect the transcript."
+    ]
+    assert events[0][0] < row_expiry()
+    db.close()
 
 
 def test_interrupt_turn_only_while_active():

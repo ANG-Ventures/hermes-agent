@@ -14,6 +14,7 @@ tool calls or reasoning.
 import logging
 import time
 import weakref
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb  # noqa: F401  (used via _ChildRun.await_child)
@@ -90,6 +91,39 @@ from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate
 
 _ROLES = frozenset({"leaf", "orchestrator"})
 
+
+def _parent_live_home(parent_agent: Any) -> Optional[Path]:
+    """Resolve the live transcripts' profile home from parent-owned state.
+
+    The parent's per-profile SessionDB sits directly under its profile home
+    (``<home>/state.db``), so the db path's parent IS the home. Returns None
+    when the parent exposes no usable SessionDB — the caller then falls back
+    to the ambient resolve, which is exactly the #91996 failure mode, so the
+    skip is logged rather than silent.
+    """
+    parent_db = getattr(getattr(parent_agent, "_session_db", None), "db_path", None)
+    # Concrete str/Path only — NOT the os.PathLike protocol: MagicMock (and any
+    # duck-typed test double) registers __fspath__ and so IS PathLike, which is
+    # how a Mock "home" slipped through and transcripts landed at
+    # str(<MagicMock>) paths (PR #131931 side-effect screen).
+    if isinstance(parent_db, (str, Path)):
+        return Path(parent_db).parent
+    if parent_db is not None:
+        logger.debug(
+            "delegate_task: parent _session_db.db_path is %r (not a str/Path); "
+            "live-transcript home pinning skipped, falling back to ambient "
+            "HERMES_HOME resolve (transcripts may land in a different profile, #91996)",
+            parent_db,
+        )
+        return None
+    logger.warning(
+        "delegate_task: parent agent exposes no _session_db; live-transcript "
+        "home pinning skipped, falling back to ambient HERMES_HOME resolve "
+        "(transcripts may land in a different profile, #91996)"
+    )
+    return None
+
+
 # Nested delegation is granted by depth/role in _build_child_agent, never by the
 # model naming toolsets (there is no model-facing toolsets argument).
 def _normalize_role(r: Optional[str]) -> str:
@@ -111,6 +145,10 @@ _HEARTBEAT_INTERVAL = 30  # seconds between parent activity heartbeats during de
 _HEARTBEAT_STALE_CYCLES_IDLE = 15  # 450s idle between turns → stale
 
 _HEARTBEAT_STALE_CYCLES_IN_TOOL = 40  # 1200s stuck on same tool → stale
+# After the stale verdict ends the wait, keep polling the worker this long for its real
+# result (#113222): a child that already wrote its final answer often finishes unwinding a
+# moment later, and that recorded result must be collected instead of a synthesized timeout.
+_STALE_RESULT_GRACE_SECONDS = 2.0
 
 
 def check_delegate_requirements() -> bool:
@@ -1732,7 +1770,10 @@ def _start_late_completion(
 
                 deleg_id = getattr(child, "_delegation_id", None)
                 if isinstance(deleg_id, str):
-                    update_manifest_statuses(deleg_id, [entry])
+                    # str/Path only: a duck-typed child would hand back a Mock "home".
+                    late_home = getattr(child, "_live_home", None)
+                    update_manifest_statuses(
+                        deleg_id, [entry], home=late_home if isinstance(late_home, Path) else None)
             except Exception:
                 logger.debug("late manifest update failed", exc_info=True)
         try:
@@ -4557,6 +4598,12 @@ def _delegate_task_impl(
     # tail each child's operations while it runs (side-channel only — zero
     # effect on message content or prompt caching). Best-effort: on failure
     # live_paths is empty and delegation proceeds exactly as before.
+    # The transcripts' profile home comes from parent-owned state (the parent's per-profile SessionDB
+    # path), NOT ambient get_hermes_dir(): a raw threading.Thread boundary drops the session's
+    # _HERMES_HOME_OVERRIDE ContextVar and transcripts then land in the wrong profile (#91996).
+    # None falls back to the ambient resolve.
+    _live_home = _parent_live_home(parent_agent)
+
     from tools.delegation_live_log import (
         create_live_transcripts,
         update_manifest_statuses,
@@ -4568,6 +4615,7 @@ def _delegate_task_impl(
         model_requested=_model_requested,
         # A detached child writes the transcripts its dispatch advertised.
         delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
+        home=_live_home,
     )
     # Upstream 0cb996d977: announce the batch tag once so interleaved ``[set N · i/n]`` lines
     # from several fan-outs on one console stay attributable.
@@ -4694,6 +4742,7 @@ def _delegate_task_impl(
             child._live_transcript_path = str(_writer.path)
             # Late-completion path finalizes after a timed_out_running return.
             child._live_writer = _writer
+            child._live_home = _live_home
         # Delegation identity for the live registry + process-notification
         # attribution (child-started background processes report under it).
         if live_deleg_id:
@@ -4985,7 +5034,7 @@ def _delegate_task_impl(
                     logger.debug("Live transcript finalize failed", exc_info=True)
                 if _idx < len(live_paths):
                     entry["live_transcript"] = live_paths[_idx]
-        update_manifest_statuses(live_deleg_id, results)
+        update_manifest_statuses(live_deleg_id, results, home=_live_home)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
         combined: Dict[str, Any] = {
@@ -5163,6 +5212,7 @@ def _delegate_task_impl(
             return reject_background_admission(
                 reason=reason, children=_child_agents, task_list=task_list,
                 live_deleg_id=live_deleg_id, live_writers=live_writers, dispatch=dispatch,
+                live_home=_live_home,
             )
 
         try:

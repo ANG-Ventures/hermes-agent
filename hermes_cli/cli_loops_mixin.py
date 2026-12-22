@@ -26,6 +26,22 @@ def _queue_usage() -> str:
     return t("cli.queue.usage")
 
 
+def _parse_queue_index(token: str) -> int | None:
+    """1-based queue index from one whitespace-free token, or None when it isn't one.
+
+    ``str.isdigit()`` alone is not enough: it accepts characters ``int()`` rejects
+    (``²``, ``②``), and ``int()`` also refuses digit strings past Python's
+    conversion limit. A ValueError here would escape the slash handler and take
+    down the prompt_toolkit app, so every queue index goes through this.
+    """
+    if not token.isdigit():
+        return None
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
 # /queue verb parsing lives in hermes_cli/queue_verbs.py (shared with every gateway surface);
 # this maps each parsed kind to its CLI handler.
 _QUEUE_HANDLERS: dict[str, str] = {
@@ -345,7 +361,11 @@ class CLILoopsMixin:
 
     def _queue_remove(self, rest: str) -> None:
         from cli import _cprint
-        idx = int(rest)
+        bits = rest.split()
+        idx = _parse_queue_index(bits[0]) if len(bits) == 1 else None
+        if idx is None:
+            _cprint(f"  {t('cli.queue.usage_remove')}")
+            return
         removed: list = []
         before, _ = self._mutate_pending_input(
             lambda items: (removed.append(items.pop(idx - 1)) or items) if 1 <= idx <= len(items) else items)
@@ -356,11 +376,14 @@ class CLILoopsMixin:
 
     def _queue_edit(self, rest: str) -> None:
         from cli import _VoiceInputMessage, _cprint
-        idx_text, _, new_prompt = rest.partition(" ")
-        if not new_prompt.strip():
+        # Split on any whitespace, like ``_cmd_queue``'s routing check, so
+        # ``edit 1<TAB>text`` doesn't leave "1\ttext" as the index token.
+        bits = rest.split(None, 1)
+        idx = _parse_queue_index(bits[0]) if len(bits) == 2 else None
+        if idx is None:
             _cprint(f"  {t('cli.queue.usage_edit')}")
             return
-        idx = int(idx_text)
+        new_prompt = bits[1]
         new_text = self._expand_paste_references(new_prompt.strip())
 
         def _edit(items: list) -> list:
@@ -380,10 +403,10 @@ class CLILoopsMixin:
     def _queue_move(self, rest: str) -> None:
         from cli import _cprint
         bits = rest.split()
-        if len(bits) != 2 or not bits[1].isdigit():
+        src, dst = (_parse_queue_index(b) for b in bits) if len(bits) == 2 else (None, None)
+        if src is None or dst is None:
             _cprint(f"  {t('cli.queue.usage_move')}")
             return
-        src, dst = int(bits[0]), int(bits[1])
 
         def _move(items: list) -> list:
             if 1 <= src <= len(items) and 1 <= dst <= len(items):
@@ -418,7 +441,7 @@ class CLILoopsMixin:
             # bare `/queue` prints the usage hint under an empty list; `/queue list` does not
             self._queue_list(payload.strip())
             return
-        if op.kind == "rm" and op.index is None:
+        if op.kind == "rm" and op.index is None and not op.text:
             # bare `/queue rm`: list what can be removed, change nothing (Ace 2026-10-18)
             self._queue_list("rm")
             if self._pending_input_items():

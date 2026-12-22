@@ -22,16 +22,21 @@ def _expected_jobs(
     python = detect.get("python") == "true"
     frontend = detect.get("frontend") == "true"
 
+    def lane(name: str) -> bool:
+        return detect.get(name) == "true"
+
     return {
-        "tests": (python, "detect.outputs.python == 'true'"),
-        "lint": (python, "detect.outputs.python == 'true'"),
+        # Each tuple mirrors the job's `if:` in ci.yaml.
+        "tests": (
+            python or lane("e2e") or lane("e2e_upgrade"),
+            "detect.outputs.python == 'true' or an E2E lane is selected",
+        ),
+        "lint": (python or frontend, "detect.outputs.python == 'true' or detect.outputs.frontend == 'true'"),
         # The only macOS/Windows coverage: a mis-gated `if:` must not drop it silently.
         "tests-os": (
-            python and detect.get("hosted_os") == "true"
-            and any(detect.get(lane) == "true" for lane in
-                    ("os_tests", "e2e", "e2e_upgrade")),
-            "detect.outputs.python == 'true' and detect.outputs.hosted_os == 'true' "
-            "and at least one tests-os child lane is selected",
+            lane("hosted_os")
+            and any(map(lane, ("os_tests", "desktop_updater", "e2e", "e2e_upgrade"))),
+            "detect.outputs.hosted_os == 'true' and at least one tests-os child lane is selected",
         ),
         "bootstrap-installer": (
             detect.get("bootstrap") == "true",

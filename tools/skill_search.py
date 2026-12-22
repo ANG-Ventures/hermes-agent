@@ -475,7 +475,8 @@ def _current_scope() -> Tuple[tuple, tuple, List[Path]]:
     """``(scope, validity, all_dirs)`` for the active profile. O(#dirs + #categories) stats and
     one config read; never walks the corpus."""
     from tools import skills_tool as st
-    _project_dirs, all_dirs, _active = st._skill_search_dirs()
+    roots, _active = st._skill_search_dirs()
+    all_dirs = [d for _tier, d in roots]
     disabled = st._get_disabled_skill_names()
     return (_scope_key(all_dirs),
             (st._skills_scan_signature(all_dirs, disabled), frozenset(disabled)), all_dirs)

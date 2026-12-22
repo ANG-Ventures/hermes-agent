@@ -28,12 +28,18 @@ def kanban_home(tmp_path, monkeypatch):
     kb._BOARD_ALIAS_CACHE = (None, {})
 
 
+def _phantom(home, slug):
+    """An empty kanban.db with no board.json (connect() no longer creates one)."""
+    kb.create_board(slug)
+    (home / "kanban" / "boards" / slug / "board.json").unlink()
+
+
 def _phantom_hits(caplog):
     return [r for r in caplog.records if "ignoring phantom board dir" in r.getMessage()]
 
 
 def test_phantom_warning_emitted_once_across_repeated_scans(kanban_home, caplog):
-    kb.connect(board="phantom").close()
+    _phantom(kanban_home, "phantom")
 
     with caplog.at_level("WARNING", logger=kb._log.name):
         for _ in range(5):
@@ -46,10 +52,10 @@ def test_phantom_warning_emitted_once_across_repeated_scans(kanban_home, caplog)
 
 
 def test_distinct_phantom_gets_its_own_single_warning(kanban_home, caplog):
-    kb.connect(board="phantom").close()
+    _phantom(kanban_home, "phantom")
     kb.list_boards()
 
-    kb.connect(board="phantom-two").close()
+    _phantom(kanban_home, "phantom-two")
     caplog.clear()
     with caplog.at_level("WARNING", logger=kb._log.name):
         kb.list_boards()

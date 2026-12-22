@@ -2415,6 +2415,8 @@ class TestSessionTitleLineage:
             (t0 + 100, "parent"),
         )
         db._conn.commit()
+        # v0.21.6: an ended session with no messages gives its name up (#81888), so the parent holds one.
+        db.append_message("parent", "user", "hello")
         db.set_session_title("parent", "shared")
         with pytest.raises(ValueError, match="already in use"):
             db.set_session_title("child", "shared")

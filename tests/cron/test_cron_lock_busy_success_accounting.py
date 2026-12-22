@@ -288,7 +288,7 @@ def _non_admitted():
 
 
 @pytest.mark.parametrize("outcome_name", [
-    "LOCK_BUSY", "REFUSED_RETIREMENT", "ESTOP", "DISPATCH_PAUSED", "SHUTTING_DOWN",
+    "LOCK_BUSY", "STORE_UNWRITABLE", "REFUSED_RETIREMENT", "ESTOP", "DISPATCH_PAUSED", "SHUTTING_DOWN",
     "ADMISSION_HOLD",
 ])
 @pytest.mark.parametrize("multiplex", [False, True], ids=["single", "multiplex"])
@@ -296,7 +296,7 @@ def test_non_admitted_outcome_beats_without_success(tmp_path, outcome_name, mult
     from cron.lanes import TickOutcome
 
     assert {o.name for o in _non_admitted()} == {
-        "LOCK_BUSY", "REFUSED_RETIREMENT", "ESTOP", "DISPATCH_PAUSED", "SHUTTING_DOWN",
+        "LOCK_BUSY", "STORE_UNWRITABLE", "REFUSED_RETIREMENT", "ESTOP", "DISPATCH_PAUSED", "SHUTTING_DOWN",
         "ADMISSION_HOLD"}, "a new TickOutcome needs a success-accounting decision"
     kw = {"profile_homes": [("p", _make_home(tmp_path, "p"))]} if multiplex else {}
     beats, cleared, errors = _beats(_fake_tick(TickOutcome[outcome_name]), **kw)

@@ -5,6 +5,7 @@ outgrew the per-file CI wall-clock cap). Shared fixtures live in ``conftest.py``
 mock-builders in ``_run_agent_helpers.py``.
 """
 
+import contextlib
 import io
 import json
 from pathlib import Path
@@ -74,9 +75,10 @@ class TestExecuteToolCalls:
             == "Exact summary for later turns."
         )
 
-    def test_keyboard_interrupt_emits_cancelled_post_tool_hook(self, agent, monkeypatch):
-        tc = _mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id="c1")
-        mock_msg = _mock_assistant_msg(content="", tool_calls=[tc])
+    @pytest.mark.parametrize("concurrent", [False, True], ids=["sequential", "concurrent"])
+    def test_keyboard_interrupt_emits_cancelled_post_tool_hook(self, agent, monkeypatch, concurrent):
+        calls = [_mock_tool_call(name="web_search", arguments='{"q":"test"}', call_id=f"c{i}") for i in (1, 2)]
+        mock_msg = _mock_assistant_msg(content="", tool_calls=calls if concurrent else calls[:1])
         messages = []
         hook_calls = []
         agent.session_id = "session-1"
@@ -87,18 +89,23 @@ class TestExecuteToolCalls:
             hook_calls.append((hook_name, kwargs))
             return []
 
-        monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _capture_hook)
-        monkeypatch.setattr("hermes_cli.plugins.has_hook", lambda name: True)
+        monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", _capture_hook)
+        monkeypatch.setattr("hermes_cli.lifecycle.has_hook", lambda name: True)
 
         with (
             patch("model_tools.handle_function_call", side_effect=KeyboardInterrupt),
             patch("run_agent._set_interrupt"),
-            pytest.raises(KeyboardInterrupt),
+            patch("agent.interrupt_control._set_interrupt"),
+            # The concurrent worker absorbs Ctrl-C into a cancelled result; sequential re-raises.
+            contextlib.nullcontext() if concurrent else pytest.raises(KeyboardInterrupt),
         ):
-            agent._execute_tool_calls_sequential(mock_msg, messages, "task-1")
+            run = agent._execute_tool_calls_concurrent if concurrent else agent._execute_tool_calls_sequential
+            run(mock_msg, messages, "task-1")
 
-        post_calls = [kwargs for name, kwargs in hook_calls if name == "post_tool_call"]
-        assert len(post_calls) == 1
+        post_calls = sorted(
+            (kwargs for name, kwargs in hook_calls if name == "post_tool_call"), key=lambda kw: kw["tool_call_id"],
+        )
+        assert len(post_calls) == len(mock_msg.tool_calls)
         assert post_calls[0]["tool_name"] == "web_search"
         assert post_calls[0]["tool_call_id"] == "c1"
         assert post_calls[0]["session_id"] == "session-1"
@@ -107,6 +114,8 @@ class TestExecuteToolCalls:
         assert post_calls[0]["status"] == "cancelled"
         assert post_calls[0]["error_type"] == "keyboard_interrupt"
         assert json.loads(post_calls[0]["result"])["status"] == "cancelled"
+        # The hook sees the user-interrupt attribution, not the generic "Turn interrupted".
+        assert post_calls[0]["error_message"] == "Tool execution cancelled. User interrupt"
 
     def test_interrupt_skips_remaining(self, agent):
         tc1 = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")

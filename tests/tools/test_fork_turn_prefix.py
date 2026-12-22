@@ -271,6 +271,12 @@ def _steer_once(parent, rnd):
         assert parent.steer("STEER_MARKER also look at the Heron")
 
 
+# What the session flush writes on a row once it is on disk; none of it reaches the wire. v0.21.6 added the row ids
+# and the snapshot, and consumes the two repair notes when it settles the row.
+_FLUSH_STAMPS = {"_db_persisted", "_db_persisted_row_id", "_db_row_snapshot", "_row_id", "message_uid",
+                 "_retired_durable_rows", "_unnamed_durable_rows"}
+
+
 @pytest.mark.parametrize("case", ["merge", "ghost", "carrier_repeat", "control"])
 def test_captured_rows_are_not_written_for_the_rest_of_the_turn(tmp_path, case):
     """Hash every row of the FIRST capture at capture time, then at every later prepare, every tool round and
@@ -290,9 +296,9 @@ def test_captured_rows_are_not_written_for_the_rest_of_the_turn(tmp_path, case):
                 continue
             first = rec["captures"][0]
             for i, (row, before) in enumerate(zip(first, rec["first_capture_hashes"])):
-                after = {k: v for k, v in row.items() if k != "_db_persisted"}
+                after = {k: v for k, v in row.items() if k not in _FLUSH_STAMPS}
                 assert _row_hash(after) == _row_hash({k: v for k, v in json.loads(before).items()
-                                                      if k != "_db_persisted"}), (case, i)
+                                                      if k not in _FLUSH_STAMPS}), (case, i)
             for rnd in rec["rounds"]:
                 prefix, _ = _child_prefix(rnd["child"])
                 assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0]

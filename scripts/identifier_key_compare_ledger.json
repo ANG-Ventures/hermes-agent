@@ -217,16 +217,6 @@
    "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",
    "where": "hermes_cli/kanban_db.py:1758 kanban_db_path"
   },
-  "hermes_cli/kanban_db.py::list_boards::fold::slug::normed = _normalize_board_slug(slug)": {
-   "verdict": "kept",
-   "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",
-   "where": "hermes_cli/kanban_db.py:2238 list_boards"
-  },
-  "hermes_cli/kanban_db.py::read_board_metadata::fold::board::slug = _normalize_board_slug(board) or DEFAULT_BOARD": {
-   "verdict": "kept",
-   "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",
-   "where": "hermes_cli/kanban_db.py:2088 read_board_metadata"
-  },
   "hermes_cli/kanban_db.py::workspace_root_candidates::fold::board::slug = _normalize_board_slug(board)": {
    "verdict": "kept",
    "why": "board slugs are canonical lower-case: _normalize_board_slug folds then validates against ^[a-z0-9][a-z0-9-_]{0,63}$, every writer goes through it, so the fold is the canonicalization applied on both sides, not a lossy compare.",

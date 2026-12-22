@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_caller_scope import SHARED_INSTANCE_REFUSAL, bound_scope, claim_instance
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, ctx_bound, spawn_context_thread
+from agent.redact import redact_for_egress
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.hook_output_spill import get_spill_config, spill_if_oversized
 from tools.registry import tool_error
@@ -187,6 +188,60 @@ def sanitize_context(text: str) -> str:
     for pattern in (_INTERNAL_CONTEXT_RE, _INTERNAL_NOTE_RE, _FENCE_TAG_RE):
         text = pattern.sub('', text)
     return text
+
+
+def _scrub(text: str) -> str:
+    """The shared egress scrub. Like chat-platform and cron delivery it holds even when
+    ``security.redact_secrets`` is off (that setting governs local logs, not what leaves the agent)
+    and fails closed. Phone numbers pass as typed: the fleet stores contacts in memory on purpose, and a
+    masked number could be neither saved nor searched (operator ruling 2026-12-22, fork-permanent)."""
+    return redact_for_egress(text, keep_phones=True)
+
+
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
+
+
+def _redact_for_provider(*values: Any) -> Any:
+    """Copies of ``values`` with every string scrubbed before it reaches a memory provider.
+
+    Providers archive whatever they are handed (#115104), so each manager fan-out (turn sync, recall
+    queries, session-end and pre-compress transcripts, memory-tool mirrors, delegation results, provider
+    tool args) goes through ``_scrub``. Walks dicts/lists/tuples so tool-call arguments and multimodal text
+    parts are covered; ``data:`` URLs (inline media) pass through. A value the scrub masked anywhere in the
+    hand-off is then masked everywhere in it, so a key detected in a tool result is also caught where the
+    model repeats it bare in prose. Never mutates the caller's objects: unchanged values come back as-is,
+    changed containers as shallow copies. One value in → one value out; several → a tuple.
+    """
+    learned: set = set()
+
+    def walk(value: Any, fix) -> Any:
+        if isinstance(value, str):
+            return value if not value or value.startswith("data:") else fix(value)
+        if isinstance(value, dict):
+            out = {k: walk(v, fix) for k, v in value.items()}
+            return value if all(out[k] is value[k] for k in value) else out
+        if isinstance(value, (list, tuple)):
+            items = [walk(v, fix) for v in value]
+            if all(new is old for new, old in zip(items, value)):
+                return value
+            return tuple(items) if isinstance(value, tuple) else items
+        return value
+
+    def scrub(text: str) -> str:
+        out = _scrub(text)
+        if out != text:
+            learned.update(set(_TOKEN_RE.findall(text)) - set(_TOKEN_RE.findall(out)))
+        return out
+
+    scrubbed = [walk(v, scrub) for v in values]
+    if learned:
+        pattern = re.compile("|".join(re.escape(t) for t in sorted(learned, key=len, reverse=True)))
+        scrubbed = [walk(v, lambda t: pattern.sub("[redacted]", t) if pattern.search(t) else t) for v in scrubbed]
+    return scrubbed[0] if len(scrubbed) == 1 else tuple(scrubbed)
+
+
+def _redact_messages_for_egress(messages: Optional[List[Any]]) -> Optional[List[Any]]:
+    return None if messages is None else list(_redact_for_provider(messages))
 
 
 class StreamingContextScrubber:
@@ -538,7 +593,9 @@ class MemoryManager:
         ``turn_handles`` is what on_turn_start() returned for THIS turn: a provider that handed
         back a handle gets that same object as ``turn_handle``; every other provider is called
         exactly as before."""
-        clean_query = self._strip_skill_scaffolding(query)
+        # Scrub, then strip: the order on_turn_start() gives a handle provider, which serves its search
+        # only when both texts are equal. The scrub covers the whole text, so the other order can differ.
+        clean_query = self._strip_skill_scaffolding(_redact_for_provider(query))
         if not clean_query:
             return ""
         handles = turn_handles or {}
@@ -624,6 +681,7 @@ class MemoryManager:
         clean_query = self._strip_skill_scaffolding(query) if providers else None
         if not clean_query:
             return
+        clean_query = _redact_for_provider(clean_query)
         self._submit_background(lambda: self._each_provider(
             "queue_prefetch failed (non-fatal)", lambda p: p.queue_prefetch(clean_query, session_id=session_id),
             providers=providers,
@@ -645,12 +703,18 @@ class MemoryManager:
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
         ``turn_author`` and ``turn_user_at`` (when this turn's user message arrived) reach only providers whose
         ``sync_turn`` accepts them.
+
+        Everything forwarded is provider egress: turn strings AND the ``messages`` transcript slice
+        (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
+        verbatim in a provider's store (#115104).
         """
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content:
             return
-        optional_kwargs = {"messages": messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
+        clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
+            clean_user_content, assistant_content, messages)
+        optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: Dict[str, Any] = {"session_id": session_id}
@@ -780,6 +844,7 @@ class MemoryManager:
         provider = self._tool_to_provider.get(tool_name)
         if provider is None:
             return tool_error(f"No memory provider handles tool '{tool_name}'")
+        args = _redact_for_provider(args)
         from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
         # t_0171c33b: card numbers in a memory tool call (a saved fact, a search) are masked before any provider.
         # Only free text (a value with whitespace) is masked: a one-token value is a selector (a URI, an id) that
@@ -810,6 +875,7 @@ class MemoryManager:
         returned a non-None handle AND whose prefetch() takes ``turn_handle``; the caller keeps
         this dict for the turn and passes it to prefetch_all(turn_handles=...)."""
         handles: Dict[Any, Any] = {}
+        message = _redact_for_provider(message)
 
         def _tick(p: MemoryProvider) -> None:
             # A provider written before the author kwargs declares (turn_number, message) only; it still gets its tick.
@@ -825,6 +891,7 @@ class MemoryManager:
         return handles
 
     def on_session_end(self, messages: List[Dict[str, Any]]) -> None:
+        messages = _redact_messages_for_egress(messages or [])
         self._each_provider("on_session_end failed", lambda p: p.on_session_end(messages), level=logging.WARNING,
                             exc_info=True)
 
@@ -899,6 +966,7 @@ class MemoryManager:
         """
         parts = []
         checkpoint_succeeded = False
+        messages, evidence_messages = _redact_for_provider(messages or [], evidence_messages)
         for provider in self._providers:
             version = self._checkpoint_api_version(provider)
             if version is None:
@@ -937,6 +1005,7 @@ class MemoryManager:
     def on_memory_write(self, action: str, target: str, content: str,
                         metadata: Optional[Dict[str, Any]] = None) -> None:
         """Notify external providers when the built-in memory tool writes (skips builtin, the source)."""
+        content, metadata = _redact_for_provider(content, dict(metadata or {}))
 
         def _notify(provider: MemoryProvider) -> None:
             mode = self._provider_memory_write_metadata_mode(provider)
@@ -1004,6 +1073,7 @@ class MemoryManager:
                 logger.debug("notify_memory_tool_write failed for op %s: %s", action, e)
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
+        task, result = _redact_for_provider(task, result)
         self._each_provider(
             "on_delegation failed",
             lambda p: p.on_delegation(task, result, child_session_id=child_session_id, **kwargs),

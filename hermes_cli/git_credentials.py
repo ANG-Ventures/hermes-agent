@@ -63,6 +63,9 @@ def _gh_cli_token() -> Optional[str]:
     gh = shutil.which("gh")
     if not gh:
         return None
+    from hermes_cli.copilot_auth import gh_is_shim_fronted
+    if gh_is_shim_fronted(gh):  # fork: the fleet's gh-shim refuses `gh auth token`
+        return None
     try:
         env = noninteractive_git_env()
         env["GH_PROMPT_DISABLED"] = "1"

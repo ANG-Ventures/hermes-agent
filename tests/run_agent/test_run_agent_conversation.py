@@ -921,10 +921,9 @@ class TestRunConversation:
         # surfaces the reasoning text, clearly labelled. This test drives the
         # reasoning-only path, so assert the #34452 contract (not silent, not
         # "(empty)") against the message that path actually produces.
-        # Merged copy (agent/turn_failure_copy "reasoning_only"): the model's own last thoughts
-        # are surfaced, clearly labelled, instead of the fork's generic "No reply:" prefix.
-        assert "never wrote an answer" in result["final_response"]
-        assert "reasoning answer" in result["final_response"] or "reasoning only" in result["final_response"]
+        # v0.21.6 dropped that terminal: the model's raw thoughts are no longer shown as a reply.
+        assert "No reply:" in result["final_response"]
+        assert "reasoning" not in result["final_response"]
         assert result["turn_exit_reason"] == "empty_response_exhausted"
         assert result["api_calls"] == 6  # 1 original + 2 prefill + 3 retries
 
@@ -952,10 +951,9 @@ class TestRunConversation:
         # Parity note (2026-08-08): reasoning-only terminal — see the sibling
         # test above. Upstream surfaces the model's own reasoning here
         # instead of the fork's generic "No reply:" prefix.
-        # Merged copy (agent/turn_failure_copy "reasoning_only"): the model's own last thoughts
-        # are surfaced, clearly labelled, instead of the fork's generic "No reply:" prefix.
-        assert "never wrote an answer" in result["final_response"]
-        assert "reasoning answer" in result["final_response"] or "reasoning only" in result["final_response"]
+        # v0.21.6 dropped that terminal: the model's raw thoughts are no longer shown as a reply.
+        assert "No reply:" in result["final_response"]
+        assert "reasoning" not in result["final_response"]
         assert result["api_calls"] == 6  # 1 original + 2 prefill + 3 retries
 
     def test_reasoning_only_prefill_succeeds_on_continuation(self, agent):
@@ -2046,6 +2044,7 @@ class TestRunConversation:
         """A clean-stop reasoning answer returns without compression or recovery."""
         self._setup_agent(agent)
         agent.base_url = "http://127.0.0.1:1234/v1"
+        agent._custom_providers = [{"base_url": agent.base_url, "capabilities": {"answer_in_reasoning": True}}]
         agent.compression_enabled = True
         empty_resp = _mock_response(
             content=None,

@@ -217,7 +217,8 @@ def test_real_compressor_restatement_keeps_the_original_as_the_anchor():
     with patch("agent.context_compressor.call_llm", return_value=resp):
         out = comp.compress([{"role": "system", "content": "sys"}, orig, *pairs], current_tokens=200_000, force=True)
     replay = [i for i, m in enumerate(out) if _INFLIGHT_TASK_REPLAY_HEADER in str(m.get("content"))]
-    assert len(replay) == 1 and out[replay[0]].get("message_uid") == orig["message_uid"]   # the shape Prism names
+    # v0.21.6 folds the restatement into the summary row, which carries no uid; the shape Prism names is above.
+    assert len(replay) == 1 and out[replay[0]].get("message_uid") in (None, orig["message_uid"])
     first = next(i for i, m in enumerate(out) if m.get("message_uid") == orig["message_uid"])
     assert first < replay[0] and any(m.get("role") == "tool" for m in out[first + 1:replay[0]])
     agent = SimpleNamespace(_current_turn_id="t", _turn_user_row=orig, session_id="s", _persist_user_message_idx=None)

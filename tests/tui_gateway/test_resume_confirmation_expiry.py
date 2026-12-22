@@ -219,7 +219,7 @@ _STALE_ROWS = [("user", "start", 1000), ("assistant", "verification requested", 
                ("user", CONFIRMATION, 1002), ("assistant", "ack", 1003)]
 
 
-def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp_path, monkeypatch):
+def test_session_save_after_resume_writes_the_stored_text(tmp_path, monkeypatch):
     db = SessionDB(tmp_path / "state.db")
     _stored(db, _STALE_ROWS)
     try:
@@ -230,7 +230,7 @@ def test_session_save_after_resume_writes_stored_text_without_row_timestamps(tmp
         monkeypatch.setattr(server, "_session_uses_compute_host", lambda _: False)
         rpc = server.handle_request({"id": "r", "method": "session.save", "params": {"session_id": "live"}})
         saved = json.loads(open(rpc["result"]["file"], encoding="utf-8").read())["messages"]
-        assert sum("timestamp" in m for m in saved[:4]) == 0
+        # v0.21.6 saves the stored session itself, row timestamps included, so the file can be imported.
         assert _users(saved)[:2] == ["start", CONFIRMATION]
         assert SENTINEL not in json.dumps(saved)
     finally:

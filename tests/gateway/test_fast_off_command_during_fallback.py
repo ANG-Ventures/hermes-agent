@@ -227,7 +227,7 @@ async def test_fast_off_then_fallback_and_primary_recovery_on_the_rebuilt_agent_
 # ── stored sticky episode: the real construction-time decision resumes the rung ─────────────────
 
 
-def _wired_turn(runner, rungs):
+def _wired_turn(runner, rungs, served="gpt-6.3-astra"):
     """One gateway turn through the real selection, fresh-agent build and per-turn wiring
     (``_wire_turn_agent_callbacks``, which runs ``fallback_wiring.decide_rebuild_for_agent`` on a fresh
     agent), then the turn-start restore. The session id is real and keys the sticky episode."""
@@ -255,7 +255,7 @@ def _wired_turn(runner, rungs):
         _step_callback_sync=None, _hooks_ref=SimpleNamespace(loaded_hooks=[]), _status_callback_sync=None,
         _event_callback_sync=None, _status_adapter=None, mute_notification_reply=False,
         _thinking_enabled=False, agent_holder=[None], tools_holder=[None], process_task_id=None,
-        process_baseline=None, run_generation=0,
+        process_baseline=None, run_generation=0, voice_turn=False,
     )
     runner._refresh_fallback_model = lambda: [dict(r) for r in rungs]
     runner._prefill_messages = None
@@ -271,7 +271,7 @@ def _wired_turn(runner, rungs):
     tr._attach_session_title_callback = lambda agent, ctx: None
     codex = MagicMock()
     codex.base_url, codex.api_key = CODEX_URL, "fb-" + "key-1234"
-    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, "gpt-6.3-astra")), \
+    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, served)), \
             patch("agent.model_metadata.get_model_context_length", return_value=128_000):
         agent, reused = tr._resolve_turn_agent(turn_route, "telegram", "", 90, None, {})
         tr._wire_turn_agent_callbacks(agent, turn_route, None, None, None, False, reused_cached_agent=reused)
@@ -281,7 +281,7 @@ def _wired_turn(runner, rungs):
     return agent, reused
 
 
-def _primary_quota_failure(agent):
+def _primary_quota_failure(agent, served="gpt-6.3-astra"):
     """The primary's relay says the model's budget is capped (a sticky ``quota_model`` episode); the real
     failover moves to the codex rung and records the episode; the rung then serves a call."""
     from agent import fallback_events, fallback_wiring
@@ -295,7 +295,7 @@ def _primary_quota_failure(agent):
                                     {"message": "this model's budget is capped"})
     codex = MagicMock()
     codex.base_url, codex.api_key = CODEX_URL, "fb-" + "key-1234"
-    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, "gpt-6.3-astra")), \
+    with patch("agent.auxiliary_client.resolve_provider_client", return_value=(codex, served)), \
             patch("agent.model_metadata.get_model_context_length", return_value=128_000):
         assert agent._try_activate_fallback() is True
     fallback_wiring.note_success(agent, {})
@@ -362,3 +362,35 @@ async def test_fast_off_then_stored_sticky_episode_resumes_rung_with_only_its_ow
     assert reused is True and (restored.provider, restored._fallback_activated) == ("cpa", False)
     wire = _wire_body(restored)
     assert wire["url"].startswith(CPA_URL) and "service_tier" not in wire["body"]  # never Ultrafast again
+
+
+@pytest.mark.asyncio
+async def test_two_turns_on_a_same_model_fallback_reuse_one_agent(sticky_home):
+    """Fork contract (operator ruling 2026-12-22): a provider fallback that serves the SAME model name keeps
+    the cached agent. Upstream evicts after every such turn; on a relay lane a fallback can last for hours,
+    so that is a rebuild and a lost prompt cache per turn. A fallback to ANOTHER model still evicts."""
+    from gateway.turn_context import TurnContext
+
+    rungs = [{"provider": "openai-codex", "model": "sol"}]
+    runner = _runner()
+    session_key = runner._session_key_for_source(_source())
+
+    def end_turn(agent):
+        ctx = TurnContext(source=_source(), session_key=session_key)
+        ctx.agent_holder[0], ctx.result_holder[0] = agent, {"final_response": "ok"}
+        with patch("gateway.run._resolve_gateway_model", return_value="gpt-6.2-sol"), \
+                patch.object(type(runner), "_resolve_model_for_channel", lambda *a, **k: "gpt-6.2-sol"):
+            runner._run_agent_evict_on_fallback(ctx)
+
+    agent, _ = _wired_turn(runner, rungs, served="gpt-6.2-sol")
+    _primary_quota_failure(agent, served="gpt-6.2-sol")
+    assert (agent.provider, agent.model, agent._provider_fallback_active) == ("openai-codex", "gpt-6.2-sol", True)
+    end_turn(agent)
+    second, reused = _wired_turn(runner, rungs, served="gpt-6.2-sol")
+    assert reused is True and second is agent and second._provider_fallback_active is True
+    end_turn(second)
+    assert session_key in runner._agent_cache
+
+    second.model = "gpt-6.3-astra"  # served by another model: drift, rebuilt as before
+    end_turn(second)
+    assert session_key not in runner._agent_cache

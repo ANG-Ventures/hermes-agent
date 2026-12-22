@@ -2541,6 +2541,7 @@ def test_dispatch_board_cache_eviction_preserves_pr_query_cycle(
 
     monkeypatch.setattr(kb, "_query_github_pr_state", state)
     board = "active-under-cache-pressure"
+    kb.create_board(board)
     with kb.connect(board=board) as conn:
         task_ids = []
         for number in range(1, 7):
@@ -2574,6 +2575,7 @@ def test_remove_board_deletes_spilled_pr_query_state(
 ):
     monkeypatch.setattr(kb, "_query_github_pr_state", lambda repo, number: "OPEN")
     board = "retired-after-cache-spill"
+    kb.create_board(board)
     with kb.connect(board=board) as conn:
         task_id = kb.create_task(conn, title="task", assignee="alice")
         kb.add_comment(

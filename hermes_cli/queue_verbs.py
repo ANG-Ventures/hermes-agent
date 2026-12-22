@@ -42,6 +42,15 @@ class QueueOp:
         return self.kind != "add"
 
 
+def _queue_index(token: str) -> Optional[int]:
+    """The 1-based index, or None for a token that only looks like one (``②``, ``²``, past int()'s digit
+    limit): the handler then prints its usage line. A ValueError would escape the slash handler."""
+    try:
+        return int(token)
+    except ValueError:
+        return None
+
+
 def parse_queue_payload(payload: str) -> QueueOp:
     """Classify the text after ``/queue``. Empty payload lists; ``add X`` forces a prompt.
 
@@ -71,7 +80,9 @@ def parse_queue_payload(payload: str) -> QueueOp:
     first = rest.split(None, 1)[0] if rest else ""
     if not first.isdigit():
         return QueueOp("add", text=payload)
-    index = int(first)
+    index = _queue_index(first)
+    if index is None:
+        return QueueOp(kind, text=rest)
     bits = rest.split()
     if kind == "edit":
         bits = rest.split(None, 1)
@@ -79,7 +90,7 @@ def parse_queue_payload(payload: str) -> QueueOp:
         return QueueOp("edit", index=index, text=new_text.strip())  # empty text -> handler renders usage_edit
     if kind == "move":
         if len(bits) == 2 and bits[1].isdigit():
-            return QueueOp("move", index=index, to=int(bits[1]), text=rest)
+            return QueueOp("move", index=index, to=_queue_index(bits[1]), text=rest)
         if len(bits) == 1:
             return QueueOp("move", index=index, to=None, text=rest)  # handler renders usage_move
         return QueueOp("add", text=payload)  # `move 1 2 now`: not the verb's shape -> a prompt

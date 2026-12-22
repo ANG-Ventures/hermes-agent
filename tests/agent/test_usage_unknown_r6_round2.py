@@ -208,6 +208,7 @@ class _FinalizerAgent:
         self._fallback_activated = False
         self._primary_runtime = None
         self.last_served_model = None
+        self._voice_route_state = None  # read as data too: a truthy lambda reads as a live voice route
 
     def _handle_max_iterations(self, *_a):
         raise AssertionError("not expected")

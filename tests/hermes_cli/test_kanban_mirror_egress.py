@@ -104,6 +104,7 @@ class _Ctx:
         self.kb, self.caplog, self.monkeypatch = kb, caplog, monkeypatch
         self.canaries = _canaries()
         self.planted = " ".join(self.canaries.values())
+        kb.create_board(BOARD)  # connect() no longer creates a named board (v0.21.6)
         self.conn = kbc.connect(board=BOARD)
         self.other_conn = kbc.connect(board="default")
         self.statements: list[str] = []

@@ -156,6 +156,9 @@ jobs:
       - name: nix flake check
         # --print-build-logs: a check that fails then prints the assertion
         # that failed, and not only the derivation that failed to build.
+        # A path: flake has no git metadata, so the release source names its
+        # commit with ?rev=: without it self.rev is null, the install stamp
+        # carries no commit, and the packaged CLI reports "unknown".
         #
         # One retry, only for a FETCH failure (t_d43e73aa). 2026-09-30 01:00Z
         # main went red at 7c57ca748 because cache.nixos.org answered a resumed
@@ -167,11 +170,11 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/nix-flake-check.log"
-          nix flake check "${{ inputs.release == true && format('path:{0}/release-source', runner.temp) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
+          nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, github.sha) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
           if grep -Eq "unable to download '[^']+': (HTTP error [0-9]+|Timeout was reached|Couldn't resolve host|Failure when receiving data)|substituter '[^']+' is disabled|is required, but there is no substituter that can build it" "$log"; then
             echo "::warning::nix flake check hit a transient fetch failure; retrying once"
             sleep 30
-            nix flake check "${{ inputs.release == true && format('path:{0}/release-source', runner.temp) || '.' }}" --print-build-logs
+            nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, github.sha) || '.' }}" --print-build-logs
           else
             exit 1
           fi
@@ -181,13 +184,16 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          package="$(nix build "path:$RUNNER_TEMP/release-source#hermes-agent" --no-link --print-out-paths)"
+          source="path:$RUNNER_TEMP/release-source?rev=$GITHUB_SHA"
+          package="$(nix build "$source#default" --no-link --print-out-paths)"
           actual="$("$package/bin/hermes" --version)"
           ACTUAL_VERSION="$actual" python3 - <<'PY'
           import os
 
           expected = os.environ["RELEASE_VERSION"]
-          actual = os.environ["ACTUAL_VERSION"].split()[-1].removeprefix("v")
+          # Line one is "Hermes Agent v<version> (...)"; later lines (Python, OpenAI SDK) carry other versions.
+          first = os.environ["ACTUAL_VERSION"].splitlines()[0].split()
+          actual = first[2].removeprefix("v") if first[:2] == ["Hermes", "Agent"] and len(first) > 2 else ""
           if actual != expected:
               raise SystemExit(f"Nix package version mismatch: expected {expected}, got {actual}")
           PY

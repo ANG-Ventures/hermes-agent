@@ -17,7 +17,6 @@ gateway/platforms/_shared.py::yaml_env_setter.set_env::set name  # (a): platform
 
 # (b) not child-visible start-path writes
 gateway/run.py::_ensure_windows_gateway_venv_imports::set 'VIRTUAL_ENV'  # (b): win32 only (the runner is macOS-only, spec §2); VIRTUAL_ENV is also scrubbed from children
-gateway/run.py::_ensure_windows_gateway_venv_imports::set 'PYTHONPATH'  # (b): win32 only (the runner is macOS-only, spec §2)
 gateway/run.py::main::setdefault 'AI_AGENT'  # (b): popped from every cron script child env (cron/scheduler_script.py, t_7fee0f83)
 gateway/run.py::main::setdefault 'HERMES_AGENT'  # (b): popped from every cron script child env (cron/scheduler_script.py, t_7fee0f83)
 gateway/session_context.py::set_current_session_id::set 'HERMES_SESSION_ID'  # (b): guarded by _HERMES_GATEWAY != 1, so never written in a gateway; per-turn, not start-path

@@ -233,7 +233,7 @@ def _rollback(snapshots, results, create_targets=None):
     return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
 
 
-_ADVISORY_KEYS = ("lint_warnings", "lint_hint", "org_sharing")
+_ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
 def _skill_manage_batch(operations, default_name: str = None, task_id: str = None,

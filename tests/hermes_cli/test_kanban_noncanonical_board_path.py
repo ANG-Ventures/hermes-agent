@@ -40,6 +40,7 @@ def test_canonical_paths_still_open(home):
     with kb.connect_closing() as conn:  # default board -> <root>/kanban.db
         conn.execute("SELECT count(*) FROM tasks").fetchone()
     assert (home / "kanban.db").is_file()
+    kb.create_board("alpha")
     with kb.connect_closing(board="alpha") as conn:
         conn.execute("SELECT count(*) FROM tasks").fetchone()
     assert (home / "kanban" / "boards" / "alpha" / "kanban.db").is_file()
@@ -129,6 +130,7 @@ def test_symlinked_structural_ancestor_resolved_target_refused(home, tmp_path_fa
 def test_symlinked_kanban_dir_named_boards_still_open(home, tmp_path_factory):
     real = tmp_path_factory.mktemp("task-data")
     (home / "kanban").symlink_to(real, target_is_directory=True)
+    kb.create_board("alpha")
     with kb.connect_closing(board="alpha") as conn:
         conn.execute("SELECT count(*) FROM tasks").fetchone()
     assert (real / "boards" / "alpha" / "kanban.db").is_file()

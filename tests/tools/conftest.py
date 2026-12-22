@@ -42,6 +42,7 @@ _EXIT_GRACE_S = 5.0
 # daemon reparented to pid 1 is; the tag re-read right before the signal is the ownership proof instead.
 _REAL_KILL = __import__("os").kill
 import psutil as _psutil  # bound now: tests stub sys.modules["psutil"] with fakes, and the check must not see them
+_PSUTIL_PROCESS = _psutil.Process  # process_iter() reads it from the module, where a test may have faked it
 
 
 @contextlib.contextmanager
@@ -53,7 +54,8 @@ def _real_psutil():
     stubbed = sys.modules.get("psutil")
     sys.modules["psutil"] = _psutil
     try:
-        yield _psutil
+        with patch.object(_psutil, "Process", _PSUTIL_PROCESS):
+            yield _psutil
     finally:
         if stubbed is not None:
             sys.modules["psutil"] = stubbed

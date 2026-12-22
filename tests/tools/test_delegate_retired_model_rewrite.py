@@ -136,7 +136,7 @@ def test_spawn_dispatches_the_chain_end_and_manifest_records_both_ids(home, tmp_
     assert (seen["model"], seen["provider"], seen["_model_requested"]) == ("gpt-6.2-sol", "openai-codex", "gpt-5.6-sol")
     assert out["model_rewritten"].startswith("model rewritten: gpt-5.6-sol -> gpt-6.2-sol")
     # The manifest the impl writes from those kwargs carries both ids; a detached re-write keeps the requested one.
-    monkeypatch.setattr(dll, "live_transcript_root", lambda: tmp_path / "live")
+    monkeypatch.setattr(dll, "live_transcript_root", lambda home=None: tmp_path / "live")
     deleg_id, _w, _p = dll.create_live_transcripts([{"goal": "g"}], model=seen["model"], provider=seen["provider"],
                                                    model_requested=seen["_model_requested"])
     manifest_path = tmp_path / "live" / deleg_id / "manifest.json"

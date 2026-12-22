@@ -39,7 +39,8 @@
       "gateway/kanban_wake_defer.py",
       "gateway/run_notifications.py",
       "gateway/run_startup.py",
-      "locales/*.yaml"
+      "locales/*.yaml",
+      "gateway/run_plugin_injection.py"
     ],
     "why": "2026-11-08: 38 /goal idle check-ins rendered '🔔 wake · internal · t_c676b4f3' because wake_progress_header (fork PR #2127) guessed the label from a leading [tag] and took the FIRST t_xxxxxxxx in the body; the goal text named a card and Ace read it as a kanban wake (Ace 17:53/18:05 PT, discord 1569168012643410073 / 1569170967492562995). Every producer now stamps MessageEvent.wake_kind / deliver_wake(wake_kind=) and puts wake_sub / wake_name / card_id in metadata; run_turn spreads wake_display_metadata(event) into persist_user_display_metadata, which the header reads. The text tag survives only as a WARNING-logged legacy fallback. Upstream has the header's ancestor but none of the kinds: resolving response_filters.py, run_goals.py or run_turn.py toward upstream drops the label silently, and an upstream wake producer added by a parity merge renders unlabeled. Card t_17ba87a6.",
     "lifecycle": "fork-permanent",
@@ -723,10 +724,13 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/slash_commands.py",
-      "gateway/slash_commands_*.py"
+      "gateway/slash_commands_*.py",
+      "agent/agent_init_fallback.py",
+      "agent/route_binding.py"
     ],
     "why": "The September 2026 visibility audit found the re-init recovery helper orphaned from TurnRunner, and overlapping upstream/fork recovery notices emitting twice. The 503 no-eligible-sub x3 then 429 fallback branch itself already announced; do not replace the common emitter with per-error-branch notices. Manual switches must use their current command source, not the cached agent's previous-turn callback, and show the actual pre-switch route. Upstream has a buffered fallback notice and a single generic recovery notice; port the richer transition contract, not deletion of upstream's only notice.",
     "lifecycle": "upstream-intended",
@@ -750,9 +754,12 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "gateway/run.py",
       "gateway/run_*.py",
-      "gateway/session_state.py"
+      "gateway/session_state.py",
+      "agent/agent_init_fallback.py",
+      "agent/route_binding.py"
     ],
     "why": "Effort is part of the visible (provider, model, effort) identity, not merely a decorative rider. Equal provider/model must not suppress a changed effort; fallback and restore show both sides. Persist actual served effort for rebuilds, retain legacy rows without inventing unknown history, announce cached-agent config changes, and avoid replaying an already-delivered /reasoning announcement on re-init. Tests drive real fallback/restore and TurnRunner, not just an isolated formatter.",
     "lifecycle": "upstream-intended",
@@ -769,6 +776,7 @@
     "paths": [
       "agent/error_classifier.py",
       "agent/agent_runtime_helpers.py",
+      "agent/agent_runtime_helpers_*.py",
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/conversation_loop.py",
@@ -1865,6 +1873,7 @@
       "agent/chat_completion_helpers.py",
       "agent/chat_completion_helpers_*.py",
       "agent/agent_init.py",
+      "agent/agent_init_*.py",
       "hermes_cli/config_defaults.py"
     ],
     "why": "Diverges upstream d99e2a29d6 (_canonicalize_tool_call_arguments, sort_keys=True). The claude-apx seat proxy splices the generated tool_use bytes back only on the instance holding the record, so a sorted caller sent different bytes from each instance of one seat and split the prompt cache (t_0299a988: 92.8% of replaced blocks differ by key order only; t_bcf59edc: 126 of 725 calls read under 20% after a door switch). The stored arguments are provider bytes on every path and json.loads keeps their order, so the unsorted form is still a pure function of the stored string. On a parity merge keep the sort_keys parameter, the keep-order memo key, both call sites and the switch read beside prompt_caching.cache_ttl in agent_init (merged config, so the managed overlay and env values count) (t_3b409d8a).",
@@ -1898,5 +1907,22 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_gateway_boot_preload.py (RED-proven t_a9b48c67: the call deleted from start_gateway, 4 of 7 red; the call moved below MCP discovery, 2 of 7 red)"
+  },
+  {
+    "feature": "tui_gateway/server.py overrides of split-sibling helpers are re-read when upstream changes the sibling body",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_tui_server_overrides.py"
+    ],
+    "paths": [
+      "tui_gateway/server.py",
+      "tui_gateway/*.py"
+    ],
+    "why": "server.py redefines helpers that upstream moved into split siblings (compress, busy submit, inflight failure, compute-host submit). The redefinition always wins, so an upstream fix to the sibling merges without a conflict and never runs. Found in parity slice 1 (2026-12-22, lane 03).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tui"
+    ]
   }
 ]

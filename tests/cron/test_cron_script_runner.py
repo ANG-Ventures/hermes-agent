@@ -366,7 +366,8 @@ def test_b_last_ok_at_only_on_admitted_tick(root):
     assert first["pid"] == os.getpid() and first["pid_start"] is not None
     assert first["last_outcome"] == "ADMITTED"
     time.sleep(0.01)
-    for outcome in (TickOutcome.REFUSED_RETIREMENT, TickOutcome.LOCK_BUSY, TickOutcome.ESTOP,
+    for outcome in (TickOutcome.REFUSED_RETIREMENT, TickOutcome.LOCK_BUSY,
+                    TickOutcome.STORE_UNWRITABLE, TickOutcome.ESTOP,
                     TickOutcome.DISPATCH_PAUSED, TickOutcome.SHUTTING_DOWN,
                     TickOutcome.ADMISSION_HOLD, OSError(errno.EMFILE, "Too many open files"),
                     None):

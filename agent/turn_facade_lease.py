@@ -15,6 +15,8 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from hermes_state_pidns import holder_namespace_token
+
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
 
@@ -23,9 +25,13 @@ _REASON_LEASE_LOST = "session turn lease lost"
 
 LEASE_TTL_SECONDS = 300.0
 LEASE_WAIT_SECONDS = 1800.0
-# A refresh that RAISES is retried. Lock contention (state.db "database is locked") is retried past
-# expiry while a lock-free read shows the row is still ours; anything else interrupts the turn only
-# this close to the lease's expiry.
+# SessionDB's default write patience: a renewal waits this long for the write lock, never past the authority.
+_REFRESH_WRITE_PATIENCE_S = 20.0
+# Headroom before expiry for one BEGIN IMMEDIATE blocked in the writer's 1s busy handler, plus jitter.
+_REFRESH_EXPIRY_MARGIN_S = 2.0
+# Fork: a refresh that RAISES is retried inside the tick. Lock contention (state.db "database is locked")
+# is retried past expiry while a lock-free read shows the row is still ours; anything else interrupts the
+# turn only this close to the lease's expiry.
 LEASE_REFRESH_SAFETY_MARGIN_SECONDS = 30.0
 _REFRESH_RETRY_BACKOFF_SECONDS = (5.0, 10.0, 20.0, 30.0)
 
@@ -39,9 +45,9 @@ def _is_lock_contention(exc: BaseException) -> bool:
     about who owns the row: an expired row stays this holder's until a successor claims it, and
     the holder-qualified UPDATE answers that once the lock clears. Interrupting on it killed nine
     kanban workers in two bursts on 2026-11-10 (t_61a89317) while sibling workers held the writer."""
-    from hermes_state import classify_persistence_error
+    from hermes_state_errors import is_sqlite_lock_error
 
-    return classify_persistence_error(exc) == "locked"
+    return is_sqlite_lock_error(exc)
 
 
 class DurableTurnLease:
@@ -52,11 +58,15 @@ class DurableTurnLease:
     written only under ``_lock``.
     """
 
-    def __init__(self, agent, db, session_id: str, holder: str) -> None:
+    def __init__(self, agent, db, session_id: str, holder: str, *, expires_at: Optional[float] = None) -> None:
         self.agent = agent
         self.db = db
         self.session_id = session_id  # id at admission; release always targets this row
         self.holder = holder
+        # Wall clock, same as the row's expires_at, never later than it: the row's committed expiry at
+        # admission, then a timestamp taken BEFORE each successful renewal (the store stamps expiry
+        # before its lock wait). Only a successful renewal moves it.
+        self._authority_deadline = time.time() + LEASE_TTL_SECONDS if expires_at is None else expires_at
         self.stop = threading.Event()
         self.refresh_interval = float(getattr(agent, "_session_turn_lease_refresh_interval", 60.0))
         self._lock = threading.Lock()
@@ -221,34 +231,58 @@ class DurableTurnLease:
             logger.debug("Session turn lease owner read failed while state.db was locked", exc_info=True)
             return None
 
+    def _validity_left(self) -> float:
+        """Seconds the row is still certainly ours: the earlier of the committed expiry
+        (``_authority_deadline``, wall clock) and TTL since the last good refresh (monotonic, so a
+        wall-clock step back cannot stretch it)."""
+        return min(
+            self._authority_deadline - time.time(), LEASE_TTL_SECONDS - (_now() - self.last_refresh_ok)
+        )
+
+    def _stop_on_exhausted_authority(self, validity_left: float) -> bool:
+        """No renewal landed before the row could expire and ownership is not confirmed: stop now."""
+        logger.error(
+            "Failed to refresh session turn lease %s through its lifetime (%.0fs of validity left); "
+            "interrupting the turn", self._current_session_id(), max(0.0, validity_left), exc_info=True,
+        )
+        self._interrupt_turn("Session turn lease could not be refreshed; stopping to protect the transcript.")
+        return False
+
     def refresh_tick(self):
         """One periodic renewal (every ``refresh_interval`` via the shared scheduler). Returning
         False stops the timer.
 
-        A refresh that returns False means the lease is gone: interrupt at once. A refresh that
-        RAISES proves nothing about ownership, so retry on a short backoff. Lock contention (another
-        writer held state.db past the busy timeout) is retried past the TTL only while a WAL read
-        of the row still names this holder: an expired row is reclaimable, not taken. Once the row
-        names a successor the turn stops at once, so two owners never overlap by more than one
-        re-check step (and transcript writes are fenced on the holder meanwhile). If that read
-        fails too, or the error is not lock contention, the turn is interrupted once the lease
-        could lapse (``LEASE_TTL_SECONDS - LEASE_REFRESH_SAFETY_MARGIN_SECONDS`` since the last
-        successful refresh).
+        A refresh that returns False (rowcount 0) means the lease is gone: interrupt at once. A
+        refresh that RAISES proves nothing about ownership, so retry on a short backoff; only a
+        successful renewal moves ``_authority_deadline``. While the row is unexpired each attempt's
+        write patience is capped so it cannot still be waiting when the row becomes reclaimable.
+
+        Acquisition reclaims a row once ``expires_at <= now``, even if the old process is alive, so
+        lock contention (another writer held state.db past the busy timeout) is retried past that
+        point only while a WAL read of the row still names this holder: an expired row is
+        reclaimable, not taken. Once the row names a successor the turn stops at once, so two owners
+        never overlap by more than one re-check step (and transcript writes are fenced on the holder
+        meanwhile). If that read fails too, or the error is not lock contention, the turn is
+        interrupted once ``LEASE_REFRESH_SAFETY_MARGIN_SECONDS`` or less of validity is left.
 
         The holder-qualified UPDATE fences a late refresher from a successor lease. The façade's
         finally sets ``stop`` before releasing, so a holder-fenced miss observed after stop is not
         a loss."""
-        give_up_after = LEASE_TTL_SECONDS - LEASE_REFRESH_SAFETY_MARGIN_SECONDS
         attempt = 0
         while True:
             if self.stop.is_set():
                 return False
-            started = _now()
+            started, started_wall = _now(), time.time()
+            # Before expiry: finish (one BEGIN IMMEDIATE in SQLite's busy handler included) before a
+            # successor could reclaim the row. Past it, ownership was confirmed by the re-check below.
+            patience = self._validity_left() - _REFRESH_EXPIRY_MARGIN_S
+            patience = min(_REFRESH_WRITE_PATIENCE_S, patience) if patience > 0 else _REFRESH_WRITE_PATIENCE_S
             try:
                 if self.db.refresh_session_turn_lease(
-                    self._current_session_id(), self.holder, ttl_seconds=LEASE_TTL_SECONDS
+                    self._current_session_id(), self.holder, ttl_seconds=LEASE_TTL_SECONDS, patience_s=patience,
                 ):
                     self.last_refresh_ok = started
+                    self._authority_deadline = started_wall + LEASE_TTL_SECONDS
                     return None
                 if self.stop.is_set():
                     return False
@@ -260,43 +294,29 @@ class DurableTurnLease:
             except Exception as exc:
                 if self.stop.is_set():
                     return False
-                elapsed = _now() - self.last_refresh_ok
-                past_ttl_margin = elapsed >= give_up_after
-                if past_ttl_margin and _is_lock_contention(exc):
-                    owner = self._row_owner_while_locked()
-                    if owner is False:
-                        logger.error(
-                            "Session turn lease %s was reclaimed by another holder while state.db "
-                            "was locked; interrupting the turn", self._current_session_id(),
-                        )
-                        self._interrupt_turn(
-                            "Session turn lease lost; stopping to protect the transcript."
-                        )
-                        return False
-                    if owner is True:
-                        past_ttl_margin = False
-                if past_ttl_margin:
+                validity_left = self._validity_left()
+                exhausted = validity_left <= LEASE_REFRESH_SAFETY_MARGIN_SECONDS
+                owner = self._row_owner_while_locked() if exhausted and _is_lock_contention(exc) else None
+                if owner is False:
                     logger.error(
-                        "Failed to refresh session turn lease %s for %.0fs (%.0fs of validity "
-                        "left); interrupting the turn", self._current_session_id(), elapsed,
-                        max(0.0, LEASE_TTL_SECONDS - elapsed), exc_info=True,
+                        "Session turn lease %s was reclaimed by another holder while state.db "
+                        "was locked; interrupting the turn", self._current_session_id(),
                     )
-                    self._interrupt_turn(
-                        "Session turn lease could not be refreshed; stopping to protect the transcript."
-                    )
+                    self._interrupt_turn("Session turn lease lost; stopping to protect the transcript.")
                     return False
-                if elapsed < give_up_after:
+                if exhausted and owner is None:
+                    return self._stop_on_exhausted_authority(validity_left)
+                if exhausted:
+                    # The row is (or is about to be) reclaimable: re-check ownership at the shortest step.
+                    delay = _REFRESH_RETRY_BACKOFF_SECONDS[0]
+                else:
                     delay = min(
                         _REFRESH_RETRY_BACKOFF_SECONDS[min(attempt, len(_REFRESH_RETRY_BACKOFF_SECONDS) - 1)],
-                        give_up_after - elapsed,
+                        validity_left - LEASE_REFRESH_SAFETY_MARGIN_SECONDS,
                     )
-                else:
-                    # Past the margin the row is reclaimable: re-check ownership at the shortest step.
-                    delay = _REFRESH_RETRY_BACKOFF_SECONDS[0]
                 logger.warning(
                     "Failed to refresh session turn lease %s (%.0fs of validity left); retrying "
-                    "in %.0fs", self._current_session_id(), LEASE_TTL_SECONDS - elapsed, delay,
-                    exc_info=True,
+                    "in %.0fs", self._current_session_id(), validity_left, delay, exc_info=True,
                 )
                 attempt += 1
                 if self._backoff_wait(delay):
@@ -310,6 +330,21 @@ class TurnLeaseAdmission:
     lease: Optional[DurableTurnLease] = None
     early_result: Optional[Dict[str, Any]] = None
     conversation_history: Optional[List[Dict[str, Any]]] = None
+
+
+def _committed_lease_expiry(db, session_id: str, holder: str, floor: float) -> float:
+    """The admitted row's committed ``expires_at``; when unreadable, ``floor + TTL`` (taken before
+    acquisition, so never later than the real expiry). Overstating it lets a successor reclaim the
+    row while this turn still believes it holds the lease."""
+    reader = getattr(db, "session_turn_lease_expires_at", None)
+    if callable(reader):
+        try:
+            committed = reader(session_id, holder)
+            if isinstance(committed, (int, float)):
+                return float(committed)
+        except Exception:
+            logger.debug("Could not read the admitted turn lease expiry; using the pre-acquire floor", exc_info=True)
+    return floor + LEASE_TTL_SECONDS
 
 
 def _durable_session_exists(db, session_id: str) -> Optional[bool]:
@@ -349,8 +384,10 @@ def admit_durable_turn_lease(
     # X-Hermes-Session-Id, /v1/runs session_id, fingerprint-derived chat ids) are not
     # process-unique, and the first turn creates the row mid-turn, so a second writer would
     # otherwise find the row, take an unheld lease and interleave its turn into this one.
+    # pidns stamp: see hermes_state_pidns.
     holder = (
-        f"pid={os.getpid()}:turn={relay_turn_id}:platform={task_context['platform'] or 'unknown'}"
+        f"pid={os.getpid()}{holder_namespace_token()}:turn={relay_turn_id}"
+        f":platform={task_context['platform'] or 'unknown'}"
     )
     reload_needed = announced = False
 
@@ -371,6 +408,7 @@ def admit_durable_turn_lease(
             f"⏳ Still waiting for the other Hermes process on this session ({int(elapsed)}s)..."
         )
 
+    authority_floor = time.time()  # every acquisition attempt stamps its expiry after this instant
     if not db.acquire_session_turn_lease(
         session_id, holder, ttl_seconds=LEASE_TTL_SECONDS, wait_seconds=LEASE_WAIT_SECONDS,
         on_wait=_on_wait, on_contended=_on_contended,
@@ -381,7 +419,9 @@ def admit_durable_turn_lease(
 
     # Assign only after admission so the finally cannot release a holder that never owned the
     # row; persist paths read the agent attr so a late flush is fenced in the same transaction.
-    lease = DurableTurnLease(agent, db, session_id, holder)
+    lease = DurableTurnLease(
+        agent, db, session_id, holder, expires_at=_committed_lease_expiry(db, session_id, holder, authority_floor),
+    )
     agent._active_session_turn_lease_holder = holder
     agent._active_session_turn_lease_ttl_seconds = LEASE_TTL_SECONDS
     try:

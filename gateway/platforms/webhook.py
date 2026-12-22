@@ -20,8 +20,10 @@ import os
 import re
 import subprocess
 import time
+import uuid
 from collections import deque
 from contextlib import nullcontext, suppress
+from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional
 
 try:
@@ -49,7 +51,7 @@ _UNPARSEABLE = object()
 
 _BUILTIN_DELIVER_PLATFORMS = {
     "telegram", "discord", "slack", "signal", "sms", "whatsapp", "matrix", "mattermost",
-    "homeassistant", "email", "dingtalk", "feishu", "wecom", "wecom_callback", "weixin",
+    "email", "dingtalk", "feishu", "wecom", "wecom_callback", "weixin",
     "bluebubbles", "qqbot", "yuanbao"}
 
 # ``None`` → aiohttp binds BOTH address families. "0.0.0.0" is IPv4-only (unreachable on IPv6-only
@@ -75,6 +77,29 @@ _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _GH_TOKEN_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
 
 
+@dataclass(frozen=True)
+class _WebhookDeliveryIdentity:
+    """Collision-free identity for one provider delivery on one routed webhook route."""
+
+    profile: str
+    route: str
+    delivery_id: str
+
+    @classmethod
+    def from_parts(cls, profile: Optional[str], route: str, delivery_id: str) -> "_WebhookDeliveryIdentity":
+        return cls(profile=profile or "default", route=route, delivery_id=delivery_id)
+
+    @property
+    def session_chat_id(self) -> str:
+        # A versioned canonical JSON tuple avoids delimiter ambiguity while keeping the chat id safe
+        # for session-key persistence even when provider-controlled fields contain ':' or '/'.
+        payload = json.dumps(
+            (self.profile, self.route, self.delivery_id), ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        token = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        return f"webhook:v2:{token}"
+
+
 def _is_loopback_host(host: Optional[str]) -> bool:
     """True when `host` binds only to the local machine (falsy → non-loopback: usually a public default bind)."""
     return bool(host) and host.strip().lower() in _LOOPBACK_HOSTS
@@ -88,6 +113,16 @@ def _hmac_str_equal(provided: str, expected: str) -> bool:
 
 def _hex_hmac(secret: str, data: bytes) -> str:
     return hmac.new(secret.encode(), data, hashlib.sha256).hexdigest()
+
+
+def _is_usable_secret(secret: object) -> bool:
+    """True when ``secret`` is a string with at least one non-space character.
+
+    A whitespace-only value is what an unset key looks like in config. It is
+    falsy to a person and truthy to ``if not secret``, so a bare falsy check
+    lets it through. Non-strings are rejected for the same reason.
+    """
+    return isinstance(secret, str) and bool(secret.strip())
 
 
 def _timestamp_fresh(raw: str, stale_msg: str, *args) -> bool:
@@ -145,6 +180,10 @@ def _validate_svix_signature(body: bytes, secret: str, msg_id: str, timestamp: s
         except (binascii.Error, ValueError):
             logger.debug("[webhook] Invalid whsec_ Svix signing secret")
             return False
+        # "whsec_" alone decodes to b"": a public HMAC key, same as a blank secret. HMAC zero-pads the
+        # key, so an all-NUL key signs exactly like b"" and is refused with it.
+        if not key.strip(b"\x00 \t\r\n\x0b\x0c"):
+            return False
     else:
         # Some providers document Svix-style headers but hand out raw shared secrets.
         logger.debug("[webhook] Validating Svix-style signature with raw secret")
@@ -178,7 +217,7 @@ class WebhookAdapter(BasePlatformAdapter):
         self._global_secret: str = extra.get("secret", "")
         self._static_routes: Dict[str, dict] = extra.get("routes", {})
         self._dynamic_routes: Dict[str, dict] = {}
-        self._dynamic_routes_mtime: float = 0.0
+        self._dynamic_routes_stat: Optional[tuple] = None
         self._routes: Dict[str, dict] = dict(self._static_routes)
         self._runner = None
         self._v1_signature_warned: set[str] = set()  # routes already warned about legacy V1 (once per route)
@@ -192,13 +231,14 @@ class WebhookAdapter(BasePlatformAdapter):
         self._delivery_info_created: Dict[str, float] = {}
         self._delivery_info_order: Deque[tuple[float, str]] = deque()
         self.gateway_runner = None  # set externally; needed for cross-platform delivery
-        # Idempotency: TTL cache of recently processed delivery IDs.
-        self._seen_deliveries: Dict[str, float] = {}
+        # Idempotency is scoped to the authenticated route and routed profile: provider delivery
+        # IDs are not globally unique across unrelated webhook endpoints.
+        self._seen_deliveries: Dict[_WebhookDeliveryIdentity, float] = {}
         self._idempotency_ttl: int = 3600  # 1 hour
         self._seen_deliveries_next_prune_at: float = 0.0
-        # deliver_only: delivery id -> its in-flight send. A same-id request waits on it; only a confirmed
+        # deliver_only: delivery identity -> its in-flight send. A same-id request waits on it; only a confirmed
         # send keeps the id in _seen_deliveries, so a failed one can be retried.
-        self._deliver_only_in_flight: Dict[str, asyncio.Task] = {}
+        self._deliver_only_in_flight: Dict[_WebhookDeliveryIdentity, asyncio.Task] = {}
         self._rate_counts: Dict[str, Deque[float]] = {}  # per-route hit timestamps in a fixed window
         self._rate_limit: int = int(extra.get("rate_limit", 30))  # per minute
         self._max_body_bytes: int = int(extra.get("max_body_bytes", 1_048_576))  # 1MB
@@ -212,8 +252,9 @@ class WebhookAdapter(BasePlatformAdapter):
     def _validate_route(self, name: str, route: dict) -> None:
         """Startup validation: secret required; INSECURE_NO_AUTH only on loopback (crash early on a public footgun)."""
         secret = route.get("secret", self._global_secret)
-        if not secret:
-            raise ValueError(f"[webhook] Route '{name}' has no HMAC secret. Set 'secret' on the route or globally. "
+        if not _is_usable_secret(secret):
+            raise ValueError(f"[webhook] Route '{name}' HMAC secret is missing, blank, or not a string. Set 'secret' "
+                             f"on the route or globally. "
                              f"For testing without auth, set secret to '{_INSECURE_NO_AUTH}'.")
         if secret == _INSECURE_NO_AUTH and not _is_loopback_host(self._host):
             raise ValueError(f"[webhook] Route '{name}' uses INSECURE_NO_AUTH secret but is bound to non-loopback "
@@ -271,8 +312,8 @@ class WebhookAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[Dict[str, Any]] = None) -> SendResult:
-        """Deliver the agent's response to the destination stored for ``chat_id``
-        (``webhook:{route}:{delivery_id}``) — read with ``.get()``, never popped."""
+        """Deliver the agent's response to the destination stored for its opaque ``chat_id`` —
+        read with ``.get()``, never popped."""
         # Autonomous lane (no human reader): the loose marker matcher shared with cron (marker on its own
         # first/last line), because models add a sentence explaining why they stayed quiet, which the
         # interactive exact-match rule would deliver.
@@ -326,13 +367,13 @@ class WebhookAdapter(BasePlatformAdapter):
         window.append(now)
         return True
 
-    def _record_delivery_id(self, delivery_id: str, now: float) -> bool:
-        """Return True when this delivery should be processed."""
-        if (seen_at := self._seen_deliveries.get(delivery_id)) is not None and now - seen_at < self._idempotency_ttl:
+    def _record_delivery_id(self, identity: _WebhookDeliveryIdentity, now: float) -> bool:
+        """Return True when this route/profile-qualified delivery should be processed."""
+        if (seen_at := self._seen_deliveries.get(identity)) is not None and now - seen_at < self._idempotency_ttl:
             return False
         if seen_at is not None:
-            self._seen_deliveries.pop(delivery_id, None)
-        self._seen_deliveries[delivery_id] = now
+            self._seen_deliveries.pop(identity, None)
+        self._seen_deliveries[identity] = now
         if len(self._seen_deliveries) > max(self._rate_limit * 2, 128):
             self._prune_seen_deliveries(now)
         return True
@@ -362,12 +403,13 @@ class WebhookAdapter(BasePlatformAdapter):
         return web.json_response({"status": "ok", "platform": "webhook"})
 
     def _dynamic_route_allowed(self, name: str, route: dict) -> bool:
-        """An empty effective secret would make _handle_webhook skip HMAC validation → reject such
-        dynamic routes; INSECURE_NO_AUTH is loopback-only."""
+        """Reject dynamic routes whose effective secret is missing, blank, or not a string
+        (_is_usable_secret); INSECURE_NO_AUTH is loopback-only."""
         effective_secret = route.get("secret", self._global_secret)
-        if not effective_secret:
-            logger.warning("[webhook] Dynamic route '%s' skipped: 'secret' is missing or empty. Set a valid HMAC "
-                           "secret, or use '%s' to explicitly disable auth (testing only).", name, _INSECURE_NO_AUTH)
+        if not _is_usable_secret(effective_secret):
+            logger.warning("[webhook] Dynamic route '%s' skipped: 'secret' is missing, blank, or not a string. "
+                           "Set a valid HMAC secret, or use '%s' to explicitly disable auth (testing only).",
+                           name, _INSECURE_NO_AUTH)
             return False
         if effective_secret == _INSECURE_NO_AUTH and not _is_loopback_host(self._host):
             logger.warning("[webhook] Dynamic route '%s' skipped: INSECURE_NO_AUTH is only allowed on loopback "
@@ -382,25 +424,44 @@ class WebhookAdapter(BasePlatformAdapter):
         return True
 
     def _reload_dynamic_routes(self) -> None:
-        """Reload agent-created subscriptions from disk if the file changed."""
+        """Reload agent-created subscriptions when the file's stat identity changes.
+
+        Runs on every POST before auth, so it never takes the CLI writer lock: writers publish via
+        atomic rename, which also gives the file a new inode, so a restored mtime cannot hide a change.
+        """
         from hermes_constants import get_hermes_home
         subs_path = get_hermes_home() / _DYNAMIC_ROUTES_FILENAME
-        if not subs_path.exists():
+        try:
+            st = subs_path.stat()
+        except FileNotFoundError:
             if self._dynamic_routes:
                 self._dynamic_routes, self._routes = {}, dict(self._static_routes)
                 logger.debug("[webhook] Dynamic subscriptions file removed, cleared dynamic routes")
+            self._dynamic_routes_stat = None
+            return
+        stat_key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if stat_key == self._dynamic_routes_stat:
+            return  # No change
+        try:
+            data = json.loads(subs_path.read_text(encoding="utf-8-sig"))
+        except ValueError as e:
+            # Keep the last good snapshot, and remember this version so it is parsed once, not per POST.
+            self._dynamic_routes_stat = stat_key
+            logger.error("[webhook] Failed to parse dynamic routes: %s", e)
+            return
+        except OSError as e:
+            logger.error("[webhook] Failed to read dynamic routes: %s", e)
+            return
+        if not isinstance(data, dict):
+            self._dynamic_routes_stat = stat_key  # keep the last good snapshot; parse this version once
             return
         try:
-            mtime = subs_path.stat().st_mtime
-            if mtime <= self._dynamic_routes_mtime:
-                return  # No change
-            data = json.loads(subs_path.read_text(encoding="utf-8-sig"))
-            if not isinstance(data, dict):
-                return
             self._dynamic_routes = {  # static routes take precedence
-                k: v for k, v in data.items() if k not in self._static_routes and self._dynamic_route_allowed(k, v)}
+                k: v for k, v in data.items()
+                if isinstance(v, dict) and k not in self._static_routes and self._dynamic_route_allowed(k, v)
+            }
             self._routes = {**self._dynamic_routes, **self._static_routes}
-            self._dynamic_routes_mtime = mtime
+            self._dynamic_routes_stat = stat_key
             logger.info("[webhook] Reloaded %d dynamic route(s): %s", len(self._dynamic_routes),
                         ", ".join(self._dynamic_routes.keys()) or "(none)")
         except Exception as e:
@@ -468,11 +529,12 @@ class WebhookAdapter(BasePlatformAdapter):
             return None, _json_error("Bad request", 400)
         if len(raw_body) > self._max_body_bytes:  # defense in depth if the server-level limit was bypassed
             return None, _json_error("Payload too large", 413)
-        # Missing/empty secrets fail closed here too (not only in connect()), so direct handler reuse
-        # cannot become an unauthenticated dispatch surface.
+        # Missing, blank, or non-string secrets fail closed here too (not only in connect()), so direct
+        # handler reuse cannot become an unauthenticated dispatch surface.
         secret = route_config.get("secret", self._global_secret)
-        if not secret:
-            logger.error("[webhook] Route %s has no HMAC secret; refusing request", route_name)
+        if not _is_usable_secret(secret):
+            logger.error("[webhook] Route %s HMAC secret is missing, blank, or not a string; refusing request",
+                         route_name)
             return None, _json_error("Webhook route is missing an HMAC secret", 403)
         if secret != _INSECURE_NO_AUTH and not self._validate_signature(request, raw_body, secret):
             _now = time.time()
@@ -506,30 +568,32 @@ class WebhookAdapter(BasePlatformAdapter):
                     "deliver_extra": self._render_delivery_extra(route_config.get("deliver_extra", {}), payload),
                     "route": route_name,
                     "mirror": route_config.get("mirror_to_session") is True}
+        # Same scope as the agent path: provider delivery ids are not unique across routes or profiles.
+        identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
         # A same-id request while a send is in flight waits for its outcome (bounded) instead of claiming success.
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _DELIVER_ONLY_WAIT_SECONDS
-        while (in_flight := self._deliver_only_in_flight.get(delivery_id)) is not None:
+        while (in_flight := self._deliver_only_in_flight.get(identity)) is not None:
             if in_flight.done():  # finished but its done-callback has not run yet (or never will): settle it now
-                self._deliver_only_settle(delivery_id, in_flight)
+                self._deliver_only_settle(identity, in_flight)
                 continue
             done, _ = await asyncio.wait({in_flight}, timeout=max(0.0, deadline - loop.time()))
             if not done:
                 logger.info("[webhook] direct-deliver %s still in flight; answering 409", delivery_id)
                 return web.json_response({"status": "in_progress", "delivery_id": delivery_id}, status=409)
-        if not self._record_delivery_id(delivery_id, time.time()):
+        if not self._record_delivery_id(identity, time.time()):
             logger.info("[webhook] Skipping duplicate delivery %s", delivery_id)
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         logger.info("[webhook] direct-deliver event=%s route=%s target=%s msg_len=%d delivery=%s", event_type,
                     route_name, delivery["deliver"], len(prompt), delivery_id)
         # The send runs as its own task so a caller hanging up cannot cancel it mid-flight and lose its outcome.
         send = asyncio.create_task(self._deliver_only_send(prompt, delivery, delivery_id))
-        self._deliver_only_in_flight[delivery_id] = send
+        self._deliver_only_in_flight[identity] = send
         self._background_tasks.add(send)
         send.add_done_callback(self._background_tasks.discard)
         # Settle from a done-callback, not the coroutine's finally: a task cancelled before its first step never
         # runs its body, and its in-flight entry would otherwise stay forever.
-        send.add_done_callback(lambda task: self._deliver_only_settle(delivery_id, task))
+        send.add_done_callback(lambda task: self._deliver_only_settle(identity, task))
         await asyncio.wait({send})
         if not send.cancelled() and send.exception() is None and send.result():
             return web.json_response({"status": "delivered", "route": route_name, "target": delivery["deliver"],
@@ -551,17 +615,17 @@ class WebhookAdapter(BasePlatformAdapter):
                            delivery["route"], delivery["deliver"], result.error)
         return bool(result.success)
 
-    def _deliver_only_settle(self, delivery_id: str, task: "asyncio.Task") -> None:
+    def _deliver_only_settle(self, identity: _WebhookDeliveryIdentity, task: "asyncio.Task") -> None:
         """Retire a finished deliver_only send. Idempotent, and acts only while ``task`` is still the id's
         in-flight entry, so a late call for an old task cannot touch a replacement send's state. A confirmed
         send keeps the id (dedup window from now); a rejected, raised or cancelled one releases it."""
-        if self._deliver_only_in_flight.get(delivery_id) is not task:
+        if self._deliver_only_in_flight.get(identity) is not task:
             return
-        del self._deliver_only_in_flight[delivery_id]
+        del self._deliver_only_in_flight[identity]
         if not task.cancelled() and task.exception() is None and task.result():
-            self._seen_deliveries[delivery_id] = time.time()
+            self._seen_deliveries[identity] = time.time()
         else:
-            self._seen_deliveries.pop(delivery_id, None)
+            self._seen_deliveries.pop(identity, None)
 
     def _handle_cron_trigger(self, prompt: str, route_config: dict, route_name: str, event_type: str,
                              delivery_id: str, profile: Optional[str] = None) -> "web.Response":
@@ -597,7 +661,7 @@ class WebhookAdapter(BasePlatformAdapter):
 
     def _resolve_route(self, request: "web.Request") -> "tuple[str, Optional[dict], Any, Optional[web.Response]]":
         """Route + profile lookup for a POST; ``(route_name, route_config, profile, error_response)``."""
-        self._reload_dynamic_routes()  # hot-reload dynamic subscriptions (mtime-gated, cheap)
+        self._reload_dynamic_routes()  # hot-reload dynamic subscriptions (stat-gated, lock-free)
         route_name = request.match_info.get("route_name", "")
         route_config = self._routes.get(route_name)
         profile = self._resolve_request_profile(request)
@@ -677,14 +741,15 @@ class WebhookAdapter(BasePlatformAdapter):
             if (skills := route_config.get("skills", [])) and not route_config.get("cron_job"):
                 prompt = self._apply_skills(prompt, skills)
         delivery_id = headers.get("X-GitHub-Delivery", headers.get("svix-id", headers.get(
-            "webhook-id", headers.get("X-Request-ID", str(int(time.time() * 1000))))))
+            "webhook-id", headers.get("X-Request-ID", uuid.uuid4().hex))))
         if route_config.get("deliver_only") and not route_config.get("cron_job"):
             # Records the id itself, and only keeps it once the send is confirmed.
             return await self._handle_deliver_only(prompt, payload, route_config, route_name, event_type, delivery_id,
                                                    profile)
         now = time.time()  # idempotency: skip duplicate deliveries (webhook retries)
-        if not self._record_delivery_id(delivery_id, now):
-            logger.info("[webhook] Skipping duplicate delivery %s", delivery_id)
+        delivery_identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
+        if not self._record_delivery_id(delivery_identity, now):
+            logger.info("[webhook] Skipping duplicate delivery %s on route %s", delivery_id, route_name)
             return web.json_response({"status": "duplicate", "delivery_id": delivery_id}, status=200)
         if route_config.get("cron_job"):
             return self._handle_cron_trigger(prompt, route_config, route_name, event_type, delivery_id, profile)
@@ -710,8 +775,8 @@ class WebhookAdapter(BasePlatformAdapter):
     def _spawn_agent_run(self, payload: Any, prompt: str, delivery_id: str, now: float, *, route_config: dict,
                          route_name: str, profile, event_type: str) -> "asyncio.Task":
         """Record delivery info and fire the agent run (shared by the immediate and coalesced paths)."""
-        # delivery_id in the session key → concurrent webhooks on one route get independent runs.
-        session_chat_id = f"webhook:{route_name}:{delivery_id}"
+        identity = _WebhookDeliveryIdentity.from_parts(profile, route_name, delivery_id)
+        session_chat_id = identity.session_chat_id
         # ``profile`` rides along so the reply leg (``send`` → ``_deliver_cross_platform``) egresses through
         # THIS profile's adapter, home channel and secrets — not the first profile that has the platform.
         self._delivery_info[session_chat_id] = {
@@ -957,7 +1022,7 @@ class WebhookAdapter(BasePlatformAdapter):
                          thread_id: Optional[str]) -> None:
         """Best-effort mirror of a delivered response into the TARGET chat's session transcript, so a
         follow-up there ("so he's out?") sees what the webhook run just told the user. Without this the
-        text only lives in the ephemeral ``webhook:<route>:<delivery_id>`` session and the target chat's
+        text only lives in the ephemeral opaque per-delivery webhook session and the target chat's
         agent has no idea it sent anything. Same path and USER-role convention as cron briefs
         (``cron.scheduler_delivery._maybe_mirror_cron_delivery``, #2221): the text is not the target
         session's agent speaking, and a labelled user turn merges safely on strict-alternation providers.

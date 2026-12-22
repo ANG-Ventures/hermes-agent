@@ -198,6 +198,10 @@ _MANDATORY_THINKING_CLAUDE_SUBSTRINGS = (
     "claude-fable", "claude-mythos",
 ) + _OPUS_5_5_FAMILY_SUBSTRINGS
 
+# Families whose documented "off" is ``thinking: {"type": "between_tools"}`` (no up-front thinking,
+# short notes between tool calls): ``disabled`` 400s there with a message pointing at it.
+_BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS = ("claude-sonnet-5-5", "claude-sonnet-5.5")
+
 # Claude families that REJECT a forced tool call: ``tool_choice`` of type
 # ``any`` or ``tool`` answers HTTP 400 with
 #     tool_choice: type "tool" and "any" are not supported for this model.
@@ -383,7 +387,7 @@ def _accepts_thinking_disable(model: str) -> bool:
     return (
         _is_claude_model(model)
         and _supports_adaptive_thinking(model)
-        and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS)
+        and not _model_matches(model, _MANDATORY_THINKING_CLAUDE_SUBSTRINGS + _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS)
         and not _is_unknown_newer_claude(model)
     )
 
@@ -542,13 +546,26 @@ def _claude_code_candidates() -> List[str]:
     return list(seen)
 
 
+def find_claude_code_cli(command: str) -> Optional[str]:
+    """Path of a bare Claude Code command name on PATH, else in an install prefix; None for any other command.
+
+    Core's own presence checks (external-process providers, ``claude setup-token``) ask this so they
+    agree with version detection about whether the CLI is installed under a GUI/service PATH."""
+    if command not in _CLAUDE_CODE_NAMES:
+        return None
+    from hermes_platform.resolver import locate_command
+
+    found = locate_command(command, known_dirs=_CLAUDE_CODE_PREFIXES).command
+    return found[0] if found else None
+
+
 def _detect_claude_code_version() -> str:
     """Installed Claude Code version (``claude --version``), else the static fallback."""
     for cmd in _claude_code_candidates():
         with suppress(Exception):
             result = subprocess.run(
                 [cmd, "--version"],
-                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
             )
             if result.returncode == 0 and result.stdout.strip():
                 version = result.stdout.strip().split()[0]  # "2.1.74 (Claude Code)" or "2.1.74"
@@ -940,6 +957,8 @@ def _thinking_kwargs(reasoning_config: Dict[str, Any], model: str, effective_max
         # silently keeps paying. Mandatory-thinking models 400 on the disable, so they keep the
         # omission: a silently-ignored disable beats a dead turn. Opus/Sonnet 5.6 get the
         # vendor's replacement for "off": adaptive at the lowest effort.
+        if _model_matches(model, _BETWEEN_TOOLS_OFF_CLAUDE_SUBSTRINGS):
+            return {"thinking": {"type": "between_tools"}}
         if _accepts_thinking_disable(model):
             return {"thinking": {"type": "disabled"}}
         off_effort = off_reasoning_wire_effort(model)

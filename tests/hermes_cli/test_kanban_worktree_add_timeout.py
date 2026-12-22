@@ -25,6 +25,13 @@ from hermes_cli import kanban_worktree_add as kwa
 from hermes_cli.kanban_workspace_policy import WorkspaceUnavailable
 
 
+@pytest.fixture(autouse=True)
+def _let_the_slow_filter_run(monkeypatch):
+    """The hang below is a smudge filter, which v0.21.6's guarded git env switches off (GHSA-7x36-8jrh-v4pw). These
+    tests are about the kill, so they run the add with the plain env; test_gitspawn_config_injection pins the guard."""
+    monkeypatch.setattr("hermes_cli._subprocess_compat.noninteractive_repo_git_env", lambda *_a, **_k: dict(os.environ))
+
+
 def git(repo, *args, check=True):
     return subprocess.run(["git", "-C", str(repo), *args], stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, encoding="utf-8", errors="replace", check=check).stdout.strip()

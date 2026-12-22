@@ -71,8 +71,10 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("hermes_cli/kanban_db_dispatch.py", "_last_rate_limited"): ("display", "dispatcher log de-dup"),
     ("hermes_cli/auth_codex.py", "_codex_quota_probe_cache"): ("relay-excluded", "openai-codex only"),
     ("hermes_cli/auth_codex.py", "_codex_quota_probe_lock"): ("relay-excluded", "openai-codex only"),
-    ("agent/agent_runtime_helpers.py", "_rate_limit_backoff_count"): (
-        "relay-guarded", "escalation counter of _rate_limited_until; reset on restore"),
+    ("agent/agent_runtime_helpers.py", "_rate_limited_until"): (
+        "relay-guarded", "cleared to 0 once the restore predicate lets the primary back; never armed here"),
+    ("agent/route_binding.py", "_rate_limit_backoff_count"): (
+        "relay-excluded", "escalation counter of _rate_limited_until; reset to 0 on restore only"),
     ("agent/chat_completion_helpers.py", "_pool_exhausted_models"): (
         "relay-guarded", "per-turn model set from the relay's own quota_model answer this turn; skips "
         "relay faces (is_relay_backed) for that model only; reset at turn start (t_5188f4ed)"),
@@ -104,6 +106,7 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("plugins/platforms/telegram/adapter.py", "_telegram_typing_cooldown_until"): ("unrelated", "typing"),
     ("plugins/platforms/telegram/adapter.py", "_telegram_typing_cooldown_seconds"): ("unrelated", "typing"),
     ("tools/skills_hub_github.py", "_rate_limited"): ("unrelated", "GitHub API"),
+    ("gateway/platforms/webhook.py", "_rate_limit"): ("unrelated", "inbound webhook requests per minute"),
 }
 VERDICTS = {"relay-guarded", "relay-excluded", "display", "unrelated"}
 

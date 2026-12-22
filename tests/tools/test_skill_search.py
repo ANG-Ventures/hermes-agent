@@ -734,21 +734,6 @@ def test_term_cache_staging_never_follows_a_planted_symlink(home, corpus, tmp_pa
     assert sorted(p.name for p in cache_dir.iterdir()) == sorted([ss._DISK_MEMO_NAME, planted.name])
 
 
-def test_org_switch_in_place_drops_previous_org_from_warm_index(home):
-    root = home / "skills"
-    for i in range(3):
-        _write_skill(root, "misc", f"filler-{i}", "filler entry")
-    _write_skill(root / "_org" / "org-a", "team", "alpha-runbook", "alpha team runbook", body="persimmonword")
-    _write_skill(root / "_org" / "org-b", "team", "beta-runbook", "beta team runbook", body="loquatword")
-    marker = root / "_org" / ".active_org"
-    marker.write_text("org-a")
-    assert _names(ss.skill_search("persimmonword")) == ["alpha-runbook"]
-    with open(marker, "r+", encoding="utf-8") as fh:  # in place, as the sync client does
-        fh.write("org-b")
-    assert _names(ss.skill_search("persimmonword")) == []
-    assert _names(ss.skill_search("loquatword")) == ["beta-runbook"]
-
-
 # ── redirects (t_36592246): one canonical result per procedure ───────────────
 
 def _write_redirect(root, category, name, description, target, body=""):
@@ -1071,18 +1056,16 @@ def test_redirect_target_deleted_below_signature_serves_stub(home, monkeypatch):
     assert ss.build_skill_hints(q)[1] == ["current-procedure"]
 
 
-def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, tmp_path, monkeypatch):
-    """Prism f9c9146ef41c: the listing keeps the first of two different same-named skills (local
-    and external), but skill_view refuses the bare name. Search, hints and view never route to
+def test_redirect_to_name_skill_view_finds_ambiguous_is_ignored(home, monkeypatch):
+    """Prism f9c9146ef41c: two different same-named skills in ONE tier are listed by path and
+    skill_view refuses the bare name (across tiers the local copy wins). Search, hints and view never route to
     that name; the stub stays itself. A unique target in the same catalog still routes."""
     root = home / "skills"
     _kumquat_pair(root)
-    ext = tmp_path / "ext"
-    _write_skill(ext, "ops", "current-procedure", "current procedure external", body="external copy")
+    _write_skill(root, "ops-b", "current-procedure", "current procedure copy", body="second copy")
     _write_skill(root, "ops", "unique-procedure", "unique procedure", body="unique procedure steps")
     _write_redirect(root, "ops", "older-procedure", "older procedure lychee grove", "unique-procedure",
                     body="lychee grove procedure")
-    monkeypatch.setattr("agent.skill_utils.get_external_skills_dirs", lambda: [ext])
     st._SKILLS_CACHE.clear()
     assert "Ambiguous skill name" in registry.dispatch("skill_view", {"name": "current-procedure"})
     got = _names(registry.dispatch("skill_search", {"query": "kumquat", "limit": 1}))

@@ -448,7 +448,9 @@ def test_native_anthropic_parent_that_refreshed_its_key_is_refused_credential():
         with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="sk-ant-other"), \
                 patch.object(type(parent), "_build_direct_anthropic_client", lambda self, t, u: MagicMock()):
             assert parent._try_refresh_anthropic_client_credentials() is True
-        assert parent._anthropic_api_key == "sk-ant-other" and parent.api_key == _KEY
+        # v0.21.6 moves every holder of the old token, api_key included. A holder left behind is still refused.
+        assert parent._anthropic_api_key == parent.api_key == "sk-ant-other"
+        parent.api_key = _KEY
         assert fork.fork_eligible(parent, _rt("anthropic_key"), {}) == (False, "credential")
         assert "credential" in fork.REFUSAL_REASONS
     finally:

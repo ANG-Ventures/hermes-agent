@@ -1,4 +1,4 @@
-"""install.sh wires ~/.local/bin into shell startup files without duplicating it (#123424).
+"""install.sh wires ~/.local/bin into the startup file a login bash reads, without duplicating it (#123424).
 
 Distro skeletons put ~/.local/bin on PATH with a bare assignment
 (`PATH="$HOME/.local/bin:$PATH"`), not `export PATH=...`; that must count as
@@ -8,6 +8,7 @@ entry, because Fedora's ~/.bash_profile sources ~/.bashrc in every login shell.
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 
 import pytest
@@ -64,8 +65,11 @@ def _login_path(home: Path) -> list[str]:
     # fork (parity 2026-10-01 CI): not `bash -lc`. A login shell reads the HOST /etc/profile first, and
     # Blacksmith's /etc/profile.d/blacksmith.sh resets HOME=/home/runner for the runner user, so the
     # user's ~/.bash_profile was never read (PATH lacked ~/.local/bin; slice 14/16 red). Skip the
-    # system files and source the user's login file, which is the part under test.
-    result = subprocess.run(["bash", "--noprofile", "--norc", "-c", '. "$HOME/.bash_profile"; printf %s "$PATH"'],
+    # system files and source the user's login file, which is the part under test: the first of
+    # .bash_profile, .bash_login, .profile that exists, as a login bash picks it.
+    # shutil.which: the pinned PATH below has no bash on hosts like NixOS (upstream).
+    login = next(n for n in (".bash_profile", ".bash_login", ".profile") if (home / n).is_file())
+    result = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-c", f'. "$HOME/{login}"; printf %s "$PATH"'],
                             env={"HOME": str(home), "PATH": "/usr/local/bin:/usr/bin:/bin"},
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
@@ -91,3 +95,10 @@ def test_fedora_login_shell_has_local_bin_once(tmp_path):
     _wire(home, runs=2)
     assert (home / ".bash_profile").read_text(encoding="utf-8-sig").count(MARKER) == 1
     assert _login_path(home).count(str(home / ".local" / "bin")) == 1
+
+
+def test_bash_login_only_user_gets_local_bin(tmp_path):
+    # bash reads ~/.bash_login before ~/.profile, so the .profile line alone is hidden.
+    home = _home(tmp_path, **{".bash_login": "# mine\n"})
+    _wire(home)
+    assert str(home / ".local" / "bin") in _login_path(home)

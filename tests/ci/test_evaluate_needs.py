@@ -112,17 +112,24 @@ def test_tests_os_all_children_unselected_passes():
     # A reusable workflow reports skipped when every child job is legitimately skipped.
     assert evaluate_needs(_needs(
         results={"tests-os": "skipped"},
-        detect_outputs={"python": "true", "hosted_os": "true", "desktop_updater": "true"},
+        detect_outputs={"python": "true", "hosted_os": "true"},
     )) == {}
 
 
-@pytest.mark.parametrize("lane", ["os_tests", "e2e", "e2e_upgrade"])
-def test_tests_os_selected_child_cannot_disappear(lane):
+@pytest.mark.parametrize("lane", ["os_tests", "desktop_updater", "e2e", "e2e_upgrade"])
+@pytest.mark.parametrize("python", ["true", "false"])
+def test_tests_os_selected_child_cannot_disappear(lane, python):
     violations = evaluate_needs(_needs(
         results={"tests-os": "skipped"},
-        detect_outputs={"python": "true", "hosted_os": "true", lane: "true"},
+        detect_outputs={"python": python, "hosted_os": "true", lane: "true"},
     ))
     assert set(violations) == {"tests-os"}
+
+
+@pytest.mark.parametrize("job,lane", [("tests", "e2e"), ("tests", "e2e_upgrade"), ("lint", "frontend")])
+def test_a_lane_that_selects_a_job_without_python_makes_its_skip_a_failure(job, lane):
+    violations = evaluate_needs(_needs(results={job: "skipped"}, detect_outputs={lane: "true"}))
+    assert set(violations) == {job}
 
 
 def test_tests_skipped_while_python_unchanged_passes():
@@ -143,7 +150,7 @@ def test_tests_skipped_while_python_unchanged_passes():
             "tests-os",
             {"python": "true", "hosted_os": "true", "os_tests": "true"},
             {},
-            "detect.outputs.python == 'true' and detect.outputs.hosted_os == 'true'",
+            "detect.outputs.hosted_os == 'true' and at least one tests-os child lane",
             id="tests-os-python-hosted-os",
         ),
         pytest.param(

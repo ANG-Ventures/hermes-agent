@@ -67,7 +67,7 @@ def test_dirty_probe_timeout_leaves_no_worktree_index_lock(repo, slow_git):
     _run([REAL_GIT, "worktree", "add", "-q", "--detach", str(wt)], repo)
     admin = Path(_run([REAL_GIT, "rev-parse", "--absolute-git-dir"], wt).stdout.strip())
 
-    worktree_ops._worktree_is_dirty(str(wt), timeout=1)
+    worktree_ops._worktree_is_dirty(str(wt), str(repo), timeout=1)
     assert not (admin / "index.lock").exists(), "killed status left the worktree's index.lock"
 
 
@@ -85,5 +85,5 @@ def test_plain_dir_under_worktrees_is_not_a_prune_candidate(repo):
 def test_plain_dir_probe_leaves_no_live_index_lock(repo, slow_git):
     plain = repo / ".worktrees" / ".aside"
     plain.mkdir(parents=True)
-    worktree_ops._worktree_is_dirty(str(plain), timeout=1)
+    worktree_ops._worktree_is_dirty(str(plain), str(repo), timeout=1)
     assert not (repo / ".git" / "index.lock").exists(), "status of a plain dir locked the enclosing repo"

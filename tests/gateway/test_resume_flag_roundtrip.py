@@ -1,3 +1,4 @@
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.message_sanitization import close_interrupted_tool_sequence
 from gateway.run import _is_interrupt_close_tail
 from hermes_state import SessionDB
@@ -49,7 +50,7 @@ def test_interrupt_close_flag_survives_session_db_roundtrip(tmp_path, monkeypatc
     assert reloaded[-1]["role"] == "assistant"
     assert reloaded[-1]["content"] == ""
     assert reloaded[-1]["display_kind"] == "hidden"
-    assert reloaded[-1]["api_content"] == "[response interrupted]"
+    assert reloaded[-1]["api_content"] == _INTERRUPTED_PLACEHOLDER
     assert reloaded[-1]["finish_reason"] == "interrupt_close"
     assert _is_interrupt_close_tail(reloaded) is True
 

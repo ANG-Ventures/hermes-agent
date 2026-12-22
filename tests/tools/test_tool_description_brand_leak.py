@@ -174,6 +174,7 @@ def test_core_toolset_has_no_brand_tokens():
 NON_ENV_IDENTIFIERS = {
     "LINE_NUM": "read_file output-format placeholder ('LINE_NUM|CONTENT')",
     "MANAGE_ROLES": "Discord permission name, not a process env var",
+    "SCHEDULED_UNTIL": "kanban_schedule marker inside its reason text (SCHEDULED_UNTIL=<time>)",
 }
 
 _ENV_SHAPED = re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]{2,}\b")

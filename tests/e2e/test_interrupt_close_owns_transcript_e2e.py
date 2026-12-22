@@ -42,6 +42,7 @@ from pathlib import Path
 
 import pytest
 
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from tests.e2e._stub_openai_bridge import StubBridge
 from tests.e2e.environ_snapshot import environ_snapshot
 
@@ -49,7 +50,7 @@ REPO = Path(__file__).resolve().parents[2]
 DRIVER = Path(__file__).with_name("_owns_transcript_driver.py")
 CLOSE_TEXT = "Operation interrupted"
 # What the close row carries on the wire since it is stored hidden (t_5e9f9538).
-WIRE_CLOSE_TEXT = "[response interrupted]"
+WIRE_CLOSE_TEXT = _INTERRUPTED_PLACEHOLDER
 
 
 def _write_provider(home: Path, name: str, base_url: str, owns: bool) -> None:

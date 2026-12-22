@@ -63,6 +63,8 @@ def _make_adapter():
     adapter = object.__new__(DiscordAdapter)
     adapter.config = MagicMock()
     adapter.config.extra = {}
+    from plugins.platforms.discord.adapter import SemanticThreadRenames
+    adapter._semantic_thread_renames = SemanticThreadRenames()
     return adapter
 
 

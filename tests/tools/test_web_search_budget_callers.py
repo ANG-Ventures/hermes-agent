@@ -232,6 +232,7 @@ def test_managed_firecrawl_counts_and_is_refused_past_the_budget(home, monkeypat
     monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: fc)
     monkeypatch.setattr("agent.web_search_provider.get_provider_env", lambda name: "")
     monkeypatch.setattr(web_tools, "_managed_web_search", lambda: True)
+    monkeypatch.setattr(web_tools, "_is_tool_gateway_ready", lambda: True)
     perplexity = type("P", (), {"name": "perplexity"})()
     assert web_tools_rescue._managed_search_fallback(perplexity, "boom", "q", 5)["success"]
     assert ledger()["counts"] == {"firecrawl": 1}

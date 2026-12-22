@@ -38,7 +38,6 @@ import { type ReactNode, useEffect, useState } from 'react'
 
 import {
   $boardSlug,
-  DEFAULT_BOARD,
   boardsKey,
   createBoard,
   deleteBoard,
@@ -54,6 +53,8 @@ import type { BoardMeta } from './types'
 import { errText, FIELD_LABEL, useKanban } from './ui'
 
 const NO_PROJECT = '__none__'
+/** Mirrors `kanban_db.DEFAULT_BOARD` — the board that always exists. */
+const DEFAULT_BOARD = 'default'
 
 /** Board scope = a first-class Hermes project. Its primary repo becomes the
  *  board's default workspace root; new tasks inherit it as a worktree with a
@@ -295,8 +296,8 @@ export function BoardSwitcher() {
   const [renameFor, setRenameFor] = useState<BoardMeta | null>(null)
   const [deleteFor, setDeleteFor] = useState<BoardMeta | null>(null)
 
-  // Archive rather than erase, so a mis-click stays recoverable. The archived
-  // board is gone; fall back to the default board.
+  // Archive rather than erase, so a mis-click stays recoverable. The backend
+  // reverts the active board to default; drop our override to follow it.
   const confirmDelete = async (target: BoardMeta) => {
     const { result } = await deleteBoard(target.slug)
 
@@ -334,7 +335,7 @@ export function BoardSwitcher() {
     return null
   }
 
-  const currentSlug = slug || DEFAULT_BOARD
+  const currentSlug = slug || boards.current
   const current = boards.boards.find(meta => meta.slug === currentSlug)
   const label = current?.name || current?.slug || k.board
 
@@ -363,7 +364,7 @@ export function BoardSwitcher() {
           {boards.boards.map(meta => (
             <DropdownMenuItem
               key={meta.slug}
-              onSelect={() => $boardSlug.set(meta.slug === DEFAULT_BOARD ? '' : meta.slug)}
+              onSelect={() => $boardSlug.set(meta.slug === boards.current ? '' : meta.slug)}
             >
               {meta.name || meta.slug}
               {typeof meta.total === 'number' && (

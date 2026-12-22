@@ -267,7 +267,7 @@ def test_absent_optional_dependency_is_a_reasoned_skip_not_a_failure(tmp_path, m
 _SIDE_EFFECT_PROBE = r"""
 import json, os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
-import hermes_cli.main, gateway.run, run_agent  # the gateway's own boot imports
+import hermes_cli.main, hermes_cli.gateway, gateway.run, run_agent  # the gateway's own boot imports
 def snap():
     sigs = {}
     for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGUSR1", "SIGPIPE"):

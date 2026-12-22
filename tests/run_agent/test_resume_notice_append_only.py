@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 
 import gateway.run as gateway_run
+from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from gateway.run import _build_gateway_agent_history, build_resume_recovery_note
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
 from tests.run_agent.append_only_oracle import append_only_breaks
@@ -93,5 +94,5 @@ def test_resume_notice_append_only_prefix_stable(tmp_path):
     assert append_only_breaks(sent_n[-1], sent_n1[0]) == []
     # The stored closer replays as the neutral marker, never as the placeholder prose.
     assert CLOSER not in str(sent_n1[0]["messages"])
-    closers = [m for m in sent_n1[0]["messages"] if m.get("role") == "assistant" and m.get("content") == "[response interrupted]"]
+    closers = [m for m in sent_n1[0]["messages"] if m.get("role") == "assistant" and m.get("content") == _INTERRUPTED_PLACEHOLDER]
     assert closers  # the old assistant turn was not appended to

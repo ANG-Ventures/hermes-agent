@@ -7,7 +7,7 @@ logger = logging.getLogger(__name__)
 
 
 def reject_background_admission(*, reason, children, task_list, live_deleg_id, live_writers,
-                                dispatch=None):
+                                dispatch=None, live_home=None):
     from hermes_cli.observability.shared_metrics_loop import finish_delegation_unit
     from tools.delegate_tool import _door_lock, _door_slot, _teardown
     from tools.delegation_live_log import update_manifest_statuses
@@ -40,7 +40,7 @@ def reject_background_admission(*, reason, children, task_list, live_deleg_id, l
                 live_writers[index].finalize(entry)
             except Exception:
                 logger.debug("Rejected transcript finalize failed", exc_info=True)
-    cleanup("manifest", lambda: update_manifest_statuses(live_deleg_id, results))
+    cleanup("manifest", lambda: update_manifest_statuses(live_deleg_id, results, home=live_home))
     cleanup("metrics", lambda: finish_delegation_unit(task_list, results, background=True))
     if dispatch and dispatch.get("fallback_event_id"):
         from tools.async_delegation import acknowledge_outbox_event

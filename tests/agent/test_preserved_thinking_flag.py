@@ -80,7 +80,8 @@ def test_direct_anthropic_unchanged_by_flag():
         _conversation(), base_url=DIRECT, model="claude-fable-5-1", preserve_thinking=True,
     )
     assert plain == flagged
-    assert _thinking_sigs(plain) == ["sig-2"]
+    # Upstream v0.21.6 (operator ruling 2026-12-22): direct Anthropic replays every turn's signed block.
+    assert _thinking_sigs(plain) == ["sig-1", "sig-2"]
 
 
 def test_contiguous_window_keeps_signed_blocks_on_every_turn():

@@ -102,7 +102,7 @@ class HomeIOGuard:
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
             # Resolving the root itself (get_default_hermes_root's relative_to
             # probe) reads no state; only its contents are guarded.
-            if metadata and (absolute in roots or absolute == _PAYLOAD_MANIFEST_STR):
+            if metadata and absolute in roots or absolute == _PAYLOAD_MANIFEST_STR and not destructive:
                 return
             # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``. A developer shell puts
             # PM's tool store (~/.hermes/tools/...) on PATH; probing an executable there is

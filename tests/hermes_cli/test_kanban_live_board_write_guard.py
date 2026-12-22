@@ -457,7 +457,8 @@ def test_board_lifecycle_still_works_for_a_production_process(
     kb.create_board("ops")
     res = kb.remove_board("ops")
     assert res["action"] == "archived"
-    assert [b["slug"] for b in kb.list_boards()] == ["default"]
+    # An archived board leaves a tombstone (upstream v0.21.6), so ask for the live ones.
+    assert [b["slug"] for b in kb.list_boards(include_archived=False)] == ["default"]
 
 
 def test_board_lifecycle_under_a_hermetic_home_is_untouched(

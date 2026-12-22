@@ -1,0 +1,35 @@
+{
+  "lane": "02",
+  "name": "cron",
+  "base": "05fb9c9f1457c9f22a85a08d72da352eb427362e",
+  "theirs": "818c13be1dc4fd28987e1e881a9408224afd4535",
+  "resolved": [
+    "cron/incidents.py",
+    "tests/cron/test_jobs_shrink_merge.py",
+    "hermes_cli/cron.py",
+    "cron/scheduler_tick.py",
+    "cron/executions.py",
+    "cron/scheduler.py",
+    "cron/jobs.py"
+  ],
+  "deleted": [],
+  "extra_edits": [],
+  "followups": [
+    {
+      "file": "cron/runtime_state.py",
+      "change": "add \"last_failure\" to RUNTIME_FIELDS (and its writer comment). Upstream's sticky last-failure stamp (#118354) is written on every failed run; outside that set it is treated as a definition, so each failure rewrites jobs.json and shows up as a definition change. hermes-home scripts/lib/cron_runtime_fields.py keeps the same list."
+    },
+    {
+      "file": "cron/lanes.py",
+      "change": "add a TickOutcome member for an unwritable store (e.g. STORE_UNWRITABLE) and report it in cron/scheduler_tick.py. Until then such a tick reports LOCK_BUSY: correct for the success marker (not progress), but `hermes cron status` can say the script lane was LOCK-SKIPPED."
+    },
+    {
+      "file": "cron/store_health.py",
+      "change": "probe_store checks only .tick.lock; it must also check .tick-script.lock (fork lanes), or `cron status`/doctor call a store writable while every tick that takes the script lock is refused."
+    },
+    {
+      "file": "tests/cron/test_due_scan_save_failure.py",
+      "change": "new upstream file, not run here. Expected to need: HERMES_CRON_RUNTIME_STATE=json in the cron_store fixture (it makes the store fail only through _stage_jobs_payload, which a row-only save never calls in sqlite mode); `_get_lock_paths` stubs that accept the lane argument (lines 328, 336); cron.oneshot_catchup_s=0 for the `stale` and `late` cases in test_skipped_oneshot_survives_recovery_by_any_save (the fork fires a one-shot up to 6 h late instead of retiring it)."
+    }
+  ]
+}

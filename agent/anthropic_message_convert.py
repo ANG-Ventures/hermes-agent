@@ -11,10 +11,8 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.image_eviction_policy import outbound_image_retire_count
-from agent.anthropic_endpoints import (
-    _is_deepseek_anthropic_endpoint, _is_kimi_family_endpoint, _is_nous_portal_endpoint,
-    _is_third_party_anthropic_endpoint, _model_name_is_deepseek_thinking,
-)
+from agent.anthropic_endpoints import _is_deepseek_anthropic_endpoint
+from agent.anthropic_thinking_policy import anthropic_thinking_route, model_preserves_prior_thinking
 
 logger = logging.getLogger(__name__)
 
@@ -380,6 +378,18 @@ def _replay_ordered_blocks(m: Dict[str, Any], ordered_blocks: List[Any]) -> Opti
     return replayed
 
 
+def assistant_replay_carrier(m: Dict[str, Any]) -> Tuple[bool, List[Dict[str, Any]]]:
+    """``(ordered, blocks)``: the sanitized ordered sidecar when any block survives it (the whole turn
+    then replays from it), else the ``reasoning_details`` thinking blocks. Single owner of carrier
+    precedence for conversion, accounting and rejected-signature mirrors."""
+    ordered_blocks = m.get("anthropic_content_blocks")
+    if isinstance(ordered_blocks, list) and ordered_blocks:
+        replayed = _replay_ordered_blocks(m, ordered_blocks)
+        if replayed:
+            return True, replayed
+    return False, _extract_preserved_thinking_blocks(m)
+
+
 def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     """Assistant message -> Anthropic content blocks (thinking, text, tool_use, Kimi/DeepSeek
     reasoning_content injection)."""
@@ -390,12 +400,9 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     # than relocated. #56195 covered the complementary shape (blank content -> top-level marker); this is
     # the interleaved thinking + preamble-text + tool_use shape.
     content = m.get("content", "")
-    ordered_blocks = m.get("anthropic_content_blocks")
-    if isinstance(ordered_blocks, list) and ordered_blocks:
-        replayed = _replay_ordered_blocks(m, ordered_blocks)
-        if replayed:
-            return {"role": "assistant", "content": replayed}
-    blocks = _extract_preserved_thinking_blocks(m)
+    ordered, blocks = assistant_replay_carrier(m)
+    if ordered:
+        return {"role": "assistant", "content": blocks}
     # Blank text blocks are dropped; a cache marker riding on one is relocated onto the last
     # surviving cacheable block (prompt_caching sets cache_control on content[-1], which may be
     # exactly the blank block).
@@ -546,10 +553,10 @@ def _merge_consecutive_roles(result: List[Dict[str, Any]]) -> List[Dict[str, Any
     return fixed
 
 
-def _keep_valid_latest_thinking(content: List[Any], signature_dead: bool) -> List[Any]:
-    """Latest assistant turn on direct Anthropic: keep signed thinking, demote unsigned to text so
-    the reasoning isn't lost. If orphan-stripping mutated THIS turn every signature is dead (and a
-    bare signed block with no tool_use is also invalid), so demote ALL of them."""
+def _keep_valid_thinking(content: List[Any], signature_dead: bool) -> List[Any]:
+    """Keep valid signed Anthropic thinking, demoting readable unsigned/invalidated thinking.
+    Preserved-thinking models apply this to historical turns too; older models apply it only
+    to the latest assistant turn."""
     new_content = []
     for b in content:
         if _block_type(b) not in _THINKING_TYPES:
@@ -571,44 +578,45 @@ def _manage_thinking_signatures(
     """Strip or preserve thinking blocks per endpoint. Mutates ``result`` in place.
 
     Anthropic signs thinking blocks against the full turn; any upstream mutation invalidates them
-    (400 "Invalid signature in thinking block"), so on direct Anthropic only the LATEST assistant
-    turn keeps signed blocks. Signatures are proprietary: third-party endpoints strip all thinking.
-    Kimi replays as-is; DeepSeek needs unsigned blocks round-tripped but rejects signed ones. Nous
-    Portal proxies Claude with sticky sessions and validates the same signatures, so it takes the
-    native path despite not being anthropic.com. ``preserve_thinking`` (the per-provider
-    ``providers.<name>.preserve_thinking`` flag, resolved by the caller) does the same for a relay
-    in front of Anthropic: first-party for THIS decision only. ``thinking_window="contiguous"``
-    sends every assistant turn as the latest one is sent (signed kept, unsigned demoted to text), so
-    no turn's bytes change between compactions (``agent.preserved_thinking``).
+    (400 "Invalid signature in thinking block"). Native preserved-thinking models keep valid signed
+    blocks on every assistant turn; older Claude models retain the established latest-turn-only
+    policy. Signatures are proprietary: third-party endpoints strip all thinking. Kimi replays as-is;
+    DeepSeek needs unsigned blocks round-tripped but rejects signed ones. Nous Portal proxies Claude
+    with sticky sessions and validates the same signatures, so it takes the native path despite not
+    being anthropic.com. ``preserve_thinking`` (the per-provider ``providers.<name>.preserve_thinking``
+    flag, resolved by the caller) does the same for a relay in front of Anthropic: first-party for THIS
+    decision only. There ``thinking_window`` decides instead of the model: ``"contiguous"`` sends every
+    assistant turn as the latest one is sent (signed kept, unsigned demoted to text), so no turn's bytes
+    change between compactions; ``"latest"`` keeps only the newest turn's (``agent.preserved_thinking``).
     """
-    is_third_party = (
-        _is_third_party_anthropic_endpoint(base_url) and not _is_nous_portal_endpoint(base_url) and not preserve_thinking
+    route = anthropic_thinking_route(base_url, model)
+    # A flagged relay is native here even for a DeepSeek-looking model name; a DeepSeek endpoint is not.
+    flagged_relay = preserve_thinking and (
+        route == "third_party" or (route == "deepseek" and not _is_deepseek_anthropic_endpoint(base_url))
     )
-    is_kimi = _is_kimi_family_endpoint(base_url, model)
-    is_deepseek = _is_deepseek_anthropic_endpoint(base_url) or (
-        is_third_party and _model_name_is_deepseek_thinking(model)
-    )
-    contiguous = preserve_thinking and thinking_window == "contiguous"
+    if flagged_relay:
+        route = "native"
     last_assistant_idx = next((i for i in range(len(result) - 1, -1, -1) if result[i].get("role") == "assistant"), None)
+    preserve_prior = thinking_window == "contiguous" if flagged_relay else model_preserves_prior_thinking(model)
     volatile_idx = None
     for idx, m in _assistant_block_lists(result):
-        if is_kimi:
+        if route == "kimi":
             pass  # shared cleanup below still strips cache markers + the flag
-        elif is_deepseek:
+        elif route == "deepseek":
             # Strip signed (or redacted-with-data), keep unsigned.
             new_content = [
                 b for b in m["content"]
                 if _block_type(b) not in _THINKING_TYPES or not (b.get("signature") or b.get("data"))
             ]
             m["content"] = new_content or [_text_block("(empty)")]
-        elif is_third_party or (idx != last_assistant_idx and not contiguous):
+        elif route == "third_party" or (idx != last_assistant_idx and not preserve_prior):
             m["content"] = _older_turn_thinking(m)
         else:
-            # A contiguous window sends every turn exactly as it was sent while it was the latest
-            # (t_d785218c): a turn's bytes never change between compactions, so each request reads
-            # the whole previous one back and there is nothing for the #317 hoist to move.
-            as_older = None if contiguous else _older_turn_thinking(m)
-            new_content = _keep_valid_latest_thinking(m["content"], bool(m.get("_thinking_signature_invalidated")))
+            # When prior turns keep their thinking, every turn is sent exactly as it was sent while it
+            # was the latest (t_d785218c): a turn's bytes never change between compactions, so each
+            # request reads the whole previous one back and there is nothing for the #317 hoist to move.
+            as_older = None if preserve_prior else _older_turn_thinking(m)
+            new_content = _keep_valid_thinking(m["content"], bool(m.get("_thinking_signature_invalidated")))
             m["content"] = new_content or [_text_block("(empty)")]
             if as_older is not None and _wire_blocks(m["content"]) != _wire_blocks(as_older):
                 volatile_idx = idx
@@ -635,7 +643,7 @@ def _hoist_markers_before(result: List[Dict[str, Any]], volatile_idx: int) -> No
     """Move every cache breakpoint at or after ``volatile_idx`` onto the messages before it.
 
     The latest assistant turn is sent with its thinking now and without it next request
-    (``_keep_valid_latest_thinking`` vs ``_older_turn_thinking``), so its bytes change and a
+    (``_keep_valid_thinking`` vs ``_older_turn_thinking``), so its bytes change and a
     breakpoint on or after it writes an entry no later request can read: every thinking tool-loop
     step re-wrote the whole conversation on the a-family lanes (t_65e9cc2c). The messages before it
     are final, so their breakpoints are read back next request. The final message is exempt: no
