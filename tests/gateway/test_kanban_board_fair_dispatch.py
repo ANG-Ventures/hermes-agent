@@ -153,8 +153,10 @@ def starvation(boards, monkeypatch, caplog):
 
     caplog.set_level(logging.INFO)
     boards.ready.update(default=0, **{"subs-ace": 4})
-    st = SimpleNamespace(now=10_000, allowance=16, pause=None, spawn=False, filed=[], resolved=[], resolve_ok=True)
+    st = SimpleNamespace(now=10_000, allowance=16, pause=None, stopped=False, spawn=False,
+                         filed=[], resolved=[], resolve_ok=True)
     monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (st.allowance, st.pause))
+    monkeypatch.setattr(watchers, "_kanban_dispatch_allowed", lambda: not st.stopped)
     monkeypatch.setattr(watchers, "time", SimpleNamespace(**{**vars(time), "time": lambda: st.now}))
     monkeypatch.setattr(watchers, "_file_dispatch_starvation",
                         lambda slug, message: st.filed.append((slug, message)) or True)
@@ -210,9 +212,9 @@ async def test_board_starvation_opens_one_item_and_a_remote_spawn_resolves_it(st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("gap", [{"allowance": 0}, {"pause": "host load"}])
+@pytest.mark.parametrize("gap", [{"allowance": 0}, {"pause": "host load"}, {"stopped": True}])
 async def test_a_tick_without_allowance_neither_ends_nor_advances_the_episode(starvation, gap):
-    back = {"allowance": 16, "pause": None}
+    back = {"allowance": 16, "pause": None, "stopped": False}
     await starvation.run([
         (0, {}, 0, 0), (1200, {}, 0, 0),             # 20 starved minutes
         (1260, gap, 0, 0),

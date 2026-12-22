@@ -533,6 +533,9 @@ class _BoardStarvation:
     def hold(self, slug: str) -> None:
         self._last.pop(slug, None)
 
+    def hold_all(self) -> None:
+        self._last.clear()
+
     def starved(self, slug: str, now: float, message: str) -> None:
         self._seconds[slug] = self._seconds.get(slug, 0.0) + max(0.0, now - self._last.get(slug, now))
         self._last[slug] = now
@@ -4917,6 +4920,7 @@ class GatewayKanbanWatchersMixin:
                 # and dispatch entirely — no new workers while paused. Running
                 # workers finish naturally; zombie reaping above still runs.
                 if not _kanban_dispatch_allowed():
+                    _starvation.hold_all()
                     ready_pending = False
                     guard_stuck = []
                     bad_ticks = 0
