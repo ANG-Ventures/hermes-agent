@@ -2136,7 +2136,9 @@ def seat_history(platform: str, chat_id: str, limit: int = 200) -> list[dict[str
     exactly as the ledger stored them; this read adds no inference. That is NOT the same as
     "every sub_key is a receipt": a pinned-lane row (``attribution='pinned'``) carries the
     seat name the record path derived from the pinned provider name, not a wire receipt.
-    Filter on ``attribution='wire'`` for receipts only. A wire call without a receipt shows
+    Filter on ``attribution='wire'`` for main-lane receipts only. Aux rows carry
+    ``attribution='aux:<task>'``, which does not say whether their ``sub_key`` came from a
+    receipt or from the pinned name. A wire call without a receipt shows
     ``sub_key`` / ``served_by_receipt`` as None. ``limit`` keeps the NEWEST calls.
     """
     with _connect() as conn:
