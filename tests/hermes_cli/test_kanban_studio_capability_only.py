@@ -1729,7 +1729,8 @@ def test_stash_bundle_timeout_waits_the_card_named(kanban_home, wt_carry, monkey
         key, (t0, _why) = next(iter(kwh._stash_bundle_timeouts.items()))
         ents = [(s, 0, "") for s in key[1]]
         assert kwh.stash_bundle_deferred(key[0], ents, key[2], now=t0 + 1) is not None
-        assert kwh.stash_bundle_deferred(key[0], ents, key[2], now=t0 + kwh.STASH_BUNDLE_RETRY_SECONDS) is None
+        # + 1: (t0 + 3600) - t0 can round to just under 3600 on a small monotonic clock (a fresh runner)
+        assert kwh.stash_bundle_deferred(key[0], ents, key[2], now=t0 + kwh.STASH_BUNDLE_RETRY_SECONDS + 1) is None
     finally:
         kwh._stash_bundle_timeouts.clear()
 
