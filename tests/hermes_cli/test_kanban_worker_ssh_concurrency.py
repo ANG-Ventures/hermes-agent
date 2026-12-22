@@ -119,7 +119,7 @@ def _spawn_workers(tmp_path: Path, *, legacy: bool, preseed: bool = False,
         env = {k: v for k, v in os.environ.items() if not k.startswith(("TERMINAL_", "HERMES_"))}
         env.update({
             "PATH": f"{bindir}{os.pathsep}{env.get('PATH', '')}",
-            "TMPDIR": str(tmpdir), "HERMES_HOME": str(home), "PYTHONPATH": str(REPO),
+            "TMPDIR": str(tmpdir), "HERMES_HOME": str(home), "HOME": str(home), "PYTHONPATH": str(REPO),
             "FAKE_WORKER_ID": str(i), "FAKE_RUN_ID": str(1000 + i), "FAKE_WS": str(ws),
             "FAKE_LOG": str(tmp_path / f"run{i}.log"), "FAKE_LEGACY": "1" if legacy else "0",
             "FAKE_PRESEED": "1" if preseed else "0",
