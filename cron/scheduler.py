@@ -2385,7 +2385,10 @@ def _bind_cron_delivery_target_hint(prompt: str, target: Optional[dict]) -> str:
         "to this target. In shell commands, read the same target from "
         "HERMES_CRON_AUTO_DELIVER_PLATFORM, HERMES_CRON_AUTO_DELIVER_CHAT_ID, "
         "and HERMES_CRON_AUTO_DELIVER_THREAD_ID. Never infer or hardcode a "
-        "delivery target from task content or referenced work."
+        "delivery target from task content or referenced work. "
+        "Exception: a send that this job's own instructions explicitly tell you "
+        "to make to a named channel or recipient is allowed, in addition to "
+        "this target."
     )
     return f"[IMPORTANT: {routing}]\n\n{prompt}"
 
