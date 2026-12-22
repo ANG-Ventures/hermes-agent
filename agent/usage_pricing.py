@@ -1833,8 +1833,8 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",
     ),
-    # gemini-2.5-pro (t_e820dfb3): $1.25 / $10 / $0.125 cached up to 200K, $2.50 / $15 /
-    # $0.25 above (pricing page archived 2026-11-01). Since 2026-12-01 the id routes to
+    # gemini-2.5-pro (t_e820dfb3): $1.25 / $10 / $0.125 cached up to 200K, $2.50 / $15 above
+    # (pricing page archived 2026-11-01). Since 2026-12-01 the id routes to
     # gemini-3.8-flash "at Gemini 3.8 Flash rates" (deprecations page read 2026-12-21): the
     # flat 3.8-flash launch rates through 2026-12-31, then its 2027 rates.
     (
@@ -1847,7 +1847,6 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         tier_threshold_tokens=200_000,
         input_cost_per_million_above=Decimal("2.50"),
         output_cost_per_million_above=Decimal("15.00"),
-        cache_read_cost_per_million_above=Decimal("0.25"),
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",

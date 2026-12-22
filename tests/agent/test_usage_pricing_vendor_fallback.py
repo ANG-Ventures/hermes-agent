@@ -60,6 +60,9 @@ def test_vendor_fallback_never_fabricates_when_snapshot_missing():
     if direct is None:
         assert got is None
     else:
+        from agent.usage_pricing import _effective_pricing_entry  # the row has dated rates (t_e820dfb3)
+
+        direct = _effective_pricing_entry(direct)
         assert got is not None and got.input_cost_per_million == direct.input_cost_per_million
 
 
