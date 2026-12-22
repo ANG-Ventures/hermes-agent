@@ -5106,15 +5106,18 @@ def _spawn_now_locked(conn: sqlite3.Connection, task_id: str, *, board: str, spa
     state = _LaunchState()
     if _accepts_kw(spawn, "on_popen"):
         kwargs["on_popen"] = lambda proc: setattr(state, "proc", proc)
+    from hermes_cli import kanban_placement_reasons as _pr
     from hermes_cli.kanban_priority_door import DoorHeld, defer
     try:
         outcome = _launch_claimed(
             conn, claimed, str(workspace), board=board, spawn=spawn, spawn_kwargs=kwargs,
             host=None, pool=None, state=state,
-            placement_record=lambda: _placement_payload(
+            placement_record=lambda: {**_placement_payload(
                 run_id=claimed.current_run_id, route="local", arg=None, rule=None,
                 placed_host=None, plan=None, entry="spawn_now", gate={}, take_refusal=None,
-            ),
+                studio={"capability": _pr.RULE_DELEGATION_UNIT, "source": "card", "kind": "structural",
+                        "evidence": "invariant I5: the unit runs on the dispatching host"},
+            ), "rule": _pr.RULE_DELEGATION_UNIT},
         )
     except DoorHeld as exc:
         defer(conn, claimed, exc)
