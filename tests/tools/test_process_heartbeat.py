@@ -41,7 +41,8 @@ def _queued_beats(registry: ProcessRegistry, session_id: str) -> list:
 @pytest.mark.platforms("linux")
 def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypatch):
     """The child blocks on files this test creates, so each line is released only after the state
-    before it was observed; the timeouts are hang backstops, not part of what is asserted."""
+    before it was observed. The timeouts are hang backstops, not part of what is asserted; the first
+    beat also pays the redaction imports on the heartbeat thread, which takes seconds on a busy runner."""
     monkeypatch.setattr(pr, "HEARTBEAT_MIN_SECONDS", 1)
     monkeypatch.setattr(pr, "HEARTBEAT_TICK_SECONDS", 0.1)
     registry = ProcessRegistry()
@@ -54,12 +55,12 @@ def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypat
         # Output printed before arming belongs to no heartbeat, so "first" waits for the arm.
         assert registry.arm_heartbeat(session, 1) == 1
         (tmp_path / "armed").touch()
-        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 1, timeout=20), "no first beat"
+        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 1, timeout=45), "no first beat"
         (tmp_path / "beat1").touch()
-        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 2, timeout=20), "no second beat"
+        assert _wait_until(lambda: len(_queued_beats(registry, session.id)) >= 2, timeout=45), "no second beat"
         (tmp_path / "beat2").touch()
         assert _wait_until(lambda: any(e.get("type") == "completion" for e in list(registry.completion_queue.queue)),
-                           timeout=20), "no completion"
+                           timeout=45), "no completion"
     finally:
         registry.kill_process(session.id)  # no-op once exited; a failed wait must not leave the child gated
     events = _drain(registry.completion_queue)
@@ -84,7 +85,7 @@ def test_heartbeat_carries_only_new_output_and_stops_at_exit(tmp_path, monkeypat
     for n in (1, 2):
         witness.append_output("tick\n")
         witness._heartbeat_last = 0.0
-        assert _wait_until(lambda: len(_queued_beats(registry, witness.id)) >= n, timeout=20), "loop stopped"
+        assert _wait_until(lambda: len(_queued_beats(registry, witness.id)) >= n, timeout=45), "loop stopped"
     assert _queued_beats(registry, session.id) == []
 
 
