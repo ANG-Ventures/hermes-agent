@@ -357,6 +357,7 @@ def test_a_claim_refusal_names_the_exception_behind_it(tmp_path, monkeypatch, al
     ("two\nlines " + "x" * 500, ("two lines " + "x" * 500)[:160]),
     ("refused for ghp_" + "a1B2" * 9, None),
     ("GET https://user:hunter2pass@linear.example/graphql failed", None),
+    ("credential lookup failed\npassword: sample-private-value", None),
 ])
 def test_a_claim_refusal_detail_is_one_bounded_redacted_line(monkeypatch, message, shown):
     from types import SimpleNamespace
@@ -374,7 +375,8 @@ def test_a_claim_refusal_detail_is_one_bounded_redacted_line(monkeypatch, messag
         assert err.value.detail == "ValueError: " + shown
     else:
         assert "a1B2" * 9 not in err.value.detail and "hunter2pass" not in err.value.detail
-        assert err.value.detail != "ValueError: " + message
+        assert "sample-private-value" not in err.value.detail
+        assert err.value.detail != "ValueError: " + " ".join(message.split())
 
 
 @pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])
