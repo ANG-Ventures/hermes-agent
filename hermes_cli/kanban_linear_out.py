@@ -1107,7 +1107,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
 
     first = True
     while first or todo:
-        with board_sync_lock(conn):   # held per batch, not for the whole run: a claim's flush gets in between
+        # Both held per batch, not for the whole run: a claim's flush gets in between, and a credential an agent reads
+        # and writes on a card while a long run is under way is known to the batch that would send it.
+        with board_sync_lock(conn), sr.one_store_reading():
             enr = _flush_start(conn, enrollment_id)
             if enr is None:
                 for card in [*todo] if not first else cards:

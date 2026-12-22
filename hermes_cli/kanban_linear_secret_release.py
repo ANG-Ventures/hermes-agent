@@ -14,6 +14,8 @@ false match.
   secret stores cannot be read. A text refused for such a value is also written down by hash (:data:`KNOWN_TABLE`): it
   stays refused in a process that does not know the value, and after the value left the store.
 * **Kept.** Both tables stay live across ``linear-unenrol``, a re-enrol and a rebuild, like ``kanban_linear_out_secret``.
+* **One basis per batch.** The stores are read once per flush batch (:func:`one_store_reading`), not per text and not per
+  run: a value stored while a long run is under way is known to the batch after it.
 
 Named limits: an edit and its exact undo with no flush in between are not seen (the text is byte for byte the approved
 one). A value that left the op cache before any process refused a text holding it is not known to anyone, and a row of
@@ -57,6 +59,12 @@ def _mark_known(conn: sqlite3.Connection, digest: str) -> None:
         with kb.write_txn(conn):
             conn.execute(KNOWN_SCHEMA)
             conn.execute(f"INSERT OR IGNORE INTO {KNOWN_TABLE} (hash) VALUES (?)", (digest,))
+
+
+def one_store_reading():
+    """A block whose texts are all judged on one reading of the secret stores: one batch of a flush, one checkpoint."""
+    from agent.redact import one_store_reading as block
+    return block()
 
 
 def verdict(text: str, released: Optional[Callable[[], bool]] = None) -> str:

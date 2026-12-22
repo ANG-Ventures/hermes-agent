@@ -331,6 +331,62 @@ def test_a_record_outside_the_cache_dirs_is_followed_by_a_process_that_loaded_al
         assert warm == redact.known_secret_classes(text) == want
 
 
+def _count_readings(monkeypatch) -> list:
+    """One entry per reading of the secret stores from here on."""
+    readings = []
+    monkeypatch.setattr(redact, "known_needles", lambda: readings.append(1) or ss.known_needles())
+    return readings
+
+
+def test_a_batch_judges_its_texts_on_one_reading_of_the_stores(board, monkeypatch):
+    """The stores were read again for every text, about 14 times per comment sent: twice the time of a big card."""
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        recovery_checkpoint: true\n")
+    _vault(OPAQUE)
+    card = _card(body="Nothing to hide here.")
+    for n in range(2 * lt.BATCH):
+        _comment(card, f"note {n}")
+    readings = _count_readings(monkeypatch)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and _state(card) == lo.CONFIRMED and len(board.comments) == 2 * lt.BATCH, step
+    assert "checkpoint: confirmed" in step["stdout"]
+    assert 1 < len(readings) <= 5, len(readings)      # the card and its comments fill three batches, then the checkpoint
+
+
+@pytest.mark.parametrize("change,code", [(lambda: _vault(OPAQUE), lt.SECRET_PATTERN),
+                                         (lambda: (kb.kanban_home() / "config" / "secret-classes.json").unlink(),
+                                          sr.UNREADABLE)])
+def test_a_store_that_changes_during_a_run_counts_from_its_next_batch(board, monkeypatch, change, code):
+    """An agent may read a credential and write it on a card while a long first sync is under way."""
+    card = _card(body="Nothing to hide here.")
+    for n in range(1, lt.BATCH + 3):                                         # sent in the text order of the ids: 9 last
+        assert _comment(card, f"it is {OPAQUE}" if n == 9 else f"note {n}") == n
+    post, changed = board.post, []
+
+    def during(url, body, headers, timeout):
+        if board.comments and not changed:
+            changed.append(change())
+        return post(url, body, headers, timeout)
+
+    monkeypatch.setattr(board, "post", during)
+    step = cli("linear-sync")
+    assert changed and f"egress:{code}:comment" in step["stdout"] and step["exit"] == 3, step
+    assert lt.BATCH - 1 <= len(board.comments) < lt.BATCH + 2 and OPAQUE not in board.sent_text()
+
+
+def test_a_reading_ends_with_its_block(board):
+    text = f"it is {OPAQUE}"
+    with pytest.raises(RuntimeError), redact.one_store_reading():
+        assert redact.known_secret_classes(text) == ()
+        _vault(OPAQUE)
+        assert redact.known_secret_classes(text) == ()                       # this block's one basis
+        assert redact.known_secret_classes("other") == ()
+        raise RuntimeError
+    assert redact.known_secret_classes(text) == ("password",)
+    with redact.one_store_reading():
+        assert redact.known_secret_classes(text) == ("password",)            # the next block reads again
+
+
 @pytest.mark.parametrize("released", [False, True])
 def test_a_remembered_refusal_is_judged_again(board, released):
     """R1 rule 3: rows written under the old rule (the refusing session was merely served the value) go; a row whose

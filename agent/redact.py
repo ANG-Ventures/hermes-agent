@@ -4,6 +4,7 @@ Short tokens (< 18 chars) are fully masked; longer ones keep the first 6 and
 last 4 characters for debuggability.
 """
 
+import contextlib
 import contextvars
 import json
 import logging
@@ -1998,11 +1999,30 @@ def redact_for_egress(text: str) -> str:
     return text
 
 
+_HELD_STORES = contextvars.ContextVar("redact_held_stores", default=None)
+
+
+@contextlib.contextmanager
+def one_store_reading():
+    """Inside the block :func:`known_secret_classes` judges every text on ONE reading of the secret stores, taken at the
+    first text (unreadable then: every text of the block is refused). For one short batch: what enters a store meanwhile
+    counts from the next block on. No answer about a text is kept."""
+    held = _HELD_STORES.set([])
+    try:
+        yield
+    finally:
+        _HELD_STORES.reset(held)
+
+
 def known_secret_classes(text: str):
     """The classes of the known secret values in ``text`` (names only), () when it holds none, None when the stores
     cannot be read. Every process of this host answers alike (``secret_served.known_needles``), plus ``registered``
     for a credential registered in this one. A pattern match, or a value merely served to a session, is not one."""
-    store = known_needles()
+    held = _HELD_STORES.get()
+    held = [] if held is None else held
+    if not held:
+        held.append(known_needles())
+    store = held[0]
     if store is None:
         return None
     (rx, classes), own, found = store, _registered_values(min_fill=8), set()

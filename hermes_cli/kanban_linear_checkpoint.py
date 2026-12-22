@@ -646,7 +646,7 @@ def _ready(conn, board, settings, enrollment):
 def publish(conn, board, settings, enrollment, tr):
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
-    with lo.board_sync_lock(conn), kb.write_txn(conn):
+    with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
         with _lock(_path(db)):
             now, path, obj = _ready(conn, board, settings, enrollment)
