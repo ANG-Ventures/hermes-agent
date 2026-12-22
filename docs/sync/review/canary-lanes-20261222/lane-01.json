@@ -16,7 +16,8 @@
         "failure": "AssertionError: assert 'TESTONLYvaultPw0001' not in 'DB_PASS rea...YvaultPw0001'",
         "failed": [
           "tests/fork_canaries/test_fork_canary_served_secret_mask.py::test_a_value_cached_at_gateway_start_stays_masked_after_its_record_is_gone"
-        ]
+        ],
+        "note": "Red with the whole tests/fork_canaries directory in one process, as the deploy gate runs it: call removed '1 failed, 389 passed' (only this test), call present '390 passed'. The fixture disables logging, because a log handler left by an earlier test loads the mask too."
       }
     ],
     "not_covered": []
@@ -344,7 +345,8 @@
         "failure": "assert [False, False, False] == [False, False, True]",
         "failed": [
           "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_two_compactions_that_free_nothing_stop_the_automatic_retries"
-        ]
+        ],
+        "note": "The canary runs without a SessionDB. With one, record_compaction_effectiveness does not save its strike (product bug, card t_c9f161c6), so this canary does not cover the count with a session store."
       }
     ],
     "not_covered": []

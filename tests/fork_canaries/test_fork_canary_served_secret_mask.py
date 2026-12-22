@@ -11,10 +11,13 @@ RED: in ``start_gateway`` delete ``_best_effort(_start_vault_mask, ...)``.
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 
 import pytest
+
+import hermes_logging
 
 from agent import secret_served
 from agent.redact import redact_sensitive_text
@@ -28,6 +31,9 @@ PW = "TESTONLYvaultPw0001"  # made up
 def cache_record(tmp_path, monkeypatch):
     for name in ("HERMES_SESSION_ID", "HERMES_SESSION_KEY", "OP_CACHE_DIR"):
         monkeypatch.delenv(name, raising=False)
+    # A log line formatted by a handler another test left behind loads the mask too: no log lines here.
+    logging.disable(logging.CRITICAL)
+    hermes_logging.flush_log_queue()
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "secret-classes.json").write_text(
         json.dumps({"never_print_names": {"password": "password"}, "printable_names": ["username"]}), encoding="utf-8")
@@ -38,6 +44,7 @@ def cache_record(tmp_path, monkeypatch):
     record.chmod(0o600)
     secret_served.clear_served_values()
     yield record
+    logging.disable(logging.NOTSET)
     secret_served.clear_served_values()
 
 
@@ -46,6 +53,7 @@ async def test_a_value_cached_at_gateway_start_stays_masked_after_its_record_is_
     assert await gateway_run.start_gateway() is True
     for thread in [t for t in threading.enumerate() if t.name == "vault-mask-load"]:
         thread.join(10)
+        assert not thread.is_alive(), "the mask load did not finish in 10 s"
     cache_record.unlink()  # rotated in 1Password: the cache drops the old value, a config file still holds it
     shown = redact_sensitive_text(f"DB_PASS read from a .env on another host: {PW}")
     assert PW not in shown
