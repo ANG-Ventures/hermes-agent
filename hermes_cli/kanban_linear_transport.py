@@ -643,6 +643,9 @@ class LinearTransport:
         """Every metadata record in a reply back to the plain index, in place; anything malformed refuses."""
         if isinstance(data, dict):
             meta = data.get("metadata")
+            if isinstance(meta, dict) and (meta.get("schema") != SCHEMA or not str(data.get("url", "")).startswith(
+                    f"{URL_ROOT}{self.namespace}/")):
+                return  # Team listings also carry other namespaces' attachments.
             if isinstance(meta, dict) and ci.is_encoded(meta.get("comments")):
                 try:
                     meta["comments"] = ci.decode(meta["comments"])

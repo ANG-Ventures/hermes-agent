@@ -415,7 +415,7 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
-            if stored is None:   # t_eb9d3edf: a file with no Linear records yet: its format, fixed from here on
+            if owner is None:  # A new owner needs its own format row even when reusing retained IDs.
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_format (singleton, comment_index) VALUES (1, ?)",
                              (index_format(compact),))
             if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only

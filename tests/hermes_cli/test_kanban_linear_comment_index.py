@@ -321,9 +321,30 @@ def test_bind_and_recovery_carry_compact_and_attribution(tmp_path, monkeypatch, 
     assert rec.compact_index and rec.large
 
 
+def test_compact_reenrollment_preserves_format_and_ids(tmp_path, monkeypatch, all_assignees_spawnable):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + ATTR)
+    with contextlib.closing(conn):
+        _seed(conn, [3])
+    assert cli("linear-sync")["exit"] == 0
+    original = set(fake.issues), set(fake.comments)
+    for action in ("linear-unenrol", "linear-sync", "linear-sync"):
+        step = cli(action)
+        assert step["exit"] == 0, step
+        assert (set(fake.issues), set(fake.comments)) == original
+
+
+def test_compact_ignores_other_namespace_metadata():
+    tr = object.__new__(lt.LinearTransport)
+    tr.namespace = "ours"
+    foreign = {"url": lt.URL_ROOT + "other/t_12345678", "metadata": {"schema": lt.SCHEMA, "comments": {}}}
+    tr._decode_reply({"nodes": [foreign]})
+    assert foreign["metadata"]["comments"] == {}
+
+
 def test_compact_transport_refuses_plain_index_on_the_wire():
     tr = object.__new__(lt.LinearTransport)                                  # no viewer query: the decoder only
-    plain = {"metadata": {"schema": lt.SCHEMA, "comments": {}}}
+    tr.namespace = "ours"
+    plain = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"schema": lt.SCHEMA, "comments": {}}}
     with pytest.raises(lt.TransportRefused, match="comment_index_refused"):
         tr._decode_reply({"data": [plain]})
     other = {"metadata": {"schema": "other", "comments": {}}}
