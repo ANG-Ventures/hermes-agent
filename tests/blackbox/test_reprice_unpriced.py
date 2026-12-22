@@ -185,7 +185,7 @@ def test_nonlinear_request_cost_route_left_null(store, real_pricing_fn, monkeypa
 
     real_get = store_mod.get_pricing_entry
 
-    def fake_get(model, provider=None, base_url=None, api_key=None):
+    def fake_get(model, provider=None, base_url=None, api_key=None, at=None):
         entry = real_get(model, provider=provider, base_url=base_url)
         if entry is None:
             return None
@@ -268,3 +268,99 @@ def test_no_manifest_when_nothing_changed(store, real_pricing_fn, tmp_path):
     store.reprice_unpriced(real_pricing_fn, apply=True)   # nothing left → no new manifest
     manifests = list((Path(tmp_path) / "blackbox").glob("reprice-run-*.json"))
     assert len(manifests) == 1, f"expected exactly one manifest, got {len(manifests)}"
+
+
+# ── Dated pricing rows (t_21b8107b, Prism f75407325d48 on #1187) ─────────────
+# A NULL-cost turn is repriced at the rate in force at the TURN's time, not today's.
+# gemini-4-argon: $2/$10 through 2026-11-30, $4/$20 from 2026-12-01 00:00 UTC.
+
+def _seed_at(store, turn_id, ts_start, ts_end, model="gemini-4-argon", i=100_000, o=10_000):
+    from plugins.blackbox.record import TurnRecord
+
+    store.insert_turn(TurnRecord(
+        turn_id=turn_id, provider="google", model=model,
+        input_tokens=i, output_tokens=o, ts_start=ts_start, ts_end=ts_end,
+    ))
+
+
+def _ts(text):
+    from datetime import datetime
+
+    return datetime.fromisoformat(text).timestamp()
+
+
+def test_reprice_prices_each_side_of_a_superseded_at_boundary_at_its_own_rate(store):
+    from plugins.blackbox.commands import _handle_reprice
+
+    _seed_at(store, "before", _ts("2026-11-30T12:00:00+00:00"), _ts("2026-11-30T12:01:00+00:00"))
+    _seed_at(store, "after", _ts("2026-12-02T12:00:00+00:00"), _ts("2026-12-02T12:01:00+00:00"))
+    out = _handle_reprice(["--apply"])
+    assert "repriced=2" in out and "still_unknown=0" in out, out
+    assert store.get_turn("before")["cost_usd"] == pytest.approx(0.30)
+    assert store.get_turn("after")["cost_usd"] == pytest.approx(0.60)
+
+
+def test_reprice_leaves_null_when_the_stored_interval_spans_a_rate_change(store):
+    from plugins.blackbox.commands import _handle_reprice
+
+    # straddles the boundary, and a legacy row with no timestamps (ts 0) on a dated row
+    _seed_at(store, "straddle", _ts("2026-11-30T23:59:00+00:00"), _ts("2026-12-01T00:01:00+00:00"))
+    _seed_at(store, "no_time", 0.0, 0.0)
+    out = _handle_reprice(["--apply"])
+    assert "repriced=0" in out and "still_unknown=2" in out, out
+    assert store.get_turn("straddle")["cost_usd"] is None
+    assert store.get_turn("no_time")["cost_usd"] is None
+
+
+def test_reprice_leaves_null_when_one_stored_end_is_missing_on_a_dated_row(store):
+    # Prism 7bec55e0a504: ts_start 0 with ts_end just past the boundary does not show the turn
+    # ran wholly after it; the missing end is unbounded, not a copy of the other.
+    from plugins.blackbox.commands import _handle_reprice
+
+    _seed_at(store, "half", 0.0, _ts("2026-12-01T00:01:00+00:00"))
+    out = _handle_reprice(["--apply"])
+    assert "repriced=0" in out and "still_unknown=1" in out, out
+    assert store.get_turn("half")["cost_usd"] is None
+
+
+def test_reprice_leaves_null_when_summed_prompt_crosses_a_per_request_tier(store):
+    # Prism 76fdb134c55d: pre-December gemini-2.5-pro bills above 200k PER REQUEST. Turn totals
+    # over the threshold cannot say which requests crossed it (two 150k requests sum to 300k).
+    # Totals at or under it prove every request was under it, so those still price.
+    from plugins.blackbox.commands import _handle_reprice
+
+    nov = (_ts("2026-11-30T12:00:00+00:00"), _ts("2026-11-30T12:01:00+00:00"))
+    _seed_at(store, "over", *nov, model="gemini-2.5-pro", i=300_000, o=10_000)
+    _seed_at(store, "under", *nov, model="gemini-2.5-pro", i=150_000, o=5_000)
+    out = _handle_reprice(["--apply"])
+    assert "repriced=1" in out and "still_unknown=1" in out, out
+    assert store.get_turn("over")["cost_usd"] is None
+    assert store.get_turn("under")["cost_usd"] == pytest.approx(0.2375)
+
+
+def test_reprice_runs_on_a_legacy_ledger_without_ts_start(tmp_path, monkeypatch, real_pricing_fn):
+    # Prism ded7af2260ae: _ensure_schema opens a ledger whose turns table predates ts_start
+    # without adding it; reprice must still scan it (the row has no time -> dated rows NULL).
+    import sqlite3
+    from pathlib import Path
+
+    import plugins.blackbox.store as store_mod
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    importlib.reload(store_mod)
+    db = store_mod._db_path()
+    db.parent.mkdir(parents=True, exist_ok=True)
+    fixture = Path(__file__).parents[1] / "plugins/blackbox/fixtures/pre_api_calls.sql"
+    legacy = fixture.read_text().replace("ts_start REAL,", "")
+    assert "ts_start" not in legacy
+    conn = sqlite3.connect(db)
+    conn.executescript(legacy)
+    conn.commit()
+    conn.close()
+    with store_mod._connect() as c:
+        c.execute(
+            "INSERT INTO turns (turn_id, model, provider, ts_end, input_tokens, output_tokens)"
+            " VALUES ('legacy', 'claude-opus-4-8', 'anthropic', 0, 1000, 100)"
+        )
+    res = store_mod.reprice_unpriced(real_pricing_fn, apply=False)
+    assert res["scanned"] == 1 and res["repriced"] == 1, res

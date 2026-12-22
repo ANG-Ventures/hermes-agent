@@ -172,6 +172,9 @@ def compute_turn_cost(
                 provider=call.get("billing_provider") or call.get("provider") or provider,
                 base_url=call.get("base_url") or base_url,
                 **tier_kw,
+                # a historical turn's own time (reprice); absent = now. Passed only when set, so
+                # an estimator without ``at`` keeps working on live turns (Prism 8dbd0f79dc14).
+                **({"at": call["priced_at"]} if call.get("priced_at") else {}),
             )
         except Exception:
             unknown_count += 1
