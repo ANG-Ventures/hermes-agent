@@ -7,7 +7,11 @@ heartbeats stop at exit, and the normal completion notice still fires.
 """
 import json
 import queue
+import subprocess
+import sys
+import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -111,6 +115,95 @@ def test_a_tick_with_no_new_output_queues_nothing():
 
     registry._emit_heartbeat(session, now=400.0)
     assert _drain(registry.completion_queue) == []
+
+
+def _event_types(registry: ProcessRegistry) -> list:
+    return [e["type"] for e in list(registry.completion_queue.queue)]
+
+
+@pytest.mark.platforms("linux")
+def test_a_beat_overtaken_by_the_exit_is_dropped(tmp_path, monkeypatch):
+    """A beat is built while the job runs, and building it can be slow. Here the job exits and its
+    completion notice is queued in that gap: the finished beat must not follow the notice."""
+    registry = ProcessRegistry()
+    session = registry.spawn_local(
+        "echo first; until [ -e exit ]; do sleep 0.05; done", cwd=str(tmp_path))
+    session.notify_on_complete = True
+    redact = pr._redact_process_result
+
+    def exit_during_redaction(event):
+        if event.get("type") == "heartbeat":
+            (tmp_path / "exit").touch()
+            assert _wait_until(lambda: "completion" in _event_types(registry), timeout=45), "no completion"
+        return redact(event)
+
+    monkeypatch.setattr(pr, "_redact_process_result", exit_during_redaction)
+    try:
+        assert _wait_until(lambda: "first" in session.output_buffer, timeout=45), "no output"
+        registry._emit_heartbeat(session, now=time.time())
+    finally:
+        registry.kill_process(session.id)
+    assert _event_types(registry) == ["completion"]
+
+
+def test_an_exit_during_the_queueing_of_a_beat_lands_after_it():
+    """The other half of the race: the job exits after the beat's liveness check, while the beat is
+    being queued. The completion path must wait for that beat, so the notice is still the last event.
+    ``settled`` fires when the exiting thread either blocks on the registry lock or has run to its end,
+    so the order is forced either way and no wait is timed."""
+    registry = ProcessRegistry()
+    session = pr.ProcessSession(id="proc_race", command="sleep 600", notify_on_complete=True)
+    session.append_output("first\n")
+    registry._running[session.id] = session
+    settled = threading.Event()
+
+    class ReportingLock:
+        def __init__(self):
+            self._inner = threading.Lock()
+
+        def __enter__(self):
+            if not self._inner.acquire(blocking=False):
+                settled.set()
+                self._inner.acquire()
+
+        def __exit__(self, *exc):
+            self._inner.release()
+
+    def finish():
+        registry._finish_exited(session, 0)
+        settled.set()
+
+    finisher = threading.Thread(target=finish, daemon=True)
+
+    class ExitDuringPut(queue.Queue):
+        def put(self, item, *args, **kwargs):
+            if item["type"] == "heartbeat":
+                finisher.start()
+                assert settled.wait(45), "the exit neither blocked nor finished"
+            super().put(item, *args, **kwargs)
+
+    registry._lock = ReportingLock()
+    registry.completion_queue = ExitDuringPut()
+    registry._emit_heartbeat(session, now=100.0)
+    finisher.join(45)
+    assert _event_types(registry) == ["heartbeat", "completion"]
+
+
+def test_arming_loads_the_redaction_pipeline():
+    """Its first use discovers plugins, which imports hundreds of modules. That is paid when the
+    heartbeat is armed, not inside the first beat. Needs a fresh interpreter: this one has them loaded."""
+    code = (
+        "import sys\n"
+        "import tools.process_registry as pr\n"
+        "def loaded():\n"
+        "    plugins = sys.modules.get('hermes_cli.plugins')\n"
+        "    return bool(plugins and plugins.get_plugin_manager()._discovered)\n"
+        "before = loaded()\n"
+        "pr.ProcessRegistry().arm_heartbeat(pr.ProcessSession(id='proc_arm', command='sleep 600'), 60)\n"
+        "print('LOADED', before, loaded())\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=Path(pr.__file__).resolve().parents[1],
+                         capture_output=True, text=True, timeout=120)
+    assert "LOADED False True" in out.stdout, out.stdout + out.stderr
 
 
 def test_schema_minimum_heartbeat_is_disabled_for_foreground(monkeypatch):
