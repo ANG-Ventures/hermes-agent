@@ -1,14 +1,13 @@
 """t_eb9d3edf: the compact (ci2) comment index at the Linear wire boundary. Synthetic, offline, fake provider only.
 
-The board-config switch that turns ``compact_index`` on is NOT wired yet (see the module docstring of
-kanban_linear_comment_index); the end-to-end tests here turn it on through ``_compact`` below, a test seam on
-``Unbound.bind``/``bind_recovery`` and on the enrollment preflight.
+The switch is real board config: ``kanban.linear.boards.<slug>.enrollment_profile: compact`` (the large profile's
+prerequisites, plus the ci2 index). The format is persisted at enrollment (``kanban_linear_out_format``) and config
+drift either way refuses every bind (reads, writes, claims) before any request.
 """
 from __future__ import annotations
 
 import base64
 import contextlib
-import functools
 import json
 import random
 import sys
@@ -125,25 +124,14 @@ def test_compact_requires_large():
 
 
 # --- end to end through the real CLI and the recording fake ------------------------------------------------------
-def _compact(monkeypatch, *, attribution):
-    bind, recovery = lt.Unbound.bind, lt.Unbound.bind_recovery
-    switch = {"on": True}
+COMPACT = "        enrollment_profile: compact\n"
 
-    def bind_compact(self, conn, *, dry_run=False):
-        tr = bind(self, conn, dry_run=dry_run)
-        tr.compact_index = switch["on"]
-        return tr
 
-    def recovery_compact(self):
-        tr = recovery(self)
-        tr.compact_index = switch["on"]
-        return tr
-
-    monkeypatch.setattr(lt.Unbound, "bind", bind_compact)
-    monkeypatch.setattr(lt.Unbound, "bind_recovery", recovery_compact)
-    monkeypatch.setattr(lo, "_size_refusal", functools.partial(lo._size_refusal, compact=True,
-                                                               attribution=attribution))
-    return switch
+def _set_profile(value):
+    """Rewrite the board's enrollment_profile line in place (config drift after enrollment)."""
+    cfg = kb.kanban_home() / "config.yaml"
+    lines = [ln for ln in cfg.read_text().splitlines(keepends=True) if "enrollment_profile:" not in ln]
+    cfg.write_text("".join(lines) + (f"        enrollment_profile: {value}\n" if value else ""))
 
 
 def _seed(conn, counts, *, authors=("synthetic-lane-alpha",), body_first="x" * 1000):
@@ -177,8 +165,7 @@ _SLOW = pytest.mark.slow_test(240, reason="busiest-card enrollment of 1,795-2,15
 @pytest.mark.parametrize("n,attributed", [pytest.param(1795, True, marks=_SLOW), pytest.param(1795, False, marks=_SLOW),
                                           pytest.param(2154, True, marks=_SLOW)])
 def test_busiest_card_enrolls_and_retry_is_read_only(tmp_path, monkeypatch, all_assignees_spawnable, n, attributed):
-    _compact(monkeypatch, attribution=attributed)
-    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE + (ATTR if attributed else ""))
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + (ATTR if attributed else ""))
     with contextlib.closing(conn):
         _seed(conn, [n], authors=tuple(MIXED[:7]) if attributed else ("synthetic-lane-alpha",))
     r1 = cli("linear-sync")
@@ -223,8 +210,7 @@ def test_default_large_unchanged_attributed_refusal(tmp_path, monkeypatch, all_a
 
 
 def test_malformed_remote_index_fails_closed(tmp_path, monkeypatch, all_assignees_spawnable):
-    _compact(monkeypatch, attribution=True)
-    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE + ATTR)
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + ATTR)
     with contextlib.closing(conn):
         _seed(conn, [40])
     assert cli("linear-sync")["exit"] == 0
@@ -239,28 +225,113 @@ def test_malformed_remote_index_fails_closed(tmp_path, monkeypatch, all_assignee
     assert "comment_index_refused" in r["stdout"] + r["stderr"]
 
 
-def test_plain_transport_does_not_decode(tmp_path, monkeypatch, all_assignees_spawnable):
-    """A transport without the switch never reads ci2: the record's index is not a dict and is refused as today,
-    with nothing written over it."""
-    switch = _compact(monkeypatch, attribution=False)
-    conn, fake = _configured(tmp_path, monkeypatch)
+@pytest.mark.parametrize("before,after", [("compact", "large"), ("compact", None), ("large", "compact")])
+def test_config_drift_refuses_before_any_request(tmp_path, monkeypatch, all_assignees_spawnable, before, after):
+    """The format persisted at enrollment wins: config drift either way refuses linear-sync, the gate's bind (the
+    claim and flush door) and recovery-free reads, with no request sent and the stored record untouched."""
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + f"        enrollment_profile: {before}\n")
     with contextlib.closing(conn):
         _seed(conn, [3])
     assert cli("linear-sync")["exit"] == 0
     stored = json.dumps(_stored_meta(fake), sort_keys=True)
-    switch["on"] = False
+    assert ci.is_encoded(_stored_meta(fake)["comments"]) is (before == "compact")
+    with contextlib.closing(kb.connect()) as c:
+        assert [tuple(r) for r in c.execute("SELECT comment_index FROM kanban_linear_out_format")] == [
+            ("ci2" if before == "compact" else "plain",)]
+    _set_profile(after)
     with contextlib.closing(kb.connect()) as c, kb.write_txn(c):
         c.execute("INSERT INTO task_comments (id, task_id, author, body, created_at) "
                   "VALUES (5, 't_00000000', 'a', 'late', 1790000000)")
     start = len(fake.requests)
     r = cli("linear-sync")
-    assert r["exit"] != 0 and _ops(fake, start) == []
-    assert json.dumps(_stored_meta(fake), sort_keys=True) == stored
+    assert r["exit"] != 0 and "comment_index_format_mismatch" in r["stdout"] + r["stderr"]
+    assert fake.requests[start:] == [] and json.dumps(_stored_meta(fake), sort_keys=True) == stored
+    with contextlib.closing(kb.connect()) as c:
+        gate = lo.linear_gate(c)
+        with pytest.raises(lt.TransportRefused, match="comment_index_format_mismatch"):
+            gate.transport.bind(c)
+        with pytest.raises(lt.TransportRefused, match="comment_index_format_mismatch"):
+            gate.transport.bind(c, dry_run=True)
+        with pytest.raises(lo.LinearOutRefused):
+            lo._observe_claim(c, "t_00000000", gate)
+        assert [tuple(r) for r in c.execute("SELECT comment_index FROM kanban_linear_out_format")] == [
+            ("ci2" if before == "compact" else "plain",)]
+    assert fake.requests[start:] == []
+    _set_profile(before)                                                       # drift undone: works again
+    assert cli("linear-sync")["exit"] == 0
+
+
+def test_legacy_enrollment_without_format_row_stays_plain(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A board enrolled before the format table existed has no row: it is plain, and compact is refused on it."""
+    conn, fake = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        _seed(conn, [2])
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as c, kb.write_txn(c):
+        c.execute("DROP TABLE kanban_linear_out_format")
+    assert cli("linear-sync")["exit"] == 0                                     # legacy board, unchanged behaviour
+    with contextlib.closing(kb.connect()) as c:
+        assert lo.stored_index_format(c) == "plain"
+    _set_profile("compact")
+    start = len(fake.requests)
+    r = cli("linear-sync")
+    assert r["exit"] != 0 and "comment_index_format_mismatch" in r["stdout"] + r["stderr"]
+    assert fake.requests[start:] == []
+    with contextlib.closing(kb.connect()) as c:
+        assert lo.stored_index_format(c) == "plain"
+        assert c.execute("SELECT * FROM kanban_linear_out_format").fetchall() == []   # never written later
+
+
+def test_compact_profile_config_parsing():
+    from hermes_cli import kanban_backend_setting as kbs
+    ok = {"real_text": {"approved_ref": "1" * 18}, "send": "deferred"}
+    assert kbs.compact_enrollment({**ok, "enrollment_profile": "compact"}) is True
+    assert kbs.large_enrollment({**ok, "enrollment_profile": "compact"}) is True    # the large prerequisites hold
+    assert kbs.compact_enrollment({**ok, "enrollment_profile": "large"}) is False
+    assert kbs.compact_enrollment(ok) is False and kbs.compact_enrollment(None) is False
+    for bad in ({"enrollment_profile": "compact"}, {"send": "deferred", "enrollment_profile": "compact"},
+                {**ok, "enrollment_profile": "Compact"}, {**ok, "enrollment_profile": "ci2"}):
+        with pytest.raises(ValueError):
+            kbs.compact_enrollment(bad)
+
+
+def test_compact_without_prerequisites_refused(tmp_path, monkeypatch, all_assignees_spawnable):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=COMPACT)                 # no send: deferred
+    with contextlib.closing(conn):
+        _seed(conn, [2])
+    r = cli("linear-sync")
+    assert r["exit"] == 2 and "enrollment_profile" in r["stderr"]
+    assert _ops(fake) == [] and not fake.issues
+
+
+def test_bind_and_recovery_carry_compact_and_attribution(tmp_path, monkeypatch, all_assignees_spawnable):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + ATTR)
+    with contextlib.closing(conn):
+        _seed(conn, [2])
+    dry = cli("linear-sync", "--dry-run")
+    assert dry["exit"] == 0 and _ops(fake) == [] and not fake.issues, dry["stderr"][-600:]
+    assert cli("linear-sync")["exit"] == 0
+    with contextlib.closing(kb.connect()) as c:
+        unbound = lo.linear_gate(c).transport
+        tr = unbound.bind(c)
+        assert tr.compact_index and tr.large and tr.attribution
+        dry = unbound.bind(c, dry_run=True)
+        assert isinstance(dry, lt.DryRunTransport) and dry.compact_index
+    rec = unbound.bind_recovery()
+    assert rec.compact_index and rec.large
+
+
+def test_compact_transport_refuses_plain_index_on_the_wire():
+    tr = object.__new__(lt.LinearTransport)                                  # no viewer query: the decoder only
+    plain = {"metadata": {"schema": lt.SCHEMA, "comments": {}}}
+    with pytest.raises(lt.TransportRefused, match="comment_index_refused"):
+        tr._decode_reply({"data": [plain]})
+    other = {"metadata": {"schema": "other", "comments": {}}}
+    tr._decode_reply(other)                                                    # not our record: left alone
 
 
 def test_over_cap_labels_refused_before_enrollment(tmp_path, monkeypatch, all_assignees_spawnable):
-    _compact(monkeypatch, attribution=True)
-    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE + ATTR)
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + ATTR)
     with contextlib.closing(conn):
         _seed(conn, [ci.MAX_LABELS + 1], authors=tuple(f"lane{i}" for i in range(ci.MAX_LABELS + 1)))
     r = cli("linear-sync")
@@ -278,3 +349,22 @@ def test_card_admission_675(tmp_path, monkeypatch, all_assignees_spawnable, card
         got = lo._size_refusal(conn, large=True, compact=True)
         assert bool(got) is refused
         assert lo._size_refusal(conn, large=True)                         # the plain large profile still refuses
+
+
+def test_label_cap_counts_included_cohort_and_retained(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The 64-label cap reads the included cohort only (an excluded done card with 65 labels does not refuse) and
+    counts retained comments (they stay in the index)."""
+    conn, _ = _configured(tmp_path, monkeypatch)
+    with contextlib.closing(conn):
+        _seed(conn, [1, ci.MAX_LABELS + 1], authors=tuple(f"lane{i}" for i in range(ci.MAX_LABELS + 2)))
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done' WHERE id = 't_00000001'")
+        assert lo._size_refusal(conn, large=True, compact=True, attribution=True) is None
+        with kb.write_txn(conn):
+            conn.execute("CREATE TABLE kanban_capture_retained (comment_id INTEGER PRIMARY KEY, task_id TEXT NOT "
+                         "NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            conn.executemany("INSERT INTO kanban_capture_retained VALUES (?, 't_00000000', ?, 'gone', 1700000000)",
+                             ((i, f"ret{i}") for i in range(1, ci.MAX_LABELS + 1)))
+        got = lo._size_refusal(conn, large=True, compact=True, attribution=True)
+        assert got and "author label" in got
+        assert lo._size_refusal(conn, large=True, compact=True, attribution=False) is None

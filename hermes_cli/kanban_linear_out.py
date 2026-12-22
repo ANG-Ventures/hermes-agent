@@ -121,12 +121,17 @@ _SCHEMA = (
     # P2: the cards a fresh enrollment left out (not active, not a required parent of an included card). Rows are
     # only ever removed (reopen, a new prerequisite): a card created later is never in it, so it is included.
     "CREATE TABLE IF NOT EXISTS kanban_linear_out_excluded (card TEXT PRIMARY KEY)",
+    # t_eb9d3edf: the comment index wire format this enrollment's records are written in ('plain' | 'ci2'), written
+    # once in the enrollment's owner-row transaction; never changed. No row (an older enrollment): 'plain'.
+    "CREATE TABLE IF NOT EXISTS kanban_linear_out_format (singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
+    " comment_index TEXT NOT NULL CHECK (comment_index IN ('plain', 'ci2')))",
 )
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
-              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind")
+              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format")
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
+REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
 _EXCLUDED = cap.LINEAR_EXCLUDED_SELECT
 _has_excluded = cap.has_linear_exclusion_table
@@ -183,9 +188,21 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
     from hermes_cli import kanban_mirror_egress as eg
     conn.execute("BEGIN IMMEDIATE")
     try:
-        conn.execute(_SCHEMA[-1])
+        conn.execute(next(s for s in _SCHEMA if "kanban_linear_out_excluded" in s))
         cap.seed_linear_exclusions(conn)
         cards, most = cap.linear_enrollment_size(conn)
+        labels = 0
+        if compact:
+            # t_eb9d3edf: the index the compact record carries holds the included cohort's comments AND their
+            # retained (locally deleted) ones; count both, per card, for the comment count and the label cap.
+            # A file with no retained table gets an empty one for this count only (rolled back below).
+            conn.execute("CREATE TABLE IF NOT EXISTS kanban_capture_retained (comment_id INTEGER PRIMARY KEY, "
+                         "task_id TEXT NOT NULL, author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL)")
+            most, labels = conn.execute(
+                "SELECT COALESCE(MAX(n), 0), COALESCE(MAX(a), 0) FROM (SELECT COUNT(*) AS n, COUNT(DISTINCT "
+                "author) AS a FROM (SELECT task_id, author FROM task_comments UNION ALL SELECT task_id, author "
+                "FROM kanban_capture_retained) WHERE task_id NOT IN (SELECT card FROM kanban_linear_out_excluded) "
+                "GROUP BY task_id)").fetchone()
     finally:
         conn.execute("ROLLBACK")
     if compact and not large:
@@ -196,10 +213,7 @@ def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: boo
         return (f"refused ({REFUSE_TOO_LARGE}): {cards} active card(s) (cap {card_cap}) and up to {most} "
                 f"comment(s) on one of them (cap {comment_cap}); nothing enrolled, nothing sent")
     if compact and attribution:
-        # Every card's distinct author labels, excluded cards included (over-counts, never under-counts).
         from hermes_cli import kanban_linear_comment_index as ci
-        labels = conn.execute("SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(DISTINCT author) AS n "
-                              "FROM task_comments GROUP BY task_id)").fetchone()[0]
         if labels > ci.MAX_LABELS:
             return (f"refused ({REFUSE_TOO_LARGE}): up to {labels} distinct comment author label(s) on one card "
                     f"(cap {ci.MAX_LABELS}); nothing enrolled, nothing sent")
@@ -332,11 +346,43 @@ def _unenrolled_boards(conn: sqlite3.Connection) -> set[str]:
     return boards
 
 
+def index_format(compact: bool) -> str:
+    return "ci2" if compact else "plain"
+
+
+def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
+    """t_eb9d3edf: the comment index format this file's Linear records (live or retained) are in. None: the file has
+    no outbound Linear state at all (a fresh enrollment may pick). An enrollment, or a remote id map unenrol kept,
+    with no stored row is an older one: 'plain'. Archived rows that disagree with each other: 'conflict' (matches no
+    configuration, so every bind refuses)."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND "
+                                        "name LIKE 'kanban_linear_out%'")}
+    if "kanban_linear_out_format" in names:
+        row = conn.execute("SELECT comment_index FROM kanban_linear_out_format").fetchone()
+        if row:
+            return str(row[0])
+    if "kanban_linear_out_meta" in names and conn.execute("SELECT 1 FROM kanban_linear_out_meta").fetchone():
+        return "plain"
+    archived = {str(r[0]) for n in sorted(names)
+                if n.startswith("kanban_linear_out_unenrolled_") and n.endswith("_format")
+                for r in conn.execute(f'SELECT comment_index FROM "{n}"')}
+    if len(archived) > 1:
+        return "conflict"
+    if archived:
+        return archived.pop()
+    if ("kanban_linear_out_sent" in names and conn.execute("SELECT 1 FROM kanban_linear_out_sent").fetchone()) \
+            or _unenrolled_boards(conn):
+        return "plain"
+    return None
+
+
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
-           large: bool = False) -> cap.Enrollment:
+           large: bool = False, compact: bool = False, attribution: bool = False) -> cap.Enrollment:
     """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
     the slug written in the owner row (default: the board owning the file). A file whose owner row names another
-    board, or another enrollment, is refused."""
+    board, or another enrollment, is refused. ``compact`` (t_eb9d3edf): the ci2 comment index; the format is stored
+    in the owner-row transaction of a fresh enrollment, and a file whose records (live or retained) are in another
+    format is refused before anything is written."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     board = board or _board_of(conn) or ""
@@ -353,7 +399,13 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         if kept and kept != {board}:   # the remote id map unenrol kept is adopted only by the board that sent it
             raise LinearOutRefused(REFUSE_REPAIR, f"refused: this board file was enrolled for Linear as board(s) "
                                    f"{sorted(kept)!r}, not {board!r}; nothing changed")
-        too_large = _size_refusal(conn, large=large) if current is None else None
+        stored = stored_index_format(conn)
+        if stored is not None and stored != index_format(compact):
+            raise LinearOutRefused(REFUSE_FORMAT, f"refused ({REFUSE_FORMAT}): this board's Linear records use the "
+                                   f"{stored} comment index, the configuration asks for {index_format(compact)}; "
+                                   "the format of existing records never changes; nothing changed")
+        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution)
+                     if current is None else None)
         if too_large:
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         with _txn(conn):
@@ -363,6 +415,9 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
         with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
+            if stored is None:   # t_eb9d3edf: a file with no Linear records yet: its format, fixed from here on
+                conn.execute("INSERT OR IGNORE INTO kanban_linear_out_format (singleton, comment_index) VALUES (1, ?)",
+                             (index_format(compact),))
             if current is None:   # P2: a fresh enrollment takes the active cards and their required parents only
                 cap.seed_linear_exclusions(conn)
             if current is None and conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "

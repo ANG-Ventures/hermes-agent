@@ -5924,7 +5924,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         print(f"viewer: failed: {type(exc).__name__}: {exc}")
         return 3, None
     try:
-        lo.enroll(conn, enr["namespace"], board=board, large=tr.large)  # idempotent for the same namespace and board
+        lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
+                  compact=tr.compact_index, attribution=tr.attribution)   # t_eb9d3edf: format + label preflight
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:

@@ -284,29 +284,41 @@ class Unbound:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
     def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
-        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent)."""
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent).
+        t_eb9d3edf: the comment index format stored at enrollment must equal the configured one, checked before the
+        viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
         e = self.enrollment
+        large, compact = self._large(), self._compact()
+        if conn is not None:
+            stored = lo.stored_index_format(conn)
+            if stored is not None and stored != lo.index_format(compact):
+                raise TransportRefused(f"comment_index_format_mismatch: stored {stored}, configured "
+                                       f"{lo.index_format(compact)}")
         return (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
-            large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
-            verify_creator=settings.MORATORIUM_INTAKE_KEY in e)
+            large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
+            verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact)
 
     def _large(self) -> bool:
         e = self.enrollment
         if settings.ENROLLMENT_PROFILE_KEY not in e:
             return False
-        if (e[settings.ENROLLMENT_PROFILE_KEY] != settings.LARGE_ENROLLMENT
+        if (e[settings.ENROLLMENT_PROFILE_KEY] not in (settings.LARGE_ENROLLMENT, settings.COMPACT_ENROLLMENT)
                 or e.get("real_text") is not True or not settings.send_deferred(e)):
             raise TransportRefused("invalid_enrollment_profile")
         return True
 
+    def _compact(self) -> bool:
+        return self._large() and self.enrollment[settings.ENROLLMENT_PROFILE_KEY] == settings.COMPACT_ENROLLMENT
+
     def bind_recovery(self) -> "LinearTransport":
-        """Open a viewer-verified inventory reader without access to any SQLite connection."""
+        """Open a viewer-verified inventory reader without access to any SQLite connection. A compact board's reader
+        decodes ci2 and refuses a plain index; a plain board's reader refuses ci2 (see ``_decode_reply``)."""
         e = self.enrollment
         large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=large, large=large)
+                               real_text=large, large=large, compact_index=self._compact())
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
@@ -636,6 +648,10 @@ class LinearTransport:
                     meta["comments"] = ci.decode(meta["comments"])
                 except ci.IndexRefused as exc:
                     raise TransportRefused(f"comment_index_refused: {exc}") from None
+            elif (isinstance(meta, dict) and meta.get("schema") == SCHEMA and "comments" in meta
+                  and isinstance(meta["comments"], dict)):
+                # a compact board's record carrying a plain index: written by another format, never adopted
+                raise TransportRefused("comment_index_refused: plain_index_on_compact_board")
             for v in data.values():
                 self._decode_reply(v)
         elif isinstance(data, list):
