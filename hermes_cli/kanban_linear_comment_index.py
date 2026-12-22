@@ -16,6 +16,7 @@ import uuid
 
 PREFIX, VERSION = "ci2:", 2
 F_ATTR = 1
+F_MIXED = 4  # For mixed approval history only: len(table) denotes a plain entry with no timestamp.
 MAX_ENTRIES = 100_000
 MAX_LABELS = 64                  # distinct attribution labels per record; checked before any enrollment write
 MAX_ENCODED = 1_000_000          # chars, checked before any decode work
@@ -84,13 +85,14 @@ def _uuid_bytes(s) -> bytes:
     return u.bytes
 
 
-def attributed_shape(index: dict) -> bool:
-    """True when every entry carries a/t, False when none does; a mixed index is refused (never dropped)."""
+def _flags(index: dict) -> int:
     shapes = {tuple(e) if isinstance(e, dict) else None for e in index.values()}
     if shapes <= {tuple(_KEYS_PLAIN)}:
-        return False
+        return 0
     if shapes == {tuple(_KEYS_ATTR)}:
-        return True
+        return F_ATTR
+    if shapes == {tuple(_KEYS_ATTR), tuple(_KEYS_PLAIN)}:
+        return F_ATTR | F_MIXED
     raise IndexRefused("entry_shape")
 
 
@@ -101,7 +103,8 @@ def labels(index: dict) -> set:
 def encode(index: dict) -> str:
     if not isinstance(index, dict) or len(index) > MAX_ENTRIES:
         raise IndexRefused("index_shape")
-    attributed = attributed_shape(index)
+    flags = _flags(index)
+    attributed = bool(flags & F_ATTR)
     keys = []
     for k in index:
         if not isinstance(k, str) or not _LOCAL.fullmatch(k):
@@ -111,7 +114,7 @@ def encode(index: dict) -> str:
     table, lab_ix = [], {}
     for k in keys:
         e = index[str(k)]
-        if attributed:
+        if "a" in e:
             a, t = e["a"], e["t"]
             if not isinstance(a, str) or not _AUTHOR.fullmatch(a):
                 raise IndexRefused("author")
@@ -122,7 +125,7 @@ def encode(index: dict) -> str:
                 table.append(a)
     if len(table) > MAX_LABELS:
         raise LabelLimitExceeded(f"too_many_labels ({len(table)} > {MAX_LABELS})")
-    out = bytearray([VERSION, F_ATTR if attributed else 0])
+    out = bytearray([VERSION, flags])
     if attributed:
         _uv(len(table), out)
         for a in table:
@@ -137,6 +140,9 @@ def encode(index: dict) -> str:
         out += _uuid_bytes(e["id"])
         out += _digest_bytes(e["1"])
         if attributed:
+            if "a" not in e:
+                _uv(len(table), out)
+                continue
             _uv(lab_ix[e["a"]], out)
             d = e["t"] - prev_t
             prev_t = e["t"]
@@ -161,7 +167,7 @@ def decode(s) -> dict:
         raise IndexRefused("encoded_noncanonical")
     if len(buf) < 2 or buf[0] != VERSION:
         raise IndexRefused("unsupported_version")
-    if buf[1] & ~F_ATTR:
+    if buf[1] not in (0, F_ATTR, F_ATTR | F_MIXED):
         raise IndexRefused("unsupported_flags")
     attributed = bool(buf[1] & F_ATTR)
     i, table = 2, []
@@ -202,6 +208,9 @@ def decode(s) -> dict:
         i += 48
         if attributed:
             li, i = _ruv(buf, i)
+            if buf[1] & F_MIXED and li == len(table):
+                res[str(cur)] = e
+                continue
             zz, i = _ruv(buf, i)
             t += (zz >> 1) ^ -(zz & 1)
             if li >= len(table) or not 0 < t <= CREATED_AT_MAX:
@@ -210,6 +219,8 @@ def decode(s) -> dict:
         res[str(cur)] = e
     if i != len(buf):
         raise IndexRefused("trailing")
-    if attributed and set(table) != {e["a"] for e in res.values()}:
+    if _flags(res) != buf[1]:
+        raise IndexRefused("noncanonical_flags")
+    if attributed and set(table) != labels(res):
         raise IndexRefused("unused_label")
     return res

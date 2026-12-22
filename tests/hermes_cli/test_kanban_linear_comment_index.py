@@ -94,7 +94,7 @@ def test_encode_refusals():
     e = lt.comment_entry(str(uuid.UUID(int=1, version=4)), "x", ("a", 1_700_000_000))
     p = lt.comment_entry(str(uuid.UUID(int=2, version=4)), "y", None)
     bad = [
-        {"1": e, "2": p},                                        # mixed attributed/plain: refused, never dropped
+        {"1": e, "2": {**p, "a": "partial"}},
         {"01": p}, {"-1": p}, {1: p},                            # local ids
         {"1": {**p, "id": "ABCDEF00-0000-4000-8000-000000000002"}}, {"1": {**p, "1": p["1"][:-1]}},
         {"1": {**e, "a": "bad label!"}}, {"1": {**e, "t": True}}, {"1": {**e, "t": 0}},
@@ -347,6 +347,35 @@ def test_compact_growing_label_table_is_size_refusal():
         tr._wire_meta(meta)
     assert tr.size_refused(str(err.value))
     assert "too_many_labels" in str(err.value)
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_compact_attribution_toggle(tmp_path, monkeypatch, all_assignees_spawnable, approved):
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + COMPACT + (ATTR if approved else ""))
+    with contextlib.closing(conn):
+        _seed(conn, [1])
+    assert cli("linear-sync")["exit"] == 0
+    old = ci.decode(_stored_meta(fake)["comments"])
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(ATTR, "") if approved else cfg.read_text() + ATTR)
+    with contextlib.closing(kb.connect()) as c, kb.write_txn(c):
+        c.execute("INSERT INTO task_comments (id, task_id, author, body, created_at) "
+                  "VALUES (5, 't_00000000', 'a', 'late', 1790000000)")
+    for _ in range(2):
+        step = cli("linear-sync")
+        assert step["exit"] == 0, step
+        now = ci.decode(_stored_meta(fake)["comments"])
+        assert ("a" in now.pop("5")) is not approved
+        assert now == old and len(fake.comments) == 2
+
+
+@pytest.mark.parametrize("bad", [None, "ci3:abc", [], 1])
+def test_compact_refuses_unknown_index(bad):
+    tr = object.__new__(lt.LinearTransport)
+    tr.namespace = "ours"
+    node = {"url": lt.URL_ROOT + "ours/t_12345678", "metadata": {"schema": lt.SCHEMA, "comments": bad}}
+    with pytest.raises(lt.TransportRefused, match="comment_index_refused"):
+        tr._decode_reply(node)
 
 
 def test_compact_ignores_other_namespace_metadata():

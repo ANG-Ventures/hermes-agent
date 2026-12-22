@@ -653,10 +653,8 @@ class LinearTransport:
                     meta["comments"] = ci.decode(meta["comments"])
                 except ci.IndexRefused as exc:
                     raise TransportRefused(f"comment_index_refused: {exc}") from None
-            elif (isinstance(meta, dict) and meta.get("schema") == SCHEMA and "comments" in meta
-                  and isinstance(meta["comments"], dict)):
-                # a compact board's record carrying a plain index: written by another format, never adopted
-                raise TransportRefused("comment_index_refused: plain_index_on_compact_board")
+            elif isinstance(meta, dict) and "comments" in meta:
+                raise TransportRefused("comment_index_refused: unsupported_compact_index")
             for v in data.values():
                 self._decode_reply(v)
         elif isinstance(data, list):
