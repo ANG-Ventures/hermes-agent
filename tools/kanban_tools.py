@@ -1317,13 +1317,15 @@ def _handle_request_review(args: dict, **kw) -> str:
     # Reviewer is model-supplied free text stored durably on the event payload.
     reviewer = _redact_opt(args.get("reviewer") or None)
     if reviewer:
+        from hermes_cli.kanban_db import is_human_reviewer
         from hermes_cli.profiles import list_profile_names, profile_exists
 
         # A non-profile reviewer would park the card in `review` on an assignee
-        # the dispatcher can never spawn (#106163).
-        _check(profile_exists(reviewer),
+        # the dispatcher can never spawn (#106163); 'human' does so on purpose.
+        _check(is_human_reviewer(reviewer) or profile_exists(reviewer),
                f"reviewer profile {reviewer!r} is not installed. "
-               f"Installed profiles: {', '.join(list_profile_names())}")
+               f"Installed profiles: {', '.join(list_profile_names())}; "
+               "or 'human' / 'human:<name>' for a human reviewer")
     with _board(args.get("board"), verb="request-review", card_ids=(tid,)) as (kb, conn):
         refusal = _live_comments_refusal(conn, tid, "kanban_request_review")
         if refusal:
@@ -1467,6 +1469,24 @@ def _read_attach_source_path(raw: str, max_bytes: int) -> bytes:
         return fh.read(max_bytes + 1)
 
 
+def _read_attach_backend_path(raw: str, max_bytes: int, task_id: str) -> bytes:
+    """Read a ``kanban_attach`` source file where the agent's terminal runs (ssh pool host,
+    container), through the environment ``read_file`` uses. The agent host is never read: the
+    same path there may be a different file."""
+    import tempfile
+    from pathlib import Path
+    from tools import file_tools
+
+    ops = file_tools._get_file_ops(task_id)
+    expanded = ops._expand_path(raw)
+    if not expanded.startswith("/"):
+        raise ValueError(f"path must be absolute: {raw!r}")
+    with tempfile.TemporaryDirectory(prefix="hermes-attach-") as tmp:
+        dest = Path(tmp) / "file"
+        ops.env.fetch_file(expanded, dest, max_bytes=max_bytes)
+        return dest.read_bytes()
+
+
 @_kanban_handler("kanban_attach")
 def _handle_attach(args: dict, **kw) -> str:
     """Attach a file to a task, read byte-exact from ``path`` or decoded from base64."""
@@ -1487,30 +1507,26 @@ def _handle_attach(args: dict, **kw) -> str:
            "expected_sha256 must be a non-empty hex SHA-256 string when supplied "
            "(omit it to attach a path unverified); nothing stored")
     if has_path:
-        # ``path`` is read in THIS (host) process. With a docker/modal/ssh terminal
-        # backend the file the agent created lives in that environment, and the
-        # same absolute path on the host may be a different file: only a digest
-        # computed where the file was written proves the host bytes are that file,
-        # so fail closed without one. config.yaml ``terminal.backend`` is bridged
-        # into TERMINAL_ENV lazily, on first terminal use, and overrides a stale
-        # exported value.
+        # config.yaml ``terminal.backend`` is bridged into TERMINAL_ENV lazily, on
+        # first terminal use, and overrides a stale exported value.
         try:
             from tools.terminal_tool import _ensure_terminal_env_bridged
             _ensure_terminal_env_bridged()
         except Exception:
             logger.debug("kanban_attach: terminal config bridge unavailable", exc_info=True)
-        backend = (os.environ.get("TERMINAL_ENV") or "local").strip().lower()
-        _check(backend in ("", "local") or expected is not None,
-               f"kanban_attach: remote-path-unverified: the terminal backend is {backend!r}, "
-               f"so path is read on the agent host, not where the file was written. Pass "
-               "expected_sha256 (sha256sum of the file in the terminal) or use content_base64.")
+        backend = (os.environ.get("TERMINAL_ENV") or "local").strip().lower() or "local"
         # The bytes never pass through the model: a model re-emitting a file as
         # base64 transcribes it token by token and drops or invents characters on
         # larger payloads (t_31148bf8).
         try:
-            data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
-        except (OSError, ValueError) as e:
-            raise _Reject(f"kanban_attach: cannot read path: {e}")
+            if backend == "local":
+                data = _read_attach_source_path(source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES)
+            else:
+                data = _read_attach_backend_path(
+                    source_path, kb.KANBAN_ATTACHMENT_MAX_BYTES, kw.get("task_id") or "default")
+        except Exception as e:  # a backend that cannot start raises its own types
+            where = "" if backend == "local" else f" on the {backend!r} terminal backend"
+            raise _Reject(f"kanban_attach: cannot read path{where}: {e}; nothing stored")
         filename = args.get("filename") or os.path.basename(os.path.expanduser(source_path))
     else:
         filename = args.get("filename")

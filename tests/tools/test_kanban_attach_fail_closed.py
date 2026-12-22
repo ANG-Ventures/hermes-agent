@@ -64,31 +64,115 @@ def test_trailing_space_path_that_does_not_exist_is_refused(worker_env, tmp_path
     assert _stored(worker_env) == []
 
 
-@pytest.mark.parametrize("backend", ["docker", "ssh", "modal"])
-def test_remote_backend_path_without_digest_is_refused(worker_env, tmp_path, monkeypatch, backend):
-    """#1024 L1331: on a remote terminal the host file may be a different file."""
+WORKER_DIR = "/srv/worker-only"  # exists only inside the fake backend
+
+
+@pytest.fixture
+def remote(monkeypatch, tmp_path):
+    """An ssh backend whose filesystem is not this host's: WORKER_DIR resolves only through its
+    ``execute``. The real ``fetch_file`` shell command runs against it."""
+    import subprocess
+    from tools import file_tools, terminal_tool
+    from tools.environments.base import BaseEnvironment
+
+    root = tmp_path / "pool-host"
+    root.mkdir()
+
+    class PoolHost(BaseEnvironment):
+        def cleanup(self):
+            pass
+
+        def execute(self, command, cwd="", **_kw):
+            done = subprocess.run(
+                ["bash", "-c", command.replace(WORKER_DIR, str(root))], capture_output=True, text=True,
+                env={"PATH": "/usr/bin:/bin", "HOME": WORKER_DIR})
+            return {"output": done.stdout, "returncode": done.returncode}
+
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setattr(terminal_tool, "_active_environments", {"default": PoolHost(cwd="/", timeout=30)})
+    monkeypatch.setattr(file_tools, "_file_ops_cache", {})
+    return root
+
+
+@pytest.mark.parametrize("prefix", [WORKER_DIR, "~"])
+def test_remote_backend_path_is_read_where_the_worker_runs(worker_env, remote, prefix):
+    """t_557cc7e2: 1,164 of 1,983 worker attach calls failed because the agent host was read."""
     from tools import kanban_tools as kt
 
-    monkeypatch.setenv("TERMINAL_ENV", backend)
-    src = tmp_path / "artifact.txt"
-    src.write_bytes(b"host bytes")
-    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(src)}))
-    assert "remote-path-unverified" in out.get("error", ""), out
+    payload = bytes(range(256)) * 32
+    (remote / "my report.bin").write_bytes(payload)
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{prefix}/my report.bin"}))
+    assert out.get("ok") is True, out
+    assert out["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert _stored(worker_env) == [payload]
+
+
+def test_remote_backend_never_attaches_the_agent_hosts_file(worker_env, remote, tmp_path, monkeypatch):
+    """#1024 L1331: the same path on the agent host may be a different file."""
+    from tools import kanban_tools as kt
+
+    host_dir = tmp_path / "shared-name"
+    host_dir.mkdir()
+    (host_dir / "artifact.txt").write_bytes(b"host bytes")
+    monkeypatch.setitem(globals(), "WORKER_DIR", str(host_dir))
+    (remote / "artifact.txt").write_bytes(b"worker bytes")
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(host_dir / "artifact.txt")}))
+    assert out.get("ok") is True, out
+    assert _stored(worker_env) == [b"worker bytes"]
+
+
+def test_remote_backend_digest_is_checked_against_the_workers_bytes(worker_env, remote):
+    from tools import kanban_tools as kt
+
+    (remote / "a.txt").write_bytes(b"worker bytes")
+    args = {"task_id": worker_env, "path": f"{WORKER_DIR}/a.txt"}
+    out = json.loads(kt._handle_attach({**args, "expected_sha256": "0" * 64}))
+    assert "does not match" in out.get("error", ""), out
+    assert _stored(worker_env) == []
+    out = json.loads(kt._handle_attach(
+        {**args, "expected_sha256": hashlib.sha256(b"worker bytes").hexdigest()}))
+    assert out.get("ok") is True, out
+
+
+@pytest.mark.parametrize("path, reason", [
+    (f"{WORKER_DIR}/missing.txt", "missing, not a regular file, or unreadable"),
+    ("report.txt", "path must be absolute"),
+])
+def test_remote_backend_unreadable_path_says_where_it_looked(worker_env, remote, path, reason):
+    from tools import kanban_tools as kt
+
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": path}))
+    assert reason in out.get("error", "") and "'ssh'" in out["error"], out
     assert _stored(worker_env) == []
 
 
-def test_remote_backend_path_with_matching_digest_attaches(worker_env, tmp_path, monkeypatch):
+def test_remote_backend_oversize_file_names_the_cap(worker_env, remote, monkeypatch):
+    from hermes_cli import kanban_db as kb
     from tools import kanban_tools as kt
 
-    monkeypatch.setenv("TERMINAL_ENV", "docker")
-    src = tmp_path / "artifact.txt"
-    src.write_bytes(b"same bytes")
-    out = json.loads(kt._handle_attach({
-        "task_id": worker_env, "path": str(src),
-        "expected_sha256": hashlib.sha256(b"same bytes").hexdigest(),
-    }))
+    monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 1024 * 1024)
+    (remote / "at-cap.bin").write_bytes(b"x" * (1024 * 1024))
+    (remote / "over.bin").write_bytes(b"x" * (1024 * 1024 + 1))
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/over.bin"}))
+    assert "exceeds the 1 MB" in out.get("error", "") and "nothing stored" in out["error"], out
+    assert _stored(worker_env) == []
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/at-cap.bin"}))
     assert out.get("ok") is True, out
-    assert _stored(worker_env) == [b"same bytes"]
+
+
+def test_remote_backend_that_cannot_start_never_falls_back_to_the_host(worker_env, tmp_path, monkeypatch):
+    from tools import file_tools, kanban_tools as kt
+
+    def down(_task_id="default"):
+        raise RuntimeError("ssh: connect to host pool: timed out")
+
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setattr(file_tools, "_get_file_ops", down)
+    src = tmp_path / "artifact.txt"
+    src.write_bytes(b"host bytes")
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(src)}))
+    assert "timed out" in out.get("error", ""), out
+    assert _stored(worker_env) == []
 
 
 def test_local_backend_path_needs_no_digest(worker_env, tmp_path):
@@ -99,9 +183,9 @@ def test_local_backend_path_needs_no_digest(worker_env, tmp_path):
     assert json.loads(kt._handle_attach({"task_id": worker_env, "path": str(src)})).get("ok") is True
 
 
-def test_config_selected_remote_backend_beats_stale_local_env(worker_env, tmp_path, monkeypatch):
+def test_config_selected_remote_backend_beats_stale_local_env(worker_env, remote, tmp_path, monkeypatch):
     """FleetReview #1362 (202955d7): config.yaml ``terminal.backend: docker``
-    reaches TERMINAL_ENV only through the terminal's lazy bridge. The guard must
+    reaches TERMINAL_ENV only through the terminal's lazy bridge. The read must
     run that bridge, not trust a stale ``TERMINAL_ENV=local``."""
     import os
     from pathlib import Path
@@ -111,8 +195,7 @@ def test_config_selected_remote_backend_beats_stale_local_env(worker_env, tmp_pa
     (Path(os.environ["HERMES_HOME"]) / "config.yaml").write_text("terminal:\n  backend: docker\n")
     monkeypatch.setenv("TERMINAL_ENV", "local")
     monkeypatch.setattr(tt, "_terminal_config_bridge_attempted", False)
-    src = tmp_path / "artifact.txt"
-    src.write_bytes(b"host bytes")
-    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": str(src)}))
-    assert "remote-path-unverified" in out.get("error", ""), out
-    assert _stored(worker_env) == []
+    (remote / "artifact.txt").write_bytes(b"worker bytes")
+    out = json.loads(kt._handle_attach({"task_id": worker_env, "path": f"{WORKER_DIR}/artifact.txt"}))
+    assert out.get("ok") is True, out
+    assert _stored(worker_env) == [b"worker bytes"]
