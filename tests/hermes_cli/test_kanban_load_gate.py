@@ -245,6 +245,17 @@ def test_count_spawnable_demand(kanban_home, monkeypatch):
         assert kb.count_spawnable_demand(conn) == 0
 
 
+def test_operator_only_card_is_not_demand(kanban_home, monkeypatch):
+    """A ready ``no_worker`` card is never spawned, so it must not make a board look starved (t_2ce8f50b)."""
+    _board_with_ready(kanban_home, monkeypatch, 2)
+    with kb.connect_closing() as conn:
+        first, second = [r[0] for r in conn.execute("SELECT id FROM tasks ORDER BY id")]
+        conn.execute("UPDATE tasks SET no_worker = 1 WHERE id = ?", (first,))
+        assert kb.count_spawnable_demand(conn, default_assignee="daedalus") == 1
+        conn.execute("UPDATE tasks SET no_worker = 1, assignee = NULL WHERE id = ?", (second,))
+        assert kb.count_spawnable_demand(conn, default_assignee="daedalus") == 0
+
+
 def test_sample_cpu_busy_delta(monkeypatch):
     import collections
     import sys
