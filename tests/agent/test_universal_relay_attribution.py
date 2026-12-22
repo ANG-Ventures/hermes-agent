@@ -233,6 +233,44 @@ def test_forged_external_receipt_ignored(recorded, provider, base_url):
     assert getattr(agent, "_api_call_recording_failures", 0) == 0
 
 
+# ---- wire fingerprint: only registry-named relays take the raw-response path -------------------------
+
+def _wire_client(base_url, headers=None):
+    """A REAL SDK client that records each request's headers as sent on the wire."""
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(200, headers=dict(headers or {}), json=_completion_body(10, 1))
+
+    client = openai.OpenAI(api_key="test-not-a-secret", base_url=base_url, max_retries=0,
+                           http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    return client, sent
+
+
+@pytest.mark.parametrize("provider,base_url", [
+    ("openrouter", "https://openrouter.ai/api/v1"),     # third-party API
+    ("cpa", "https://evil.example/v1"),                 # cpa NAME pointed off its registered endpoint
+    ("custom:foo", "http://127.0.0.1:9999/v1"),         # unregistered local endpoint
+])
+def test_third_party_lane_takes_plain_create_path(recorded, provider, base_url):
+    """Main's exact request: plain ``.create(...)``, no SDK raw-response marker on the wire."""
+    client, sent = _wire_client(base_url, {"x-pool-served-by": IDX_A, "x-pool-route-id": RID_A})
+    _nonstream(_agent(provider, base_url), client)
+    assert len(sent) == 1 and "x-stainless-raw-response" not in sent[0]
+    assert "with_raw_response" not in vars(client.chat.completions)   # cached_property never built
+    assert recorded[0]["served_by_receipt"] is None
+
+
+def test_registered_relay_takes_raw_path_and_records_receipt(recorded):
+    """cpa on its registered endpoint: the raw path (whose marker header the SDK adds) and the receipt."""
+    client, sent = _wire_client(CPA_URL, {"x-pool-served-by": IDX_A, "x-pool-route-id": RID_A})
+    resp = _nonstream(_agent("cpa", CPA_URL), client)
+    assert sent[0].get("x-stainless-raw-response") == "true"
+    assert resp.choices[0].message.content == "ok"
+    assert _row(recorded[0]) == ("cpa", None, "wire", RID_A, IDX_A)
+
+
 # ---- fallback + Claude unchanged ---------------------------------------------------------------------
 
 def test_cpa_failure_then_claude_fallback_each_attempt_own_receipt(recorded):

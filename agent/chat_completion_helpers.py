@@ -209,6 +209,20 @@ def _is_openai_sdk_client(client: Any) -> bool:
     return completions is not None and type(completions).__module__.startswith("openai.")
 
 
+def _receipt_relay_lane(agent: Any, client: Any) -> bool:
+    """t_10506713: a real OpenAI SDK call whose dialed route the registry names as a fleet
+    relay or pinned face (``receipt_relay_class``, the check that trusts its receipt).
+    Any error -> False: the call keeps main's plain ``.create(...)`` path."""
+    try:
+        if not _is_openai_sdk_client(client):
+            return False
+        route = _serving_route(agent)
+        return bool(receipt_relay_class(
+            str(route.get("provider") or "").strip().lower(), route.get("base_url")))
+    except Exception:
+        return False
+
+
 def _single_receipt(headers: dict[str, str], name: str) -> tuple[bool, Optional[str]]:
     """``(present, value)`` of one receipt header. A repeated header (httpx joins the
     values with ``,``) naming two DIFFERENT values is a conflicting receipt: present,
@@ -1671,23 +1685,25 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
-    if duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
-        # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
-        raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
-        return duet_receipt.stamp(raw_response.parse(), duet_receipt.snapshot(raw_response))
     if (str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS
-            or _is_openai_sdk_client(request_client)):
+            or _receipt_relay_lane(agent, request_client)):
         # _create_request_openai_client is the sole make_client supplied here;
         # it returns the OpenAI SDK client (or a test Mock, which never routes a
         # real pooled call). The SDK guarantees with_raw_response + parse().
-        # Every real-SDK lane takes this path (t_10506713): a relay's serving-seat
-        # receipt is read off the response on ANY provider, never a per-lane branch;
-        # a lane that sends no receipt records NULL.
+        # t_10506713: beyond the pooled lanes, ONLY a lane whose dialed origin the
+        # registry names as a fleet relay / pinned face (receipt_relay_class, the
+        # same check that trusts the receipt) takes this path. with_raw_response
+        # adds ``X-Stainless-Raw-Response: true`` to the request, so every other
+        # lane keeps main's plain ``.create(...)`` and its exact wire bytes.
         raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
         parse = getattr(raw_response, "parse", None)
         # A patched SDK ``create`` (test stand-in) already returns the parsed body.
         response = parse() if callable(parse) else raw_response
         return _stamp_pool_headers(response, _snapshot_pool_headers(raw_response))
+    if duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
+        # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
+        raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
+        return duet_receipt.stamp(raw_response.parse(), duet_receipt.snapshot(raw_response))
     return request_client.chat.completions.create(**api_kwargs)
 
 

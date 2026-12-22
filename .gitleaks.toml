@@ -126,7 +126,6 @@ paths = [
   '''tests/scripts/test_release_channels\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_cross_process_orphan_ownership\.py''',  # upstream test fixture (fake credential literal)
   '''tests/tui_gateway/test_multi_profile_hosting_fail_closed\.py''',  # upstream test fixture (fake credential literal)
-  '''tests/agent/test_operator_cpa_replay\.py''',  # t_10506713: CPA receipts replay (inert loopback rig, test/cpa_served_attempt_test.go); `auth_index` = 16-hex opaque seat index, not a credential
   '''ui-tui/src/__tests__/useSessionLifecycleStoredSid\.test\.ts''',  # upstream test fixture (fake credential literal)             # Algolia DocSearch SEARCH-ONLY apiKey — public by design in every Docusaurus site
 ]
 # Regex allowlist — SOURCE files keep full scanning EXCEPT public OAuth *client
@@ -140,4 +139,9 @@ regexTarget = "line"
 regexes = [
   '''_OAUTH_CLIENT_ID\s*=\s*["'][^"']+["']''',
   '''client_id\s*=\s*["']?[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}["']?''',
+  # t_10506713: tests/agent/test_operator_cpa_replay.py replays CPA receipts from an inert loopback
+  #   rig; its `auth_index` values are 16-lowercase-hex test seat indexes, one per line. The CI pin
+  #   (gitleaks 8.18.4) has no path-AND-regex allowlist, so the regex is the narrow part: it allows
+  #   ONLY a line whose entire content is one such index, so nothing else can ride on that line.
+  '''^\s*'auth_index': '[0-9a-f]{16}',$''',
 ]

@@ -270,7 +270,7 @@ def test_committed_claude_fixture_reconciles_through_sdk_to_sqlite(bb):
 @pytest.mark.parametrize("lane", ["openai-elr", "gemini-elr", "claude-elr"])
 def test_success_retry_failed_and_no_dispatch_reconcile_exactly(bb, lane):
     relay = _Relay(ROLE[lane])
-    k1, k2 = ("sub-vps-1", "sub-vps-2") if lane == "claude-elr" else ("kyzcreig", "sciencebio")
+    k1, k2 = ("sub-vps-1", "sub-vps-2") if lane == "claude-elr" else ("persona-a", "persona-c")
     replies = [
         relay.answer([("serve", k1, _body(11, 1))]),                                    # success
         relay.answer([("retry", k1, 429, "rate_limited"), ("serve", k2, _body(22, 1))]),  # relay-side retry
@@ -299,8 +299,8 @@ def test_success_retry_failed_and_no_dispatch_reconcile_exactly(bb, lane):
 def test_streams_served_and_interrupted_after_commit(bb, lane, monkeypatch):
     relay = _Relay(ROLE[lane])
     first = b'data: {"id":"c","object":"chat.completion.chunk","created":0,"model":"m","choices":[]}\n\n'
-    replies = [relay.answer([("serve", "kyzcreig", _sse(9))]),
-               relay.answer([("cut", "amplifesci", first)])]
+    replies = [relay.answer([("serve", "persona-a", _sse(9))]),
+               relay.answer([("cut", "persona-b", first)])]
     agent = _agent(lane)
     client = _client(ELR[lane], replies)
     _stream(agent, client, monkeypatch)
@@ -308,23 +308,23 @@ def test_streams_served_and_interrupted_after_commit(bb, lane, monkeypatch):
     rows = bb()
     finals = _reconcile(relay, rows, seat_on_row=lambda f: f.get("status") == 200)
     assert [f["outcome"] for f in finals] == ["served", "interrupted"]
-    assert [(r[2], r[4]) for r in rows] == [(f"{ROLE[lane]}:kyzcreig", 200),
-                                            (f"{ROLE[lane]}:amplifesci", None)]
+    assert [(r[2], r[4]) for r in rows] == [(f"{ROLE[lane]}:persona-a", 200),
+                                            (f"{ROLE[lane]}:persona-b", None)]
     assert rows[1][5] != HARNESS_RID   # the interrupted attempt keeps the relay's id, not the harness one
 
 
 # ---- rejection: wrong role, forged origin, unregistered lane, bad ids --------------------------------
 
 @pytest.mark.parametrize("lane,seat", [
-    ("openai-elr", "gemini-credit:kyzcreig"), ("openai-elr", "credit:sub-vps-1"),
-    ("gemini-elr", "openai-credit:kyzcreig"), ("claude-elr", "openai-credit:kyzcreig"),
+    ("openai-elr", "gemini-credit:persona-a"), ("openai-elr", "credit:sub-vps-1"),
+    ("gemini-elr", "openai-credit:persona-a"), ("claude-elr", "openai-credit:persona-a"),
     ("claude-elr", "sub-vps-3"),                 # a bare pool sub key is no credit seat
-    ("openai-elr", "openai-credit:"), ("openai-elr", "openai-credit:Kyz"), ("openai-elr", "kyzcreig"),
+    ("openai-elr", "openai-credit:"), ("openai-elr", "openai-credit:Persona-A"), ("openai-elr", "persona-a"),
     ("gemini-elr", "gemini-credit:a b"), ("gemini-elr", "none"),
 ])
 def test_wrong_role_or_malformed_seat_is_null_and_counted(bb, lane, seat):
     relay = _Relay(ROLE[lane])
-    good = relay.answer([("serve", "kyzcreig" if lane != "claude-elr" else "sub-vps-1", _body())])
+    good = relay.answer([("serve", "persona-a" if lane != "claude-elr" else "sub-vps-1", _body())])
     agent = _agent(lane, ELR[lane])
     _call(agent, _client(ELR[lane], [good], mutate=lambda h: {**h, "x-pool-served-by": seat}))
     (row,) = bb()
@@ -338,7 +338,7 @@ def test_wrong_role_or_malformed_seat_is_null_and_counted(bb, lane, seat):
 ])
 def test_forged_origin_receipt_ignored(bb, lane, base_url):
     relay = _Relay(ROLE[lane])
-    good = relay.answer([("serve", "kyzcreig" if lane != "claude-elr" else "sub-vps-1", _body())])
+    good = relay.answer([("serve", "persona-a" if lane != "claude-elr" else "sub-vps-1", _body())])
     agent = _agent(lane, base_url)
     _call(agent, _client(base_url if lane != "claude-elr" else "http://127.0.0.1:9999/v1", [good]))
     (row,) = bb()
@@ -351,7 +351,7 @@ def test_unregistered_lane_is_never_trusted(bb, registered):
     del registered["gemini-elr"]
     relay = _Relay("gemini-credit")
     agent = _agent("gemini-elr")
-    _call(agent, _client(ELR["gemini-elr"], [relay.answer([("serve", "kyzcreig", _body())])]))
+    _call(agent, _client(ELR["gemini-elr"], [relay.answer([("serve", "persona-a", _body())])]))
     (row,) = bb()
     assert (row[2], row[5]) == (None, HARNESS_RID)
     assert rh.receipt_relay_class("custom:openai-elr", ELR["openai-elr"]) == ""   # no alias guessing
@@ -360,11 +360,11 @@ def test_unregistered_lane_is_never_trusted(bb, registered):
 @pytest.mark.parametrize("rid", ["h" + "a" * 32, "A" * 32, "a" * 31, "a" * 32 + ",b" + "b" * 31])
 def test_credit_route_id_must_be_bare_relay_hex32(bb, rid):
     relay = _Relay("openai-credit")
-    good = relay.answer([("serve", "kyzcreig", _body())])
+    good = relay.answer([("serve", "persona-a", _body())])
     agent = _agent("openai-elr")
     _call(agent, _client(ELR["openai-elr"], [good], mutate=lambda h: {**h, "x-pool-route-id": rid}))
     (row,) = bb()
-    assert (row[2], row[5]) == ("openai-credit:kyzcreig", None)   # NULL, never the harness id
+    assert (row[2], row[5]) == ("openai-credit:persona-a", None)   # NULL, never the harness id
     assert agent._api_call_recording_failures == 1
 
 
@@ -376,4 +376,4 @@ def test_claude_credit_contract_preserved():
                                base_url="http://127.0.0.1:18821/pin/sub-vps-5/anthropic") == ("credit:sub-vps-5", "wire")
     assert rh.receipt_relay_class("claude-elr") == rh.RECEIPT_CREDIT
     for other in ("claude-apr", "claude-alr", "anthropic"):
-        assert cch._route_identity(other, {"x-pool-served-by": "openai-credit:kyzcreig"})[0] is None
+        assert cch._route_identity(other, {"x-pool-served-by": "openai-credit:persona-a"})[0] is None

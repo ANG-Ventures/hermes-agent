@@ -110,7 +110,7 @@ def test_aux_responses_receipt_reaches_store(bb, monkeypatch, trusted):
     relay = _Relay(ROLE)
     seen = []
     url = ELR[LANE] if trusted else "https://other.invalid/v1"
-    client = _client(url, [relay.answer([("serve", "sciencebio", _sse(11))])], seen)
+    client = _client(url, [relay.answer([("serve", "persona-c", _sse(11))])], seen)
     client._client.event_hooks["response"].append(rh.note_aux_http_response)
     def impl(**kw):
         kw["route_info"].update(provider=LANE, model="m", api_mode="codex_responses")
@@ -127,7 +127,7 @@ def test_aux_responses_receipt_reaches_store(bb, monkeypatch, trusted):
     assert seen == ["/v1/responses"]
     row, = bb()
     assert row[1] == LANE
-    assert (row[2], row[5]) == ((f"{ROLE}:sciencebio", _finals(relay)[0]["route_id"]) if trusted else (None, None))
+    assert (row[2], row[5]) == ((f"{ROLE}:persona-c", _finals(relay)[0]["route_id"]) if trusted else (None, None))
 
 
 def _finals(relay):
@@ -137,8 +137,8 @@ def _finals(relay):
 @pytest.mark.parametrize("via", ["stream", "dispatch"])
 def test_responses_served_rows_carry_relay_receipt(bb, via):
     relay = _Relay(ROLE)
-    replies = [relay.answer([("serve", "kyzcreig", _sse(11))]),
-               relay.answer([("retry", "kyzcreig", 429, "rate_limited"), ("serve", "sciencebio", _sse(22))])]
+    replies = [relay.answer([("serve", "persona-a", _sse(11))]),
+               relay.answer([("retry", "persona-a", 429, "rate_limited"), ("serve", "persona-c", _sse(22))])]
     agent = _agent()
     seen = []
     client = _client(ELR[LANE], replies, seen)
@@ -150,8 +150,8 @@ def test_responses_served_rows_carry_relay_receipt(bb, via):
     assert seen == ["/v1/responses", "/v1/responses"]          # Responses API, not chat
     assert [r[5] for r in rows] == [f["route_id"] for f in finals]
     assert [(r[1], r[2], r[3], r[4], r[6], r[8]) for r in rows] == [
-        (LANE, f"{ROLE}:kyzcreig", "wire", 200, "relay", 11),
-        (LANE, f"{ROLE}:sciencebio", "wire", 200, "relay", 22)]
+        (LANE, f"{ROLE}:persona-a", "wire", 200, "relay", 11),
+        (LANE, f"{ROLE}:persona-c", "wire", 200, "relay", 22)]
     for row, final in zip(rows, finals):
         assert A.join(relay.log, row[5]) == [final]
     assert getattr(agent, "_api_call_recording_failures", 0) == 0
@@ -163,32 +163,32 @@ def test_cut_then_retry_one_row_with_serving_attempts_receipt(bb):
     """The runtime's own transport retry: the cut attempt is in the relay log only; the call keeps
     its single row, joined to the attempt that served it (existing call count)."""
     relay = _Relay(ROLE)
-    replies = [relay.answer([("cut", "amplifesci", FIRST)]), relay.answer([("serve", "kyzcreig", _sse(5))])]
+    replies = [relay.answer([("cut", "persona-b", FIRST)]), relay.answer([("serve", "persona-a", _sse(5))])]
     agent = _agent()
     _call(agent, _client(ELR[LANE], replies))
     (row,) = bb()
     cut, served = _finals(relay)
     assert cut["outcome"] == "interrupted" and served["outcome"] == "served"
-    assert (row[2], row[4], row[5]) == (f"{ROLE}:kyzcreig", 200, served["route_id"])
+    assert (row[2], row[4], row[5]) == (f"{ROLE}:persona-a", 200, served["route_id"])
     assert cut["route_id"] != row[5]
 
 
 def test_interrupted_after_commit_records_failed_row_with_its_receipt(bb):
     relay = _Relay(ROLE)
-    replies = [relay.answer([("cut", "amplifesci", FIRST)]), relay.answer([("cut", "kyzcreig", FIRST)])]
+    replies = [relay.answer([("cut", "persona-b", FIRST)]), relay.answer([("cut", "persona-a", FIRST)])]
     agent = _agent()
     exc = _call(agent, _client(ELR[LANE], replies))
     assert isinstance(exc, Exception)
     (row,) = bb()
     last = _finals(relay)[-1]
     assert last["outcome"] == "interrupted"
-    assert (row[2], row[4], row[5], row[6]) == (f"{ROLE}:kyzcreig", None, last["route_id"], "relay")
+    assert (row[2], row[4], row[5], row[6]) == (f"{ROLE}:persona-a", None, last["route_id"], "relay")
 
 
 def test_relay_error_status_reads_receipt_off_the_error_response(bb):
     relay = _Relay(ROLE)
     agent = _agent()
-    exc = _call(agent, _client(ELR[LANE], [relay.answer([("error", "kyzcreig", 503, "credit_upstream_refused")])]))
+    exc = _call(agent, _client(ELR[LANE], [relay.answer([("error", "persona-a", 503, "credit_upstream_refused")])]))
     assert isinstance(exc, openai.APIStatusError)
     (row,) = bb()
     assert (row[2], row[4], row[5]) == (None, 503, _finals(relay)[0]["route_id"])
@@ -218,7 +218,7 @@ def test_watchdog_interrupt_raised_by_waiter_carries_open_attempts_receipt():
 def test_foreign_or_unregistered_endpoint_records_no_receipt(bb, provider, base_url):
     relay = _Relay(ROLE)
     agent = _agent(provider, base_url)
-    _call(agent, _client(base_url, [relay.answer([("serve", "kyzcreig", _sse())])]))
+    _call(agent, _client(base_url, [relay.answer([("serve", "persona-a", _sse())])]))
     (row,) = bb()
     assert row[2] is None and row[5] != _finals(relay)[0]["route_id"]
     assert row[7] is None
@@ -229,7 +229,7 @@ def test_missing_receipt_records_harness_id_only(bb, registered):
     del registered[LANE]
     relay = _Relay(ROLE)
     agent = _agent()
-    _call(agent, _client(ELR[LANE], [relay.answer([("serve", "kyzcreig", _sse())])]))
+    _call(agent, _client(ELR[LANE], [relay.answer([("serve", "persona-a", _sse())])]))
     (row,) = bb()
     assert (row[2], row[5], row[6]) == (None, HARNESS_RID, "harness")
 

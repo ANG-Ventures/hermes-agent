@@ -2132,9 +2132,12 @@ def seat_history(platform: str, chat_id: str, limit: int = 200) -> list[dict[str
 
     Read-only. One row per physical call of the conversation's finished turns (a turn's
     calls appear once its ``turns`` row lands); a MoA virtual parent row is skipped, its
-    children are listed. ``sub_key`` and ``served_by_receipt`` are returned exactly as the
-    producer receipts wrote them: nothing here infers a seat from a pin, host or timing,
-    so a call without a receipt shows both as None. ``limit`` keeps the NEWEST calls.
+    children are listed. ``sub_key``, ``served_by_receipt`` and ``attribution`` are returned
+    exactly as the ledger stored them; this read adds no inference. That is NOT the same as
+    "every sub_key is a receipt": a pinned-lane row (``attribution='pinned'``) carries the
+    seat name the record path derived from the pinned provider name, not a wire receipt.
+    Filter on ``attribution='wire'`` for receipts only. A wire call without a receipt shows
+    ``sub_key`` / ``served_by_receipt`` as None. ``limit`` keeps the NEWEST calls.
     """
     with _connect() as conn:
         rows = conn.execute(
