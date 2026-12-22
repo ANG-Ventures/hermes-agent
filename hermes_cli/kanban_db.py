@@ -14863,6 +14863,11 @@ def _remote_spellings_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + os.sep) or b.startswith(a + os.sep)
 
 
+def _at_or_above(path: str, root: Optional[str]) -> bool:
+    """Lexical: *path* is the managed workspaces *root* itself or an ancestor of it."""
+    return root is not None and (root + os.sep).startswith(os.path.normpath(path).rstrip(os.sep) + os.sep)
+
+
 def safe_remove_workspace_dir(
     path: Path,
     *,
@@ -14904,7 +14909,8 @@ def safe_remove_workspace_dir(
         )
         return False
     if remote_host is not None:
-        if conn is None or not task_id or not _is_managed_scratch_path(Path(path)):
+        remote_root = _remote_scratch_root(path)
+        if conn is None or not task_id or (remote_root is None and not _is_managed_scratch_path(Path(path))):
             return False
         if _task_has_live_run(conn, task_id):
             return False
@@ -14918,7 +14924,12 @@ def safe_remove_workspace_dir(
                                   'WHERE workspace_path IS NOT NULL'):
             # A --workspace-of reader never co-owns (R-1); only a live one refuses.
             if owner['id'] != task_id and _remote_spellings_overlap(owner['workspace_path'], str(path)) and (
-                    not owner['workspace_of'] or _task_has_live_run(conn, owner['id'])):
+                    not (owner['workspace_of'] or _at_or_above(owner['workspace_path'], remote_root))
+                    or _task_has_live_run(conn, owner['id'])):
+                # Same rule for a row naming the workspaces root or above: one such
+                # archived row refused every remote removal on its board (t_343105f1).
+                _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, allowed=False,
+                                          detail=f"overlapping-owner owner={owner['id']} remote={remote_host.name}")
                 return False
         from hermes_cli.kanban_survivor import remove_workspace_dir
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, outcome=AUDIT_ATTEMPT,
@@ -25156,6 +25167,7 @@ from hermes_cli.kanban_db_workspace import (  # noqa: E402
     _workspace_reader_of,
     _is_managed_scratch_path,
     _managed_scratch_path_info,
+    _remote_scratch_root,
     _scratch_workspace,
 )
 # Keep the facade's dispatcher API without loading it for board reads.

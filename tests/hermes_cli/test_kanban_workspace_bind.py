@@ -359,6 +359,120 @@ def test_r1_remote_removal_applies_the_retention_guard(home, monkeypatch, child)
     assert len(calls) == 1
 
 
+@pytest.fixture
+def pool_host(home, tmp_path, monkeypatch):
+    """A pool host's disk under ``tmp_path/pool``: the REAL ssh payloads run in a
+    local shell with the workspaces root mapped onto it, so the Studio side can
+    lack the placeholder while the "remote" tree exists. Records each payload."""
+    import subprocess
+    from types import SimpleNamespace
+    from hermes_cli import kanban_survivor as ks
+    _cfg(monkeypatch, retention="union")
+    root, disk, actual, calls = str(kb.workspaces_root()), tmp_path / "pool", subprocess.run, []
+    Path(root).mkdir(parents=True, exist_ok=True)
+    disk.mkdir()
+
+    def ssh(argv, **kw):
+        if argv[0] != "ssh":
+            return actual(argv, **kw)
+        calls.append(argv[-1])
+        proc = actual(["/bin/sh", "-c", argv[-1].replace(root, str(disk))], **kw)
+        proc.stdout = proc.stdout.replace(str(disk), root)
+        return proc
+    host, probe = _host("ace-ai"), kwp.probe_host
+    monkeypatch.setattr(ks.subprocess, "run", ssh)
+    monkeypatch.setattr(kwp, "probe_host", lambda h, **kw: probe(h, ssh, **kw))
+    monkeypatch.setattr(kwp, "read_pool", lambda *a, **kw: SimpleNamespace(pool_hosts=(host,)))
+    return SimpleNamespace(host=host, disk=disk, calls=calls)
+
+
+def _stranded(conn, pool, *, loose=False, on_disk=True):
+    """A done card whose tree is on the pool host and whose Studio placeholder is gone."""
+    tid = _mk(conn, "ran remotely")
+    ws = kb.workspaces_root() / tid
+    _set(conn, tid, status="done", workspace_kind="scratch", workspace_path=str(ws), completed_at=1)
+    conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, host) "
+                 "VALUES (?, 'alpha', 'done', 1, 'ace-ai')", (tid,))
+    conn.commit()
+    if on_disk:
+        (pool.disk / tid / "build").mkdir(parents=True)
+        if loose:
+            (pool.disk / tid / "report.md").write_text("only copy", encoding="utf-8")
+    assert not ws.exists()
+    return tid, ws
+
+
+def _rm(conn, pool, tid, ws):
+    return kb.safe_remove_workspace_dir(ws, task_id=tid, reason="gc_archived", conn=conn, remote_host=pool.host)
+
+
+def test_remote_removal_does_not_need_the_studio_placeholder(pool_host):
+    """t_343105f1: containment asked the Studio's inode for a path that lives on
+    the pool host, so a card whose placeholder was already removed was refused."""
+    with kb.connect_closing() as conn:
+        tid, ws = _stranded(conn, pool_host)
+        assert _rm(conn, pool_host, tid, ws) is True
+        assert not (pool_host.disk / tid).exists()
+        held, held_ws = _stranded(conn, pool_host, loose=True)
+        assert _rm(conn, pool_host, held, held_ws) is False
+        assert (pool_host.disk / held / "report.md").read_text(encoding="utf-8") == "only copy"
+
+
+@pytest.mark.parametrize("above", ["", ".."])
+def test_remote_removal_ignores_a_finished_row_at_the_workspaces_root(pool_host, above):
+    """t_343105f1: an archived worktree card stored the workspaces root as its
+    path, and every remote removal on the board was refused from that day on."""
+    with kb.connect_closing() as conn:
+        tid, ws = _stranded(conn, pool_host)
+        broad = _mk(conn, "names the root")
+        _set(conn, broad, status="running", workspace_kind="worktree",
+             workspace_path=str(ws.parent / above))
+        assert _rm(conn, pool_host, tid, ws) is False  # a LIVE broad row still owns it
+        assert (pool_host.disk / tid).is_dir() and pool_host.calls == []
+        assert f"overlapping-owner owner={broad}" in kb.workspace_deletion_log_path().read_text(encoding="utf-8")
+        _set(conn, broad, status="archived")
+        assert _rm(conn, pool_host, tid, ws) is True
+    assert not (pool_host.disk / tid).exists()
+
+
+def test_remote_removal_still_refuses_outside_a_workspace(pool_host):
+    with kb.connect_closing() as conn:
+        tid, ws = _stranded(conn, pool_host)
+        root = ws.parent
+        for bad in (root, f"{root}/", f"{root}/{tid}/../..", f"{root}-other/{tid}", "/", "/home/ace/repo", tid):
+            assert _rm(conn, pool_host, tid, bad) is False, bad
+        other = _mk(conn, "nested in the tree, not live")
+        _set(conn, other, status="done", workspace_path=str(ws / "build"))
+        assert _rm(conn, pool_host, tid, ws) is False
+    assert pool_host.calls == [] and (pool_host.disk / tid).is_dir()
+
+
+def test_gc_reclaims_stranded_remote_trees_and_asks_each_host_once(pool_host, capsys):
+    import argparse
+    from hermes_cli import kanban_ops
+    with kb.connect_closing() as conn:
+        tid, _ = _stranded(conn, pool_host)
+        held, _ = _stranded(conn, pool_host, loose=True)
+        for _i in range(3):
+            _stranded(conn, pool_host, on_disk=False)
+    args = argparse.Namespace(event_retention_days=0, log_retention_days=0)
+    assert kanban_ops._cmd_gc(args) == 0
+    assert "GC complete: 1 workspace(s)" in capsys.readouterr().out
+    assert not (pool_host.disk / tid).exists() and (pool_host.disk / held).is_dir()
+    assert len(pool_host.calls) == 3  # one probe, then the two trees that hold files
+
+
+def test_gc_leaves_an_unreachable_hosts_trees(pool_host, monkeypatch, capsys):
+    import argparse
+    from hermes_cli import kanban_ops
+    with kb.connect_closing() as conn:
+        tid, _ = _stranded(conn, pool_host)
+    monkeypatch.setattr(kwp, "probe_host", lambda h, **kw: None)
+    assert kanban_ops._cmd_gc(argparse.Namespace(event_retention_days=0, log_retention_days=0)) == 0
+    assert "ace-ai did not answer" in capsys.readouterr().err
+    assert (pool_host.disk / tid).is_dir() and pool_host.calls == []
+
+
 def test_r1_workspace_of_a_worktree_card_is_refused(home):
     """Prism 585c20849c68: the copy carries no branch_name, so a worktree
     reader would get its own wt/<id>. --workspace-of is scratch/dir only."""

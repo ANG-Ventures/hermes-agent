@@ -805,14 +805,46 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
+def _gc_remote_hosts(rows) -> dict:
+    """``{task_id: host}`` for the rows whose tree still holds files on a pool host.
+
+    One ssh per host and 500 paths. Nothing on the Studio records that a remote
+    tree is gone, so without this each gc would ssh once per card that ever ran
+    remotely. An unreachable host or unreadable path is left for the next gc."""
+    from hermes_cli import kanban_worker_pool as kwp
+    from hermes_cli.kanban_continuation import remote_cleanup_host
+    by_host: dict = {}
+    with kbc.connect_closing() as conn:
+        for row in rows:
+            if row["workspace_kind"] in ("scratch", "worktree") and row["workspace_path"]:
+                host = remote_cleanup_host(conn, row["id"])
+                if host:
+                    by_host.setdefault(host.name, (host, []))[1].append(row)
+    held = {}
+    for host, host_rows in by_host.values():
+        for i in range(0, len(host_rows), 500):
+            chunk = host_rows[i:i + 500]
+            try:
+                sample = kwp.probe_host(host, workspace_paths=[r["workspace_path"] for r in chunk])
+            except kwp.HostKeyChanged:
+                sample = None
+            states = getattr(sample, "workspace_states", None)
+            if states is None:
+                print(f"kanban gc: {host.name} did not answer; its workspaces are left for the next gc",
+                      file=sys.stderr)
+                break
+            held.update((r["id"], host) for r in chunk if states.get(r["workspace_path"]) == "nonempty")
+    return held
+
+
 def _gc_remove_workspaces(rows, scratch_root: Path) -> int:
     removed_ws = 0
+    remote_hosts = _gc_remote_hosts(rows)
     for row in rows:
-        if row['workspace_kind'] in ('scratch', 'worktree') and row['workspace_path']:
-            from hermes_cli.kanban_continuation import remote_cleanup_host
+        host = remote_hosts.get(row["id"])
+        if host:
             with kbc.connect_closing() as conn:
-                host = remote_cleanup_host(conn, row['id'])
-                if host and kb.safe_remove_workspace_dir(
+                if kb.safe_remove_workspace_dir(
                     Path(row['workspace_path']), task_id=row['id'], reason='gc_archived',
                     conn=conn, remote_host=host,
                 ):
