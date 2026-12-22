@@ -316,6 +316,38 @@ def test_incomplete_native_graph(fake, case):
         assert not obs.complete and obs.blocked_by is None
 
 
+@pytest.mark.parametrize("card_count", [1, 4])
+def test_claim_with_pre_deploy_settings_module(tmp_path, monkeypatch, all_assignees_spawnable, fake, card_count):
+    """A running dispatcher may still have the pre-#1179 settings module in memory."""
+    from hermes_cli import kanban_db as kb, kanban_backend_setting as settings
+    from tests.hermes_cli.test_kanban_linear_b2 import _id, _linear_home
+    from tests.hermes_cli.test_kanban_linear_transport import _rid
+    from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+    _linear_home(tmp_path, monkeypatch, fake)
+    # One card on earlier ticks, four at 17:48:51 (quota=4, allowance=16).
+    from hermes_cli.kanban_mirror_egress import synthetic_text
+    cards = [_id(cli("create", synthetic_text(i, 3), "--assignee", "lane-a", "--json"))
+             for i in range(card_count)]
+    with kb.connect_closing() as conn:
+        for tid in cards:
+            iid = _rid(conn, "card", tid)
+            fake.native[iid] = _issue(iid=iid)
+    # Keep the real config parser intact (its old version produced the same
+    # enrollment keys), but make the transport see the old module interface.
+    from types import SimpleNamespace
+    monkeypatch.setattr(lt, "settings", SimpleNamespace(**{
+        k: v for k, v in vars(settings).items() if k != "MORATORIUM_INTAKE_KEY"
+    }))
+    with kb.connect_closing() as conn:
+        result = kb.dispatch_once(conn, board="default", spawn_limit=card_count, reconcile_orphans=False,
+                                  spawn_fn=lambda task, ws, board=None: None)
+        assert result.claim_refusals == {}
+        assert {task_id for task_id, _, _ in result.spawned} == set(cards)
+        assert all(kb.get_task(conn, tid).status == "running" for tid in cards)
+    assert lt.NATIVE_OBSERVATION_OP in fake.ops()
+
+
 @pytest.mark.parametrize("case", ["block", "unknown", "done", "offline", "stale", "clear"])
 def test_claim_observes_native_before_execution(tmp_path, monkeypatch, all_assignees_spawnable, fake, case):
     import contextlib

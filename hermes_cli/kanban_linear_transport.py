@@ -289,7 +289,10 @@ class Unbound:
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=self._large(), attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
-            verify_creator=settings.MORATORIUM_INTAKE_KEY in e)
+            # This is an enrollment dict key, not a dependency on a new
+            # module attribute: an in-place deploy can leave settings cached
+            # in the gateway before it first imports the transport.
+            verify_creator="moratorium_intake" in e)
 
     def _large(self) -> bool:
         e = self.enrollment

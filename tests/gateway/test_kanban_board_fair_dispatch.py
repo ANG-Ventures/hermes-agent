@@ -140,3 +140,59 @@ async def test_quota_a_board_cannot_use_passes_to_the_next_board(boards, monkeyp
     assert first_tick["subs-ace"][2] is None, boards.calls
     assert first_tick["subs-ace"][1] == 1, boards.calls
     assert first_tick["subs-ace"][3] == 1, boards.calls
+
+
+@pytest.mark.asyncio
+async def test_board_starvation_files_once_and_remote_spawn_ends_episode(boards, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    boards.ready.update(default=0, **{"subs-ace": 4})
+    monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (16, None))
+    clock = SimpleNamespace(now=10_000)
+    import time
+    monkeypatch.setattr(watchers, "time", SimpleNamespace(**{**vars(time), "time": lambda: clock.now}))
+    inbox = Mock(return_value=True)
+    monkeypatch.setattr(watchers, "_file_dispatch_starvation", inbox)
+    remote_spawn = False
+    cards = ["t_1dd8b5d8", "t_0c3b4407", "t_cb1d6ae2", "t_138ed5f8"]
+
+    def dispatch(conn, *, board=None, **kw):
+        res = kb.DispatchResult()
+        if board == "subs-ace":
+            if remote_spawn:
+                res.spawned = [(tid, "alpha", "") for tid in cards]
+                res.placed = [(tid, "gpu-box") for tid in cards]
+            else:
+                res.claim_refusals = dict.fromkeys(cards, "linear_native_unknown")
+        return res
+
+    monkeypatch.setattr(kbd, "dispatch_once", dispatch)
+    b = runner()
+    task = asyncio.create_task(b._kanban_dispatcher_watcher())
+    try:
+        _, resume = await boards.clock.paused(task)  # initial wiring delay
+        resume.set_result(None)
+        _, resume = await boards.clock.paused(task)  # first tick completed
+        opened = clock.now
+        for offset, spawn, expected in [(1800, False, 0), (1801, False, 1), (1900, False, 1),
+                                        (2000, True, 1), (2100, False, 1), (3901, False, 2)]:
+            clock.now = opened + offset
+            remote_spawn = spawn
+            resume.set_result(None)
+            _, resume = await boards.clock.paused(task)
+            resume.set_result(None)  # the 2 s interval sleeps in two 1 s slices
+            _, resume = await boards.clock.paused(task)
+            assert inbox.call_count == expected
+    finally:
+        await cancel(task, b)
+    assert all(f"{tid}=linear_native_unknown" in inbox.call_args.args[1] for tid in cards)
+    assert "ready=4 quota=4 spawned=4 starved=0" in caplog.text
+    assert "ready=4 quota=4 spawned=0 starved=4" in caplog.text
+
+
+def test_dispatch_starvation_uses_inbox_only(monkeypatch):
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout="inbox-id: resolved count=1"))
+    monkeypatch.setattr(watchers.subprocess, "run", run)
+    assert watchers._file_dispatch_starvation("house-voice", "dispatch stalled")
+    assert run.call_args.args[0][2:] == ["add", "--producer", "kanban-dispatch:house-voice",
+                                        "--sev", "warn", "--record-only"]
+    assert run.call_args.kwargs["input"] == "dispatch stalled"

@@ -447,6 +447,55 @@ def _held_by_requires(res) -> int:
                if a.get("host") == "none" and str(waits.get(tid, "")).startswith("requires_unsatisfied"))
 
 
+def _dispatch_starvation_reasons(res) -> str:
+    """Render the actual refusals, not inferred placement failures."""
+    reasons = {}
+    for task_id, _, current in getattr(res, "skipped_per_profile_capped", ()):
+        reasons[task_id] = f"per_profile_cap (running={current})"
+    reasons.update(getattr(res, "respawn_guarded", ()))
+    reasons.update(getattr(res, "workspace_refused", ()))
+    for field, code in (("flagship_refused", "flagship_policy"), ("skill_refused", "skill_admission"),
+                        ("spawn_failed", "spawn_failed"), ("skipped_nonspawnable", "profile_not_spawnable"),
+                        ("skipped_unassigned", "unassigned")):
+        for row in getattr(res, field, ()):
+            reasons[row[0] if isinstance(row, tuple) else row] = code
+    for route in getattr(res, "routes", ()):
+        if route["outcome"] not in ("spawned", "would_place"):
+            code = route.get("code")
+            detail = route.get("detail")
+            if code:
+                reasons[route["task_id"]] = f"{code}: {detail}" if detail else code
+            else:
+                reasons.setdefault(route["task_id"], "no_gate_reported")
+    reasons.update(getattr(res, "claim_refusals", {}))
+    board_gate = (getattr(res, "spawn_capped", None) or getattr(res, "spawn_paused", None)
+                  or ("budget_paused" if getattr(res, "budget_paused", False) else None)
+                  or ("dispatch_lock_busy" if getattr(res, "skipped_locked", False) else None)
+                  or ("memory_critical" if getattr(res, "memory_pressure", None) == "critical" else None))
+    if board_gate:
+        reasons = {tid: board_gate if code == "no_gate_reported" else code for tid, code in reasons.items()}
+    entries = [f"{tid}={code}" for tid, code in reasons.items()]
+    if board_gate:
+        entries.append(f"board_gate={board_gate}")
+    return "; ".join(entries) or ("dispatch_unavailable" if res is None else "no_gate_reported")
+
+
+def _file_dispatch_starvation(slug: str, message: str) -> bool:
+    """Write to the fleet inbox, without paging or escalating later."""
+    from hermes_constants import get_default_hermes_root
+
+    script = get_default_hermes_root() / "scripts" / "agent-inbox.py"
+    try:
+        result = subprocess.run(
+            [sys.executable, str(script), "add", "--producer", f"kanban-dispatch:{slug}",
+             "--sev", "warn", "--record-only"],
+            input=message, text=True, capture_output=True, timeout=5,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def _format_lane_expiry(lane, route, successor="profile default") -> str:
     return f"lane-model expired -> {successor} ({lane}: {route})"
 
@@ -4249,6 +4298,7 @@ class GatewayKanbanWatchersMixin:
         from hermes_cli import kanban_placement_reasons as _kpr
         _board_rr = {"tick": 0}
         _board_starved_since: dict[str, float] = {}
+        _board_starvation_filed: set[str] = set()
 
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify
@@ -4579,25 +4629,29 @@ class GatewayKanbanWatchersMixin:
                     # it; spawns past its quota came out of the pool.
                     _spare = max(0, _spare + _quota - _n)
                 _ready = _demand_by.get(slug, 0)
-                if not _demand:
-                    # Gate paused/disabled: no split happened, so no board
-                    # was starved BY the split — leave the streaks alone.
-                    pass
-                elif _ready > 0:
+                _total = len(getattr(res, "spawned", ()) or ())
+                if _ready > 0:
+                    reasons = _dispatch_starvation_reasons(res) if _total == 0 else "-"
                     logger.info(
                         "kanban dispatcher [%s]: ready=%d quota=%d spawned=%d "
-                        "starved=%d allowance=%s held_by_requires=%d",
-                        slug, _ready, _quota, _n,
-                        _ready if _n == 0 else 0, _allowance,
-                        _held_by_requires(res),
+                        "starved=%d allowance=%s held_by_requires=%d refusals=%s",
+                        slug, _ready, _quota, _total,
+                        _ready if _total == 0 else 0, _allowance,
+                        _held_by_requires(res), reasons,
                     )
-                    _prev = _board_starved_since.get(slug)
-                    if _n > 0:
-                        _board_starved_since.pop(slug, None)
-                    elif _prev is None:
-                        _board_starved_since[slug] = time.time()
+                if _ready > 0 and _total == 0 and _allowance and not _spawn_paused:
+                    now = time.time()
+                    since = _board_starved_since.setdefault(slug, now)
+                    if now - since > 1800 and slug not in _board_starvation_filed:
+                        message = (f"Kanban board [{slug}] dispatched no workers for {(now - since) / 60:.0f}m "
+                                   f"with allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}")
+                        if _file_dispatch_starvation(slug, message):
+                            _board_starvation_filed.add(slug)
+                        else:
+                            logger.warning("kanban dispatcher [%s]: starvation inbox write failed", slug)
                 else:
                     _board_starved_since.pop(slug, None)
+                    _board_starvation_filed.discard(slug)
                 _board_stats[slug] = {
                     "ready": _ready,
                     "quota": _quota,

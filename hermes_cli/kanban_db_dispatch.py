@@ -266,6 +266,8 @@ class DispatchResult:
     :func:`sweep_terminal_workspace_orphans` this tick."""
     spawned: list[tuple[str, str, str]] = field(default_factory=list)
     """List of ``(task_id, assignee, workspace_path)`` triples."""
+    claim_refusals: dict[str, str] = field(default_factory=dict)
+    """Card id -> claim-door refusal, separate from host placement holds."""
     spawn_routes: dict[str, str] = field(default_factory=dict)
     """Effective ``provider/model`` route for each task spawned this tick."""
     spawn_route_sources: dict[str, str] = field(default_factory=dict)
@@ -9069,8 +9071,10 @@ def _dispatch_once_locked(
             _pause_held_at_claim(conn, result, exc)
             claimed = None
         except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
-            if not str(getattr(exc, "code", "")).startswith("linear_"):
+            code = str(getattr(exc, "code", ""))
+            if not code.startswith("linear_"):
                 raise
+            result.claim_refusals[row["id"]] = code
             claimed = None
         if claimed is None:
             if placed_host is not None:
@@ -9671,8 +9675,10 @@ def _dispatch_once_locked(
                 spillover.release(_review_origin_host, _review_rid)
             continue
         except RuntimeError as exc:   # kanban_linear_out.LinearOutRefused: booked as claim_rejected by the claim
-            if not str(getattr(exc, "code", "")).startswith("linear_"):
+            code = str(getattr(exc, "code", ""))
+            if not code.startswith("linear_"):
                 raise
+            result.claim_refusals[row["id"]] = code
             claimed = None
         if claimed is None:
             if _review_origin_host is not None:
