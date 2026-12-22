@@ -258,8 +258,13 @@ def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float
     marks = ",".join("?" * len(_R10_EVENTS))
     for rid, tid, outcome, ended, err, summary, host in conn.execute(
             _R10_SQL, {"since": int(since), "until": int(until)}):
-        ev = conn.execute(f"SELECT kind FROM task_events WHERE run_id = ? AND kind IN ({marks}) LIMIT 1",
-                          (rid, *_R10_EVENTS)).fetchone()
+        ev = conn.execute(
+            f"SELECT kind, kind IN ({marks}) AS gap FROM task_events WHERE run_id = ? AND (gap OR "
+            "(kind IN ('blocked', 'block_loop_detected') AND json_extract(payload,'$.kind') = 'needs_input')) "
+            "ORDER BY gap DESC LIMIT 1", (*_R10_EVENTS, rid)).fetchone()
+        # A question to the operator may name a file (turns.db): text alone is no gap.
+        if ev is not None and not ev[1]:
+            continue
         # A COMPLETED run is half-done only on positive evidence: a capability
         # event on the run or its ERROR field. Its summary is never evidence:
         # healthy runs say "Updated kanban.db; all tests passed".
@@ -268,11 +273,6 @@ def missing_capability_runs(conn: sqlite3.Connection, since: float, until: float
         if ev is None and hit is None:
             continue
         if ev is None and outcome not in ("blocked", "gave_up", "crashed", "completed"):
-            continue
-        # A question to the operator may name a file (turns.db): text alone is no gap.
-        if ev is None and conn.execute(
-                "SELECT 1 FROM task_events WHERE run_id = ? AND kind IN ('blocked', 'block_loop_detected') "
-                "AND json_extract(payload,'$.kind') = 'needs_input' LIMIT 1", (rid,)).fetchone():
             continue
         out.append({"run_id": rid, "task_id": tid, "host": host, "outcome": outcome,
                     "ended_at": ended, "half_done": outcome == "completed",
