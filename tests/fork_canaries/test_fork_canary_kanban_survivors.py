@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -66,7 +67,8 @@ def test_complete_refuses_a_superseder_that_lacks_the_prs_content(home, monkeypa
         assert kb.get_task(conn, tid).status == "running"
 
 
-# Red if: _cmd_reclaim_workspaces stops running the sweep, or _reclaim_setup stops adding its arguments.
+# Red if: _cmd_reclaim_workspaces stops running the sweep, _reclaim_setup stops adding its arguments, or the
+# saved archive does not hold the file the sweep deleted.
 def test_reclaim_workspaces_captures_the_tree_before_deleting_it(home, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ks, "_temporary_roots", lambda: [tmp_path / "temporary"])
     monkeypatch.setattr(kb, "_process_cwd_within", lambda path: False)
@@ -90,4 +92,8 @@ def test_reclaim_workspaces_captures_the_tree_before_deleting_it(home, tmp_path,
     assert "reclaimed 1" in capsys.readouterr().out
     assert not ws.exists()
     with kb.connect_closing() as conn:
-        assert any(a.filename.startswith(f"workspace-reclaim-{tid}-") for a in kb.list_attachments(conn, tid))
+        (saved,) = [a for a in kb.list_attachments(conn, tid)
+                    if a.filename.startswith(f"workspace-reclaim-{tid}-") and a.filename.endswith(".tar.gz")]
+    with tarfile.open(saved.stored_path, mode="r:gz") as tar:
+        assert "evidence.md" in tar.getnames(), "the tree was deleted and its only copy was not saved"
+        assert tar.extractfile("evidence.md").read() == b"the only copy\n"

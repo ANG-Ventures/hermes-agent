@@ -132,6 +132,7 @@ def test_spawned_worker_is_told_the_cards_requirements_and_route_hash(home, monk
 
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
     monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(kb, "_worker_processes", {})  # the fake Proc must not reach a later test's dispatch tick
     # the ssh boundary: the host makes the workspace, no identity policy is installed
     monkeypatch.setattr(kwh, "prepare_remote_workspace", lambda *a, **k: [])
     monkeypatch.setattr(kwh, "identity_policy_path", lambda: None)

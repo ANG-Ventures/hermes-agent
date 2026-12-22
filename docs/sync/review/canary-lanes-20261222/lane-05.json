@@ -140,6 +140,26 @@
    {
     "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_public_mirror_owner_clone_borrows_from_a_mirror",
     "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_pushes_not_pushed_survivor_and_comments_ref",
+    "existing": true,
+    "covers": "the durable git ref: red when kanban_survivor.py stops calling push_unpushed_survivor before it deletes the workspace"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_held_done_card_is_captured_verified_and_deleted",
+    "existing": true,
+    "covers": "red when the saved archive does not hold the deleted files"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_capture_whose_sha_does_not_verify_keeps_the_tree",
+    "existing": true,
+    "covers": "red when kanban_reclaim.py::capture stops verifying the saved archive"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_tree_changed_after_capture_is_held",
+    "existing": true,
+    "covers": "red when kanban_survivor.py stops re-checking the tree (verify_unchanged) before it deletes"
    }
   ],
   "consumers": [
@@ -413,7 +433,12 @@
     "red_test": "tests/fork_canaries/test_fork_canary_kanban_no_worker.py::test_dispatch_tick_journals_a_stranded_operator_only_card"
    }
   ],
-  "not_covered": []
+  "not_covered": [
+   {
+    "consumer": "the six mint gates in the feature sentence: overlap, requires words, retired repo, skill resolve, mint lint, needs record",
+    "reason": "this canary covers only the stranded-card report of hermes_cli.kanban_no_worker, the one consumer the audit named for this item. It runs none of the six mint gates, so a merge that drops one of them leaves it green."
+   }
+  ]
  },
  {
   "id": "K21",
@@ -421,26 +446,44 @@
   "nodeids": [
    {
     "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event",
-    "existing": true
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
    },
    {
     "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_defaults_to_human_kind",
-    "existing": true
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
    },
    {
     "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_records_machine_kind",
-    "existing": true
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_load_gates.py::test_milestone_only_completes_slice_cards_in_place",
+    "existing": true,
+    "covers": "milestone-only review: red when kanban_db.py::request_review loses its review_policy branch"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_load_gates.py::test_round_cap_blocks_fourth_round_for_orchestrator",
+    "existing": true,
+    "covers": "round cap: red when kanban_db.py::request_review loses its max_review_rounds check"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_policy_home.py::test_board_home_wins_over_profile_value",
+    "existing": true,
+    "covers": "settings read from the board home: red when kanban_db.py::_kanban_review_setting stops reading the board home first"
    }
   ],
   "consumers": [
    {
-    "consumer": "hermes_cli/kanban.py",
+    "consumer": "hermes_cli/kanban.py::_cmd_request_changes",
     "red": true,
     "failure": "AssertionError: assert 'human' == 'machine'",
     "red_test": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event"
    },
    {
-    "consumer": "hermes_cli/kanban_db.py",
+    "consumer": "hermes_cli/kanban_db.py::request_changes",
     "red": true,
     "failure": "KeyError: 'operator_kind'",
     "red_test": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event"

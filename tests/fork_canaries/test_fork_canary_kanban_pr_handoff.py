@@ -86,7 +86,9 @@ def _git(cwd, *args):
 
 
 # Red if: _base_check_setup stops adding the arguments, or kanban_command stops routing base-check.
-def test_base_check_verb_fails_a_branch_far_behind_trunk(home, tmp_path, capsys):
+def test_base_check_verb_fails_a_branch_far_behind_trunk(home, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)  # a user's commit.gpgsign would fail the fixture commits
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q", "-b", "main")
