@@ -770,7 +770,11 @@ def test_every_sessiondb_message_insert_path_is_effective_last_active_adjacent()
         "hermes_state_repair:_db_opens_cleanly",
         # The statement itself (module constant) is not a function; its callers are:
         "hermes_state_messages:SessionMessagesMixin.append_message",
-        "hermes_state_messages:SessionMessagesMixin.append_delegation_delivery",
+        # Upstream's shared body of append_delegation_delivery and its siblings.
+        "hermes_state_detached_results:SessionDetachedResultsMixin._append_detached_result",
+        # In-place prune: archives a twin of a live row with that row's own timestamp, so the
+        # session's newest message time cannot move (no bump needed; exempted below).
+        "hermes_state_prune_rewrite:SessionPruneRewriteMixin.rewrite_pruned_rows",
         "hermes_state_messages:SessionMessagesMixin._insert_message_rows",
         # Pure-SQL tail clones for the compression rotation/archive paths —
         # re-insert existing rows column-exactly; recompute the denorm
@@ -785,14 +789,16 @@ def test_every_sessiondb_message_insert_path_is_effective_last_active_adjacent()
     offenders = [
         name
         for name, src in inserting_methods.items()
-        if "_bump_effective_last_active_for_message" not in src
+        if name != "rewrite_pruned_rows"
+        and "_bump_effective_last_active_for_message" not in src
         and "_recompute_effective_last_active_for_session" not in src
     ]
     assert offenders == []
 
     recompute_required = [
-        "replace_messages",
-        "archive_and_compact",
+        # Upstream moved both bodies to connection-taking helpers shared with the worker verbs.
+        "replace_messages_in_transaction",
+        "_archive_and_compact_on_conn",
         "update_session_meta",
     ]
     missing_recompute = [

@@ -2685,10 +2685,28 @@ def _session_live_pinned(session: dict, key: str) -> bool:
     return False
 
 
-def _reload_session_history_from_db(session: dict) -> list[dict]:
-    db = _get_db()
-    if db is None:
-        raise RuntimeError("session database unavailable")
+# hermes_undo resolves its store through one module global, so two sessions that live in
+# different profiles must not swap it at the same time.
+_undo_store_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def _undo_store(session: dict):
+    """Point ``hermes_undo`` at the store that owns *session* (its profile's ``state.db``, not the
+    launch one) and put the previous handle back: a dedicated profile handle closes on exit."""
+    import hermes_undo
+
+    with _undo_store_lock, _session_db(session) as db:
+        previous = hermes_undo._session_db
+        if db is not None:
+            hermes_undo._session_db = db
+        try:
+            yield db
+        finally:
+            hermes_undo._session_db = previous
+
+
+def _reload_session_history_from_db(session: dict, db) -> list[dict]:
     # repair_alternation: this reload feeds LIVE REPLAY — session["history"] is
     # the working conversation for subsequent turns, and a rewind that lands on
     # a durable user;user pair would otherwise re-fire the pre-request repair on
@@ -2732,23 +2750,22 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
 
 
 def _undo_session_core(rid, session: dict, n: int) -> dict:
-    db = _get_db()
-    if db is None:
-        return _db_unavailable_error(rid, code=5008)
-    try:
-        import hermes_undo
+    import hermes_undo
 
-        hermes_undo._session_db = db
-        result = hermes_undo.undo(session["session_key"], n)
-    except Exception as e:
-        return _err(rid, 5008, f"undo: {e}")
-    rewound_ids = list(result.get("rewound_ids") or [])
-    if not rewound_ids:
-        return _err(rid, 4018, "nothing to undo")
-    try:
-        _reload_session_history_from_db(session)
-    except Exception as e:
-        return _err(rid, 5008, f"undo: failed to reload history: {e}")
+    with _undo_store(session) as db:
+        if db is None:
+            return _db_unavailable_error(rid, code=5008)
+        try:
+            result = hermes_undo.undo(session["session_key"], n)
+        except Exception as e:
+            return _err(rid, 5008, f"undo: {e}")
+        rewound_ids = list(result.get("rewound_ids") or [])
+        if not rewound_ids:
+            return _err(rid, 4018, "nothing to undo")
+        try:
+            _reload_session_history_from_db(session, db)
+        except Exception as e:
+            return _err(rid, 5008, f"undo: failed to reload history: {e}")
     return _ok(
         rid,
         {
@@ -2760,31 +2777,30 @@ def _undo_session_core(rid, session: dict, n: int) -> dict:
 
 
 def _redo_session_core(rid, session: dict, n: int) -> dict:
-    db = _get_db()
-    if db is None:
-        return _db_unavailable_error(rid, code=5008)
-    try:
-        import hermes_undo
+    import hermes_undo
 
-        hermes_undo._session_db = db
-        result = hermes_undo.redo(session["session_key"], n)
-    except Exception as e:
-        return _err(rid, 5008, f"redo: {e}")
-    reactivated = int(result.get("reactivated_count") or 0)
-    if reactivated <= 0:
-        return _ok(
-            rid,
-            {
-                "reactivated_count": 0,
-                "new_tail_id": None,
-                "prefill_text": None,
-                "message": result.get("message") or "nothing to redo",
-            },
-        )
-    try:
-        _reload_session_history_from_db(session)
-    except Exception as e:
-        return _err(rid, 5008, f"redo: failed to reload history: {e}")
+    with _undo_store(session) as db:
+        if db is None:
+            return _db_unavailable_error(rid, code=5008)
+        try:
+            result = hermes_undo.redo(session["session_key"], n)
+        except Exception as e:
+            return _err(rid, 5008, f"redo: {e}")
+        reactivated = int(result.get("reactivated_count") or 0)
+        if reactivated <= 0:
+            return _ok(
+                rid,
+                {
+                    "reactivated_count": 0,
+                    "new_tail_id": None,
+                    "prefill_text": None,
+                    "message": result.get("message") or "nothing to redo",
+                },
+            )
+        try:
+            _reload_session_history_from_db(session, db)
+        except Exception as e:
+            return _err(rid, 5008, f"redo: failed to reload history: {e}")
     return _ok(
         rid,
         {

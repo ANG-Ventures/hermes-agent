@@ -817,8 +817,11 @@ def test_all_six_session_parent_mutation_sites_are_maintenance_adjacent():  # no
     assert sites - maintained == set()
     # The upsert site the AST scan cannot read: still a parent_session_id writer, still recomputed.
     import inspect
-    upsert_src = inspect.getsource(hermes_state.SessionDB._insert_session_row)
-    assert "_UPSERT_KEEP_EXISTING_SQL" in upsert_src and "_recompute_effective_last_active" in upsert_src
+    # Upstream moved the upsert body to a connection-taking helper; the wrapper still owns the recompute.
+    from hermes_state_worker_lifecycle import insert_session_row_in_transaction
+    assert "_UPSERT_KEEP_EXISTING_SQL" in inspect.getsource(insert_session_row_in_transaction)
+    wrapper_src = inspect.getsource(hermes_state.SessionDB._insert_session_row)
+    assert "insert_session_row_in_transaction" in wrapper_src and "_recompute_effective_last_active" in wrapper_src
 
 
 def test_parent_mutation_contract_detects_a_new_unmaintained_site():
