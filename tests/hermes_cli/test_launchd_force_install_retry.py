@@ -24,6 +24,8 @@ def _forced_install_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_cli, "_launchctl_supervised_pid", lambda _label: 4242)
     monkeypatch.setattr(gateway_cli, "generate_launchd_plist", lambda: "<new/>")
     monkeypatch.setattr(gateway_cli.gateway_service_owner, "refuse_temp_home_service_write", lambda *_a: False)
+    # Fork: a test home may not own a host service; whose service it is, is not what these tests check.
+    monkeypatch.setattr(gateway_cli.gateway_service_owner, "home_may_install_service", lambda _home: True)
     monkeypatch.setattr(gateway_cli, "_clear_launchd_unsupported_marker", lambda: None)
     monkeypatch.setattr(gateway_cli, "_launchd_reload_budget", lambda: 45.0)
     monkeypatch.setattr(

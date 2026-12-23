@@ -209,18 +209,24 @@ def test_a_crash_whose_output_quotes_protocol_violation_is_not_one(board):
 
 # --- A2: an elapsed claim lock is never "still running" after one tick ---------------------
 
-@pytest.mark.parametrize("shape, error", [
-    (dict(record_worker_pid=False, owner=False), "stale_lock="),
-    (dict(record_worker_pid=False, owner=True), "owner admission settled interrupted"),
-    (dict(owner=False), "stale_lock="),
-    (dict(owner=True, worker_lost="managed_worker_failed"), "managed worker lost: managed_worker_failed"),
+# Fork: the tick runs the crash sweep before the TTL sweep, so a dead recorded pid is booked ``crashed``; and a
+# run whose ``spawned`` event names no pid may have a live unstamped worker, so its claim is held until that
+# evidence is older than DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS (``_dead_claimer_release_at``).
+_NO_PID = dict(record_worker_pid=False, dead_seconds=kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS + 120)
+
+
+@pytest.mark.parametrize("shape, outcome, error", [
+    (dict(_NO_PID, owner=False), "reclaimed", "stale_lock="),
+    (dict(_NO_PID, owner=True), "reclaimed", "owner admission settled interrupted"),
+    (dict(owner=False), "crashed", "pid "),
+    (dict(owner=True, worker_lost="managed_worker_failed"), "crashed", "managed worker lost: managed_worker_failed"),
 ], ids=["no-pid", "no-pid-receipt", "dead-pid", "dead-pid-lost"])
-def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, error):
+def test_an_elapsed_claim_never_stays_running_after_one_tick(board, shape, outcome, error):
     run_id = board.running("t_lapsed", claim_expires_in=CLAIM_LAPSED, heartbeat_age=None, **shape)
     board.tick(failure_limit=2)
     row, run = board.state("t_lapsed"), board.run(run_id)
     assert row["status"] == "ready"
-    assert run["outcome"] == "reclaimed"
+    assert run["outcome"] == outcome
     assert error in run["error"]
     assert row["consecutive_failures"] == 1
 
@@ -248,9 +254,13 @@ def test_a_refused_signal_reads_the_pid_not_the_error(board, live):
     def refusing_kill(pid, sig):
         raise OSError(87, "The parameter is incorrect")
 
+    # Fork: the kill needs the recorded run's window (claimed_at, spawned_at, start_token) to prove the pid is ours.
+    born = psutil.Process(pid).create_time() if live else NOW
+
     info = kbd._terminate_reclaimed_worker(pid, f"{HOST}:{_absent_pid(base=3_980_000)}",
                                            started_at=kbd._process_fingerprint(pid) if live else None,
-                                           signal_fn=refusing_kill)
+                                           owner_window=(born - 1, born + 1, None), signal_fn=refusing_kill)
+    assert info["termination_attempted"] is True
     assert info["terminated"] is (not live)
 
 

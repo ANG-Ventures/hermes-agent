@@ -251,7 +251,9 @@ def test_models_dev_never_stands_in_for_a_provider_whose_plugin_left_core(acme_r
     assert hp.get_provider("acme") is None
     assert hp.get_provider("acme-acp") is None
     import providers
-    monkeypatch.setattr(providers, "get_provider_profile", lambda name: object())  # the plugin is loaded
+    from providers.base import ProviderProfile
+    # The plugin is loaded. A real profile: the fork merges its key and base-URL vars into the models.dev row.
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: ProviderProfile(name="acme"))
     assert hp.get_provider("acme").base_url == "https://api.acme.test"
 
 
