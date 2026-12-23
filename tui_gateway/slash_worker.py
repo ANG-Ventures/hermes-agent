@@ -194,6 +194,9 @@ def main():
                         compact=True, resume=args.session_key, verbose=False)
     if args.base_url:  # a seed, not launch policy: HermesCLI seeds the default provider's model.base_url (#141953)
         cli.base_url = args.base_url
+        if args.provider:  # /fast asks the route's wire too; unresolved, HermesCLI says chat_completions
+            from hermes_cli.providers import determine_api_mode
+            cli.api_mode = determine_api_mode(args.provider, args.base_url, args.model, allow_network=False)
     cli._slash_metrics_surface = None  # the TUI/Desktop client already counted the typed command
     cli.is_slash_worker = True
     # Spurious stdin-EOF recovery (same shared-file-description O_NONBLOCK issue as the gateway entry
