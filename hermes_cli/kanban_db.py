@@ -308,9 +308,11 @@ def normalize_reasoning_effort(effort: Optional[str]) -> Optional[str]:
     value = str(effort or "").strip().lower()
     if not value:
         return None
-    if value == "none" or value in VALID_REASONING_EFFORTS:
+    # Fork: ``persistent`` is a session mode, not a level a card can carry (the kanban_create enum agrees).
+    levels = tuple(level for level in VALID_REASONING_EFFORTS if level != "persistent")
+    if value == "none" or value in levels:
         return value
-    allowed = ", ".join(("none", *VALID_REASONING_EFFORTS))
+    allowed = ", ".join(("none", *levels))
     raise ValueError(f"reasoning_effort must be one of {allowed}, got {effort!r}")
 
 
@@ -21687,7 +21689,7 @@ def _cohort_death_ids(dead: list, *, now: float) -> set:
     for row, _pid, kind, _code in dead:
         if kind not in _COHORT_DEATH_EXIT_KINDS:
             continue
-        hb = row["last_heartbeat_at"] if "last_heartbeat_at" in row.keys() else None
+        hb = _to_epoch(row["last_heartbeat_at"]) if "last_heartbeat_at" in row.keys() else None
         if hb is not None and hb >= fresh_after:
             members.add(row["id"])
     return members if len(members) >= _COHORT_DEATH_MIN else set()

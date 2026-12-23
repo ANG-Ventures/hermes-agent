@@ -399,9 +399,11 @@ def apply_fallback_chain_to_agent(agent: Any, chain: list | None) -> None:
     if agent is None:
         return
     new_chain = list(chain or [])
-    rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
-    if getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock():
-        return
+    if getattr(agent, "_fallback_activated", False):
+        # Fork: the one restore rule (per-class cooldowns and holds), not the bare rate-limit clock.
+        from agent.fallback_wiring import restore_allowed
+        if not restore_allowed(agent, probe=False).allowed:
+            return
     old_chain = list(getattr(agent, "_fallback_chain", []) or [])
     agent._fallback_chain = new_chain
     agent._fallback_model = new_chain[0] if new_chain else None

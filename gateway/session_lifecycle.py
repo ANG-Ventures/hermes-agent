@@ -64,7 +64,10 @@ def is_delegate_child_row(row: dict) -> bool:
     the peer stamp that relabels ``source``). A ``chat_owned`` row stays routable (peer recovery's
     ``_DELEGATE_CHILD_EXCLUSION_SQL`` applies the same rule, except to a ``false`` / ``null`` marker)."""
     config = parse_model_config(row.get("model_config"))
-    return (bool(config.get("_delegate_from")) or row.get("created_source") == "subagent") and not chat_owned(config)
+    created = row.get("created_source")
+    # Fork (t_b9d81184): a chat's own session that only inherited the marker (gateway recovery made it) stays a human route.
+    inherited = created not in (None, "", "subagent") and bool(row.get("session_key"))
+    return ((bool(config.get("_delegate_from")) and not inherited) or created == "subagent") and not chat_owned(config)
 
 
 def crash_turn_max_age() -> int:

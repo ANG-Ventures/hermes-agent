@@ -157,7 +157,7 @@ def test_cron_cap_lookup_failure_runs_the_claimed_job_inline(monkeypatch):
     def _boom():
         raise OverflowError("cannot convert float infinity to integer")
 
-    monkeypatch.setattr(dt, "_get_max_async_children", _boom)
+    monkeypatch.setattr(ct, "_get_max_async_children", _boom)
     job = {"id": "job-cap-fail", "name": "cap fail", "prompt": "hi", "schedule": {"kind": "cron", "expr": "0 9 * * *"}}
     token = _approval_session_key.set("agent:main:telegram:dm:123")
     try:

@@ -191,7 +191,7 @@ def test_mutation_without_masking_the_prose_case_would_block(monkeypatch):
     assert guard(unquoted) is False
     assert guard(double_q) is False
 
-    monkeypatch.setattr(G, "_mask_heredoc_bodies", lambda text: text)
+    monkeypatch.setattr(G, "_mask_heredoc_bodies", lambda text, **_kwargs: text)
     monkeypatch.setattr(SH, "strip_inert_heredoc_bodies", lambda text, **_kw: text)
     assert G._direct_lifecycle_scan(unquoted) is True
     assert G._direct_lifecycle_scan(double_q) is True

@@ -1237,6 +1237,8 @@ class SessionPersistenceMixin(SessionStoreHost):
                     state.last_full_snapshot_generation = max(state.last_full_snapshot_generation, revision)
                 fallback_data[session_key] = dict(entry_data)
                 self._persist_routing_data(fallback_data, revision)
+            elif lock_held:  # ``_save_entries`` takes ``_lock`` again: a /stop would wait on itself
+                self._persist_routing_data(*self._snapshot_routing_locked())
             else:
                 self._save_entries()
         finally:

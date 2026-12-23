@@ -148,7 +148,7 @@ def _ty_version_of(cmd: list[str]) -> str | None:
         out = subprocess.run(
             [*cmd, "--version"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=60,
             stdin=subprocess.DEVNULL,
             check=False,

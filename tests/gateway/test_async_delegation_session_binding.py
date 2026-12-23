@@ -102,7 +102,7 @@ async def test_process_child_pin_cannot_take_over_human_route(tmp_path, monkeypa
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
     from gateway.turn_lease import SessionTurnLeaseRegistry
-    from hermes_state import SessionDB, AsyncSessionDB
+    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig())
@@ -112,7 +112,6 @@ async def test_process_child_pin_cannot_take_over_human_route(tmp_path, monkeypa
     db.create_session(entry.session_id, source="telegram")
     db.create_session("child", source="telegram", parent_session_id=entry.session_id,
                       model_config={"_delegate_from": entry.session_id})
-    runner._session_db = AsyncSessionDB(db)
     runner._cache_session_source = lambda *a: None
     runner._recover_telegram_topic_thread_id = lambda s: None
     leases = SessionTurnLeaseRegistry()
@@ -201,14 +200,13 @@ async def test_pending_pin_respects_concurrent_boundary(tmp_path, boundary, monk
 async def test_user_closed_delegated_completion_is_terminal(tmp_path, monkeypatch, reason):
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
-    from hermes_state import SessionDB, AsyncSessionDB
+    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig())
     db = SessionDB(db_path=tmp_path / "state.db")
     db.create_session("child", source="tool", model_config={"_delegate_from": "parent"})
     db.end_session("child", reason)
-    runner._session_db = AsyncSessionDB(db)
     try:
         claim = await runner._preflight_completion_delivery(
             {"type": "completion", "session_id": "proc_closed", "parent_session_id": "child"})
@@ -235,7 +233,7 @@ async def test_delegated_origin_watcher_stops_once(
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
-    from hermes_state import AsyncSessionDB, SessionDB
+    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig())
@@ -245,7 +243,6 @@ async def test_delegated_origin_watcher_stops_once(
     db.create_session("child", source=source, model_config={"_delegate_from": "nonhuman-parent"})
     if ended:
         db.end_session("child", "completed")
-    runner._session_db = AsyncSessionDB(db)
     # Advance only notification time: no wall-clock wait and no changes to DB timestamps.
     now = [db.get_session("child")["started_at"]]
     monkeypatch.setattr(notifications, "time", SimpleNamespace(time=lambda: now[0], monotonic=time.monotonic))
@@ -292,7 +289,7 @@ def _delegated_route_fixture(tmp_path, monkeypatch):
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
-    from hermes_state import AsyncSessionDB, SessionDB
+    from hermes_state import SessionDB
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     runner = GatewayRunner(GatewayConfig())
@@ -301,7 +298,6 @@ def _delegated_route_fixture(tmp_path, monkeypatch):
     db = SessionDB(db_path=tmp_path / "state.db")
     db.create_session(entry.session_id, source="telegram", session_key=entry.session_key,
                       model_config={"_delegate_from": "old-subagent-ancestor"})
-    runner._session_db = AsyncSessionDB(db)
     runner._cache_session_source = lambda *a: None
     runner._recover_telegram_topic_thread_id = lambda s: None
     return runner, source, entry, db

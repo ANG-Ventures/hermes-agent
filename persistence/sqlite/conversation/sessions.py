@@ -166,6 +166,7 @@ def session_record(row: Mapping[str, Any]) -> SessionRecord:
         model_config=config,
         system_prompt=row.get("system_prompt"),
         system_prompt_hash=row.get("system_prompt_hash"),
+        system_prompt_static_len=row.get("system_prompt_static_len"),
         parent_session_id=row.get("parent_session_id"),
         lineage_kind=kind,
         reset_from=SessionId(rf) if (rf := _stripped(config.get("_reset_from"))) else None,

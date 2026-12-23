@@ -26,7 +26,7 @@ narrower routes (`hermes_cli/gateway_chat_commands.py`).
 setting to this local session (its next turn and `config.get`), saving config.yaml only where the
 handler does; `client-local (cli_only)` commands are terminal/UI features of a client.
 
-91 registry commands: 26 control, 18 read, 47 refused.
+96 registry commands: 26 control, 18 read, 52 refused.
 
 | Command | Gateway (`slash.exec`) | Classic CLI | Ink | Desktop | ACP | Notes |
 |---|---|---|---|---|---|---|
@@ -38,6 +38,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/bg` | refused | HermesCLI._handle_background_command | prompt.background | action: background | slash.exec: refused |  |
 | `/billing` | read | HermesCLI._handle_billing_command | local | slash.exec | slash.exec |  |
 | `/blueprint` (/bp) | control | HermesCLI._handle_blueprint_command | slash.exec | slash.exec | slash.exec |  |
+| `/boomerang` | refused | HermesCLI._handle_boomerang_command | slash.exec: refused | slash.exec: refused | slash.exec: refused |  |
 | `/branch` (/fork) | refused | HermesCLI._handle_branch_command | canonical route | action: branch | ACP fork_session |  |
 | `/browser` | refused | HermesCLI._handle_browser_command | sidecar: browser.manage | action: browser | slash.exec: refused | client-local (cli_only) |
 | `/btw` | refused | HermesCLI._handle_btw_command | prompt.btw | action: btw | slash.exec: refused |  |
@@ -49,7 +50,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/context` (/ctx) | read | HermesCLI._show_context_breakdown | slash.exec | slash.exec | slash.exec | TUI session: main's live /context with the category table |
 | `/copy` | refused | HermesCLI._handle_copy_command | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/cron` | read (bare / `list`; add/edit/pause/resume/run/remove control, from the classic CLI's own command socket only) | HermesCLI._handle_cron_command | slash.exec | unavailable: terminal | slash.exec | client-local (cli_only) |
-| `/curator` | control | HermesCLI._handle_curator_command | slash.exec | unavailable: advanced | slash.exec |  |
+| `/curator` | control | HermesCLI._handle_curator_command | slash.exec | unavailable: advanced | slash.exec | client-local (cli_only) |
 | `/debug` | control | HermesCLI._handle_debug_command | slash.exec | slash.exec | slash.exec | `/debug upload` uploads a summary to a public paste (bare `/debug` is the privacy notice) |
 | `/deny` | control | messaging-only: unknown command | slash.exec | slash.exec | slash.exec | messaging-only |
 | `/diff` | read | HermesCLI._handle_diff_command | slash.exec | slash.exec | slash.exec |  |
@@ -70,10 +71,12 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/loop` | control | HermesCLI._handle_loop_command | slash.exec | slash.exec | slash.exec |  |
 | `/mcp` | refused | HermesCLI._cmd_mcp | slash.exec: refused | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/memory` | read (bare / `pending`) | HermesCLI._handle_memory_command | slash.exec | slash.exec | slash.exec |  |
+| `/merge` | refused | messaging-only: unknown command | slash.exec: refused | slash.exec: refused | slash.exec: refused | messaging-only |
 | `/moa` | control | HermesCLI._cmd_moa | slash.exec | slash.exec | slash.exec |  |
-| `/model` | refused | HermesCLI._handle_model_switch | canonical route | picker: model | session.mutate model |  |
+| `/model` (/m) | refused | HermesCLI._handle_model_switch | canonical route | picker: model | session.mutate model |  |
 | `/mute` | refused | messaging-only: unknown command | slash.exec: refused | unavailable: messaging | slash.exec: refused | messaging-only |
 | `/new` (/reset) | refused | HermesCLI._cmd_new | local | action: new | session.mutate reset |  |
+| `/overview` | refused | messaging-only: unknown command | slash.exec: refused | unavailable: messaging | slash.exec: refused | messaging-only |
 | `/palette` | refused | HermesCLI._open_command_palette | slash.exec: refused | action: palette | slash.exec: refused | client-local (cli_only) |
 | `/paste` | refused | HermesCLI._handle_paste_command | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/pause` | control | HermesCLI._handle_pause_command | slash.exec | slash.exec | slash.exec |  |
@@ -86,12 +89,14 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/prompt` (/compose) | refused | HermesCLI._handle_prompt_compose_command | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/queue` (/q) | refused | HermesCLI._cmd_queue | local | action: queue | prompt.submit |  |
 | `/quit` (/exit) | refused | HermesCLI._cmd_exit | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
-| `/reasoning` | control | HermesCLI._handle_reasoning_command | canonical route | action: reasoning | slash.exec | per-session setting (gateway handler) |
+| `/reasoning` (/r) | control | HermesCLI._handle_reasoning_command | local | action: reasoning | slash.exec | per-session setting (gateway handler) |
+| `/redo` | refused | HermesCLI._handle_redo_command | slash.exec: refused | slash.exec: refused | slash.exec: refused |  |
 | `/redraw` | refused | HermesCLI._cmd_redraw | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/refine` | control | HermesCLI._handle_refine_command | slash.exec | slash.exec | slash.exec |  |
 | `/reload` | refused | HermesCLI._cmd_reload | canonical route | unavailable: advanced | slash.exec: refused |  |
 | `/restart` | refused | messaging-only: unknown command | slash.exec: refused | unavailable: messaging | slash.exec: refused | messaging-only |
 | `/resume` | refused | HermesCLI._handle_resume_command | local | picker: session | slash.exec: refused | switches the messaging chat's session; local clients resume by id; bare lists origin-scoped (`/resume all` needs a messaging admin) |
+| `/resume-handoff` | refused | messaging-only: unknown command | slash.exec: refused | slash.exec: refused | slash.exec: refused | messaging-only |
 | `/retry` | refused | HermesCLI._cmd_retry | canonical route | action: retry | session.mutate rewind + resubmit |  |
 | `/review` | control | HermesCLI._handle_review_command | slash.exec | slash.exec | slash.exec |  |
 | `/rewind` | refused | HermesCLI._handle_rewind_command | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
@@ -103,8 +108,8 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/start` | refused | messaging-only: unknown command | slash.exec: refused | unavailable: messaging | slash.exec: refused | messaging-only |
 | `/status` | read | HermesCLI._show_session_status | canonical route | slash.exec (rpc fallback) | slash.exec | TUI session: main's `Hermes TUI Status` |
 | `/statusbar` (/sb) | refused | HermesCLI._cmd_statusbar | local (preference not saved) | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
-| `/steer` (/s) | refused | HermesCLI._cmd_steer | canonical route | action: steer | session.steer |  |
-| `/stop` | refused | HermesCLI._handle_stop_command | canonical route | action: stop | slash.exec: refused |  |
+| `/steer` (/st) | refused | HermesCLI._cmd_steer | canonical route | action: steer | session.steer |  |
+| `/stop` (/s) | refused | HermesCLI._handle_stop_command | canonical route | action: stop | slash.exec: refused |  |
 | `/suggestions` (/suggest) | read (bare only) | HermesCLI._handle_suggestions_command | slash.exec | slash.exec | slash.exec |  |
 | `/timestamps` (/ts) | refused | HermesCLI._handle_timestamps_command | config.set | action: timestamps | slash.exec: refused | client-local (cli_only) |
 | `/title` | control | HermesCLI._cmd_title | canonical route | action: title | session.mutate rename (bare: slash.exec) |  |

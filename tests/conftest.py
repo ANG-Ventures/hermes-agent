@@ -1922,7 +1922,7 @@ def _state_db_write_guard(request, monkeypatch):
 
 
 # ── state.db holder scan: only this test's own processes are suspects ───────
-# ``hermes_state_holders.foreign_state_db_holders`` walks the WHOLE host's
+# ``persistence.sqlite._state.holders.foreign_state_db_holders`` walks the WHOLE host's
 # /proc and, by design, counts a process it cannot inspect (fd readlink/listdir
 # EACCES) as a holder of ANY state.db when its argv looks like Hermes. On a
 # shared CI/worker host other jobs' ``python -m hermes_cli`` children (runner
@@ -1952,7 +1952,7 @@ def _pid_descends_from(pid: int, ancestor: int) -> bool:
 
 @pytest.fixture(autouse=True)
 def _holder_scan_ignores_unrelated_host_processes(monkeypatch):
-    holders = sys.modules.get("hermes_state_holders")
+    holders = sys.modules.get("persistence.sqlite._state.holders")
     if holders is None or not sys.platform.startswith("linux"):
         yield
         return

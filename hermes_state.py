@@ -489,12 +489,13 @@ class _SessionDB:
     def get_messages(
         self, session_id: "str", include_inactive: "bool" = False, include_compacted: "bool" = False,
         limit: "Optional[int]" = None, offset: "int" = 0, latest: "bool" = False, after_id: "Optional[int]" = None,
-        include_ancestors: "bool" = False,
+        include_ancestors: "bool" = False, preserve_unparseable_tool_calls: "bool" = False,
     ) -> "list[dict[str, Any]]":
         from persistence.conversation.messages import TranscriptRead
 
         request = TranscriptRead(view=_transcript_view(include_inactive, include_compacted), limit=limit,
-                                 offset=offset, latest=latest, after_id=after_id, include_lineage=include_ancestors)
+                                 offset=offset, latest=latest, after_id=after_id, include_lineage=include_ancestors,
+                                 preserve_unparseable_tool_calls=preserve_unparseable_tool_calls)
         return [row.as_wire_row() for row in self._store.messages.read_transcript(session_id, request)]
 
     @_held

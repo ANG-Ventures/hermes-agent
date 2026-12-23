@@ -82,8 +82,8 @@ def refresh_posts(monkeypatch):
 def unpooled_agent(hermes_home):
     """An agent holding the pool's token but with no credential pool bound (the local-session shape)."""
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
     ):
         agent = AIAgent(

@@ -724,7 +724,7 @@ def _judge_commit_snapshot(
             ["git", "checkout-index", "-a", "-f", f"--prefix={tree_dir.as_posix()}/"],
         ):
             step = subprocess.run(
-                git_args, cwd=repo, env=snap_env, capture_output=True, text=True,
+                git_args, cwd=repo, env=snap_env, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 stdin=subprocess.DEVNULL, timeout=300, check=False,
             )
             if step.returncode != 0:

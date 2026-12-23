@@ -648,13 +648,13 @@ def _preflight_distribution(target: Path, entries, manifest: DistributionManifes
         if os.path.lexists(path) and not path.is_dir():
             raise DistributionError(f"Expected a profile directory at {path}. Move the file aside and retry.")
     if cron_store is not None:
-        # Exercise the scheduler's schedule checks without opening a live lock or
-        # claiming a new profile. Never publish this snapshot: the scheduler must
+        # Exercise the scheduler's schedule checks without claiming a new profile. Fork: the
+        # copy is taken under the store's own lock, like every other copy of half a cron store. Never publish this snapshot: the scheduler must
         # merge the latest jobs itself, under its own lock, on the live filesystem.
         current = target.joinpath(*_CRON_STORE_REL)
         if current.exists():
-            (scratch / "cron").mkdir()
-            shutil.copyfile(current, scratch.joinpath(*_CRON_STORE_REL))
+            from cron.store_pair import capture_definitions  # fork: only this module copies half of a cron store
+            capture_definitions(target, scratch / "cron")
         _merge_cron_store(cron_store, scratch, recipient=target)
 
 

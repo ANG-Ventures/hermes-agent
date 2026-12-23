@@ -700,24 +700,14 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
             return await real_clear(*args, **kwargs)
 
         interrupted_calls: list[str] = []
-        killed_process_batches: list[list[str]] = []
         import agent.subagents.background as bg_mod
-        import gateway.stop_processes as sp_mod
         orig_interrupt = bg_mod.interrupt_for_session
-        orig_chat_pids = sp_mod.chat_process_ids
-        orig_stop_procs = sp_mod.stop_chat_processes
 
         def _record_interrupt(*, session_key: str, reason: str, parent_session_id: str = "") -> int:
             interrupted_calls.append(session_key)
             return 1
 
-        async def _record_stop_procs(pids):
-            killed_process_batches.append(list(pids))
-            return len(pids)
-
         cast(Any, bg_mod).interrupt_for_session = _record_interrupt
-        cast(Any, sp_mod).chat_process_ids = lambda *_a, **_kw: ["proc-1"]
-        cast(Any, sp_mod).stop_chat_processes = _record_stop_procs
         orig_store_wrapper = runner._async_session_store
         cast(Any, runner)._async_session_store = SimpleNamespace(
             _store=store,
@@ -732,9 +722,9 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
             idle_task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(idle_task, timeout=2.5)
-            # Slice 3 ruling R3-5: /stop leaves background units and processes running.
+            # Slice 3 ruling R3-5: /stop leaves background units running. The process half is guarded by
+            # test_stop_keeps_chat_processes.py; upstream's sweep module is gone.
             assert interrupted_calls == []
-            assert killed_process_batches == []
             release_cleanup.set()
             bg_idle = list(runner._background_tasks)
             if bg_idle:
@@ -743,8 +733,6 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
         finally:
             release_cleanup.set()
             cast(Any, bg_mod).interrupt_for_session = orig_interrupt
-            cast(Any, sp_mod).chat_process_ids = orig_chat_pids
-            cast(Any, sp_mod).stop_chat_processes = orig_stop_procs
             cast(Any, runner)._async_session_store = orig_store_wrapper
 
         # 5. Fallback /stop interrupts ALL live fallback runs (re-checking _still_same_run to
@@ -775,16 +763,11 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
 
         fb_cleanup_entered = asyncio.Event()
         fb_release_cleanup = asyncio.Event()
-        fb_killed: list[list[str]] = []
 
         async def _fb_stalled_clear(*args, **kwargs):
             fb_cleanup_entered.set()
             await fb_release_cleanup.wait()
             return await real_clear(*args, **kwargs)
-
-        async def _fb_stop_procs(pids):
-            fb_killed.append(sorted(pids))
-            return len(pids)
 
         orig_same_chat = runner._same_chat_runs
         orig_sibling = runner._sibling_thread_run_keys
@@ -792,8 +775,6 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
         cast(Any, runner)._same_chat_runs = lambda *_a, **_kw: [fb_k1, fb_k2]
         cast(Any, runner)._sibling_thread_run_keys = lambda *_a, **_kw: []
         cast(Any, runner)._chat_scoped_run_keys = lambda *_a, **_kw: [fb_k1, fb_k2]
-        cast(Any, sp_mod).chat_process_ids = lambda keys, *_a, **_kw: set(keys)
-        cast(Any, sp_mod).stop_chat_processes = _fb_stop_procs
         cast(Any, runner)._async_session_store = SimpleNamespace(
             _store=store,
             get_or_create_session=orig_store_wrapper.get_or_create_session,
@@ -815,7 +796,6 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
             bg_fb = list(runner._background_tasks)
             if bg_fb:
                 await asyncio.wait_for(asyncio.gather(*bg_fb, return_exceptions=True), timeout=5.0)
-            assert fb_killed == []  # R3-5, as above
             assert _entry_for(store, fb_src1).active_turn_token is None
             assert _entry_for(store, fb_src2).active_turn_token is None
         finally:
@@ -823,8 +803,6 @@ async def test_durable_cleanup_direct_background_and_foreground_cancellation(tmp
             cast(Any, runner)._same_chat_runs = orig_same_chat
             cast(Any, runner)._sibling_thread_run_keys = orig_sibling
             cast(Any, runner)._chat_scoped_run_keys = orig_chat_scoped
-            cast(Any, sp_mod).chat_process_ids = orig_chat_pids
-            cast(Any, sp_mod).stop_chat_processes = orig_stop_procs
             cast(Any, runner)._async_session_store = orig_store_wrapper
     finally:
         _close_store_handles(store)

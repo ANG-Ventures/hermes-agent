@@ -170,7 +170,7 @@ def test_dispatcher_tick_wakes_due_park(kanban_home):
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="wait", assignee="ops")
         assert kb.schedule_task(conn, t, until=PAST)
-        res = kbd.dispatch_once(conn, dry_run=True)
+        res = kbd.dispatch_once(conn, max_spawn=0)
         assert res.woken_scheduled == [t]
         task = kb.get_task(conn, t)
         assert (task.status, task.scheduled_until) == ("ready", None)

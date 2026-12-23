@@ -298,9 +298,9 @@ async def test_boundary_runs_the_real_reasoning_handler(tmp_path, monkeypatch):
     assert runner._queue_agent_route_request(key, ["/reasoning high"]) is None
     stale = asyncio.Event()
     stale._hermes_run_generation = 2
-    await adapter._fire_post_delivery_callback(adapter_key, stale)  # an older run ending: not ours
+    await adapter._fire_post_delivery_callback(adapter_key, stale._hermes_run_generation)  # an older run ending: not ours
     assert applied == []
-    await adapter._fire_post_delivery_callback(adapter_key, running)  # this turn's reply delivered
+    await adapter._fire_post_delivery_callback(adapter_key, running._hermes_run_generation)  # this turn's reply delivered
     assert applied == [(key, "high", False)]
 
 

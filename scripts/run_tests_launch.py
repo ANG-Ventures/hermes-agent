@@ -70,7 +70,7 @@ def _start_fork_server(repo_root: Path) -> _ForkServer:
     # interpreter's own entries (never the runner's directory).
     base = json.loads(subprocess.run(
         [sys.executable, "-c", "import json, sys; print(json.dumps(sys.path[1:]))"],
-        cwd=repo_root, capture_output=True, text=True, check=True, timeout=60,
+        cwd=repo_root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=60,
     ).stdout)
     import pytest
 

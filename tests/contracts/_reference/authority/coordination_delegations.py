@@ -176,12 +176,16 @@ class DelegationLedger:
             row = ledger.get(str(recovery.delegation_id))
             if row is None or row["state"] != recovery.expected_state or row["updated_at"] != recovery.expected_updated_at:
                 continue
+            if row["delivery_state"] not in (DeliveryState.PENDING, DeliveryState.DROPPED) or (
+                    row["delivery_claim"] is not None
+                    and (row["delivery_claimed_at"] or now) >= now - DELEGATION_CLAIM_STALE_SECONDS):
+                continue  # delivered, parked, or a live claimant holds it
             effective = DeliveryState(recovery.delivery)
             if row["delivery_state"] == DeliveryState.DROPPED:
                 effective = DeliveryState.DROPPED
                 event, result = cancelled_delegation_payload(event, result, recovery.cancelled_error)
             row.update(state="unknown", completed_at=recovery.completed_at, updated_at=now, event=event, result=result,
-                       delivery_state=effective)
+                       delivery_state=effective, delivery_claim=None, delivery_claimed_at=None)
             written += 1
         return written
 

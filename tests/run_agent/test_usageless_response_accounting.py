@@ -516,7 +516,9 @@ def _moa_client(agent, response, *, advisor_usage):
     """
     client = MagicMock()
     client.chat.completions.create.return_value = response
-    client.consume_reference_usage = lambda: (advisor_usage, None)
+    # Like the real client, a drain empties it: turn_finalizer drains once more at turn end.
+    pending = [(advisor_usage, None)]
+    client.consume_reference_usage = lambda: pending.pop() if pending else (None, None)
     del client.consume_reference_pricing_calls
     agent.client = client
     return agent

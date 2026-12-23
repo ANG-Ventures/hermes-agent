@@ -32,7 +32,7 @@ Hermes 会静默回退至按文件执行的 shell linter（`npx --no-install tsc
 （单文件 `tsc` 无法读取项目配置，请使用语言服务器或 `tsc -p tsconfig.json`）；当终端的当前目录
 不受信任时（本地后端），`tsc` 与 `rustfmt` 会被跳过。
 
-默认情况下（`lsp.install_strategy: manual`），Hermes 不会在后台静默下载任何语言服务器——
+默认情况下（`lsp.install_strategy: auto`），Hermes 会在首次使用时安装缺失的语言服务器。设为 `manual` 时不会下载任何内容——
 它直接使用 PATH 或 `<HERMES_HOME>/lsp/bin/` 中已有的二进制文件；如需安装，请显式运行
 `hermes lsp install <id>`，或在配置中设置 `lsp.install_strategy: auto`。
 
@@ -182,7 +182,7 @@ lsp:
   #             PATH 或 servers.<id>.command），不下载任何内容（默认）
   #   auto    — 首次使用时通过 npm/pip/go install 安装缺失的服务器到 <HERMES_HOME>/lsp
   #   off     — 等同于 manual
-  install_strategy: manual
+  install_strategy: auto
 
   # 允许语言服务器加载项目自带代码的目录（见上文“工作区信任”）。
   # 支持 ~ 展开，条目下的所有子目录均算在内。启动 Hermes 或打开会话时
@@ -256,8 +256,8 @@ lsp:
 **`hermes lsp status` 显示某服务器为"missing"**
 
 该二进制文件不在 PATH 上，也不在 `<HERMES_HOME>/lsp/bin/` 中。运行
-`hermes lsp install <server_id>` 安装，或通过该语言的常规工具链手动安装。默认的
-`install_strategy: manual` 下 Hermes 不会自行下载。
+`hermes lsp install <server_id>` 安装，或通过该语言的常规工具链手动安装。设为
+`install_strategy: manual` 时 Hermes 不会自行下载。
 
 **`hermes lsp status` 中出现 `Backend warnings` 部分**
 

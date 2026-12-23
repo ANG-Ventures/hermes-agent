@@ -154,7 +154,7 @@ def _placed(monkeypatch, setting, backend):
 def test_ssh_sandbox_desktop_root_is_per_login():
     # t_f1a3ee84: a pool host's /tmp is shared by every login; kanbanw's 0700 root refused the owner's
     # mkdir, so every placed browser failed. An ssh host keys the root by login; docker keeps the old one.
-    from tools.bot_desktop import sandbox_host
+    from bots.desktop import sandbox_host
     from terminal_backends.docker import DockerEnvironment
     from terminal_backends.ssh import SSHEnvironment
     ssh = SSHEnvironment.__new__(SSHEnvironment)

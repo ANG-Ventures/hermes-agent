@@ -203,6 +203,7 @@ def _run(agent, outcomes, sleeps: list, providers: list):
               return_value={"model": {"announce_route_change": True}}),
         patch("agent.retry_utils.jittered_backoff", side_effect=lambda *_a, **_k: 2.0),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
         patch("agent.turn_api_error.time", clock),
     ):
         t0 = time.monotonic()

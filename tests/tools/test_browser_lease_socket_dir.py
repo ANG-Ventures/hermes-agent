@@ -11,7 +11,7 @@ import pytest
 
 from tools import browser_lease
 from tools import browser_tool_session as bts
-from tools.bot_desktop import placement, runtime, sandbox_host
+from bots.desktop import placement, runtime, sandbox_host
 from terminal_backends import streams
 
 

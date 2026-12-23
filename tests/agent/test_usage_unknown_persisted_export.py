@@ -248,7 +248,7 @@ def test_legacy_rows_read_as_measured(tmp_path):
     import re
 
     from hermes_state import SessionDB
-    from hermes_state_common import SCHEMA_SQL
+    from persistence.sqlite._schema_ddl import SCHEMA_SQL
 
     new_cols = [
         f"{prefix}{key}"

@@ -551,9 +551,7 @@ def _system_prompt_for_hooks(api_kwargs: Any, request_messages: Any) -> Any:
     if system_prompt is None:
         system_prompt = extract_developer_prompt(request_messages)
     if system_prompt is None:
-        from agent.transports.codex import responses_system_prompt
-
-        system_prompt = responses_system_prompt(api_kwargs)
+        system_prompt = api_kwargs.get("instructions")
     if system_prompt is None and isinstance(request_messages, list) and request_messages:
         first = request_messages[0]
         if isinstance(first, dict) and first.get("role") == "system":

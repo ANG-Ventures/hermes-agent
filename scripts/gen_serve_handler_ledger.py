@@ -122,7 +122,7 @@ def _facts() -> dict:
         home.mkdir()
         env = {**os.environ, "HERMES_HOME": str(home), "HERMES_SERVE_HEADLESS": "1"}
         proc = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--collect", str(out)], cwd=ROOT,
-                              env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False,
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                               timeout=300)
         if proc.returncode != 0 or not out.exists():
             raise RuntimeError(f"handler collection failed:\n{proc.stderr[-4000:]}")

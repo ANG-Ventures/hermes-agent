@@ -71,8 +71,8 @@ def pool(tmp_path, monkeypatch):
 def agent():
     from run_agent import AIAgent
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         a = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",

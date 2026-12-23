@@ -149,7 +149,7 @@ def test_the_shared_launcher_keeps_the_flags_for_every_packaged_launch(monkeypat
     profile keeps the OS store on purpose (the flags would sign the copy out)."""
     from browser import launcher as browser_launcher
 
-    monkeypatch.setattr(browser_launcher.sys, "platform", "darwin")
+    monkeypatch.setattr(browser_launcher.sys, "platform", "darwin")  # os-marker: ok - only the argv list is built, nothing is launched
     monkeypatch.setattr(browser_launcher, "_configured_chromium_args", list)
     launch = {"headed": False, "sandbox_bypass": False}
     packaged = browser_launcher.build_chromium_argv("/c", "/p", packaged=True, **launch)

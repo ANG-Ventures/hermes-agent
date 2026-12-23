@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 def _tracked_py(root: Path) -> list[str]:
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--", "*.py"],
-        cwd=root, capture_output=True, text=True, check=True, timeout=60,
+        cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=60,
     ).stdout
     return [rel for rel in listed.split("\0") if rel]
 

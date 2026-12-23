@@ -830,16 +830,6 @@ class GatewayAgentCacheMixin:
         for task, wedged in scheduled:
             await await_bounded_durable_cleanup(task, wedged)
 
-    def _schedule_chat_process_stop(self, processes: Any) -> Optional[asyncio.Task[int]]:
-        """Start snapshotted chat process termination in a tracked background task so cancelling
-        /stop during an adapter or durable-cleanup await still kills those processes."""
-        if not processes:
-            return None
-        from gateway.stop_processes import stop_chat_processes
-        task = asyncio.create_task(stop_chat_processes(processes))
-        self._retain_background_task(task)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        return task
-
     async def _interrupt_and_clear_session(
         self, session_key: str, source: SessionSource, *, interrupt_reason: str,
         invalidation_reason: str, release_running_state: bool = True,

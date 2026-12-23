@@ -14,7 +14,7 @@ import os
 import pytest
 
 from approval.context import reset_current_session_key, set_current_session_key
-from model_tools import handle_function_call
+from tools.calls import handle_function_call
 from terminal_backends.lifecycle import cleanup_vm
 from terminal_backends.workspace_paths import _ssh_remote_anchor
 from tools.terminal_tool import _resolve_container_task_id

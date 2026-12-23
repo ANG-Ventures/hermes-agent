@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -50,6 +50,14 @@ def _make_db_store(tmp_path) -> SessionStore:
 def _close_store_handles(store: SessionStore) -> None:
     assert store.persistence is not None
     store.close_all_db_handles()
+
+
+def _seed_db(store: SessionStore):
+    """The store's own state.db, opened for writing test rows."""
+    from hermes_state import SessionDB
+    from persistence_assembly import store_location
+
+    return SessionDB(db_path=store_location(store.persistence.scope))
 
 
 def _entry_for(store: SessionStore, source: SessionSource) -> SessionEntry:
@@ -130,7 +138,7 @@ def test_mark_and_clear_use_single_entry_persistence(tmp_path):
 
     def _tracking_save_entry(*args, **kwargs):
         # t_cc8533d1: the durable write must run with the store lock released.
-        held_during_save.append(store._lock.held_by_current_thread())
+        held_during_save.append(store._lock.locked())
         return real_save_entry(*args, **kwargs)
 
     store._save_entry = MagicMock(side_effect=_tracking_save_entry)
@@ -140,6 +148,7 @@ def test_mark_and_clear_use_single_entry_persistence(tmp_path):
     store._save_entry.assert_called_once_with(
         entry.session_key,
         entry_data=store._entries[entry.session_key].to_dict(),
+        revision=ANY,
     )
 
     store._save_entry.reset_mock()
@@ -147,6 +156,7 @@ def test_mark_and_clear_use_single_entry_persistence(tmp_path):
     store._save_entry.assert_called_once_with(
         entry.session_key,
         entry_data=store._entries[entry.session_key].to_dict(),
+        revision=ANY,
     )
     assert held_during_save == [False, False]
 
@@ -525,7 +535,7 @@ async def test_unclean_restart_resumes_a_turn_whose_tail_is_only_the_interrupt_c
     runner, store = _db_runner(tmp_path)
     source = _turn(store, "cut-mid-turn", marked=True, reply=None)
     entry = _entry_for(store, source)
-    store._db.append_message(session_id=entry.session_id, role="assistant", content="Operation interrupted.",
+    _seed_db(store).append_message(session_id=entry.session_id, role="assistant", content="Operation interrupted.",
                              finish_reason="interrupt_close")
 
     assert await runner._recover_unclean_sessions() == (1, 0)
@@ -545,14 +555,14 @@ def _shutdown_cut_turn(store: SessionStore, chat_id: str, *, final: str | None) 
     entry = _entry_for(store, source)
     call = {"id": "call_1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}
     if final is None:
-        store._db.append_message(session_id=entry.session_id, role="assistant",
+        _seed_db(store).append_message(session_id=entry.session_id, role="assistant",
                                  content="Closing #5559, since it swept in other sessions' skill edits:",
                                  tool_calls=[call], finish_reason="tool_calls")
     else:
-        store._db.append_message(session_id=entry.session_id, role="assistant", content="Checking.",
+        _seed_db(store).append_message(session_id=entry.session_id, role="assistant", content="Checking.",
                                  tool_calls=[call], finish_reason="tool_calls")
-        store._db.append_message(session_id=entry.session_id, role="tool", content="ok", tool_call_id="call_1")
-        store._db.append_message(session_id=entry.session_id, role="assistant", content=final)
+        _seed_db(store).append_message(session_id=entry.session_id, role="tool", content="ok", tool_call_id="call_1")
+        _seed_db(store).append_message(session_id=entry.session_id, role="assistant", content=final)
     assert store.mark_resume_pending(entry.session_key, "shutdown_timeout")
     return source
 

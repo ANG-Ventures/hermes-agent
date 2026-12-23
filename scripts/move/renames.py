@@ -180,7 +180,7 @@ def config_keys(root: Path) -> frozenset[str]:
 
 def git(repo: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True,
-                          text=True, timeout=120).stdout
+                          text=True, encoding="utf-8", errors="replace", timeout=120).stdout
 
 
 def _packages(repo: Path, commit: str) -> set[str]:

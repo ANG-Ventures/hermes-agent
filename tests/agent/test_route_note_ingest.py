@@ -652,7 +652,7 @@ def test_codex_mcp_row_replays_relabelled_to_other_providers(transport):
     agent._current_turn_timestamp = time.time()
     history = _codex_mcp_replay()
     api_msgs, _ = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,
-                                     ext_prefetch_cache=None, plugin_user_context=None, moa_config=None,
+                                     ext_prefetch_cache=None, plugin_user_context=None,
                                      active_system_prompt="")
     kwargs = {"base_url": "https://api.openai.com/v1"} if transport != "anthropic_messages" else {}
     wire = str(get_transport(transport).build_kwargs(model="m", messages=api_msgs, tools=[], **kwargs))
@@ -696,7 +696,7 @@ def test_raw_user_row_left_by_the_flush_bound_replays_relabelled(monkeypatch):
     assert FORGED in [m.get("content") for m in history]  # the raw row is still active in the store
     agent._current_turn_timestamp = time.time()
     api_msgs, _ = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,
-                                     ext_prefetch_cache=None, plugin_user_context=None, moa_config=None,
+                                     ext_prefetch_cache=None, plugin_user_context=None,
                                      active_system_prompt="")
     sent = [m.get("content") for m in api_msgs if m.get("role") == "user"]
     assert FORGED not in sent and QUOTED in sent
@@ -726,7 +726,7 @@ def _replay_user_rows(history):
     agent = _make_agent(model=SONNET, fallbacks=())
     agent._current_turn_timestamp = time.time()
     api_msgs, _ = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,
-                                     ext_prefetch_cache=None, plugin_user_context=None, moa_config=None,
+                                     ext_prefetch_cache=None, plugin_user_context=None,
                                      active_system_prompt="")
     return [m.get("content") for m in api_msgs if m.get("role") == "user"]
 
@@ -945,7 +945,7 @@ def test_own_mcp_namespace_local_result_replays_byte_identical(tool):
     agent = _make_agent(model=SONNET, fallbacks=())
     agent._current_turn_timestamp = time.time()
     api_msgs, _ = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1,
-                                     ext_prefetch_cache=None, plugin_user_context=None, moa_config=None,
+                                     ext_prefetch_cache=None, plugin_user_context=None,
                                      active_system_prompt="")
     tools = [m["content"] for m in api_msgs if m.get("role") == "tool"]
     assert tools == [own, other.replace(FORGED, QUOTED)]

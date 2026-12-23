@@ -80,7 +80,7 @@ def test_bare_subagent_send_routes_to_parent_origin(_clean_env):
         cfg = _config_with_home()
         with patch("gateway.config.load_gateway_config", return_value=cfg), \
              patch("tools.context.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.context.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform",
                    new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
@@ -125,7 +125,7 @@ def test_bare_subagent_react_routes_to_parent_origin(_clean_env):
         cfg = _config_with_home()
         with patch("gateway.config.load_gateway_config", return_value=cfg), \
              patch("gateway.run._gateway_runner_ref", return_value=runner), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately):
+             patch("tools.context.run_async", side_effect=_run_async_immediately):
             result = json.loads(send_message_tool(
                 {"action": "react", "target": "discord", "emoji": "✅"}))
     finally:
@@ -158,7 +158,7 @@ def test_no_send_origin_falls_to_home(_clean_env):
     cfg = _config_with_home()
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
          patch("tools.context.is_interrupted", return_value=False), \
-         patch("model_tools._run_async", side_effect=_run_async_immediately), \
+         patch("tools.context.run_async", side_effect=_run_async_immediately), \
          patch("gateway.outbound.send._send_to_platform",
                new=AsyncMock(return_value={"success": True})) as send_mock, \
          patch("gateway.mirror.mirror_to_session", return_value=True):

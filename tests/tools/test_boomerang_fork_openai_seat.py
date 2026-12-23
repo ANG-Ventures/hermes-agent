@@ -39,8 +39,8 @@ _TOOLS = [{"type": "function", "function": {"name": n, "description": f"{n} tool
 
 
 def _patches(stack):
-    stack.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-    stack.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+    stack.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+    stack.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
     stack.enter_context(patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()))
     stack.enter_context(patch("run_agent.OpenAI", return_value=MagicMock()))
 

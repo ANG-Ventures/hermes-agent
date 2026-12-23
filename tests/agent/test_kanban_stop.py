@@ -470,8 +470,8 @@ def test_conversation_loop_enforces_originating_run(worker_run, monkeypatch, han
     conn, task = worker_run
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "0")
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(
@@ -540,8 +540,8 @@ def test_stop_guard_persists_candidate_but_not_nudge(worker_run, monkeypatch):
 
     monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "0")
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(

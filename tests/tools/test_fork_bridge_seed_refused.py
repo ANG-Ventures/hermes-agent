@@ -93,11 +93,11 @@ def _run(script, *, stream=False, chain=True, as_fork=True):
     try:
         with ExitStack() as st:
             st.enter_context(patch.object(rh, "_provider_base_url", lambda n: bridge if n == "claude-btpr" else None))
-            st.enter_context(patch("model_tools.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
-            st.enter_context(patch("model_tools.check_toolset_requirements", return_value={}))
+            st.enter_context(patch("tools.schemas.get_tool_definitions", return_value=copy.deepcopy(_TOOLS)))
+            st.enter_context(patch("tools.schemas.check_toolset_requirements", return_value={}))
             st.enter_context(patch("agent.subagents.config._load_config", return_value={}))
             st.enter_context(patch("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **k: None))
-            st.enter_context(patch("agent.turn_recovery.interruptible_backoff_sleep", lambda *a, **k: None))
+            st.enter_context(patch("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None))
             from run_agent import AIAgent
             parent = AIAgent(api_key="test-key", base_url=bridge, provider="claude-btpr", model="claude-fable-5-2",
                              api_mode="chat_completions", quiet_mode=True, skip_context_files=True, skip_memory=True,

@@ -755,6 +755,7 @@ class _Defaults(dict):
 
 # Terminal status label per non-retryable reason (default names the HTTP status).
 _NONRETRYABLE_LABELS = {
+    FailoverReason.pin_refused: "The relay refused the pinned seat (a pinned request is never re-routed)",
     FailoverReason.reasoning_configuration: "Reasoning configuration rejected; configure an available reasoning effort",
     FailoverReason.content_policy_blocked: "The provider's safety filter refused this request",
     FailoverReason.upstream_blocked: "A firewall/CDN in front of the provider blocked this request",

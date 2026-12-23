@@ -241,9 +241,8 @@ def test_expiry_debug_log_carries_text_preview_not_raw_blocks(caplog):
 def test_split_confirmation_expires_after_session_db_round_trip(tmp_path, age, expired):
     """The flush stores a text-block list joined by newlines; the reloaded row must expire like the live list."""
     from agent.replay_cleanup import _confirmation_text
-    from tests.agent.test_tool_call_incremental_persistence import (
-        SessionDB, _attach_real_session_db, _make_agent,
-    )
+    from hermes_state import SessionDB
+    from tests.agent.test_tool_call_incremental_persistence import _attach_real_session_db, _make_agent
 
     content = [{"type": "text", "text": "confirm "}, {"type": "text", "text": "shutdown"}]
     now = time.time()

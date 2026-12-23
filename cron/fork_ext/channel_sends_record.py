@@ -42,11 +42,10 @@ def _fleet_root(home: Path) -> Optional[Path]:
 
 def live_posted_text(adapter, text: str) -> str:
     """The text the live Discord adapter posts for ``text``: its ``send()`` formats, splits at its
-    message limit and caps the chunk count (eliding the middle). Chunks joined by newlines."""
+    message limit. Chunks joined by newlines."""
     try:
         chunks = adapter.truncate_message(adapter.format_message(text), adapter.MAX_MESSAGE_LENGTH)
-        cap = getattr(adapter, "_cap_split_chunks", None)
-        return "\n".join(cap(chunks) if cap else chunks)
+        return "\n".join(chunks)
     except Exception:  # noqa: BLE001 -- a stub/foreign adapter: fall back to the text handed to it
         return text
 

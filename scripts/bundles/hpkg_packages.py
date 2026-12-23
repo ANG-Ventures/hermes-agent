@@ -226,7 +226,7 @@ def _verify_staged_import(
     )
     proc = subprocess.run(
         [str(python), "-I", "-S", "-c", probe, str(site_packages), package_name, target_module, archive_name, dist_name],
-        capture_output=True, text=True, check=False, timeout=180,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=180,
     )
     if proc.returncode != 0:
         raise RuntimeError(

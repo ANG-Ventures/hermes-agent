@@ -288,7 +288,7 @@ def _import_and_publish(layer, plugin_dir: Path, source: str, base_name: str, mo
         return
     # A failed import leaves the previous version serving; drop what it half-loaded so a retry is clean.
     prefix = module_name + "."
-    for name in [m for m in sys.modules if m.startswith(prefix)]:
+    for name in [m for m in list(sys.modules) if m.startswith(prefix)]:
         del sys.modules[name]
     if error := staging.errors.get(plugin_dir.name):
         layer.errors[plugin_dir.name] = error

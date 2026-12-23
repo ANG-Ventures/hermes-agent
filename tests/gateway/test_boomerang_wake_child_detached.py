@@ -311,6 +311,9 @@ class _BackoffChild(_StubChild):
         super().__init__(sid)
         self.in_backoff = threading.Event()
 
+    def _drain_pending_steer(self):
+        return None
+
     def _vprint(self, *_a, **_k):
         pass
 
@@ -331,7 +334,7 @@ class _BackoffChild(_StubChild):
         return True
 
     def run_conversation(self, user_message, task_id=None, stream_callback=None):
-        from agent.turn_recovery import interruptible_backoff_sleep
+        from agent.turn_interrupt_exit import interruptible_backoff_sleep
 
         self.in_backoff.set()   # a retryable 503 was hit; the turn now waits out its backoff
         return interruptible_backoff_sleep(

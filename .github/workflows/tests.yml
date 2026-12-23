@@ -228,6 +228,7 @@ jobs:
             scripts/run_tests/__init__.py
             scripts/run_tests/slots.py
             scripts/run_tests/split.py
+            scripts/worker_slots.py
             scripts/run_tests_launch.py
             scripts/run_tests_fork_child.py
             scripts/ci/list_os_marked_tests.py
@@ -949,7 +950,7 @@ jobs:
         if: github.repository != 'NousResearch/hermes-agent'
         uses: ./.github/actions/retry
         with:
-          command: git fetch --no-tags https://github.com/NousResearch/hermes-agent.git '+refs/tags/v20*:refs/tags/v20*'
+          command: git fetch --no-tags https://github.com/NousResearch/hermes-agent.git '+refs/tags/v*:refs/tags/v*'
           attempts: "5"
           delay: "30"
 

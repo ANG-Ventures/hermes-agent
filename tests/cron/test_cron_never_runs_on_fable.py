@@ -57,7 +57,7 @@ def _run(tmp_path, job, *, overloaded=(), config=_CONFIG, agent_kwargs=None):
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=resolve), \
-         patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
+         patch("tools.mcp.manager.discover_mcp_tools", return_value=[]), \
          patch("cron.scheduler._deliver_result", side_effect=lambda j, m, **k: alerts.append(m)), \
          patch("run_agent.AIAgent", side_effect=make_agent):
         success, _output, _final, error = run_job({"id": "b972c9e3ed5d", "name": "failsafe", "prompt": "hi", **job})

@@ -44,8 +44,8 @@ def home(tmp_path, monkeypatch):
 
 def _agent(api_key: str) -> AIAgent:
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.anthropic_adapter.build_anthropic_client", return_value=MagicMock()),
     ):
         return AIAgent(model=MODEL, provider="anthropic", base_url=BASE_URL, api_key=api_key,

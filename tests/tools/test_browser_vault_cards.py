@@ -136,7 +136,7 @@ def _raise(*a, **k):
 @pytest.mark.parametrize("prompt", [lambda *a, **k: "deny", lambda *a, **k: "timeout", _raise])
 def test_real_consent_router_deny_timeout_or_exception_never_resolves(monkeypatch, prompt):
     """The real consent router (CLI path): deny, no answer and a crashing prompt all fail closed."""
-    from tools import approval_prompt
+    from approval import prompt as approval_prompt
     from tools import browser_vault_tool as t
 
     backend = _Backend(_meta())

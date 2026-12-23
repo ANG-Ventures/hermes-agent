@@ -503,7 +503,8 @@ async def _start_gateway_start_control_socket(runner):
                     from gateway.restart_when_idle import cancel_update_pause
                     if "store_pause" in params and store_pause != (params["store_pause"], runner._restart_task):
                         # Nothing of ours to undo. If teardown has begun, the caller still owes a restart.
-                        stopping = getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False)
+                        # Fork: ``_draining`` is set as soon as a restart is REQUESTED; only a committed one is stopping.
+                        stopping = getattr(runner, "_stop_task", None) is not None or getattr(runner, "_restart_committed", False)
                         outcome_box.append({"not_paused": not stopping})
                         return
                     outcome = cancel_update_pause(runner)

@@ -8,7 +8,7 @@ import subprocess
 
 import pytest
 
-from tools.bot_desktop import runtime, sandbox_host
+from bots.desktop import runtime, sandbox_host
 from terminal_backends import streams
 
 

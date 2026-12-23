@@ -68,7 +68,7 @@ def _run_fork(monkeypatch, answers, *, chain=True, parent_setup=None):
     monkeypatch.setattr(fork, "fork_eligible", lambda *a: (True, ""))
     monkeypatch.setattr(fork, "request_fingerprint", lambda *a: {"system": "fixed"})
     monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **k: None)
-    monkeypatch.setattr("agent.turn_recovery.interruptible_backoff_sleep", lambda *a, **k: None)
+    monkeypatch.setattr("agent.turn_interrupt_exit.interruptible_backoff_sleep", lambda *a, **k: None)
     try:
         with ExitStack() as stack:
             _patches(stack)

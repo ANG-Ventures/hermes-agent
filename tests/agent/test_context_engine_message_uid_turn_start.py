@@ -63,7 +63,7 @@ class _CompactsAtTurnStart(ContextEngine):
 def _make_agent(store, session_id):
     with (
         patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}),
-        patch("model_tools.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.model_metadata.fetch_model_metadata", return_value={}),
     ):

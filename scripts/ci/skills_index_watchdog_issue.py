@@ -106,7 +106,7 @@ def list_open_issues(repository: str, title_prefix: str) -> list[dict]:
             "gh", "issue", "list", "--repo", repository, "--state", "open",
             "--search", f'in:title "{title_prefix}"', "--json", "number,title",
         ],
-        check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, timeout=GH_TIMEOUT_SECONDS,
+        check=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", timeout=GH_TIMEOUT_SECONDS,
     )
     if listed.returncode != 0:
         return []

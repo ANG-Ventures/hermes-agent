@@ -131,7 +131,7 @@ def _run_fork_turn(child, *responses):
         stack.enter_context(patch.object(child, "_persist_session"))
         stack.enter_context(patch.object(child, "_save_trajectory"))
         stack.enter_context(patch.object(child, "_cleanup_task_resources"))
-        stack.enter_context(patch("model_tools.handle_function_call", dispatched))
+        stack.enter_context(patch("tools.calls.handle_function_call", dispatched))
         result = child.run_conversation(user_message, conversation_history=history)
     names_run = [c.args[0] for c in dispatched.call_args_list if c.args]
     rows = {m.get("tool_call_id"): str(m.get("content")) for m in result["messages"] if m.get("role") == "tool"}
@@ -317,7 +317,7 @@ def _code_parent():
 def _code_child(parent, mode, toolsets):
     with ExitStack() as stack:
         _patches(stack)
-        stack.enter_context(patch("model_tools.get_tool_definitions", side_effect=_defs_by_toolset))
+        stack.enter_context(patch("tools.schemas.get_tool_definitions", side_effect=_defs_by_toolset))
         stack.enter_context(patch("agent.subagents.config._load_config", return_value={}))
         child = _build_child_agent(task_index=0, goal="verify the canary", context=None, toolsets=toolsets,
                                    model=None, max_iterations=5, task_count=1, parent_agent=parent,
@@ -341,7 +341,7 @@ def _execute_code_grant(child):
         stack.enter_context(patch.object(child, "_persist_session"))
         stack.enter_context(patch.object(child, "_save_trajectory"))
         stack.enter_context(patch.object(child, "_cleanup_task_resources"))
-        stack.enter_context(patch("model_tools.handle_function_call", dispatched))
+        stack.enter_context(patch("tools.calls.handle_function_call", dispatched))
         child.run_conversation(user_message, conversation_history=history)
     calls = [c for c in dispatched.call_args_list if c.args and c.args[0] == "execute_code"]
     assert len(calls) == 1
@@ -390,7 +390,7 @@ def test_concurrent_path_carries_the_fork_marker_too():
     parent = _code_parent()
     child = _code_child(parent, "fork", ["code_execution"])
     try:
-        with patch("model_tools.handle_function_call", return_value="{}") as dispatched:
+        with patch("tools.calls.handle_function_call", return_value="{}") as dispatched:
             invoke_tool(child, "execute_code", {"code": "print(1)"}, "task-x", tool_call_id="toolu_00",
                         skip_tool_request_middleware=True, skip_tool_execution_middleware=True)
         assert _sandbox_tools_for(dispatched.call_args.kwargs["enabled_tools"]) == frozenset()

@@ -31,7 +31,7 @@ REPORTS = {"prompt-surface": "prompt-surface.md", "lockfile": "lockfile-diff.md"
 
 def merge_base() -> str:
     return subprocess.run(("git", "merge-base", f"origin/{os.environ['BASE_REF']}", "HEAD"),
-                          stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
                           timeout=GIT_TIMEOUT, check=True).stdout.strip()
 
 

@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -47,19 +46,14 @@ def _payload_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 
 def _terminal_session_cwd(kwargs: dict[str, Any]) -> Optional[str]:
-    """The calling session's recorded terminal cwd, keyed exactly as terminal_tool keys it
-    (approval session key, else task_id). Payload ``cwd`` is the hosting process's cwd, so a
+    """The calling session's recorded terminal cwd, keyed by terminal_tool itself. Payload ``cwd`` is the hosting process's cwd, so a
     pre_tool_call hook has no other way to know where a no-workdir command starts. None when the
     terminal tool is not loaded (nothing can be recorded) or nothing is recorded."""
     terminal_tool = sys.modules.get("tools.terminal_tool")
     if terminal_tool is None:
         return None
-    from approval.context import get_current_session_key
-    session_key = get_current_session_key(default="") or kwargs.get("task_id") or ""
     # In the shell the call runs in: a delegated child's own cwd record, not its parent's (t_09df9eb7).
-    scope = getattr(terminal_tool, "call_shell_scope", None)
-    with scope(kwargs.get("task_id"), session_key) if scope else nullcontext():
-        return terminal_tool.get_session_cwd(session_key)
+    return terminal_tool.tool_session_cwd(kwargs.get("task_id"))
 
 
 def _terminal_session_git_env(kwargs: dict[str, Any]) -> Optional[dict[str, bool]]:

@@ -40,8 +40,8 @@ def test_turn_end_pass_is_scheduled_only_when_the_turn_was_not_stopped(stop_at):
         "name": "web_search", "description": "search", "parameters": {"type": "object", "properties": {}},
     }}]
     with (
-        patch("model_tools.get_tool_definitions", return_value=tool_defs),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=tool_defs),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
     ):
         agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1",

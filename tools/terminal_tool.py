@@ -143,7 +143,7 @@ def _executor_safe_foreground_timeout() -> "int | None":
     ``terminal`` is never parallel-safe, so the planner always runs it on the SEQUENTIAL executor:
     use ``timeouts.tools.sequential_call``, not the shorter of it and the concurrent batch bound.
     """
-    from terminal_backends.process_registry import _EXECUTOR_DEADLINE_MARGIN_S
+    from terminal_backends.process_registry_wait import _EXECUTOR_DEADLINE_MARGIN_S
 
     try:
         from agent.tool_executor import _resolve_sequential_tool_timeout

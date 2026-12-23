@@ -334,7 +334,7 @@ delegation:
 ```yaml
 # In ~/.hermes/config.yaml
 delegation:
-  # max_iterations: null                    # Max turns per child (default: null = unlimited; a positive int caps)
+  # max_iterations: 250                     # Max turns per child (default: 250; null = unlimited)
   # max_concurrent_children: 10             # 每批并发子智能体数（默认 10）
   # max_spawn_depth: 1                      # Tree depth (minimum 1, default 1 = flat). Raise to 2 to allow orchestrator children to spawn leaves; 3 for three levels.
   # orchestrator_enabled: true              # Disable to force all children to leaf role.

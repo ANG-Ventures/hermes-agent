@@ -24,6 +24,7 @@ from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 from ..core.errors import StoreContention
 from ..core.identity import DelegationId, JsonValue, SessionId
 from .subagents import SubagentLedger, SubagentLimits, SubagentRecovery
+from .undelivered import UndeliveredChatReads
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +80,7 @@ __all__ = [
 TURN_LEASE_SWEEP_GRACE_SECONDS = 86400.0
 
 #: Delivery claims a completion may spend before it converges to ``dropped``.
-DELEGATION_MAX_DELIVERY_ATTEMPTS = 8
+DELEGATION_MAX_DELIVERY_ATTEMPTS = 10  # fork value (upstream 8)
 #: A delivery claim older than this no longer blocks another claimant.
 DELEGATION_CLAIM_STALE_SECONDS = 300.0
 #: Maximum replay age from completion, else dispatch. Startup expiry waits for a live claim to settle or go stale.
@@ -335,6 +336,7 @@ class DeliveryState(StrEnum):
     PENDING = "pending"
     DELIVERED = "delivered"
     DROPPED = "dropped"
+    PARKED = "parked"  # fork: held for the operator, never offered again on its own
 
 
 def cancelled_delegation_payload(event: JsonValue, result: JsonValue,
@@ -497,7 +499,7 @@ class RetryDue:
 
 
 @runtime_checkable
-class CoordinationRepository(SubagentLedger, Protocol):
+class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
     """The coordination verbs (module docstring) and the delegation ledger's subagent records (:class:`persistence.authority.subagents.SubagentLedger`); the runtime check is an assembly diagnostic only, never contract coverage."""
 
     # ── compression lock ──

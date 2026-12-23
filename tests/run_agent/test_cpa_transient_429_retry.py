@@ -135,6 +135,7 @@ def _run(agent, outcomes, sleeps: list, backoff=None, providers: list | None = N
         patch("hermes_cli.config.read_raw_config", return_value={"model": {"announce_route_change": True}}),
         patch("agent.retry_utils.jittered_backoff", side_effect=backoff or (lambda *_a, **_k: 2.0)),
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
     ):
         result = agent.run_conversation("hello")
     return result, activate, call

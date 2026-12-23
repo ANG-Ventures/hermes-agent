@@ -198,7 +198,7 @@ def test_usage_less_moa_response_flushes_advisor_spend_without_touching_context(
     assert agent.session_prompt_tokens == 12_000
     assert agent.session_completion_tokens == 500
     assert agent.session_estimated_cost_usd == pytest.approx(0.12)
-    assert agent.session_cost_status == "estimated"
+    assert agent.session_cost_status == "partial"  # fork: the aggregator's own spend is unknown
     assert agent.session_cost_source == "moa_reference"
     assert any(q[1].get("input_tokens") == 12_000 and q[1].get("api_call_count") == 0 for q in db.queued)
     assert flush_pending_moa_usage(agent) is False

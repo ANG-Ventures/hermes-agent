@@ -169,7 +169,7 @@ def _drive(parent, history, seq, *, user=_GOAL_TEXT, on_tool=None, compact_after
         st.enter_context(patch.object(parent, "_anthropic_messages_create", side_effect=create))
         st.enter_context(patch.object(parent, "_save_trajectory"))
         st.enter_context(patch.object(parent, "_cleanup_task_resources"))
-        st.enter_context(patch("model_tools.handle_function_call", side_effect=tool))
+        st.enter_context(patch("tools.calls.handle_function_call", side_effect=tool))
         if compact_after_round is not None:
             st.enter_context(patch.object(cc, "should_compress", side_effect=should))
             st.enter_context(patch.object(cc, "_generate_summary", lambda *a, **k: "Summarized the earlier work."))

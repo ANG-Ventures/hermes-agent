@@ -73,7 +73,7 @@ def discovery_problems(
     if tracked is None:
         raw = subprocess.run(
             ["git", "ls-files", "-z", "--", "*.py"],
-            cwd=tools_dir, capture_output=True, text=True, check=True, timeout=60,
+            cwd=tools_dir, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=60,
         ).stdout
         rels = [rel for rel in raw.split("\0") if rel]
     else:

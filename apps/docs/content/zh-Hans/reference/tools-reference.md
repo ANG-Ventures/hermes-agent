@@ -92,7 +92,7 @@ description: "Hermes 内置工具权威参考，按工具集分组"
 | `kanban_list` | 带过滤器列出看板任务。仅限编排器；对调度器生成的任务 worker 隐藏。 | 含 `kanban` 工具集的智能体 |
 | `kanban_complete` | 用结构化交接载荷（结果、产物、后续事项）将当前任务标记为完成。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
 | `kanban_block` | 因需向用户提问而阻塞当前任务——调度器暂停、呈现问题，并在人工回复后恢复。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
-| `kanban_schedule` | 将当前任务停放为 `scheduled`，等待某个时间或外部事件，并结束本次运行。带 `until` 截止时间（或在 `reason` 中写入 `SCHEDULED_UNTIL=<ISO 8601>` 标记）时，调度器会在截止时间过后自动唤醒任务；没有截止时间时需由编排器解除阻塞。无法解析的截止时间会被拒绝。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
+| `kanban_schedule` | 将当前任务停放为 `scheduled`，等待某个时间或外部事件，并结束本次运行。带 `until` 截止时间（或在 `reason` 中写入 `SCHEDULED_UNTIL=<ISO 8601>` 标记）时，调度器会在截止时间过后自动唤醒任务；没有唤醒时间的调用会被拒绝，除非任务正文写明 `unblock_when: event:<name>`。无法解析的截止时间会被拒绝。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
 | `kanban_heartbeat` | 在长时间运行的操作期间发送进度心跳，让调度器知道 worker 仍在运行。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
 | `kanban_comment` | 在不改变任务状态的情况下向任务线程添加评论——适用于呈现中间发现。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |
 | `kanban_create` | 从当前任务派生子任务。由编排器和生成后续任务的 worker 使用。 | `HERMES_KANBAN_TASK` 或 `kanban` 工具集 |

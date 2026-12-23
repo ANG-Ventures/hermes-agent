@@ -31,8 +31,8 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner, _build_gateway_agent_history
 from gateway.session import SessionSource
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,

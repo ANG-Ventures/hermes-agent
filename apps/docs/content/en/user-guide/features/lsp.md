@@ -6,10 +6,10 @@ description: "Real language servers (ty, tsrs, gopls, rust-analyzer, …) wired 
 
 # Language Server Protocol (LSP)
 
-**Off by default.** Upgrading to config version 60 turns off language servers once,
-even if previously enabled, and changes automatic downloads to manual. It keeps
-installed binaries and server settings. To opt back in, run `hermes config set lsp.enabled true`
-and restart Hermes. Use `hermes config set lsp.install_strategy auto` separately if you want downloads.
+**On by default in this fork**, with automatic installs. Upgrading to config version 60 turns off
+language servers once on a profile that had saved its own `lsp` choice, and changes its automatic
+downloads to manual. It keeps installed binaries and server settings. To turn them back on there, run
+`hermes config set lsp.enabled true` and `hermes config set lsp.install_strategy auto`, then restart Hermes.
 
 Even when enabled, Hermes skips the home directory and its ancestors, the Hermes home,
 its cache and the shared scratch directory. Individual repositories inside scratch still work.
@@ -48,8 +48,8 @@ backend).
 
 ## Installing servers
 
-Hermes downloads nothing by default (`lsp.install_strategy: manual`).
-It uses a language server that is already present:
+Hermes installs a missing server on first use by default (`lsp.install_strategy: auto`).
+With `manual` it only uses a language server that is already present:
 
 - staged by an earlier `hermes lsp install` (in `<HERMES_HOME>/lsp/bin/`,
   or Hermes' managed tool environment for the Python servers),
@@ -332,7 +332,7 @@ Run `hermes config set lsp.enabled true` to opt in. Restart any running Hermes p
 lsp:
   # Master toggle. Disabling skips the entire subsystem — no servers
   # spawn, no background event loop runs.
-  enabled: false
+  enabled: true
 
   # How long to wait for diagnostics after each write.
   wait_mode: document      # "document" or "full"
@@ -379,11 +379,11 @@ lsp:
   # How to handle missing server binaries.
   #   manual  — use servers already in <HERMES_HOME>/lsp/bin (or
   #             Hermes' managed tool environments), on PATH or pinned
-  #             with servers.<id>.command; download nothing (default)
+  #             with servers.<id>.command; download nothing
   #   auto    — also install a missing server via npm/pip/go install
-  #             into <HERMES_HOME>/lsp on first use
+  #             into <HERMES_HOME>/lsp on first use (default)
   #   off     — same as manual
-  install_strategy: manual
+  install_strategy: auto
 
   # Node package manager for the npm-based servers: npm (default), pnpm
   # or yarn. Installs still land in <HERMES_HOME>/lsp/node_modules; a
@@ -566,7 +566,7 @@ lsp:
 
 The binary isn't on PATH and isn't in `<HERMES_HOME>/lsp/bin/`. Run
 `hermes lsp install <server_id>` to install it, or install the binary
-through the language's normal toolchain. With the default
+through the language's normal toolchain. With
 `install_strategy: manual` Hermes never downloads it on its own.
 
 **`Backend warnings` section in `hermes lsp status`**

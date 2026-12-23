@@ -476,6 +476,7 @@ class SessionRecord:
     model_config_json: Optional[str] = None
     origin_json: Optional[str] = None
     tool_names: Optional[str] = None
+    system_prompt_static_len: Optional[int] = None  # fork: where a request splits the prompt into cache blocks; not a row-dict column
     #: The stored prompt-cache clock, the JSON text of the last applied usage delta that carried one (``None`` when none did).
     prompt_cache_clock: Optional[str] = None
     #: Explicit tri-state project membership: ``None`` (folder-infer), ``""`` (explicitly detached), or a project id.

@@ -2199,10 +2199,12 @@ logger = logging.getLogger(__name__)
 def _describe_state_db_write_lock_holders(store: Any, window_s: float) -> str:
     """Executor job: who held the routing store's state.db write lock in the last ``window_s``.
 
-    Resolves the DB handle here, off the event loop: ``SessionStore._routing_db`` can take the
+    Resolves the DB handle here, off the event loop: ``SessionStore._routing_persistence`` can take the
     store's lock (t_41843f70; tests/gateway/test_no_agent_construction_on_event_loop.py).
     """
-    db_path = getattr(getattr(store, "_routing_db", None), "db_path", None)
+    from persistence_assembly import store_location
+    routing = getattr(store, "_routing_persistence", None)
+    db_path = store_location(routing.scope) if routing is not None else None
     if not db_path:
         return "holder unknown: no routing state.db"
     from persistence.sqlite._state.lockowners import describe_write_lock_holders
@@ -8253,23 +8255,20 @@ class GatewayRunner(
         session_id = getattr(session_entry, "session_id", None)
         if session_id is None:
             return
-        db = getattr(self.session_store, "_db", None)
-        if db is None:
+        lookup = getattr(self.session_store, "_persistence_for_session_id", None)
+        store = lookup(session_id) if callable(lookup) else None
+        if store is None:
             return
+        from persistence.conversation.messages import NewMessage
         for mid in ids:
             mid = str(mid)
             if first is not None and mid == first:
                 continue  # the conversational turn row already stamps the first
             try:
-                if db.has_platform_message_id(session_id, mid):
+                if store.messages.has_platform_message_id(session_id, mid):
                     continue  # already recorded (idempotent)
-                db.append_message(
-                    session_id,
-                    "user",
-                    content="",
-                    platform_message_id=mid,
-                    observed=True,
-                )
+                store.messages.append(session_id, NewMessage(
+                    role="user", content="", platform_message_id=mid, observed=True))
             except Exception:
                 logger.debug(
                     "scope-B: failed to persist companion observed row for %s", mid,

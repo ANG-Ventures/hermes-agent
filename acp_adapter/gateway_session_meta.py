@@ -104,9 +104,14 @@ def config_options(models: SessionModelState | None, info: dict, mode_id: str) -
 async def session_config_options(client, session_id, models, info, mode_id):
     """Project the owner's eligible speed choices alongside the existing ACP pickers."""
     from hermes_cli.gateway_client import GatewayRPCError
-    from hermes_cli.models import model_supports_fast_mode
+    from hermes_cli.models import resolve_fast_mode_capability
+    from hermes_cli.providers import infer_api_mode_from_provider
     options = config_options(models, info, mode_id)
-    if not model_supports_fast_mode(info.get('model'), provider=info.get('provider'), base_url=info.get('base_url')):
+    # Fork: the route verdict, as agent/fast_mode.py asks it; the model alone does not decide.
+    if not resolve_fast_mode_capability(
+            model=info.get('model'), provider=info.get('provider'),
+            api_mode=info.get('api_mode') or infer_api_mode_from_provider(info.get('provider')),
+            base_url=info.get('base_url')).supported:
         return options
     try:
         speed = await client.rpc('config.get', session_id=session_id, key='service_tier')

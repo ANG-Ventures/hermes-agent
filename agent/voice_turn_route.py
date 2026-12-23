@@ -171,12 +171,12 @@ def spoken_steer_row(agent: Any, steer_text: str) -> dict[str, Any]:
     from agent.interrupt_control import last_drained_steer_parts, stage_steer_row
     from agent.message_metadata import tag_turn_row
     from agent.prompt_builder import format_steer_marker, steer_user_row
-    row = tag_turn_row(steer_user_row(steer_text))
+    row = tag_turn_row(steer_user_row(steer_text, agent=agent))
     parts = last_drained_steer_parts(agent, steer_text)
     if any(mode for _, mode in parts):
         row["api_content"] = format_steer_marker(framed_steer_text(parts)).lstrip()
-    if spoken_mode(mode for _, mode in parts):
-        row["display_metadata"] = {VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
+    if spoken_mode(mode for _, mode in parts):  # merged: the row may already carry the gateway's record
+        row["display_metadata"] = {**(row.get("display_metadata") or {}), VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
     stage_steer_row(agent, steer_text, row)  # a ticketed one is sent only once a request carries it
     return row
 

@@ -1722,8 +1722,8 @@ class GatewayKanbanWatchersMixin:
             return set()
         found: set[_WakeRoutingIdentity] = set()
         try:
+            store._ensure_loaded()  # noqa: SLF001 -- a first load is storage I/O: never under the lock
             with store._lock:  # noqa: SLF001 -- documented private access
-                store._ensure_loaded_locked()  # noqa: SLF001
                 entries = dict(store._entries)  # noqa: SLF001
         except Exception as exc:
             logger.debug(

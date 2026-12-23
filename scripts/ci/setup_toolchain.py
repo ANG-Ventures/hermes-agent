@@ -167,7 +167,7 @@ def restore_cygwin_symlinks(root: Path) -> int:
                 if os.lstat(path).st_reparse_tag != _LX_SYMLINK:
                     continue
                 target = subprocess.run([readlink, path], env=env, capture_output=True,
-                                        text=True, check=True, timeout=30).stdout.rstrip("\n")
+                                        text=True, encoding="utf-8", errors="replace", check=True, timeout=30).stdout.rstrip("\n")
                 os.remove(path)
                 subprocess.run([ln, "-s", target, path], env=env, check=True, timeout=30)
                 repaired += 1

@@ -8,7 +8,7 @@ import shutil
 
 import pytest
 
-from model_tools import handle_function_call
+from tools.calls import handle_function_call
 from terminal_backends.local import LocalEnvironment
 from tests.tools._child_env_fixtures import child_env  # the fixture, taken by name below
 from tools.mcp.transport import _interpolate_env_vars

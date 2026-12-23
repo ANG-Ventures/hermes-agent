@@ -23,8 +23,8 @@ from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from gateway.run import _build_gateway_agent_history, build_resume_recovery_note
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
 from tests.run_agent.append_only_oracle import append_only_breaks
+from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
-    SessionDB,
     _attach_real_session_db,
     _make_agent,
     _mock_response,

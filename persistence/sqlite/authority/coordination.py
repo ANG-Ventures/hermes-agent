@@ -615,12 +615,16 @@ class SQLiteCoordinationRepository(DeliveryObligationVerbs, SubagentLedgerVerbs)
             recovered = 0
             for recovery in recoveries:
                 cursor = conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
-                       updated_at=?, event_json=?, result_json=?, delivery_state=?
-                       WHERE delegation_id=? AND state=? AND updated_at=?""",
+                       updated_at=?, event_json=?, result_json=?, delivery_state=?,
+                       delivery_claim=NULL, delivery_claimed_at=NULL
+                       WHERE delegation_id=? AND state=? AND updated_at=?
+                         AND delivery_state IN ('pending', 'dropped')
+                         AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
                     (recovery.completed_at, now,
                      *_completion_payload(conn, recovery.delegation_id, recovery.event, recovery.result,
                                           recovery.delivery, recovery.cancelled_error),
-                     recovery.delegation_id, recovery.expected_state, recovery.expected_updated_at))
+                     recovery.delegation_id, recovery.expected_state, recovery.expected_updated_at,
+                     now - DELEGATION_CLAIM_STALE_SECONDS))
                 recovered += cursor.rowcount
             return recovered
         with translated():

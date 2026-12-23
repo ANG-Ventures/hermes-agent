@@ -253,7 +253,7 @@ def test_lease_is_for_kanban_workers_only(monkeypatch):
 
 
 def test_spawn_runs_the_installed_client_inside_the_terminal_backend(monkeypatch):
-    from tools.bot_desktop import placement
+    from bots.desktop import placement
     from terminal_backends import streams
     env = object()
     monkeypatch.setattr(placement, "resolve", lambda: placement.Placement(placement.TERMINAL, "ssh"))

@@ -1448,7 +1448,8 @@ def test_placement_turns_ssh_file_sync_off(monkeypatch):
     """One kanbanw login serves every profile: a placed worker's ssh backend
     syncs nothing up (credentials) and nothing back down (other profiles)."""
     from hermes_cli import kanban_worker_hosts as kwh
-    from tools import terminal_tool, terminal_tool_backends as tb
+    from tools import terminal_tool
+    from terminal_backends import backends as tb
 
     env: dict = {}
     kwh.apply_placement(env, _host(), "/tmp/ws")

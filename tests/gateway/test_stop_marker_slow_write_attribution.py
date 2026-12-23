@@ -282,7 +282,8 @@ async def test_stop_stages_carry_store_substages_and_invoke_lag(caplog):
         return True
 
     runner.session_store = SimpleNamespace(
-        _entries={key: SimpleNamespace(session_id="sess-a")}, mark_user_stopped=_mark)
+        _entries={key: SimpleNamespace(session_id="sess-a")}, mark_user_stopped=_mark,
+        snapshot_stop_targets=lambda *_a, **_k: [])
     runner.hooks = MagicMock()
     runner.hooks.emit = AsyncMock()
     agent = MagicMock()

@@ -109,7 +109,7 @@ def test_dispatch_token_name_not_in_placement_env_or_allowlist():
 
 def _capture(monkeypatch):
     import subprocess
-    import tools.env_passthrough as env_passthrough
+    import terminal_backends.env_passthrough as env_passthrough
     monkeypatch.setattr(env_passthrough, "get_all_passthrough", lambda: frozenset())
     # Same seams as tests/tools/test_ssh_environment.py: no real ssh during SSHEnvironment.__init__.
     monkeypatch.setattr("terminal_backends.ssh.subprocess.run", lambda *a, **k: subprocess.CompletedProcess([], 0))

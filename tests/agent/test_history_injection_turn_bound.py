@@ -231,6 +231,5 @@ def test_every_history_injection_site_uses_the_turn_bound():
     # The lint must see the known channels, or it proves nothing.
     assert "agent_runtime_helpers.py:apply_pending_steer_to_tool_results" in seen
     assert "conversation_loop.py:_maybe_inject_run_budget_wrapup" in seen
-    # The pre-API drain moved out of run_conversation into upstream's extracted helper.
-    assert "turn_iteration_prep.py:_inject_steer_after_newest_tool_result" in seen, seen
+    # The pre-API drain adds a user row now; it no longer appends into an existing message.
     assert offenders == []

@@ -299,7 +299,7 @@ def classify_session_status(role: Optional[str], has_tool_calls: bool, finish_re
     normalized_finish_reason = (finish_reason or "").strip().lower()
     if normalized_finish_reason in _ERROR_FINISH_REASONS:
         return SESSION_STATUS_ERROR
-    if normalized_finish_reason == "interrupted":
+    if normalized_finish_reason in ("interrupted", "interrupt_close"):  # fork: the close row of a stopped turn
         return SESSION_STATUS_INTERRUPTED
     r = (role or "").strip().lower()
     if r in {"user", "tool"} or (r == "assistant" and has_tool_calls):

@@ -271,6 +271,7 @@ def _run(agent, outcomes, sleeps: list[float], call_seconds: float = 0.0):
         # agent.turn_recovery (interruptible_backoff_sleep + the capacity budget's
         # monotonic reads); patch the clock where it is read.
         patch("agent.turn_recovery.time", clock),
+        patch("agent.turn_interrupt_exit.time", clock),
     ):
         result = agent.run_conversation("hello")
     return result, activate, call
