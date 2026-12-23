@@ -772,6 +772,11 @@ def _start_gateway_early_environment_probe() -> None:
         logger.debug("early environment probe did not start", exc_info=True)
 
 
+def _import_openai_sdk() -> None:
+    import openai.types.chat  # noqa: F401 -- the cycle a turn and the boot preload deadlocked on
+    from openai import OpenAI  # noqa: F401
+
+
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so
@@ -870,6 +875,10 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             runner = GatewayRunner(resolved_config)
         finally:
             unpin_launch_store(_launch_store_pin)
+        # The session authority runs recovered and local turns from here on, while the boot preload below
+        # imports the same packages in its own thread. Two threads inside ``openai``'s import cycle end in
+        # ``_DeadlockError`` and the turn fails, so that package is complete before the first turn.
+        await asyncio.to_thread(_best_effort, _import_openai_sdk, "openai SDK import failed: %s")
         await initialize_gateway_runtime(runner)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
