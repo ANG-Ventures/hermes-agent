@@ -164,8 +164,8 @@ def run_journey(world: dict, hops: list[Hop]) -> tuple[str, list[tuple[int, str]
     return sid, openings, compaction_idx
 
 
+@pytest.mark.slow_test(240, reason="up to eight process starts in one journey (78 s measured alone)")
 @pytest.mark.parametrize("journey", list(JOURNEYS))
-@pytest.mark.slow_test(380, reason="boots real gateways, each with the fork's boot preload (7.5 s); 185 s measured on ci-box")
 def test_request_prefix_is_byte_stable_across_processes(world, journey):
     sid, openings, compaction_idx = run_journey(world, JOURNEYS[journey])
     srv, home = world["srv"], world["hermes_home"]
