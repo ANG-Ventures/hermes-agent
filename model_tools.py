@@ -780,8 +780,16 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
         return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call), None
     # Session-scoped names for the error path below: a core tool stripped from this
     # session (clarify in a subagent) must not be told to "call it directly".
-    underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
+    session_names = ts.session_tool_names(current_defs)
+    underlying_name, underlying_args, err = ts.resolve_underlying_call(args, session_names)
     if err or not underlying_name:
+        entries, _ = ts.normalize_tool_call_entries(args)
+        blocked = entries[0]["name"] if len(entries) == 1 else ""
+        if (blocked and err == ts.session_unavailable_error(blocked, session_names)
+                and ts.is_deferrable_tool_name(blocked, ts.load_config_readonly().effective_defer_tools)):
+            # Hook B (t_b1100bf0): a deferred core tool this session lacks stops here, before the scope check below.
+            from tools.capability_gap_hooks import on_scope_block
+            on_scope_block(blocked, err, enabled_toolsets=enabled_toolsets, disabled_toolsets=disabled_toolsets)
         return tool_error(err or "tool_call could not be resolved"), None
     if underlying_name == ts.CONNECTOR_BATCH_SENTINEL:
         if not ts.connections_in_scope(current_defs):

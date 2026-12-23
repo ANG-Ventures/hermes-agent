@@ -35,6 +35,10 @@
    "reason": "the SQLite store: connection, init and migrations",
    "approved": "legacy-baseline"
   },
+  "hermes_cli/kanban_db_context.py": {
+   "reason": "the SQLite store: worker-context builders, split out of kanban_db.py by upstream v0.23.0",
+   "approved": "t_67e66829"
+  },
   "hermes_cli/kanban_db_dispatch.py": {
    "reason": "the SQLite store: dispatcher claim, runs and heartbeats",
    "approved": "legacy-baseline"
@@ -136,6 +140,19 @@
   "gateway/kanban_watchers.py::_guard_stuck_cards": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "gateway/kanban_watchers.py::_needs_input_cards": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "gateway/kanban_watchers.py::_release_refusal_pages": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
+  "gateway/run_idle_exit.py::_kanban_busy": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "dynamic": 1, "exec": 1, "read:tasks": 1}},
+  "gateway/session_kanban.py::_bound_claim_is_live": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "escape:_bound_worker_matches": 1}},
+  "gateway/session_kanban.py::_bound_worker_matches": {"approved": "t_67e66829", "findings": {"read:task_events": 1}},
+  "gateway/session_kanban.py::_record_worker_result": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1, "escape:_append_event": 1, "escape:_bound_worker_matches": 1}},
+  "gateway/session_kanban.py::_run_task_turns.block": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1}},
+  "gateway/session_kanban.py::_run_task_turns.status": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1}},
+  "gateway/session_kanban.py::_watch_submitter.watch": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "exec": 1, "read:task_runs": 1}},
+  "gateway/session_kanban.py::bind_worker_context": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1, "escape:_append_event": 1, "exec": 1, "read:task_events": 1}},
+  "gateway/session_kanban.py::build_kanban_policy": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "escape:_retry_status_for_run": 1, "exec": 2, "read:task_events": 1, "read:task_runs": 1}},
+  "gateway/session_kanban.py::record_worker_loss": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1, "escape:_append_event": 1, "exec": 1, "read:tasks": 1}},
+  "gateway/session_kanban.py::run_task.admit_claim": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1, "escape:_append_event": 1, "exec": 1, "read:task_events": 1}},
+  "gateway/session_kanban.py::worker_result": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "exec": 1, "read:task_events": 1}},
+  "gateway/session_local_inventory.py::_project": {"approved": "t_67e66829", "findings": {"connect:connect_closing": 1, "escape:project_for_path": 1}},
   "gateway/slash_commands.py::GatewaySlashCommandsMixin._kanban_auto_subscribe._sub": {"approved": "legacy-baseline", "findings": {"connect:connect": 2}},
   "hermes_cli/backup.py::_query_ro_sqlite": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "escape:_close_quietly": 1, "escape:fn": 1}},
   "hermes_cli/cli_single_query.py::_collect_kanban_task_images": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
@@ -351,6 +368,11 @@
   "hermes_cli/kanban_overlap.py::_linked_ids": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_links": 3}},
   "hermes_cli/kanban_overlap.py::find_overlaps": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},
   "hermes_cli/kanban_overlap.py::overlap_hold_until": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 2}},
+  "hermes_cli/kanban_owner_recovery.py::_admission_row": {"approved": "t_67e66829", "findings": {"connect:sqlite3": 1, "exec": 1}},
+  "hermes_cli/kanban_owner_recovery.py::_latest_run_event": {"approved": "t_67e66829", "findings": {"read:task_events": 1, "read:tasks": 1}},
+  "hermes_cli/kanban_owner_recovery.py::_owner_receipt": {"approved": "t_67e66829", "findings": {"read:task_events": 1, "read:tasks": 1}},
+  "hermes_cli/kanban_owner_recovery.py::managed_run_exit_code.latest": {"approved": "t_67e66829", "findings": {"read:task_events": 1, "read:tasks": 1}},
+  "hermes_cli/kanban_owner_recovery.py::owner_attempt_provably_over": {"approved": "t_67e66829", "findings": {"read:tasks": 1}},
   "hermes_cli/kanban_parser.py::live_priority_band": {"approved": "legacy-baseline", "findings": {"read:task_events": 1, "read:tasks": 1}},
   "hermes_cli/kanban_pause_hold.py::_open_pause_labels": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_events": 3, "read:tasks": 1}},
   "hermes_cli/kanban_pause_hold.py::_state_need": {"approved": "legacy-baseline", "findings": {"read:task_events": 1, "read:tasks": 1}},

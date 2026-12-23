@@ -45,7 +45,14 @@ def test_actual_agent_tool_round_never_loads_plugins_in_safe_worker(tmp_path, mo
             from agent.safe_worker_policy import _bind_safe_worker_policy
             _bind_safe_worker_policy(safe_mode=mode == 'safe', ignore_user_config=True, config=config)
         reads, executions = [], []
+        # Fork: core imports bundled plugins/ modules as a library, so only the user's plugins count
+        # (same exemption as tests/hermes_cli/test_safe_mode.py).
+        bundled = str(Path(sys.path[0]) / 'plugins') + os.sep
         def audit(event, args):
+            if event not in ('open', 'exec'):
+                return
+            if str(args[0] if event == 'open' else getattr(args[0], 'co_filename', '')).startswith(bundled):
+                return
             if event == 'open' and 'plugins' in Path(str(args[0])).parts and args[1] != 'w':
                 frame = sys._getframe(); stack = []
                 while frame:

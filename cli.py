@@ -1060,7 +1060,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         """A kanban worker writes its own transcript (fork, operator ruling 2026-12-22); every other
         classic CLI is a viewer of the shared gateway's store."""
         if not kanban_worker_in_process():
-            return super()._init_session_store()
+            return CLIInitMixin._init_session_store(self)  # unbound: callers drive this with a bare stub
         self._session_db = None
         self._session_db_unavailable = False
         try:

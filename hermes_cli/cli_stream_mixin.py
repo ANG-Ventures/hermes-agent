@@ -329,7 +329,7 @@ class CLIStreamMixin:
             from hermes_cli.cli_modern_layout import closing_separator, reasoning_text_line, thought_line
             if getattr(self, "_reasoning_buf", ""):
                 _cprint(reasoning_text_line(self._reasoning_buf))
-            started = getattr(self, "_reasoning_started_at", 0.0)
+            started = getattr(self, "_reasoning_started_at", None)
             _cprint(thought_line(time.monotonic() - started if started else None))
             _cprint(closing_separator(False))
             self._reasoning_buf, self._reasoning_box_opened = "", False

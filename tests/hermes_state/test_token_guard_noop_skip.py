@@ -145,7 +145,8 @@ CASES = [
     ("unknown_source_complete_row", _unknown_created_source, dict(), None, True,
      lambda s: s["source"] == "unknown"),
     ("unknown_source_repaired_by_real", _unknown_created_source, dict(source="cli"), None, False,
-     lambda s: s["source"] == "cli" and s["created_source"] == "unknown"),
+     # Upstream 3d4a6c7b38: the 'unknown' placeholder is not provenance, a real creator replaces it.
+     lambda s: s["source"] == "cli" and s["created_source"] == "cli"),
     ("null_model_backfilled", _null_model, dict(source="discord"), None, False,
      lambda s: s["model"] == "m1"),
     ("null_model_empty_string_call", _null_model, dict(source="discord", model=""), None, False,
@@ -231,8 +232,9 @@ def test_noop_check_mirrors_current_upsert_columns():
 
     cols = re.findall(r"(\w+) = COALESCE\(sessions\.\1, excluded\.\1\)", vss._UPSERT_KEEP_EXISTING_SQL)
     assert cols == ["session_key", "chat_id", "chat_type", "thread_id", "parent_session_id", "cwd",
-                    "profile_name", "transport_profile", "git_repo_root", "origin_json", "display_name",
-                    "created_source"]
+                    "profile_name", "transport_profile", "git_repo_root", "origin_json", "display_name"]
+    # created_source has its own arm (upstream 3d4a6c7b38): an unset surface is replaced, a real one kept.
+    assert "created_source = CASE WHEN" in vss._UPSERT_KEEP_EXISTING_SQL
 
 
 def _wal_frames(path):
@@ -265,20 +267,23 @@ def test_existing_row_token_update_wal_frames(tmp_path, monkeypatch):
         assert 0 < frames <= 20 * 4, frames  # the guard upsert added ~14 per call
 
 
-def test_delete_before_token_update_recreates_row(tmp_path):
-    """A row deleted by another connection before the token write is recreated (base behaviour)."""
+def test_delete_before_token_update_does_not_recreate_row(tmp_path):
+    """A row deleted by another connection stays deleted: its tombstone refuses a late accounting
+    backfill (upstream 092ff048fa; the fork used to recreate the row)."""
+    from hermes_state_runtime import RuntimeStoreError
+
     a = SessionDB(db_path=tmp_path / "state.db")
     b = SessionDB(db_path=tmp_path / "state.db")
     try:
         a.create_session("S", "discord", model="m1")
         a.update_token_counts("S", source="discord", **KW)
         b.delete_session("S")
-        a.update_token_counts("S", source="discord", **KW)
+        with pytest.raises(RuntimeStoreError, match="not_found"):
+            a.update_token_counts("S", source="discord", **KW)
     finally:
         b.close()
         a.close()
-    row = _state(tmp_path / "state.db")["sessions"][0]
-    assert row["id"] == "S" and row["source"] == "discord" and row["input_tokens"] == 100
+    assert _state(tmp_path / "state.db")["sessions"] == []
 
 
 def test_check_and_token_write_are_one_transaction(tmp_path, monkeypatch):

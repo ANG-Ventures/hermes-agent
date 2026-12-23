@@ -706,6 +706,8 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
         _loop_response(prompt_tokens=6000, content="done"),
     ]
     with (
+        # The fork re-reads the tool list after a compaction; the real one would cross this small trigger again.
+        patch("model_tools.get_tool_definitions", return_value=tool_defs),
         patch("model_tools.handle_function_call", side_effect=run_tool),
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),

@@ -15,6 +15,8 @@ from gateway.session_authority import initialize_session_authority
 from gateway.session_results import execution_result
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 SENDER = 'user_123'
 PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32
 

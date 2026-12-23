@@ -42,7 +42,7 @@ def test_daemon_selection_follows_backend_browser_across_tasks(monkeypatch, sess
     monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
     monkeypatch.setattr('tools.browser_tool_cdp._resolve_cdp_override', lambda url: url)
     browsers, daemons = {}, {}
-    def route(env, name, task, local):
+    def route(env, name, task, local, **_routing):
         key = cli._backend_cache_key(task, name)
         env['BU_CDP_WS'] = browsers.setdefault(key, 'ws://synthetic/' + key)
         env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
@@ -166,7 +166,7 @@ def test_supervisor_dispatch_rechecks_transaction_after_setup(monkeypatch, chang
         monkeypatch.setattr(cli, '_read_browser_cfg', lambda: {})
         monkeypatch.setattr(cli, '_workspace_dir', lambda _: None)
         monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
-        def route_backend(child_env, *args):
+        def route_backend(child_env, *args, **_routing):
             child_env['BU_CDP_WS'] = env['BU_CDP_WS']
             child_env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
         monkeypatch.setattr(cli, '_route_backend', route_backend)
@@ -410,7 +410,7 @@ def test_queued_exec_rechecks_desktop_lease_after_selection_wait(monkeypatch):
     monkeypatch.setattr(cli, '_read_browser_cfg', lambda: {})
     monkeypatch.setattr(cli, '_workspace_dir', lambda _: None)
     monkeypatch.setattr(cli, '_attach_vault_supervisor', lambda *a: None)
-    def route_backend(env, *args):
+    def route_backend(env, *args, **_routing):
         env['BU_CDP_WS'] = 'ws://bot-desktop'
         env[cli._BOT_DESKTOP_BROWSER_SENTINEL] = '1'
         env[cli._PRIVATE_BROWSER_SENTINEL] = '1'
@@ -421,7 +421,8 @@ def test_queued_exec_rechecks_desktop_lease_after_selection_wait(monkeypatch):
             raise lease.HumanHasControl('human has control')
         return SimpleNamespace(epoch=state['epoch'])
     monkeypatch.setattr(lease, 'assert_agent_may_act', may_act)
-    monkeypatch.setattr(lease, 'get', lambda profile=None: SimpleNamespace(epoch=state['epoch']))
+    monkeypatch.setattr(lease, 'get', lambda profile=None: SimpleNamespace(
+        epoch=state['epoch'], holder=lease.HUMAN if state['human'] else lease.AGENT))
     monkeypatch.setattr('tools.browser_tool_session._shares_bot_desktop_browser', lambda info: True)
     real_lock = t._lock
     class TakeoverWhileQueued:

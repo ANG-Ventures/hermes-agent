@@ -213,7 +213,8 @@ class TestAtomicSnapshotWrite:
         wrapped = env._wrap_command("echo hi", "/tmp")
 
         assert "umask 077" in wrapped
-        assert wrapped.index("eval 'echo hi'") < wrapped.index("umask 077")
+        # No closing quote: the eval may also capture the command's pipe status.
+        assert wrapped.index("eval 'echo hi") < wrapped.index("umask 077")
         # Merged snapshot writer dumps via a subshell-unset instead of a
         # grep filter; the ORDERING invariant (umask before the dump) is
         # unchanged and is what this test exists to guard.

@@ -32,7 +32,10 @@ import gateway.run as gw_run
 
 
 def _run_sync_source() -> str:
-    return inspect.getsource(gw_run.TurnRunner.run_sync)
+    # Upstream v0.23: run_sync binds the turn scopes and hands over to _run_sync_scoped, which builds the result.
+    entry = inspect.getsource(gw_run.TurnRunner.run_sync)
+    assert "self._run_sync_scoped()" in entry
+    return entry + inspect.getsource(gw_run.TurnRunner._run_sync_scoped)
 
 
 def test_turn_result_carries_served_provider():

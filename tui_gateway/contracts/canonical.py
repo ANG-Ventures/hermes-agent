@@ -241,6 +241,8 @@ class SessionStats(Result):
     provider: str
     fallback_model: str | None = None
     plan_gauge: PlanGauge | None = None
+    unknown_usage: list[str] | None = None
+    service_tier: str | None = None
 
 
 canonical_method("session.stats", params=SessionStatsParams, result=SessionStats,

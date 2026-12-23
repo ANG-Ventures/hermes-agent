@@ -132,7 +132,10 @@ def test_safe_worker_never_discovers_or_invokes_customizations(tmp_path, mode):
             _bind_safe_worker_policy(safe_mode=mode == "safe", ignore_user_config=True, config={"plugins": {"enabled": ["sentinel"]}})
         reads = []
         def audit(event, args):
-            if event == "open" and "plugins" in Path(str(args[0])).parts and args[1] != "w":
+            # Fork: bundled modules are imported from the repo's own plugins/ package as a library; safe mode is
+            # about the USER's plugins (same exemption as tests/hermes_cli/test_safe_mode.py).
+            if event == "open" and "plugins" in Path(str(args[0])).parts and args[1] != "w" \
+                    and not str(args[0]).startswith(sys.path[0] + "/plugins/"):
                 reads.append(str(args[0]))
         sys.addaudithook(audit)
         import providers

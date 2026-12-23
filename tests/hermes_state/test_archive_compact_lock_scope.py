@@ -164,10 +164,14 @@ def test_drifted_prescan_is_not_reused_after_aba(db):
     db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s"))  # restores H(B) on r0
     assert dict((r[0], r[2]) for r in _display_columns(db))[r0] == stale[r0][0]
 
+    fresh = _display_columns(db)  # what a reconcile without any prescan stores
     db._execute_write(lambda conn: db._reconcile_display_orders(conn, "s", stale))
-    after = {r[0]: (r[1], r[2]) for r in _display_columns(db)}
+    assert _display_columns(db) == fresh
+    after = {r[0]: (r[1], r[2]) for r in fresh}
     assert after[r0] == (r0, db._display_identity(key_b))
-    assert after[r2][0] == r2  # the copy of A is not folded under the row that now holds B
+    # r2 still stores H(A), so it keeps its slot (upstream's stored-slot rule); without the hand-made
+    # drift above the identity trigger would have cleared it together with r0.
+    assert after[r2][1] == stale[r0][1]
 
 
 def test_prescanned_refold_matches_a_full_recompute(db):

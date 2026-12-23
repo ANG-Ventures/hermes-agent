@@ -731,7 +731,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         session_key = str(evt.get("session_key") or "").strip()
         # A persisted/cached source is reused only when it belongs to the event's producer profile: a
         # secondary profile's completion must never ride the default profile's origin for the same key.
-        event_profile = str(evt.get("profile") or "").strip() or "default"
+        # An unstamped event (watch match, heartbeat) belongs to the profile its session key names.
+        from hermes_state_keys import profile_from_session_key
+        event_profile = str(evt.get("profile") or "").strip() or profile_from_session_key(session_key) or "default"
 
         def _profile_matches(source) -> bool:
             return str(getattr(source, "profile", None) or "default") == event_profile
@@ -746,7 +748,11 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             except Exception as exc:
                 logger.debug("Synthetic process-event session-store lookup failed for %s: %s", session_key, exc)
             from gateway.session_detached import detached_live_source
-            cached_source = detached_live_source(self, session_key) or self._get_cached_session_source(session_key)
+            # A detached route names one live conversation, so the profile check below has nothing to guard.
+            detached_source = detached_live_source(self, session_key)
+            if detached_source is not None:
+                return detached_source
+            cached_source = self._get_cached_session_source(session_key)
             if cached_source is not None and _profile_matches(cached_source):
                 return cached_source
             derived = _parse_session_key(session_key) or {}
@@ -1070,8 +1076,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             synth_text = _mark_internal_notification(synth_text)
             session_key = str(evt.get("session_key") or "").strip()
             metadata = _watch_notification_metadata(evt, source)
-            if str(evt.get("type") or "") in _WATCH_NOTIFICATION_TYPES:
-                metadata[WATCH_NOTIFICATION_META] = True
             # The queued event's ``message_id`` is the message that STARTED the process, and the
             # persisted origin carries the same stale id. A synthetic completion is not a reply to
             # it: by delivery time the user has often continued elsewhere, and an event anchored
@@ -1115,6 +1119,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 except RuntimeStoreError as exc:
                     raise WakeNotAccepted(str(exc), reason=exc.reason) from exc
             else:
+                # In-process queue only: the authority refuses a metadata key it does not know.
+                if str(evt.get("type") or "") in _WATCH_NOTIFICATION_TYPES:
+                    metadata[WATCH_NOTIFICATION_META] = True
                 admitted_at = time.time()  # before the hand-off: the consuming row can persist at once
                 await admit_internal_event(adapter, synth_event)
                 # Queued or steered, not consumed: the durable receipt records admission (t_97a879af), in the
@@ -2216,7 +2223,9 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                         break
                     # display.background_process_agent_notify, resolved in the SPAWNING profile when known
                     # (the draining turn may belong to another profile), else in this scope.
-                    agent_mode = (
+                    # The key governs messaging chats: a CLI / TUI / Desktop session always got its
+                    # completions, and now its watcher runs here too.
+                    agent_mode = "on" if platform_name == Platform.LOCAL.value else (
                         watcher.get("agent_notify_mode")
                         or getattr(session, "agent_notify_mode", "")
                         or self._load_background_agent_notify_mode()

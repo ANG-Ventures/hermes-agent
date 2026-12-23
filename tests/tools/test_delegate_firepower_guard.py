@@ -184,7 +184,7 @@ def test_interleaved_turn_cannot_auto_pin_other_agents_flagship(tmp_path, monkey
         model=creator_model, provider="claude-apr", session_id="creator-A",
         _current_turn_id="turn-A", _current_api_request_id="",
         _tool_guardrails=SimpleNamespace(before_call=lambda *a: SimpleNamespace(allows_execution=True)),
-        _touch_activity=lambda *a: None,
+        _touch_activity=lambda *a: None, tool_progress_callback=None,
     )
     try:
         ct.set_current_agent_model(agent.provider, agent.model)  # turn A publishes

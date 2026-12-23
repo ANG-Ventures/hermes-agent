@@ -77,7 +77,7 @@ def test_stop_from_the_hosts_own_home_still_stops_it(homes, monkeypatch):
     _live_host(monkeypatch, root, socket_answers=True)
     killed = []
     monkeypatch.setattr(gw, '_mark_planned_stop', lambda *a: None)
-    monkeypatch.setattr(gw.os, 'kill', lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(gw.os, 'kill', lambda pid, sig: killed.append(pid))  # liveness-patch: ok — the exit poll reads _pid_exists, pinned False below
     monkeypatch.setattr(status, 'remove_pid_file', lambda: None)
     monkeypatch.setattr(status, '_pid_exists', lambda pid: False)
     monkeypatch.setattr(gw, '_reap_unsupervised_gateway_orphans', lambda **kw: [])

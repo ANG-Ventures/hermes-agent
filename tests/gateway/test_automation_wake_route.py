@@ -12,6 +12,8 @@ from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_
 from tests.gateway.test_automation_compression_media import _admit_human, _discord_owner
 from tests.gateway.test_automation_notification_category import _SOURCE, _authority, _native_owner
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('drift', [{'chat_name': 'renamed thread'}, {'user_name': None},

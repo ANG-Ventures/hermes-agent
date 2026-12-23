@@ -417,7 +417,7 @@ class LostTurnConnection(RecordingConnection):
 
 def test_a_prompt_refused_behind_a_lost_turn_leaves_its_turn_for_the_resend(monkeypatch):
     """Review of #143595: the refusal admitted nothing, so after /discard the resend carries the
-    /model --once pick and its note, and the CLI's history holds the prompt once, as the owner's does."""
+    /model --once pick, and the CLI's history holds the prompt once, as the owner's does."""
     conn = LostTurnConnection({"model": "old/model", "provider": "openrouter"})
     cli_mod, stub, _printed = _chat_cli(monkeypatch, conn)
     stub._chat_stage_user_message = cli_mod.HermesCLI._chat_stage_user_message.__get__(stub)
@@ -425,7 +425,6 @@ def test_a_prompt_refused_behind_a_lost_turn_leaves_its_turn_for_the_resend(monk
     stub._flush_stream = lambda: None
     monkeypatch.setattr("hermes_cli.gateway_side.connection_for", lambda cli: conn)
     cli_mod.HermesCLI._handle_model_switch(stub, "/model claude-sonnet-4.6 --provider anthropic --once")
-    note = stub._pending_model_switch_note
 
     stub.chat("second ask")  # refused with the /discard banner
     assert not _submits(conn)
@@ -435,7 +434,7 @@ def test_a_prompt_refused_behind_a_lost_turn_leaves_its_turn_for_the_resend(monk
 
     resend, after = _submits(conn)
     assert resend.get("model_override") == {"model": "claude-sonnet-4.6", "provider": "anthropic"}, resend
-    assert note and note in resend.get("api_text", ""), resend
+    assert "api_text" not in resend, resend  # fork: the owner's route note announces the switch (t_53ad66c4)
     assert "model_override" not in after, after
     users = [m["content"] for m in stub.conversation_history if m["role"] == "user"]
     assert users == ["second ask", "the turn after"], users

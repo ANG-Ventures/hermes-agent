@@ -749,7 +749,7 @@ def test_inventory_capabilities_use_shared_provider_api_mode_inference():
 
     def _resolve(**kwargs):
         captured.update(kwargs)
-        return type("Capability", (), {"supported": True})()
+        return type("Capability", (), {"supported": True, "request_overrides": {}})()
 
     rows = [{"slug": "openai-codex", "models": ["gpt-5.5"]}]
     with (

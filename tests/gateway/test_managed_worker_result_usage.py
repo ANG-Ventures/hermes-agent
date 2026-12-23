@@ -4,6 +4,7 @@ accounting fields of ``run_conversation`` and the owner commits them with ``usag
 import io
 
 from agent.managed_worker import accept_result, encode_frame, read_frame, result_frame
+from gateway.run_turn_runner import _LEDGER_PASSTHROUGH_KEYS
 from hermes_cli.oneshot import _USAGE_KEYS
 
 
@@ -17,8 +18,13 @@ def _run_conversation_result():
             'input_tokens': 18, 'output_tokens': 10, 'cache_read_tokens': 2, 'cache_write_tokens': 0,
             'reasoning_tokens': 0, 'prompt_tokens': 20, 'completion_tokens': 10, 'total_tokens': 30,
             'last_prompt_tokens': 10, 'estimated_cost_usd': 0.0125, 'cost_status': 'estimated',
-            'cost_source': 'catalog', 'service_tier': None, 'session_id': 'worker-session',
+            'cost_source': 'catalog', 'service_tier': None, 'served_model': 'm', 'session_id': 'worker-session',
             'error': 'x' * 10000}
+
+
+def test_the_gateway_projection_carries_the_served_model():
+    """Fork: ``-z --usage-file`` reports the served model; the in-process gateway turn must pass it on too."""
+    assert 'served_model' in _USAGE_KEYS and 'served_model' in _LEDGER_PASSTHROUGH_KEYS
 
 
 def test_worker_result_frame_carries_the_usage_ledger():
@@ -50,6 +56,11 @@ def test_failed_non_billing_turn_with_no_billing_block_is_accepted():
     assert result['failure_reason'] == 'rate_limit' and 'billing_block' not in result
     accepted, _ = accept_result({'final_response': 'x', 'billing_block': None})
     assert 'billing_block' not in accepted
+
+
+def test_the_gateway_projection_carries_the_served_model():
+    """Fork: ``-z --usage-file`` reports the served model; the in-process gateway turn must pass it on too."""
+    assert 'served_model' in _USAGE_KEYS and 'served_model' in _LEDGER_PASSTHROUGH_KEYS
 
 
 def test_worker_result_frame_carries_the_billing_block():
@@ -144,6 +155,11 @@ def test_settled_usage_ignores_the_worker_reported_session_id(tmp_path):
         for claimed in ('sibling', 'foreign'):
             settled = _settled_session_usage(SimpleNamespace(db=db), 'mine', {'model': 'm', 'session_id': claimed})['session_usage']
             assert (settled['input_tokens'], settled['api_calls']) == (10, 1)
+
+
+def test_the_gateway_projection_carries_the_served_model():
+    """Fork: ``-z --usage-file`` reports the served model; the in-process gateway turn must pass it on too."""
+    assert 'served_model' in _USAGE_KEYS and 'served_model' in _LEDGER_PASSTHROUGH_KEYS
 
 
 def test_worker_result_frame_carries_the_usage_window_refusal():

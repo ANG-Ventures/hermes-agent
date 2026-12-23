@@ -1536,6 +1536,12 @@ def _terminal_payload(record: dict[str, Any], result: dict[str, Any], status: st
             "total_duration_seconds": _envelope_safe(
                 _safe_get(result, "total_duration_seconds")),
         })
+    # Forced secret projection of the child's output, only now that every value is plain JSON: the
+    # redactor walks and converts what it is given, which runner objects can turn into an exception.
+    from tools.delegation_redaction import redact_child_result
+
+    payload.update(redact_child_result(
+        {key: payload[key] for key in ("summary", "error", "results", *SCHEMA_KEYS) if key in payload}))
     return payload
 
 
@@ -1570,6 +1576,9 @@ def append_terminal(
     ``queued_boot_id=None`` (a kanban unit's runner, another process than any gateway) leaves
     the event unqueued, so the owning profile's gateway queues it (boot replay or the card-end
     drain); the default stamps the attempt's owner boot."""
+    from tools.delegation_redaction import redact_child_result, unwrap_parent_copies
+
+    result = unwrap_parent_copies(result)
     with locked_registry(profile_home) as registry:
         if delegation_id in set(registry.get("_invalid_record_ids", [])):
             return None
@@ -1620,7 +1629,7 @@ def append_terminal(
         # JSON-native non-dict (["ok"], "done", 3) makes it reject the record
         # on restart and the already-queued completion never replays.
         if type(archived_result) is dict:
-            record["terminal"]["result"] = archived_result
+            record["terminal"]["result"] = redact_child_result(archived_result)
         elif archived_result is not None:
             logger.warning(
                 "Async delegation %s: non-mapping result archive omitted",

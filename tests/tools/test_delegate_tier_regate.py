@@ -21,6 +21,7 @@ class _FakeChild:
         self.service_tier = kwargs.get("service_tier")
         self.request_overrides = dict(kwargs.get("request_overrides") or {})
         self.session_id = "child-session"
+        self._session_db = None
 
 
 def _ultrafast_parent():

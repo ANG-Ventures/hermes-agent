@@ -108,6 +108,8 @@ async def test_gateway_stop_interrupts_running_agents_and_cancels_adapter_tasks(
 )
 async def test_gateway_stop_systemd_service_restart_exits_cleanly(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    # Upstream v0.23 writes the marker through gateway.restart_notice, at the process home.
+    monkeypatch.setattr("gateway.restart_notice.get_process_hermes_home", lambda: tmp_path)
     runner, adapter = make_restart_runner()
     adapter.disconnect = AsyncMock()
     monkeypatch.setenv("INVOCATION_ID", "systemd-test")
