@@ -955,9 +955,12 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         # Import every first-party module now, so a later fast-forward of the checkout cannot hand a lazy
         # import newer code than what is loaded (gateway/boot_preload.py). Before MCP discovery, which can
         # block for up to 120s while the checkout moves. Worker thread; a failure here never stops the boot.
+        # Not for a client-started daemon (idle_exit): its client waits 30 s for it, every home a one-shot
+        # touched keeps one for 10 minutes, and local sessions never had the preload.
         try:
-            from gateway.boot_preload import run_boot_preload
-            await loop.run_in_executor(None, run_boot_preload)
+            if not idle_exit:
+                from gateway.boot_preload import run_boot_preload
+                await loop.run_in_executor(None, run_boot_preload)
         except Exception as e:
             logger.warning("Boot preload failed, gateway starts without it: %s", e, exc_info=True)
 
