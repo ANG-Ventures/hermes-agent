@@ -2620,7 +2620,7 @@ def test_busy_parent_forks_from_its_last_completed_request(monkeypatch, caplog):
     parent = _busy(_DONE_TURN + _IN_FLIGHT)
     runner = _Runner(running={"k1": parent})
     runner.session_store = SimpleNamespace(load_transcript=lambda sid: pytest.fail("a fork never reads the DB"))
-    with caplog.at_level("INFO", logger="agent.subagents.spawn"):
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
         out = _resolve(monkeypatch, runner, wait_s=30.0)
     assert out[1] == "fork" and out[0] is not parent and out[0].model == parent.model
     assert out[0]._session_messages == _DONE_TURN
@@ -2725,7 +2725,7 @@ def test_live_parent_is_a_fork_whatever_the_entry_mode(monkeypatch):
 
 def test_no_live_parent_runs_fresh_and_logs_no_live_parent(monkeypatch, caplog):
     """t_cbd87e59: no live parent is a FRESH child on the route-only parent, never a fold."""
-    with caplog.at_level("INFO", logger="agent.subagents.spawn"):
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
         out = _resolve(monkeypatch, _Runner())
     assert out == ("db-parent", ah.MODE_FRESH)
     assert "boomerang.fork_ineligible reason=no_live_parent" in caplog.text
@@ -2733,7 +2733,7 @@ def test_no_live_parent_runs_fresh_and_logs_no_live_parent(monkeypatch, caplog):
 
 def test_idle_parent_logs_nothing(monkeypatch, caplog):
     idle = object()
-    with caplog.at_level("INFO", logger="agent.subagents.spawn"):
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
         assert _resolve(monkeypatch, _Runner(cache={"k1": (idle, 0)})) == (idle, "fork")
     assert "fork_ineligible" not in caplog.text
 
@@ -2751,7 +2751,7 @@ def test_live_parent_that_appears_while_the_route_parent_is_built_is_forked(monk
         return "db-parent"
 
     monkeypatch.setattr(ah, "_db_parent", build)
-    with caplog.at_level("INFO", logger="agent.subagents.spawn"):
+    with caplog.at_level("INFO", logger="tools.delegate_tool"):
         out = asyncio.run(ah.resolve_parent(runner, {"home_sid": home.session_id, "mode": "fork"}, wait_s=0.0))
     assert out == (idle, "fork")
     assert "no_live_parent" not in caplog.text
