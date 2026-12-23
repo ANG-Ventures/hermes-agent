@@ -69,7 +69,7 @@ Take the first three from this branch. They do not exist at 3307790714c3.
 - FOLLOWUP (lane 09): `gateway/run_turn_runner.py`, _LEDGER_PASSTHROUGH_KEYS: add "served_model" and "service_tier_served", or `-z --usage-file` writes null for both. The base has the same gap, so this is not a merge regression.
 - FOLLOWUP (lane 03): `hermes_cli/config_defaults.py`, DEFAULT_CONFIG: no edit; must keep browser.record_sessions, browser.camofox, code_execution.max_parallel_tool_calls (4), delegation.resume_on_restart (True), delegation.max_iterations (250): the classic CLI reads them from here now. lane-03-wip f4c7a03c341c has all five.
 - FOLLOWUP (none): `tests/hermes_cli/test_kanban_worker_chat_identity.py`, _fake_cli and test_dispatcher_env_reaches_chat_q_agent_identity: stale on the base too: drop the monkeypatch of cli._prepare_deferred_agent_startup (gone) and add _ensure_gateway_session=noop to the fake CLI. With both edits the test passes on this lane's files.
-- FOLLOWUP (none, except test_argparse_flag_propagation.py (see lane table)): `tests/hermes_cli/test_classic_cli_routing.py, test_argparse_flag_propagation.py, test_gateway_startup_consent.py, test_tui_first_run_routing.py, and upstream's test_cli_partial_update_hint.py, test_cli_startup_model_cost_guard.py, test_resume_latest_and_in_dir.py, if present in the assembled tree`, fixtures: drop the monkeypatch of main._pin_kanban_board_env: the fork deleted that function on purpose (e34b8e77b69, #2241). Upstream's test_pin_kanban_board_env.py must stay deleted.
+- FOLLOWUP (none): `tests/hermes_cli/test_classic_cli_routing.py, test_argparse_flag_propagation.py, test_gateway_startup_consent.py, test_tui_first_run_routing.py, and upstream's test_cli_partial_update_hint.py, test_cli_startup_model_cost_guard.py, test_resume_latest_and_in_dir.py, if present in the assembled tree`, fixtures: drop the monkeypatch of main._pin_kanban_board_env: the fork deleted that function on purpose (e34b8e77b69, #2241). Upstream's test_pin_kanban_board_env.py must stay deleted.
 
 Cross-lane check: I listed every first-party name this lane imports that upstream does not define, and looked it up on the newest branch of each lane that edits its module (about 02:10 PST). Every one that a lane had pushed is present. `agent/turn_finalizer.py` (lane 38) had no pushed version to read; `cli.py` and `cli_single_query.py` need `emit_abandoned_session_ends` there.
 
@@ -101,16 +101,16 @@ Hermetic single-file runs in a scaffold tree: the staged merge with other lanes'
 | test_cli_leftover_steer_delivery | 7 passed | |
 | tests/cli/test_undo_redo_half_turn | 8 passed | |
 | fork_canaries/test_fork_canary_model_effort_typo | 66 passed | |
-| test_kanban_worker_route_runtime_pin | 7 failed | the 7 reds need the `anthropic` package, missing in this venv; they are the cases where a fallback must succeed |
+| test_kanban_worker_route_runtime_pin | 13 passed, 7 failed | the 7 reds need the `anthropic` package, missing in this venv; they are the cases where a fallback must succeed |
 | test_kanban_worker_chat_identity | 11 passed, 1 failed | stale test: the patched name is not in the base either (read, not run on the base); FOLLOWUP |
 | test_classic_cli_routing | 2 errors | same: patches `_pin_kanban_board_env`; FOLLOWUP |
 | test_argparse_flag_propagation | 7 passed, 2 failed | same; FOLLOWUP |
 | test_kanban_worker_self_register | 3 passed, 1 failed | NOT classed: `release_stale_claims` returned 0, expected 1. That function is in the kanban store, not in this lane |
-| tests/cli/test_kanban_exit_receipt | 30 passed, 1 failed | NameError `completion_handoff` in the goal judge, not in this lane |
-| test_cli_interrupt_abandoned_turn | 3 failed | NameError `set_blackbox_turn`, a name used in agent/turn_facade.py, not in this lane |
+| tests/cli/test_kanban_exit_receipt | 30 passed, 1 failed | NameError `completion_handoff` in `judge_goal` (hermes_cli/goals/manager.py), not in this lane |
+| test_cli_interrupt_abandoned_turn | 3 failed | NameError `set_blackbox_turn`, used in agent/turn_facade.py (lane 28) |
 | test_branch_command | 9 setup errors | see row 18 |
 | tests/agent/test_kanban_turn_recovery | red | missing fixture `kanban_pins`, NameError `raw`, store stand-in without `append_messages_batch`: not in this lane |
-| gateway/test_cpa_fast_command_wire_agree | not run | 9 setup errors in the scaffold; cause not traced |
+| gateway/test_cpa_fast_command_wire_agree | not run | blocked: `TEST_PLACEMENT_ROOT_RECEIPT` missing from the scaffold's tests/conftest.py |
 | gateway/test_pre_agent_rung_tier | not run | blocked: `ProviderProfile` in the scaffold lacks the fork's `codex_subscription_backend` |
 | gateway/test_managed_worker_routing_kwargs | not run | blocked: `TEST_PLACEMENT_ROOT_RECEIPT` missing from the scaffold's tests/conftest.py |
 | the rest of the 204 files that name a lane module | not run | operator ruling of 01:20 PST. Run 1 saw reds, not classed, in tests/agent: test_bedrock_ultrafast, test_compaction_inflight_restatement_display, test_in_place_preflight_rewind, test_openai_ultrafast, test_tool_executor_checkpoint_paths; and tests/cli/test_kanban_signal_blackbox_turn |

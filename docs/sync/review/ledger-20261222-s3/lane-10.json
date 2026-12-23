@@ -71,7 +71,7 @@
    "change": "stale on the base too: drop the monkeypatch of cli._prepare_deferred_agent_startup (gone) and add _ensure_gateway_session=noop to the fake CLI. With both edits the test passes on this lane's files"
   },
   {
-   "lane": "none, except test_argparse_flag_propagation.py (see lane table)",
+   "lane": "none",
    "file": "tests/hermes_cli/test_classic_cli_routing.py, test_argparse_flag_propagation.py, test_gateway_startup_consent.py, test_tui_first_run_routing.py, and upstream's test_cli_partial_update_hint.py, test_cli_startup_model_cost_guard.py, test_resume_latest_and_in_dir.py, if present in the assembled tree",
    "function": "fixtures",
    "change": "drop the monkeypatch of main._pin_kanban_board_env: the fork deleted that function on purpose (e34b8e77b69, #2241). Upstream's test_pin_kanban_board_env.py must stay deleted"
