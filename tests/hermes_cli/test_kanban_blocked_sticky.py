@@ -29,7 +29,6 @@ landed via #28754 / #28781 ahead of this fix.
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import pytest
