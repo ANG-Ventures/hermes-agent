@@ -5579,10 +5579,12 @@ class BasePlatformAdapter(ABC):
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
         # Typing-ownership token for THIS turn (fork): a late/stale send_typing carrying a superseded
-        # token cannot re-arm an orphaned typing loop after this turn's teardown.
-        token = self._issue_typing_token(event.source.chat_id)
-        if self._accepts_kwarg(self._keep_typing, "token", var_kw=False, unknown=True):
-            kwargs["token"] = token
+        # token cannot re-arm an orphaned typing loop after this turn's teardown. Only for an adapter that
+        # takes it (Discord, one indicator per chat): on Slack, where each thread shows its own status, a
+        # second turn in the chat would end the first one's.
+        if (self._accepts_kwarg(self.send_typing, "token", var_kw=False, unknown=False)
+                and self._accepts_kwarg(self._keep_typing, "token", var_kw=False, unknown=True)):
+            kwargs["token"] = self._issue_typing_token(event.source.chat_id)
         return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))
 
     async def _extract_response_content(self, response: str, event: MessageEvent, session_key: str,
