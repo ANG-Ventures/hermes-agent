@@ -14,7 +14,6 @@ from unittest.mock import Mock, patch
 
 import pytest
 from _pytest.outcomes import Failed
-
 from gateway.owner_identity import host_owner_subject as _owner
 import persistence_assembly
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -24,6 +23,7 @@ from persistence.conversation.messages import (
     ConversationMessage, ConversationRequest, ReplaceMode, ReplaceResult, ResumeConversations, TranscriptView,
 )
 from persistence.conversation.sessions import TitleSource
+from tests._delegation_ledger import ledger_path, ledger_transaction
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import conversation, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -4841,7 +4841,7 @@ def test_session_close_commits_memory_and_fires_finalize_hook(monkeypatch):
     monkeypatch.setattr(
         server,
         "_notify_session_boundary",
-        lambda event, session_id, platform=None: calls["hooks"].append((event, session_id)),
+        lambda event, session_id, platform=None, reason=None: calls["hooks"].append((event, session_id)),
     )
 
     try:
@@ -10504,7 +10504,7 @@ def test_completion_consumer_uses_event_profile(monkeypatch, tmp_path, phase, di
     foreign = tmp_path / "foreign"
     monkeypatch.setenv("HERMES_HOME", str(foreign))
     _persist_pending_completion(event)
-    with ad._transaction() as conn:
+    with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET delivery_state=?", (disposition,))
     turns = []
     session = _session(session_key="receipt-parent", agent=_RecordingAgent(turns))
@@ -10648,7 +10648,7 @@ def test_tui_drop_of_unowned_async_delegation_advances_delivery_attempts(
 
         foreign = tmp_path / "foreign"
         foreign.mkdir()
-        with sqlite3.connect(ad._db_path()) as source:
+        with sqlite3.connect(ledger_path()) as source:
             with sqlite3.connect(foreign / "state.db") as target:
                 source.backup(target)
         event["_registry_profile_home"] = str(tmp_path)
@@ -10743,9 +10743,9 @@ def test_run_prompt_submit_requeues_all_unstarted_completion_notifications_with_
         }
         for index in range(1, 4)
     ]
-    # Consecutive completions share one turn (#104671); a watch_match is a turn
-    # barrier, so it is the in-flight turn behind which batch_2/batch_3 must survive.
-    events[0].update(type="watch_match", pattern="owned-1")
+    # Consecutive completions and watch matches share one turn (#104671); a heartbeat is a
+    # turn barrier, so it is the in-flight turn behind which batch_2/batch_3 must survive.
+    events[0].update(type="heartbeat", seq=1, interval=60, elapsed=60, omitted=0)
     isolated_queue: _queue_mod.Queue = _queue_mod.Queue()
     for event in events:
         isolated_queue.put(event)

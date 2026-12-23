@@ -43,8 +43,23 @@ def test_session_undo_rejects_while_running():
         server._sessions.pop("sid", None)
 
 
-def test_undo_inspects_checkpoints_off_the_rpc_reader(monkeypatch):
-    session = _session(running=False, session_key="", history=[{"role": "user", "content": "hi"}])
+def _undo_store(tmp_path, monkeypatch, session_key, *texts):
+    """A stored chat (user first, then alternating) the undo core rewinds, bound as the server's store."""
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import conversation
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, session_key, "tui")
+    seed_messages(db, session_key, *({"role": ("user", "assistant")[i % 2], "content": text}
+                                     for i, text in enumerate(texts)))
+    monkeypatch.setattr(server, "_db", db, raising=False)
+    return conversation(db, session_key)
+
+
+def test_undo_inspects_checkpoints_off_the_rpc_reader(monkeypatch, tmp_path):
+    history = _undo_store(tmp_path, monkeypatch, "undo-hint", "hi")
+    session = _session(running=False, session_key="undo-hint", history=history)
     monkeypatch.setitem(server._sessions, "sid", session)
     inspected = []
 
@@ -112,18 +127,11 @@ def test_session_undo_allowed_when_idle(tmp_path, monkeypatch):
     """Regression guard: when not running, /undo backs up a half-turn.
 
     Half-turn undo is DB-backed (reversible active-flags), so seed real rows
-    via SessionDB and assert the surviving in-memory history reflects the
+    in a store and assert the surviving in-memory history reflects the
     deactivated tail.
     """
-    from hermes_state import SessionDB
-
-    db = SessionDB(db_path=tmp_path / "undo-idle.db")
     session_key = "sid-undo-idle"
-    db.create_session(session_key, source="tui")
-    db.append_message(session_key, "user", "hi")
-    db.append_message(session_key, "assistant", "hello")
-    history = db.get_messages_as_conversation(session_key)
-    monkeypatch.setattr(server, "_db", db, raising=False)
+    history = _undo_store(tmp_path, monkeypatch, session_key, "hi", "hello")
     server._sessions["sid"] = _session(
         running=False,
         session_key=session_key,
@@ -137,9 +145,13 @@ def test_session_undo_allowed_when_idle(tmp_path, monkeypatch):
         # /undo 1 removes the trailing assistant half-turn, leaving the user tail.
         assert resp["result"]["removed"] == 1
         assert [m["role"] for m in server._sessions["sid"]["history"]] == ["user"]
+        resp = server.handle_request(
+            {"id": "2", "method": "session.redo", "params": {"session_id": "sid"}}
+        )
+        assert resp["result"]["reactivated_count"] == 1, resp
+        assert [m["role"] for m in server._sessions["sid"]["history"]] == ["user", "assistant"]
     finally:
         server._sessions.pop("sid", None)
-        server._db = None
 
 
 def test_session_compress_rejects_while_running(monkeypatch):
