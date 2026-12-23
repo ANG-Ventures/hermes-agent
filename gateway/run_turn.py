@@ -1593,7 +1593,9 @@ class GatewayTurnMixin:
             _seed_hygiene_system_prompt(_a, _hyg_session_row)
             return _a
 
-        _hyg_agent = _build_hyg_agent()
+        # OFF the event loop (#976): AIAgent.__init__ waits on the process-global context-engine load lock
+        # (20-60 s measured). Upstream builds inline here; keep the to_thread on a parity merge.
+        _hyg_agent = await asyncio.to_thread(_build_hyg_agent)
         # The stamp only marks this agent as no real surface. Since #104414 Platform is not a
         # restore-identity field, so it no longer forces the next live turn to rebuild; the seed's
         # retain flag is what keeps the reduced-toolset build out of the session row (#122822).

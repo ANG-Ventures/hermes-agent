@@ -27,7 +27,10 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-FILES = [REPO / "gateway" / "run.py", REPO / "gateway" / "slash_commands.py"]
+# Every gateway module: the 2026-10-01 parity split moved the async bodies out of run.py / slash_commands.py
+# and a two-file list here stayed green while #976's fix was reverted. A direct call of a local builder
+# closure is invisible to this walk; tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py drives it.
+FILES = sorted((REPO / "gateway").glob("*.py"))
 # Constructors / helpers measured blocking the loop.  Extend when a new
 # ``PHASE=event_loop_blocked`` site is root-caused to a direct call.
 BLOCKING_CALLEES = {
