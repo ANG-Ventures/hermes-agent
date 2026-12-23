@@ -254,10 +254,34 @@ def test_cli_startup_notices_render_from_the_snapshot(store, monkeypatch):
     monkeypatch.setattr("cli._build_compact_banner", lambda: "compact", raising=False)
     banner = SimpleNamespace(**vars(host), console=SimpleNamespace(clear=lambda: None), compact=True,
                              session_id="local-old", _show_status=lambda: None, agent=None,
-                             _show_tool_availability_warnings=lambda: printed.append("LOCAL-WARN"))
+                             _show_tool_availability_warnings=lambda: printed.append("LOCAL-WARN"),
+                             _maybe_nudge_resume_interrupted_session=lambda: None)
     banner._print_gateway_tool_warnings = lambda lines: CLIInfoMixin._print_gateway_tool_warnings(banner, lines)
     CLIInfoMixin.show_banner(banner)
     assert "[yellow]⚠ terminal off[/]" in printed and "LOCAL-WARN" not in printed
+
+
+def test_cli_launch_nudges_about_a_turn_the_gateway_cut(store, tmp_path, monkeypatch):
+    """Fork: the launch banner names a CLI session whose last turn was cut mid-flight. The gateway stores
+    such a session as ``local`` with ``created_source='cli'``; a Desktop one never nudges the CLI."""
+    from cli import HermesCLI
+    from hermes_state import SessionDB
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    db, _ = store
+    printed = []
+    host = types.SimpleNamespace(_session_db=db, agent=None, _console_print=lambda *a: printed.append(a[0]))
+    with SessionDB(db_path=tmp_path / "state.db") as writer:
+        for sid, surface in (("local-desk", "desktop"), ("local-cli", "cli")):
+            writer.create_session(sid, source="local")
+            writer._conn.execute("UPDATE sessions SET created_source=? WHERE id=?", (surface, sid))
+            writer._conn.commit()
+            row = writer.append_message(sid, "assistant", "partial")
+            writer.update_message_finish_reason(sid, row, "interrupt_close")
+            HermesCLI._maybe_nudge_resume_interrupted_session(host)
+            assert len(printed) == (surface == "cli"), (surface, printed)
+        writer.set_session_title("local-cli", "Big job")
+    HermesCLI._maybe_nudge_resume_interrupted_session(host)
+    assert "(Big job) was interrupted mid-turn" in printed[-1]
 
 
 def test_rename_refusal_prints_mains_title_in_use_text(store, tmp_path, monkeypatch):
