@@ -42,6 +42,9 @@ def _board(tmp_path, monkeypatch, real_text=None):
     (kb.kanban_home() / "config.yaml").write_text(
         "kanban:\n  backend:\n    boards:\n      default: linear\n  linear:\n    boards:\n      default:\n"
         f"        namespace: {NS}\n        team_id: {TEAM}\n        workspace_id: {ORG}\n{extra}", encoding="utf-8")
+    (home / "secrets" / "op-cache").mkdir(parents=True)   # an empty, readable secret store: egress needs one
+    (home / "config").mkdir()
+    (home / "config" / "secret-classes.json").write_text("{}", encoding="utf-8")
     kb.init_db()
     return kb.connect()
 

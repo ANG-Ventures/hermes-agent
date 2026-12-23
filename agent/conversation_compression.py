@@ -5289,8 +5289,10 @@ def compress_context(
         # then counted as ineffective (the 2026-06-19 205,072 -> 297,723 "tokens went UP" thrash).
         _pre_request_est = None
         try:
+            # Same prompt, tools and kept tail on both sides: ``compressed`` carries all three.
             _pre_request_est = estimate_request_tokens_rough(
-                messages, system_prompt=system_message or "", tools=agent.tools or None
+                [*messages, *(verbatim_tail or [])] if commit.compacted_in_place else messages,
+                system_prompt=new_system_prompt or "", tools=agent.tools or None,
             )
             if hasattr(agent.context_compressor, "record_compaction_effectiveness"):
                 agent.context_compressor.record_compaction_effectiveness(

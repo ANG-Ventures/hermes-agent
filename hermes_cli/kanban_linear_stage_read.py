@@ -68,7 +68,7 @@ from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
 from hermes_cli.kanban_linear_transport import (ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME, COMMENT_EXACT_V1,
-                                                    TransportRefused, attribution, comment_entry)
+                                                    TransportRefused, attribution_shape, comment_entry)
 
 RESULT_SCHEMA = "linear-stage-show/1"
 UNAVAILABLE = tuple(sorted((
@@ -213,7 +213,7 @@ def _verify_details(rows, task_ids, active_pairs):
                 c["body"].encode("utf-8", "strict")
                 if attributed:
                     try:
-                        author, created = attribution(c.pop(ATTRIBUTION_AUTHOR), c.pop(ATTRIBUTION_TIME))
+                        author, created = attribution_shape(c.pop(ATTRIBUTION_AUTHOR), c.pop(ATTRIBUTION_TIME))
                     except TransportRefused as exc:
                         raise ValueError from exc
                     c["author"], c["created_at"] = author, created

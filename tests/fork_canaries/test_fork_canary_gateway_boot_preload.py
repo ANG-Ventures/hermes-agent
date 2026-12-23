@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 from functools import partial
 from unittest.mock import AsyncMock
 
@@ -54,7 +55,9 @@ def boot(monkeypatch, tmp_path):
     monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *a, **k: None)
     monkeypatch.setattr(gateway_run, "GatewayRunner", _Runner)
     monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)
-    monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: events.append("preload"))
+    monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: events.append(
+        # On the main thread tui_gateway.entry would replace the gateway's signal handlers.
+        "preload" if threading.current_thread() is not threading.main_thread() else "preload on the main thread"))
     monkeypatch.setattr(code_skew, "_boot_fingerprint", None)
     monkeypatch.setattr(code_skew, "_fingerprint", lambda: f"git:refs/heads/main:{BOOT}")
     yield events
