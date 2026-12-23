@@ -40,7 +40,10 @@ def test_browser_setup_respects_provider_and_native_owner(monkeypatch, capsys, t
     run.assert_not_called()
     if provider == 'browserbase':
         chromium.assert_not_called()
-    if provider == 'browserbase' or docker_image:
+    if provider == 'browserbase':
+        # Fork (parity ruling R1): the built-in browser_* tools drive a cloud browser through agent-browser.
+        ensure.assert_called_once_with('agent-browser', explicit=True)
+    elif docker_image:
         ensure.assert_not_called()
     else:
         ensure.assert_called_once_with('chromium', explicit=True)
@@ -67,8 +70,10 @@ def test_local_browser_row_ready_only_when_setup_would_be_a_noop(harness, chromi
         patch('hermes_cli.browser_runtime.chromium_executable', return_value=chromium),
     ):
         assert _POST_SETUP_READY['chromium']() is ready
-        # Cloud rows need only browser_exec's engine: the vendor hosts Chromium.
-        assert _POST_SETUP_READY['browserbase']() is harness
+        # Cloud rows need only the agent-browser CLI (fork, ruling R1): the vendor hosts Chromium.
+        for installed in (True, False):
+            with patch('hermes_cli.nous_subscription._has_agent_browser', return_value=installed):
+                assert _POST_SETUP_READY['browserbase']() is installed
 
 
 @pytest.mark.platforms('windows')

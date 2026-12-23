@@ -9,6 +9,7 @@ for good: ``POST /api/sessions`` answered 409 ``session_deleted`` for a session 
 after a prune the refusal never aged out.
 """
 import json
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -208,7 +209,7 @@ async def test_a_shared_fence_an_earlier_release_wrote_still_guards_every_route(
         with store._lock:
             store._save()
         assert key not in _durable(store)
-        assert key not in json.loads((store.sessions_dir / 'sessions.json').read_text())
+        assert key not in _mirror(store)
         store._save_sessions_json({key: store._entries.pop(key).to_dict()})  # an earlier release's unfiltered mirror
         with store._lock:
             store._import_legacy_sessions_json_into(store._entries, store._unparsed_routes, True)
@@ -217,6 +218,11 @@ async def test_a_shared_fence_an_earlier_release_wrote_still_guards_every_route(
 
 
 def _mirror(store):
+    # Fork: the mirror is written, and stripped after a load, off the event loop.
+    store.drain_sessions_json_writes()
+    for thread in threading.enumerate():
+        if thread.name == 'sessions-json-strip':
+            thread.join(10)
     return json.loads((store.sessions_dir / 'sessions.json').read_text())
 
 

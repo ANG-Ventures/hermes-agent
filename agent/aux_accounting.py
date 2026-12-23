@@ -209,7 +209,7 @@ def record_aux_api_call(
             agent, turn_id,
             task=str(task or "unspecified"),
             provider=provider, model=model, usage=usage, api_mode=api_mode,
-            route_id=route_id, pool_headers=pool_headers,
+            route_id=route_id, pool_headers=pool_headers, base_url=route.get("receipt_origin"),
         )
     except Exception:
         logger.debug("Aux Blackbox ledger recording failed (non-fatal)", exc_info=True)

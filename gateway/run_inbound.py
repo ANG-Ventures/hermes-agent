@@ -1015,9 +1015,12 @@ class GatewayInboundMixin(
         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        if getattr(event, "internal", False) and not event.get_command():
+        if (getattr(event, "internal", False) and not event.get_command()
+                and not chat_queue_in_process(self, source)):
             # Main's rule (run_busy's busy handler, which the shared runtime's busy dispatch skips):
-            # an internal synthetic event never interrupts or steers the running turn.
+            # an internal synthetic event never interrupts or steers the running turn. Fork: a chat on the
+            # in-process queue keeps the profile's busy mode for wakes too (steer mode steers a completion
+            # into the running turn, t_506536db).
             self._queue_or_replace_pending_event(_quick_key, event)
             return None
         _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)

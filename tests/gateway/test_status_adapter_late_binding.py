@@ -26,6 +26,8 @@ import textwrap
 import types
 import weakref
 
+import pytest
+
 
 # ── 1. Behavioral: stale transport ref falls through to the live registry ──
 
@@ -145,10 +147,16 @@ def test_turn_binding_publishes_the_late_bind_resolver():  # noqa: source-proxy 
 
 
 def test_side_channel_closures_late_bind_the_adapter():
+    import gateway.run_turn_progress as progress_mod
     import gateway.run_turn_runner as runner_mod
 
-    tree = ast.parse(inspect.getsource(runner_mod))
-    defs = _find_defs(tree, _SIDE_CHANNEL_METHODS | {"_status_adapter_now"})
+    # v0.23.0 split the status half of TurnRunner into run_turn_progress; scan both halves.
+    defs, sources = {}, {}
+    for mod in (progress_mod, runner_mod):
+        source = inspect.getsource(mod)
+        found = _find_defs(ast.parse(source), _SIDE_CHANNEL_METHODS | {"_status_adapter_now"})
+        defs.update(found)
+        sources.update(dict.fromkeys(found, source))
 
     assert "_status_adapter_now" in defs, (
         "TurnRunner._status_adapter_now (the per-send resolver) is missing — "
@@ -175,7 +183,7 @@ def test_side_channel_closures_late_bind_the_adapter():
             # (hook registry is per adapter object); its sends go through _send_status_text.
             stale_refs = [ln for ln in stale_refs
                           if "register_post_delivery_callback" not in ast.get_source_segment(
-                              inspect.getsource(runner_mod), node) .splitlines()[ln - node.lineno]]
+                              sources[name], node) .splitlines()[ln - node.lineno]]
         if stale_refs:
             offenders[name] = stale_refs
 
@@ -203,3 +211,20 @@ def test_extracted_status_callback_late_binds_the_adapter():
         "TurnRunner._status_callback_sync bypasses the per-send adapter resolver "
         "and can send failover announcements through a replaced adapter"
     )
+
+
+@pytest.mark.asyncio
+async def test_the_approval_timeout_notice_goes_through_the_reconnected_adapter(monkeypatch):
+    """Upstream's settle hook (v0.23.0) read the turn-start snapshot after the whole approval wait."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from gateway.run_turn_runner_approval_settle import _post_timeout_notice
+
+    monkeypatch.setattr("gateway.bot_peer_notices.automatic_notices_allowed", lambda source: True)
+    stale, live = SimpleNamespace(send=AsyncMock()), SimpleNamespace(send=AsyncMock())
+    ctx = SimpleNamespace(source=None, _status_adapter=stale, _current_status_adapter=lambda: live,
+                          _status_chat_id="42", _status_thread_metadata=None)
+    await _post_timeout_notice(ctx, "rm x", None, 60)
+    live.send.assert_awaited_once()
+    stale.send.assert_not_awaited()

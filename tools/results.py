@@ -538,8 +538,9 @@ def _resolve_storage_dir(env) -> str:
     return f"{temp_dir.rstrip('/') or '/'}/hermes-results" if temp_dir else STORAGE_DIR
 
 
-def _safe_result_filename(tool_use_id: str, ext: str = "txt") -> str:
-    """Return a single safe filename for a tool result id."""
+def _safe_result_filename(tool_use_id: str, ext: str = "txt", *, content: str | None = None) -> str:
+    """Return a single safe filename for a tool result id. With *content* its digest is part of the name, so a
+    reused call id never overwrites the file an earlier result's reference still points at (fork)."""
     raw_id = str(tool_use_id or "tool_result")
     safe_stem = _UNSAFE_RESULT_FILENAME_CHARS.sub("_", raw_id).strip("._-")
     changed = safe_stem != raw_id
@@ -548,6 +549,8 @@ def _safe_result_filename(tool_use_id: str, ext: str = "txt") -> str:
         digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
         safe_stem = safe_stem[:_MAX_RESULT_FILENAME_STEM].rstrip("._-") or "tool_result"
         safe_stem = f"{safe_stem}_{digest}"
+    if content is not None:
+        safe_stem += "_" + hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
     return f"{safe_stem}.{ext}"
 
 
@@ -713,6 +716,7 @@ def archive_pruned_originals(
     so the caller re-checks its reclaim gate and never commits a stub without a file behind it. A row
     that already names its archive is left as the prune made it: its original is on disk.
     """
+    from session_rules.turns import drop_stale_api_content
     call_at = _calls_for_rows(messages)
     rows, written, reverted = list(pruned), [], 0
     for i, (original, replacement) in enumerate(zip(messages, pruned)):
@@ -727,6 +731,7 @@ def archive_pruned_originals(
         tool_name, tool_args = call_at[i]
         if (read_back := _readback_archive_path(tool_name, tool_args)) is not None:
             rows[i] = {**replacement, "content": _with_pointer(replacement.get("content"), read_back)}
+            drop_stale_api_content(rows[i])
             continue
         archived = write_pruned_original(text, session_id or "session", tool_name, call_id)
         if archived is None:
@@ -734,6 +739,7 @@ def archive_pruned_originals(
             continue
         written.append(archived[0])
         rows[i] = {**replacement, "content": _with_pointer(replacement.get("content"), archived[1])}
+        drop_stale_api_content(rows[i])
     return rows, written, reverted
 
 
@@ -1080,7 +1086,13 @@ def _build_persisted_message(preview: str, has_more: bool, original_size: int,
         + f"\n{PERSISTED_OUTPUT_CLOSING_TAG}")
 
 
-_PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.+)$", re.MULTILINE)
+# Tool output can hold such a line too: one longer than a path can be, or already cut by a cap, names no file.
+_PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.{1,4096})(?<! more chars\])$", re.MULTILINE)
+
+
+def persisted_path_line(text: str) -> "re.Match[str] | None":
+    """The line naming a spilled output's file. A text cut must not end inside it: half a path reads as a wrong one."""
+    return _PERSISTED_PATH_RE.search(text)
 
 
 def extract_persisted_path(content: str) -> str | None:
@@ -1105,7 +1117,7 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     # and the preview carry the pageable text inside an MCP envelope (#90426).
     page = _pageable_text(content)
     persisted_content = page.content
-    filename = _safe_result_filename(tool_use_id)
+    filename = _safe_result_filename(tool_use_id, content=persisted_content)
     preview, has_more = _head_tail_preview(page, config.preview_size) or generate_preview(
         page.preview_lead + persisted_content, max_chars=config.preview_size)
 
@@ -1174,7 +1186,7 @@ def _persist_hosted(content: str, tool_use_id: str, env) -> str | None:
     if env is None:
         return ""
     stem = hashlib.sha256(sandbox_key.encode("utf-8")).hexdigest()[:16]
-    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{_safe_result_filename(tool_use_id)}"
+    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{_safe_result_filename(tool_use_id, content=content)}"
     try:
         return remote_path if _write_to_sandbox(content, remote_path, env) else ""
     except Exception:  # health: allow BLE001 -- a backend's failure falls back to inline truncation, logged with its traceback
@@ -1229,7 +1241,7 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             parts, saved = _spill_largest_text_part(content, tool_use_id, env, config)
             if saved:
                 total_size -= saved
-                tool_messages[idx]["content"] = parts
+                tool_messages[idx]["content"] = parts  # sidecar-exempt: the running batch has no sidecar yet
                 logger.info("Budget enforcement: persisted a text part of tool result %s (%d chars)", tool_use_id, saved)
             continue
         replacement = maybe_persist_tool_result(
@@ -1237,7 +1249,7 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             env=env, config=config, threshold=0)
         if replacement != content:
             total_size += len(replacement) - size
-            tool_messages[idx]["content"] = replacement
+            tool_messages[idx]["content"] = replacement  # sidecar-exempt: the running batch has no sidecar yet
             logger.info("Budget enforcement: persisted tool result %s (%d chars)",
                         tool_use_id, size)
     return tool_messages

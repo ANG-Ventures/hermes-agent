@@ -64,12 +64,18 @@ def test_classic_browser_connect_is_the_gateways_browser_manage(gateway_cli, mon
     assert _browser_calls(conn)[-1] == {"action": "disconnect", "session_id": "local-s"}
 
 
-def test_classic_browser_use_is_gone_and_prints_usage(gateway_cli, capsys):
-    """``/browser use [on|off]`` was removed with the built-in browser tools: usage, no gateway call."""
+def test_classic_browser_use_stays_and_restarts_the_session(gateway_cli, capsys):
+    """Fork (ruling R1): the built-in browser tools stay, and with them ``/browser use [on|off]``."""
     cli, conn = gateway_cli(**{"browser.manage": {"connected": False}})
+    resets = []
+    cli.new_session = lambda: resets.append(1)
+    cli.process_command("/browser use on")
+    from hermes_cli.config import load_config
+    assert load_config()["browser"]["backend"] == "browser-use"
     cli.process_command("/browser use off")
+    assert load_config()["browser"]["backend"] != "browser-use" and resets == [1, 1]
     assert _browser_calls(conn) == []
-    assert "/browser" in capsys.readouterr().out
+    assert "built-in browser tools restored" in capsys.readouterr().out
 
 
 def test_classic_browser_connect_against_a_remote_gateway_is_refused(gateway_cli, monkeypatch, capsys):

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Tuple
 
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
+from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
 from agent.turn_truncation import boosted_output_cap
 
@@ -99,6 +100,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
         message["content"] = [*(content or []), {"type": "text", "text": notice}]
     else:
         return False
+    drop_stale_api_content(message)
     agent._iteration_budget_warning_injected = True
     return True
 

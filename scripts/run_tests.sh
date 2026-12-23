@@ -397,7 +397,15 @@ cd "$REPO_ROOT"
 # Uses git to list tracked .py files (skips venv, node_modules, etc); which
 # ones and why a pool reading stdin: scripts/run_tests/precompile.py.
 # A failure only costs speed (children compile on import), so it warns.
+# The first CLI a test launches deletes every __pycache__ when the checkout
+# changed since the last launch (hermes_cli/main_web_build.py), and children run
+# with PYTHONDONTWRITEBYTECODE, so on a fresh checkout every later process
+# compiled its imports from source. Do that sweep here, before compiling. Passing the
+# root keeps hermes_cli.main unimported: its import restores an interrupted update's files.
 echo "▶ pre-compiling bytecode cache"
+PYTHONPATH="$REPO_ROOT" "$PYTHON" -c \
+  'import sys; from pathlib import Path; from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed as sweep; sweep(Path(sys.argv[1]))' \
+  "$REPO_ROOT" >/dev/null 2>&1 || true
 git ls-files -z '*.py' | "$PYTHON" scripts/run_tests/precompile.py \
   || echo "⚠ pre-compiling failed (exit $?); each test process compiles on import instead" >&2
 

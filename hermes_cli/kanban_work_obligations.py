@@ -850,6 +850,7 @@ def post_logs(text: str) -> None:
             [sys.executable, script, "--channel", "discord", "--target", _kbud.RECOVERY_TARGET,
              "--send", text],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — one-shot notify.py receipt, must outlive the short kanban command
             start_new_session=True)
     except Exception as exc:  # best-effort by contract
         print(f"obligation: #logs receipt failed: {exc}", file=sys.stderr)

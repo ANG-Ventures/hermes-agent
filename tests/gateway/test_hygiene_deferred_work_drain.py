@@ -34,6 +34,7 @@ async def test_deferred_worker_remains_active_until_executor_future_finishes():
     runner._cleanup_agent_resources_off_loop.assert_awaited_once_with(
         agent,
         context="test hygiene timeout",
+        release_only=True,
     )
 
 

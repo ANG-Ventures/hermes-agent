@@ -1,0 +1,386 @@
+[
+ {
+  "id": "NOTE",
+  "feature": "History only: docs/sync/fork-features.json is authoritative",
+  "nodeids": [],
+  "consumers": [],
+  "not_covered": [
+   "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+  ]
+ },
+ {
+  "id": "A23",
+  "feature": "Request-body byte budget and image-aware remediation; Anthropic limits catalog",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_request_body_preflight.py::test_oversized_request_is_shrunk_before_hooks_and_the_user_is_told_why",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_routes_to_image_remediation_not_compression",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_without_images_fails_once_with_actionable_telemetry",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/turn_api_request.py::build_api_request",
+    "red": true,
+    "saw": "AssertionError: user status reads 'Execution middleware exceeded the provider byte cap', not 'Request body exceeded provider byte cap'"
+   },
+   {
+    "consumer": "agent/turn_api_error.py::handle_api_error",
+    "red": true,
+    "saw": "test_provider_body_413_* fail in the existing file",
+    "by": "existing"
+   }
+  ],
+  "not_covered": [],
+  "notes": "The audit's silent result for handle_api_error does not reproduce: tests/agent/test_413_compression.py goes red."
+ },
+ {
+  "id": "A26",
+  "feature": "Split UTF-16 surrogates in tool-input deltas repaired before the SDK accumulator",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_tool_json_surrogates.py::test_split_emoji_in_tool_arguments_arrives_whole",
+    "existing": false
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/chat_completion_helpers.py::_StreamingCall._call_anthropic._open_anthropic_stream",
+    "red": true,
+    "saw": "UnicodeEncodeError: 'utf-8' codec can't encode character '\\ud83d': surrogates not allowed"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "A29",
+  "feature": "Relay lane identity and per-model relay capacity evidence",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_relay_door_lane_identity.py::test_a_credit_lane_door_failure_leaves_the_pooled_lanes_usable",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/run_agent/test_relay_door_503.py::test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/run_agent/test_same_pool_fallback.py::test_a_drain_past_the_wait_skips_every_same_pool_lane",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/run_agent/test_same_pool_fallback.py::test_c_pool_exhaustion_skips_same_pool_lanes_for_that_model",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_pinned_face_quota_429.py::test_a_pinned_quota_model_does_not_skip_the_pool",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/chat_completion_helpers.py::_behind_down_door",
+    "red": true,
+    "saw": "return False, or drop is_relay_pooled: test_door_503_past_the_budget_* fails",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::_mark_door_down",
+    "red": true,
+    "saw": "no-op: test_door_503_past_the_budget_* fails",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::_mark_door_down (is_relay_pooled check only)",
+    "red": true,
+    "saw": "AssertionError: ['claude-elr'] == ['claude-elr', 'claude-alr']"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::_note_pool_exhausted_model",
+    "red": true,
+    "saw": "no-op: test_c_pool_exhaustion_* fails; pinned check off: test_a_pinned_quota_model_* fails",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::try_activate_fallback",
+    "red": true,
+    "saw": "drain check off: test_a_drain_past_the_wait_* fails; exhaustion check off: test_c_pool_exhaustion_* fails",
+    "by": "existing"
+   }
+  ],
+  "not_covered": [],
+  "notes": "The audit's silent results do not reproduce at call-site level. Only the lane-identity check inside _mark_door_down was silent; the new test covers it."
+ },
+ {
+  "id": "A33",
+  "feature": "Curator: fleet skill tiers, idle ladder, harness-manifest pins, oversized-skill split",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_curator_skill_split.py::test_curator_run_splits_the_oversized_skill_and_says_so",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_curator_skill_split.py::test_curator_dry_run_reports_the_split_and_writes_nothing",
+    "existing": false
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/curator.py::_split_agent_tree",
+    "red": true,
+    "saw": "AssertionError: SKILL.md is still 82489 bytes, over 60 * 1024"
+   },
+   {
+    "consumer": "agent/curator.py::run_curator_review (the _split_agent_tree call)",
+    "red": true,
+    "saw": "AssertionError: SKILL.md is still 82489 bytes, over 60 * 1024"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "A40",
+  "feature": "service_tier re-gated on every route change; ultrafast tier contracts",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_tui_reads_back_the_word_for_the_live_tier",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_reaches_the_wire",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_is_dropped_on_a_route_that_does_not_sell_it",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/tui_gateway/test_fast_session_scope.py::TestConfigGetFastSessionScope::test_reads_prebuild_pin",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "tui_gateway/methods_config.py::_cfg_get_fast",
+    "red": true,
+    "saw": "two-way fast/normal readback: AssertionError: 'fast' == 'ultrafast'; raw tier: 'priority' == 'fast'"
+   },
+   {
+    "consumer": "gateway/platforms/api_server.py::APIServerAdapter._create_agent",
+    "red": true,
+    "saw": "overrides dropped: None == 'priority'; parse_service_tier dropped: None == 'priority' ('on' row); route gate dropped: 'service_tier' sent to openrouter"
+   }
+  ],
+  "not_covered": [],
+  "notes": "The existing TUI test catches the raw-tier form only; the two-way form that loses ultrafast was silent."
+ },
+ {
+  "id": "A41",
+  "feature": "Per-stage timing logs for agent build and the post-loop turn tail",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_agent_build_line_names_each_stage_and_the_tool_sub_stages",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_turn_tail_line_includes_the_final_reply_flush",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_gateway_post_run_line_names_both_steps",
+    "existing": false
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/agent_init.py::init_agent",
+    "red": true,
+    "saw": "AssertionError: slow agent build logged 0 stage lines"
+   },
+   {
+    "consumer": "model_tools.py::_compute_tool_definitions",
+    "red": true,
+    "saw": "AssertionError: 'tools.checks' (and, separately, 'tools.tool_search') missing from the stages field"
+   },
+   {
+    "consumer": "agent/turn_final_response.py::finish_text_response",
+    "red": true,
+    "saw": "AssertionError: no final_text_flush= in the 'turn tail timing' line"
+   },
+   {
+    "consumer": "gateway/run_turn_runner.py::TurnRunner.run_sync",
+    "red": true,
+    "saw": "AssertionError: slow post-run tail logged 0 lines; each step removed alone: its name is missing"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "A43",
+  "feature": "Shared inactivity watchdog for cron and gateway agent runs",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_cron_inactivity_watchdog.py::test_silent_run_is_cut_while_the_scheduler_thread_is_blocked",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/cron/test_scheduler.py::TestRunJobSessionPersistence::test_run_job_timeout_finalizes_original_session",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "cron/scheduler.py::_run_agent_with_watchdog (_watch_thread.start)",
+    "red": true,
+    "saw": "AssertionError: a run that was silent past the limit was reported as a success"
+   },
+   {
+    "consumer": "cron/scheduler.py::_run_agent_with_watchdog (inline idle check)",
+    "red": true,
+    "saw": "test_run_job_timeout_finalizes_original_session fails",
+    "by": "existing"
+   }
+  ],
+  "not_covered": [
+   "agent/inactivity_watch.py::wait_for_future_or_inactivity / wait_for_task_or_inactivity: imported by cron/scheduler.py and gateway/run.py but called by neither, so there is no consumer to test",
+   "gateway/run_turn.py (the _watch_gateway_turn_inactivity thread start): not named by the audit, so no canary in this lane. Turning it off left 19 related test files green (679 passed): it needs a card"
+  ]
+ },
+ {
+  "id": "A46",
+  "feature": "/context, /usage and /compress show the measured per-request composition",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_request_composition.py::test_turn_row_records_what_the_last_request_contained",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_request_composition.py::test_compress_reply_counts_the_live_system_prompt_and_tools",
+    "existing": false
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/turn_request_assembly.py::assemble_api_request",
+    "red": true,
+    "saw": "AssertionError: turns row comp_* columns are (None, None, None)"
+   },
+   {
+    "consumer": "gateway/slash_commands.py::GatewaySlashCommandsMixin._handle_compress_command_inner",
+    "red": true,
+    "saw": "AssertionError: the /compress reply's full request size omits the system prompt and tool schemas"
+   }
+  ],
+  "not_covered": [
+   "/context and /usage rendering of the composition: neither reads last_composition at this commit (they use agent/context_breakdown.py), so the recorded turn row is the result asserted"
+  ]
+ },
+ {
+  "id": "A49",
+  "feature": "Relay-stated error classes outrank status text; a pool read stall fails over on the first hit",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_relay_error_contract.py::test_a_registered_lane_asks_the_relay_for_stated_error_classes",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_relay_error_contract.py::test_a_seat_quota_on_the_relay_does_not_bench_the_lane",
+    "existing": false
+   },
+   {
+    "nodeid": "tests/agent/test_relay_error_class.py::test_build_api_kwargs_anthropic_messages_apr_carries_accepts_and_session",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_relay_error_class.py::test_build_api_kwargs_chat_completions_bpr_carries_accepts",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_relay_error_class.py::test_conn_class_wins_over_a_lying_429_status",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_relay_stall_capacity_fallback.py::test_read_phase_stall_classifies_pool_stalled",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/agent/test_cpa_auth_unavailable.py::test_error_classifier_does_not_call_it_overloaded",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/chat_completion_helpers.py::build_api_kwargs (provider-profile branch)",
+    "red": true,
+    "saw": "AssertionError: x-hermes-accepts is None, expected 'error-class-v2'"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::build_api_kwargs (Anthropic and no-profile branches)",
+    "red": true,
+    "saw": "test_build_api_kwargs_*_carries_accepts* fail",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/chat_completion_helpers.py::try_activate_fallback (quota_seat_on_relay)",
+    "red": true,
+    "saw": "AssertionError: the relay lane was benched for one seat's quota"
+   },
+   {
+    "consumer": "agent/error_classifier.py (f0c7f4384, stated class verdict)",
+    "red": true,
+    "saw": "test_conn_class_wins_over_a_lying_429_status and 13 more fail",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/error_classifier.py (read-phase stall)",
+    "red": true,
+    "saw": "test_read_phase_stall_classifies_pool_stalled fails",
+    "by": "existing"
+   },
+   {
+    "consumer": "agent/error_classifier.py (42d6f5685, auth_unavailable rule)",
+    "red": true,
+    "saw": "test_error_classifier_does_not_call_it_overloaded fails",
+    "by": "existing"
+   }
+  ],
+  "not_covered": [],
+  "notes": "The audit's silent result for error_classifier.py does not reproduce for any of the three verdicts."
+ },
+ {
+  "id": "GATE",
+  "feature": "Tool-search scope gate in the tool executor (registry row 14)",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_tool_scope_gate.py::test_out_of_scope_call_is_blocked_before_plugins_and_never_runs",
+    "existing": false
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "agent/tool_executor.py::_dispatch_authorized_once",
+    "red": true,
+    "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call'] == []"
+   },
+   {
+    "consumer": "agent/tool_executor.py::_ConcurrentBatch.run_worker (scope_block handed to _dispatch_worker; [concurrent] row only)",
+    "red": true,
+    "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call', 'tool_call'] == []"
+   },
+   {
+    "consumer": "agent/tool_executor.py sequential loop (scope_block handed to _run_sequential_call; [sequential] row only)",
+    "red": true,
+    "saw": "AssertionError: plugins were asked to approve a call the session may not make: ['tool_call'] == []"
+   }
+  ],
+  "not_covered": [],
+  "notes": "model_tools._dispatch_bridge_tool repeats the refusal, so the error text and 'the tool did not run' stay true without the executor gate. The red comes from the plugin-visible outcome."
+ }
+]

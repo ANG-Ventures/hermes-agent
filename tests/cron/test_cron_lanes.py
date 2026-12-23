@@ -324,6 +324,57 @@ def test_ac2_default_tick_equals_main_golden(home, vclock):
 
 # --- S1 (d) -------------------------------------------------------------------------------------
 
+def test_studio_agent_pause_leaves_recurring_agent_jobs_due(home, vclock):
+    """t_e48a3549: scripts and one-shots run, a recurring agent job's record is untouched and it fires on resume."""
+    from cron.jobs import create_job
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+
+    clock, control = vclock
+    _script_job("s")
+    _agent_job("a")
+    create_job(prompt="once", schedule="2026-03-01T00:05:00+00:00", name="a-once", deliver="local")
+    clock.advance(301)
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+    before = json.dumps(_by_name(_store(home))["a"], sort_keys=True)
+
+    def started():
+        return sorted(r["name"] for r in map(json.loads, control.runs.read_text().splitlines()) if r["event"] == "start")
+
+    tick(verbose=False, sync=True)
+    assert started() == ["a-once", "s"]
+    assert json.dumps(_by_name(_store(home))["a"], sort_keys=True) == before
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    assert started() == ["a", "a-once", "s"]
+
+
+def test_studio_agent_pause_exempt_cron_jobs_run(home, vclock):
+    """t_85bc3b5c: jobs listed by id or by name run while paused, another is held; unpaused, it runs too."""
+    from cron.scheduler import tick
+    from hermes_cli import studio_agent_pause as sap
+
+    clock, control = vclock
+    by_id = _agent_job("brief")["id"]
+    _agent_job("mail triage")
+    _agent_job("other")
+    with (home / "config.yaml").open("a", encoding="utf-8") as fh:
+        fh.write(f'studio_agent_pause:\n  exempt_cron_jobs: ["{by_id}", "mail triage"]\n')
+    clock.advance(301)
+    sap.marker_path().parent.mkdir(parents=True, exist_ok=True)
+    sap.marker_path().write_text(json.dumps({"reason": "hot", "by": "ace", "until": None}), encoding="utf-8")
+
+    def started():
+        return sorted(r["name"] for r in map(json.loads, control.runs.read_text().splitlines()) if r["event"] == "start")
+
+    tick(verbose=False, sync=True)
+    assert started() == ["brief", "mail triage"]
+    sap.marker_path().unlink()
+    tick(verbose=False, sync=True)
+    assert started() == ["brief", "mail triage", "other"]
+
+
 def test_lane_locks_are_independent(home, vclock):
     from cron.lanes import TickOutcome
     from cron.scheduler import _get_lock_paths, tick

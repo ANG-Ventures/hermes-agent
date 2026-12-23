@@ -273,7 +273,7 @@ def _persisted_content_projection(msg: dict[str, Any], content: Any) -> Any:
     from agent.tool_dispatch_helpers import _multimodal_message_text_projection
 
     _multimodal_projection = _multimodal_message_text_projection(
-        {**msg, "content": content}
+        {**msg, "content": content}  # sidecar-exempt: input of a text projection, never sent
     )
     if _multimodal_projection is not None:
         return _multimodal_projection
@@ -550,7 +550,7 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
     if not changed:
         return 0
     rows = [(_db_flush_row(agent, {**msg, "content": before}, False), _db_flush_row(agent, msg, False))
-            for msg, before in changed]
+            for msg, before in changed]  # sidecar-exempt: rows the store compares; its rewrite clears the stored sidecar
     from persistence.core.errors import PruneRowUnresolved, TurnLeaseLost
     lease = dict(turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
                  turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0)
@@ -692,7 +692,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
         if rewrite_append is not None:
             # The deferred rewrite's row is gone: store exactly the content it would have written. Never
             # marked RESTORED_FROM_STORE: the older row may still be active, and this append must land.
-            row["content"] = rewrite_append
+            row["content"] = rewrite_append  # sidecar-exempt: deferred rewrite of a user row
         elif uid is not None and uid in store_uids:
             row[RESTORED_FROM_STORE] = True
             if uid in pending:
@@ -962,7 +962,7 @@ class SessionPersistenceMixin:
             return
         if _override_replaces_content(msg, msg.get("content"), override):
             msg["content"], spans = _turn_override(
-                msg, msg.get("content"), override, getattr(self, "_current_turn_message_uid", None))
+                msg, msg.get("content"), override, getattr(self, "_current_turn_message_uid", None))  # sidecar-exempt: user row (checked above)
             if spans:
                 msg[MERGED_TURN_SPANS] = spans
             else:

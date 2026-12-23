@@ -87,6 +87,8 @@ def test_partly_removed_orphan_keeps_its_record_until_retried(tmp_path):
 
 
 def test_unprovable_missing_checkout_is_reclaimed_once_unused_past_retention(tmp_path):
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home" / "config.yaml").write_text("worktrees:\n  install_state_retention_days: 14\n", encoding="utf-8")
     installs = tmp_path / "home" / "installs"
     present_root = tmp_path / "review" / "present"
     present_root.mkdir(parents=True)
@@ -132,7 +134,7 @@ def _age(state, days):
         os.utime(path, (then, then), follow_symlinks=False)
 
 
-@pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, None, False), (None, 0, True)])
+@pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, 14, False), (14, 0, True)])
 def test_retention_comes_from_the_store_owner_not_the_active_profile(tmp_path, root_days, profile_days, reclaimed):
     """Every profile of a root shares ``<root>/installs``: the root's setting decides for all of
     them, whichever profile runs the collection."""

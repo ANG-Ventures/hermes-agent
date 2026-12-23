@@ -15,7 +15,9 @@ import time
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -1180,6 +1182,38 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: dict[
         _retire_live_run(self, run_id)
 
 
+async def _build_run_agent(self, run: _RunLaunch, loop, **callbacks: Any) -> Any:
+    """``_create_agent`` for one run, OFF the event loop: ``AIAgent.__init__`` waits on the process-global
+    context-engine load lock (20-60 s measured), which froze every chat and API client on the gateway.
+
+    A task cancelled mid-build still gets a finished agent later; nobody runs it, so its checked-out
+    memory manager goes back to the registry the way a finished turn returns it."""
+    def _build():
+        with self._profile_scope(run.request_profile):
+            return self._create_agent(**callbacks, **run.agent_kwargs)
+
+    future = _submit_api_worker(loop, partial(copy_context().run, _build))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        def _release(done) -> None:
+            if not done.cancelled() and done.exception() is None:
+                _release_unused_run_agent(self, run, loop, done.result())
+
+        future.add_done_callback(_release)
+        raise
+
+
+def _release_unused_run_agent(self, run: _RunLaunch, loop, agent) -> None:
+    """Check in the memory manager of a built agent whose turn never starts (off-loop, best effort)."""
+    def _checkin() -> None:
+        with suppress(Exception), self._profile_scope(run.request_profile):
+            self._memory_sessions.checkin(agent)
+
+    with suppress(RuntimeError):  # default executor already shut down
+        _submit_api_worker(loop, _checkin)
+
+
 async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
     """Drive one admitted run, publish its terminal event/status, release live state."""
     _redact_api_error_text = _api_server._redact_api_error_text
@@ -1253,10 +1287,15 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
             served_runtime = ((usage or {}).get("runtime") if isinstance(usage, dict) else None) or (
                 result.get("runtime") if isinstance(result, dict) else None) or {}
         else:
-            with self._profile_scope(run.request_profile):
-                agent = self._create_agent(
-                    stream_delta_callback=_text_cb, tool_progress_callback=self._make_run_event_callback(run_id, loop),
-                    interim_assistant_callback=_interim_cb, **run.agent_kwargs)
+            agent = await _build_run_agent(
+                self, run, loop, stream_delta_callback=_text_cb,
+                tool_progress_callback=self._make_run_event_callback(run_id, loop),
+                interim_assistant_callback=_interim_cb)
+            # /stop or shutdown during the build found no agent to interrupt: honour it before the turn starts.
+            if run_id in self._stopping_run_ids or run_id in self._shutdown_interrupted_run_ids:
+                _release_unused_run_agent(self, run, loop, agent)
+                _finish("cancelled")
+                return
             self._active_run_agents[run_id] = agent
             approval_notify = _make_approval_notify(self, run, _api_server=_api_server)
             result, usage, served_runtime = await _submit_api_worker(

@@ -113,7 +113,7 @@ from hermes_cli import free_tier_bootstrap, model_switch, profiles
 calls = {
     "skills": skill_utils.get_external_skills_dirs,
     "named_custom": lambda: providers._has_named_custom_provider("foo", home, "k"),
-    "alias_source": model_switch._direct_alias_source_identity,
+    "alias_source": model_switch._ensure_direct_aliases,  # fork: aliases hot-reload on every call (#386)
     "free_tier": free_tier_bootstrap._config_stamp,
     "standalone": lambda: profiles.profile_is_standalone(home),
 }

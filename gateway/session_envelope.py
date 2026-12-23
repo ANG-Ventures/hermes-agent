@@ -13,6 +13,7 @@ import json
 import logging
 import os
 
+from gateway import inbound_record
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
@@ -46,6 +47,10 @@ def _native_metadata(event):
     """JSON projection of the adapter metadata a native replay keeps; ``None`` refuses the event.
     An oversized ``whatsapp_native`` (vCards with photos) is dropped, never refused."""
     metadata = event.metadata
+    if isinstance(metadata, dict):
+        # Fork: the adapter's account of the sender (gateway/inbound_record.py) is on every Telegram message.
+        # It does not cross the queue; a reader takes a row without one as no proof of who sent it.
+        metadata = {key: value for key, value in metadata.items() if key != inbound_record.KEY}
     if not metadata:
         return {}
     if (not isinstance(metadata, dict) or event.source.platform.value != 'whatsapp'

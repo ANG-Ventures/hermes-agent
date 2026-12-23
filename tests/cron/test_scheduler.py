@@ -2335,6 +2335,14 @@ class TestRunJobSessionPersistence:
         assert "HERMES_CRON_AUTO_DELIVER_CHAT_ID" in seen["prompt"]
         assert "HERMES_CRON_AUTO_DELIVER_THREAD_ID" in seen["prompt"]
         assert "Never infer or hardcode a delivery target from task content" in seen["prompt"]
+        # t_cbe580ed: a channel the job's own instructions send to is allowed on top of the
+        # row's target, in both runner texts (they are rendered into the same prompt).
+        hint, _, _task = seen["prompt"].partition("Check work referenced in")
+        routing, _, cron_hint = hint.partition("You are running as a scheduled cron job.")
+        for text in (routing, cron_hint):
+            assert "own instructions" in text
+            assert "named channel or recipient" in text
+            assert "in addition to" in text
 
     def test_run_job_timeout_finalizes_original_session(self, tmp_path, monkeypatch):
         job = {

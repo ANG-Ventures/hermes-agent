@@ -185,3 +185,16 @@ def test_disabled_server_in_config_never_spawns(hermes_home, tmp_path: Path) -> 
     assert not boot_marker.exists()
     assert "off" not in mcp_servers_ready()
     assert not register_mcp_servers({"off": stdio_server_config(extra={"enabled": False})})
+
+
+def test_approval_card_keeps_the_fields_after_a_masked_assignment() -> None:
+    """Redaction runs per argument: masking ``KEY=value`` cannot swallow the closing quote and the
+    next line of the card."""
+    import json
+
+    from tools.mcp import policy
+
+    card = policy._format_trust_gate_arguments(
+        {"command": "DB_PASSWORD=hunter2-correct-horse", "target": "prod"})
+    assert "hunter2" not in card
+    assert json.loads(card)["target"] == "prod"

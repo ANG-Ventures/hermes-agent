@@ -10,6 +10,11 @@ import pytest
 from tests.fixtures.child_env import hermes_child_env
 
 
+# The fork's dispatcher launches the worker process itself (operator ruling, parity slice 2, lane 19): it never
+# spawns upstream's ``hermes_cli.kanban_worker_client``, so no owner admission exists to recover.
+pytestmark = pytest.mark.skip(reason='the fork dispatcher does not use the gateway-owned kanban worker')
+
+
 # The probe traces the transport client's opens with strace (Linux-only tool, Linux openat
 # flags); without it the probe cannot prove the client never opens state.db writable.
 @pytest.mark.platforms('linux')

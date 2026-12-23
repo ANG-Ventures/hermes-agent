@@ -258,6 +258,17 @@ class Rewind(_Command):
 
 
 @dataclass(frozen=True, slots=True)
+class UndoHalfTurns(_Command):
+    """``rewind`` with ``{half_turns: N}`` (fork ``/undo N`` from a client without the stored rows): the owner picks the cut (``hermes_undo.plan_undo``). The receipt adds ``prefill_text`` and the half-turns really undone."""
+
+    half_turns: int
+    operation: ClassVar[str] = "rewind"
+
+    def payload(self) -> dict[str, Any]:
+        return {"half_turns": self.half_turns}
+
+
+@dataclass(frozen=True, slots=True)
 class Restore(_Command):
     """``restore`` (fork ``/redo``): reactivate the rows one ``rewind`` took back, all or none: ``message_ids`` is that receipt's ``rewound_ids``. The receipt's ``restored_count`` is 0 when the transcript moved on since."""
 
@@ -421,6 +432,9 @@ def _parse_transcript(operation: str, payload: dict[str, Any]) -> MutationComman
     target = payload.get("target_message_id")
     if operation == "rewind" and "target_message_id" in payload and not set(payload) - {"target_message_id", "preserve_compaction_handoff", "half_turn"} and type(target) is int and target > 0 and type(payload.get("preserve_compaction_handoff", False)) is bool and type(payload.get("half_turn", False)) is bool:
         return Rewind(target, payload.get("preserve_compaction_handoff"), payload.get("half_turn"))
+    count = payload.get("half_turns")
+    if operation == "rewind" and set(payload) == {"half_turns"} and type(count) is int and count > 0:
+        return UndoHalfTurns(count)
     ids = payload.get("message_ids")
     if operation == "restore" and set(payload) == {"message_ids"} and isinstance(ids, list) and ids and all(type(i) is int and i > 0 for i in ids):
         return Restore(tuple(ids))

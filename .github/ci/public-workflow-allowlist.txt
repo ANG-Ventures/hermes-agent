@@ -13,3 +13,5 @@
 .github/workflows/fleet-secret-scan.yml
 .github/workflows/fleet-sast.yml
 .github/workflows/cancel-superseded-pr-ci.yml
+# t_786d87c4: a fork canary that never runs guards nothing; every pull request and sync/parity push runs the lane.
+.github/workflows/fork-canary-lane.yml

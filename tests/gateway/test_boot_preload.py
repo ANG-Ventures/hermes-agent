@@ -134,20 +134,13 @@ def test_every_function_scoped_first_party_import_is_preloaded(lazy_targets):
     uncovered = {
         target: sorted(sites)[:3]
         for target, sites in lazy_targets.items()
-        if target not in covered and target not in KNOWN_UNCOVERED_LAZY
+        if target not in covered
     }
     assert not uncovered, (
         "function-scoped first-party imports not covered by gateway.boot_preload "
-        "(add the package root to PRELOAD_PACKAGES, drop the exclusion, or justify it in "
-        f"KNOWN_UNCOVERED_LAZY): {json.dumps(uncovered, indent=1, sort_keys=True)}"
+        "(add the package root to PRELOAD_PACKAGES or drop the exclusion): "
+        f"{json.dumps(uncovered, indent=1, sort_keys=True)}"
     )
-
-
-def test_known_uncovered_allowlist_does_not_rot(lazy_targets):
-    covered = set(boot_preload.iter_preload_names(REPO_ROOT))
-    for target in KNOWN_UNCOVERED_LAZY:
-        assert target in lazy_targets, f"{target} is no longer imported lazily; drop it"
-        assert target not in covered, f"{target} is preloaded now; drop it"
 
 
 def test_preload_roots_match_the_installed_package_set():
@@ -276,6 +269,7 @@ _SIDE_EFFECT_PROBE = r"""
 import json, os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
 import hermes_cli.main, hermes_cli.gateway, gateway.run, run_agent  # the gateway's own boot imports
+import tui_gateway.server  # and this one: every gateway starts the Group Chat worker (it rebinds sys.stdout)
 def snap():
     sigs = {}
     for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGUSR1", "SIGPIPE"):
@@ -284,13 +278,15 @@ def snap():
     return {"signals": sigs, "path": list(sys.path), "env": dict(os.environ),
             "threads": threading.active_count(), "cwd": os.getcwd()}
 before = snap()
+from concurrent.futures import ThreadPoolExecutor
 from gateway.boot_preload import preload_first_party_modules
-result = preload_first_party_modules()
+with ThreadPoolExecutor(1) as pool:  # off the main thread, as start_gateway runs it
+    result = pool.submit(preload_first_party_modules).result()
 after = snap()
 print(json.dumps({"result": result,
                   "diff": {k: [before[k], after[k]] for k in before if before[k] != after[k] and k != "env"},
                   "env_changed": sorted(k for k in before["env"]
-                                        if before["env"][k] != after["env"].get(k))}))
+                                        if before["env"][k] != after["env"].get(k))}), file=sys.__stdout__)
 """
 
 

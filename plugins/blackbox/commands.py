@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Optional, Tuple
 
+from agent.duet_receipt import has_derived
+
 try:
     from plugins.blackbox import card, store
 except Exception:  # pragma: no cover - other blackbox modules may load later.
@@ -43,6 +45,12 @@ def _fmt_usd(value: Any) -> str:
     except (TypeError, ValueError):
         amount = 0.0
     return f"${amount:.4f}".rstrip("0").rstrip(".")
+
+
+def _turn_usd(turn: dict) -> str:
+    """A turn's cost, marked when it holds a derived Duet amount (t_14b3878d)."""
+    cost = turn.get("cost_usd")
+    return _fmt_usd(cost) + (" (estimated)" if cost is not None and has_derived(turn.get("cost_receipts_json")) else "")
 
 
 def _field(record: dict, *names: str, default: Any = "") -> Any:
@@ -110,7 +118,7 @@ def _handle_turn(turn_id: str) -> str:
             for child in children:
                 child_id = child.get("turn_id") or "(unknown)"
                 model = child.get("model") or ""
-                cost = _fmt_usd(child.get("cost_usd"))
+                cost = _turn_usd(child)
                 suffix = f" — {model}" if model else ""
                 lines.append(f"- {child_id} — {cost}{suffix}")
 
@@ -129,11 +137,14 @@ def _handle_session() -> str:
     max_turn = rollup.get("max_turn") or {}
     if max_turn:
         turn_id = max_turn.get("turn_id") or "(unknown)"
-        max_cost = _fmt_usd(max_turn.get("cost_usd"))
+        max_cost = _turn_usd(max_turn)
     else:
         turn_id = "none"
         max_cost = "$0"
     line = f"Session spend: {total} over {count} turns (avg {avg}). Priciest: {turn_id} {max_cost}"
+    derived = int(rollup.get("derived_count") or 0)
+    if derived:
+        line += f"\n↳ includes {derived} Duet turn(s) whose amount is an estimate"
 
     # Subagent breakdown — the session total already INCLUDES subagent spend;
     # surface how much of it came from delegated subagents (with an honest
@@ -167,7 +178,7 @@ def _handle_top(parts: list[str]) -> str:
     lines = []
     for idx, record in enumerate(turns, 1):
         turn_id = record.get("turn_id") or "(unknown)"
-        cost = _fmt_usd(record.get("cost_usd"))
+        cost = _turn_usd(record)
         model = record.get("model") or "(unknown model)"
         when = _field(record, "datetime", "ts", "ts_start", "created_at", default="")
         lines.append(f"{idx}. {turn_id} — {cost} — {model} — {when}")

@@ -1,0 +1,397 @@
+[
+ {
+  "id": "NOTE",
+  "feature": "History only: docs/sync/fork-features.json is authoritative",
+  "nodeids": [],
+  "consumers": [],
+  "not_covered": [
+   "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+  ]
+ },
+ {
+  "id": "K09",
+  "feature": "Kanban worker identity, exit receipts, route visibility, provider-health probes, failure ownership",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed",
+   "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove",
+   {
+    "id": "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
+    "existing": true
+   },
+   {
+    "id": "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/cli_single_query.py::_run_quiet_single_query",
+    "removed": "the apply_pin_refusal_to_result call",
+    "red": true,
+    "failure": "assert 1 == 75",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed[-Q]"
+   },
+   {
+    "consumer": "hermes_cli/cli_single_query.py::_run_single_query_mode",
+    "removed": "the apply_pin_refusal_to_result call",
+    "red": true,
+    "failure": "assert 1 == 75",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed[-q]"
+   },
+   {
+    "consumer": "hermes_cli/kanban_specify.py::_profile_author",
+    "removed": "verified_profile_author (the raw profile name is returned)",
+    "red": true,
+    "failure": "AssertionError: assert ['apollo'] == ['unverified:apollo']",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove[apollo-unverified:apollo]"
+   },
+   {
+    "consumer": "hermes_cli/oneshot.py::_run_agent",
+    "removed": "resolve_kanban_worker_chat_identity (None, None)",
+    "red": true,
+    "failure": "AssertionError: assert None == 't_3e694374'",
+    "by": "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
+    "existing": true
+   },
+   {
+    "consumer": "plugins/kanban/dashboard/plugin_api.py::add_comment",
+    "removed": "safe_comment_provenance (None, None)",
+    "red": true,
+    "failure": "AssertionError: assert None == '05a5ef5ea788'",
+    "by": "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session",
+    "existing": true
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K10",
+  "feature": "Kanban board durability: mutation journal and replay, IOERR diagnostic, idle anchor, archive read, storage backend setting",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_first_disk_io_error_on_a_board_is_diagnosed",
+   "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_dispatcher_leader_holds_every_board_open",
+   {
+    "id": "tests/hermes_cli/test_kanban_core_functionality.py::test_gateway_dispatcher_disables_corrupt_board_without_traceback",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "gateway/kanban_watchers_dispatcher.py::_KanbanDispatcher.tick_once_for_board",
+    "removed": "the note_board_ioerr call",
+    "red": true,
+    "failure": "AssertionError: ['kanban dispatcher: tick failed on board default']",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_first_disk_io_error_on_a_board_is_diagnosed[_extracted_class_tick]"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_once_for_board",
+    "removed": "both note_board_ioerr calls (not in the audit's list: the copy the gateway really runs)",
+    "red": true,
+    "failure": "AssertionError: no 'kanban board IOERR' row among the logged lines",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_first_disk_io_error_on_a_board_is_diagnosed[_live_gateway_tick]"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher",
+    "removed": "the kanban_board_anchor.start_if_enabled call",
+    "red": true,
+    "failure": "AssertionError: the dispatcher leader left a live board unanchored",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_dispatcher_leader_holds_every_board_open"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._kba_sidecar_identity",
+    "removed": "sidecar_identity (an empty string is returned)",
+    "red": true,
+    "failure": "assert 0 == 1 (no corrupt-board line carries the sidecar identities)",
+    "by": "tests/hermes_cli/test_kanban_core_functionality.py::test_gateway_dispatcher_disables_corrupt_board_without_traceback",
+    "existing": true
+   }
+  ],
+  "not_covered": [
+   {
+    "what": "gateway/kanban_watchers.py _tick_once_for_board, the note_board_ioerr call in its second handler (except Exception)",
+    "reason": "every SQLite I/O error is a sqlite3.DatabaseError and is caught by the first handler, so no input was found that makes the second call log a row; removing only that call stays green"
+   }
+  ]
+ },
+ {
+  "id": "K11",
+  "feature": "Kanban Linear backend and one-way mirror (shipped off)",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_linear_credentials.py::test_missing_credentials_are_named_and_nothing_changes"
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_linear_bound",
+    "removed": "the kanban_mirror_sender import",
+    "red": true,
+    "failure": "TransportRefused: credentials_missing, then NameError: kms (no refusal is printed)",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_linear_credentials.py::test_missing_credentials_are_named_and_nothing_changes[linear-release], [linear-unenrol]"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_linear_sync_run",
+    "removed": "the kanban_mirror_sender import",
+    "red": true,
+    "failure": "TransportRefused: credentials_missing, then NameError: kms (no refusal is printed)",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_linear_credentials.py::test_missing_credentials_are_named_and_nothing_changes[linear-sync]"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K12",
+  "feature": "Kanban card ownership: board selection, home index and moves, closeout, continuation, obligations, live comments",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_card_id_alone_reaches_the_board_that_holds_the_card",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_an_unknown_board_is_refused_and_not_created",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_tool_write_to_an_enrolled_but_unconfigured_board_reports_repair",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_show_lists_the_notifications_that_were_withheld",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_closed_card_shows_what_it_produced",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_completion_removes_the_workspace_on_the_pool_host",
+   "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_gc_removes_an_archived_card_s_workspace_on_the_pool_host",
+   {
+    "id": "tests/hermes_cli/test_kanban_linear_cli_recovery.py::test_config_only_rebuild_shows_confirmed_migrated_records",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "tools/kanban_tools.py::_board",
+    "removed": "resolve_slug (the current board is used)",
+    "red": true,
+    "failure": "AssertionError: {'error': 'task t_60c9c708 not found'}",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_card_id_alone_reaches_the_board_that_holds_the_card"
+   },
+   {
+    "consumer": "tools/kanban_tools.py::_recovered_show",
+    "removed": "the BoardNotFound branch and its resolve_selector call",
+    "red": true,
+    "failure": "assert {'error': ...} == {'schema': ...}",
+    "by": "tests/hermes_cli/test_kanban_linear_cli_recovery.py::test_config_only_rebuild_shows_confirmed_migrated_records",
+    "existing": true
+   },
+   {
+    "consumer": "tools/kanban_tools.py::_target_file",
+    "removed": "resolve_slug and bare_verb_policy (the default board is used)",
+    "red": true,
+    "failure": "AssertionError: assert None == {'status': 'pending', 'reason': 'linear_needs_repair'}",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_tool_write_to_an_enrolled_but_unconfigured_board_reports_repair"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_show (--json)",
+    "removed": "the withheld_notifications field",
+    "red": true,
+    "failure": "KeyError: 'withheld_notifications'",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_show_lists_the_notifications_that_were_withheld"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_show (text)",
+    "removed": "the Withheld notifications section",
+    "red": true,
+    "failure": "assert 'Withheld notifications (1):' in \"Task ...\"",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_show_lists_the_notifications_that_were_withheld"
+   },
+   {
+    "consumer": "tools/kanban_tools.py::_handle_show",
+    "removed": "the artifact_pointer field",
+    "red": true,
+    "failure": "KeyError: 'artifact_pointer'",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_closed_card_shows_what_it_produced"
+   },
+   {
+    "consumer": "hermes_cli/kanban_ops.py::_gc_remove_workspaces",
+    "removed": "remote_cleanup_host (None)",
+    "red": true,
+    "failure": "AssertionError: gc left the archived card's directory on the pool host",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_gc_removes_an_archived_card_s_workspace_on_the_pool_host"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_workspace.py::_cleanup_workspace",
+    "removed": "remote_cleanup_host (None)",
+    "red": true,
+    "failure": "AssertionError: the finished card's directory was left on the pool host",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_completion_removes_the_workspace_on_the_pool_host"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K13",
+  "feature": "Kanban lifecycle lines: home route, digest, file sink, agent inbox, failure notices, orphan menu",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_session_routes.py::test_a_route_another_process_wrote_for_the_chat_is_not_overwritten"
+  ],
+  "consumers": [
+   {
+    "consumer": "gateway/session_persistence.py::SessionPersistenceMixin._save_sessions_json",
+    "removed": "the assert_unique_routing_entries call",
+    "red": true,
+    "failure": "Failed: DID NOT RAISE SessionKeyConflict",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_session_routes.py::test_a_route_another_process_wrote_for_the_chat_is_not_overwritten"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K14",
+  "feature": "Kanban boomerang wake: a background child handles mechanical wakes; stale, deferred and contended wakes",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_a_loaded_host_is_a_line_and_the_gate_reports_notify",
+   "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_an_idle_host_starts_the_turn_and_the_gate_reports_wake",
+   {
+    "id": "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_real_no_env_cli_create",
+    "existing": true
+   },
+   {
+    "id": "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_triage_decomposition_children_follow_root",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_create",
+    "removed": "wake_route (None)",
+    "red": true,
+    "failure": "AssertionError: assert None == {'level': 'boomerang wake', 'waker': 'discord:chat-home'}",
+    "by": "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_real_no_env_cli_create",
+    "existing": true
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_graph.py::decompose_triage_task",
+    "removed": "policy_default (False)",
+    "red": true,
+    "failure": "AssertionError: assert (0, 'default') == (1, 'default')",
+    "by": "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_triage_decomposition_children_follow_root",
+    "existing": true
+   },
+   {
+    "consumer": "gateway/kanban_watchers_common.py::_wake_downgrade_reason",
+    "removed": "the gate_from_config import",
+    "red": true,
+    "failure": "AssertionError: ['... blocked: need a decision ...'] carries no '(notify: host load 71)'",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_a_loaded_host_is_a_line_and_the_gate_reports_notify"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_notify_status",
+    "removed": "the read_state call",
+    "red": true,
+    "failure": "AssertionError: wake gate: no state at <home>/wake_gate.json",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_a_loaded_host_is_a_line_and_the_gate_reports_notify"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K15",
+  "feature": "Kanban dispatcher tick contract: gate series, per-step wall attribution",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases",
+   "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_live_root_walk_runs_once_per_tick"
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban_db.py::kanban_home",
+    "removed": "tick_memo (the walk is called directly)",
+    "red": true,
+    "failure": "AssertionError: 71 live-root walks for 71 kanban_home() calls in one tick",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_live_root_walk_runs_once_per_tick"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_body",
+    "removed": "the gate_build step",
+    "red": true,
+    "failure": "AssertionError: _tick_body does not time the gate build",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_once",
+    "removed": "the scope",
+    "red": true,
+    "failure": "AssertionError: _tick_body does not time the gate build: {'unattributed': 2101.559}",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_once_for_board",
+    "removed": "the board_open add",
+    "red": true,
+    "failure": "AssertionError: _tick_once_for_board does not time the board open",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::dispatch_once",
+    "removed": "the fold of its steps into the open tick scope (not in the audit's list)",
+    "red": true,
+    "failure": "AssertionError: dispatch_once phases {pr_gate_prefetch, tick_hook, reap, reclaim_promote} did not reach the gateway line",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::dispatch_once",
+    "removed": "the add of its lock-window phases (not in the audit's list)",
+    "red": true,
+    "failure": "AssertionError: dispatch_once phases {reap, reclaim_promote} did not reach the gateway line",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K16",
+  "feature": "Browser identity leases and rail preflight for kanban workers; capability-gap events",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser",
+   "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix",
+   {
+    "id": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "tools/browser_tool_cdp.py::_placed_loopback",
+    "removed": "placed_loopback (False)",
+    "red": true,
+    "failure": "AssertionError: assert 'ws://127.0.0...s-own-browser' == 'http://127.0.0.1:40753'",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser"
+   },
+   {
+    "consumer": "tools/browser_cdp_tool.py::browser_cdp",
+    "removed": "the browser_rail_error block",
+    "red": true,
+    "failure": "AssertionError: CDP endpoint is not a WebSocket URL: 'http://127.0.0.1:53249' ...",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_browser_join_lease",
+    "removed": "lease_env (an empty env is passed)",
+    "red": true,
+    "failure": "AssertionError: assert {} == {'BROWSER_LEA... '1792050000'}",
+    "by": "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only",
+    "existing": true
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K17",
+  "feature": "Kanban clones and worktrees: mirror-backed clone, scratch policy, stub repair, copy-on-write cache",
+  "nodeids": [
+   "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim"
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked (ready lane)",
+    "removed": "the post-resolve validate_mount / validate_target / validate_persisted block",
+    "red": true,
+    "failure": "AssertionError: a worker was started on an unmounted volume",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim[ready]"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked (review lane)",
+    "removed": "the same block on the review lane",
+    "red": true,
+    "failure": "AssertionError: a worker was started on an unmounted volume",
+    "by": "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim[review]"
+   }
+  ],
+  "not_covered": []
+ }
+]

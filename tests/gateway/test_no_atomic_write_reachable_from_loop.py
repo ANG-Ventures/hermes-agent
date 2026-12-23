@@ -127,16 +127,29 @@ REACHABLE_BASELINE = frozenset({
     "gateway/platforms/api_server_room_grants.py _handle_room_member_grant_revoke -> os.fsync",
     "gateway/platforms/api_server_room_grants.py _handle_room_member_invitation -> os.fsync",
     "gateway/run.py _restore_resume_pending_sessions_at_startup -> os.fsync",
-    "gateway/run.py _start_gateway_replace_existing_instance -> atomic_json_write",
-    "gateway/run.py start_gateway -> os.fsync",
+    "gateway/run_bootstrap.py _start_gateway_replace_existing_instance -> atomic_json_write",
+    "gateway/run_bootstrap.py start_gateway -> os.fsync",
     "gateway/run_adapters.py _install_reconnected_adapter -> os.fsync",
-    "gateway/run_adapters.py _run_secondary_profile_reconnect -> os.fsync",
+    "gateway/run_adapters_recovery.py _run_secondary_profile_reconnect -> os.fsync",
     "gateway/run_adapters.py _start_secondary_profile_adapters -> atomic_json_write",
     "gateway/run_profile_reconcile.py _apply_profile_changes -> atomic_json_write",
     "gateway/run_profile_reconcile.py apply -> atomic_json_write",
     "gateway/run_shutdown.py _finalize_shutdown_agents -> atomic_json_write",
     "gateway/run_shutdown.py _stop_persist_exit_state -> atomic_json_write",
     "gateway/run_shutdown.py _stop_release_runtime_state -> atomic_json_write",
+    # Parity slice 2 (v0.23.0): three rows above follow their coroutine into its new file. The rest are
+    # upstream's new shapes, none a fork chain. Boot or profile-add only:
+    "gateway/control_socket.py _start_posix -> os.replace",
+    "gateway/run_api.py ensure -> atomic_write_text",
+    "gateway/run_profile_reconcile.py _multiplex_for_added_profile -> atomic_json_write",
+    "gateway/run_runtime.py start_gateway_runtime_api -> atomic_write_text",
+    # Not on the loop (the walker cannot see it): the admission is a generator that
+    # ``run_steps_off_loop`` drives, and ``prepare_native`` hands over media a thread captured.
+    "gateway/platforms/api_server_response_admissions.py _admit -> os.replace",
+    "gateway/session_api_turn.py admit_api_turn_async -> os.replace",
+    "gateway/session_envelope.py prepare_native -> os.replace",
+    # A local (Desktop / TUI) submit that carries attachments copies them on the loop.
+    "gateway/session_authority.py _submit -> os.replace",
 })
 
 

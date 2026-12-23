@@ -50,7 +50,7 @@ class GatewayJob:
         self._deadline = deadline
         self.pid: int | None = None
         self._status: int | None = None
-        self._checked = 0.0
+        self._checked = float("-inf")
 
     def extend_deadline(self, deadline: float) -> None:
         """The ensure moved its deadline (a progressing slow start): keep polling the job until then."""

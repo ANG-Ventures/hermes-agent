@@ -592,15 +592,15 @@ def effort_fields(config, tier, model, provider, base_url, api_mode=None):
     """Session-info ``reasoning_effort`` / ``_wire`` / ``service_tier`` / ``fast`` for one resolved route."""
     from agent.fast_mode import STATIC_TIERS
     from agent.reasoning_effort import session_effort_wire
-    from hermes_cli.models import resolve_fast_mode_overrides
+    from hermes_cli.models import fast_route_overrides
     tier = tier or ''
     effort = ''
     if isinstance(config, dict):
         effort = 'none' if config.get('enabled') is False else str(config.get('effort') or '')
     wire = session_effort_wire(effort, provider, model, api_mode, base_url)
     try:
-        fast = tier in STATIC_TIERS and resolve_fast_mode_overrides(
-            model, provider=provider or None, base_url=base_url or None, tier=tier) is not None
+        fast = tier in STATIC_TIERS and fast_route_overrides(
+            model, provider=provider or None, base_url=base_url or None, api_mode=api_mode, tier=tier) is not None
     except Exception:  # health: allow BLE001 -- main's _fast_tier_applies gate: unknown means not Fast
         fast = False
     return {'reasoning_effort': effort, 'reasoning_effort_wire': wire, 'service_tier': tier, 'fast': fast}

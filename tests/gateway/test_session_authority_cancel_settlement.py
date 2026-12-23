@@ -213,9 +213,11 @@ def _wire_turn_agent(authority, generation, agent):
     holder = SimpleNamespace(
         _ctx=ctx, _approval_owner=(authority, 's', generation),
         _runner=SimpleNamespace(_service_tier=None, _consume_pending_turn_sidecar_notes=lambda key: [],
-                                _reply_will_be_spoken=lambda source, message_type: False),
+                                _reply_will_be_spoken=lambda source, message_type: False,
+                                _announce_reinit_recovery=lambda **k: None, _bind_route_known=lambda *a: None),
         _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),
         _merge_turn_request_overrides=TurnRunner._merge_turn_request_overrides,
+        _flush_route_notice_outbox=lambda: 0,
         _clarify_callback_sync=lambda *a, **k: None, _notice_callback_sync=lambda *a, **k: None,
         _attach_session_title_callback=lambda agent, ctx: None,
         combined_tool_start_callback=None, combined_tool_complete_callback=None)

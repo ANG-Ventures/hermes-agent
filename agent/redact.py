@@ -4,6 +4,7 @@ Short tokens (< 18 chars) are fully masked; longer ones keep the first 6 and
 last 4 characters for debuggability.
 """
 
+import contextlib
 import contextvars
 import copy
 import json
@@ -41,6 +42,10 @@ from agent.redact_secret_sources import redact_secret_source_values
 from agent.redact_spaced_cfg import redact_spaced_cfg_assignments
 from agent.redact_zhipu import _ZHIPU_API_KEY_RE
 from agent.redact_vault_values import (  # re-exported: callers import these from agent.redact
+    _EXACT_OFF,
+    _exact_json_guard,
+    vault_scope,
+    vault_values,
     clear_vault_redaction_values,
     redact_registered_vault_values,
     register_credential_redaction_value,
@@ -48,7 +53,7 @@ from agent.redact_vault_values import (  # re-exported: callers import these fro
     registered_redaction_max_len,
 )
 from agent.file_safety import HOME_CREDENTIAL_FILES
-from agent.secret_served import redact_served_in_log  # t_6561e4ed: loaded once, never mid-turn
+from agent.secret_served import known_needles, redact_served_in_log  # t_6561e4ed, t_a8b33652: loaded once, never mid-turn
 
 logger = logging.getLogger(__name__)
 
@@ -2489,6 +2494,87 @@ def redact_for_egress(text: str, *, urls: bool = False, keep_phone_numbers: bool
     if "earer" in text.lower():  # IGNORECASE regex; the gate must fold case too (#108807)
         text = _BEARER_RESIDUE_RE.sub("Bearer [redacted]", text)
     return text
+
+
+_HELD_STORES = contextvars.ContextVar("redact_held_stores", default=None)
+
+
+@contextlib.contextmanager
+def one_store_reading():
+    """Inside the block :func:`known_secret_classes` judges every text on ONE reading of the secret stores, taken at the
+    first text (unreadable then: every text of the block is refused). For one short batch: what enters a store meanwhile
+    counts from the next block on. No answer about a text is kept."""
+    held = _HELD_STORES.set([])
+    try:
+        yield
+    finally:
+        _HELD_STORES.reset(held)
+
+
+def known_secret_classes(text: str):
+    """The classes of the known secret values in ``text`` (names only), () when it holds none, None when the stores
+    cannot be read. Every process of this host answers alike (``secret_served.known_needles``), plus ``registered``
+    for a credential registered in this one. A pattern match, or a value merely served to a session, is not one."""
+    held = _HELD_STORES.get()
+    held = [] if held is None else held
+    if not held:
+        held.append(known_needles())
+    store = held[0]
+    if store is None:
+        return None
+    (rx, classes), own, found = store, vault_values(vault_scope(), min_fill=8), set()
+
+    def look(t: str) -> str:
+        found.update(classes[m.group(0)] for m in (rx.finditer(t) if rx else ()))
+        if any(v in t for v in own):
+            found.add("registered")
+        return t
+
+    try:
+        _exact_json_guard(text, look)   # shows ``look`` the text and, when it is JSON with escapes, its decoded strings
+    except Exception:
+        return None
+    return tuple(sorted(found))
+
+
+# The pattern passes of :func:`redact_for_egress` by name, each run on the raw text on its own. Names say the kind of
+# rule, never a part of the match (a vendor prefix is one).
+_EGRESS_RULES = (
+    ("vendor_key", lambda t: _ZHIPU_API_KEY_RE.sub("", _PREFIX_RE.sub("", mask_control_split_tokens(
+        _elided_token_re(_PREFIX_SUBSTRINGS).sub(_mask_elided, t), lambda m: _mask_token(m.group(0)),
+        _PREFIX_RE, _PREFIX_SUB_RE, _is_glued_identifier)))),
+    ("ssn_or_otp_seed", _redact_ssn_and_otp_seeds),
+    ("assignment", _redact_assignments),
+    ("auth_header", lambda t: redact_header_credentials(redact_authorization_headers(t, _mask_token))),
+    ("bot_token", lambda t: _TELEGRAM_RE.sub("", t)),
+    ("private_key", lambda t: _PRIVATE_KEY_RE.sub("", t)),
+    ("url_credential", lambda t: _redact_url_credentials(t, False)),
+    ("jwt", lambda t: _JWT_RE.sub("", t)),
+    ("form_body", _redact_form_body),
+    ("phone_number", lambda t: _SIGNAL_PHONE_RE.sub("", t)),
+    ("bearer", lambda t: _BEARER_RESIDUE_RE.sub("", t)),
+)
+
+
+REDACTOR_FAILED = ("redactor_failed",)
+
+
+def egress_rules(text: str) -> tuple:
+    """Which pattern rules make :func:`redact_for_egress` change ``text``, with the exact-value masks off: () when none
+    does, whatever this process knows or was served. ``other``: only the passes together do (the JSON structure pass).
+    :data:`REDACTOR_FAILED`: that cannot be told."""
+    off = _EXACT_OFF.set(True)
+    try:
+        out = redact_for_egress(text)
+        if out == text:
+            return ()
+        if out == REDACTION_UNAVAILABLE:
+            return REDACTOR_FAILED
+        return tuple(name for name, rule in _EGRESS_RULES if rule(text) != text) or ("other",)
+    except Exception:
+        return REDACTOR_FAILED
+    finally:
+        _EXACT_OFF.reset(off)
 
 
 _TRACKER_FIELD_HINT_RE = re.compile(r"passkey|torrent_pass|cookie|mam_?id|cf_clearance|\"pass\"", re.IGNORECASE)

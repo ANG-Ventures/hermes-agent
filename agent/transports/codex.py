@@ -13,7 +13,7 @@ from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
     CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
-    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, is_astra_model, is_gpt62_model,
+    XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, _slot_bare, clamp_effort, is_astra_model, is_gpt62_model,
     is_gpt63_astra_model, is_no_disable_model, route_supports_persistent_reasoning,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
@@ -762,12 +762,14 @@ def _coerce_timeout(timeout: Any) -> Optional[float]:
 def _sends_all_turns(model: Any, params: dict[str, Any]) -> bool:
     """``reasoning.context: "all_turns"`` goes only to api.openai.com models in the live-verified family
     table (gpt-5.4/5.5 default to ``current_turn`` and discard replayed earlier-turn blobs without it;
-    o-series and gpt-5.1-5.3 400 on it). Never the ChatGPT Codex backend: acceptance there is unverified."""
+    o-series and gpt-5.1-5.3 400 on it). Never the ChatGPT Codex backend: acceptance there is unverified.
+    Fork: a slot name (``sol``) sends what its target sends, and an Astra added by a ``family: astra`` row in
+    the model facts view sends what gpt-6.2-astra sends."""
     from agent.codex_responses_adapter import openai_reasoning_family
 
     return (
         params.get("is_codex_backend") is not True and _is_openai_api_origin(params.get("base_url"))
-        and openai_reasoning_family(model) is not None
+        and (openai_reasoning_family(_slot_bare(model)) is not None or is_astra_model(model))
     )
 
 

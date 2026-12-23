@@ -6,7 +6,9 @@ from tests.gateway.test_session_create_tier_cwd import _owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('model', 'provider', 'base_url', 'entitled', 'expected'), [
-    ('gpt-6.1-sol', 'openai', 'https://api.openai.com/v1', True, {'normal', 'fast', 'auto', 'cold', 'ultrafast'}),
+    # Fork contract table (hermes_cli/fast_mode_contracts.py): the OpenAI API documents Ultrafast but no
+    # Priority tier for this model, so Fast is not offered (upstream offers it by model family).
+    ('gpt-6.1-sol', 'openai', 'https://api.openai.com/v1', True, {'normal', 'ultrafast'}),
     ('gpt-5.4', 'openai', 'https://api.openai.com/v1', True, {'normal', 'fast', 'auto', 'cold'}),
     ('gpt-6.1-sol', 'openai-codex', 'https://chatgpt.com/backend-api/codex', False,
      {'normal', 'fast', 'auto', 'cold'}),

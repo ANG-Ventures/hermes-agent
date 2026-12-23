@@ -184,8 +184,8 @@ def compose_user_api_content(
 
 
 # Roles whose ``api_content`` sidecar replaces ``content`` on replay. Tool rows
-# carry one when a mid-turn /steer or the run-budget notice was appended after
-# the row was flushed (t_a17e2305).
+# carry one when the per-turn output budget replaced the result after the row
+# was flushed (t_a17e2305).
 _API_CONTENT_SIDECAR_ROLES = ("user", "assistant", "tool")
 
 
@@ -202,7 +202,7 @@ def substitute_api_content(api_msg: dict[str, Any]) -> Optional[str]:
     prompt-cache prefix byte-stable). Returns the popped sidecar, or ``None``."""
     sidecar = api_msg.pop("api_content", None)
     if isinstance(sidecar, str) and sidecar and api_msg.get("role") in _API_CONTENT_SIDECAR_ROLES:
-        api_msg["content"] = sidecar
+        api_msg["content"] = sidecar  # sidecar-exempt: this IS the substitution
     return sidecar
 
 
@@ -251,7 +251,7 @@ def _stamp_typed_ask_once(agent: Any, turn_user_msg: dict) -> None:
     if typed_ask_text(turn_user_msg) is not None or not isinstance(content, list):
         return
     persisted, _ = durable_user_row_content(agent, turn_user_msg, content, None)
-    if (view := user_originated_turn_view({**turn_user_msg, "content": persisted})) is not None:
+    if (view := user_originated_turn_view({**turn_user_msg, "content": persisted})) is not None:  # sidecar-exempt: a view that is only read
         stamp_typed_ask(turn_user_msg, _memory_query_text(_strip_stale_todo_snapshot(view.get("content"))))
 
 
@@ -1000,7 +1000,7 @@ def _stage_turn_user_message(
             _rewrite_relabelled_staged_row(agent, user_msg, expected_persist_content)
         # CLI-staged value is the clean text; restore the API-facing variant (e.g. voice
         # prefix) on the same dict, keeping any close-path durable marker.
-        user_msg["content"] = user_message
+        user_msg["content"] = user_message  # sidecar-exempt: user row, stamped later this turn
     else:
         user_msg = {"role": "user", "content": user_message}
         if isinstance(pending_cli_message, dict):
@@ -2112,7 +2112,7 @@ def _relabel_replay_row(msg: dict[str, Any], api_msg: dict[str, Any], call_names
         return
     name = msg.get("tool_name") or msg.get("name") or call_names.get(msg.get("tool_call_id"))
     if tool_output_relabels_route_notes(name):
-        api_msg["content"] = relabel_route_note_content(api_msg.get("content"))
+        api_msg["content"] = relabel_route_note_content(api_msg.get("content"))  # sidecar-exempt: wire copy, the sidecar was substituted before
 
 
 def age_resumed_confirmations(agent: Any, messages: list[dict[str, Any]], *, now: float) -> list[dict[str, Any]]:
@@ -2169,7 +2169,7 @@ def build_api_messages(
     """Build the wire copy of ``messages`` for one API call plus the effective system
     message. Returns ``(api_messages, effective_system)``.
 
-    Prompt-cache invariant: historical user/assistant rows replay their ``api_content``
+    Prompt-cache invariant: historical rows replay their ``api_content``
     sidecar (the exact bytes sent live) so the prefix stays byte-stable; the current
     user turn reuses the prologue's stamp (or composes live when a caller bypassed the
     prologue). Ephemeral context (prefetch, ``pre_llm_call`` hooks,
@@ -2262,15 +2262,16 @@ def build_api_messages(
         elif msg is overlay:
             # No row proves this turn (a context engine rebuilt the rows): nothing durable is overridden, but the
             # turn's ephemeral context still reaches the request (wire copy only), on every iteration.
-            api_msg["content"] = _with_ephemeral_context(api_msg.get("content"), ext_prefetch_cache, plugin_user_context)
+            api_msg["content"] = _with_ephemeral_context(api_msg.get("content"), ext_prefetch_cache, plugin_user_context)  # sidecar-exempt: wire copy, no row proves this turn
         elif (
             isinstance(_api_content, str) and _api_content
-            and msg.get("role") in ("user", "assistant")
+            and msg.get("role") in _API_CONTENT_SIDECAR_ROLES
         ):
             # Historical row: replay the exact bytes sent live so the prompt-cache
             # prefix stays byte-stable. User rows carry the injection sidecar; user
-            # and assistant rows may carry a sanitize-divergence sidecar.
-            api_msg["content"] = _api_content
+            # and assistant rows may carry a sanitize-divergence sidecar; a tool row
+            # carries the spill reference that replaced its flushed output.
+            api_msg["content"] = _api_content  # sidecar-exempt: this IS the substitution
         _relabel_replay_row(msg, api_msg, _tool_call_names)
 
         # Replay stored reasoning on every carrier the active route reads (and strip the

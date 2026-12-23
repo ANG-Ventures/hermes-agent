@@ -176,7 +176,7 @@ def test_thread_exhaustion_pressure_valve_still_commits_and_trims(monkeypatch):
     committed: list = []
     released: list = []
     runner._commit_memory_before_soft_evict = (
-        lambda agent, key: committed.append(key)
+        lambda agent, key, boundary=False: committed.append(key)
     )
     runner._release_evicted_agent_soft = lambda agent: released.append(agent)
     trims: list = []

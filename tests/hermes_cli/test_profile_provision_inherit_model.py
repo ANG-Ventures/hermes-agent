@@ -8,6 +8,9 @@ import pytest
 from hermes_cli.config import DEFAULT_CONFIG, atomic_config_write, read_user_config_raw
 from hermes_cli.profile_provision import inherit_launch_model
 
+# The fixtures' endpoints sit on :11434; upstream's endpoint checks would really connect there.
+pytestmark = pytest.mark.usefixtures("no_model_catalog_fetch")
+
 
 @pytest.mark.parametrize(
     "schema,provider",

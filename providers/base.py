@@ -269,7 +269,7 @@ class ProviderProfile:
     # ``auxiliary.vision`` backend configured: in ``image_input_mode: auto`` that backend
     # otherwise turns every image into a text description (agent/image_routing.py).
     # Opt-in; it only lifts the aux-backend rule, ``supports_vision`` must still resolve True.
-    native_images_over_aux_vision: bool = False
+    native_images_over_aux_vision: bool = field(default=False, kw_only=True)
 
     # Request SHAPES this lane cannot serve at all, independent of the model
     # (``"tools"``: a non-empty tools[]; ``"images"``: a native image part). A
@@ -279,7 +279,7 @@ class ProviderProfile:
     # one INFO line — no banner, no HTTP round-trip (agent/fallback_capability.py,
     # t_1ed37625). Explicit opt-in: unlike ``supports_vision`` (default False,
     # catalog-resolved), an empty set claims nothing.
-    unsupported_request_shapes: frozenset = frozenset()
+    unsupported_request_shapes: frozenset = field(default=frozenset(), kw_only=True)
 
     # True only when this provider's Chat Completions endpoint explicitly
     # documents ``prompt_cache_key`` as an accepted request body field.  This
@@ -299,7 +299,7 @@ class ProviderProfile:
     # profiles that set this have the row OMITTED from the wire; persisted
     # history is untouched and strict-alternation providers (which need the
     # row, #48879) keep the default.
-    owns_transcript: bool = False
+    owns_transcript: bool = field(default=False, kw_only=True)
 
     # codex_subscription_backend: the provider serves Codex-family slugs
     # (gpt-*) from a ChatGPT/Codex SUBSCRIPTION (e.g. the cpa CLIProxyAPI
@@ -309,7 +309,7 @@ class ProviderProfile:
     # ``model.codex_context_policy``, ``-900k`` alias); other ids on the same
     # provider are unaffected. See agent/model_metadata.py
     # ``provider_serves_codex_subscription``.
-    codex_subscription_backend: bool = False
+    codex_subscription_backend: bool = field(default=False, kw_only=True)
 
     # Longest prompt-cache tier this route actually keeps ("5m" | "1h"). Hermes clamps the requested
     # tier to it, and the prompt-cache clock declares the sent tier up to it; None leaves a 1h ask on
@@ -342,7 +342,7 @@ class ProviderProfile:
     # chat_completions transport keeps the field on the wire. A capability flag for
     # routes ``_route_replays_reasoning_details`` cannot know by host, e.g. a loopback
     # relay rendering Anthropic as OpenAI (claude-pool dual-wire, t_814ad411).
-    replays_reasoning_details: bool = False
+    replays_reasoning_details: bool = field(default=False, kw_only=True)
 
     # supports_reasoning_effort: the chat-completions wire takes OpenAI's top-level
     # ``reasoning_effort`` field. Capability, not identity: the transport emits the
@@ -353,7 +353,7 @@ class ProviderProfile:
     # is bespoke (``extra_body.reasoning``, ``thinking`` toggles) keep emitting it
     # from ``build_api_kwargs_extras``; the generic emission only fills a request
     # the profile's own hooks left without a reasoning control. Unset stays unset.
-    supports_reasoning_effort: bool = False
+    supports_reasoning_effort: bool = field(default=False, kw_only=True)
 
     # ── External-process providers (auth_type="external_process") ──
     # An agent CLI driven over stdio (ACP) rather than an HTTP endpoint. These
@@ -404,7 +404,7 @@ class ProviderProfile:
     default_max_tokens: int | None = None
     # Serialized HTTP request-body ceiling. None means this provider has no
     # declared limit; profiles with a hard byte cap opt in explicitly.
-    max_request_body_bytes: int | None = None
+    max_request_body_bytes: int | None = field(default=None, kw_only=True)
 
     # Opt-in: auxiliary calls forward an explicit max_tokens only on routes known to honor it (#139778).
     forwards_max_tokens: bool = field(default=False, kw_only=True)

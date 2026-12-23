@@ -32,12 +32,14 @@ logger = logging.getLogger(__name__)
 
 # Read-only SessionDB methods main's CLI calls (served by the storage interface reader).
 _READS = frozenset({
+    "prompt_refresh_epoch",  # fork: refused, it logged a traceback at every /quit
     "get_session", "get_session_title", "get_session_by_title", "resolve_resume_session_id",
     "get_messages_as_conversation", "get_resume_conversations", "assert_resume_safe",
     "is_kanban_owned_session", "list_sessions_rich", "search_sessions", "get_next_title_in_lineage",
     "get_handoff_state", "get_meta", "get_compression_tip", "resolve_session_by_title",
     "session_count", "sanitize_title", "session_yolo_enabled",
     "get_session_model_config_value",
+    "most_recent_interrupt_close_session",  # fork: the launch banner's resume nudge
 })
 # Writes the gateway already performs itself (persistence, accounting, maintenance).
 # The CLI's GatewayAgent has only a compressor view; /compress runs on the gateway.
@@ -715,6 +717,11 @@ def _transcript_view(include_inactive, include_compacted):
     if include_inactive:
         return TranscriptView.ALL
     return TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
+
+    def most_recent_interrupt_close_session(self, *, source="cli", **kw):
+        expanded = self._expand(source)
+        return self._wrapped.most_recent_interrupt_close_session(
+            source=source, local_created_sources=expanded and expanded[1], **kw)
 
 
 _CANONICAL_LOCAL_ID = re.compile(r"^local-([0-9a-f]{8})[0-9a-f]{56}$")

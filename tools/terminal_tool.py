@@ -286,9 +286,14 @@ from terminal_backends.environment import EnvironmentConnectionError
 
 
 # Tool description for LLM
-TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
+TERMINAL_TOOL_DESCRIPTION = """Execute shell commands. The host OS, shell, and terminal backend are stated in your environment section — write commands for THAT platform. Filesystem, working directory, and exported environment variables persist between calls: activate a virtualenv or export once per session.
 
-Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately. Collect a bounded job (tests, builds, deploys) with process_manage(action="wait", timeout=...) or process_manage(action="log"), not notify=true: exit notifications are off by default in messaging gateways and invite a duplicate reply. Trust the result's "cwd" after a cd."""
+Reserve terminal for builds, installs, git, processes, scripts, network, package managers. Output is auto-truncated with the full text saved to a file — never pipe through tail/head to shorten it.
+
+Foreground (default): returns as soon as the command finishes; set timeout to the longest it may take.
+Background: background=true returns a session_id, for servers and for jobs longer than the foreground max. Never use &, nohup, setsid or disown. Collect a bounded job with process_manage(action="wait", timeout=...) or process_manage(action="log"); check a server's readiness in a separate call.
+Waiting: a single foreground sleep of up to 240 s is fine if you set a timeout longer than the sleep and within the foreground max. Never start a sleep with background=true, nor a sleep or polling loop, foreground or background: for a longer wait, check between single sleeps, or collect a bounded job with process_manage(action="wait").
+Use 'workdir' for a per-command cwd, and trust the result's "cwd" field instead of prefixing every command with 'cd'."""
 
 # Appended by tools.schemas._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description
@@ -1202,19 +1207,21 @@ def _timeout_param_description(cap: "int | None" = None) -> str:
     """
     if cap is None:
         cap = _foreground_max_timeout()
+        # Enforcement clamps to the executor deadline (_effective_foreground_max_timeout); so must the text.
+        safe = _executor_safe_foreground_timeout()
+        if safe is not None:
+            cap = min(cap, safe)
     text = (
-        f"Max seconds to wait (default: 180, foreground max: {cap}). Finishing early returns at once, so set "
-        f"it generously. Above {cap}s the command runs as a tracked background process with "
-        f"notify_on_complete=true (the result says so; do not re-run it)."
+        f"Max seconds to wait (default: 180, foreground max: {cap}). Returns INSTANTLY when the command "
+        f"finishes. A foreground timeout above {cap}s is refused in messaging-gateway sessions (Discord, "
+        f"Telegram, ...) and becomes a tracked background process elsewhere: use background=true for "
+        f"anything that may take longer."
     )
     # Process-static (depends only on config), so the schema stays
     # byte-stable for the life of a conversation — prompt cache safe.
     gw = _gateway_foreground_max_timeout()
     if 0 < gw < cap:
-        text += (
-            f" Limit is {gw}s in messaging-gateway sessions (Discord, Telegram, ...): the chat cannot "
-            f"answer while a foreground call runs, so longer work goes to background=true or a kanban card."
-        )
+        text += f" The limit is {gw}s in messaging-gateway sessions."
     return text
 
 
@@ -1232,6 +1239,14 @@ def _refresh_terminal_schema_limits() -> None:
         props["timeout"]["description"] = _timeout_param_description()
     except Exception:
         logger.debug("terminal schema limit refresh failed", exc_info=True)
+
+
+def _terminal_schema_overrides() -> dict:
+    """The schema with today's caps, rendered at every get_definitions(): the import-time text cannot read the
+    executor deadline (import cycle), and the bridge refresh only runs at the first tool call."""
+    params = TERMINAL_SCHEMA["parameters"]
+    timeout = {**params["properties"]["timeout"], "description": _timeout_param_description()}
+    return {"parameters": {**params, "properties": {**params["properties"], "timeout": timeout}}}
 
 
 # Default cwd per backend; plugins may declare ``default_cwd``; anything else (container backends) is "/root".
@@ -2294,7 +2309,7 @@ TERMINAL_SCHEMA = {
             "command": {"type": "string"},
             "background": {
                 "type": "boolean",
-                "description": "Only for commands that must keep running after this call returns; returns a session_id. For anything with a defined end (tests, builds, deploys), get the result with process_manage(action=wait, timeout=...) or process_manage(action=log).",
+                "description": "Run in the background, returning a session_id. Collect a bounded job (tests, builds, deploys) with process_manage(action=wait, timeout=...) or process_manage(action=log).",
                 "default": False
             },
             "timeout": {
@@ -2308,11 +2323,11 @@ TERMINAL_SCHEMA = {
             },
             "pty": {
                 "type": "boolean",
-                "description": "With background=true: pseudo-terminal for interactive CLIs (REPLs, coding agents); drive it with process_manage write/submit. Local backend only.",
+                "description": "With background=true: run in a pseudo-terminal for interactive CLIs (agent CLIs, REPLs), driven with process_manage(action=write/submit). Local backend only.",
                 "default": False
             },
             "notify": {
-                "description": "With background=true: notify=['pattern', ...] notifies when a line matches — only for one-shot readiness signals on processes that never exit (e.g. ['Application startup complete']); rate-limited and auto-disabled if it over-fires. Do NOT use notify=true for bounded jobs (builds, tests, deploys): use process_manage(action=wait, timeout=...) or process_manage(action=log) instead. Exit notifications are off by default in messaging gateways (display.background_process_agent_notify), and when on they re-enter as a turn that invites a duplicate reply. Omit for silent daemons.",
+                "description": "With background=true: notify=['pattern', ...] notifies when a line matches, for a readiness line on a process that never exits (e.g. ['Application startup complete']); rate-limited. Do NOT use notify=true for bounded jobs (builds, tests, deploys): use process_manage(action=wait, timeout=...); an exit notification comes back as a turn that invites a duplicate reply.",
                 "anyOf": [
                     {"type": "boolean"},
                     {"type": "array", "items": {"type": "string"}}
@@ -2322,12 +2337,12 @@ TERMINAL_SCHEMA = {
                 "type": "integer",
                 "minimum": 0,
                 "default": 0,
-                "description": "With background=true: also notify every N seconds (min 60) with new output; quiet ticks are skipped. For bounded jobs you must react to mid-run, never servers. Implies notify=true; 0 = off.",
+                "description": "With background=true: notify every N seconds (min 60) with the new output; 0 disables. Only for a bounded job you must react to mid-run (merge trains, deploys); implies notify=true."
             },
             "persist_on_release": {
                 "type": "boolean",
                 "default": False,
-                "description": "With background=true: survive session end, /new, compression and other cleanup (not host exit). Only for jobs the user explicitly wants to outlive the conversation."
+                "description": "With background=true: keep the process alive after this session ends (/new, compression, error recovery, max iterations). ONLY for long jobs the user explicitly wants to outlive the conversation."
             }
             # Legacy aliases (unadvertised, still accepted): notify_on_complete
             # (bool) and watch_patterns (list). notify=true|[...] maps onto
@@ -2454,4 +2469,5 @@ registry.register(
     # ``code`` is the wrong-tool guard (points at execute_code); the other two are the legacy notify interface.
     compat_args=("code", "notify_on_complete", "watch_patterns"),
     deadline_floor=_terminal_deadline_floor,
+    dynamic_schema_overrides=_terminal_schema_overrides,
 )

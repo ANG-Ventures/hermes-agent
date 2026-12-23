@@ -191,6 +191,7 @@ async def _overlapping_dm_turns_then_stop(tmp_path, monkeypatch, instance, extra
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_stop_after_a_second_top_level_dm_leaves_no_status_in_a_flat_dm_session(tmp_path, monkeypatch):
     """The reported case: reply_in_thread true, dm_top_level_threads_as_sessions false."""
     outgoing = await _overlapping_dm_turns_then_stop(
@@ -204,6 +205,7 @@ async def test_stop_after_a_second_top_level_dm_leaves_no_status_in_a_flat_dm_se
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_stop_after_a_follow_up_leaves_no_status_with_dm_threads_as_sessions(tmp_path, monkeypatch):
     """dm_top_level_threads_as_sessions true: each top-level DM keys its own session and its status
     metadata names its thread, so the same steps never reached the per-chat anchor."""
@@ -248,6 +250,7 @@ async def test_queued_turns_each_show_and_clear_their_own_status(tmp_path, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_a_channel_thread_turn_keeps_its_thread_status(tmp_path, monkeypatch):
     """A turn in a channel thread names its thread in its own metadata: unchanged."""
     release = asyncio.Event()

@@ -94,7 +94,7 @@ def add_empty_response_retry_hint(agent: Any, api_messages: list[dict[str, Any]]
         content = [*content, {"type": "text", "text": suffix}]
     else:
         content = (content or "") + suffix
-    api_messages[-1] = {**tail, "content": content}
+    api_messages[-1] = {**tail, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
     return suffix
 
 
@@ -164,7 +164,7 @@ def _terminal_empty(agent: Any, assistant_message: Any, finish_reason: str, mess
     reasoning_text = agent._extract_reasoning(assistant_message)
     agent._drop_trailing_empty_response_scaffolding(messages)
     assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
-    assistant_msg["content"] = "(empty)"
+    assistant_msg["content"] = "(empty)"  # sidecar-exempt: freshly built assistant row
     assistant_msg["_empty_terminal_sentinel"] = True
     append_message(messages, assistant_msg)
 
@@ -260,7 +260,7 @@ def _machinery_quiet_exit(agent: Any, assistant_message: Any, finish_reason: str
     # row carries the marker a deliberate no-reply already persists on human turns, so the
     # gateway keeps treating it as silence and the wire keeps alternating.
     assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
-    assistant_msg["content"] = MACHINERY_NO_REPLY_ROW
+    assistant_msg["content"] = MACHINERY_NO_REPLY_ROW  # sidecar-exempt: freshly built assistant row
     append_message(messages, assistant_msg)
     return True
 

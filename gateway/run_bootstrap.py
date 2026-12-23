@@ -1010,11 +1010,16 @@ async def _start_gateway_listener_and_runner(
     # Import every first-party module now, so a later fast-forward of the checkout cannot hand a lazy
     # import newer code than what is loaded (gateway/boot_preload.py). Before MCP discovery, which can
     # block for up to 120s while the checkout moves. Worker thread; a failure here never stops the boot.
+    # Not for a client-started daemon (idle_exit): its client waits 30 s for it, every home a one-shot
+    # touched keeps one for 10 minutes, and local sessions never had the preload.
+    from gateway.boot_preload import release_turns
     try:
-        from gateway.boot_preload import run_boot_preload
-        await asyncio.get_running_loop().run_in_executor(None, run_boot_preload)
+        if not idle_exit:
+            from gateway.boot_preload import run_boot_preload
+            await asyncio.get_running_loop().run_in_executor(None, run_boot_preload)
     except Exception as e:
         logger.warning("Boot preload failed, gateway starts without it: %s", e, exc_info=True)
+    release_turns()  # held since the authority came up (_start_gateway_runtime)
     return await _start_gateway_run_runner(runner, _signal_initiated_shutdown), ws_preload, _unclean_exit
 
 
@@ -1150,6 +1155,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     )
     _refuse_profile_run_elsewhere()
     _start_gateway_own_process_env()
+    from gateway.boot_preload import hold_turns, release_turns
     from hermes_cli.update_proxy_env import restore_user_proxy_env
     restore_user_proxy_env()  # a gateway an update restarted keeps the user's proxy env, not the update's
 
@@ -1232,6 +1238,9 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             unpin_launch_store(_launch_store_pin)
         from gateway.run_sessions_only import apply_sessions_only
         apply_sessions_only(runner, sessions_only)
+        # Ordering rule: no turn starts until the boot preload below has finished. The authority schedules
+        # recovered turns from here on; they wait in their drain (gateway/boot_preload.py, hold_turns).
+        hold_turns()
         await initialize_gateway_runtime(runner)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
@@ -1330,6 +1339,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         return verdict
 
     finally:
+        release_turns()  # a start that failed before the preload: held drains exit instead of outliving it
         exiting = sys.exc_info()[1]  # a verdict the shutdown tail already raised (SystemExit 75), if any
         try:
             if runner is not None:

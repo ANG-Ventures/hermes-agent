@@ -112,3 +112,23 @@ class TestGhShimSkip:
         with patch.object(git_credentials.subprocess, "run") as run:
             assert skills_hub.GitHubAuth()._try_gh_cli() is None
         run.assert_not_called()
+
+    def test_update_check_skips_gh_cli_under_shim(self, tmp_path, monkeypatch):
+        """hermes_cli.github_api (upstream's update-check client): a shimmed gh means anonymous, a real one its token."""
+        from hermes_cli import github_api
+        for k in (*self._MARKERS, *github_api.GITHUB_TOKEN_ENV_VARS):
+            monkeypatch.delenv(k, raising=False)
+        d = tmp_path / "gh-shim"
+        d.mkdir()
+        shim, real = self._script(d / "gh", "exit 3\n"), self._script(tmp_path / "gh", "echo gho_real\n")
+
+        def lookup(gh):
+            monkeypatch.setattr(github_api, "_gh_cli_probed", False)
+            monkeypatch.setattr(github_api, "_gh_cli_cache", None)
+            monkeypatch.setattr(github_api.shutil, "which", lambda name: gh)
+            with patch.object(github_api.subprocess, "run") as run:
+                run.return_value.returncode, run.return_value.stdout = 0, "gho_real\n"
+                return github_api.github_token(), run.call_count
+
+        assert lookup(shim) == (None, 0)
+        assert lookup(real) == ("gho_real", 1)

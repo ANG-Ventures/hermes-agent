@@ -352,6 +352,10 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
     beat = _Beat(task_id, _cancel)
     beat.start()
     status = "error"
+    from tools import delegate_pool_placement
+
+    child_hosts: list = []  # where each child's commands ran; the card's run names only this process's host
+    delegate_pool_placement.child_host_recorder = child_hosts.append
     try:
         _isolate_process_checkpoint(task_id)
         # A fresh process: the gateway's per-home plugin manager (and its config.yaml shell hooks)
@@ -407,7 +411,9 @@ def run(*, runner_factory: Optional[Callable[[Dict[str, Any], Any], Callable[[],
         status = "error"
     finally:
         beat.stop.set()
-    complete_card(task_id, status, {"delegation_id": delegation_id, "status": status})
+        delegate_pool_placement.child_host_recorder = None
+    complete_card(task_id, status, {"delegation_id": delegation_id, "status": status,
+                                    "child_placement": [o._asdict() for o in child_hosts]})
     return 0
 
 

@@ -1100,6 +1100,7 @@ def _send_summary_unavailable_page(message: str) -> None:
             [sys.executable, str(script), "--send", message,
              "--channel", "discord", "--sev", "error"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            # detached-spawn: ok — one-shot notify.py page, must outlive the turn or process that raised it
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
     except Exception:

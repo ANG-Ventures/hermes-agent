@@ -161,7 +161,10 @@ def test_day_row_reports_each_profiles_peak_of_chats_running_at_once(tmp_path, m
     a, b = tmp_path / "a", tmp_path / "b"
     running: list[str] = []
     runner = SimpleNamespace(_active_work_count=lambda: len(running),
-                             _running_agent_items=lambda: [(key, object()) for key in running])
+                             _running_agent_items=lambda: [(key, object()) for key in running],
+                             # Fork: the status write goes through the ordered off-loop lane.
+                             _snapshot_running_agents=lambda: dict.fromkeys(running),
+                             _dispatch_runtime_status_write=lambda **_: None)
 
     def turn_boundary(home, keys):
         running[:] = keys
@@ -378,6 +381,8 @@ async def test_a_message_the_adapter_saw_idle_counts_when_it_waits_behind_a_runn
     from hermes_constants import get_hermes_home
 
     runner, authority, source, key = await _real_runner(monkeypatch)
+    # Fork default: chats keep the in-process queue. This is about upstream's durable FIFO, the opt-out.
+    runner.chat_queue_in_process = False
     monkeypatch.setattr(runner, "_effective_busy_input_mode", lambda source: "queue")
     late = MessageEvent(text="C", source=source, message_id="C")
     with native_callback(runner, late, get_hermes_home()):

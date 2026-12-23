@@ -1,7 +1,7 @@
 import { canonicalRequest, canonicalResult } from '@hermes/shared/gateway-canonical'
 import { expect, it } from 'vitest'
 
-import { lastTurnRewind } from '../app/slash/canonicalSessionCommands.js'
+import { retryTurnRewind } from '../app/slash/canonicalSessionCommands.js'
 import { toTranscriptMessages } from '../domain/messages.js'
 
 // TUI parity (PR #106742 rows 12b/31/32): a resumed canonical session renders main's display
@@ -44,6 +44,6 @@ it('renders display_messages and keeps the stored rows for rewind targeting', ()
   expect(text).not.toContain('OUT-OF-BAND')
   expect(rendered.filter(row => row.role === 'user').map(row => row.text)).toEqual(['run the tool', 'focus on the numbers'])
   expect(text).toContain('notes.txt')
-  // Controls still see the stored rows: /undo targets the steer row by its durable id.
-  expect(lastTurnRewind(snapshot)).toEqual({ target_message_id: 5 })
+  // Controls still see the stored rows: /retry targets the steer row by its durable id.
+  expect(retryTurnRewind(snapshot)).toEqual({ target_message_id: 5 })
 })

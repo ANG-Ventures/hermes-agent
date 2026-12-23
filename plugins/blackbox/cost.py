@@ -5,7 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any, Optional
 
-from agent.duet_receipt import is_duet_route, price_receipt_calls
+from agent.duet_receipt import has_derived, is_duet_route, price_receipt_calls
 from agent.usage_pricing import USAGE_UNKNOWN_FIELDS, CanonicalUsage, estimate_usage_cost
 
 
@@ -205,7 +205,9 @@ def compute_turn_cost(
 
     if receipt_known:
         # a receipt is one dollar figure per call: there is no per-class split to report
-        known_statuses.append("actual")   # last, so a mixed turn's estimate wins the tie
+        # a native-transport amount is derived, never actual (t_14b3878d)
+        derived = has_derived([call.get("duet_receipt") for call in receipt_calls])
+        known_statuses.append("estimated" if derived else "actual")   # last, so a mixed turn's estimate wins the tie
     worst = max(known_statuses or ["included"], key=lambda s: _STATUS_RANK.get(s, 3))
     if receipt_known:
         return float(known_total), worst, dict(_PERCLASS_NONE)

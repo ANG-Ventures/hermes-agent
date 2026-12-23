@@ -490,7 +490,7 @@ class ProactivePruneMixin:
             and not cc._is_protected_skill_row(tool_name, tool_args, protected_skills)
             and len(excerpt := unread_excerpt_stub(tool_name, tool_args, content)) < len(content)
         ):
-            result[idx] = {**msg, "content": excerpt}
+            result[idx] = cc._rewritten(msg, excerpt)
             mark_unread_excerpt(result[idx])
             return True
         return cls._demote_tool_result_at(result, idx, call_id_to_tool, min_prune_chars, protected_skills)

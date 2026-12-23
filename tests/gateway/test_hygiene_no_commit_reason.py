@@ -34,7 +34,7 @@ def _agent(**signals):
 async def _adopt(agent, caplog):
     """Run the gateway adopt step for an unrotated hygiene attempt; returns (attempt, entry, result)."""
     runner = GatewayTurnMixin.__new__(GatewayTurnMixin)
-    attempt = SimpleNamespace(agent=agent, history=_HISTORY)
+    attempt = SimpleNamespace(agent=agent, history=_HISTORY, session_id="sid-1")
     plan = SimpleNamespace(msg_count=len(_HISTORY), approx_tokens=4_000, warn_token_threshold=10**9)
     entry = SimpleNamespace(session_id="sid-1", last_prompt_tokens=4_000)
     with caplog.at_level(logging.WARNING, logger="gateway.run_turn"):

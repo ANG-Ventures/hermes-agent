@@ -11,6 +11,8 @@ import asyncio
 import pytest
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 def _owner(monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -80,7 +82,7 @@ async def test_stop_during_agent_construction_latches_so_the_turn_runs_no_tools(
     await adapter.handle_message(MessageEvent(text='A', source=source, message_id='A'))
     await asyncio.wait_for(constructing.wait(), 10)
     await adapter.handle_message(MessageEvent(text='/stop', source=source, message_id='stop'))
-    await _until(lambda: any('Stopped' in text for text in sent))
+    await _until(lambda: any('Stopping' in text for text in sent))  # the fork's /stop copy
     built.set()
     owner_id = runner.session_store.peek_session_id(key)
     await _until(lambda: [r.status for r in authority.persistence.admissions.list(

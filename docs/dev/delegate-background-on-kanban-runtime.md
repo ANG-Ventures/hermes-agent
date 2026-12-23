@@ -32,7 +32,9 @@ existing durable registry, from which the gateway delivers it as it does today.*
 - `inherit_mode="fork"` units: stay in-process (the fork's live transcript and cache seat cannot
   cross a process; same rule as today).
 - Steer/list of a running kanban-backed unit's children (same limitation the detached unit has).
-- Cross-host placement: a unit always runs on the host that dispatched it.
+- Cross-host placement: a unit always runs on the host that dispatched it. Its children's terminal/file
+  commands may run on a pool host (`placement: "pool"`, tools/delegate_pool_placement.py); the runner closes
+  its card with `child_placement: [{host, requested, reason}]` in the run metadata, and the Studio share counts those.
 - Any change to #2170 / t_7ccdc21b.
 - Kanban dispatcher changes beyond K1-K6 (§6).
 
@@ -149,6 +151,8 @@ All of:
    originating gateway is handled by the §5.4 boot rules, not by the dispatcher. The `delegations`
    board is created on first use by `launch_unit` (`create_board` is idempotent); nothing pre-creates it.
 6. The session's terminal cwd is an absolute existing directory.
+7. The Studio agent pause is off (`hermes_cli/studio_agent_pause.py`, t_e48a3549). While it is on the unit stays
+   in-process: a runner would be a new agent process on this host, and in-process each child waits for a pool host.
 
 ### 5.2 Dispatch (gateway, tool thread)
 

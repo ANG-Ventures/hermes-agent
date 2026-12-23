@@ -3,6 +3,7 @@ import type {
   ConfigFullResponse,
   ConfigSetResponse,
   SessionExportResponse,
+  SessionRedoResponse,
   SessionSaveResponse,
   SessionStatusResponse,
   SessionSteerResponse,
@@ -28,7 +29,7 @@ import type { StatusBarMode } from '../../interfaces.js'
 import { patchOverlayState } from '../../overlayStore.js'
 import { getUiState, patchUiState, sessionCwd } from '../../uiStore.js'
 import { openRewindPicker } from '../canonicalRewindPicker.js'
-import { canonicalRewind, canonicalTitle } from '../canonicalSessionCommands.js'
+import { canonicalRedo, canonicalRetry, canonicalTitle, canonicalUndo } from '../canonicalSessionCommands.js'
 import type { SlashCommand, SlashRunCtx } from '../types.js'
 
 import { batteryCommand, flagFromArg, indicatorCommand, saveDisplayPref } from './display.js'
@@ -756,15 +757,15 @@ export const coreCommands: SlashCommand[] = [
   },
 
   {
-    help: 'undo last exchange',
+    help: 'undo the last N half-turns (default 1)',
     name: 'undo',
-    run: (_arg, ctx) => {
+    run: (arg, ctx) => {
       if (!ctx.sid) {
         return ctx.transcript.sys(t('slashCmd.core.undo.nothing'))
       }
 
       if (ctx.gateway.gw?.isCanonical) {
-        return canonicalRewind('undo', ctx)
+        return void canonicalUndo(arg, ctx)
       }
 
       const removeTarget = captureExchange(ctx)
@@ -789,6 +790,32 @@ export const coreCommands: SlashCommand[] = [
   },
 
   {
+    help: 'redo the last N undo operations (default 1)',
+    name: 'redo',
+    run: (arg, ctx) => {
+      if (!ctx.sid) {
+        return ctx.transcript.sys(t('slashCmd.core.redo.nothing'))
+      }
+
+      if (ctx.gateway.gw?.isCanonical) {
+        return void canonicalRedo(arg, ctx)
+      }
+
+      ctx.gateway
+        .rpc<SessionRedoResponse>('session.redo', { n: Number(arg.trim() || 1), session_id: ctx.sid })
+        .then(
+          ctx.guarded<SessionRedoResponse>(r =>
+            ctx.transcript.sys(
+              r.reactivated_count
+                ? t('slashCmd.core.redo.redid', arg.trim() || '1', String(r.reactivated_count))
+                : t('slashCmd.core.redo.nothing')
+            )
+          )
+        )
+    }
+  },
+
+  {
     help: 'rewind to an earlier prompt: edit and resend it, or fork from it (also Esc Esc on an empty composer)',
     name: 'rewind',
     run: (_arg, ctx) => openRewindPicker(ctx)
@@ -800,7 +827,7 @@ export const coreCommands: SlashCommand[] = [
     run: (_arg, ctx) => {
       // The durable transcript names the turn to retry, so a resumed session retries too.
       if (ctx.sid && ctx.gateway.gw?.isCanonical) {
-        return canonicalRewind('retry', ctx)
+        return canonicalRetry(ctx)
       }
 
       const last = ctx.local.getLastUserMsg()

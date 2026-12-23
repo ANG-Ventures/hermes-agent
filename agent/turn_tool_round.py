@@ -291,7 +291,7 @@ def stage_tool_call_message(
             "Discarding bare tool-call marker from assistant content: %s", turn_content
         )
         turn_content = ""
-        assistant_msg["content"] = ""
+        assistant_msg["content"] = ""  # sidecar-exempt: freshly built assistant row
 
     # Classify tools regardless of visible content: a substantive tool-only turn must
     # invalidate any older housekeeping fallback (so a two-turn-old housekeeping

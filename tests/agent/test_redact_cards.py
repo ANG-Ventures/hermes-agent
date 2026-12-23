@@ -304,18 +304,11 @@ def test_submit_time_user_row_is_masked_when_switched_on(tmp_path):
 
     written = []
 
-    class _DB:
-        def append_message(self, target, role, content=None, **kw):
-            written.append(content)
-            return 1
+    from contextlib import nullcontext
 
-    from contextlib import contextmanager
-
-    @contextmanager
-    def _db(_session):
-        yield _DB()
-
-    with patch.object(session_workdir, "_session_db", _db), \
+    store = SimpleNamespace(messages=SimpleNamespace(append=lambda target, row: written.append(row.content) or 1))
+    with patch.object(session_workdir, "_session_db", lambda _session: nullcontext(None)), \
+            patch.object(session_workdir, "_persistence_for", lambda _db: nullcontext(store)), \
             patch.object(session_workdir, "_submit_row_target_key", lambda s: "k"):
         with _cfg(mask_card_numbers_user_messages=True):
             staged = session_workdir._write_submit_user_row({"session_key": "k"}, f"card {VISA}", None)
@@ -851,24 +844,15 @@ def test_multimodal_text_part_is_masked_before_it_spills():
 
 def test_submit_row_adoption_does_not_rewrite_the_card_back(tmp_path):
     """Path 5 (Prism e847bb92b9cf): the row written masked must not be rewritten unmasked at adoption."""
-    from contextlib import contextmanager
+    from contextlib import nullcontext
     from tui_gateway import session_workdir
     rewrites = []
-
-    class _DB:
-        def append_message(self, target, role, content=None, **kw):
-            return 7
-
-        def set_user_message_content(self, key, row_id, content):
-            rewrites.append(content)
-
-    @contextmanager
-    def _db(_session):
-        yield _DB()
-
+    store = SimpleNamespace(messages=SimpleNamespace(
+        append=lambda target, row: 7, set_user_message_content=lambda key, row_id, content: rewrites.append(content)))
     agent = SimpleNamespace(_pending_cli_user_message=None)
     raw = f"card {DISC}"
-    with patch.object(session_workdir, "_session_db", _db), \
+    with patch.object(session_workdir, "_session_db", lambda _session: nullcontext(None)), \
+            patch.object(session_workdir, "_persistence_for", lambda _db: nullcontext(store)), \
             patch.object(session_workdir, "_submit_row_target_key", lambda s: "k"), \
             _cfg(mask_card_numbers_user_messages=True):
         session = {"session_key": "k"}

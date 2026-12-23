@@ -267,7 +267,7 @@ def service_tier_options(connection, ref, policy, *, include_ultrafast=True):
     """The session route's speed choices, resolved under its credential scope."""
     from agent.codex_service_tiers import ultrafast_offered
     from gateway.run import _profile_runtime_scope
-    from hermes_cli.models import resolve_fast_mode_overrides
+    from hermes_cli.models import fast_route_overrides
     with _profile_runtime_scope(Path(connection.authority.profile_id)):
         agent = connection.authority.agent(ref)
         config, model = policy.effective(connection.authority, secrets=False) if policy else ({}, None)
@@ -281,13 +281,16 @@ def service_tier_options(connection, ref, policy, *, include_ultrafast=True):
             provider = getattr(agent, 'provider', None) or provider
             base_url = getattr(agent, 'base_url', None) or base_url
             access_token = getattr(agent, 'api_key', None)
-        if not model or resolve_fast_mode_overrides(model, provider=provider, base_url=base_url) is None:
+        if not model:
             return []
-        options = ['normal', 'fast', 'auto', 'cold']
+        options = []
+        if fast_route_overrides(model, provider=provider, base_url=base_url) is not None:
+            options += ['fast', 'auto', 'cold']
+        # Its own contract: a route can document Ultrafast for a model it lists no Priority tier for.
         if include_ultrafast and ultrafast_offered(model, provider=provider, base_url=base_url,
                                                    access_token=access_token):
             options.append('ultrafast')
-        return options
+        return ['normal', *options] if options else []
 
 
 async def _set_fast(connection, ref, policy, value):

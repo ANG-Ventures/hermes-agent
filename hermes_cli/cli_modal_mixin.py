@@ -105,14 +105,15 @@ def _approval_gate_on(key: str) -> bool:
         return True
 
 
-def _gated_confirm(self, command, key, *, title, detail, choices, unchanged):
+def _gated_confirm(self, command, key, *, title, detail, choices, unchanged, always_ask=False):
     """Shared once/always/cancel confirm behind ``approvals.<key>`` (destructive slash, /reload mcp).
 
     Returns ``"once"`` without prompting when the gate is off; ``None`` on cancel / no input /
     unrecognized answer (already reported to the user). The caller saves an "always" opt-out when its
     action allows: the destructive confirm before it runs, /reload mcp once the reload has run.
+    ``always_ask`` is the thin gateway client's (a launch that reads no profile config): no gate read.
     """
-    if not _approval_gate_on(key):
+    if not always_ask and not _approval_gate_on(key):
         return "once"
     raw = self._prompt_text_input_modal(title=title, detail=detail, choices=choices)
     if raw is None:
@@ -126,6 +127,11 @@ def _gated_confirm(self, command, key, *, title, detail, choices, unchanged):
         print(t("cli.modal.cancelled", command=command, unchanged=unchanged))
         return None
     return choice
+
+
+def undo_confirm_detail(count: int) -> str:
+    """What ``/undo [N]``'s confirmation says it removes."""
+    return t("cli.undo.removes_last_exchange") if count == 1 else t("cli.undo.removes_last_turns", count=count)
 
 
 def connection_display_action(target: dict) -> str:
@@ -666,6 +672,14 @@ class CLIModalMixin:
         except Exception:
             logger.debug("command palette prefill failed", exc_info=True)
 
+    # Inline tokens that bypass the destructive-slash confirmation modal (scripting, or
+    # when the modal can't be marshaled onto the app loop).
+    # A general escape hatch for non-interactive use (scripting/automation) and for the degraded path where
+    # the modal can't be marshaled onto the app loop — lets users self-serve without flipping
+    # approvals.destructive_slash_confirm in config. (Native Windows now drives the modal normally — see
+    # #33961.)
+    _DESTRUCTIVE_SKIP_TOKENS = frozenset({"now", "--yes", "-y"})
+
     @classmethod
     def _split_destructive_skip(cls, cmd_text: Optional[str]) -> tuple[str, bool]:
         """Split inline-skip tokens out of a destructive slash command → ``(remainder, skip)``.
@@ -683,7 +697,8 @@ class CLIModalMixin:
         return " ".join(kept), len(kept) != len(tokens)
 
     def _confirm_destructive_slash(
-        self, command: str, detail: str, cmd_original: Optional[str] = None) -> Optional[str]:
+        self, command: str, detail: str, cmd_original: Optional[str] = None, *,
+        always_ask: bool = False) -> Optional[str]:
         """Confirm a destructive slash command (``/clear``, ``/new``/``/reset``, ``/undo``): returns
         ``"once"``, ``"always"`` (persists the opt-out) or ``None`` (cancelled). Gate off → "once"
         silently; ``now`` / ``--yes`` / ``-y`` in ``cmd_original`` bypasses the modal (callers strip
@@ -706,7 +721,7 @@ class CLIModalMixin:
                 ("once", t("cli.modal.approve_once"), t("cli.modal.approve_once_detail")),
                 ("always", t("cli.modal.always_approve"), t("cli.modal.always_approve_detail")),
                 ("cancel", t("cli.modal.cancel"), t("cli.modal.cancel_detail"))],
-            unchanged=t("cli.modal.conversation_unchanged"))
+            unchanged=t("cli.modal.conversation_unchanged"), always_ask=always_ask)
         if choice == "always":
             if persist_opt_out("destructive_slash_confirm"):
                 print(t("cli.modal.destructive_always_msg"))

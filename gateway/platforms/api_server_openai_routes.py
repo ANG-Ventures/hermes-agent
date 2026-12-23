@@ -22,6 +22,7 @@ from agent.i18n import t
 from agent.route_note_ingest import relabel_client_history
 from persistence.conversation.messages import ConversationRequest
 from session_rules.api_payloads import history_without_audio
+from tools.results import persisted_path_line
 
 try:
     from aiohttp import web
@@ -184,6 +185,15 @@ def _cap_text(text: str, keep: int) -> str:
     return text[:keep] + "...[" + str(len(text) - keep) + " more chars]"
 
 
+def _cap_tool_text(text: str, keep: int) -> str:
+    """``_cap_text`` for a tool row. A cut before or inside a spilled output's path line would lose the
+    path or leave a wrong one, so the head then ends before that line and the whole line follows the marker."""
+    line = persisted_path_line(text)
+    if line is None or line.end() < keep:
+        return _cap_text(text, keep)
+    return _cap_text(text, min(keep, line.start())) + "\n" + line.group(0)
+
+
 def _cap_history_tool_outputs(history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
     """Copy of ``history`` with tool outputs and string tool-call arguments longer than
     ``max_chars`` cut down. Only tool rows and ``tool_calls`` blobs change; user/assistant text
@@ -198,9 +208,12 @@ def _cap_history_tool_outputs(history: list[dict[str, Any]], max_chars: int) -> 
         if not isinstance(msg, dict):
             out.append(msg)
             continue
-        content = msg.get("content")
-        if msg.get("role") == "tool" and isinstance(content, str) and len(content) > max_chars:
-            msg = {**msg, "content": _cap_text(content, max_chars)}
+        if msg.get("role") == "tool":
+            # Replay sends ``api_content`` in place of ``content``, so it gets the same cut. Never drop it:
+            # for a spilled output it is the only text that names the file.
+            long = {key: _cap_tool_text(msg[key], max_chars) for key in ("content", "api_content")
+                    if isinstance(msg.get(key), str) and len(msg[key]) > max_chars}
+            msg = {**msg, **long} if long else msg
         tool_calls = msg.get("tool_calls")
         if msg.get("role") == "assistant" and isinstance(tool_calls, list):
             capped_calls = []

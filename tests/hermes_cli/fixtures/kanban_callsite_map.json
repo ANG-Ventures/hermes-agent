@@ -29,6 +29,7 @@
    "hermes_cli.kanban_linear_out.sendable",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
+   "hermes_cli.kanban_linear_secret_release.release",
    "hermes_cli.kanban_open_pr.find_done_with_open_pr",
    "hermes_cli.kanban_placement_view.task_block",
    "hermes_cli.kanban_pr_owner.pr_card_map",
@@ -338,6 +339,7 @@
   "hermes_cli.kanban_linear_out.sendable": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
+  "hermes_cli.kanban_linear_secret_release.release": "admin",
   "hermes_cli.kanban_live_comments.handback_refusal": "local_policy",
   "hermes_cli.kanban_live_comments.poster_receipt": "local_policy",
   "hermes_cli.kanban_live_comments.record_context": "local_policy",
@@ -1079,6 +1081,32 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_out.flush",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_connect.connect_closing",
+     "count": 1,
+     "kind": "open"
+    }
+   ],
+   "_cmd_linear_release_secret": [
+    {
+     "callee": "hermes_cli.kanban_linear_secret_release.release",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db_connect.connect_closing",
+     "count": 1,
+     "kind": "open"
+    }
+   ],
+   "_cmd_linear_secrets": [
+    {
+     "callee": "hermes_cli.kanban_db_connect.linear_dry_run_copy",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

@@ -34,6 +34,7 @@ async def authority_route(monkeypatch, instance_id, executed, hold=None):
 
     monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
     runner = GatewayRunner(GatewayConfig())
+    runner.chat_queue_in_process = False  # the authority route; the fork default keeps chats off it
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
 
     async def send(chat_id, content, reply_to=None, metadata=None):

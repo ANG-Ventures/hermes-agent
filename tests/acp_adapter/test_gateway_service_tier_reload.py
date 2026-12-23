@@ -10,7 +10,7 @@ from tests.waiting import async_wait_until
 @pytest.mark.platforms('linux')
 @pytest.mark.asyncio
 @pytest.mark.parametrize('daemon', [{
-    'model': {'provider': 'openai', 'default': 'gpt-6.1-sol', 'base_url': 'https://api.openai.com/v1'},
+    'model': {'provider': 'openai', 'default': 'gpt-5.4', 'base_url': 'https://api.openai.com/v1'},
 }], indirect=True)
 async def test_peer_normal_selection_after_fast_reload_is_not_hidden_by_the_snapshot(daemon, tmp_path, model_peer):
     async with editor(daemon, tmp_path) as acp, viewer(daemon) as ws:

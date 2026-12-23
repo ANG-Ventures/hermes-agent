@@ -67,5 +67,46 @@ async def test_retry_after_a_lost_refresh_replays_the_same_rewind(tmp_path, monk
         remaining = [row['content'] for row in transcript_rows(db, ref.session_id)]
         assert remaining == ['first question', 'first answer']
         assert [call.args[0] for call in view.submit.await_args_list] == ['second question']
+        # Fork /redo: the replayed rewind was banked once, so one operation puts everything back.
+        assert len(view.mutations.undone[ref.session_id]) == 1
+        await run_command(view, '/redo', '2')
+        assert [row['content'] for row in transcript_rows(db, ref.session_id)] == [
+            'first question', 'first answer', 'second question', 'second answer']
+        assert view.mutations.undone[ref.session_id] == []
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_undo_repeated_after_a_lost_refresh_replays_although_the_session_is_already_empty(monkeypatch):
+    """The first /undo emptied the session and lost its refresh: the repeat must not stop at "no messages"."""
+    from hermes_cli import gateway_chat_confirm
+    from hermes_cli.gateway_chat_commands import run_command
+    from hermes_cli.gateway_client import GatewayClientError
+    from hermes_cli.gateway_mutations import PreparedMutations
+
+    rows, asked, sent = [{'row_id': 7, 'role': 'user', 'content': 'only question'}], [], []
+
+    async def rpc(method, **params):
+        if method == 'session.mutate':
+            sent.append(params['request_id'])
+            rows.clear()
+            return {'rewound_count': 1, 'rewound_ids': [7], 'target_message': {'content': 'only question'}}
+        if len(sent) == 1 and not rows and len(asked) == 1:
+            raise GatewayClientError('connection lost')
+        return {'messages': list(rows), 'revision': 1, 'execution_generation': 1}
+
+    async def confirm(view, count, typed):
+        asked.append((count, typed))
+        return True
+
+    monkeypatch.setattr(gateway_chat_confirm, 'confirm_undo', confirm)
+    view = SimpleNamespace(client=SimpleNamespace(rpc=rpc), session_id='s', mutations=PreparedMutations(),
+                           generation=0, prefill='')
+    with pytest.raises(GatewayClientError, match='connection lost'):
+        await run_command(view, '/undo', '')
+    await run_command(view, '/undo', '')
+    assert view.prefill == 'only question' and view.mutations.undone['s'] == [[7]]
+    assert len(sent) == 1
+    await run_command(view, '/undo', '')  # now it really is empty: said without asking
+    assert len(asked) == 2

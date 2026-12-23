@@ -216,6 +216,7 @@ def _take_dispatcher(python: str, env: Dict[str, str]) -> _Dispatcher:
     errlog = tempfile.TemporaryFile()
     try:
         proc = subprocess.Popen([python, DISPATCHER, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                # detached-spawn: ok — covered: --serve exits at stdin EOF, so its owner's death ends it
                                 stderr=errlog, process_group=0, env=env)
     except BaseException:
         errlog.close()

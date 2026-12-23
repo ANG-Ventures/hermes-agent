@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from agent.duet_receipt import is_duet_route
+from agent.duet_receipt import has_derived, is_duet_route
 from agent.redact import redact_sensitive_text
 from agent.usage_pricing import CanonicalUsage, get_pricing_entry, resolve_billing_route
 from hermes_constants import get_hermes_home
@@ -271,6 +271,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             -- Who minted route_id (S7 D1): relay | harness | cli, derived from
             -- the id's prefix by relay_headers.route_id_origin. NULL with it.
             route_id_origin TEXT,
+            -- t_10506713: the raw x-pool-served-by of an opaque-receipt fleet relay
+            -- (a proxy's own credential token, or 'none' = no attempt served); it
+            -- has no safe sub-key mapping, so sub_key stays NULL. NULL elsewhere.
+            served_by_receipt TEXT,
             -- x-hermes-call-id sent on this attempt (bridge lanes only; the
             -- bridge journal logs it, cachehop joins on it). NULL elsewhere.
             call_id TEXT,
@@ -460,7 +464,8 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
                       ("vendor", "TEXT"), ("served_provider", "TEXT"),
                       ("usage_invariant_violation", "TEXT"),
                       ("corrected_prompt_tokens", "INT"),
-                      ("upstream_requests", "INT"), ("usage_deferred", "INT")):
+                      ("upstream_requests", "INT"), ("usage_deferred", "INT"),
+                      ("served_by_receipt", "TEXT")):
         if col not in _api_existing:
             try:
                 conn.execute(f"ALTER TABLE turn_api_calls ADD COLUMN {col} {kind}")
@@ -1341,6 +1346,7 @@ def insert_api_call(
     usage: CanonicalUsage, sub_key: str | None, attribution: str,
     http_status: int | None = None, relay_synthetic: bool = False,
     route_id: str | None = None,
+    served_by_receipt: str | None = None,
     cache_write_5m: int | None = None,
     cache_write_1h: int | None = None,
     cache_ttl_requested: str | None = None,
@@ -1377,9 +1383,9 @@ def insert_api_call(
                 cache_write_1h, cache_ttl_requested, lane_family, call_id,
                 route_id_origin, vendor, served_provider,
                 usage_invariant_violation, corrected_prompt_tokens,
-                upstream_requests, usage_deferred
+                upstream_requests, usage_deferred, served_by_receipt
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                      ?, ?, ?, ?)
+                      ?, ?, ?, ?, ?)
             """,
             (turn_id, seq, ts, provider, sub_key, model,
              _measured(usage, "input_tokens"), _measured(usage, "output_tokens"),
@@ -1390,7 +1396,8 @@ def insert_api_call(
              AUX_LANE_FAMILY if aux else lane_family(provider), call_id,
              _route_id_origin(route_id), *_route_columns(provider, model)[1:],
              usage_invariant_violation, _int_or_none(corrected_prompt_tokens),
-             _int_or_none(upstream_requests), 1 if usage_deferred else None),
+             _int_or_none(upstream_requests), 1 if usage_deferred else None,
+             served_by_receipt),
         )
         _refresh_cache_monitoring(conn, turn_id)
         if conn.execute("SELECT 1 FROM turns WHERE turn_id = ?", (turn_id,)).fetchone():
@@ -2097,7 +2104,7 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT turn_id, cost_usd, is_subagent
+            SELECT turn_id, cost_usd, is_subagent, cost_receipts_json
             FROM turns
             WHERE platform = ? AND chat_id = ?
             ORDER BY ts_end DESC
@@ -2119,7 +2126,42 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
         "max_turn": dict(max_row) if max_row else None,
         "subagent_count": len(sub_rows),
         "subagent_usd": sub_total,
+        "derived_count": sum(r["cost_usd"] is not None and has_derived(r["cost_receipts_json"]) for r in rows),
     }
+
+
+def seat_history(platform: str, chat_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    """Which seat served each recorded call of one conversation (t_6bc0c975), oldest first.
+
+    Read-only. One row per physical call of the conversation's finished turns (a turn's
+    calls appear once its ``turns`` row lands); a MoA virtual parent row is skipped, its
+    children are listed. ``sub_key``, ``served_by_receipt`` and ``attribution`` are returned
+    exactly as the ledger stored them; this read adds no inference. That is NOT the same as
+    "every sub_key is a receipt": a pinned-lane row (``attribution='pinned'``) carries the
+    seat name the record path derived from the pinned provider name, not a wire receipt.
+    Filter on ``attribution='wire'`` for main-lane receipts only. Aux rows carry
+    ``attribution='aux:<task>'``, which does not say whether their ``sub_key`` came from a
+    receipt or from the pinned name. A wire call without a receipt shows
+    ``sub_key`` / ``served_by_receipt`` as None. ``limit`` keeps the NEWEST calls.
+    """
+    with _connect() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM (
+                SELECT c.turn_id, c.seq, c.ts, c.provider, c.model, c.sub_key,
+                       c.served_by_receipt, c.route_id, c.route_id_origin, c.http_status,
+                       c.attribution, t.is_subagent
+                FROM turns t
+                JOIN turn_api_calls c ON c.turn_id = t.turn_id
+                WHERE t.platform = ? AND t.chat_id = ?
+                  AND NOT (c.sub_harness IS NOT NULL AND c.parent_call_id IS NULL)
+                ORDER BY c.ts DESC, c.turn_id DESC, c.seq DESC
+                LIMIT ?
+            ) ORDER BY ts, turn_id, seq
+            """,
+            (platform or "", chat_id or "", int(limit)),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def top_turns(n: int = 5, since_days: int = 30) -> list[dict[str, Any]]:

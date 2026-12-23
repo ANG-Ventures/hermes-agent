@@ -18,6 +18,12 @@ class TestAnnotateFailureBasics:
         assert "126" in annotate_failure("./run.sh", 126, "")
         assert "timeout" in annotate_failure("sleep 999", 124, "")
 
+    def test_timeout_hint_quotes_the_enforced_cap(self, monkeypatch):
+        import tools.terminal_tool as tt
+
+        monkeypatch.setattr(tt, "_effective_foreground_max_timeout", lambda: (123, False))
+        assert "(foreground max 123s)" in annotate_failure("sleep 999", 124, "")
+
     def test_unknown_failure_returns_none(self):
         assert annotate_failure("./x", 1, "some unrecognized error") is None
 

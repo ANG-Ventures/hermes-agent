@@ -224,6 +224,10 @@ def rewrite_pruned_rows(holder: StoreHolder, session_id: str, changes: list[tupl
                 replacement.get("tool_calls")), timestamp, keep_reasoning=role == "assistant")
             changed: list[str] = [column for column, old, new in zip(_MESSAGE_ROW_COLUMNS, before, after)
                        if old != new and column not in _PRUNE_FIXED_COLUMNS]
+            if "content" in changed and row["api_content"] is not None:
+                # Replay sends the sidecar instead of ``content``. The live dict need not carry the one an
+                # earlier release stamped on a spilled tool row, so the diff above cannot see it (fork).
+                changed = [c for c in _MESSAGE_ROW_COLUMNS if c in changed or c == "api_content"]
             if changed:
                 updates.append((int(row["id"]), changed, [
                     value for column, value in zip(_MESSAGE_ROW_COLUMNS, after) if column in changed],

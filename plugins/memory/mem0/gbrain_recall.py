@@ -374,7 +374,9 @@ def gbrain_search(query: str, *, limit: int, min_score: float, deadline_s: float
         body = json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "search",
-                       "arguments": {"query": query, "limit": int(limit)}},
+                       # Lean rows (the remote default) drop `fused_score`, the scale min_score is written for, and
+                       # `page_id`. `fields` asks for whole rows on this call only; include_meta does not restore them.
+                       "arguments": {"query": query, "limit": int(limit), "fields": "full"}},
         }).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {token}",

@@ -1235,16 +1235,18 @@ def test_admin_api_key_is_scrubbed_from_tool_output_after_initialize(monkeypatch
     monkeypatch.delenv("MEM0_ADMIN_API_KEY", raising=False)
     try:
         monkeypatch.setenv("HERMES_HOME", str(home_a))
-        assert nonce in redact.redact_sensitive_text(cat_output, force=True)  # shape passes miss it
+        # A bare value: the shape passes mask the ``"admin_api_key": …`` field itself since upstream fb637f5bc8.
+        bare = f"the admin value is {nonce} for this host"
+        assert nonce in redact.redact_sensitive_text(bare, force=True)  # shape passes miss it
 
         Mem0MemoryProvider().initialize("test-session")
 
-        for text in (cat_output, f"ADMIN_API_KEY={nonce}", f"X-API-Key: {nonce}"):
+        for text in (bare, cat_output, f"ADMIN_API_KEY={nonce}", f"X-API-Key: {nonce}"):
             assert nonce not in redact.redact_sensitive_text(text)
             assert nonce not in redact.redact_terminal_output(text, "cat mem0.json")
         # Another profile's output is not scrubbed with this profile's key.
         monkeypatch.setenv("HERMES_HOME", str(home_b))
-        assert nonce in redact.redact_sensitive_text(cat_output, force=True)
+        assert nonce in redact.redact_sensitive_text(bare, force=True)
     finally:
         monkeypatch.setenv("HERMES_HOME", str(home_a))
         redact.clear_vault_redaction_values()

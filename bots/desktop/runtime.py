@@ -542,9 +542,10 @@ def published_env() -> dict[str, str]:
 
     Pure file reads on the common path: this is called from every browser / cua-driver env builder, so it
     must not load config (that initializes HERMES_HOME). A sandbox-hosted screen leaves a host-side marker at
-    start; only its presence routes to the sandbox probe."""
+    start; it routes to the sandbox probe unless this process's terminal is local (then another process wrote it, and
+    this host's own screen is the one to read)."""
     from bots.desktop import sandbox_host
-    if sandbox_host._read_marker():
+    if sandbox_host._read_marker() and placement._terminal_backend() != "local":
         return _sandbox_published_env()
     if _launcher_pid() is None:
         return {}
@@ -871,8 +872,13 @@ def _spawn_and_wait(sd: Path, wait_seconds: float) -> DesktopStatus:
 
 def _sandbox_env(*, create: bool):
     """The terminal environment hosting this profile's screen, or None. ``create=False`` for status probes
-    (a status call must never build a container)."""
-    return placement.terminal_environment(create=create)
+    (a status call must never build a container).
+
+    A local terminal hosts no sandbox screen. The marker lives in the profile's home, so a kanban worker on an ssh
+    pool host leaves one that the same profile's local gateway also reads; probing LocalEnvironment for it raised
+    "cannot exec argv" and failed every browser_navigate there (t_3c7b0ae4)."""
+    env = placement.terminal_environment(create=create)
+    return None if getattr(env, "is_local", False) else env
 
 
 def _start_in_sandbox(wait_seconds: float) -> DesktopStatus:

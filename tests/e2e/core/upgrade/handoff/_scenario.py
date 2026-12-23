@@ -374,6 +374,10 @@ def run(column: str, root: Path) -> SimpleNamespace:
             # relaunched gateway.
             model.release.set()
             o.ident = X.settle_gateway(inst, o.old_pid)
+            if o.ident:
+                # The control socket answers ``identify`` before the boot preload and the adapters, so the
+                # API port opens seconds later (about 7 s on a hosted runner). If it never does, the chat fails.
+                _quiet_wait(lambda: X.health(inst.port), timeout=60, what="the relaunched gateway's /health")
             o.chat_after = X.chat(inst.port, "hello after the update") if o.ident else (0, "")
             o.card2 = create_card(inst, "created after the update")
 

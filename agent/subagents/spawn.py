@@ -2931,7 +2931,11 @@ def _run_single_child(
         # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
         from tools import delegate_pool_placement as _dpp
 
-        _pool_lease, _pool_note = _dpp.acquire(child_task_id, getattr(child, "_delegate_placement", None))
+        _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
+            child_task_id, getattr(child, "_delegate_placement", None),
+            cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
+            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report))
+        child._placement_label = _pool_outcome.label
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             child._delegate_resume = None  # its workspace is on the leased host: nothing here to continue from
@@ -4208,6 +4212,12 @@ def _build_durable_background_spec(
     }, str(boot_id)
 
 
+def _studio_paused() -> bool:
+    """The Studio agent pause is on: a unit gets no process of its own here, its children wait in this one."""
+    from hermes_cli import studio_agent_pause
+    return studio_agent_pause.state() is not None
+
+
 def _terminal_session_isolated() -> bool:
     """The terminal backend keys a sandbox per live session (``_SessionScope.session_isolated``).
     Unreadable counts as isolated: the unit then stays in-process, the pre-detached behaviour."""
@@ -4396,6 +4406,15 @@ def _build_children(
             _discard_built_children(children, parent_agent)
             raise
     return children, None
+
+
+def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) -> None:
+    """A child held by the Studio agent pause is alive (no stale monitor may end it) and says why; ``report`` also
+    puts the line on the parent's progress feed."""
+    with _quiet("placement wait: activity not touched"):
+        child._touch_activity(text, progress=False)
+    if report and progress_cb:
+        _safe_progress(progress_cb, "subagent.text", preview=text + "\n")
 
 
 def _attach_placement(child: Any, task: Any) -> None:
@@ -5395,10 +5414,13 @@ def _delegate_task_impl(
         # status update. The files are retained (retention pruning happens on
         # future dispatches) — they double as the full-fidelity operational
         # record alongside the summary spill files.
+        _placement_labels = {_i: getattr(_c, "_placement_label", None) for _i, _t, _c in children}
         for entry in results:
             if (entry.get("route") or {}).get("refused"):
                 continue  # settled at dispatch (_settle_refused_transcripts)
             _idx = entry.get("task_index", -1)
+            if isinstance(_placement_labels.get(_idx), str):
+                entry["placement"] = _placement_labels[_idx]
             _w = (
                 live_writers[_idx]
                 if isinstance(_idx, int) and 0 <= _idx < len(live_writers)
@@ -5662,7 +5684,7 @@ def _delegate_task_impl(
         # processes, so a detached worker would land in a fresh "default" sandbox without the session's files.
         # A signing grant is bound to these in-process children's sessions (t_4548202f): it stays in-process too.
         if _kanban is None and _durable_spec is not None and _get_detached_background() and not _has_fork_child \
-                and not sign_grants and not _terminal_session_isolated():
+                and not sign_grants and not _terminal_session_isolated() and not _studio_paused():
             from tools.delegate_detached import spawn_mode
 
             if spawn_mode() != "degraded":
@@ -5747,6 +5769,12 @@ def _delegate_task_impl(
                 # back in-process (t_7e0f9dab).
                 _runtime = kanban_launch_runtime(dispatch["delegation_id"], _KANBAN_LAUNCH_WAIT_SECONDS)
                 payload["runtime"] = _runtime or "kanban (spawn pending)"
+            from tools.delegate_pool_placement import dispatch_label
+
+            # Index-aligned with goals: where each child's terminal/file commands run.
+            payload["placement"] = [
+                "none (not started)" if str(_runtime or "").startswith("none") else dispatch_label(t.get("placement"))
+                for t in task_list]
             if _kanban is not None and (_runtime in (None, KANBAN_SPAWNED_RUNTIME)
                                         or str(_runtime).startswith("detached")):
                 payload["control_hint"] = (

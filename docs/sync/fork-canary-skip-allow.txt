@@ -1,0 +1,113 @@
+# Fork canary lane: the only skips that do not turn it red (scripts/hermes_parity/canary_lane.py).
+# <exact id of one test> | <platform it needs> | <why it cannot run elsewhere>
+# Platforms: linux, macos, windows (no excuse for a skip on that system itself), fleet-host, sqlite-wal, load-dependent.
+# macos and fleet-host entries run on every deploy: `canary-lane --only-platform` in the Studio's deploy gate
+# (hermes-home fleet/continuity-regression.sh). windows entries run nowhere: no fleet gateway runs on Windows.
+# sqlite-wal: a Python whose SQLite is safe for WAL. <id> | sqlite-wal | <error text> | <why>: where it is not, the
+# entry also excuses a FAILURE whose assertion error holds that text. Any other failure of the test stays red.
+tests/gateway/test_kanban_boomerang_yes_verbs.py::test_cross_repo_the_writers_read_gate_skips_only_the_executors_own_claim | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/gateway/test_restart_cascade.py::test_no_spawn_without_write_flag_plants_no_breadcrumb | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
+tests/gateway/test_restart_cascade.py::test_roundtrip_real_script_writes_breadcrumb_gate_marks | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
+tests/gateway/test_restart_cascade.py::test_roundtrip_script_boot_id_matches_real_producer | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
+tests/gateway/test_restart_cascade.py::test_roundtrip_script_dead_pid_writes_no_breadcrumb | fleet-host | runs safe-restart.py from the installed fleet skills, which are not in this repo
+tests/hermes_cli/test_failure_ownership_dispatch_arm.py::test_home_toggle_is_the_switch_observe_failure_reads | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_close_on_main.py::test_the_five_bodies_are_refused_by_the_real_checker[t_2bbc7cad] | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_close_on_main.py::test_the_five_bodies_are_refused_by_the_real_checker[t_45059ace] | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_close_on_main.py::test_the_five_bodies_are_refused_by_the_real_checker[t_6ebf4b65] | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_close_on_main.py::test_the_five_bodies_are_refused_by_the_real_checker[t_b681a0e3] | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_close_on_main.py::test_the_five_bodies_are_refused_by_the_real_checker[t_f7dd47d3] | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_headroom_placement.py::test_vendored_placement_matches_canonical | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_load_gate_utilization.py::test_vendored_admission_is_the_canonical_bytes | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_pr_intent.py::test_parity_with_hermes_home_library_when_present | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/hermes_cli/test_kanban_unified_admit.py::test_vendored_admission_demand_matches_canonical | fleet-host | reads a file of hermes-home, a private repository this CI has no copy of
+tests/context_engine/test_media_token_rates.py::test_document_cost_scales_with_pages[12] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_document_cost_scales_with_pages[1] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_document_cost_scales_with_pages[40] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_host_and_lcm_agree_on_documents[1] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_host_and_lcm_agree_on_documents[40] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_multipage_pdf_is_no_longer_undercounted | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_parsers_agree_across_both_implementations | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_parsing_is_bounded_on_a_large_payload | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_pdf_page_count_is_exact_on_real_pdfs[12] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_pdf_page_count_is_exact_on_real_pdfs[1] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/context_engine/test_media_token_rates.py::test_pdf_page_count_is_exact_on_real_pdfs[40] | macos | builds its PDF with macOS cupsfilter; the Linux one has no default printer file and paginates differently
+tests/gateway/test_checkout_admission.py::test_macos_create_time_is_stable | macos | marked platforms("macos"): process create time from the macOS kernel
+tests/hermes_cli/test_kanban_worker_cpu_priority.py::test_idle_prefix_puts_forked_and_execed_descendants_in_darwin_bg | macos | needs macOS taskpolicy
+tests/hermes_cli/test_kanban_worker_cpu_priority.py::test_nproc_limited_spawn_takes_posix_spawn_not_fork_exec | macos | marked platforms("macos"): the posix_spawn path of a limited worker
+tests/hermes_cli/test_kanban_worker_cpu_priority.py::test_taskpolicy_prefix_keeps_the_worker_pid | macos | needs macOS taskpolicy
+tests/hermes_cli/test_kanban_workspace_admission_spelling.py::test_mounted_root_admits_every_spelling_under_the_recorded_root[case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_admission_spelling.py::test_mounted_root_admits_every_spelling_under_the_recorded_root[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_admission_spelling.py::test_mounted_root_admits_every_spelling_under_the_recorded_root[nfd] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_admission_spelling.py::test_physically_vanished_root_refuses_every_spelling[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_admission_spelling.py::test_unmounted_root_refuses_every_spelling[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_artifact_spelled_in_other_case_is_still_copied | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_audit_log_escapes_target_spelled_in_other_case | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_case_sensitive_mount_boundary_does_not_inherit_parent_case_rule | macos | needs macOS hdiutil to mount a case-sensitive volume
+tests/hermes_cli/test_kanban_workspace_retention.py::test_conn_on_board_file_in_other_spelling_is_that_board[case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_conn_on_board_file_in_other_spelling_is_that_board[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_cwd_probe_matches_candidate_spelled_differently[case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_cwd_probe_matches_candidate_spelled_differently[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_cwd_probe_matches_candidate_spelled_differently[nfc] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_equivalent_pin_is_accepted_and_gc_reaps[case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_equivalent_pin_is_accepted_and_gc_reaps[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_convention_owner_in_other_spelling_retains_live_work[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_convention_owner_in_other_spelling_retains_live_work[leaf-case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_convention_owner_in_other_spelling_retains_live_work[root-case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_convention_owner_in_other_spelling_retains_live_work[stored-path] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_never_deletes_distinct_case_sensitive_directory | macos | needs macOS hdiutil to mount a case-sensitive volume
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_reaps_managed_directory_on_case_sensitive_mount | macos | needs macOS hdiutil to mount a case-sensitive volume
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[disk-case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[disk-firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[disk-nfc] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[env-case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[env-firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_kanban_workspace_retention.py::test_gc_retains_candidate_when_home_env_is_spelled_differently[env-nfc] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_nested_live_dir_card_stored_in_other_case_retains_candidate | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_noncanonical_pin_identity_preserves_sqlite_shared_lock | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_owner_row_spelled_differently_still_owns | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_sandbox_with_native_pin_in_other_case_still_refuses | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_scratch_row_stored_in_other_case_is_reaped | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_workspaces_root_in_other_spelling_is_never_managed[case] | macos | needs a filesystem that aliases case and Unicode spellings (APFS)
+tests/hermes_cli/test_kanban_workspace_retention.py::test_workspaces_root_in_other_spelling_is_never_managed[firmlink] | macos | needs the macOS /System/Volumes/Data firmlink
+tests/hermes_cli/test_post_update_expose_cli.py::test_direct_packaged_cli_exposes_shims_before_electron | macos | marked platforms("macos"): the packaged macOS app
+tests/hermes_cli/test_worktree_cache.py::test_cow_probe_keeps_one_source_and_leaves_nothing_else | macos | needs a filesystem that clones files (APFS); the hosted runner has ext4
+tests/hermes_cli/test_worktree_cache.py::test_edits_in_a_clone_never_reach_the_template | macos | needs a filesystem that clones files (APFS); the hosted runner has ext4
+tests/tools/test_file_operations_lint_shell.py::test_parse_check_uses_system_bash_32_on_macos | macos | marked platforms("macos"): the system bash 3.2
+tests/tools/test_pkill_argorder_guard.py::test_bsd_pgrep_really_treats_trailing_options_as_patterns | macos | the trap is how BSD pgrep parses its arguments; Linux pgrep differs
+tests/tools/test_spawn_nofork.py::test_child_signal_dispositions_match_popen[SIG_DFL] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_child_signal_dispositions_match_popen[SIG_IGN] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_execute_does_not_fork_and_keeps_cwd_env_stdin | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_exported_functions_preserved_without_overriding_cwd | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_inheritable_fds_are_not_passed_to_the_child[False] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_inheritable_fds_are_not_passed_to_the_child[True] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_kill_process_takes_down_grandchildren | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_late_inheritable_fd_is_closed | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_launch_errors_raise_from_the_constructor_like_popen[False] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_launch_errors_raise_from_the_constructor_like_popen[True] | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_new_session_and_same_session | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_parse_check_does_not_fork | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_run_bash_leads_new_session_in_cwd | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_run_input_and_conflicts | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_run_nofork_timeout_does_not_wait_for_descendants | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_setup_failure_falls_back_for_the_life_of_the_process | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_symlinked_cwd_matches_plain_popen | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_timeout_returns_124_and_reaps_the_group | macos | the fork-free posix_spawn path exists only on macOS
+tests/tools/test_spawn_nofork.py::test_wrapped_execute_child_signature | macos | the fork-free posix_spawn path exists only on macOS
+tests/cron/test_cron_script.py::TestRunJobScript::test_windows_uv_venv_python_script_bypasses_launcher | windows | no fleet gateway runs on Windows, so this runs nowhere: the uv venv launcher shim exists only there
+tests/hermes_cli/test_kanban_db.py::test_cross_process_init_lock_uses_windows_byte_range_lock | windows | no fleet gateway runs on Windows, so this runs nowhere: the lock is msvcrt byte-range locking
+tests/hermes_cli/test_post_update_expose_cli.py::test_windows_converges_on_the_installer_user_bin[False] | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows installer's user bin directory
+tests/hermes_cli/test_post_update_expose_cli.py::test_windows_converges_on_the_installer_user_bin[True] | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows installer's user bin directory
+tests/tools/test_delegate_detached_safety.py::test_windows_runs_detached_units_in_process | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows fallback of detached units
+tests/hermes_cli/test_post_update_expose_cli.py::test_environment_block_reader_counts_utf16_units | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_inherited_home_reference_expands_from_the_console_environment[%LOCALAPPDATA%\\hermes-data-LOCALAPPDATA] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_inherited_home_reference_expands_from_the_console_environment[~\\hermes-data-USERPROFILE] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_installed_checkout_takes_its_commands_back | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_new_console_environment_ignores_this_process | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_review_tree_leaves_the_installed_commands_alone[cmd] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_review_tree_leaves_the_installed_commands_alone[exe] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_review_tree_publishes_where_no_working_command_exists | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_sandbox_home_keeps_its_launchers_off_the_user_path | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_the_home_new_consoles_use_registers_its_bin[None] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_the_home_new_consoles_use_registers_its_bin[hermes_home1] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_the_home_new_consoles_use_registers_its_bin[hermes_home2] | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there
+tests/hermes_cli/test_post_update_expose_cli.py::test_unknown_console_environment_leaves_the_user_path | windows | no fleet gateway runs on Windows, so this runs nowhere: the user PATH registry value and launchers exist only there

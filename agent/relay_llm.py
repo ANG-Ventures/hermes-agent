@@ -682,7 +682,7 @@ class AnthropicStreamAccumulator:
                 with contextlib.suppress(TypeError, ValueError):
                     partial = json.loads(partial)
                 block["input"] = partial
-        return {**self._message, "content": blocks}
+        return {**self._message, "content": blocks}  # sidecar-exempt: provider response, not a transcript row
 
     def response(self, base: Any = None) -> Any:
         """Return the attribute-shaped response consumed by Hermes."""
@@ -690,7 +690,7 @@ class AnthropicStreamAccumulator:
         content = assembled.pop("content", [])
         merged = {**_jsonable_dict(base), **assembled}
         if content or "content" not in merged:
-            merged["content"] = content
+            merged["content"] = content  # sidecar-exempt: provider response, not a transcript row
         return _namespace(merged)
 
 

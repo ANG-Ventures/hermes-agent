@@ -542,7 +542,7 @@ def test_gateway_does_not_evict_an_aggregator_slot_default_every_turn(vhome):
     _write_view(vhome, {"kimi": "kimi-k3.1-pro"})
     evicted = []
     gw = SimpleNamespace(_is_intentional_model_switch=lambda *a: False,
-                         _fallback_baseline_model=lambda *a: "kimi",
+                         _fallback_baseline_model=lambda *a, **k: "kimi",
                          _evict_cached_agent=evicted.append)
     agent = SimpleNamespace(model="moonshotai/kimi-k3.1-pro", provider="openrouter")
     ctx = SimpleNamespace(session_key="s1", source=None, agent_holder=[agent], result_holder=[{}])

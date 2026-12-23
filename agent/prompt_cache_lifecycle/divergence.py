@@ -46,7 +46,7 @@ def _rendered(value: Any) -> Any:
         content = rendered.get("content")
         part = content[0] if isinstance(content, list) and len(content) == 1 else None
         if isinstance(part, dict) and part.keys() == {"type", "text"} and part["type"] == "text":
-            rendered["content"] = part["text"]
+            rendered["content"] = part["text"]  # sidecar-exempt: a rendered copy that is only compared
         return rendered
     if isinstance(value, list):  # a Bedrock cachePoint is its own list item: drop the emptied block
         return [_rendered(v) for v in value if not (isinstance(v, dict) and v and all(_is_marker(k, x) for k, x in v.items()))]

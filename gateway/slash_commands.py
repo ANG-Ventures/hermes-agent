@@ -1688,7 +1688,8 @@ class GatewaySlashCommandsMixin(
 
         def _state(enabled: bool) -> str:
             return t("gateway.footer.state_on") if enabled else t("gateway.footer.state_off")
-        if arg in {"status", "?"}:
+        # on/off when already in that state answers like status: saving would rewrite the file for nothing.
+        if arg in {"status", "?"} or _FOOTER_STATE_BY_ARG.get(arg) == effective["enabled"]:
             return t("gateway.footer.status", state=_state(effective["enabled"]),
                      fields=", ".join(effective.get("fields") or []), platform=platform_key)
         if arg and arg not in _FOOTER_STATE_BY_ARG:

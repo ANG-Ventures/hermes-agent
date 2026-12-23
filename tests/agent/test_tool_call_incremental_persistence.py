@@ -62,6 +62,15 @@ def _remove_agent_homes():
 
 
 @pytest.fixture(autouse=True)
+def _no_swallowed_tool_repersist_failure(caplog):
+    """The in-place tool-row re-persist logs its failure and carries on (a lost sidecar must not fail the
+    flush), so a broken call is invisible to assertions about the turn: 11 weeks of it were (t_b659ba64)."""
+    yield
+    swallowed = [r.getMessage() for r in caplog.get_records("call") if "tool api_content re-persist" in r.getMessage()]
+    assert not swallowed, swallowed
+
+
+@pytest.fixture(autouse=True)
 def _disable_background_titles(monkeypatch):
     # Persistence assertions must not race a title worker writing to pytest capture.
     monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *args, **kwargs: None)

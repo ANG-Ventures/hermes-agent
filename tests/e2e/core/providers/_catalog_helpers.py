@@ -249,6 +249,9 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            # The gateway's periodic model-catalog refresh fetches catalog, OpenRouter and Nous hosts
            # on its own clock; a slow turn overlapping it reads as foreign-provider egress.
            "model_catalog": {"enabled": False},
+           # One home per provider, and each leaves an auto-started gateway behind: at the default ten idle
+           # minutes 40 of them pile up (12 GB, and the kernel ends the run).
+           "gateway": {"unmanaged_idle_exit_seconds": 5},
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     select_test_dependencies(home / ".hermes", REPO_ROOT)

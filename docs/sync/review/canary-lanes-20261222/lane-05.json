@@ -1,0 +1,503 @@
+[
+ {
+  "id": "NOTE",
+  "feature": "History only: docs/sync/fork-features.json is authoritative",
+  "nodeids": [],
+  "consumers": [],
+  "not_covered": [
+   "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+  ]
+ },
+ {
+  "id": "K01",
+  "feature": "Kanban pool placement: which host runs a card, carried worktree, one scorer, one reason vocabulary",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_worker_boot_remembers_its_host_when_env_files_drop_the_placement"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_card_is_not_started_on_a_host_that_lacks_its_skills_capability"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_spawned_worker_is_told_the_cards_requirements_and_route_hash"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_create_stores_a_portable_worktree_and_says_so"
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/main.py::_capture_kanban_placement",
+    "red": true,
+    "failure": "AssertionError: a placed worker that lost its placement must be counted, not silent",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_worker_boot_remembers_its_host_when_env_files_drop_the_placement"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_attached_skill_gap",
+    "red": true,
+    "failure": "the card whose skill needs the browser was started on ace-ai: two starts, expected one",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_card_is_not_started_on_a_host_that_lacks_its_skills_capability"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_default_spawn",
+    "red": true,
+    "failure": "AssertionError: assert None == ['browser-session']",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_spawned_worker_is_told_the_cards_requirements_and_route_hash"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_create",
+    "red": true,
+    "failure": "assert 'workspace rewritten:' in ('Created t_fc35142c  (ready, assignee=alpha)\\n' + '\\n⚠  t_fc35142c has no home session (no session identity, no homed --parent): its lifecycle lines fall back to #logs ... dispatcher (tick interval 60s by d",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_create_stores_a_portable_worktree_and_says_so"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K03",
+  "feature": "Kanban admission: load gate, fleet priority door, spend brake, process bounds",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_resource_verb_records_lists_and_holds_the_closeout"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_edit_asap_marks_the_card_for_an_operator_only"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_memory_guard_fwa.py::test_fleet_admission_with_the_load_gate_off_keeps_the_memory_guards",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_resource",
+    "red": true,
+    "failure": "AssertionError: assert 'recorded container rig-1 on local' in ''",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_resource_verb_records_lists_and_holds_the_closeout"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db.py::SqliteRecordStore.set_asap",
+    "red": true,
+    "failure": "AssertionError: assert 0 == 1",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_edit_asap_marks_the_card_for_an_operator_only"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::fleet_admission_active",
+    "red": true,
+    "failure": "AssertionError: assert ['t_70ff5677'... 't_c1770dac'] == []",
+    "red_test": "tests/hermes_cli/test_kanban_memory_guard_fwa.py::test_fleet_admission_with_the_load_gate_off_keeps_the_memory_guards"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K04",
+  "feature": "Kanban dispatch pause, fleet pause hold, drained and unknown pins",
+  "nodeids": [
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_worker_pool.py::test_prose_host_line_with_a_pool_is_refused",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_worker_pool.py::test_typo_pin_is_refused_with_one_comment_per_park",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_worker_pool.py::test_unknown_pin_blocks_the_card_naming_the_accepted_spellings",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked",
+    "red": true,
+    "failure": "AssertionError: assert 'ready' == 'blocked'",
+    "red_test": "tests/hermes_cli/test_kanban_worker_pool.py::test_prose_host_line_with_a_pool_is_refused"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K05",
+  "feature": "Kanban survivors: work is captured to a durable git ref before a workspace is reclaimed",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_complete_refuses_a_superseder_that_lacks_the_prs_content"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_dispatch_skips_kanban_db",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_forwards_the_git_clone_options_workers_use",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_filter_is_kept_when_there_is_no_mirror",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_public_mirror_owner_clone_borrows_from_a_mirror",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_pushes_not_pushed_survivor_and_comments_ref",
+    "existing": true,
+    "covers": "the durable git ref: red when kanban_survivor.py stops calling push_unpushed_survivor before it deletes the workspace"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_held_done_card_is_captured_verified_and_deleted",
+    "existing": true,
+    "covers": "red when the saved archive does not hold the deleted files"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_capture_whose_sha_does_not_verify_keeps_the_tree",
+    "existing": true,
+    "covers": "red when kanban_reclaim.py::capture stops verifying the saved archive"
+   },
+   {
+    "nodeid": "tests/kanban/test_workspace_reclaim.py::test_tree_changed_after_capture_is_held",
+    "existing": true,
+    "covers": "red when kanban_survivor.py stops re-checking the tree (verify_unchanged) before it deletes"
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_complete",
+    "red": true,
+    "failure": "AssertionError: assert ('cannot complete t_3a37e33b: ' in 'note: no session identity — home-session guard skipped\\nkanban: done refused: --superseded-by names a commit that doe.... Name the commit that landed the content (or wait for it to ",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_complete_refuses_a_superseder_that_lacks_the_prs_content"
+   },
+   {
+    "consumer": "hermes_cli/kanban_ops.py::_cmd_reclaim_workspaces",
+    "red": true,
+    "failure": "AssertionError: assert [] == [('t_a81fedbd...uld-reclaim')]",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_base_check_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_clone_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_reclaim_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K06",
+  "feature": "Kanban PR handoff gates: open PR is review, freshness, one card per PR, head drift, draft hold, after-merge edges",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[complete]"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[request-review]"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_dispatch_skips_kanban_db",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_cli_forwards_the_git_clone_options_workers_use",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_filter_is_kept_when_there_is_no_mirror",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_clone.py::test_public_mirror_owner_clone_borrows_from_a_mirror",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_link_tool_tells_the_model_what_the_edge_waits_for"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_notifier_reads_pr_state_so_a_merged_card_is_not_posted_as_a_block"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_fork_head_with_same_branch_name_uses_push_time_not_base_start_head",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_incident_replay_pr_at_32m_kill_at_90m_is_review",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_no_start_head_fresh_push_is_review",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_old_commit_pushed_during_run_is_a_handback",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_pr_head_differs_from_start_head_is_review",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_timeout_handback.py::test_pr_on_page_two_is_found",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_home_lint_names_a_done_card_whose_pr_is_still_open"
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_complete",
+    "red": true,
+    "failure": "AssertionError: assert 'cannot complete t_862afa25: handback cites 3e355903, PR head is 49c80152d5b4' in 'note: no session identity — home-session guard skipped\\nkanban: handback cites 3e355903, PR head is 49c80152d5b4 (ANG...head.sha`), re",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[complete]"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_request_review",
+    "red": true,
+    "failure": "AssertionError: assert 'cannot request review for t_cdb41ee7: handback cites 3e355903, PR head is 49c80152d5b4' in 'note: no session identity — home-session guard skipped\\nkanban: handback cites 3e355903, PR head is 49c80152d5b4 (ANG...head",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[request-review]"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_base_check_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_clone_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_reclaim_setup",
+    "red": true,
+    "failure": "SystemExit: 2 (argparse no longer knows the verb's arguments)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::kanban_command",
+    "red": true,
+    "failure": "json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
+   },
+   {
+    "consumer": "tools/kanban_tools.py::_handle_link",
+    "red": true,
+    "failure": "KeyError: 'gate'",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_link_tool_tells_the_model_what_the_edge_waits_for"
+   },
+   {
+    "consumer": "gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._kanban_notifier_watcher_loop._collect",
+    "red": true,
+    "failure": "AssertionError: assert ('Kanban t_75241e26 landed' in '🛑 [default] Kanban t_75241e26 review requested changes/BLOCK: p99 under 200ms for one hour — reviewer @human:apollo → implementer @builder')",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_notifier_reads_pr_state_so_a_merged_card_is_not_posted_as_a_block"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::timed_out_handback_pr",
+    "red": true,
+    "failure": "AssertionError: assert 'ready' == 'review'",
+    "red_test": "tests/hermes_cli/test_kanban_timeout_handback.py::test_fork_head_with_same_branch_name_uses_push_time_not_base_start_head"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_home_lint",
+    "red": true,
+    "failure": "AssertionError: assert 0 == 1",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_home_lint_names_a_done_card_whose_pr_is_still_open"
+   }
+  ],
+  "not_covered": []
+ },
+ {
+  "id": "K07",
+  "feature": "Kanban evidence gates on complete, block, comment and review",
+  "nodeids": [
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_existing_candidate_reopen_can_be_sent_back",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata0-expected_identity0]",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata1-expected_identity1]",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata2-expected_identity2]",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_refuses_the_card_with_no_wake_and_still_schedules_the_other"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_schedule_atomic.py::test_schedule_requires_wake_and_commits_it_atomically",
+    "existing": true
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_usage_error_prints_the_whole_verb_schema_then_the_cause"
+   },
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_reason_that_reads_as_a_close_gate_is_refused_before_the_park"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_close_on_guard.py::test_block_reason_is_refused_before_the_transition",
+    "existing": true
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban_db.py::reopen_task",
+    "red": true,
+    "failure": "KeyError: 'implementer_run_id'",
+    "red_test": "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_existing_candidate_reopen_can_be_sent_back"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_schedule (kanban_lifecycle_guards)",
+    "red": true,
+    "failure": "AssertionError: assert 'cannot schedule t_2defc669: needs --at, --now or unblock_when: event:<name>' in 'note: no session identity — home-session guard skipped\\nkanban: scheduled needs a wake time (--at or --now) or unblock_when: event:<nam",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_refuses_the_card_with_no_wake_and_still_schedules_the_other"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db.py::schedule_task",
+    "red": true,
+    "failure": "sqlite3.IntegrityError: scheduled needs a wake time",
+    "red_test": "tests/hermes_cli/test_kanban_schedule_atomic.py::test_schedule_requires_wake_and_commits_it_atomically"
+   },
+   {
+    "consumer": "hermes_cli/kanban_parser.py::_schema_on_usage_error._SchemaOnError.error",
+    "red": true,
+    "failure": "assert 'kanban complete input: required task_id, summary; optional --json <metadata object>, --survivor-pr, --superseded-by, ...s kanban complete <task_id> --body \"<what was done + evidence>\" --json \\'{\"pr_url\": \"https://github.com/o/r/pull",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_usage_error_prints_the_whole_verb_schema_then_the_cause"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_block (kanban_close_on_guard)",
+    "red": false,
+    "failure": "stays green when only this call is removed; see not_covered"
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_schedule (kanban_close_on_guard)",
+    "red": false,
+    "failure": "stays green when only this call is removed; see not_covered"
+   }
+  ],
+  "not_covered": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_block",
+    "producer": "hermes_cli.kanban_close_on_guard",
+    "reason": "redundant call site: kanban_db._validate_comment_args runs the same check_comment two statements later and refuses with the same text before the block lands, so removing only the _cmd_block call changes nothing a caller sees. The refusal itself is covered: with both checks removed tests/hermes_cli/test_kanban_close_on_guard.py::test_block_reason_is_refused_before_the_transition goes red."
+   },
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_schedule",
+    "producer": "hermes_cli.kanban_close_on_guard",
+    "reason": "redundant call site, same second check in kanban_db._validate_comment_args. The refusal itself is covered: with both checks removed tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_reason_that_reads_as_a_close_gate_is_refused_before_the_park goes red."
+   }
+  ]
+ },
+ {
+  "id": "K08",
+  "feature": "Kanban mint gates: overlap, requires words, retired repo, skill resolve, mint lint, needs record",
+  "nodeids": [
+   {
+    "nodeid": "tests/fork_canaries/test_fork_canary_kanban_no_worker.py::test_dispatch_tick_journals_a_stranded_operator_only_card"
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked",
+    "red": true,
+    "failure": "assert (0 == 1)",
+    "red_test": "tests/fork_canaries/test_fork_canary_kanban_no_worker.py::test_dispatch_tick_journals_a_stranded_operator_only_card"
+   }
+  ],
+  "not_covered": [
+   {
+    "consumer": "the six mint gates in the feature sentence: overlap, requires words, retired repo, skill resolve, mint lint, needs record",
+    "reason": "this canary covers only the stranded-card report of hermes_cli.kanban_no_worker, the one consumer the audit named for this item. It runs none of the six mint gates, so a merge that drops one of them leaves it green."
+   }
+  ]
+ },
+ {
+  "id": "K21",
+  "feature": "Kanban review policy: milestone-only review, round cap, settings read from the board home",
+  "nodeids": [
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event",
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_defaults_to_human_kind",
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_records_machine_kind",
+    "existing": true,
+    "covers": "only the operator_kind field on an operator send-back (be5eaf763)"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_load_gates.py::test_milestone_only_completes_slice_cards_in_place",
+    "existing": true,
+    "covers": "milestone-only review: red when kanban_db.py::request_review loses its review_policy branch"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_load_gates.py::test_round_cap_blocks_fourth_round_for_orchestrator",
+    "existing": true,
+    "covers": "round cap: red when kanban_db.py::request_review loses its max_review_rounds check"
+   },
+   {
+    "nodeid": "tests/hermes_cli/test_kanban_review_policy_home.py::test_board_home_wins_over_profile_value",
+    "existing": true,
+    "covers": "settings read from the board home: red when kanban_db.py::_kanban_review_setting stops reading the board home first"
+   }
+  ],
+  "consumers": [
+   {
+    "consumer": "hermes_cli/kanban.py::_cmd_request_changes",
+    "red": true,
+    "failure": "AssertionError: assert 'human' == 'machine'",
+    "red_test": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event"
+   },
+   {
+    "consumer": "hermes_cli/kanban_db.py::request_changes",
+    "red": true,
+    "failure": "KeyError: 'operator_kind'",
+    "red_test": "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event"
+   }
+  ],
+  "not_covered": []
+ }
+]

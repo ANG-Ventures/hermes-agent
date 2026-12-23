@@ -15,6 +15,8 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.run_turn_runner import TurnRunner
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 async def _followup_while_running(monkeypatch, event, marker, *, fail_admit=False):
     """Run one turn, deliver ``event`` while it is in progress; return the follow-up turns, the

@@ -90,7 +90,7 @@ handler does; `client-local (cli_only)` commands are terminal/UI features of a c
 | `/queue` (/q) | refused | HermesCLI._cmd_queue | local | action: queue | prompt.submit |  |
 | `/quit` (/exit) | refused | HermesCLI._cmd_exit | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/reasoning` (/r) | control | HermesCLI._handle_reasoning_command | local | action: reasoning | slash.exec | per-session setting (gateway handler) |
-| `/redo` | refused | HermesCLI._handle_redo_command | slash.exec: refused | slash.exec: refused | slash.exec: refused |  |
+| `/redo` | refused | HermesCLI._handle_redo_command | canonical route | slash.exec: refused | slash.exec: refused |  |
 | `/redraw` | refused | HermesCLI._cmd_redraw | local | unavailable: terminal | slash.exec: refused | client-local (cli_only) |
 | `/refine` | control | HermesCLI._handle_refine_command | slash.exec | slash.exec | slash.exec |  |
 | `/reload` | refused | HermesCLI._cmd_reload | canonical route | unavailable: advanced | slash.exec: refused |  |

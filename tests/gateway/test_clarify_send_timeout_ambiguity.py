@@ -14,6 +14,7 @@ keeps today's teardown + sentinel behavior.
 """
 
 import concurrent.futures
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from gateway.run_turn_runner_clarify_delivery import _clarify_send_then_wait
@@ -106,6 +107,7 @@ def _batch_runner(calls, *, send_ok=True, answers=None):
     from gateway.run_turn_runner import TurnRunner
 
     runner = object.__new__(TurnRunner)
+    runner._ctx = SimpleNamespace(source=None, inbound_message_id=None)  # a chat turn, no local batch panel
     answers = iter(answers or [])
 
     def ask(question, choices, multi_select, rearm=True):

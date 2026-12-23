@@ -625,6 +625,25 @@ async def test_heartbeat_poll_task_does_not_block_idle():
         await asyncio.gather(r._heartbeat_poll_task, return_exceptions=True)
 
 
+@pytest.mark.asyncio
+async def test_running_agents_reaper_does_not_block_idle():
+    """Fork loop: untagged, it held every auto-started (``--idle-exit``) gateway up forever."""
+    r = GatewayRunner.__new__(GatewayRunner)
+    r._running = True
+    r._background_tasks = set()
+
+    r._start_running_agents_reaper()
+    await asyncio.sleep(0)  # let the task start
+    tasks = list(r._background_tasks)
+    try:
+        assert len(tasks) == 1 and not tasks[0].done()
+        assert r._scale_to_zero_has_live_background_work() is False
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 # ── in-flight cron / API-server work must block suspend (the 10:45 near-miss) ──
 #
 # Cron jobs run on the scheduler's thread pool and API-server runs live on the

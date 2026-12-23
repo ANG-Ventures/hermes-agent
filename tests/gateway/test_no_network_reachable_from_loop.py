@@ -110,23 +110,21 @@ REACHABLE_BASELINE = frozenset({
     # rows below, via resolve_runtime_provider>_get_model_config>
     # _auto_detect_local_model, present on fork/main too). Measured against
     # fork/main c14e059f8f2: 17 sites before, 18 after; none newly reachable.
+    # Parity slice 2 (v0.23.0): four rows follow their coroutine out of run_turn.py; two are gone.
     "gateway/platforms/api_server.py _handle_toolsets -> urlopen",
-    "gateway/platforms/api_server_runs.py _execute_run -> requests.get",
     "gateway/run_inbound.py _inbound_model_context_length -> requests.get",
     "gateway/run_startup.py _start_log_startup_environment -> open_credentialed_url",
     "gateway/run_startup.py _start_recover_previous_run -> urlopen",
-    "gateway/run_turn.py _hmwa_check_persisted_route -> requests.get",
-    "gateway/run_turn.py _hmwa_hygiene_settings -> requests.get",
-    "gateway/run_turn.py _hmwa_run_session_hygiene -> requests.get",
-    "gateway/run_turn.py _run_background_task_inner -> requests.get",
+    "gateway/run_turn_prepare.py _hmwa_check_persisted_route -> requests.get",
+    "gateway/run_turn_hygiene.py _hmwa_hygiene_settings -> requests.get",
+    "gateway/run_turn_hygiene.py _hmwa_run_session_hygiene -> requests.get",
+    "gateway/run_background.py _run_background_task_inner -> requests.get",
     "gateway/slash_commands.py _handle_merge_command -> requests.get",
     "gateway/slash_commands.py _handle_status_command -> requests.get",
     "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",
-    "gateway/slash_commands_model.py _model_listing_reply -> requests.get",
     "gateway/slash_commands_session.py _run_manual_compression -> requests.get",
     "gateway/slash_commands_status.py _handle_status_command -> requests.get",
-    "plugins/platforms/matrix/adapter.py send_model_picker -> requests.get",
 })
 
 # Coroutines this change took off the network path. They must stay off it.
@@ -257,13 +255,16 @@ def test_compress_context_still_reaches_the_metadata_fetch():
     by_name = defaultdict(list)
     for key in index:
         by_name[key[1]].append(key)
-    found = _search(
-        ("agent/compression_facade.py", "_compress_context"),
+    # Two hops: since v0.23.0 the whole chain is longer than the walker's depth cap.
+    assert _search(
+        ("agent/compression_facade.py", "_compress_context"), index, by_name, ({"compress_context"}, set())
+    ), "_compress_context no longer runs compress_context"
+    assert _search(
+        ("agent/conversation_compression.py", "compress_context"),
         index,
         by_name,
         (NETWORK_SINK_NAMES, NETWORK_SINK_DOTTED),
-    )
-    assert found is not None, "_compress_context no longer reaches a network sink"
+    ), "compress_context no longer reaches a network sink"
 
 
 def _reresolve_switch_model_calls(src: str) -> list:

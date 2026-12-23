@@ -1398,7 +1398,7 @@ class SessionAuthority:
             return False
         import time
         now = time.monotonic()
-        if now - self._classic_evict_at.get(route, 0.0) >= 1.0:
+        if now - self._classic_evict_at.get(route, float('-inf')) >= 1.0:
             self._classic_evict_at[route] = now
             runner._hm_evict_idle_stale_agent(route)
             if running(route):
@@ -1859,6 +1859,9 @@ class SessionAuthority:
 
     async def _drain(self, ref):
         live = self.sessions[ref.session_id]
+        from gateway.boot_preload import wait_for_turns
+        if await wait_for_turns() and self._drain_stopping(ref, live):
+            return  # the gateway stopped during its boot preload; the rows stay queued
         while True:
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:

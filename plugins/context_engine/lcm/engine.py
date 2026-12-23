@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from agent.context_engine import ContextEngine
 from agent.redact import redact_sensitive_json as _redact_secrets_json
 from agent.redact import redact_sensitive_text as _redact_secrets_text
+from agent.turn_context import drop_stale_api_content
 
 from .codex_routing import (
     _codex_oauth_context_cap,
@@ -149,7 +150,13 @@ from .sqlite_util import (
 )
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import (
+    count_message_tokens,
+    count_messages_tokens,
+    count_stored_message_tokens,
+    count_stored_messages_tokens,
+    count_tokens,
+)
 from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
@@ -2213,7 +2220,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         per_part_cap = max(1000, reduce_cap // n)
         payloads = []
         for part in chunks:
-            part_tokens = count_messages_tokens(part)
+            part_tokens = count_stored_messages_tokens(part)
             budget = min(self._leaf_summary_token_budget(part_tokens), per_part_cap)
             payloads.append((self._serialize_messages(part), part_tokens, budget))
 
@@ -2298,7 +2305,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         while attempt_chunk and attempt_number < max_attempts:
             attempt_number += 1
-            source_tokens = count_messages_tokens(attempt_chunk)
+            source_tokens = count_stored_messages_tokens(attempt_chunk)
 
             try:
                 timeout_seconds = self._config.summary_timeout_ms / 1000
@@ -2579,7 +2586,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             pressure_messages = pressure_messages[:leading_anchor_count] + pressure_remaining_messages
             leaf_compacted_this_turn = True
             leaf_passes += 1
-            estimated_active_tokens = max(0, estimated_active_tokens - source_tokens + summary_tokens)
+            sent_tokens = count_messages_tokens(compacted_chunk)  # what leaves the request, not what was summarized
+            estimated_active_tokens = max(0, estimated_active_tokens - sent_tokens + summary_tokens)
 
             if not self._config.dynamic_leaf_chunk_enabled:
                 break
@@ -4539,7 +4547,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return self._store._append_protected_batch(
             session_id,
             protected_messages,
-            [count_message_tokens(msg) for msg in protected_messages],
+            [count_stored_message_tokens(msg) for msg in protected_messages],
             source=source,
             conversation_id=conversation_id,
         )
@@ -6118,7 +6126,14 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     self._config,
                     parse_json_strings=False,
                 )
-                redacted_message["content"] = redacted_content
+                redacted_message["content"] = redacted_content  # sidecar-exempt: the sidecar is redacted right below
+            # The sidecar is what replay sends in place of ``content``: redact it too, keeping its other bytes.
+            if "api_content" in redacted_message:
+                redacted_message["api_content"] = redact_sensitive_value(
+                    redacted_message.get("api_content"),
+                    self._config,
+                    parse_json_strings=False,
+                )
 
             if "tool_calls" in redacted_message:
                 redacted_message["tool_calls"] = redact_sensitive_value(
@@ -6569,6 +6584,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                             )
                         active_message = dict(active_replay_messages[absolute_idx])
                         active_message["content"] = self._ignored_active_replay_placeholder(original_text)
+                        drop_stale_api_content(active_message)
                         active_replay_messages[absolute_idx] = active_message
                     excerpt = original_text[:80].replace("\n", " ")
                     if ignored_original_messages[absolute_idx]:
@@ -6631,6 +6647,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_message = dict(active_replay_messages[absolute_idx])
                 active_message["content"] = protected_msg["content"]
+                drop_stale_api_content(active_message)
                 active_replay_messages[absolute_idx] = active_message
                 continue
 
@@ -6646,7 +6663,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
-        estimates = [count_message_tokens(m) for m in protected_messages]
+        estimates = [count_stored_message_tokens(m) for m in protected_messages]
         self._store._append_protected_batch(
             self._session_id,
             protected_messages,
@@ -7200,6 +7217,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             content,
             externalized["placeholder"],
         )
+        drop_stale_api_content(replacement)
         return replacement
 
     def _stub_large_tool_results_for_active_replay(
@@ -7600,6 +7618,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return message
         sanitized = dict(message)
         sanitized["content"] = sanitized_content
+        drop_stale_api_content(sanitized)
         return sanitized
 
     def _sanitize_preserved_objective_content(self, content: str, role: str = "user") -> str:
@@ -8004,6 +8023,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 if parts:
                     trimmed = msg.copy()
                     trimmed["content"] = "\n\n---\n\n".join(parts)
+                    drop_stale_api_content(trimmed)
                     trimmed_result.append(trimmed)
             result = self._sanitize_active_context_messages(trimmed_result)
 

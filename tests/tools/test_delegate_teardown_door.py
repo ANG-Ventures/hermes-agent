@@ -72,6 +72,8 @@ def delegate_close_offenders(src: str):
         recv_name = recv.id if isinstance(recv, ast.Name) else ast.unparse(recv)
         if recv_name.endswith("_db") or recv_name == "conn":
             continue
+        if recv_name == "_lease_scope":  # the contextlib.ExitStack holding a run's scopes, not an agent
+            continue
         sites.append(n)
         if owner.get(id(n)) != "_close_child_persistence":
             bad.append(f"{recv_name}.{n.func.attr}() line {n.lineno} in {owner.get(id(n))}")

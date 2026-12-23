@@ -1074,7 +1074,7 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         """A kanban worker writes its own transcript (fork, operator ruling 2026-12-22); every other
         classic CLI is a viewer of the shared gateway's store."""
         if not kanban_worker_in_process():
-            return super()._init_session_store()
+            return CLIInitMixin._init_session_store(self)  # unbound: callers drive this with a bare stub
         self._session_db = None
         self._session_db_unavailable = False
         try:
@@ -1699,14 +1699,6 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
             return
         self._reasoning_preview_buf = getattr(self, "_reasoning_preview_buf", "") + reasoning_text
         self._flush_reasoning_preview(force=False)
-
-    # Inline tokens that bypass the destructive-slash confirmation modal (scripting, or
-    # when the modal can't be marshaled onto the app loop).
-    # A general escape hatch for non-interactive use (scripting/automation) and for the degraded path where
-    # the modal can't be marshaled onto the app loop — lets users self-serve without flipping
-    # approvals.destructive_slash_confirm in config. (Native Windows now drives the modal normally — see
-    # #33961.)
-    _DESTRUCTIVE_SKIP_TOKENS = frozenset({"now", "--yes", "-y"})
 
 
     def run(self):

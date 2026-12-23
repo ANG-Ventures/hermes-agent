@@ -660,6 +660,7 @@ def _strip_context_summary_handoff_message(message: dict[str, Any]) -> Optional[
 
     def _unwrapped(new_content: Any) -> dict[str, Any]:
         unwrapped = {**message, "content": new_content}
+        drop_stale_api_content(unwrapped)
         unwrapped.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
         return unwrapped
 

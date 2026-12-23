@@ -4,6 +4,8 @@ from pathlib import Path
 import time
 import psutil
 
+from hermes_cli.sqlite_safe_read import connect_tracked
+
 
 def _owner_receipt(conn, task_id):
     """The parsed ``owner_admitted`` receipt of the task's CURRENT run, or None.

@@ -1534,7 +1534,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "user_char_limit": 1375,     # ~500 tokens at 2.75 chars/token
         # Periodic built-in memory review; 0 when an external provider auto-extracts.
         "nudge_interval": 10,
-        # One catalog-installed external provider (honcho, hindsight, supermemory, mem0,
+        # One external provider: bundled (mem0) or catalog-installed (honcho, hindsight, supermemory,
         # openviking, holographic). Empty = built-in only.
         "provider": "",
     },
@@ -2130,6 +2130,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # {"gateway": "gateway:default", "serve": "serve:clanker"}.
         "consumers": {"gateway": "", "serve": ""},
     },
+
+    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
+    # run while the pause is on.
+    "studio_agent_pause": {"exempt_cron_jobs": []},
 
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.

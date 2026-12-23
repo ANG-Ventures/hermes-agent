@@ -213,6 +213,29 @@ def load_cli_config() -> dict[str, Any]:
     return config
 
 
+def save_config_value(key_path: str, value: any) -> bool:
+    """Persist dot-separated ``key_path`` = value into HERMES_HOME/config.yaml; True on success.
+
+    Never the repo's cli-config.yaml: no config reader loads it, so the value would vanish.
+    """
+    from hermes_constants import get_hermes_home
+    config_path = get_hermes_home() / 'config.yaml'
+
+    try:
+        from hermes_constants import mkdir_under_hermes_home
+        mkdir_under_hermes_home(config_path.parent)
+        from hermes_cli.config_backend import write_config_key
+        write_config_key(config_path, key_path, value)
+        try:  # owner-only: config files contain API keys
+            os.chmod(config_path, 0o600)
+        except (OSError, NotImplementedError):
+            pass
+        return True
+    except Exception as e:
+        logger.error("Failed to save config: %s", e)
+        return False
+
+
 def _init_logging_and_display_from_config() -> None:
     """Best-effort startup side effects: logging, config warnings, skin, display knobs."""
     from importlib import import_module as _im

@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -28,6 +30,13 @@ from tools.results import (
     get_spillover_dir,
     maybe_persist_tool_result,
 )
+
+
+def _spill(tool_use_id: str) -> Path:
+    """The one spill file of a call id (the name ends in a digest of the output)."""
+    (path,) = get_spillover_dir().glob(f"{tool_use_id}_*.txt")
+    return path
+
 
 # ── generate_preview ──────────────────────────────────────────────────
 
@@ -185,10 +194,10 @@ class TestResolveStorageDir:
 
 class TestSafeResultFilename:
     def test_preserves_normal_tool_call_id(self):
-        assert _safe_result_filename("tc_456") == "tc_456.txt"
+        assert re.fullmatch(r"tc_456_[0-9a-f]{12}\.txt", _safe_result_filename("tc_456", content="output"))
 
     def test_replaces_path_and_shell_metacharacters(self):
-        filename = _safe_result_filename("../outside/$(whoami);x")
+        filename = _safe_result_filename("../outside/$(whoami);x", content="output")
         assert filename.startswith("outside_whoami_x_")
         assert filename.endswith(".txt")
         assert "/" not in filename
@@ -248,7 +257,7 @@ class TestMaybePersistToolResult:
             threshold=30_000,
         )
         assert PERSISTED_OUTPUT_TAG in result
-        assert "tc_456.txt" in result
+        assert "tc_456_" in result
         assert len(result) < len(content)
 
     def test_persists_unwrapped_content_via_stdin(self):
@@ -426,10 +435,21 @@ class TestSpillover:
         )
         assert PERSISTED_OUTPUT_TAG in result
         assert "could not be saved" not in result
-        spill_file = get_spillover_dir() / "tc_mcp_1.txt"
+        spill_file = _spill("tc_mcp_1")
         assert spill_file.exists()
         assert spill_file.read_text(encoding="utf-8") == content
         assert str(spill_file) in result
+
+    def test_a_reused_call_id_keeps_the_earlier_spill(self):
+        """Providers reuse call ids; the first result's reference must still open the first output."""
+        paths = [extract_persisted_path(maybe_persist_tool_result(
+            content=text * 60_000, tool_name="terminal", tool_use_id="call_1", env=None, threshold=30_000))
+            for text in "abaA"]
+        assert [Path(path).read_text(encoding="utf-8")[0] for path in paths] == ["a", "b", "a", "A"]
+        assert paths[0] == paths[2]  # same id, same bytes: same file
+        batch = [{"role": "tool", "tool_call_id": "call_1", "content": text * 60_000} for text in "cd"]
+        enforce_turn_budget(batch, env=None, config=BudgetConfig(turn_budget=1_000))
+        assert [Path(extract_persisted_path(m["content"])).read_text(encoding="utf-8")[0] for m in batch] == ["c", "d"]
 
     def test_local_env_persists_to_spillover_not_sandbox(self):
         """LocalEnvironment routes host-side: no env.execute() shell-out."""
@@ -446,7 +466,7 @@ class TestSpillover:
             threshold=30_000,
         )
         assert PERSISTED_OUTPUT_TAG in result
-        assert (get_spillover_dir() / "tc_local_1.txt").exists()
+        assert _spill("tc_local_1").exists()
         env.execute.assert_not_called()
 
     def test_remote_env_probe_success_references_mounted_path(self):
@@ -465,7 +485,7 @@ class TestSpillover:
         )
         assert PERSISTED_OUTPUT_TAG in result
         # Canonical host copy always exists now.
-        assert (get_spillover_dir() / "tc_remote_1.txt").exists()
+        assert _spill("tc_remote_1").exists()
         # Only the readability probe ran — no cat-into-sandbox call.
         assert env.execute.call_count == 1
         assert "test -r" in env.execute.call_args[0][0]
@@ -489,10 +509,10 @@ class TestSpillover:
             threshold=30_000,
         )
         assert PERSISTED_OUTPUT_TAG in result
-        assert "/tmp/hermes-results/tc_remote_2.txt" in result
+        assert f"/tmp/hermes-results/{_spill('tc_remote_2').name}" in result
         assert env.execute.call_count == 3
         # Host canonical copy exists regardless.
-        assert (get_spillover_dir() / "tc_remote_2.txt").exists()
+        assert _spill("tc_remote_2").exists()
 
     def test_spillover_write_failure_falls_back_to_inline(self, monkeypatch):
         import tools.results as trs
@@ -622,7 +642,7 @@ class TestSpillover:
         )
 
         assert not old.exists()
-        assert (spill_dir / "tc_prune_1.txt").exists()
+        assert _spill("tc_prune_1").exists()
 
     def test_read_file_on_pruned_archive_says_expired(self, tmp_path, monkeypatch):
         """A pruned archive's pointer read via read_file says "expired", not a generic miss;
@@ -696,7 +716,7 @@ class TestMcpEnvelopeSpillover:
             env=None, threshold=30_000)
 
         assert PERSISTED_OUTPUT_TAG in result
-        spill_file = get_spillover_dir() / "tc_mcp_text.txt"
+        spill_file = _spill("tc_mcp_text")
         assert spill_file.read_text(encoding="utf-8") == markdown
         # read_file offset/limit is only usable if the preview is the text too.
         preview = result.split("Preview (first", 1)[1]
@@ -710,7 +730,7 @@ class TestMcpEnvelopeSpillover:
             content=envelope, tool_name="mcp__archive__structured", tool_use_id="tc_mcp_meta",
             env=None, threshold=30_000)
 
-        spill = (get_spillover_dir() / "tc_mcp_meta.txt").read_text(encoding="utf-8")
+        spill = _spill("tc_mcp_meta").read_text(encoding="utf-8")
         text, _, tail = spill.partition("\n\n<mcp-result-metadata>\n")
         assert text == markdown
         assert json.loads(tail.split("\n</mcp-result-metadata>")[0]) == {"structuredContent": {"count": 5_000}}
@@ -723,7 +743,7 @@ class TestMcpEnvelopeSpillover:
             env=None, threshold=30_000)
 
         assert PERSISTED_OUTPUT_TAG in result
-        spill = (get_spillover_dir() / "tc_terminal_text.txt").read_text(encoding="utf-8")
+        spill = _spill("tc_terminal_text").read_text(encoding="utf-8")
         head, _, text = spill.partition("\n</tool-result-metadata>\n\n")
         assert text == output
         assert json.loads(head.removeprefix("<tool-result-metadata>\n")) == {
@@ -750,7 +770,7 @@ class TestMcpEnvelopeSpillover:
         preview = result.split("Preview (first", 1)[1]
         assert body[:1_000] in preview
         assert '"name": "big-skill"' in preview
-        spill = (get_spillover_dir() / "tc_skill_layout.txt").read_text(encoding="utf-8")
+        spill = _spill("tc_skill_layout").read_text(encoding="utf-8")
         head, _, rest = spill.partition("\n</tool-result-metadata>\n\n")
         text, _, tail = rest.partition("\n\n<tool-result-metadata>\n")
         assert text == body
@@ -783,14 +803,14 @@ class TestMcpEnvelopeSpillover:
             maybe_persist_tool_result(
                 content=content, tool_name="terminal", tool_use_id=tool_use_id,
                 env=None, threshold=1)
-            assert (get_spillover_dir() / f"{tool_use_id}.txt").read_text(encoding="utf-8") == content
+            assert _spill(tool_use_id).read_text(encoding="utf-8") == content
 
     def test_structured_content_only_result_still_verbatim(self):
         content = json.dumps({"result": {"blob": "z" * 40_000}})
         maybe_persist_tool_result(
             content=content, tool_name="mcp__archive__opaque", tool_use_id="tc_mcp_opaque",
             env=None, threshold=30_000)
-        assert (get_spillover_dir() / "tc_mcp_opaque.txt").read_text(encoding="utf-8") == content
+        assert _spill("tc_mcp_opaque").read_text(encoding="utf-8") == content
 
     def test_sandbox_write_carries_pageable_text(self):
         env = MagicMock()  # not a LocalEnvironment -> remote path
@@ -818,7 +838,7 @@ class TestMcpEnvelopeSpillover:
         enforce_turn_budget(msgs, env=None, config=BudgetConfig(turn_budget=10_000))
 
         assert PERSISTED_OUTPUT_TAG in msgs[0]["content"]
-        assert (get_spillover_dir() / "tc_budget_mcp.txt").read_text(encoding="utf-8") == markdown
+        assert _spill("tc_budget_mcp").read_text(encoding="utf-8") == markdown
 
     def test_failing_build_tail_rides_the_preview(self):
         """The reporter's test scenario on #126532: a failing build's error line sits at the
@@ -837,7 +857,7 @@ class TestMcpEnvelopeSpillover:
         assert "TAIL_ERROR_MARKER" in result
         assert "chars elided" in result
         # The elision is preview-only: the spilled file keeps every line.
-        persisted = (get_spillover_dir() / "tc_term_tail.txt").read_text(encoding="utf-8")
+        persisted = _spill("tc_term_tail").read_text(encoding="utf-8")
         assert "chars elided" not in persisted
         assert persisted.count("filler line") == 4_000
 
@@ -852,7 +872,7 @@ class TestMcpEnvelopeSpillover:
         preview = result.split("Preview (first", 1)[1]
         assert "ZeroDivisionError: LAST_LINE" in preview
         assert '"kernel"' not in preview
-        spill = (get_spillover_dir() / "tc_exec_tail.txt").read_text(encoding="utf-8")
+        spill = _spill("tc_exec_tail").read_text(encoding="utf-8")
         assert spill.index("LAST_LINE") < spill.index('"kernel"')
 
     def test_failed_save_preview_points_to_no_file(self, monkeypatch):

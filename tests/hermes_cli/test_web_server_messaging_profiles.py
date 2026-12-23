@@ -81,8 +81,9 @@ def no_platform_env(monkeypatch):
     # Dashboard QR onboarding writes both; ``hermes whatsapp`` writes only the env flag.
     pytest.param("whatsapp", _on("whatsapp"), "WHATSAPP_ENABLED=true\n", True, True, id="whatsapp-paired"),
     pytest.param("whatsapp", {}, "WHATSAPP_ENABLED=true\n", True, True, id="whatsapp-env-flag-only"),
-    # Declared but never paired: the gateway would not start the bridge.
-    pytest.param("whatsapp", _on("whatsapp"), "", True, False, id="whatsapp-unpaired"),
+    # Declared but never paired. Fork: an explicit YAML ``enabled: true`` is connected, so the gateway starts
+    # the platform and reports whatsapp_not_paired (adapter ``_is_connected``, Prism b7cecd77117e).
+    pytest.param("whatsapp", _on("whatsapp"), "", True, True, id="whatsapp-unpaired"),
     # The flag off wins over an enabled block (the explicit enable stops the plugin's re-enable pass).
     pytest.param("whatsapp", _on("whatsapp", extra={"mode": "bot"}), "WHATSAPP_ENABLED=false\n",
                  False, False, id="whatsapp-flag-off"),

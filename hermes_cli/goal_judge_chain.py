@@ -156,6 +156,7 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
             cwd=str(Path(__file__).resolve().parent.parent), env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
             text=True, encoding='utf-8',
+            # detached-spawn: ok — awaited judge attempt; _stop() kills the group at its deadline
             start_new_session=os.name == 'posix',
         )
     except (OSError, ValueError, TypeError):

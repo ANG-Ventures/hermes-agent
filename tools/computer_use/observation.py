@@ -95,4 +95,4 @@ def format_response(response: str | dict, *, windows: list[dict], target: dict |
     snapshot = json.dumps(observation, ensure_ascii=False, separators=(",", ":"))
     text = receipt + "\n\n" + snapshot + "\n" + header
     return {**capture, "action_result": report, "text_summary": text,
-            "content": [{"type": "text", "text": text}, *capture["content"][1:]]}
+            "content": [{"type": "text", "text": text}, *capture["content"][1:]]}  # sidecar-exempt: tool-result envelope, not a message

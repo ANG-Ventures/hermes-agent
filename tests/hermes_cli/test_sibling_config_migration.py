@@ -171,6 +171,9 @@ def test_sibling_step_notices_reach_the_update_output(monkeypatch, tmp_path, cap
     """A sibling migrates quietly; what its steps changed (v52: `backend: off` gone, and how to turn
     browsing off now) is printed under its profile line, as for the active profile. New default keys
     are not changes and stay out."""
+    # The fork keeps the browser tools (parity ruling R1), so its v52 step is a no-op: run upstream's here,
+    # as the only step that both changes a key and leaves a notice.
+    monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", False)
     active = _write_profile(tmp_path / "profiles", "active", _latest_version())
     work = tmp_path / "profiles" / "work"
     work.mkdir(parents=True)

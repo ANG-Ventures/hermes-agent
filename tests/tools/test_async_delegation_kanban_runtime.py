@@ -1567,6 +1567,20 @@ def test_pause_hold_refusal_never_falls_back_in_process(monkeypatch, tmp_path, s
     assert statuses == ["archived"]
 
 
+def test_studio_agent_pause_keeps_a_unit_in_this_process(eligible, monkeypatch, tmp_path, spawner):
+    """t_e48a3549: a unit's runner is a new agent process. While the pause is on a unit is not eligible for one, and a
+    unit already on its way to one when the pause begins runs here, where its children wait for pool hosts."""
+    from hermes_cli import kanban_pause_hold as kph
+    from hermes_cli import studio_agent_pause as sap
+
+    monkeypatch.setattr(sap, "state", lambda now=None: {"reason": "hot", "by": "ace", "until": None})
+    assert akb.ineligible_reason(**eligible) == sap.CODE
+    assert sap.is_wait(kph.local_destination_wait({}))
+    handle, calls = _dispatch(monkeypatch, tmp_path, spawn_fn=spawner)
+    assert len(calls) == 1 and spawner.procs == []
+    assert ad.kanban_launch_runtime(handle["delegation_id"], timeout=0).startswith("in_process")
+
+
 def test_pause_hold_refusal_on_a_card_it_could_not_archive_blocks_it(monkeypatch, tmp_path, spawner):
     """Prism c-0f03927fd807dfe8 (send-back 2026-11-08): spawn_now refused by a pause hold and the container card
     could not be archived. An in-memory fence never stopped dispatch, so the card must end in a DURABLE state the

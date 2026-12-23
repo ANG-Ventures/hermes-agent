@@ -37,8 +37,12 @@ def test_recovery_credentials_are_bound_to_selected_endpoint(monkeypatch, matchi
     assert "SECRET-PRIMARY" not in str(route)
 
 
-@pytest.mark.parametrize("provider,endpoint", [("copilot-acp", "acp://copilot"), ("moa", "moa://local")])
+@pytest.mark.parametrize("provider,endpoint", [("fake-acp", "acp://fake"), ("moa", "moa://local")])
 def test_virtual_provider_route_roundtrip(monkeypatch, provider, endpoint):
+    # No external-process provider is bundled any more (Copilot left core: ruling R3); a plugin registers one.
+    from providers.base import ProviderProfile
+    acp = ProviderProfile(name="fake-acp", auth_type="external_process", base_url="acp://fake")
+    monkeypatch.setattr("providers.get_provider_profile", lambda name: acp if name == "fake-acp" else None)
     p = parent()
     p.provider = p.requested_provider = provider
     p.base_url = endpoint

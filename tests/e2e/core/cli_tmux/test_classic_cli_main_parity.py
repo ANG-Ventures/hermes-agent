@@ -105,6 +105,7 @@ class Steps:
                              f"{self.pane.ch.diagnostics()}")
 
 
+@pytest.mark.slow_test(300, reason="fifteen real CLI steps in one call: over 60 s on a 32-thread pool host")
 def test_classic_cli_matches_main_baseline_across_fifteen_steps(tmp_path: Path) -> None:
     require_tmux()
     llm = FakeLLMServer(_main, aux=_aux)
@@ -182,7 +183,7 @@ def test_classic_cli_matches_main_baseline_across_fifteen_steps(tmp_path: Path) 
             pane.submit("/quit")
             assert pane.wait_dead(30), f"10a_exit_summary: CLI alive 30 s after /quit:\n{pane.screen()}"
             summary = s.capture("10a_exit_summary", scrollback=True).split("/quit")[-1]
-            s.expect("10a_exit_summary", ["Resume this session with:", "hermes --resume ", f'hermes -c "{TITLE}"',
+            s.expect("10a_exit_summary", ["Resume this session with:", "hermes --resume ", f"hermes -c '{TITLE}'",
                                           "Session:", f"Title:          {TITLE}", "Duration:", "Messages:"], summary)
 
             pane.launch("-c")

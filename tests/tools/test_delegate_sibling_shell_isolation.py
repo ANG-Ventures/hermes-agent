@@ -268,7 +268,8 @@ def test_remote_background_launch_gets_the_resolved_cwd():
             calls.append(kwargs)
             return {"output": "", "returncode": 1}
 
-    ProcessRegistry().spawn_via_env(_Env(), "pwd", cwd="/child-own", task_id="child-a")
+    with pytest.raises(RuntimeError, match="without a PID"):  # the fake launch fails; only its cwd matters here
+        ProcessRegistry().spawn_via_env(_Env(), "pwd", cwd="/child-own", task_id="child-a")
     assert calls and calls[0].get("cwd") == "/child-own"
 
 

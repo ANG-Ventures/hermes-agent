@@ -285,7 +285,8 @@ def test_drill_shape_through_the_real_scope_branch(fleet, monkeypatch):
     agent = SimpleNamespace(enabled_toolsets=["terminal", "file", "todo"], disabled_toolsets=None)
     _, _, block = _unwrap_tool_search_call(agent, "tool_call",
                                            {"name": "computer_use", "arguments": {"action": "capture"}})
-    assert block == "'computer_use' is not available in this session. Use tool_search to find tools you can call."
+    # upstream 55d558b45d: a core tool the session lacks is never sent to tool_search
+    assert block.startswith("'computer_use' is not available in this execution context.")
     (e,) = _events(tid)
     assert (e["gap_class"], e["requirement_id"]) == ("profile_toolset", None)
     assert len(_ledger(fleet)) == 1
@@ -301,9 +302,18 @@ def test_drill_shape_through_the_bridge_dispatch(fleet, monkeypatch):
     tid, _ = _card(monkeypatch)
     out = tool_calls._dispatch_bridge_tool("tool_call", {"name": "computer_use", "arguments": {"action": "capture"}},
                                             ["terminal", "file", "todo"], None)
-    assert "is not available in this session" in out[0]
+    assert "is not available in this execution context" in out[0]
     (e,) = _events(tid)
     assert e["gap_class"] == "profile_toolset"
+
+
+def test_a_core_tool_that_is_never_deferred_is_not_a_gap(fleet, monkeypatch):
+    """``clarify`` is stripped from every worker by design: refusing it is not a missing capability."""
+    import model_tools
+    tid, _ = _card(monkeypatch)
+    out = model_tools._dispatch_bridge_tool("tool_call", {"name": "clarify", "arguments": {}}, ["terminal"], None)
+    assert "is not available in this execution context" in out[0]
+    assert _events(tid) == []
 
 
 # ── Hook C: terminal `command not found` ─────────────────────────────────────────────────────────
@@ -330,7 +340,7 @@ def test_hook_d_describe_not_found_is_one_advisory_event(fleet, monkeypatch):
     from tools import deferral as ts
     tid, _ = _card(monkeypatch)
     out = json.loads(ts.dispatch_tool_describe({"names": ["computer_use", "zz_unknown_tool"]}, current_tool_defs=[]))
-    assert "computer_use" in out["not_found"]
+    assert "computer_use" in out["errors"] and out["not_found"] == ["zz_unknown_tool"]
     (e,) = _events(tid)
     assert (e["gap_class"], e["requirement_id"], e["advisory"], e["tool"]) == (
         "profile_toolset", None, True, "computer_use")

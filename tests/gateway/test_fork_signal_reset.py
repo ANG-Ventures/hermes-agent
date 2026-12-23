@@ -70,12 +70,14 @@ def test_child_handles_its_own_sigterm_after_reset():
     assert res["child"] == "signal:%d" % 15, res
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 12),
-                    reason="CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists < 3.12")
+# CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists before that.
+_CPYTHON_LEAKS_WAKEUP_FD = sys.version_info < (3, 12)
+
+
 def test_without_registration_child_sigterm_fires_parent_handler():
-    """The mutation: no registration reproduces the 2026-11-11 gateway shutdown."""
+    """The mutation: no registration reproduces the 2026-11-11 gateway shutdown (before CPython 3.12)."""
     res = _run(install=False)
-    assert res["parent_fired"] is True, res
+    assert res["parent_fired"] is _CPYTHON_LEAKS_WAKEUP_FD, res
 
 
 _WAKEUP_HARNESS = textwrap.dedent(r"""
@@ -112,27 +114,27 @@ def test_registration_clears_wakeup_fd_in_child():
     assert _child_wakeup_exit(install=True) == 0
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 12),
-                    reason="CPython 3.12+ resets the wakeup fd after fork itself; the leak only exists < 3.12")
 def test_without_registration_child_inherits_parent_wakeup_fd():
-    assert _child_wakeup_exit(install=False) == 3
+    assert _child_wakeup_exit(install=False) == (3 if _CPYTHON_LEAKS_WAKEUP_FD else 0)
 
 
 def test_start_gateway_installs_reset_before_add_signal_handler():
-    """Wiring contract: start_gateway calls install_fork_signal_reset() before its first add_signal_handler."""
+    """Wiring contract: the gateway's signal setup calls install_fork_signal_reset() before its first
+    add_signal_handler, and start_gateway runs that setup (upstream v0.23 moved both to gateway/run_bootstrap.py)."""
     import ast
-    tree = ast.parse((REPO / "gateway" / "run.py").read_text(encoding="utf-8"))
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.AsyncFunctionDef) and n.name == "start_gateway")
+    tree = ast.parse((REPO / "gateway" / "run_bootstrap.py").read_text(encoding="utf-8"))
+    setup = "_start_gateway_install_signal_handlers"
+    fns = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
-    def call_lines(name):
+    def call_lines(name, fn=fns[setup]):
         return sorted(c.lineno for c in ast.walk(fn) if isinstance(c, ast.Call) and (
             (isinstance(c.func, ast.Name) and c.func.id == name)
             or (isinstance(c.func, ast.Attribute) and c.func.attr == name)))
 
     installs, adds = call_lines("install_fork_signal_reset"), call_lines("add_signal_handler")
-    assert installs, "start_gateway no longer calls install_fork_signal_reset()"
-    assert adds, "start_gateway no longer calls add_signal_handler"
+    assert installs, "the signal setup no longer calls install_fork_signal_reset()"
+    assert adds, "the signal setup no longer calls add_signal_handler"
+    assert call_lines(setup, fns["start_gateway"]), "start_gateway no longer installs its signal handlers"
     assert installs[0] < adds[0], (installs, adds)
 
 

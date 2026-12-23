@@ -5,6 +5,9 @@ largest ones for ``<persisted-output>`` previews in memory. The gateway, the TUI
 ``--resume`` rebuild history from the store, so a row left holding the full body comes back on the
 next turn: the request grows by everything the budget removed (past ``context_length`` in the live
 repro) and its cached prefix diverges at the first spilled row.
+
+The row is rewritten to the stub and its full body stays in the archived twin. An earlier fork release kept
+the full body and stamped the stub as ``api_content``: such rows exist, so a rewrite must clear that sidecar.
 """
 
 import contextlib
@@ -16,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent.session_persistence import sync_rewritten_tool_rows
 from persistence.conversation.messages import ConversationRequest
 from persistence_assembly import store_location
 from tests.fixtures.storage_read import conversation
@@ -91,6 +95,7 @@ def _run_batch(agent, calls):
 def test_replayed_history_carries_the_budget_stub_that_was_sent(agent_and_db, calls):
     agent, db = agent_and_db
     messages = _run_batch(agent, calls)
+    assert agent._flush_messages_to_session_db(messages) is True
 
     live = {m["tool_call_id"]: m["content"] for m in messages if m.get("role") == "tool"}
     spilled = [cid for cid, content in live.items() if PERSISTED_OUTPUT_TAG in content]
@@ -102,10 +107,12 @@ def test_replayed_history_carries_the_budget_stub_that_was_sent(agent_and_db, ca
     assert replayed == live
 
 
-def test_spilled_full_body_stays_searchable_and_next_flush_appends_once(agent_and_db):
+def test_spilled_full_body_stays_on_its_row_and_the_next_flush_appends_once(agent_and_db):
     agent, db = agent_and_db
     calls = [_tc("web_search", '{"query":"a"}', "q-large-1"), _tc("web_search", '{"query":"b"}', "q-large-2")]
     messages = _run_batch(agent, calls)
+    messages.append({"role": "assistant", "content": "done"})
+    assert agent._flush_messages_to_session_db(messages) is True
 
     with contextlib.closing(sqlite3.connect(store_location(db.scope))) as conn:
         full_bodies = conn.execute(
@@ -119,6 +126,23 @@ def test_spilled_full_body_stays_searchable_and_next_flush_appends_once(agent_an
     replay = conversation(db, agent.session_id, ConversationRequest(repair_alternation=True))
     assert [m["role"] for m in replay] == ["user", "assistant", "tool", "tool", "assistant"]
 
+
+def test_a_prune_of_a_spilled_row_drops_its_sidecar(agent_and_db):
+    """The live message never carries the sidecar the flush stamped, so the prune's own diff cannot see it; a kept
+    one is replayed INSTEAD of the pruned text."""
+    agent, db = agent_and_db
+    calls = [_tc("web_search", '{"query":"a"}', "r-large-1"), _tc("web_search", '{"query":"b"}', "r-large-2")]
+    messages = _run_batch(agent, calls)
+    assert agent._flush_messages_to_session_db(messages) is True
+    [spilled] = [m for m in messages if PERSISTED_OUTPUT_TAG in (m.get("content") or "")]
+    with contextlib.closing(sqlite3.connect(store_location(db.scope))) as conn, conn:  # as the earlier release left it
+        assert conn.execute("UPDATE messages SET api_content = ? WHERE tool_call_id = ? AND active = 1",
+                            (spilled["content"], spilled["tool_call_id"])).rowcount == 1
+    before, spilled["content"] = spilled["content"], "[pruned]"
+    assert sync_rewritten_tool_rows(agent, [spilled], [before]) == 1
+
+    [row] = [m for m in conversation(db, agent.session_id) if m.get("tool_call_id") == spilled["tool_call_id"]]
+    assert (row["content"], row.get("api_content")) == ("[pruned]", None)
 
 
 def test_a_process_that_lost_the_turn_lease_leaves_the_rows_alone(agent_and_db):
@@ -135,7 +159,8 @@ def test_a_process_that_lost_the_turn_lease_leaves_the_rows_alone(agent_and_db):
 
     db.messages.rewrite_pruned_rows = taken_over_first
     calls = [_tc("web_search", '{"query":"a"}', "l-large-1"), _tc("web_search", '{"query":"b"}', "l-large-2")]
-    _run_batch(agent, calls)
+    messages = _run_batch(agent, calls)
+    assert any(PERSISTED_OUTPUT_TAG in (m.get("content") or "") for m in messages)
 
     stored = [m["content"] for m in conversation(db, agent.session_id) if m.get("role") == "tool"]
     assert stored and all(_LARGE in body and PERSISTED_OUTPUT_TAG not in body for body in stored), (

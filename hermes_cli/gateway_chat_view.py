@@ -245,15 +245,16 @@ class GatewayChatView:
         elif verdict is None and self.finite:  # unreadable: fails as before (interactive: the next gap retries)
             self._fail(GatewayClientError("session_replay_gap"))
 
-    async def _read_line(self, prompt, symbol):
-        """The next composer line, or ``""`` once the event stream failed first (``self.failure``
-        is then set). The pending read is cancelled (prompt_toolkit restores the terminal) so the
-        caller reports the unknown outcome without waiting for a keypress."""
+    async def _read_line(self, prompt, symbol, timeout=None):
+        """The next composer line, ``""`` once the event stream failed first (``self.failure``
+        is then set), or None after ``timeout`` seconds. The pending read is cancelled
+        (prompt_toolkit restores the terminal) so the caller reports the unknown outcome without
+        waiting for a keypress."""
         default, self.prefill = self.prefill, ""
         reader = asyncio.ensure_future(prompt.prompt_async(symbol, **({"default": default} if default else {})))
         failed = asyncio.ensure_future(self.failed.wait())
         try:
-            await asyncio.wait({reader, failed}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({reader, failed}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
             failed.cancel()
         if reader.done():
@@ -261,7 +262,7 @@ class GatewayChatView:
         reader.cancel()
         with suppress(asyncio.CancelledError):
             await reader
-        return ""
+        return "" if self.failure else None
 
     def _dispatch_event(self, kind, admission, payload):
         handler = {
@@ -514,6 +515,25 @@ class GatewayChatView:
             from hermes_cli.terminal_breadcrumbs import write_breadcrumb
             await asyncio.to_thread(write_breadcrumb, self.session_id)
             self._sync_program_resume()
+
+    async def read_choice(self, symbol, count, timeout):
+        """The answer to a 1..``count`` question, with the classic panel's keys: a digit answers at once,
+        Esc / Ctrl-C / Ctrl-D is ``"cancel"``, a bare Enter ``""``. None when nobody answered (timed out,
+        the owner is gone, no interactive composer). Its own prompt, so answers stay out of the history."""
+        if self._composer is None:
+            return None
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.key_binding import KeyBindings
+        keys = KeyBindings()
+        answers = {"escape": "cancel", "c-c": "cancel", **{str(n): str(n) for n in range(1, count + 1)}}
+        for key, answer in answers.items():
+            keys.add(key, eager=True)(lambda event, answer=answer: event.app.exit(result=answer))
+        prompt = PromptSession(erase_when_done=True, key_bindings=keys, bottom_toolbar=self._composer.bottom_toolbar)
+        try:
+            answer = await self._read_line(prompt, symbol, timeout)
+        except EOFError:
+            return "cancel"
+        return None if self.failure else answer
 
     async def _confirm_model_switch(self, refusal):
         """The owner refused a guarded model target (cost / data policy / large context): ask as

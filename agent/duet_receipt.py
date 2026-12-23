@@ -10,6 +10,12 @@ not tokens. The turn's spend rides the 200 (plain and streamed) as response head
                      ``id`` is ``chatcmpl-<x-duet-message>``
   x-duet-repeat: 1   a cached replay of a turn the shim already answered (same identity, same spend)
 
+An answer the shim streams while Duet writes it (native transport) sends its head before its message and spend are known:
+the head has only the seat and channel, and the closing chunk carries the same names in ``duet_receipt`` (from_chunk).
+
+A native-transport amount is an estimate (owner ruling, t_14b3878d): the shim computes it from the Duet session's own
+cost, so its receipt is recorded with basis ``derived`` and the ratio, and no reader may call it actual (has_derived).
+
 Every call on that provider is read here, under any model id (duet, opus-t, fable-t, namespaced or not). Its
 token counts are never priced. A receipt that is
 missing, malformed, zero, negative, a replay, or not bound to the response body is refused with a reason:
@@ -17,6 +23,7 @@ the call stays UNKNOWN, never $0.
 """
 from __future__ import annotations
 
+import json
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
@@ -29,10 +36,27 @@ HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT)
 # One Duet turn spends about $1 of seat credit (shim done rows: $1.11-$1.17). A receipt above this is
 # not a turn's spend, and huge values (1e1000000) overflow the turn sum and SQLite REAL.
 MAX_SPENT_USD = Decimal("1000")
-# duet-box.py CHAN_RE / MSG_RE; the seat is a lane seat name (sub-vps-14, local)
+# Seat credit per $1 of Duet session cost: claude-pool duet_bridge.CREDIT_PER_COST. The shim sends the product only, so
+# a change there must be made here too.
+NATIVE_RATIO = "0.77"
+# duet-box.py CHAN_RE / MSG_RE; the seat is a lane seat name (sub-vps-14, local). On the native transport the message
+# is the shim's own id for the step (duet_bridge cmid_for): a UUID, or 32 hex digits (t_21b1116c)
 _CHAN_RE = re.compile(r"chan_[A-Za-z0-9]+")
-_MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+")
+_MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+|[0-9a-f]{8}(-?)[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{12}")
 _SEAT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def has_derived(receipts: Any) -> bool:
+    """Whether any amount of a turn is a native-transport estimate. ``receipts``: the turn's receipts, or their stored
+    ``turns.cost_receipts_json``. Read off the message id (only the room transport has a ``cmsg_`` one), so rows
+    recorded before ``basis`` existed count too."""
+    if isinstance(receipts, str):
+        try:
+            receipts = json.loads(receipts)
+        except ValueError:
+            return False
+    return any(isinstance(r, dict) and r.get("spent_usd") is not None
+               and not str(r.get("message") or "").startswith("cmsg_") for r in receipts or [])
 
 
 def is_duet_provider(provider: Any) -> bool:
@@ -65,6 +89,17 @@ def snapshot(http_response: Any) -> dict[str, str]:
     return out
 
 
+def from_chunk(chunk: Any, head: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+    """The receipt on a streamed answer's closing chunk, or None. Read only when the response's head named no message,
+    so an answer has one receipt; one of another seat or channel than the head's is not this answer's."""
+    late = getattr(chunk, "duet_receipt", None)
+    if not isinstance(late, dict) or not head or head.get(MESSAGE):
+        return None
+    if any(late.get(name) != head.get(name) for name in (SEAT, CHANNEL)):
+        return None
+    return {name: str(late[name]) for name in HEADER_NAMES if late.get(name) is not None}
+
+
 def stamp(message: Any, headers: dict[str, str]) -> Any:
     """Keep one call's receipt headers on that call's response object."""
     if message is not None:
@@ -78,9 +113,10 @@ def stamp(message: Any, headers: dict[str, str]) -> Any:
 def parse(headers: Any, response_id: Any) -> dict[str, Any]:
     """One call's receipt -> ``{ok, reason, spent_usd, seat, channel, message, repeat, source}``.
 
-    ``spent_usd`` is a decimal string when ``ok``. ``reason`` names why a receipt is refused."""
+    ``spent_usd`` is a decimal string when ``ok``. ``reason`` names why a receipt is refused. With an amount,
+    ``basis`` is ``actual``, or ``derived`` with the ``ratio`` it was computed from (native transport)."""
     rec: dict[str, Any] = {"ok": False, "reason": None, "spent_usd": None, "seat": None, "channel": None,
-                           "message": None, "repeat": False, "source": SOURCE}
+                           "message": None, "repeat": False, "source": SOURCE, "basis": None, "ratio": None}
     if not isinstance(headers, dict) or not headers:
         rec["reason"] = "no_headers"
         return rec
@@ -124,6 +160,8 @@ def parse(headers: Any, response_id: Any) -> dict[str, Any]:
         rec["reason"] = "spent_out_of_range"
         return rec
     rec["spent_usd"] = str(amount)
+    derived = has_derived([rec])
+    rec.update(basis="derived" if derived else "actual", ratio=NATIVE_RATIO if derived else None)
     if rec["repeat"]:
         # the shim's cached answer of a turn it already answered: that turn's spend, not new spend
         rec["reason"] = "repeat"

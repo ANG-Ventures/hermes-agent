@@ -39,6 +39,7 @@ class SummaryModel(CatalogModel):
 # The managed_workers=True rows live in test_session_mutation_compress_managed.py: every turn
 # spawns a fresh agent.managed_worker interpreter (~5-7 s x 10 turns per row), and all five rows
 # in one file ran ~360 s, over the per-file cap.
+@pytest.mark.slow_test(180, reason='17 turns against a real daemon; the safe row took 58 s on msa2-4')
 @pytest.mark.parametrize(('mode', 'in_place'), [('normal', True), ('normal', False), ('safe', None)])
 def test_compress_preserves_configured_history_and_admission_owner(tmp_path, mode, in_place):
     run_compress_case(tmp_path, mode, in_place)

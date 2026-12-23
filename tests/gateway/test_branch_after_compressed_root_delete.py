@@ -16,7 +16,8 @@ KEY = 'launch-only-key-0123456789abcdef'
 
 class AuthModel(SummaryModel):
     def do_POST(self):
-        self.server.auth.append(self.headers.get('Authorization'))
+        if self.path.endswith('/chat/completions'):  # not the fork's /api/show context probe
+            self.server.auth.append(self.headers.get('Authorization'))
         super().do_POST()
 
 

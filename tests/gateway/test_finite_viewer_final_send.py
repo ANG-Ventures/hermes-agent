@@ -21,6 +21,9 @@ from gateway.session_finite import finite_turn_scope
 class _Harness(GatewayTurnMixin):
     """Only the delivery decision under test; the real confirmation predicate runs."""
 
+    def _footer_reasoning_label(self, **_kwargs):
+        return ""
+
 
 def _consumer():
     # The local route's reality after a finalized stream: transport-confirmed flags
@@ -69,6 +72,6 @@ def test_finite_turn_reply_carries_no_messaging_footer(monkeypatch):
     monkeypatch.setattr(runtime_footer, "build_footer_line", lambda **kwargs: "FOOTER-139666")
     source = SimpleNamespace(platform=Platform.LOCAL)
     with finite_turn_scope(True):
-        finite = _Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0)
+        finite = asyncio.run(_Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0))
     assert finite == ""
-    assert _Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0) == "FOOTER-139666"
+    assert asyncio.run(_Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0)) == "FOOTER-139666"

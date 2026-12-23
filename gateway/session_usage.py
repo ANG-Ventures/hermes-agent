@@ -128,6 +128,13 @@ def usage_stats(agent) -> dict:
         stats["plan_gauge"] = gauge
     if (warm_until := safe_warm_until(agent)) is not None:
         stats["prompt_cache_warm_until"] = warm_until
+    with contextlib.suppress(Exception):  # fork: UNKNOWN is not 0 (``server._get_usage``); absent when all measured
+        from agent.usage_pricing import session_usage_unknown_flags
+        if flagged := [key for key, unknown in session_usage_unknown_flags(agent).items() if unknown]:
+            stats["unknown_usage"] = flagged
+    served_tier = getattr(agent, "_served_service_tier", None)
+    if isinstance(served_tier, str) and served_tier:
+        stats["service_tier"] = served_tier
     return stats
 
 
@@ -243,8 +250,20 @@ def tui_usage(stats: dict) -> dict:
     if stats.get("context_source") is not None:  # a compressor, sized or not (``_get_usage``'s ``if comp``)
         usage["compressions"] = stats.get("compression_count") or 0
     prompt_total, cache_read = stats.get("prompt_tokens") or 0, stats.get("cache_read_tokens") or 0
-    if prompt_total > 0 and cache_read > 0:
-        usage["cache_hit_pct"] = max(0, min(100, round(cache_read / prompt_total * 100)))
+    # Fork: an unmeasured call adds 0 to both terms, so a ratio over it is fabricated (``_get_usage``).
+    from agent.usage_pricing import USAGE_UNKNOWN_FIELDS, prompt_tokens_unknown
+    unknown = {key: key in (stats.get("unknown_usage") or ()) for key in USAGE_UNKNOWN_FIELDS}
+    if prompt_tokens_unknown(unknown) or unknown["cache_read_tokens_unknown"]:
+        usage["cache_hit_unknown"] = True
+    else:
+        usage["cache_read"] = cache_read
+        if prompt_total > 0 and cache_read > 0:
+            usage["cache_hit_pct"] = max(0, min(100, round(cache_read / prompt_total * 100)))
+    usage.update({f"session_{key}": True for key, flagged in unknown.items() if flagged})
+    if any(unknown.values()):
+        usage["session_total_tokens_unknown"] = True
+    if stats.get("service_tier"):
+        usage["service_tier"] = stats["service_tier"]
     for key, source_key in (("avg_latency_s", "avg_latency_s"), ("avg_tps", "tokens_per_s")):
         if isinstance(stats.get(source_key), (int, float)):
             usage[key] = round(float(stats[source_key]), 1)

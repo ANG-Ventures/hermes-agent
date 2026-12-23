@@ -53,6 +53,9 @@ _MCP_TIMEOUT_ERROR_PREFIX = "MCP call failed: TimeoutError:"
 _MCP_TEARDOWN_ERROR = re.compile(r"^MCP call failed: RuntimeError: MCP .+ was aborted by a .+ teardown;")
 
 
+_PREVIEW_EXIT_CODE = re.compile(r'"exit_code": (-?\d+)')
+
+
 def is_interrupted_tool_result(content: Any) -> bool:
     """True only when the result has the executor's interrupt SHAPE: the marker is the last
     line of the output (JSON envelope with a non-zero exit code, or a bare text result). A
@@ -70,6 +73,13 @@ def is_interrupted_tool_result(content: Any) -> bool:
             return False
         output = envelope.get("output")
         if not isinstance(output, str):
+            return False
+    elif content.startswith("<persisted-output>"):
+        # The reference a spilled command result was swapped for: its preview leads with the metadata and ends
+        # with the output's tail (tools.results._head_tail_preview), so exit code and marker are both in it.
+        output = content.partition("</persisted-output>")[0]
+        exit_code = _PREVIEW_EXIT_CODE.search(output)
+        if exit_code is None or int(exit_code[1]) == 0:
             return False
     last_line = output.rstrip().rsplit("\n", 1)[-1]
     return _INTERRUPT_MARKER_LINE.match(last_line) is not None

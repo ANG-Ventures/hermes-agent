@@ -1,61 +1,62 @@
-"""A cron run never runs on Fable, as primary or as fallback (owner ruling 2026-12-22, t_b91d9547).
+"""A cron run never runs on a flagship model (Fable, Mythos, Astra), as primary or as fallback (owner rulings
+2026-12-22: Fable t_b91d9547, Mythos and Astra t_3aba59ec). The families are ``model_policy.FLAGSHIP_MODEL_SUBSTRINGS``,
+the one list the hermes-home cron lint reads too; the next flagship is one word there.
 
 2026-12-21 19:24: review-disposition-failsafe pinned claude-dtlr/claude-opus-5-5 and declared no fallback. Its
 chain came from the main config, whose claude-dtlr entries start with Fable, so a 503 on Opus ran the job on Fable.
 
 ``admit`` is called once per run, on the whole route (primary model + fallback chain), before anything resolves a
-provider. Fable steps are dropped; a Fable primary moves to the next step, or fails the run by name.
+provider. Flagship steps are dropped; a flagship primary moves to the next step, or fails the run by name.
 """
 
 from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Optional
+
+from hermes_cli.model_policy import flagship_model_match
 
 logger = logging.getLogger(__name__)
 
-REASON = "crons never run on Fable"
+REASON = "crons never run on a flagship model"
 
 
-class CronFableRefused(RuntimeError):
-    """The run's own model is Fable."""
+class CronFlagshipRefused(RuntimeError):
+    """The run's own model is a flagship."""
 
 
 @dataclass
 class CronRoute:
     chain: Optional[list]
-    primary_refused: Optional[CronFableRefused] = None
+    primary_refused: Optional[CronFlagshipRefused] = None
     refused: list[str] = field(default_factory=list)
 
     def failure_note(self) -> str:
         """Suffix for a failed run's error: the steps it was not allowed to take."""
-        return f" [cron_fable_refused: {', '.join(self.refused)}; {REASON}]" if self.refused else ""
+        return f" [cron_flagship_refused: {', '.join(self.refused)}; {REASON}]" if self.refused else ""
 
 
-def is_fable(model: Any) -> bool:
-    """True for any Fable id or slot. By name, so a retired, new or lane-only id (``fable-t``) counts too."""
-    from hermes_cli.model_registry import slot_resolve
-
-    name = str(model or "")
-    return "fable" in name.lower() or "fable" in str(slot_resolve(name)[0] or "").lower()
+def is_flagship(model: object) -> bool:
+    """By name or slot. ``{}``: a kanban config that narrows the worker ban does not open crons."""
+    return bool(flagship_model_match(str(model or ""), {}))
 
 
 def admit(job_id: str, model: str, chain: Optional[list]) -> CronRoute:
-    """The route this run may use. Raises :class:`CronFableRefused` when no step is left."""
+    """The route this run may use. Raises :class:`CronFlagshipRefused` when no step is left."""
     kept: list = []
     refused: list[str] = []
     for entry in chain or []:
-        if isinstance(entry, dict) and is_fable(entry.get("model")):
+        if isinstance(entry, dict) and is_flagship(entry.get("model")):
             refused.append(f"{entry.get('provider')}/{entry.get('model')}")
         else:
             kept.append(entry)
     route = CronRoute(chain=(kept or None) if refused else chain, refused=refused)
-    if is_fable(model):
+    if is_flagship(model):
         refused.insert(0, str(model))
-        route.primary_refused = CronFableRefused(f"model {model} refused: {REASON}")
+        route.primary_refused = CronFlagshipRefused(f"model {model} refused: {REASON}")
         if not kept:
-            raise CronFableRefused(
+            raise CronFlagshipRefused(
                 f"model {model} refused: {REASON}, and the job has no other step to fall to. "
                 f"Set one with `hermes cron edit {job_id} --model <name>`.")
     if refused:

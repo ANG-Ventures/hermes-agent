@@ -15,6 +15,8 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 async def _gateway(monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig

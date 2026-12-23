@@ -623,7 +623,7 @@ def _append_subdir_hint_to_multimodal(value: dict[str, Any], hint: str) -> None:
             break
     else:
         parts.insert(0, {"type": "text", "text": hint})
-        value["content"] = parts
+        value["content"] = parts  # sidecar-exempt: tool-result envelope, not a message
     if isinstance(value.get("text_summary"), str):
         value["text_summary"] = value["text_summary"] + hint
 
@@ -681,9 +681,9 @@ def _trajectory_normalize_msg(msg: dict[str, Any]) -> dict[str, Any]:
         return msg
     content = msg.get("content")
     if _is_multimodal_tool_result(content):
-        return {**msg, "content": _multimodal_text_summary(content)}
+        return {**msg, "content": _multimodal_text_summary(content)}  # sidecar-exempt: trajectory file copy
     if isinstance(content, list):
-        return {**msg, "content": [
+        return {**msg, "content": [  # sidecar-exempt: trajectory file copy
             {"type": "text", "text": "[screenshot]"} if isinstance(p, dict) and p.get("type") in {"image", "image_url", "input_image"} else p
             for p in content
         ]}
@@ -785,7 +785,7 @@ def mask_cards_for_tool(name: str, content):
     covered too (t_68a28e58). Those values are masked in read_file output already."""
     from agent.redact import redact_registered_vault_values
     if _is_multimodal_tool_result(content):  # the envelope: its text parts and summary; image data untouched
-        out = {**content, "content": mask_cards_for_tool(name, content["content"])}
+        out = {**content, "content": mask_cards_for_tool(name, content["content"])}  # sidecar-exempt: tool-result envelope, not a message
         if isinstance(content.get("text_summary"), str):
             out["text_summary"] = mask_cards_for_tool(name, content["text_summary"])
         return out if out != content else content  # (Prism 7503132b3ef7)

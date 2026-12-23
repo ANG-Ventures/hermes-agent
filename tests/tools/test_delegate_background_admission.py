@@ -318,3 +318,31 @@ def test_clipped_schema_error_keeps_the_reason():
     text = "\n".join(_schema_lines({"schema_valid": False, "schema_errors": ["$: " + "x" * 10_000 + " is not of type 'object'"]}))
     assert "is not of type 'object'" in text
     assert "chars omitted" in text and len(text) < 1_000
+
+
+def test_dispatch_and_completion_say_where_each_task_runs(monkeypatch):
+    """t_8c9f70c0: an unplaced task is visible at dispatch, inside the JSON; the completion names the real host."""
+    from tools import delegate_pool_placement as dpp
+    from agent.completion_notices.rendering import _format_async_delegation
+
+    dt, _seen = _seams(monkeypatch)
+    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
+                     async_delivery=True)
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
+    monkeypatch.setattr(dpp, "_unplaced_host", lambda: "mac-studio-m3u")
+    ran = dt._run_single_child
+
+    def run(task_index, goal, child=None, parent_agent=None, **kw):
+        host = dpp.Outcome("ace-ai", True) if task_index else dpp.Outcome("mac-studio-m3u", False)
+        child._placement_label = host.label
+        return ran(task_index, goal, child=child, parent_agent=parent_agent, **kw)
+
+    monkeypatch.setattr(dt, "_run_single_child", run)
+    out = json.loads(dt.delegate_task(background=True, parent_agent=_parent(), tasks=[
+        {"goal": "read the vendor changelog"}, {"goal": "read the upstream tracker", "placement": "pool"}]))
+    assert out["status"] == "dispatched", out
+    assert out["placement"][0] == "studio (not requested)" and out["placement"][1].startswith("pool (requested")
+    evt = process_registry.completion_queue.get(timeout=30)
+    assert [r["placement"] for r in evt["results"]] == ["studio (not requested)", "ace-ai (pool)"]
+    text = _format_async_delegation(evt)
+    assert "ran on studio (not requested)" in text and "ran on ace-ai (pool)" in text

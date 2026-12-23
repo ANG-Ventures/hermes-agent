@@ -187,6 +187,8 @@ _last_timeout: Dict[str, Tuple[float, str]] = {}
 # ``threading.Thread`` with an inline starter would otherwise run the watchdog loop inside
 # hold_started() while it holds _holds_lock, deadlocking the writer (the 4 tui_gateway reds on #2072).
 _Thread = threading.Thread
+# Same reason: a stubbed ``time.sleep`` would turn the loop into a busy spin on the stub.
+_sleep = time.sleep
 
 
 def _reset_after_fork() -> None:
@@ -335,7 +337,7 @@ def _publish_holding(hold: dict) -> None:
 def _watchdog_loop() -> None:
     while True:
         _wake.wait()  # parked between holds: no thread churn, no tick while idle
-        time.sleep(_WATCHDOG_TICK_S)
+        _sleep(_WATCHDOG_TICK_S)
         try:
             for hold in _select_due_holds() or ():
                 _publish_holding(hold)

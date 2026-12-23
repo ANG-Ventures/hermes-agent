@@ -922,7 +922,7 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     rows = [m for m in turn.projected_messages or [] if m.get("role") == "assistant" and m.get("content")]
     final_row = next((m for m in reversed(rows) if m.get("content") == turn.final_text), None)
     if transformed and final_row is not None:
-        final_row["content"] = final
+        final_row["content"] = final  # sidecar-exempt: freshly projected assistant row
     for message in rows if held else ():
         if message is not final_row and not message.get("display_kind"):
             message["display_kind"] = "hidden"
@@ -1454,6 +1454,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # claims the sink supersedes this token; that only silences OUR live callbacks — consumption continues,
     # because stopping here handed the gateway a "completed" response missing its tail (#69486).
     writer_token: dict[str, Any] = {"value": None, "raw_stream": None, "superseded_logged": False}
+    # t_9cf2cc83: the receipt headers of the CURRENT physical attempt (reset per attempt).
+    receipt: dict = {"headers": {}}
 
     def _request_is_current() -> bool:
         return request_token is None or getattr(agent, "_active_codex_stream_request_token", None) is request_token
@@ -1548,6 +1550,8 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
         # Claim the delta sink for THIS attempt; a newer attempt supersedes this token.
         writer_token["value"] = claim_stream_writer(agent)
         writer_token["raw_stream"] = _raw_stream
+        # t_9cf2cc83: this attempt's relay receipt (allow-listed x-pool-* names only, never the body).
+        _note_codex_attempt_receipt(receipt, watchdog_state, _raw_stream)
         logger.debug("Codex stream opened (attempt=%s/%s, model=%s)",
             attempt + 1, max_stream_retries + 1, model)
 
@@ -1632,89 +1636,143 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     wants_commentary = getattr(agent, "interim_assistant_callback", None) is not None and show_commentary
     on_commentary_message = _live(agent._fire_streamed_codex_commentary) if wants_commentary else None
     call_role = relay_llm.model_call_role(agent)
-    for attempt in range(max_stream_retries + 1):
-        if not _request_is_current():
-            raise TimeoutError("Codex Responses stream request retired before retry")
-        if agent._interrupt_requested:
-            raise InterruptedError("Agent interrupted before Codex stream retry")
-        if attempt > 0 and watchdog_state is not None and watchdog_state.phase_aware:
-            # One origin for the whole physical attempt: lifecycle frames may change
-            # diagnostics, but cannot restart the first-progress budget.
-            with watchdog_state.lock:
-                watchdog_state.retry_started_ts = time.time()
-                watchdog_state.last_event_ts = None
-                watchdog_state.last_progress_ts = None
-                logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
-                    watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
-        intercepted_events: list = []
-        writer_token["value"] = writer_token["raw_stream"] = event_stream = None
-        writer_token["superseded_logged"] = False
-        try:
+    try:
+        for attempt in range(max_stream_retries + 1):
+            if not _request_is_current():
+                raise TimeoutError("Codex Responses stream request retired before retry")
+            if agent._interrupt_requested:
+                raise InterruptedError("Agent interrupted before Codex stream retry")
+            if attempt > 0 and watchdog_state is not None and watchdog_state.phase_aware:
+                # One origin for the whole physical attempt: lifecycle frames may change
+                # diagnostics, but cannot restart the first-progress budget.
+                with watchdog_state.lock:
+                    watchdog_state.retry_started_ts = time.time()
+                    watchdog_state.last_event_ts = None
+                    watchdog_state.last_progress_ts = None
+                    logger.info("Codex physical stream retry at %.3f (attempt=%s/%s, model=%s)",
+                        watchdog_state.retry_started_ts, attempt + 1, max_stream_retries + 1, model)
+            intercepted_events: list = []
+            receipt["headers"] = {}
+            if watchdog_state is not None:
+                watchdog_state.pool_headers = {}
+            writer_token["value"] = writer_token["raw_stream"] = event_stream = None
+            writer_token["superseded_logged"] = False
             try:
-                event_stream = relay_llm.stream(
-                    dict(api_kwargs), _open_codex_stream,
-                    session_id=str(getattr(agent, "session_id", "") or ""),
-                    name=str(getattr(agent, "provider", "") or "codex"), model_name=str(model or ""),
-                    finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=model),
-                    on_stream_created=_codex_stream_created, on_chunk=intercepted_events.append,
-                    chunk_adapter=lambda chunk: chunk,
-                    completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
-                    metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
-                              "api_request_id": getattr(agent, "_current_api_request_id", None)},
-                    defer_logical_completion=True,
-                )
-                final = _consume_codex_event_stream(
-                    event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
-                    on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,
-                    on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
-                    on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
-                )
-            except transport_errors as exc:
-                if attempt >= max_stream_retries:
-                    _log_failure(exc)
-                    raise
-                logger.debug(
-                    "Codex Responses stream connect failed (attempt %s/%s); retrying. %s error=%s" if event_stream is None
-                    else "Codex Responses stream transport failed mid-iteration (attempt %s/%s); retrying. %s error=%s",
-                    attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
-                )
-                if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
-                    api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
-                continue
-            except RuntimeError:
-                # "No terminal response"; Relay may still hold a finalizer-assembled response.
-                if event_stream is not None and event_stream.final_response is not None:
-                    return event_stream.final_response
-                raise
-            except _APIConnectionError as exc:
-                # The SDK wraps every connect/receive failure (``raise APIConnectionError from err``), so the
-                # raw ``transport_errors`` branch above never sees a pre-stream failure. Before the stream
-                # opened nothing is billed, so one fresh physical request is safe (#103673); once the writer
-                # token is claimed the inference may already be billed, so mid-stream failures still raise.
-                if (attempt < max_stream_retries and writer_token["value"] is None
-                        and isinstance(exc.__cause__, _httpx.TransportError)):
+                try:
+                    event_stream = relay_llm.stream(
+                        dict(api_kwargs), _open_codex_stream,
+                        session_id=str(getattr(agent, "session_id", "") or ""),
+                        name=str(getattr(agent, "provider", "") or "codex"), model_name=str(model or ""),
+                        finalizer=lambda: _consume_codex_event_stream(list(intercepted_events), model=model),
+                        on_stream_created=_codex_stream_created, on_chunk=intercepted_events.append,
+                        chunk_adapter=lambda chunk: chunk,
+                        completed_response_predicate=lambda r: bool(hasattr(r, "output") and not hasattr(r, "__iter__")),
+                        metadata={"api_mode": "codex_responses", "call_role": call_role, "retry_count": attempt,
+                                  "api_request_id": getattr(agent, "_current_api_request_id", None)},
+                        defer_logical_completion=True,
+                    )
+                    final = _consume_codex_event_stream(
+                        event_stream, model=model, on_text_delta=_fenced(_on_text_delta),
+                        on_reasoning_delta=_live(agent._fire_reasoning_delta), on_commentary_message=on_commentary_message,
+                        on_first_delta=_live(on_first_delta) if on_first_delta is not None else None,
+                        on_event=_fenced(_on_event), interrupt_check=_interrupt_or_superseded,
+                    )
+                except transport_errors as exc:
+                    if attempt >= max_stream_retries:
+                        _log_failure(exc)
+                        raise
                     logger.debug(
-                        "Codex Responses pre-stream connect failed (attempt %s/%s); retrying. %s error=%s",
+                        "Codex Responses stream connect failed (attempt %s/%s); retrying. %s error=%s" if event_stream is None
+                        else "Codex Responses stream transport failed mid-iteration (attempt %s/%s); retrying. %s error=%s",
                         attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
                     )
+                    if not intercepted_events:  # zero-event attempt: never resend a pathological payload silently
+                        api_kwargs = _prune_zero_event_retry_payload(api_kwargs, attempt + 1, max_stream_retries + 1)
                     continue
-                _log_failure(exc)
-                raise
-            if not agent._interrupt_requested:
-                _drain_for_finalizer(event_stream)
-            if final.status in {"incomplete", "failed"}:
-                logger.warning("Codex Responses stream terminal status=%s "
-                               "(incomplete_details=%s, error=%s, streamed_chars=%d). %s",
-                               final.status, final.incomplete_details, final.error,
-                               sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
-            return final
-        finally:
-            # relay_llm.stream is ManagedLlmStream, whose close() always owns the provider stream; only
-            # when construction itself failed (event_stream None) may a raw stream be left to close here.
-            if event_stream is None:
-                _close_event_stream(writer_token.get("raw_stream"))
-            else:
-                _close_event_stream(event_stream)
+                except RuntimeError:
+                    # "No terminal response"; Relay may still hold a finalizer-assembled response.
+                    if event_stream is not None and event_stream.final_response is not None:
+                        return _stamp_codex_receipt(event_stream.final_response, receipt["headers"])
+                    raise
+                except _APIConnectionError as exc:
+                    # The SDK wraps every connect/receive failure (``raise APIConnectionError from err``), so the
+                    # raw ``transport_errors`` branch above never sees a pre-stream failure. Before the stream
+                    # opened nothing is billed, so one fresh physical request is safe (#103673); once the writer
+                    # token is claimed the inference may already be billed, so mid-stream failures still raise.
+                    if (attempt < max_stream_retries and writer_token["value"] is None
+                            and isinstance(exc.__cause__, _httpx.TransportError)):
+                        logger.debug(
+                            "Codex Responses pre-stream connect failed (attempt %s/%s); retrying. %s error=%s",
+                            attempt + 1, max_stream_retries + 1, agent._client_log_context(), exc,
+                        )
+                        continue
+                    _log_failure(exc)
+                    raise
+                if not agent._interrupt_requested:
+                    _drain_for_finalizer(event_stream)
+                if final.status in {"incomplete", "failed"}:
+                    logger.warning("Codex Responses stream terminal status=%s "
+                                   "(incomplete_details=%s, error=%s, streamed_chars=%d). %s",
+                                   final.status, final.incomplete_details, final.error,
+                                   sum(len(p) for p in agent._codex_streamed_text_parts), agent._client_log_context())
+                return _stamp_codex_receipt(final, receipt["headers"])
+            finally:
+                # relay_llm.stream is ManagedLlmStream, whose close() always owns the provider stream; only
+                # when construction itself failed (event_stream None) may a raw stream be left to close here.
+                if event_stream is None:
+                    _close_event_stream(writer_token.get("raw_stream"))
+                else:
+                    _close_event_stream(event_stream)
+
+    except BaseException as exc:
+        _tag_codex_attempt_receipt(exc, receipt["headers"])
+        raise
+
+
+def _note_codex_attempt_receipt(receipt: dict, watchdog_state: Any, raw_stream: Any) -> None:
+    """t_9cf2cc83: snapshot the relay receipt headers the opened Responses stream answered with.
+
+    Reads only the allow-listed relay attribution names (``_snapshot_pool_headers``) off the SDK
+    stream's HTTP response; never the body. Published on the request-scoped watchdog state too, so the
+    waiting thread can attach it to an interrupt/watchdog kill it raises itself. Never raises.
+    """
+    try:
+        from agent.chat_completion_helpers import _snapshot_pool_headers
+
+        headers = _snapshot_pool_headers(getattr(raw_stream, "response", None))
+    except Exception:
+        headers = {}
+    receipt["headers"] = headers
+    if watchdog_state is not None:
+        try:
+            watchdog_state.pool_headers = dict(headers)
+        except Exception:
+            pass
+
+
+def _stamp_codex_receipt(final: Any, headers: dict) -> Any:
+    """Carry the serving attempt's receipt on the Responses result for the Blackbox row ONLY.
+
+    A private attribute, not ``pool_headers``: sticky fallback, fork seat and fallback-event readers
+    keep seeing exactly what they saw before on this path (scheduling unchanged)."""
+    try:
+        setattr(final, "_codex_receipt_headers", dict(headers or {}))
+    except Exception:
+        logger.debug("Codex Responses result cannot carry pool_headers", exc_info=True)
+    return final
+
+
+def _tag_codex_attempt_receipt(exc: BaseException, headers: dict) -> None:
+    """A failed attempt with no HTTP response of its own (stream cut after the head, interrupt,
+    retirement) keeps the head its stream opened with; an error that has a response is read off it."""
+    if not headers or getattr(exc, "response", None) is not None:
+        return
+    if getattr(exc, "_attempt_pool_headers", None):
+        return
+    try:
+        exc._attempt_pool_headers = dict(headers)
+    except Exception:
+        pass
 
 
 __all__ = [

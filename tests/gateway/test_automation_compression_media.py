@@ -4,6 +4,8 @@ import asyncio
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 async def _discord_owner(tmp_path, monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig

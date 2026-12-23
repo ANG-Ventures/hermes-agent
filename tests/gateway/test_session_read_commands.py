@@ -86,7 +86,9 @@ def test_local_session_reads_report_this_session_and_refuse_their_write_forms(tm
         peer.server_close()
         thread.join(timeout=5)
     # Session/account reports: this session's live agent and this profile's store.
-    assert 'reads-model' in out['usage'] and 'API calls: 1' in out['usage'], out['usage']
+    # Fork card: the context breakdown and the last turn, off the live agent (its model and call count
+    # come from the turn recorder plugin, which this home does not run).
+    assert 'Context breakdown' in out['usage'] and 'Last turn' in out['usage'], out['usage']
     assert '**Sessions:** 1' in out['insights'] and '**Messages:** 2' in out['insights'], out['insights']
     assert str(home) in out['profile'] and out['dispatch profile'] == out['profile'], out['profile']
     assert 'Nous' in out['billing topup'], out['billing topup']
@@ -94,7 +96,8 @@ def test_local_session_reads_report_this_session_and_refuse_their_write_forms(tm
     assert 'SESSION_CWD_MARKER.txt' in out['diff'], out['diff']
     # Review queues and boards, read-only views.
     assert 'No pending memory writes' in out['memory'], out['memory']
-    assert out['kanban list'] == '(no matching tasks)', out['kanban list']
+    # Fork: no board is current, so the read reaches the handler and asks for one.
+    assert out['kanban list'].startswith('kanban: list needs a board'), out['kanban list']
     assert 'No suggested automations' in out['suggestions'], out['suggestions']
     assert str(home / 'skill-bundles') in out['bundles'], out['bundles']
     # Reports with no messaging handler: the classic CLI's text for this session's toolsets.

@@ -964,7 +964,7 @@ def _render_get_prompt(result, server_name: str) -> dict:
     for msg in getattr(result, "messages", []):
         entry = _pick(msg, ("role", "role"))
         if hasattr(msg, "content"):
-            entry["content"] = strip_unicode_tags(msg.content.text if hasattr(msg.content, "text") else str(msg.content))
+            entry["content"] = strip_unicode_tags(msg.content.text if hasattr(msg.content, "text") else str(msg.content))  # sidecar-exempt: MCP prompt, not a transcript row
         messages.append(strip_unicode_tags_deep(entry))
     return {"messages": messages, **strip_unicode_tags_deep(_pick(result, ("description", "description", True)))}
 

@@ -627,7 +627,7 @@ class GatewaySessionCommandsMixin:
         session_entry = await self.async_session_store.get_or_create_session(source)
         # Under a session authority the rewrite commits in the re-send's own admission, fenced on
         # the active rows read here (before the transcript, so any later write fails the fence).
-        owned = self._retry_owned_store(session_entry.session_id)
+        owned = self._retry_owned_store(session_entry.session_id, source)
         try:
             pinned = owned and await asyncio.to_thread(
                 _authority_store(owned).messages.active_message_ids, session_entry.session_id)
@@ -693,14 +693,17 @@ class GatewaySessionCommandsMixin:
         carry_callback(event, turn)
         return await self._handle_message(turn)
 
-    def _retry_owned_store(self, session_id: str):
+    def _retry_owned_store(self, session_id: str, source: Optional[SessionSource] = None):
         """The routed authority when its store holds both *session_id*'s transcript and its admission
         ledger, or None (no authority: the rewrite-then-send path). One store means one write
-        transaction can carry the rewrite and the admission (#139257 step 2)."""
+        transaction can carry the rewrite and the admission (#139257 step 2). None too for a chat on
+        the fork's in-process queue: its re-send is never admitted, so the bound rewrite would never
+        run and the retried turn would follow the exchange it replaces."""
+        from gateway.run_busy import chat_queue_in_process
         from gateway.session_authorities import active_authority
         from gateway.session_persistence import authority_persistence
         authority = active_authority(self)
-        if authority is None:
+        if authority is None or chat_queue_in_process(self, source):
             return None
         owner = authority_persistence(authority)
         store = self.session_store._persistence_for_session_id(session_id)
@@ -1015,7 +1018,7 @@ class GatewaySessionCommandsMixin:
             _seed_hygiene_system_prompt(_a, session_row)
             return _a
 
-        tmp_agent = await asyncio.to_thread(_build_tmp_agent)
+        tmp_agent = await self._build_agent_off_loop(_build_tmp_agent, context="manual compression build")
         # Real platform during construction (context engines bind correctly); the stamp afterwards
         # only marks this agent as no real surface. Since #104414 Platform is not a restore-identity
         # field, so it no longer forces the next live turn to rebuild; the seed's retain flag is what

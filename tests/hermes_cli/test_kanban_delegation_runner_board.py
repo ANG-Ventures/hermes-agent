@@ -262,6 +262,8 @@ def test_k3_spawn_now_writes_the_same_events_as_a_tick(home, all_assignees_spawn
         assert kbd.spawn_now(conn, unit, board=BOARD, spawn_fn=spawn) == os.getpid()
         now_keys = (_payload_keys(conn, unit, "spawned"), _payload_keys(conn, unit, "allocation"))
         assert kb.get_task(conn, unit).status == "running"
+        (placed,) = [e.payload for e in kb.list_events(conn, unit) if e.kind == "allocation"]
+        assert placed["rule"] == "delegation_unit" and placed["studio_capability"]["kind"] == "structural"
     assert now_keys == tick_keys
 
 

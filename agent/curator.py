@@ -262,7 +262,8 @@ def should_run_now(now: Optional[datetime] = None) -> bool:
     ``hermes curator run`` bypasses this; the idle check is the caller's."""
     from agent.idle_schedule import interval_due
 
-    if not is_enabled() or is_paused():
+    from hermes_cli import studio_agent_pause
+    if not is_enabled() or is_paused() or studio_agent_pause.state() is not None:
         return False
     return interval_due(
         load_state(), get_interval_hours(), now=now or datetime.now(UTC), save=save_state,

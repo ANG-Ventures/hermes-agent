@@ -155,7 +155,7 @@ def _is_pytest_self() -> bool:
     found = False
     try:
         argv = list(sys.argv or [])
-        if argv and _basename_is_pytest(argv[0]):
+        if argv and _basename(argv[0]) in _PYTEST_LAUNCHER_NAMES:
             found = True
         else:
             cmdline: list = []

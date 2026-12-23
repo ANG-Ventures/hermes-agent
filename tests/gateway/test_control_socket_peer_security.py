@@ -103,7 +103,7 @@ def test_group_bits_that_are_an_acl_mask_never_count_as_a_private_group(tmp_path
     assert GatewayControlServer(home)._posix_peer_subject(Writer()) is None
 
 
-def test_clients_refuse_a_control_listener_run_by_another_uid(tmp_path, monkeypatch):
+def test_clients_refuse_a_control_listener_run_by_another_uid(tmp_path, monkeypatch):  # noqa: source-proxy the refusal is run for real; the tail bans a client that dials the socket itself
     # lstat validates the path, but connect() follows a symlink swapped in afterwards: the
     # client must authenticate the listening process itself (SO_PEERCRED / getpeereid).
     import asyncio

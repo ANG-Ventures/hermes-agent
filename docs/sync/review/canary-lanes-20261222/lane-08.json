@@ -1,0 +1,502 @@
+[
+  {
+    "id": "NOTE",
+    "feature": "History only: docs/sync/fork-features.json is authoritative",
+    "nodeids": [],
+    "consumers": [],
+    "not_covered": [
+      "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+    ]
+  },
+  {
+    "id": "MEM0",
+    "feature": "mem0 provider manifest and load",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_manifest_is_in_the_tree_and_the_setup_surfaces_read_it",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_configured_provider_is_the_forks_and_recall_reaches_the_model",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "plugins/memory/mem0/plugin.yaml (file deleted)",
+        "red": true,
+        "failure": "FileNotFoundError: plugins/memory/mem0/plugin.yaml",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/plugin.yaml (dependency entry removed)",
+        "red": true,
+        "failure": "assert None == ['mem0']",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/__init__.py (module does not load)",
+        "red": true,
+        "failure": "memory.provider=mem0 gave the agent no memory provider",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/__init__.py (queue on a failed write)",
+        "red": true,
+        "failure": "the fact was lost instead of queued: HTTP 503",
+        "guarded_by": "new canary"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "HA",
+    "feature": "Home Assistant platform and ha tools load from the tree",
+    "nodeids": [],
+    "consumers": [],
+    "not_covered": [
+      "Skipped by the operator's change (a): Home Assistant becomes a plugin outside this repository; a live read at rollout guards it."
+    ]
+  },
+  {
+    "id": "CORE",
+    "feature": "Core bundle entries skill_search and kanban_attachment_read",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[skill_search]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[kanban_attachment_read]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[mem0_remember]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[session_model]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[browser_lease_release]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_every_fork_name",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_platform_with_no_saved_toolset_list_keeps_its_skills_tools",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (skill_search)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered skill_search",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (kanban_attachment_read)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered kanban_attachment_read",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (mem0_remember)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered mem0_remember",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (session_model)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered session_model",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "toolsets.py::_HERMES_CORE_TOOLS (browser_lease_release)",
+        "red": true,
+        "failure": "hermes-cli: the model is no longer offered browser_lease_release",
+        "guarded_by": "new canary"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "P02",
+    "feature": "mem0 plugin fork half: capture queue/router/scrub, rerank guard, gbrain recall, maintenance window",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_turns_world_facts_are_filed_by_the_capture_router",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_half_configured_router_keeps_the_profiles_turns_off_the_shared_queue",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_secret_extracted_from_a_turn_is_forgotten_and_never_recalled",
+        "existing": false
+      },
+      {
+        "id": "tests/agent/test_background_review_mem0_remember.py::test_secret_shaped_fact_is_refused_before_any_network_call",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "plugins/memory/mem0/__init__.py::Mem0MemoryProvider._build_capture_router",
+        "red": true,
+        "failure": "no world fact was filed for the turn",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/__init__.py::Mem0MemoryProvider._capture_router_config_error",
+        "red": true,
+        "failure": "a profile whose router lacks a key queued a turn",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/__init__.py::Mem0MemoryProvider._get_capture_pipeline",
+        "red": true,
+        "failure": "the extracted secret is still in the store",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/memory/mem0/__init__.py::Mem0MemoryProvider.remember",
+        "red": true,
+        "failure": "assert 'stored' == 'refused_secret'",
+        "guarded_by": "tests/agent/test_background_review_mem0_remember.py::test_secret_shaped_fact_is_refused_before_any_network_call"
+      }
+    ],
+    "not_covered": [
+      "rerank guard, gbrain recall, maintenance window: in the audit's title, but it names no consumer for them, so they were not mutated."
+    ]
+  },
+  {
+    "id": "P03",
+    "feature": "LCM context engine host seams (vendored plugin beyond the store row)",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_the_model_can_search_the_conversation_with_lcm_grep",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_discord_message_is_found_by_its_platform_and_chat",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_api_chat_completions]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_cli_resume]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_cli_after_undo]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_restart_during_an_lcm_search_tells_the_agent_to_run_it_again",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_turn_that_only_searched_lcm_does_not_restart_the_goal_loop",
+        "existing": false
+      },
+      {
+        "id": "tests/context_engine/test_lcm_media_token_accounting.py::test_production_loader_registers_the_host_counter",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_context_engine_host_contract.py::test_engine_collector_forwards_register_command_to_plugin_manager",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_plugin_context_engine_init.py::test_active_context_engine_tools_survive_explicit_platform_toolsets",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_per_model_threshold_init_ordering.py::test_plugin_engine_gets_model_thresholds_before_initial_update_model",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_session_reset_fix.py::TestResetSessionState::test_previous_summary_cleared_on_reset",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_commit_memory_session_context_engine.py::test_commit_memory_session_notifies_context_engine",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_undo_redo_half_turn.py::test_cached_agent_evicted_after_undo_and_after_redo",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer",
+        "existing": true
+      },
+      {
+        "id": "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_api_content_midturn_lcm_compaction.py::test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent[live-shape]",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_fallback_unclassified_dead_letter.py::test_body_scrub_drops_leak_corpus",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_context_engine_released_on_evict.py::test_release_clients_shuts_down_context_engine_once",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "agent/tool_executor.py (context-engine tool dispatch)",
+        "red": true,
+        "failure": "lcm_grep did not reach the engine: {'error': 'Unknown tool: lcm_grep'}",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "agent/agent_init.py::_inject_context_engine_tools (engine on_session_start)",
+        "red": true,
+        "failure": "a search limited to Discord missed a Discord message",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "gateway/platforms/api_server_openai_routes.py (include_timestamp)",
+        "red": true,
+        "failure": "the search dates a 2025-03-04 message 2026-12-22",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "hermes_cli/cli_agent_setup_mixin.py::_load_resumed_history_late (include_timestamp)",
+        "red": true,
+        "failure": "the search dates a 2025-03-04 message 2026-12-22",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "hermes_cli/cli_session_mixin.py::_reload_active_history_after_rewind (include_timestamp)",
+        "red": true,
+        "failure": "the search dates a 2025-03-04 message 2026-12-22",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "gateway/auto_resume.py::_READ_ONLY_TOOLS (lcm_* names)",
+        "red": true,
+        "failure": "lcm_describe({}) [may have taken effect: check its effect before re-running it]",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "hermes_cli/goal_turn_effects.py::TOOL_EFFECTS (lcm_* rows)",
+        "red": true,
+        "failure": "a read-only turn queued another goal turn",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/context_engine/__init__.py::load_context_engine (host token counter)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/context_engine/test_lcm_media_token_accounting.py::test_production_loader_registers_the_host_counter"
+      },
+      {
+        "consumer": "plugins/context_engine/__init__.py (slash command into the plugin manager)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_context_engine_host_contract.py::test_engine_collector_forwards_register_command_to_plugin_manager"
+      },
+      {
+        "consumer": "agent/agent_init.py::_inject_context_engine_tools (tool schemas)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_plugin_context_engine_init.py::test_active_context_engine_tools_survive_explicit_platform_toolsets"
+      },
+      {
+        "consumer": "agent/agent_init.py::_select_context_engine call",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_per_model_threshold_init_ordering.py::test_plugin_engine_gets_model_thresholds_before_initial_update_model"
+      },
+      {
+        "consumer": "run_agent.py::AIAgent.reset_session_state -> _transition_context_engine_session",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_session_reset_fix.py::TestResetSessionState::test_previous_summary_cleared_on_reset"
+      },
+      {
+        "consumer": "run_agent.py (engine on_session_end)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_commit_memory_session_context_engine.py::test_commit_memory_session_notifies_context_engine"
+      },
+      {
+        "consumer": "gateway/session_transcript.py::load_transcript (include_timestamp)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/gateway/test_undo_redo_half_turn.py::test_cached_agent_evicted_after_undo_and_after_redo"
+      },
+      {
+        "consumer": "gateway/platforms/api_server.py::_conversation_history_for_session (include_timestamp)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer"
+      },
+      {
+        "consumer": "acp_adapter/session.py::SessionManager._restore (include_timestamp)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted"
+      },
+      {
+        "consumer": "hermes_cli/tools_config.py (context_engine toolset kept after a saved list)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_plugin_context_engine_init.py::test_active_context_engine_tools_survive_explicit_platform_toolsets"
+      },
+      {
+        "consumer": "agent/conversation_compression.py (compression boundary on_session_start)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary"
+      },
+      {
+        "consumer": "agent/conversation_compression.py (carry_turn_sidecar_into_compacted)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_api_content_midturn_lcm_compaction.py::test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent[live-shape]"
+      },
+      {
+        "consumer": "agent/fallback_events.py (LCM redaction in the dead-letter scrub)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_fallback_unclassified_dead_letter.py::test_body_scrub_drops_leak_corpus"
+      },
+      {
+        "consumer": "run_agent.py::AIAgent.release_clients -> _shutdown_context_engine",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_context_engine_released_on_evict.py::test_release_clients_shuts_down_context_engine_once"
+      },
+      {
+        "consumer": "agent/agent_init.py::_build_context_engine (update_model for a plugin engine)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_per_model_threshold_init_ordering.py::test_plugin_engine_gets_model_thresholds_before_initial_update_model"
+      }
+    ],
+    "not_covered": [
+      "Measured: 22 host seams chosen by reading the host code. Other host lines that mention the engine, and the vendored plugin's own code, were not mutated."
+    ]
+  },
+  {
+    "id": "P04",
+    "feature": "google-ai-ultra provider from the vendored google plugin",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_with_time_left_is_used_as_is",
+        "existing": false
+      },
+      {
+        "id": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone",
+        "existing": true
+      },
+      {
+        "id": "tests/plugins/model_providers/test_google_ai_ultra.py::test_explicit_effort_wins_over_suffix",
+        "existing": true
+      },
+      {
+        "id": "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_provider_client_seam.py::test_an_out_of_tree_profile_supplies_the_client_through_create_openai_client",
+        "existing": true
+      },
+      {
+        "id": "tests/agent/test_auxiliary_provider_supplied_client.py::test_native_profile_supplies_the_auxiliary_client[sync]",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "agent/credential_pool.py::CredentialPool._entry_needs_refresh (plugin_row_is_expiring)",
+        "red": true,
+        "failure": "the turn was given the bearer that is about to expire",
+        "guarded_by": "new canary"
+      },
+      {
+        "consumer": "plugins/model-providers/google-ai-ultra/__init__.py (register_provider)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone"
+      },
+      {
+        "consumer": "plugins/model-providers/google-ai-ultra/__init__.py (slot client)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_explicit_effort_wins_over_suffix"
+      },
+      {
+        "consumer": "hermes_cli/auth_oauth_grants.py (single_use_refresh_token)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked"
+      },
+      {
+        "consumer": "agent/credential_pool_plugin.py (profile refresh margin)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked"
+      },
+      {
+        "consumer": "providers/base.py (single_use_refresh_token, proactive_refresh_margin_seconds)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone"
+      },
+      {
+        "consumer": "agent/agent_runtime_helpers.py (_provider_supplied_client call)",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_provider_client_seam.py::test_an_out_of_tree_profile_supplies_the_client_through_create_openai_client"
+      },
+      {
+        "consumer": "agent/auxiliary_client.py::_api_key_profile_supplied_client",
+        "red": true,
+        "failure": "existing test red",
+        "guarded_by": "tests/agent/test_auxiliary_provider_supplied_client.py::test_native_profile_supplies_the_auxiliary_client[sync]"
+      }
+    ],
+    "not_covered": [
+      "providers/__init__.py (discovery skips '_' directories): removing it changed no registered provider or alias, so there is no behaviour to assert."
+    ]
+  },
+  {
+    "id": "PHONE",
+    "feature": "PENDING: memory hand-off keeps phone numbers and masks credentials for the self-hosted mem0",
+    "nodeids": [],
+    "consumers": [],
+    "not_covered": [
+      "Skipped by the operator's change (b): the slice-1 assembler writes this test."
+    ]
+  }
+]

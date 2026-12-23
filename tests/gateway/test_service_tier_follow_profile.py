@@ -44,7 +44,7 @@ async def test_service_tier_choices_follow_profile_model_provider_and_endpoint_t
             'session_id': sid, 'key': 'service_tier',
         }})
         assert 'result' in reply, reply
-        expected = [] if initially_supported else ['normal', 'fast', 'auto', 'cold', 'ultrafast']
+        expected = [] if initially_supported else ['normal', 'ultrafast']  # fork table: no API Priority row
         assert reply['result']['options'] == expected
     finally:
         await owner.close()

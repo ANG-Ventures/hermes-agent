@@ -31,7 +31,18 @@ from tests.fixtures.storage_read import transcript_rows
 from tests.fixtures.storage_seed import seed_session
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 AUTHOR = {'id': 'bot:alpha', 'name': 'alpha', 'is_bot': True}
+
+
+@pytest.fixture(autouse=True)
+def _no_watch_route_limit(monkeypatch):
+    """Admission is under test, not the fork's per-chat watch limit (3 per minute, 30 s after a refusal)."""
+    monkeypatch.setattr(GatewayRunner, '_WATCH_ROUTE_MAX_PER_WINDOW', 1000)
+    monkeypatch.setattr(GatewayRunner, '_WATCH_ROUTE_RETRY_S', 0.0)
+
+
 LEGACY_DESKTOP_ID = '20261015_112020_548787'
 
 

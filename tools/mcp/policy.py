@@ -111,19 +111,52 @@ def _mask_secret_fields(value: Any) -> Any:
     return value
 
 
-def _format_trust_gate_arguments(args: dict) -> str:
-    from agent.redact import redact_sensitive_text
+def _clip_arguments(value: Any, budget: list) -> Any:
+    """The first ``budget[0]`` characters' worth of ``value``; ``budget[0]`` < 0 afterwards = something was cut."""
+    if budget[0] < 0:
+        return None
+    if isinstance(value, dict):
+        out: dict = {}
+        for key, item in value.items():
+            budget[0] -= len(str(key))
+            if budget[0] < 0:
+                break
+            out[key] = _clip_arguments(item, budget)
+        return out
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            budget[0] -= 1
+            if budget[0] < 0:
+                break
+            items.append(_clip_arguments(item, budget))
+        return items
+    if isinstance(value, str):
+        left = budget[0]
+        budget[0] -= len(value)
+        return value[:left]
+    return value
 
-    rendered = json.dumps(_mask_secret_fields(args), ensure_ascii=False, indent=2, default=str)
+
+def _format_trust_gate_arguments(args: dict) -> str:
+    """Redacted, bounded JSON of the call's arguments for the approval card. Plain text, no
+    fence: every surface already renders the prompt inside a code block."""
+    from agent.redact import redact_sensitive_json
+
+    # Scan and redact only a window well past the cap: a multi-megabyte payload (a file write) would
+    # otherwise hold the prompt back for seconds.
     window = 4 * _TRUST_GATE_ARGUMENTS_MAX_CHARS
-    cut, rendered = len(rendered) > window, rendered[:window]
-    rendered = "".join(
-        ch.encode("unicode_escape").decode()
-        if ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf")
-        else ch
-        for ch in rendered
-    )
-    rendered = redact_sensitive_text(rendered, force=True)
+    budget = [window]
+    clipped = _clip_arguments(_mask_secret_fields(args), budget)
+    # force: the approval prompt is a display boundary even with security.redact_secrets off. The CLI
+    # prints it as-is. Fork: per leaf, before serializing (the text patterns are not JSON-aware) and before
+    # truncating, so a cut cannot split a secret past its pattern.
+    rendered = json.dumps(redact_sensitive_json(clipped, force=True), ensure_ascii=False, indent=2, default=str)
+    cut, rendered = budget[0] < 0 or len(rendered) > window, rendered[:window]
+    # Bidi overrides, invisible format characters and the C1/DEL controls JSON leaves raw could make the
+    # card show something other than what the server receives; render them as escapes.
+    rendered = "".join(ch.encode("unicode_escape").decode()
+                       if ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf") else ch for ch in rendered)
     if cut or len(rendered) > _TRUST_GATE_ARGUMENTS_MAX_CHARS:
         keep = _TRUST_GATE_ARGUMENTS_MAX_CHARS - len(_TRUST_GATE_ARGUMENTS_TRUNCATION_MARKER)
         rendered = rendered[:keep].rstrip() + _TRUST_GATE_ARGUMENTS_TRUNCATION_MARKER

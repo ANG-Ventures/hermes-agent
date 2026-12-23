@@ -180,9 +180,11 @@ def main():
 
 def _submit() -> Optional[int]:
     try:
-        params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
-            'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
+        # Fork (S7): the DB pin names the board; there is no board slug in the environment.
+        from hermes_cli.kanban_db import get_current_board
+        params = {'board': get_current_board(), 'task_id': os.environ['HERMES_KANBAN_TASK'],
+            'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         if not _register_worker(params, board_db):
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)

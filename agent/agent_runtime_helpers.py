@@ -99,7 +99,7 @@ def _ra():
 AGENT_RUNTIME_POST_HOOK_TOOL_NAMES = frozenset({
     "todo_list", "session_search", "memory", "clarify", "read_terminal", "desktop_preview",
     "drive_preview", "annotate_preview", "read_window_below", "manage_connections", "manage_catalog", "setup_mcp",
-    "gui_tour",
+    "gui_tour", "set_theme", "setup_beat",
     "delegate_task",
     # Fork (parity 2026-08-29): ``message_agent`` (Bot Mode teammate DM) is an inline tool that
     # emits its own post_tool_call hook like its siblings, so it is declared here; the fork drift
@@ -230,6 +230,8 @@ def _prepend_corruption_marker(tool_msg: dict, marker: str) -> None:
         except TypeError:
             existing = str(existing)
     tool_msg["content"] = f"{marker}\n{existing}" if existing else marker
+    from session_rules.turns import drop_stale_api_content
+    drop_stale_api_content(tool_msg)  # replay would send the sidecar and hide the marker
     # The tool result was rewritten in place; a stamped dict's persisted row is now stale.
     from agent.context_compressor import _DB_PERSISTED_MARKER
     tool_msg.pop(_DB_PERSISTED_MARKER, None)
@@ -929,7 +931,7 @@ def drop_thinking_only_and_merge_users(
         if content is _UNMERGEABLE:
             merged.append(m)  # Keep unknown shapes separate rather than failing the send.
         else:
-            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated
+            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated  # sidecar-exempt: wire copy, the sidecar was substituted before
             if m.get("_delegated_brief"):  # prefill can end on a user row
                 merged[-1]["_delegated_brief"] = True
             merges += 1
@@ -2485,7 +2487,7 @@ def fill_empty_non_final_wire_payload(msg: dict[str, Any], *, is_final: bool) ->
         return False
     if _msg_has_payload(msg):
         return False
-    msg["content"] = _INTERRUPTED_PLACEHOLDER
+    msg["content"] = _INTERRUPTED_PLACEHOLDER  # sidecar-exempt: wire copy, the sidecar was substituted before
     return True
 
 
@@ -2595,7 +2597,7 @@ def repair_empty_non_final_messages(messages: list[dict[str, Any]]) -> list[dict
         # Tool results are checked by their own pairing pass; empty ones are a separate concern.
         if idx != last_idx and isinstance(msg, dict) and msg.get("role") in ("assistant", "user") and not _msg_has_payload(msg):
             # Shallow-copy so stored history / prompt caching stays byte-stable.
-            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})
+            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})  # sidecar-exempt: wire copy, the sidecar was substituted before
             healed += 1
         else:
             repaired.append(msg)

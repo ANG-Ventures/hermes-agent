@@ -7,6 +7,7 @@ from hermes_cli.gateway_client import COMPRESS_RPC_TIMEOUT, GatewayClientError
 class PreparedMutations:
     def __init__(self):
         self.pending = {}
+        self.undone = {}  # session id -> the ``rewound_ids`` of each rewind, newest last (/redo)
 
     async def apply(self, client, session_id, operation, payload, *, confirm=None):
         """The owner's answer for this prepared mutation (retained across ambiguous replies).
@@ -68,6 +69,10 @@ class PreparedMutations:
             entry['params'] = {**entry['params'], 'request_id': uuid.uuid4().hex,
                                'payload': {**entry['params']['payload'], 'confirm': refusal['confirm']}}
         return entry['result']
+
+    def retained(self, session_id, operation, payload):
+        """Whether this control's next ``apply`` replays a send whose reply (or refresh) was lost."""
+        return _key(session_id, operation, payload) in self.pending
 
     def acknowledge(self, session_id, operation, payload):
         self.pending.pop(_key(session_id, operation, payload), None)

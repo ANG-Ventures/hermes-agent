@@ -110,6 +110,8 @@ async def test_gateway_stop_interrupts_running_agents_and_cancels_adapter_tasks(
 )
 async def test_gateway_stop_systemd_service_restart_exits_cleanly(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    # Upstream v0.23 writes the marker through gateway.restart_notice, at the process home.
+    monkeypatch.setattr("gateway.restart_notice.get_process_hermes_home", lambda: tmp_path)
     runner, adapter = make_restart_runner()
     adapter.disconnect = AsyncMock()
     monkeypatch.setenv("INVOCATION_ID", "systemd-test")
@@ -169,6 +171,7 @@ async def test_gateway_stop_settles_completion_batch_before_adapter_disconnect()
 
 @pytest.mark.asyncio
 async def test_planned_service_exit_issues_no_restart_of_its_own(monkeypatch):
+    monkeypatch.delenv("INVOCATION_ID", raising=False)  # set by systemd when the suite runs in a unit or scope
     runner, adapter = make_restart_runner()
     adapter.disconnect = AsyncMock()
     runner._restart_requested = True
@@ -183,6 +186,25 @@ async def test_planned_service_exit_issues_no_restart_of_its_own(monkeypatch):
     )
 
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
+        await runner.stop()
+
+    assert runner._exit_code == GATEWAY_SERVICE_RESTART_EXIT_CODE
+
+
+@pytest.mark.asyncio
+async def test_planned_service_exit_is_nonzero_on_macos_even_with_a_systemd_variable(monkeypatch):
+    """launchd relaunches only on a non-zero exit, so a leaked INVOCATION_ID must not turn 75 into 0."""
+    monkeypatch.setenv("INVOCATION_ID", "leaked")
+    runner, adapter = make_restart_runner()
+    adapter.disconnect = AsyncMock()
+    runner._restart_requested = True
+    runner._restart_via_service = True
+    runner._launch_systemd_restart_shortcut = MagicMock()
+
+    with (
+        patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"),
+        patch("gateway.run_shutdown.sys", MagicMock(wraps=sys, platform="darwin")),
+    ):
         await runner.stop()
 
     assert runner._exit_code == GATEWAY_SERVICE_RESTART_EXIT_CODE

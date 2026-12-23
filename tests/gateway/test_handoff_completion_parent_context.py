@@ -138,6 +138,7 @@ def _profile_home(target, marker, config):
     (target / '.env').write_text('OPENROUTER_API_KEY=loopback-only\n')
 
 
+@pytest.mark.slow_test(150, reason="two processes and two completion turns after a gateway boot with the fork preload")
 @pytest.mark.platforms("linux")  # the daemon is stopped with SIGINT, which raises on Windows
 def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
     root = Path(__file__).resolve().parents[2]
@@ -159,6 +160,8 @@ def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
         'model': {'provider': 'openrouter', 'default': 'openai/gpt-5', 'base_url': url,
                   'api_key': 'loopback-only', 'api_mode': 'chat_completions'},
         'auxiliary': {'title_generation': {'enabled': False}},
+        # An in-process unit: one on the fork's kanban runtime is another process and refuses the handoff.
+        'delegation': {'background_runtime': 'in_process'},
         'display': {'background_process_notifications': 'off'},
         'plugins': {'enabled': ['output_mark']},
     }

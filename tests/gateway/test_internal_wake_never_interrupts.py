@@ -13,6 +13,8 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 @pytest.mark.asyncio
 async def test_kanban_wake_during_an_admitted_turn_queues_without_interrupting(monkeypatch):

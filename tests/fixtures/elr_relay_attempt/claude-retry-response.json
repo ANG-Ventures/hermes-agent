@@ -1,0 +1,15 @@
+{
+  "body": {
+    "usage": {
+      "input_tokens": 3,
+      "output_tokens": 2
+    }
+  },
+  "headers": {
+    "content-type": "application/json",
+    "x-pool-route-id": "2a77a20edf4112266a2e44e8ca81821c",
+    "x-pool-served-by": "credit:sub-vps-2",
+    "x-pool-tier": "credit"
+  },
+  "status": 200
+}

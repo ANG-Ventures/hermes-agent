@@ -64,7 +64,9 @@ async def prepare_compress(authority, live, payload, prepared):
     options = config.get('compression') or {}
     if options.get('checkpoint_required'):
         raise AuthorityRefusal('compression_checkpoint_required')
-    model, runtime = authority.runner._resolve_session_agent_runtime(source=live.source, session_key=live.route)
+    # Off-loop: resolving the route can refresh a credential or probe a local endpoint.
+    model, runtime = await asyncio.to_thread(
+        authority.runner._resolve_session_agent_runtime, source=live.source, session_key=live.route)
     if runtime.get('api_mode') == 'codex_app_server':
         raise AuthorityRefusal('runtime_coordination_required')
     store = authority_persistence(authority)

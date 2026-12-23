@@ -515,3 +515,16 @@ def test_tool_is_in_the_core_bundle():
 
     assert "session_model" in _HERMES_CORE_TOOLS
     assert TOOLSETS["session_model"]["tools"] == ["session_model"]
+
+
+def test_local_surfaces_never_offer_it_and_chats_do():
+    """The owner's CLI/TUI/desktop/editor sessions run in the gateway process since v0.23.0, so the check_fn alone
+    would offer it there and change the tools array (prompt cache) when a session moves between surfaces."""
+    from hermes_cli.tools_config import _get_platform_tools
+    from tools.toolsets import resolve_toolset
+
+    saved = {"platform_toolsets": {p: ["terminal", "session_model"] for p in ("cli", "telegram")}}
+    for config in ({}, saved):
+        assert "session_model" not in _get_platform_tools(config, "cli")
+        assert "session_model" in _get_platform_tools(config, "telegram")
+    assert "session_model" not in {*resolve_toolset("coding"), *resolve_toolset("hermes-acp")}

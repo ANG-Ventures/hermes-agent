@@ -437,7 +437,7 @@ def test_cron_tick_invokes_scheduler_tick_verbose_and_headless(monkeypatch):
     refused, never spawned for."""
     calls = []
     monkeypatch.setattr("cron.scheduler.tick",
-                        lambda verbose=False, headless=False: calls.append((verbose, headless)))
+                        lambda verbose=False, headless=False, lane=None: calls.append((verbose, headless)))
 
     cron_cli.cron_tick()
 

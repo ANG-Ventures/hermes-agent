@@ -218,8 +218,12 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                             "fetch itself: it must not read live state here (the agent home, state.db, logs, the vault, "
                             "macOS tools) and must not edit your checkout (its edits stay on that host unless it "
                             "pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no "
-                            "host can be leased, the child runs here as usual and its goal says so.",
-                            enum=["pool"],
+                            "host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. "
+                            "'studio' = this child needs this host (the live state above) and must never go to the pool. "
+                            "While the operator has paused new agents here, every child waits for a pool host and a "
+                            "'studio' child waits for the resume. "
+                            "The dispatch result's `placement` list says where each task runs.",
+                            enum=["pool", "studio"],
                         ),
                         "sign_grant": _p(
                             "object",

@@ -15,7 +15,8 @@ from persistence.sqlite.conversation._store.sql_common import _LISTABLE_CHILD_SQ
 
 
 def most_recent_interrupt_close_session(
-    holder: ReadHolder, *, source: str = "cli", within_seconds: Optional[float] = None
+    holder: ReadHolder, *, source: str = "cli", within_seconds: Optional[float] = None,
+    local_created_sources: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     """Return the most-recent human-facing session whose LAST active message
     was closed by an interrupted turn (``finish_reason='interrupt_close'``),
@@ -31,12 +32,16 @@ def most_recent_interrupt_close_session(
     correctly skipped.
 
     ``within_seconds`` bounds recency (skip a stale interrupt from days ago).
+    ``local_created_sources`` also matches gateway rows stored as ``local`` that one of
+    those surfaces created (as in the session listing).
     Returns ``{"id", "title", "last_ts"}`` for the newest qualifying session.
     """
+    from persistence.sqlite.conversation._store.sessions import _source_match_clause
+    source_clause, source_params = _source_match_clause([source], local_created_sources)
     try:
         with holder._read_ctx() as conn:
             row = conn.execute(
-                """
+                f"""
                 SELECT s.id AS id, s.title AS title, m.timestamp AS last_ts
                 FROM sessions s
                 JOIN messages m ON m.id = (
@@ -45,13 +50,13 @@ def most_recent_interrupt_close_session(
                     ORDER BY m2.timestamp DESC, m2.id DESC
                     LIMIT 1
                 )
-                WHERE s.source = ?
+                WHERE {source_clause}
                   AND s.archived = 0
                   AND m.finish_reason = ?
                 ORDER BY m.timestamp DESC, m.id DESC
                 LIMIT 1
                 """,
-                (source, "interrupt_close"),
+                (*source_params, "interrupt_close"),
             ).fetchone()
     except sqlite3.OperationalError:
         return None

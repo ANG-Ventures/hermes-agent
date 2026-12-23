@@ -60,7 +60,7 @@ def typed_summary_messages(
         if not text.strip():
             return
         if out and out[-1]["role"] == role and not out[-1].get("tool_calls"):
-            out[-1]["content"] += "\n\n" + text
+            out[-1]["content"] += "\n\n" + text  # sidecar-exempt: the summary request, not a transcript row
         else:
             out.append({"role": role, "content": text})
 

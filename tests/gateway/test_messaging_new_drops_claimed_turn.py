@@ -15,6 +15,8 @@ import pytest
 from tests.fixtures.storage_seed import seed_session
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['new', 'viewer_new', 'resume', 'stop_compression'])

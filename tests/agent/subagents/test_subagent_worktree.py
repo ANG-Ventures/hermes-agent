@@ -49,6 +49,13 @@ class SubagentWorktreeTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="hermes-sw-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def _archive_dirty(self, enabled: bool) -> None:
+        """Pin ``worktrees.archive_dirty``: upstream ships it on, the fork ships it off."""
+        config = mock.patch("hermes_cli.config.load_config_readonly",
+                            return_value={"worktrees": {"archive_dirty": enabled}})
+        config.start()
+        self.addCleanup(config.stop)
+
     # ── resolve_repo_root ──────────────────────────────────────────────
 
     def test_resolve_repo_root_in_repo(self):
@@ -115,7 +122,21 @@ class SubagentWorktreeTests(unittest.TestCase):
         branches = _git(["branch", "--list", info["branch"]], repo).stdout
         self.assertEqual(branches.strip(), "")
 
+    def test_finalize_keeps_finished_worktrees_by_default(self):
+        """Fork ruling (parity slice 2, lane 19): archiving is off unless configured, so a child's
+        commits and edits stay on disk for the parent to review."""
+        repo = _make_repo(self.tmp)
+        info = sw.create_subagent_worktree(str(repo), "kept1")
+        assert info is not None
+        (Path(info["path"]) / "wip.txt").write_text("uncommitted\n", encoding="utf-8")
+        payload = sw.finalize_subagent_worktree(info)
+        self.assertFalse(payload["pruned"])
+        self.assertTrue(payload["dirty"])
+        self.assertTrue((Path(info["path"]) / "wip.txt").exists())
+        self.assertIn("kept for the parent", sw.build_worktree_context_note(info))
+
     def test_finalize_archives_worktree_with_commits(self):
+        self._archive_dirty(True)
         repo = _make_repo(self.tmp)
         info = sw.create_subagent_worktree(str(repo), "work1")
         assert info is not None
@@ -135,6 +156,7 @@ class SubagentWorktreeTests(unittest.TestCase):
                          _git(["rev-parse", info["branch"]], repo).stdout)
 
     def test_finalize_archives_dirty_worktree(self):
+        self._archive_dirty(True)
         repo = _make_repo(self.tmp)
         info = sw.create_subagent_worktree(str(repo), "dirty1")
         assert info is not None

@@ -96,10 +96,19 @@ def test_startup_replay_requires_a_live_consumer(notification_env, monkeypatch, 
 
     assert submit.call_count == int(owns)
     row = ad.get_durable_delegation(event["delegation_id"])
-    assert (row["delivery_state"], row["delivery_attempts"]) == (("delivered", 1) if owns else ("pending", 0))
+    assert (row["delivery_state"], row["delivery_attempts"]) == (
+        # Fork contract (#408): an unowned drop spends one attempt per boot, so a replay whose owner never
+        # returns reaches the parking threshold instead of re-dropping at every start.
+        ("delivered", 1) if owns else ("pending", 1))
     if not owns:
         # Refusal hands the offer back; the sweep's re-offer stays gated until a client attaches.
         _orphan_owner(home)
         offered = queue.Queue()
         assert ad.sweep_orphaned_completions(offered) == 1
-        assert offered.get_nowait()["startup_replay"] is True
+        again = offered.get_nowait()
+        assert again["startup_replay"] is True
+        # The sweep keeps re-offering while the owner is away; only the first drop of this boot spends an
+        # attempt, or ten sweeps would drop the result for good.
+        server._notif_handle_ready(
+            "ui1", session, [again], set(), process_registry, format_process_notification, None)
+        assert ad.get_durable_delegation(event["delegation_id"])["delivery_attempts"] == 1

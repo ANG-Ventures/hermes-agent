@@ -781,14 +781,42 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     return _poll_loop(args.interval, tick)
 
 
-def _gc_remove_workspaces(rows, scratch_root: Path) -> int:
+def _gc_remote_hosts(rows, hosts: dict) -> dict:
+    """The *hosts* (``{task_id: host}``) of the rows whose tree still holds files on a pool host.
+
+    One ssh per host and 200 paths. Nothing on the Studio records that a remote
+    tree is gone, so without this each gc would ssh once per card that ever ran
+    remotely. An unreachable host or unreadable path is left for the next gc."""
+    from hermes_cli import kanban_worker_pool as kwp
+    by_host: dict = {}
+    for row in rows:
+        host = hosts.get(row["id"])
+        if host:
+            by_host.setdefault(host.name, (host, []))[1].append(row)
+    held = {}
+    for host, host_rows in by_host.values():
+        for i in range(0, len(host_rows), 200):
+            chunk = host_rows[i:i + 200]
+            try:
+                sample = kwp.probe_host(host, workspace_paths=[r["workspace_path"] for r in chunk])
+            except kwp.HostKeyChanged:
+                sample = None
+            states = getattr(sample, "workspace_states", None)
+            if states is None:
+                print(f"kanban gc: {host.name} did not answer; its workspaces are left for the next gc",
+                      file=sys.stderr)
+                break
+            held.update((r["id"], host) for r in chunk if states.get(r["workspace_path"]) == "nonempty")
+    return held
+
+
+def _gc_remove_workspaces(rows, scratch_root: Path, remote_hosts: dict) -> int:
     removed_ws = 0
     for row in rows:
-        if row['workspace_kind'] in ('scratch', 'worktree') and row['workspace_path']:
-            from hermes_cli.kanban_continuation import remote_cleanup_host
+        host = remote_hosts.get(row["id"])
+        if host:
             with kbc.connect_closing() as conn:
-                host = remote_cleanup_host(conn, row['id'])
-                if host and kb.safe_remove_workspace_dir(
+                if kb.safe_remove_workspace_dir(
                     Path(row['workspace_path']), task_id=row['id'], reason='gc_archived',
                     conn=conn, remote_host=host,
                 ):
@@ -845,6 +873,8 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             "AND COALESCE(completed_at, started_at, created_at) <= ?)",
             (done_cutoff, done_cutoff),
         ).fetchall()
+        hosts = kbw.remote_cleanup_hosts(conn, rows)
+    remote_hosts = _gc_remote_hosts(rows, hosts)
     if dry_run:
         would = []
         for row in rows:
@@ -853,7 +883,10 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             p = row["workspace_path"] or (
                 str(scratch_root / row["id"]) if row["workspace_kind"] == "scratch" else None
             )
-            if p and Path(p).is_dir():
+            host = remote_hosts.get(row["id"])
+            if host:
+                would.append((row["id"], f"{p} remote={host.name}"))
+            elif p and Path(p).is_dir():
                 would.append((row["id"], p))
         for tid, p in would:
             print(f"would-try {tid} {p}")
@@ -863,7 +896,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     # One machine-wide process-cwd scan serves every candidate's liveness
     # probe (t_ee808d83); a per-path `lsof +D` timed out on large workspaces.
     with kb.process_cwd_snapshot_scope():
-        removed_ws = _gc_remove_workspaces(rows, scratch_root)
+        removed_ws = _gc_remove_workspaces(rows, scratch_root, remote_hosts)
 
     removed_events = removed_audit = 0
     if event_days:

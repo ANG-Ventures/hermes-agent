@@ -103,7 +103,13 @@ def camofox_in_use(home: Path, *, process_env: bool = False) -> bool:
     ``use_gateway`` = the managed row) decided alone, Camofox only when it names ``camofox``; with
     none stored, ``CAMOFOX_URL`` in its dotenv layers (the process env too for the launch home with
     *process_env*). ``browser.camofox`` settings never selected it: a leftover block without an
-    address ran browser_exec. Config is the raw config.yaml, as core read it; read-only."""
+    address ran browser_exec. Config is the raw config.yaml, as core read it; read-only.
+
+    Fork (parity 2026-12-22, ruling R1): Camofox is still core here, so no home needs the plugin. Without
+    this the row would turn the ``browser`` toolset off for a home that sets CAMOFOX_URL."""
+    from hermes_cli.config_migrations_browser import FORK_KEEPS_BROWSER_TOOLS
+    if FORK_KEEPS_BROWSER_TOOLS:
+        return False
     from utils import is_truthy_value
     browser = _read_config(home).get("browser")
     browser = browser if isinstance(browser, dict) else {}

@@ -51,6 +51,15 @@ def nous(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_lan_probe(monkeypatch):
+    """``lan_address`` asks the kernel for a route with a UDP connect to a private address, which the fork's
+    connect guard (tests/conftest.py) refuses. ``nous`` serves an address where a test needs one."""
+    from hermes_cli import webapp_access
+
+    monkeypatch.setattr(webapp_access, "lan_address", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def builds(monkeypatch):
     """Capture the Webapp bundle builds (``hermes_cli.webapp.prepare_webapp_renderer``) instead of
     compiling the renderer."""

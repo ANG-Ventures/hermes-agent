@@ -76,20 +76,23 @@ def route_fence_key(namespace, session_id):
 def route_retired_sql(entry_expr: str = ":entry", ns_expr: str = ":ns") -> str:
     """The route-retirement predicate over the entry JSON *entry_expr* and its key's namespace
     *ns_expr* (by default the :entry / :ns names ``route_retired_params`` binds). Other binds:
-    ``:now`` (the save's time), ``:horizon``, ``:retired_prefix``, ``:fence_prefix``."""
+    ``:now`` (the save's time), ``:horizon``, ``:retired_prefix``, ``:fence_prefix``. The entry is read
+    behind ``json_valid`` too: a corrupt one names no session, so it is never fenced and one bad row
+    never fails a whole routing save (fork: tests/persistence_sqlite test_archive_retires_routing)."""
+    session_expr = f"json_extract(CASE WHEN json_valid({entry_expr}) THEN {entry_expr} END, '$.session_id')"
     return f"""(
     EXISTS (SELECT 1 FROM state_meta m
-             WHERE m.key = :retired_prefix || json_extract({entry_expr}, '$.session_id')
+             WHERE m.key = :retired_prefix || {session_expr}
                AND ({ns_expr} = 'main' OR NOT CASE WHEN json_valid(m.value)
                                              THEN json_extract(m.value, '$.own') IS NOT NULL ELSE 0 END))
     OR EXISTS (SELECT 1 FROM state_meta f
-                WHERE f.key = :fence_prefix || {ns_expr} || ':' || json_extract({entry_expr}, '$.session_id')
+                WHERE f.key = :fence_prefix || {ns_expr} || ':' || {session_expr}
                   AND NOT CASE WHEN json_valid(f.value)
                                THEN coalesce(json_extract(f.value, '$.expires')
                                              AND json_extract(f.value, '$.retired_at') < :now - :horizon, 0)
                                ELSE 0 END
                   AND ({ns_expr} != 'main' OR NOT EXISTS (
-                          SELECT 1 FROM sessions s WHERE s.id = json_extract({entry_expr}, '$.session_id')))))"""
+                          SELECT 1 FROM sessions s WHERE s.id = {session_expr}))))"""
 
 
 ROUTE_RETIRED_SQL = route_retired_sql()

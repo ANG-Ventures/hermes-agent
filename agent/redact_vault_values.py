@@ -6,6 +6,7 @@ this session and the never-print op-cache values (``agent.secret_served``), and 
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
@@ -91,11 +92,14 @@ def register_credential_redaction_value(name: str, value) -> None:
             _vault_bucket_add_locked(scope, _redaction_forms(displaced))
 
 
-def vault_values(scope: str) -> tuple[str, ...]:
+_EXACT_OFF = contextvars.ContextVar("redact_exact_off", default=False)  # set only by egress_rules (t_a8b33652)
+
+
+def vault_values(scope: str, min_fill: int = 0) -> tuple[str, ...]:
     """The vault values and configured credentials registered for the profile home *scope*, longest
-    first (a substring never shadows its superstring)."""
+    first (a substring never shadows its superstring); ``min_fill``: leave out shorter vault fills (a CVC)."""
     with _VAULT_REDACTION_LOCK:
-        values = {*(_VAULT_REDACTION_VALUES.get(scope) or ())}
+        values = {v for v in (_VAULT_REDACTION_VALUES.get(scope) or ()) if len(v) >= min_fill}
         for current in (_CREDENTIAL_REDACTION_VALUES.get(scope) or {}).values():
             values.update(_redaction_forms(current))
     return tuple(sorted(values, key=len, reverse=True))
@@ -105,7 +109,7 @@ def redact_registered_vault_values(text: str) -> str:
     """Exact-substring scrub of every vault secret / configured credential registered for the current profile,
     every value served this session, and every never-print op-cache value (t_68a28e58). Valid JSON in stays
     valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``)."""
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text or _EXACT_OFF.get():
         return text
     return _exact_json_guard(text)
 
@@ -127,7 +131,7 @@ def _exact_masker():
 _EXACT_MASK_OUTSIDE_ESCAPE_RE = re.compile(r"(?<!\\)(?:«redacted-vault-secret»|«redacted-served-secret»)")
 
 
-def _exact_json_guard(text: str) -> str:
+def _exact_json_guard(text: str, exact=None) -> str:
     """The exact-value masks, JSON-aware. A raw match can start inside an escape (``\\n`` then a value
     that begins with ``n``) and break the document (Prism 7d2d5807b9d5), and a value written with escapes
     (``\\u004f``, ``\\/``) has no raw match at all (Prism 0f5fdd26f188). So when the raw result no longer
@@ -138,7 +142,7 @@ def _exact_json_guard(text: str) -> str:
     from agent.redact import (
         _JSON_GUARD_MAX_BYTES, _json_dumps_literals, _json_dup_keys_hook, _json_layout, _JsonNumberLiteral)
 
-    exact = _exact_masker()
+    exact = exact or _exact_masker()
     out = exact(text)
     body = text.strip()
     if body[:1] not in ("{", "[") or len(body) > _JSON_GUARD_MAX_BYTES:

@@ -338,6 +338,8 @@ def _rewrite_row(
     # the typed-ask stamp names the content it was taken from, so new content whose live dict no longer carries it
     # (a fold dropped it) removes it, or a reload would read the old ask for the merged row.
     assignments = ", ".join(f"{column} = ?" for column in _OWNED_COLUMNS)
+    if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
+        assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
     ask = f"'$.{TYPED_ASK}'"
     stamp_outlived_content = (f"json_valid(display_metadata) AND json_extract(display_metadata, {ask}) IS NOT NULL "
                               f"AND content IS NOT ? AND json_extract(COALESCE(?, '{{}}'), {ask}) IS NULL")

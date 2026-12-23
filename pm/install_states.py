@@ -69,7 +69,7 @@ def _retention_seconds(data_root: Path) -> float | None:
 
     token = set_hermes_home_override(data_root)
     try:
-        days = cfg_get(load_config_readonly(), "worktrees", "install_state_retention_days", default=14)
+        days = cfg_get(load_config_readonly(), "worktrees", "install_state_retention_days", default=0)
     finally:
         reset_hermes_home_override(token)
     return days * 86400 if isinstance(days, (int, float)) and days > 0 else None

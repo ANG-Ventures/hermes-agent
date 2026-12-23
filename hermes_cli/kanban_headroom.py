@@ -120,7 +120,8 @@ V2_FIELDS = ("d_threads", "runnable_ewma", "procs_running", "psi_cpu_some60")
 # kanban.admission: utilization axes (admission.admit; Prism a864560114d1). Absent = None = ``unmeasured:<axis>``.
 # ``ncpu`` is carried only when the pressure row has it: it is the denominator of that row's ``cpu_busy`` and,
 # when absent, the probe's own getconf count already in the detail row stands (never overwritten with None).
-UTIL_FIELDS = ("cpu_busy", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
+# ``psi_mem_some60`` is the exception: absent = no slow memory line, avg10 alone decides (t_ea06b721).
+UTIL_FIELDS = ("cpu_busy", "psi_mem_some60", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
                "procs", "maxproc")   # the process-table guard admit_class applies (Prism ce581503f8d8)
 # t_3ba7e819 swap telemetry (placement.SWAP_FIELDS; Prism e684d360c59e): dropped here, a ``mem_swap_return`` host
 # read ``unmeasured:swap_return_gb (absent)`` on every probe. Carried RAW, as placement's pressure-row path does: a
@@ -907,10 +908,8 @@ def reservation_for_run(conn, task_id: str, run_id: Optional[int]) -> Optional[s
 
 
 def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Mapping] = None) -> bool:
-    """End a run's reservation through whoever booked it. ``footprint`` (:func:`run_footprint_target`): an
-    allocd-booked run's release carries the use measured on its host as ``actual`` (t_26acfaa2)."""
-    if via != VIA_ALLOC_CLIENT:
-        return release_reservation(rid)
+    """End a run's reservation through whoever booked it. ``footprint`` (:func:`run_footprint_target`, None for a
+    run on no pool host): the release carries the use measured on its host as ``actual`` (t_26acfaa2)."""
     actual = None
     if footprint is not None:
         try:
@@ -918,6 +917,8 @@ def release_run_reservation(rid: str, via: Optional[str], footprint: Optional[Ma
         except Exception as exc:  # never blocks the release: the lease ends unmeasured
             _log.info("kanban pool: release of %s carries no actual (%s run %s): %s",
                       rid, footprint.get("host"), footprint.get("run_id"), exc)
+    if via != VIA_ALLOC_CLIENT:
+        return release_reservation(rid, actual=actual)
     return release_alloc(rid, actual=actual)
 
 
@@ -1074,9 +1075,15 @@ def _footprint_argv(run, fp: Mapping, scope: str, script: str, kw: Mapping) -> L
     return kwp._ssh_argv(host, script)
 
 
-def release_reservation(rid: str, root: Optional[Path] = None) -> bool:
+def release_reservation(rid: str, root: Optional[Path] = None, *, actual: Optional[Mapping] = None) -> bool:
+    """Release a reservation booked in-process (a pin, a local start). ``actual`` as in :func:`release_alloc`."""
     try:
         path = placement.reservations_path(None if root is None else Path(root) / placement.RESERVATIONS_REL)
+        if actual is not None:
+            try:
+                return placement.release(rid, path=path, actual=actual, actual_source=FOOTPRINT_SOURCE)
+            except placement.ActualRefused as exc:   # raised before the lease ended: end it, unrecorded
+                _log.warning("kanban pool: release of %s: actual not recorded: %s", rid, exc)
         return placement.release(rid, path=path)
     except Exception as exc:
         _log.warning("kanban pool: placement release of %s failed (TTL bounds it): %s", rid, exc)

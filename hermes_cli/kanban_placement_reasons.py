@@ -223,6 +223,7 @@ RULE_ORIGIN = "origin"  # continuation affinity: the card's state is on that hos
 RULE_POLICY = "policy"
 RULE_DEFAULT = "default"
 RULE_UNPLANNED = "unplanned"
+RULE_DELEGATION_UNIT = "delegation_unit"  # spawn_now: a background delegate_task unit runs on the dispatching host
 
 # kanban.placement.route_first (read per tick, default true): false restores
 # the pre-Phase-2a early returns and the old one-shot gate line.

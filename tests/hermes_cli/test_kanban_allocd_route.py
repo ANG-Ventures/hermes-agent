@@ -768,6 +768,63 @@ def test_host_mismatch_is_the_servers_refusal_not_a_crash(home, allocd, monkeypa
     assert [m for m in caplog.messages if "actual not recorded" in m]
 
 
+# -- t_b160accf: a pinned card books its own ledger row (book_pin), never through alloc_client; its run's end left no
+# usage row at all (6 of 241 runs on 12-22, one with a 1.06 GB peak).
+
+def _dispatch_pinned(home, pin="ace-media"):
+    plan = _plan(home, Fleet(), now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    conn = kb.connect()
+    tid = kb.create_task(conn, title="c", assignee="alpha", body=f"host: {pin}\n")
+    kbd.dispatch_once(conn, spawn_fn=lambda task, workspace, *, board=None, placement=None: FAKE_PID,
+                      max_spawn=4, spawn_paused=None, spawn_limit=0, spillover=plan, reconcile_orphans=False)
+    run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+    rid, via = kh.run_reservation(conn, tid, run_id)
+    [booked] = placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]
+    assert (booked["id"], booked["host"], booked["job_id"], via) == (rid, pin, tid, None)
+    return conn, tid, run_id
+
+
+def test_a_pinned_runs_peak_is_recorded_like_any_other(home, allocd, monkeypatch):
+    seen = []
+
+    def measure(fp):
+        seen.append(dict(fp))
+        return {"host": fp["host"], "cpus": 0.4, "ram_gb": 0.481, "ram_peak_gb": 1.061, "cpu_s": 120.0, "wall_s": 300.0}
+
+    monkeypatch.setattr(kh, "measure_run_footprint", measure)
+    conn, tid, run_id = _dispatch_pinned(home)
+    try:
+        kb.complete_task(conn, tid, summary="done")
+    finally:
+        conn.close()
+    assert [(fp["host"], fp["run_id"], fp["task_id"]) for fp in seen] == [("ace-media", run_id, tid)]
+    [row] = _usage_rows(home)
+    assert (row["host"], row["job_id"], row["ram_gb"], row["cpu_s"]) == ("ace-media", tid, 0.481, 120.0)
+    assert row["class"] == placement.job_class_for("kanban")
+    assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
+    assert allocd.requests == []                                                # still booked and released in-process
+
+
+@pytest.mark.parametrize("measured_on,logged", [(None, "carries no actual"), ("some-other-box", "actual not recorded")])
+def test_a_pinned_run_without_a_usable_measurement_still_ends_its_lease(home, allocd, monkeypatch, caplog,
+                                                                        measured_on, logged):
+    def measure(fp):
+        if measured_on is None:
+            raise RuntimeError("no live ssh master")
+        return {"host": measured_on, "cpus": 0.4, "ram_gb": 1.0}
+
+    monkeypatch.setattr(kh, "measure_run_footprint", measure)
+    conn, tid, _run_id = _dispatch_pinned(home)
+    with caplog.at_level("INFO", logger=kh.__name__):
+        try:
+            kb.complete_task(conn, tid, summary="done")
+        finally:
+            conn.close()
+    assert not placement.live_reservations(home / placement.RESERVATIONS_REL)
+    assert _usage_rows(home) == [] and [m for m in caplog.messages if logged in m]
+
+
 # -- t_dd7a1b7d: the path live spawns take. With the door on (fcfs), the start upgrades the capacity lease to
 # kanban@<host> and writes door_authorized; _end_run then leaves the lease to the door, and the NEXT dispatcher
 # tick's lifecycle sweep (kanban_priority_door.maintain) is what releases it. That release must carry the actual.

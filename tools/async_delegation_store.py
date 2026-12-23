@@ -867,7 +867,7 @@ def _preview(value: Any) -> Any:
 
 
 _PREVIEW_CHILD_FIELDS = ("task_index", "status", "summary", "error", "model", "role", "goal",
-                         "exit_reason", "api_calls", "duration_seconds")
+                         "exit_reason", "api_calls", "duration_seconds", "placement")
 _PREVIEW_RESULT_FIELDS = ("status", "summary", "error", "exit_reason", "api_calls",
                           "duration_seconds", "total_duration_seconds", "model")
 

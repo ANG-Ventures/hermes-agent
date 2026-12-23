@@ -352,12 +352,13 @@ def test_plugin_toolsets_are_known_toolsets(lifecycle, monkeypatch):
         narrow.launch(SubagentLaunchRequest(goal="use the plugin", allowed_toolsets=("plugin-tools",)))
 
 
-def test_provider_is_plugin_facing_only():
-    """``provider`` lives on the plugin request; no model-facing delegate_task field can carry a route."""
+def test_no_raw_endpoint_is_model_facing():
+    """``provider`` lives on the plugin request. Fork divergence: delegate_task offers ``model``/``provider``
+    too (tests/tools/test_delegate_firepower_guard.py), but never a raw endpoint or a key."""
     import dataclasses
     from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 
     assert "provider" in {field.name for field in dataclasses.fields(SubagentLaunchRequest)}
     props = DELEGATE_TASK_SCHEMA["parameters"]["properties"]
     exposed = set(props) | set(props["tasks"]["items"]["properties"])
-    assert not exposed & {"provider", "model", "base_url", "api_key"}
+    assert not exposed & {"base_url", "api_key"}

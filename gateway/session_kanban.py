@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from hermes_cli.sqlite_safe_read import connect_tracked
 from persistence.core.errors import AuthorityRefusal
 
 
@@ -26,7 +27,7 @@ def build_kanban_policy(connection, params, config):
     try:
         board = kb._require_slug(params['board'])
         path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(connect_tracked(path.as_uri() + '?mode=ro', tracking_path=path, uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             task = kb.get_task(conn, params['task_id'])
             run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
@@ -173,7 +174,8 @@ def bind_worker_context(frame):
         return
     if frame['policy']['source'] != 'kanban':
         raise ValueError('invalid_kanban_policy')
-    env = {'HERMES_KANBAN_TASK': context['task_id'], 'HERMES_KANBAN_BOARD': context['board'],
+    # Fork (S7): no board slug in the environment; HERMES_KANBAN_DB names the board.
+    env = {'HERMES_KANBAN_TASK': context['task_id'],
         'HERMES_KANBAN_DB': context['db'], 'HERMES_KANBAN_RUN_ID': str(context['run_id']),
         'HERMES_KANBAN_CLAIM_LOCK': context['claim_lock'], 'HERMES_KANBAN_WORKSPACE': context['workspace'],
         'HERMES_KANBAN_WORKSPACES_ROOT': context['workspaces_root'], 'HERMES_PROFILE': context['profile'],
@@ -227,7 +229,7 @@ def _watch_submitter(db, run_id):
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
     def watch():
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(connect_tracked(db.resolve().as_uri() + '?mode=ro', tracking_path=db, uri=True)) as conn:
             while not _TURNS_DONE.wait(1.0):
                 try:
                     row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
@@ -387,7 +389,7 @@ def _bound_claim_is_live(context):
                                 claim_lock=context['claim_lock'], verify_pid=False):
         return False
     try:
-        with closing(sqlite3.connect(Path(context['db']).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(connect_tracked(Path(context['db']).resolve().as_uri() + '?mode=ro', tracking_path=context['db'], uri=True)) as conn:
             return _bound_worker_matches(conn, context)
     except sqlite3.Error:
         return False
@@ -395,7 +397,7 @@ def _bound_claim_is_live(context):
 
 def worker_result(path, params):
     """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+    with closing(connect_tracked(Path(path).resolve().as_uri() + '?mode=ro', tracking_path=path, uri=True)) as conn:
         row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
             (params['run_id'], params['task_id'])).fetchone()
         result = json.loads(row[0]) if row else {}

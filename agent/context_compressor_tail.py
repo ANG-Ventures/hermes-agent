@@ -203,11 +203,11 @@ def with_skill_safety_rule(
     prune marker (summary-side ``## Pruned Skills`` markers, Phase-1 and lean-demoted ``skill_view`` stubs). A kept
     prune-only stub's copy (:func:`with_pruned_row_skill_safety_rule`) moves onto the handoff: compaction is the
     sanctioned rewrite, and the token-budget tail often keeps a stub the count-protected prune-only tail ruled."""
-    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX
+    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX, _rewritten
     from session_rules.turns import _content_text_for_contains
 
     def unruled(rows):
-        return [{**m, "content": without_skill_safety_rule(m["content"])}
+        return [_rewritten(m, without_skill_safety_rule(m["content"]))
                 if isinstance(m, dict) and m.get("role") != "system" and isinstance(m.get("content"), str)
                 and SKILL_SAFETY_RULE in m["content"] else m for m in rows]
 
@@ -238,12 +238,12 @@ def elide_keeping_skill_safety_rule(content: str, limit: int) -> str:
 def with_pruned_row_skill_safety_rule(original: list[dict[str, Any]], pruned: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """*pruned* (a prune-only rewrite of *original*) with the rule on the first row it turned into a prune marker,
     when no row carries the rule yet: prune-only has no handoff for :func:`with_skill_safety_rule` to ride."""
-    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX
+    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX, _rewritten
     from session_rules.turns import _content_text_for_contains
     if any(SKILL_SAFETY_RULE in _content_text_for_contains(m.get("content")) for m in pruned if isinstance(m, dict)):
         return pruned
     for i, (before, after) in enumerate(zip(original, pruned)):
         content = after.get("content") if isinstance(after, dict) else None
         if isinstance(content, str) and SKILL_PRUNED_MARKER_PREFIX in content and content != before.get("content"):
-            return [*pruned[:i], {**after, "content": content + _SKILL_SAFETY_SUFFIX}, *pruned[i + 1:]]
+            return [*pruned[:i], _rewritten(after, content + _SKILL_SAFETY_SUFFIX), *pruned[i + 1:]]
     return pruned

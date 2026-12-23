@@ -25,6 +25,8 @@ import httpx
 from agent.errors import EmptyStreamError
 from agent.tool_history_as_text import tool_history_for_request
 
+# sidecar-exempt-module: wire conversion of request copies, the sidecar was substituted before
+
 logger = logging.getLogger(__name__)
 
 # Keyed by (region, read_timeout): boto3 freezes its Config into the client, so two models with

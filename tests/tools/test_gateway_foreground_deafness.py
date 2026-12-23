@@ -237,7 +237,11 @@ class TestPollingLoopGuard:
 
         msg = _gateway_polling_loop_guidance(cmd)
         assert msg, cmd
-        assert "background=true" in msg
+        # The waiting rule of the terminal description: never the loop again, one bounded sleep per call.
+        assert "re-send it with background=true" not in msg
+        assert "Do not re-send the loop, foreground or background" in msg
+        assert "one foreground sleep of at most 240 s" in msg
+        assert "process(action='wait'" in msg
         assert "kanban" in msg
 
     @pytest.mark.parametrize("cmd", LOOPS_ALLOWED)
@@ -249,11 +253,11 @@ class TestPollingLoopGuard:
     def test_gateway_turn_refuses_the_incident_loop(self, discord_turn):
         result, env = _run_terminal(command=INCIDENT_LOOP, timeout=600)
         assert result.get("status") == "error" or result.get("error")
-        assert "background=true" in (result.get("error") or "")
+        assert "Do not re-send the loop" in (result.get("error") or "")
         env.execute.assert_not_called()
 
     def test_background_calls_skip_the_guard(self, discord_turn):
-        """The guard gates FOREGROUND only; background=true is the fix it names."""
+        """The guard gates FOREGROUND only."""
         from tools.terminal_tool import terminal_tool
 
         with patch("tools.terminal_tool._gateway_polling_loop_guidance") as guard, \

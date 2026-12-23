@@ -2397,7 +2397,10 @@ def _bind_cron_delivery_target_hint(prompt: str, target: Optional[dict]) -> str:
         "to this target. In shell commands, read the same target from "
         "HERMES_CRON_AUTO_DELIVER_PLATFORM, HERMES_CRON_AUTO_DELIVER_CHAT_ID, "
         "and HERMES_CRON_AUTO_DELIVER_THREAD_ID. Never infer or hardcode a "
-        "delivery target from task content or referenced work."
+        "delivery target from task content or referenced work. "
+        "Exception: a send that this job's own instructions explicitly tell you "
+        "to make to another named channel or recipient is allowed, in addition "
+        "to this target."
     )
     return f"[IMPORTANT: {routing}]\n\n{prompt}"
 
@@ -2915,7 +2918,7 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         # OAuth refresh); anything else re-raises.
         is_auth = isinstance(resolve_exc, AuthError)
         is_transient_net = _is_transient_provider_resolve_error(resolve_exc)
-        is_refused = isinstance(resolve_exc, fable_refusal.CronFableRefused)
+        is_refused = isinstance(resolve_exc, fable_refusal.CronFlagshipRefused)
         if not (is_auth or is_transient_net or is_refused):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 

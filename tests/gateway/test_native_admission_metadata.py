@@ -50,6 +50,7 @@ BRIDGE_SHAPES = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_real_whatsapp_bridge_events_run_a_turn_through_native_admission(tmp_path, monkeypatch):
     from plugins.platforms.whatsapp.adapter import WhatsAppAdapter
     monkeypatch.setenv('WHATSAPP_ALLOWED_USERS', '15551234567')
@@ -100,6 +101,9 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
         assert 'reply_expected' not in snapshot_native(runner, event)['native_text_v1']['event']
         for value in (False, True):
             assert restore_native(snapshot_native(runner, replace(event, reply_expected=value))).reply_expected is value
+        # Fork: the adapter's inbound record is on every Telegram message; it is dropped, never a refusal.
+        assert snapshot_native(runner, replace(event, metadata={'inbound_record': {'from_id': '1'}})) == \
+            snapshot_native(runner, event)
         refused = [{'whatsapp_native_type': 'x', 'internal': True}, {'gateway_session_id': 's'},
                    {'_authorization_profile_home': '/x'}, {'arbitrary': 1}, {'whatsapp_native_type': 'x' * 65},
                    {'whatsapp_native': {'gateway_session_id': 's'}}, {'whatsapp_from_owner': 'yes'},
@@ -121,10 +125,12 @@ async def test_native_codec_closed_metadata_contract_and_reply_expected(tmp_path
         close_stores_under(authority.persistence.scope.profile_dir)
     # Closed producer matrix: no other adapter stamps MessageEvent.metadata on ordinary inbound,
     # so the WhatsApp keys above are the whole contract. A new producer must extend it here.
+    # Fork: msgraph's wake is internal (never a native admission); Telegram stamps only the inbound record.
     producers = set()
     for path in [*REPO.glob('gateway/platforms/**/*.py'), *REPO.glob('plugins/platforms/**/*.py')]:
         for node in ast.walk(ast.parse(path.read_text(encoding='utf-8'))):
             if (isinstance(node, ast.Call) and getattr(node.func, 'id', getattr(node.func, 'attr', '')) == 'MessageEvent'
                     and any(k.arg == 'metadata' for k in node.keywords)):
                 producers.add(path.relative_to(REPO).as_posix())
-    assert producers == {'plugins/platforms/whatsapp/adapter.py'}, producers
+    assert producers == {'plugins/platforms/whatsapp/adapter.py', 'plugins/platforms/telegram/adapter.py',
+                         'gateway/platforms/msgraph_webhook.py'}, producers
