@@ -20,6 +20,7 @@ Run as a script it is the spawner (stdlib only, ``-I -S``). Imported, it is the 
 
 import json
 import os
+import select
 import socket
 import struct
 import subprocess
@@ -32,10 +33,20 @@ ENV = "HERMES_HOOK_SPAWNER"
 _REPLY_TIMEOUT_S = 5.0
 # ``run`` returns within its timeout plus this: the wait for a killed process to be reported gone.
 KILL_GRACE_S = 5.0
+# A process that is gone, with no exit status from the spawner this long after, is reported as -9.
+_STATUS_GRACE_S = 2.0
 _HEAD = struct.Struct("!I")
 
 _lock = threading.Lock()
 _sock = None
+
+
+def _kill_group(pid):
+    import signal
+    try:
+        os.killpg(pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+    except OSError:
+        pass  # already gone (macOS says EPERM for a zombie)
 
 
 def _read_exact(sock, n):
@@ -55,6 +66,8 @@ def claim():
     any child that inherited it. Called when ``shell_hooks_batch`` is imported and by ``popen``;
     only the first call finds the variable."""
     global _sock
+    if ENV not in os.environ:
+        return  # no wait behind another thread's launch
     with _lock:
         pid, _, fd = os.environ.pop(ENV, "").partition(":")
         if pid != str(os.getpid()):
@@ -69,91 +82,140 @@ def claim():
 
 
 class SpawnedProcess:
-    """The part of ``subprocess.Popen`` the callers here use, for a process the spawner owns."""
+    """The part of ``subprocess.Popen`` the callers here use, for a process the spawner owns. The spawner
+    reports the exit status; whether the process still runs is read from the kernel, so a dead or
+    stopped spawner can neither hide an exit nor fake one."""
 
-    def __init__(self, pid, stdin, stdout, status):
+    def __init__(self, pid, process, stdin, stdout, status):
         self.pid, self.stdin, self.stdout, self.returncode = pid, stdin, stdout, None
-        self._status = status  # carries the exit status, then EOF
-        self._status_lock = threading.Lock()
-        self._reader, self._output = None, b""
+        self._process = process  # psutil handle (pid + start time), None when it was already gone
+        self._status = status  # carries the exit status; EOF without one means the spawner died
+        self._lock = threading.Lock()
+        self._spawner_lost, self._gone_since = False, None
+        self._unsent, self._output = None, bytearray()
 
     def communicate(self, input=None, timeout=None):
-        """``Popen.communicate`` in bytes: after ``TimeoutExpired``, call again to keep waiting."""
+        """``Popen.communicate`` in bytes: after ``TimeoutExpired``, call again to keep waiting. No
+        threads, so it also works when the process may not start one."""
+        import selectors
         deadline = None if timeout is None else time.monotonic() + timeout
 
         def left():
             return None if deadline is None else max(0, deadline - time.monotonic())
 
-        def feed():
-            try:
-                with self.stdin:
-                    self.stdin.write(input or b"")
-            except OSError:
-                pass  # the child closed its stdin early; its exit status tells
-
-        def drain():
-            with self.stdout:
-                self._output = self.stdout.read()
-
-        if self._reader is None:
-            self._reader = threading.Thread(target=drain, daemon=True)
-            self._reader.start()
-            threading.Thread(target=feed, daemon=True).start()
-        self._reader.join(left())
-        if self._reader.is_alive():
-            raise subprocess.TimeoutExpired("spawned process", timeout)
-        self.wait(left())
-        return self._output, None
-
-    def wait(self, timeout=None):
-        import selectors
-        if self.returncode is None:
-            with selectors.DefaultSelector() as sel:
-                sel.register(self._status, selectors.EVENT_READ)
-                if not sel.select(timeout):
-                    raise subprocess.TimeoutExpired("spawned process", timeout)
-            with self._status_lock:
-                if self.returncode is None:
-                    status = self._status.read()
-                    if not status:
-                        # The spawner died, so nobody can say. Make "killed" true before reporting it.
-                        import signal
+        if self._unsent is None:
+            self._unsent = memoryview(input or b"")
+        with selectors.DefaultSelector() as sel:
+            if not self._unsent:
+                self.stdin.close()
+            for pipe, event in ((self.stdin, selectors.EVENT_WRITE), (self.stdout, selectors.EVENT_READ)):
+                if not pipe.closed:
+                    sel.register(pipe, event)
+            while sel.get_map():
+                ready = sel.select(left())
+                for key, _ in ready:
+                    if key.fileobj is self.stdout:
+                        chunk = os.read(key.fd, 65536)
+                        self._output += chunk
+                        done = not chunk
+                    else:
                         try:
-                            os.killpg(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
-                        except OSError:
-                            pass  # already gone
-                    self.returncode = int(status or -9)
-        return self.returncode
+                            # A ready pipe takes this much without blocking.
+                            self._unsent = self._unsent[os.write(key.fd, self._unsent[:select.PIPE_BUF]):]
+                        except BrokenPipeError:
+                            self._unsent = memoryview(b"")  # it closed its stdin early; its exit status tells
+                        done = not self._unsent
+                    if done:
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()
+                if sel.get_map() and left() == 0:
+                    raise subprocess.TimeoutExpired("spawned process", timeout)
+        self.wait(left())
+        return bytes(self._output), None
+
+    def _status_ready(self, timeout):
+        import selectors
+        with selectors.DefaultSelector() as sel:
+            sel.register(self._status, selectors.EVENT_READ)
+            return bool(sel.select(timeout))
 
     def poll(self):
-        try:
-            return self.wait(timeout=0)
-        except subprocess.TimeoutExpired:
-            return None
+        with self._lock:
+            if self.returncode is None and not self._spawner_lost and self._status_ready(0):
+                status = os.read(self._status.fileno(), 32)  # one small write: it arrives whole
+                if status:
+                    self.returncode = int(status)
+                else:
+                    self._spawner_lost = True
+            if self.returncode is None and not _running(self._process):
+                now = time.monotonic()
+                if self._gone_since is None:
+                    self._gone_since = now
+                if self._spawner_lost or now - self._gone_since >= _STATUS_GRACE_S:
+                    self.returncode = -9  # gone, and nobody can say how it ended
+            return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            step = 0.1 if deadline is None else min(0.1, deadline - time.monotonic())
+            if step <= 0:
+                raise subprocess.TimeoutExpired("spawned process", timeout)
+            if self._spawner_lost:
+                time.sleep(min(0.02, step))
+            else:
+                self._status_ready(step)
+        return self.returncode
 
     def kill(self):
         if self.poll() is None:
             import signal
-            os.kill(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+            try:
+                os.kill(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+            except ProcessLookupError:
+                pass
+
+
+def _identify(pid):
+    import psutil
+    try:
+        return psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return None
+
+
+def _running(process):
+    import psutil
+    try:
+        return process is not None and process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
 
 
 def spawn(argv, env, stderr, cwd=None, timeout=_REPLY_TIMEOUT_S):
     """``argv`` started by the spawner in its own process group, or ``None`` when there is no working
-    spawner (the caller starts it directly). A spawner that fails to answer in ``timeout`` seconds is
-    not asked again."""
+    spawner (the caller starts it directly). ``timeout`` covers the wait for another thread's launch
+    too. A spawner that fails to answer in time is not asked again."""
     global _sock
     deadline = time.monotonic() + timeout
 
     def limit():
         _sock.settimeout(max(0, deadline - time.monotonic()))
 
-    with _lock:
-        if _sock is None:
+    if cwd is None:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            return None  # deleted: only a direct child can inherit it
+    if not _lock.acquire(timeout=max(0, timeout)):
+        return None
+    try:
+        if _sock is None or time.monotonic() >= deadline:
             return None
-        body = json.dumps({"argv": argv, "env": env, "cwd": cwd or os.getcwd()}).encode("utf-8", "surrogateescape")
+        body = json.dumps({"argv": argv, "env": env, "cwd": cwd}).encode("utf-8", "surrogateescape")
         fds = [*os.pipe(), *os.pipe(), *os.pipe()]
         in_r, in_w, out_r, out_w, status_r, status_w = fds
-        pid = 0
+        pid, process = 0, None
         try:
             limit()
             socket.send_fds(_sock, [_HEAD.pack(len(body))], [in_r, out_w, stderr.fileno(), status_w])
@@ -161,15 +223,26 @@ def spawn(argv, env, stderr, cwd=None, timeout=_REPLY_TIMEOUT_S):
             _sock.sendall(body)
             limit()
             pid = _HEAD.unpack(_read_exact(_sock, _HEAD.size))[0]
-        except (OSError, EOFError):
+            if pid:
+                process = _identify(pid)
+                _sock.sendall(b"\1")  # without this the spawner ends the process again
+        except BaseException as exc:  # Ctrl-C too: a half-read answer must not reach the next launch
             _sock.close()
             _sock = None
+            if pid:
+                _kill_group(pid)
+                pid = 0
+            if not isinstance(exc, (OSError, EOFError)):
+                raise
         finally:
             for fd in (in_r, out_w, status_w) if pid else fds:
                 os.close(fd)
         if not pid:
             return None
-        return SpawnedProcess(pid, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"), os.fdopen(status_r, "rb"))
+        return SpawnedProcess(pid, process, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"),
+                              os.fdopen(status_r, "rb"))
+    finally:
+        _lock.release()
 
 
 def popen(argv, stderr, env=None, cwd=None, timeout=None):
@@ -189,27 +262,23 @@ def popen(argv, stderr, env=None, cwd=None, timeout=None):
 
 def run(argv, timeout, env=None):
     """``subprocess.run(argv, capture_output=True, text=True, timeout=...)`` through ``popen``. A timeout
-    ends the whole process group. The limit covers the start too: this returns or raises within
-    ``timeout`` + ``KILL_GRACE_S``, whatever the spawner does."""
+    or an interrupt ends the whole process group. The limit covers the start too: this returns or raises
+    within ``timeout`` + ``KILL_GRACE_S``, whatever the spawner does."""
     import tempfile
     deadline = time.monotonic() + timeout
     with tempfile.TemporaryFile() as err:
         proc = popen(argv, err, env, timeout=timeout)
         try:
             out, _ = proc.communicate(b"", max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
+        except BaseException:
             if os.name == "posix":
-                import signal
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX branch
-                except OSError:
-                    pass  # already gone (macOS says EPERM for a zombie)
+                _kill_group(proc.pid)
             else:
                 proc.kill()
             try:
                 proc.wait(KILL_GRACE_S)
             except subprocess.TimeoutExpired:
-                pass  # killed, but a stuck spawner cannot confirm it
+                pass  # killed, but the kernel has not ended it yet
             raise
         err.seek(0)
         return subprocess.CompletedProcess(argv, proc.returncode, out.decode("utf-8", "replace"),
@@ -235,29 +304,29 @@ def _serve(sock):
         head += _read_exact(sock, _HEAD.size - len(head))
         req = json.loads(_read_exact(sock, _HEAD.unpack(head)[0]).decode("utf-8", "surrogateescape"))
         stdin, stdout, stderr, status_w = fds
-        pid = 0
+        proc = None
         try:
             proc = subprocess.Popen(req["argv"], env=req["env"], cwd=req["cwd"], stdin=stdin, stdout=stdout,
                                     stderr=stderr, process_group=0)
-            pid = proc.pid
             threading.Thread(target=_report_exit, args=(proc, status_w), daemon=True).start()
         except Exception:
-            if not pid:
-                os.close(status_w)
+            if proc is not None:  # no thread to report its exit: the worker starts it directly instead
+                _kill_group(proc.pid)
+                proc.wait()
+                proc = None
+            os.close(status_w)
         finally:
             for fd in (stdin, stdout, stderr):
                 os.close(fd)
         try:
-            sock.sendall(_HEAD.pack(pid))
+            sock.sendall(_HEAD.pack(proc.pid if proc else 0))
+            taken = proc is None or sock.recv(1)
         except OSError:
+            taken = False
+        if not taken:
             # The worker gave up on this launch and may have started its own copy: end this one.
-            if pid:
-                import signal
-                try:
-                    os.killpg(pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
-                except OSError:
-                    pass
-            raise
+            _kill_group(proc.pid)
+            return
 
 
 if __name__ == "__main__":

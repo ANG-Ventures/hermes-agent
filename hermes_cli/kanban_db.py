@@ -12357,11 +12357,11 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
-    the handoff proceeds as today. A PR whose check did not finish (the shared limit ran out before or during it, or
-    it was killed) is refused as "not checked", so the worker retries. Fail-open on the rest (script absent, a crash,
-    rc 3 unreadable): the land-time copy of every gate stays as the backstop. ``KANBAN_PRE_PR_SCRIPT`` overrides
-    the path (tests); inside pytest with no override nothing runs. ``--draft-ok`` is always passed: drafts stay with the freshness
-    gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
+    the handoff proceeds as today. A PR whose check did not finish (it could not start, the shared limit ran out before
+    or during it, or it was killed) is refused as "not checked", so the worker retries. Fail-open on the rest (script
+    absent, a crash, rc 3 unreadable): the land-time copy of every gate stays as the backstop.
+    ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests); inside pytest with no override nothing runs.
+    ``--draft-ok`` is always passed: drafts stay with the freshness gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
     t_f38605be), so this gate never pre-empts them. It has no stale/behind check either, so nothing the freshness
     update would fix is refused here (Prism b1fdf6186eca).
     """
@@ -12417,21 +12417,22 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         except subprocess.TimeoutExpired:
             not_checked(ref, out_of_time)
             continue
-        except (OSError, subprocess.SubprocessError) as exc:
-            _log.warning("pre-PR verifier %s#%s did not run: %s", ref.repo, ref.number, exc)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            not_checked(ref, f"the check could not start ({exc})")
             continue
-        if proc.returncode < 0:
-            not_checked(ref, f"the check was killed (signal {-proc.returncode})")
+        if proc.returncode != 1 and proc.returncode >= 0:
             continue
-        if proc.returncode != 1:
-            continue
-        # rc 1 is a refusal ONLY when the last stdout line is the verdict JSON ({"landable": false, ...}).
+        # rc 1 is a refusal ONLY when the last stdout line is the verdict JSON ({"landable": false, ...}). A check
+        # whose exit status was lost (rc < 0) may still have printed its refusal: the worker needs that text.
         # CPython also exits 1 on an uncaught exception; a crashing verifier must fail OPEN (Prism 0b37fb2ab9a0).
         try:
             verdict = json.loads((proc.stdout or "").strip().splitlines()[-1])
         except (ValueError, IndexError):
             verdict = None
         if not isinstance(verdict, dict) or verdict.get("landable") is not False:
+            if proc.returncode < 0:
+                not_checked(ref, f"the check was killed (signal {-proc.returncode})")
+                continue
             _log.warning("pre-PR verifier %s#%s did not run (rc 1, no verdict line): %s", ref.repo, ref.number,
                          (proc.stderr or proc.stdout or "").strip()[-400:])
             continue

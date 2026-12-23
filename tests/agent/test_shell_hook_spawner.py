@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 
+import psutil
 import pytest
 
 from hermes_cli import kanban_proc_bounds as kpb
@@ -220,16 +221,21 @@ def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
 
 # --- a stuck or dying spawner never outlasts the caller's limit (operator send-back on #1271) -------
 
-@pytest.fixture
-def attached(monkeypatch):
+def _attach(monkeypatch, *argv):
     """A real spawner attached to THIS process, as the launcher leaves one for a worker."""
     from agent import shell_hook_spawner as spawner
 
     ours, theirs = socket.socketpair()
-    proc = subprocess.Popen([sys.executable, "-I", "-S", spawner.__file__, str(theirs.fileno())],
+    proc = subprocess.Popen([sys.executable, *(argv or ("-I", "-S", spawner.__file__)), str(theirs.fileno())],
                             pass_fds=[theirs.fileno()])
     theirs.close()
     monkeypatch.setattr(spawner, "_sock", ours)
+    return spawner, proc, ours
+
+
+@pytest.fixture
+def attached(monkeypatch):
+    spawner, proc, ours = _attach(monkeypatch)
     yield spawner, proc
     proc.kill()
     proc.wait()
@@ -292,13 +298,133 @@ def test_a_launch_the_worker_gave_up_on_is_ended(attached, tmp_path):
     assert not pids.exists() or all(_gone(int(pid)) for pid in pids.read_text().split())
 
 
-def test_a_process_whose_spawner_died_is_ended_before_it_is_reported_killed(attached, tmp_path):
-    """Prism 1e3f2c92ae9c: the judge read as exited while it still ran, so the next one started beside it."""
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGSTOP])
+def test_a_judge_is_reported_stopped_only_when_it_is_gone(attached, tmp_path, sig):
+    """Prism 68b6d0a282e6: with the spawner killed the judge read as exited and its fence was dropped while it still
+    ran; with the spawner stopped the fence was never dropped and every later judge got cleanup_pending."""
+    from hermes_cli import goal_judge_chain as judge
+
     spawner, proc = attached
-    pids = tmp_path / "pids"
+    pids, home = tmp_path / "pids", str(tmp_path)
     with tempfile.TemporaryFile() as err:
         child = spawner.popen([sys.executable, "-c", SLEEPER, str(pids)], err)
         [pid] = _pids(pids)
+        os.kill(proc.pid, sig)
+        if sig == signal.SIGKILL:
+            proc.wait()
+        with pytest.raises(subprocess.TimeoutExpired):
+            child.communicate(b"", 0.5)
+        assert child.returncode is None and psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+        assert judge._stop(child, home, time.monotonic() + judge._REAP_GRACE, threading.Event()) is True
+        assert child.returncode == -9 and home not in judge._CLEANUPS
+        assert not psutil.pid_exists(pid) or psutil.Process(pid).status() == psutil.STATUS_ZOMBIE
+
+
+def test_an_exit_status_counts_before_the_spawner_closes_the_pipe(tmp_path):
+    """Prism 6e91430b638c: the wait read to EOF, so a spawner that stalled after the status held it forever."""
+    from agent import shell_hook_spawner as spawner
+
+    r, w = os.pipe()
+    os.write(w, b"3")
+    with os.fdopen(r, "rb") as status:
+        assert spawner.SpawnedProcess(os.getpid(), psutil.Process(), None, None, status).wait(5) == 3
+    os.close(w)
+
+
+def test_a_launch_queued_past_its_limit_is_not_sent(attached, tmp_path):
+    """Prism 2bb88fb21ed3: the wait behind another thread's launch did not count."""
+    spawner, _ = attached
+    start = time.monotonic()
+    with spawner._lock, pytest.raises(subprocess.TimeoutExpired):
+        spawner.run([sys.executable, "-c", SLEEPER, str(tmp_path / "pids")], 1)
+    assert 1 <= time.monotonic() - start < 4
+    assert not (tmp_path / "pids").exists()
+
+
+def test_a_spawner_that_cannot_report_exits_does_not_keep_the_process(monkeypatch, tmp_path):
+    """Prism 4e97df34a555: the reporter thread failed to start and the caller waited for a status forever."""
+    from agent import shell_hook_spawner as real
+
+    code = ("import runpy,sys,threading\n"
+            "def no_thread(self): raise RuntimeError(\"can't start new thread\")\n"
+            "threading.Thread.start = no_thread\n"
+            f"runpy.run_path({real.__file__!r}, run_name='__main__')\n")
+    spawner, proc, ours = _attach(monkeypatch, "-c", code)
+    try:
+        got = spawner.run([sys.executable, "-c", "import os,sys;print(os.getppid());sys.exit(3)"], 30)
+    finally:
         proc.kill()
-        assert child.wait(30) == -9
+        proc.wait()
+        ours.close()
+    assert (got.returncode, got.stdout) == (3, f"{os.getpid()}\n")  # a plain child of this process
+
+
+def test_run_works_when_the_worker_cannot_start_a_thread(attached, monkeypatch):
+    spawner, proc = attached
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_thread)
+    got = spawner.run([sys.executable, "-c", "import os,sys;print(os.getppid());sys.exit(3)"], 30)
+    assert (got.returncode, got.stdout) == (3, f"{proc.pid}\n")
+
+
+@pytest.mark.parametrize("with_spawner", [True, False])
+def test_an_interrupt_ends_the_check(attached, monkeypatch, tmp_path, with_spawner):
+    """Prism 6b5132cb86fa: the check has its own process group, so Ctrl-C did not reach it."""
+    spawner, _ = attached
+    if not with_spawner:
+        monkeypatch.setattr(spawner, "_sock", None)
+    pids = tmp_path / "pids"
+    threading.Thread(target=lambda: (_pids(pids), os.kill(os.getpid(), signal.SIGINT)), daemon=True).start()
+    with pytest.raises(KeyboardInterrupt):
+        spawner.run([sys.executable, "-c", SLEEPER, str(pids)], 60)
+    [pid] = _pids(pids)
     assert _gone(pid)
+
+
+# --- a check that did not start or whose exit was lost is not a pass ------------------------------
+
+def _refusals(monkeypatch, tmp_path, stub):
+    from hermes_cli import kanban_db, kanban_open_pr
+
+    script = tmp_path / "landable.py"
+    script.write_text(stub, encoding="utf-8")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(script))
+    return kanban_db._pre_pr_refusals(kanban_open_pr.extract_pr_refs("https://github.com/o/r/pull/7"),
+                                      task_id="t_x", worker="")
+
+
+REFUSE = "import json,sys\nprint(json.dumps({'landable': False, 'text': 'refused: no proof'}), flush=True)\n"
+
+
+def test_pre_pr_check_runs_from_a_deleted_cwd(attached, monkeypatch, tmp_path):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert _refusals(monkeypatch, tmp_path, REFUSE + "sys.exit(1)\n") == [("o/r#7", "refused: no proof")]
+
+
+@pytest.mark.parametrize("verdict, want", [
+    pytest.param(REFUSE, "refused: no proof", id="refusal_printed"),
+    pytest.param("import sys\n", "not checked: the check was killed", id="no_verdict")])
+def test_pre_pr_check_whose_spawner_was_killed_is_refused(attached, monkeypatch, tmp_path, verdict, want):
+    """The exit status is lost with the spawner: a printed refusal still counts, and no verdict is not a pass."""
+    _, proc = attached
+    kill = f"import os,time\nos.kill({proc.pid}, 9)\ntime.sleep(0.5)\nsys.exit(1)\n"
+    [(pr, text)] = _refusals(monkeypatch, tmp_path, verdict + kill)
+    assert pr == "o/r#7" and want in text
+
+
+@pytest.mark.parametrize("error", [OSError("no pipes"), RuntimeError("can't start new thread")])
+def test_pre_pr_check_that_could_not_start_is_refused(monkeypatch, tmp_path, error):
+    from agent import shell_hook_spawner as spawner
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(spawner, "run", fail)
+    [(pr, text)] = _refusals(monkeypatch, tmp_path, REFUSE)
+    assert pr == "o/r#7" and f"not checked: the check could not start ({error})" in text

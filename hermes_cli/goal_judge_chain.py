@@ -154,7 +154,11 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
         # A deprioritised kanban worker's judge starts at normal priority (t_c8c14453).
         from agent import shell_hook_spawner
         proc = shell_hook_spawner.popen([sys.executable, '-m', 'hermes_cli.goal_judge_chain'], err, env,
-                                        str(Path(__file__).resolve().parent.parent))
+                                        str(Path(__file__).resolve().parent.parent),
+                                        timeout=deadline - time.monotonic())
+    except subprocess.TimeoutExpired:
+        err.close()
+        return dict(category='timeout')
     except (OSError, ValueError, TypeError):
         if err is not None:
             err.close()
