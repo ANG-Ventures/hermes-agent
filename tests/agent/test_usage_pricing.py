@@ -117,7 +117,7 @@ _USAGE = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_r
 @pytest.fixture
 def models_dev_registry(monkeypatch):
     """A models.dev cache holding the vendors' rate cards; the providers' own /models carry no prices."""
-    import agent.models_dev as models_dev
+    from agent import models_dev
 
     monkeypatch.setattr(models_dev, "_models_dev_cache", _MODELS_DEV_REGISTRY)
     monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
@@ -732,8 +732,8 @@ def test_unknown_model_falls_back_to_endpoint_metadata(monkeypatch):
 
     assert entry is not None
     assert entry.source == "provider_models_api"
-    assert entry.input_cost_per_million == Decimal("1")
-    assert entry.output_cost_per_million == Decimal("2")
+    assert entry.input_cost_per_million == Decimal(1)
+    assert entry.output_cost_per_million == Decimal(2)
 
 
 def test_deepseek_deprecated_aliases_price_as_flash():
@@ -942,8 +942,9 @@ def test_fable_5_prices_at_premium_tier_across_notional_providers():
 # (snapshot precedence, source dispatch, fallback ordering, honest cost
 # extraction), not frozen provider/model lists.
 
-import agent.usage_pricing as _up  # noqa: E402
-import agent.models_dev as _mdev  # noqa: E402
+import agent.usage_pricing as _up
+import agent.models_dev as _mdev
+from datetime import UTC
 
 
 _FAKE_MDEV = {
@@ -964,7 +965,7 @@ class TestExternalPricingSource:
         assert "models_dev" in order  # still present as fallback
 
     def test_default_source_is_models_dev(self, monkeypatch):
-        monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+        monkeypatch.setattr("hermes_cli.config.load_config", dict)
         assert _up._pricing_source_order()[0] == "models_dev"
 
     def test_unknown_source_degrades_to_default(self, monkeypatch):
@@ -1269,7 +1270,7 @@ class TestFormatCostLabel:
     """Tests for magnitude-scaled cost label formatting."""
 
     def test_zero_renders_as_dollar_zero(self):
-        assert format_cost_label(Decimal("0")) == "$0.00"
+        assert format_cost_label(Decimal(0)) == "$0.00"
 
     def test_sub_cent_renders_4dp(self):
         """Costs below $0.01 render at 4 decimal places (#79220)."""
@@ -1739,9 +1740,9 @@ def test_gemini_38_flash_switches_to_2027_rates_on_jan_1(monkeypatch):
         for p in ("google", "gemini-bridge")
     ]
     for when, want in (
-        (datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc), Decimal("4.575")),
-        (datetime(2027, 1, 1, tzinfo=timezone.utc), Decimal("9.15")),
-        (datetime(2027, 6, 1, tzinfo=timezone.utc), Decimal("9.15")),
+        (datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC), Decimal("4.575")),
+        (datetime(2027, 1, 1, tzinfo=UTC), Decimal("9.15")),
+        (datetime(2027, 6, 1, tzinfo=UTC), Decimal("9.15")),
     ):
         monkeypatch.setattr(up, "_UTC_NOW", lambda when=when: when)
         for model, provider in cases:
@@ -1782,8 +1783,8 @@ def test_gemini_4_argon_prices_at_introductory_rate_bare_and_bridge(monkeypatch)
         for s in ("low", "medium", "high")
         for p in ("google", "gemini-bridge")
     ]
-    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc), Decimal("12.10")),
-                      (datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("24.20"))):
+    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=UTC), Decimal("12.10")),
+                      (datetime(2026, 12, 1, tzinfo=UTC), Decimal("24.20"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         for model, provider in cases:
             got = estimate_usage_cost(model, usage, provider=provider)
@@ -1807,8 +1808,8 @@ def test_gemini_4_carbon_prices_intro_then_standard_rate(monkeypatch):
         for s in ("low", "medium", "high")
         for p in ("google", "gemini-bridge", "cpa")
     ]
-    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc), Decimal("12.10")),
-                      (datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("24.20"))):
+    for now, want in ((datetime(2026, 11, 30, 23, 59, tzinfo=UTC), Decimal("12.10")),
+                      (datetime(2026, 12, 1, tzinfo=UTC), Decimal("24.20"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         for model, provider in cases:
             got = estimate_usage_cost(model, usage, provider=provider)
@@ -1952,7 +1953,7 @@ def test_gemini_25_pro_tiered_rates_with_cache_read_fallback(monkeypatch):
 
     import agent.usage_pricing as up
 
-    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc))
+    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=UTC))
     result = estimate_usage_cost(
         "gemini-2.5-pro",
         CanonicalUsage(input_tokens=250_000, output_tokens=10_000),
@@ -1993,6 +1994,7 @@ def test_flat_entries_unaffected_by_tier_machinery():
 # https://developers.openai.com/api/docs/models/gpt-6-sol (and .../gpt-6-luna)
 
 import pytest
+from datetime import UTC
 
 
 @pytest.mark.parametrize(
@@ -2381,7 +2383,7 @@ def test_repriced_rows_price_turn_at_models_dev_rates(provider, model, expected,
 
     import agent.usage_pricing as up
 
-    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=timezone.utc))
+    monkeypatch.setattr(up, "_UTC_NOW", lambda: datetime(2026, 11, 30, 23, 59, tzinfo=UTC))
     assert estimate_usage_cost(model, _REPRICED_TURN, provider=provider).amount_usd == expected
 
 
@@ -2393,9 +2395,9 @@ def test_gpt_5_6_sol_272k_tier_crossing(monkeypatch):
 
     for now, want_below, want_above in (
         # 100k*$4 + 1k*$20 per M; 300k*$8 + 1k*$30 per M (whole-request tier)
-        (datetime(2026, 12, 1, 7, 59, tzinfo=timezone.utc), Decimal("0.42"), Decimal("2.43")),
+        (datetime(2026, 12, 1, 7, 59, tzinfo=UTC), Decimal("0.42"), Decimal("2.43")),
         # 100k*$5 + 1k*$30 per M; 300k*$10 + 1k*$45 per M
-        (datetime(2026, 12, 1, 8, 0, tzinfo=timezone.utc), Decimal("0.53"), Decimal("3.045")),
+        (datetime(2026, 12, 1, 8, 0, tzinfo=UTC), Decimal("0.53"), Decimal("3.045")),
     ):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         below = estimate_usage_cost(
@@ -2416,8 +2418,8 @@ def test_gemini_25_pro_prices_at_gemini_38_flash_rates_after_reroute(monkeypatch
     import agent.usage_pricing as up
 
     usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
-    for now, want in ((datetime(2026, 12, 1, tzinfo=timezone.utc), Decimal("4.575")),
-                      (datetime(2027, 1, 1, tzinfo=timezone.utc), Decimal("9.15"))):
+    for now, want in ((datetime(2026, 12, 1, tzinfo=UTC), Decimal("4.575")),
+                      (datetime(2027, 1, 1, tzinfo=UTC), Decimal("9.15"))):
         monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
         assert estimate_usage_cost("gemini-2.5-pro", usage, provider="google").amount_usd == want, now
         assert estimate_usage_cost("gemini-2.5-pro", usage, provider="google").amount_usd == \

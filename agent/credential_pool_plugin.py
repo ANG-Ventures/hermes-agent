@@ -78,7 +78,7 @@ def plugin_row_is_expiring(entry: PooledCredential, *, unreadable: bool = False)
         return unreadable
 
 
-def apply_plugin_refresh_result(entry: "PooledCredential", result: Any) -> "PooledCredential":
+def apply_plugin_refresh_result(entry: PooledCredential, result: Any) -> PooledCredential:
     """Merge a ``refresh_credential`` return value into *entry*.
 
     Field names go through ``dataclasses.replace``; everything else is merged into ``extra``
@@ -111,8 +111,8 @@ def is_terminal_plugin_refresh_error(exc: BaseException) -> bool:
 
 
 def recover_failed_plugin_refresh(
-    pool: "CredentialPool", entry: "PooledCredential", exc: Exception,
-) -> Tuple[bool, Optional["PooledCredential"]]:
+    pool: CredentialPool, entry: PooledCredential, exc: Exception,
+) -> tuple[bool, Optional[PooledCredential]]:
     """Recovery for a plugin hook that raised: adopt a peer's rotation, or quarantine a dead grant.
 
     Returns ``(handled, result)``; ``handled=False`` means the caller should bench the row as a
