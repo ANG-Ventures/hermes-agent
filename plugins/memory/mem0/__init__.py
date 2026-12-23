@@ -1641,6 +1641,15 @@ class Mem0MemoryProvider(MemoryProvider):
                 # Host and bank: the capture queue file is shared by every profile of this machine,
                 # and each queued row is keyed by and leased for this value.
                 self._host = hindsight_backend.target(self._config, self._user_id)
+                try:
+                    from .readdress import held_for_mem0
+                    rows, entries = held_for_mem0(self._config)
+                    if rows or entries:
+                        logger.error("mem0: %d queued saves and %d window-journal entries are still addressed to mem0 "
+                                     "and will NEVER be stored from this backend: run "
+                                     "python -m plugins.memory.mem0.readdress", rows, entries)
+                except Exception as e:
+                    logger.warning("mem0: could not check for saves still held for mem0: %s", e)
             else:
                 self._recall_client = hindsight_backend.RecallClient(
                     self._config, user_id=self._user_id, agent_id=self._agent_id,
