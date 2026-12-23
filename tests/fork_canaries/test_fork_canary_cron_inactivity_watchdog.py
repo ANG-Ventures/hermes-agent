@@ -50,6 +50,7 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
     """RED-PROVABLE: in ``_run_agent_with_watchdog`` replace ``_watch_thread.start()`` with ``pass``: the job is
     reported as a success and the silent agent is never interrupted. The waits below end at once while the daemon
     runs; their timeouts only bound the red case."""
+    blocked = threading.Event()  # the scheduler is stuck; before that the agent does not read as silent
     over_limit_seen = threading.Event()  # the daemon read the idle clock while the scheduler was blocked
     unblocked = threading.Event()
     interrupted = threading.Event()
@@ -57,11 +58,12 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
 
     def heartbeat(*_a, **_kw):  # the jobs-store lock is contended: blocks the poll loop once
         if not unblocked.is_set():
+            blocked.set()
             over_limit_seen.wait(2.0)
             unblocked.set()
 
     def activity():
-        silent = not unblocked.is_set()
+        silent = blocked.is_set() and not unblocked.is_set()
         if silent and threading.get_ident() != scheduler_thread:
             over_limit_seen.set()
         return {"seconds_since_activity": LIMIT_S + 1.0 if silent else 0.0, "last_activity_desc": "api_call"}
@@ -81,6 +83,7 @@ def test_silent_run_is_cut_while_the_scheduler_thread_is_blocked(fast_polls, tmp
         agent.interrupt.side_effect = lambda *a, **k: interrupted.set()
         success, _output, _final, error = scheduler.run_job(job)
 
+    assert blocked.is_set(), "the scheduler was never blocked; the canary proves nothing"
     assert success is False, "a run that was silent past the limit was reported as a success"
     assert "TimeoutError" in error and f"limit {LIMIT_S}s" in error, error
     assert interrupted.is_set(), "the silent agent kept running"

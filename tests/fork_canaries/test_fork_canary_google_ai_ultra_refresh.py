@@ -79,6 +79,10 @@ def test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it(sign_in, t
     # The rotated pair is stored: the next turn reuses it.
     assert _bearer_for_a_turn() == "ya29.renewed"
     assert len(token_posts) == 1
+    from agent.credential_pool import load_pool
+    (row,) = load_pool(PROVIDER).entries()
+    assert (row.access_token, row.refresh_token) == ("ya29.renewed", "canary-refresh-2"), \
+        "the pool row kept the refresh token Google has already replaced"
 
 
 def test_a_sign_in_with_time_left_is_used_as_is(sign_in, token_posts):

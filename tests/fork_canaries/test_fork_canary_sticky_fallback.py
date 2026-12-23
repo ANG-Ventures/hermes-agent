@@ -100,6 +100,8 @@ async def test_model_reset_reports_a_live_fallback_that_has_no_stored_episode(ch
 
 
 # RED: _clear_fallback_for_user_route: the lineage-root read (nothing, or the wrong session, is closed after delivery).
+# This checks that the episode is closed, not that the reply went first. The order is held by
+# tests/gateway/test_model_switch_reply_first.py::test_cached_agent_real_sqlite_has_no_write_before_confirmation[fallback].
 @pytest.mark.asyncio
 async def test_a_typed_model_switch_closes_the_fallback_after_the_reply(chat):
     h, agent = chat
