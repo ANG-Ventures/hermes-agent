@@ -331,8 +331,8 @@ def linked_worktree(tmp_path):
     return repo, wt
 
 
-def test_worktree_removal_writes_an_audit_line(kanban_home, linked_worktree):
-    """DELIVERABLE 2b: *every* workspace deletion is logged, worktrees too."""
+def test_a_kept_worktree_writes_an_audit_line(kanban_home, linked_worktree):
+    """Every workspace decision is logged, worktrees too."""
     _repo, wt = linked_worktree
     task_id = _mktask("worktree card")
     with kb.connect_closing() as conn:
@@ -352,10 +352,10 @@ def test_worktree_removal_writes_an_audit_line(kanban_home, linked_worktree):
     assert lines, "worktree removal left no audit trail at all"
     mine = [ln for ln in lines if "task=%s" % task_id in ln]
     assert mine, lines
-    assert "\tDELETE\t" in mine[-1], mine
+    assert "\tREFUSED\t" in mine[-1] and "detail=worktree-kept" in mine[-1], mine
     assert "reason=complete_task" in mine[-1]
     assert str(wt) in mine[-1]
-    assert not wt.is_dir(), "a clean, pushed, non-live worktree should go"
+    assert wt.is_dir()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_worktree_removal_refuses_a_running_card_and_audits_it(
@@ -725,27 +725,6 @@ def test_scratch_lane_records_the_terminal_outcome_not_just_the_attempt(
     assert mine.index([ln for ln in mine if "\tATTEMPT\t" in ln][0]) < mine.index(
         [ln for ln in mine if "\tDELETE\t" in ln][0]
     ), "DELETE must follow the ATTEMPT, not precede the removal"
-
-
-def test_worktree_lane_records_attempt_then_delete(kanban_home, linked_worktree):
-    """Control: the worktree lane keeps the same ATTEMPT/DELETE semantics."""
-    _repo, wt = linked_worktree
-    task_id = _mktask("worktree control")
-    with kb.connect_closing() as conn:
-        conn.execute(
-            "UPDATE tasks SET status='done', workspace_kind='worktree', "
-            "workspace_path=? WHERE id=?",
-            (str(wt), task_id),
-        )
-        conn.commit()
-        kbw._cleanup_worktree_workspace(
-            task_id, str(wt), None, conn=conn, reason="unit"
-        )
-
-    assert not wt.is_dir(), "clean pushed worktree should have been removed"
-    mine = [ln for ln in _audit_lines() if "task=%s" % task_id in ln]
-    assert any("\tATTEMPT\t" in ln for ln in mine), mine
-    assert any("\tDELETE\t" in ln for ln in mine), mine
 
 
 def test_audit_never_writes_inside_the_directory_it_is_recording(kanban_home):

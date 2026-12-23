@@ -75,53 +75,14 @@ def local_card(conn):
     return tid, ws
 
 
-def test_local_residue_only_tree_is_deleted_at_completion(board):
+def test_local_residue_is_not_saved_as_a_patch(board):
     tid, ws = local_card(board)
     residue(ws)
     assert kb.complete_task(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     assert survivor["kind"] == "ref"  # residue is never preserved as a patch
     assert not kb.list_attachments(board, tid)
-
-
-def test_local_residue_removed_by_the_deleter(board):
-    tid, ws = local_card(board)
-    residue(ws)
-    assert ks.remove_workspace_dir(board, tid, ws)
-    assert not ws.exists()
-    assert not kb.list_attachments(board, tid)  # residue is rmtree'd, never preserved
-
-
-def test_local_write_after_the_proof_holds_the_tree(board, monkeypatch):
-    """Prism 1ad439690afa: a file written AFTER the proof (during the capture / push) but before rmtree is
-    real work; the deleter re-reads status uncached right before the bytes go and holds."""
-    tid, ws = local_card(board)
-    residue(ws)
-    real_push = ks.push_unpushed_survivor
-
-    def late_write(conn, task_id, workspace):
-        real_push(conn, task_id, workspace)
-        (ws / "late.py").write_text("written after the proof\n")
-    monkeypatch.setattr(ks, "push_unpushed_survivor", late_write)
-    assert not ks.remove_workspace_dir(board, tid, ws)
-    assert (ws / "late.py").exists()
-
-
-def test_local_second_edit_of_already_dirty_file_after_the_proof_holds(board, monkeypatch):
-    """Prism 1717131e9d0a: a tracked file that was ALREADY dirty keeps its ` M` status line when it is edited
-    again after the proof, so a records-only comparison misses it; the lstat fingerprint (mtime_ns, size) of
-    every status entry must catch the second edit."""
-    tid, ws = local_card(board)
-    (ws / "code.py").write_text("value = 2\n")          # dirty before the proof (captured as the patch)
-    real_push = ks.push_unpushed_survivor
-
-    def late_edit(conn, task_id, workspace):
-        real_push(conn, task_id, workspace)
-        (ws / "code.py").write_text("value = 3  # edited again after the proof\n")
-    monkeypatch.setattr(ks, "push_unpushed_survivor", late_edit)
-    assert not ks.remove_workspace_dir(board, tid, ws)
-    assert (ws / "code.py").read_text().startswith("value = 3")
 
 
 def test_local_mutation_without_residue_branch_holds(board, monkeypatch):
@@ -150,6 +111,111 @@ def test_local_real_edit_beside_residue_is_not_clean(board, dirt):
     kb.complete_task(board, tid)
     survivor = kb.latest_run(board, tid).metadata.get("survivor") or {}
     assert survivor.get("kind") != "ref", survivor
+
+
+# ------------------------------------------------------------------ git data keeps a local tree (t_75cd16e1)
+
+def _loose_card(conn):
+    tid = kb.create_task(conn, title="loose fixture")
+    ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+    (ws / "notes.md").write_text("scratch\n")
+    kbw.set_workspace_path(conn, tid, ws)
+    return tid, ws
+
+
+def _held_reason(conn, tid):
+    row = conn.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()
+    return (row and row[0]) or ""
+
+
+@pytest.mark.parametrize("shape", ["clean", "branch", "tag", "stash"])
+def test_completion_keeps_a_checkout(board, shape):
+    """HEAD is pushed and the tree is clean, so the capture saves nothing. Main deleted the side branch, the tag's
+    commit and the stash unseen; now every checkout stays, so the shapes pass whatever they hold."""
+    tid, ws = local_card(board)
+    if shape == "stash":
+        (ws / "code.py").write_text("stashed = 1\n")
+        git(ws, "stash", "-q")
+    elif shape != "clean":
+        git(ws, "checkout", "-q", "-b", "side")
+        (ws / "code.py").write_text("side = 1\n")
+        git(ws, "commit", "-qam", "side")
+        git(ws, "checkout", "-q", "main")
+        if shape == "tag":
+            git(ws, "tag", "keep", "side")
+            git(ws, "branch", "-qD", "side")
+    assert kb.complete_task(board, tid, summary="done")
+    assert (ws / "code.py").exists() and "git checkout: ." in _held_reason(board, tid)
+
+
+@pytest.mark.parametrize("shape,why", [
+    ("derived", "git checkout: node_modules/pkg"), ("gitfile", "git checkout: x"), ("symlink", "git checkout: x"),
+    ("bare", "bare git repository: x"), ("bundle", "git objects: x/a.bundle"), ("unreadable", "unreadable: ")])
+def test_removal_finds_git_data_by_file_name_and_runs_nothing(board, tmp_path, monkeypatch, shape, why):
+    tid, ws = _loose_card(board)
+    x = ws / ("node_modules/pkg" if shape == "derived" else "x")
+    x.mkdir(parents=True)
+    hook, ran = tmp_path / "hook.sh", tmp_path / "ran"
+    hook.write_text(f"#!/bin/sh\ntouch {ran}\n")
+    hook.chmod(0o755)
+    if shape == "derived":  # the capture does not look here, and `git status` would start its program
+        make_repo(x, tmp_path / "inner.git")
+        git(x, "config", "core.fsmonitor", str(hook))
+        ran.unlink(missing_ok=True)
+    elif shape == "gitfile":
+        (x / ".git").write_text("gitdir: /elsewhere\n")
+    elif shape == "symlink":
+        (x / ".git").symlink_to("/nowhere")
+    elif shape == "bare":
+        git(x, "init", "-q", "--bare")
+    elif shape == "bundle":
+        (x / "a.bundle").write_bytes(b"# v2 git bundle\n")
+    else:
+        real = os.scandir
+
+        def scandir(path):
+            if Path(path) == x:
+                raise PermissionError(13, "Permission denied", str(x))
+            return real(path)
+        monkeypatch.setattr(ks.os, "scandir", scandir)
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    board.commit()
+    calls = []
+    monkeypatch.setattr(ks, "_git", lambda repo, *a, **kw: calls.append(a))
+    assert not ks.remove_workspace_dir(board, tid, ws)
+    assert x.exists() and why in _held_reason(board, tid)
+    assert not calls and not ran.exists()
+
+
+def test_a_tree_without_git_data_is_still_removed(board):
+    tid, ws = _loose_card(board)
+    (ws / "cache").mkdir()
+    (ws / "cache" / ".git").touch()  # uv drops an empty one in its cache
+    assert kb.complete_task(board, tid, summary="done")
+    assert not ws.exists(), _held_reason(board, tid)
+
+
+def test_a_clone_made_during_the_capture_is_kept(board, monkeypatch):
+    tid, ws = _loose_card(board)
+    real = ks.preserve
+
+    def preserve(*a, **kw):
+        out = real(*a, **kw)
+        git(ws, "init", "-q", "late")
+        return out
+    monkeypatch.setattr(ks, "preserve", preserve)
+    assert not ks.remove_workspace_dir(board, tid, ws)
+    assert (ws / "late" / ".git").is_dir() and "git checkout: late" in _held_reason(board, tid)
+
+
+def test_files_an_enclosing_repository_tracks_are_kept(board):
+    """The tree itself holds no git data; the repository above it does, and it tracks a file here."""
+    tid, ws = _loose_card(board)
+    git(ws.parent, "init", "-q")
+    git(ws.parent, "add", f"{ws.name}/notes.md")
+    git(ws.parent, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "tracked")
+    assert not ks.remove_workspace_dir(board, tid, ws)
+    assert (ws / "notes.md").exists()
 
 
 # ------------------------------------------------------------------ remote proof (python -c over ssh)
@@ -479,14 +545,12 @@ def test_local_residue_dir_holding_a_nested_repo_is_held(board, tmp_path, unpush
     assert (inner / ".git").exists()
 
 
-def test_local_residue_without_nested_repo_is_still_deleted(board):
+def test_local_residue_without_nested_repo_is_only_residue(board):
     tid, ws = local_card(board)
     residue(ws)
     (ws / ".venv" / "src" / "vendored").mkdir(parents=True)
     (ws / ".venv" / "src" / "vendored" / "code.py").write_text("plain file, no .git\n")
     assert ks._residue_only(ws)
-    assert ks.remove_workspace_dir(board, tid, ws)
-    assert not ws.exists()
 
 
 @pytest.mark.parametrize("ignored", [False, True])
@@ -532,7 +596,7 @@ def test_local_ignored_repository_beside_visible_residue_is_held(board, tmp_path
     assert not ks.remove_workspace_dir(board, tid, ws)
     assert marker.exists()
     held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()
-    assert held and "nested repository" in (held[0] or ""), held
+    assert held and "git checkout" in (held[0] or ""), held
 
 
 @pytest.mark.parametrize("ignored", [False, True])

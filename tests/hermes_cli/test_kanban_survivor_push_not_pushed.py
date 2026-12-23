@@ -71,7 +71,7 @@ def test_archive_pushes_not_pushed_survivor_and_comments_ref(board, tmp_path):
     (repo / "design.md").write_text("the exhaustion design\n")
     (repo / "ignored.txt").write_text("must not be pushed")
     assert kb.archive_task(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     survivor = json.loads(board.execute(
         "SELECT survivor FROM task_workspace_survivors WHERE task_id = ?", (tid,)).fetchone()[0])
     assert survivor["kind"] == "patch" and survivor["notice"] == "NOT PUSHED"
@@ -96,7 +96,7 @@ def test_done_card_is_not_pushed(board):
     tid, ws, repo = fixture_repo(board)
     (repo / "code.py").write_text("value = 2\n")
     assert kb.complete_task(board, tid, metadata={"changed_files": ["code.py"]})
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     assert _remote_branch(tid) == ""
 
 
@@ -111,7 +111,7 @@ def test_push_failure_is_commented_and_never_blocks(board, monkeypatch):
     git(repo, "remote", "set-url", "--push", "origin", str(Path.home() / "missing.git"))
     (repo / "code.py").write_text("value = 2\n")
     assert kb.archive_task(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     assert any("survivor push FAILED" in c.body for c in kb.list_comments(board, tid))
 
 

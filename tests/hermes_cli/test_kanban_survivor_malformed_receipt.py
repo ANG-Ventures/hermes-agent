@@ -136,12 +136,11 @@ def test_malformed_recorded_landed_receipt_holds_with_a_persisted_reason(board, 
 
 
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
-def test_valid_recorded_landed_receipt_still_reclaims(board, tmp_path, entry):
+def test_valid_recorded_landed_receipt_is_held_for_its_git_data_only(board, tmp_path, entry):
     tid, ws = landed_task(board, tmp_path)
-    assert reclaim(board, tid, ws, entry) is True
-    assert not ws.exists()
-    assert ks._state(board, tid)[1] is None
-    assert held_events(board, tid) == []
+    assert reclaim(board, tid, ws, entry) is False
+    assert ws.exists()
+    assert held_events(board, tid) == ["survivor_unavailable: workspace held: git checkout: w"]
 
 
 @pytest.mark.parametrize("exc", [TypeError, KeyError, AttributeError, IndexError])

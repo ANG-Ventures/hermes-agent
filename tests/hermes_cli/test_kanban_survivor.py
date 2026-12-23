@@ -65,7 +65,7 @@ def test_completion_captures_patch_before_deleting(board, tmp_path, nested):
     assert patch.name == "implementation.patch"
     data = patch.read_bytes()
     assert b"must not be captured" not in data
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     assert survivor["sha256"] == hashlib.sha256(data).hexdigest()
     assert survivor["bytes"] == len(data)
@@ -95,7 +95,7 @@ def test_completion_with_pushed_clean_head_records_remote(board, tmp_path):
     assert survivor["kind"] == "ref"
     assert survivor["refs"][0]["sha"] == sha
     assert not kb.list_attachments(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     restored = tmp_path / "restored"
     git(tmp_path, "clone", "-b", "feature", str(remote), str(restored))
     assert (restored / "code.py").read_text() == "value = 3\n"
@@ -130,7 +130,7 @@ def test_reaper_preserves_before_removal(board, tmp_path):
     tid, ws, repo = fixture_repo(board)
     (repo / "code.py").write_text("value = 9\n")
     kb._cleanup_workspace(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     assert b"value = 9" in Path(kb.list_attachments(board, tid)[0].stored_path).read_bytes()
     restored = tmp_path / "reaper-restored"
     git(tmp_path, "clone", "-b", "main", str(tmp_path / f"{tid}.git"), str(restored))
@@ -154,7 +154,7 @@ def test_gc_null_path_inspects_actual_deletion_target(board, tmp_path, monkeypat
         assert ws.exists()
         assert any(e.kind == "workspace_held" for e in kb.list_events(board, tid))
     else:
-        assert not ws.exists()
+        assert ws.exists()  # git data keeps the tree (t_75cd16e1)
         patch = next(a for a in kb.list_attachments(board, tid) if a.filename == "implementation.patch")
         restored = tmp_path / "gc-restored"
         git(tmp_path, "clone", "-b", "main", str(tmp_path / f"{tid}.git"), str(restored))
@@ -372,7 +372,7 @@ def test_reaper_write_failure_holds_workspace_even_after_disk_recovers(board, mo
     kb._cleanup_workspace(board, tid)
     assert ws.exists()
     assert kb.complete_task(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_empty_code_claim_refuses(board):
@@ -415,11 +415,11 @@ def test_archive_gc_uses_same_capture_guard(board, monkeypatch):
     assert ws.exists()
     survivor.preserve(board, tid)
     assert kanban._cmd_gc(argparse.Namespace()) == 0
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     assert kb.list_attachments(board, tid)
 
 
-def test_deferred_parent_capture_includes_later_edits(board):
+def test_deferred_parent_keeps_later_edits(board):
     tid, ws, repo = fixture_repo(board)
     child = kb.create_task(board, title="review child", parents=[tid])
     (repo / "code.py").write_text("first = True\n")
@@ -428,10 +428,8 @@ def test_deferred_parent_capture_includes_later_edits(board):
     (repo / "code.py").write_text("second = True\n")
     # Upstream #117483: a completion must carry evidence (result/summary).
     assert kb.complete_task(board, child, result="done")
-    assert not ws.exists()
-    attachments = kb.list_attachments(board, tid)
-    assert len(attachments) == 4  # two patch/manifest versions
-    assert any(b"second = True" in Path(a.stored_path).read_bytes() for a in attachments)
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
+    assert (repo / "code.py").read_text() == "second = True\n"
 
 
 def test_remote_timeout_falls_back_to_patch(board, monkeypatch):
@@ -481,7 +479,7 @@ def test_scratch_remote_restores_after_cleanup(board, tmp_path, url_kind):
     git(repo, "commit", "-m", "implementation")
     git(repo, "push", "origin", "HEAD:main")
     assert kb.complete_task(board, tid)
-    assert not ws.exists() and not remote.exists()
+    assert remote.exists()  # git data keeps the tree (t_75cd16e1)
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     assert survivor["kind"] == "bundle"
     restored = tmp_path / "restored"
@@ -505,7 +503,7 @@ def test_unpublished_dispatch_base_restores_from_published_ancestor(board, tmp_p
     kbw.set_workspace_path(board, tid, ws)
     (repo / "code.py").write_text("final implementation\n")
     assert kb.complete_task(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     restored = tmp_path / "restored"
     git(tmp_path, "clone", "-b", "main", str(remote), str(restored))
@@ -538,7 +536,7 @@ def test_unpublished_bundle_restores_dirty_binary_and_history(board, tmp_path, r
         assert kb.complete_task(board, tid)
         assert "survivor=bundle" in kb.get_task(board, tid).result
         assert "NOT PUSHED" in kb.get_task(board, tid).result
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     restored = tmp_path / "restored"
     git(tmp_path, "clone", first["bundles"][0]["path"], str(restored))
     git(restored, "merge-base", "--is-ancestor", original, "HEAD")
