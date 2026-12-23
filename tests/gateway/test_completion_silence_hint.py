@@ -13,7 +13,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.response_filters import SILENT_REPLY_TOKEN, is_intentional_silence_response
 from gateway.run import GatewayRunner
-from tools.process_registry import COMPLETION_SILENCE_HINT, format_process_notification
+from agent.completion_notices.rendering import COMPLETION_SILENCE_HINT, format_process_notification
 
 
 def test_hint_names_the_token_the_gateway_actually_suppresses():
@@ -72,7 +72,7 @@ def _run_watcher(monkeypatch, tmp_path, *, exit_code, output, mode=None,
                  completion_reason="exited", completion_required=False,
                  producer_mode=None):
     import gateway.run as gateway_run
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     yaml = "display:\n  background_process_notifications: concise\n"
     if mode is not None:
@@ -184,7 +184,7 @@ def test_completion_required_session_injects_under_suppressing_modes(monkeypatch
 
 
 def test_require_completion_marks_by_session_id_and_pid():
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     reg = ProcessRegistry()
     a = ProcessSession(id="proc_a", command="x", pid=4242)
@@ -201,7 +201,7 @@ def test_require_completion_marks_by_session_id_and_pid():
 
 def test_goal_wait_barriers_mark_the_process(monkeypatch):
     import hermes_cli.goals.manager as goals
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     calls = []
 
@@ -227,7 +227,7 @@ def test_goal_wait_barriers_mark_the_process(monkeypatch):
 
 def test_bot_dm_delivery_spawn_requires_completion(monkeypatch):
     import json
-    import tools.bot_mode_dm as bot_mode_dm
+    import bots.dm_delivery as bot_mode_dm
     import tools.terminal_tool as terminal_tool_module
 
     calls = []
@@ -254,8 +254,8 @@ def test_goal_parking_after_suppressed_exit_replays_the_turn(monkeypatch, tmp_pa
     """Lost-wakeup race: the process exits (turn suppressed) BEFORE the goal
     parks; require_completion must replay the stashed completion turn."""
     import gateway.run as gateway_run
-    import tools.process_registry as pr_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as pr_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     (tmp_path / "config.yaml").write_text("display: {}\n", encoding="utf-8")
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
@@ -294,8 +294,8 @@ def test_goal_parking_after_suppressed_exit_replays_the_turn(monkeypatch, tmp_pa
 def test_completion_required_and_mode_survive_checkpoint_round_trip(monkeypatch, tmp_path):
     import json
     import os
-    import tools.process_registry as pr_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as pr_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     ckpt = tmp_path / "procs.json"
     monkeypatch.setattr(pr_module, "CHECKPOINT_PATH", ckpt)
@@ -316,12 +316,12 @@ def test_completion_required_and_mode_survive_checkpoint_round_trip(monkeypatch,
 @pytest.mark.parametrize("raw,want", [(None, "off"), ("", "off"), (False, "off"), (True, "on"),
                                       ("EMPTY_SUCCESS", "empty-success"), ("bogus", "off")])
 def test_normalize_agent_notify_mode(raw, want):
-    from tools.process_registry import normalize_agent_notify_mode
+    from terminal_backends.process_registry import normalize_agent_notify_mode
     assert normalize_agent_notify_mode(raw) == want
 
 
 def test_spawn_stamps_producer_profile_mode(tmp_path, monkeypatch):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
     import hermes_yaml as yaml
     home = __import__("os").environ["HERMES_HOME"]
     from pathlib import Path

@@ -11,7 +11,8 @@ import time
 import pytest
 
 from tests.gateway.test_turn_lease_flush_window import KEY, SESSION_ID, _msg, _Rig, _wait_for
-from hermes_cli.goals.manager import manager as goals, loops
+from hermes_cli import loops
+from hermes_cli.goals import manager as goals
 
 
 @pytest.fixture
@@ -53,6 +54,7 @@ def _instrument(rig, monkeypatch, verdict, *, judge_s=0.5, during=None):
 
     rig.adapter.send = send
     monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)  # where complete_tick looks it up
     return log
 
 
@@ -100,7 +102,7 @@ def test_complete_tick_inline_still_judges(monkeypatch, tmp_path):
     """CLI/TUI callers (no defer_judge) keep the judge inside complete_tick."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     goals._DB_CACHE.clear()
-    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("done", "ok", False, None, False))
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", lambda *a, **k: ("done", "ok", False, None, False))
     mgr = _arm_until_loop()
     assert mgr.complete_tick("did it")["status"] == "done"
     goals._DB_CACHE.clear()

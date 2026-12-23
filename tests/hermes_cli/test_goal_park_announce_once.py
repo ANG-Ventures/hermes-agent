@@ -173,16 +173,15 @@ def test_manual_goal_wait_keeps_a_concurrent_edit(hermes_home, live_pids):
 
 
 def test_new_pid_same_reason_is_a_new_park(hermes_home, live_pids):
-    """A judge park on a different process is a new park even when the reason folds the same."""
-    from hermes_cli.goals import manager as goals
-
+    """A park on a different process is a new park even when the reason folds the same. (The judge no longer
+    parks on a process: upstream d9fbbf9fcc6; the park here is the explicit one.)"""
     mgr = _new_goal("park-new-pid")
     a, b = live_pids
-    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {a}", False, {"pid": a}, False)):
-        assert mgr.evaluate_after_turn("started CI")["message"].startswith("⏳ Goal parked")
+    mgr.wait_on(a, "CI watcher")
+    assert _parked_turn(mgr)["message"].startswith("⏳ Goal parked")
     mgr.stop_waiting()
-    with patch.object(goals, "judge_goal", return_value=("wait", f"CI watcher pid {b}", False, {"pid": b}, False)):
-        assert mgr.evaluate_after_turn("restarted CI")["message"].startswith("⏳ Goal parked")
+    mgr.wait_on(b, "CI watcher")
+    assert _parked_turn(mgr)["message"].startswith("⏳ Goal parked")
     assert _parked_turn(mgr)["message"] == ""
 
 

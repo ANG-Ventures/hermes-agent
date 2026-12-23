@@ -439,7 +439,7 @@ def _concurrent(action, sid):
 ])
 async def test_failed_turn_pause_loses_to_concurrent_goal_write(hermes_home, action, status, goal,
                                                                   paused_reason, subgoals, after_read, pinned):
-    from hermes_cli import goals as g
+    from hermes_cli.goals import manager as g
 
     runner, adapter, entry, src = _runner()
     sid = entry.session_id
@@ -470,7 +470,7 @@ async def test_failed_turn_pause_loses_to_concurrent_goal_write(hermes_home, act
 async def test_failed_turn_does_not_pause_a_goal_set_after_the_turn_ended(hermes_home):
     """The turn-end pin is the old goal; a replacement set during the send was never run by the
     failed turn and must stay active (no pause notice either)."""
-    from hermes_cli import goals as g
+    from hermes_cli.goals import manager as g
 
     runner, adapter, entry, src = _runner()
     sid = entry.session_id

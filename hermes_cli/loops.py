@@ -9,12 +9,11 @@ A loop stops when the agent ends a wakeup reply with ``LOOP_COMPLETE`` on its ow
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Optional, cast
 
 from hermes_cli.goals.rotation import claimed_write, live_session
 from hermes_cli.heartbeat import interval_seconds as heartbeat_interval_seconds

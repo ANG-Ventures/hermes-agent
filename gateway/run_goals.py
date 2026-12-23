@@ -13,7 +13,7 @@ import functools
 import logging
 import time
 import uuid
-from contextlib import nullcontext, suppress
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from gateway.config import Platform
@@ -25,7 +25,6 @@ from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
-    from gateway.run_turn_runner import TurnRunner
 
 # Log-record parity with the origin module.
 # A queued tick's admission commits right after its claim is saved; never release a claim younger than this.

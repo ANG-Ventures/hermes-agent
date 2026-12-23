@@ -22,14 +22,14 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, asdict, replace
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from uuid import uuid4
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Optional
 
-from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_cli.goals import rotation
 from hermes_cli.goals.progress import PROGRESS_RULES, _truncate, numbered_report, objective_changed_only, progress_prompt, reconcile, report_excerpt
+from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_time import safe_strftime
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 

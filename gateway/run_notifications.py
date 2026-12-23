@@ -16,7 +16,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional, cast
+from typing import Any, Optional, cast
 
 from agent.completion_notices.awaiting import release, take_ready
 from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KINDS, should_surface_notification
@@ -25,7 +25,7 @@ from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionEntry, SessionSource, SessionStore
+from gateway.session import SessionSource, SessionStore
 from gateway.run_busy import (
     WATCH_NOTIFICATION_META, _WATCH_NOTIFICATION_TYPES, _refusal_log_reset, _refusal_log_suffix, chat_queue_in_process)
 from gateway.session_detached import batch_admission_route, detached_session_id, follow_detached_pin
@@ -1242,20 +1242,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             getattr(_ad, fn_name)(delegation_id, claim_id)
         except Exception:
             logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
-
-    async def _settle_durable_claim(self, kind: str, delegation_id: str, claim_id: str) -> None:
-        await self._settle_durable_claims(kind, [(delegation_id, claim_id)])
-
-    async def _settle_durable_claims(self, kind: str, claims) -> None:
-        """``_settle_durable_claim_sync`` off the loop: the ledger UPDATE (BEGIN IMMEDIATE on state.db)
-        waits on the SQLite writer lock and froze the event loop for up to 120 s (t_6b37ae49). A bare
-        shielded executor future, as for the receipts: a cancelled awaiter (these run in ``finally``
-        and ``except BaseException``) must not drop the release; copy_context keeps the profile home."""
-        def _settle_all():
-            for delegation_id, claim_id in claims:
-                self._settle_durable_claim_sync(kind, delegation_id, claim_id)
-        await asyncio.shield(asyncio.get_running_loop().run_in_executor(
-            None, contextvars.copy_context().run, _settle_all))
 
     async def _completion_delivery_ready(self, evt: dict) -> bool:
         """Unavailable owners/transports must not spend a durable delivery attempt."""
