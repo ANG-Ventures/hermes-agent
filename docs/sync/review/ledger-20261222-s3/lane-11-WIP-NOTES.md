@@ -1,35 +1,78 @@
-# Lane 11 (t_0f21b34f) WIP notes: host going down, not the final branch
+# Lane 11 (t_0f21b34f) WIP notes, run 2 (parked by the operator, 2026-12-23 about 01:10 PST)
 
-Base 3307790714c3, theirs 8868ca718caa. Final branch name stays parity/s3/lane-11 (one commit, without this file).
+Base 3307790714c3, theirs 8868ca718caa. Run 2 is a second commit on the wip branch (no force-push). The final branch
+parity/s3/lane-11 is still ONE commit on the base, without this file.
 
 ## Files done
-All 24 lane-11 files are resolved, marker-free and compile. No lane file is left to resolve.
+All 24 lane files (resolved in run 1, not changed in run 2). Files outside the lane list, all unowned in the lane table:
+- persistence/sqlite/conversation/_store/title_search.py (new), persistence/sqlite/conversation/sessions.py
+- tests/hermes_cli/test_gateway_remove_legacy_units.py
+- tests/persistence_sqlite/conversation_store/test_title_search.py (new, run 2): the old TestSearchSessionsByTitle cases
+- tests/hermes_cli/test_worktree_selfheal.py (run 2): upstream's fixture pins maintenance.auto=false in the repo config, which
+  is the fork's "never repack this store" mark (t_81c1f1b8); the fixture now sets it through GIT_CONFIG_* in the environment.
 
-Three files outside the lane list are included on purpose:
-- persistence/sqlite/conversation/_store/title_search.py (new): the fork's session title search; upstream deleted SessionDB, its old home.
-- persistence/sqlite/conversation/sessions.py: upstream's file plus the one method that calls it (diff below). In no lane's list.
-- tests/hermes_cli/test_gateway_remove_legacy_units.py: merged file, expectations changed to the fork's order (legacy units removed after
-  the new definition is written; a system legacy unit that needs root exits 1). Check that no other lane owns it before the final commit.
+## Checks done in run 2
+- Markers 0 and all compile. update_cmd_fleet.py defines _unit_main_pid twice, as BOTH parents do: kept.
+- Fork-added and upstream-added lines missing from the result were listed for the 24 files, and the fork delta over upstream was
+  read for the product files. No lost behaviour found. _legacy_unit_stopped is now _stop_legacy_unit (raises, does not return
+  False). update_cmd_fleet.py and psutil_android.py are upstream's; launchd_label_skip_notice has the fork's foreign-home check.
+- The generated systemd unit and launchd plist are still recognised as our own by the foreign-definition guard; the plist keeps
+  ProcessType Interactive and PLACEMENT_ROOT_RECEIPT. scripts/check_service_definition_writers.py: OK.
 
-## Test state (half-merged tree, scaffold.sh 11, tests/hermes_cli/conftest.py swapped for upstream's)
-- Passed: test_version_info 24, test_web_server_session_search 7, test_web_server_sessiondb_eventloop 5,
-  test_gateway_remove_legacy_units 15, test_legacy_unit_stop_failures 6. scripts/check_service_definition_writers.py: OK.
-- test_gateway_migrate_multiplex: 66 passed, 4 failed; after fixes those were rerun by -k (7 passed). Whole file NOT rerun since.
-- test_gateway: 27 passed, 3 failed (test_gateway_run_subprocess_preserves_daemon_exit_codes): the fork's shadow-cwd guard refuses a
-  checkout under /Volumes/fleet-scratch. Not rerun from another path.
-- test_web_server_files: 64 passed, 1 failed (test_upload_overwrite_keeps_the_file_group, OSError EINVAL). Cause not established.
+## Tests run on msa2-2 (gate, one file at a time, tests/hermes_cli/conftest.py swapped for upstream's as scaffold)
+- test_gateway 30 passed 10 skipped (skip reasons not read); test_gateway_migrate_multiplex 70 passed (whole file);
+  test_web_server_session_search 7 passed; test_title_search 6 passed; test_worktree_selfheal 10 passed after the fixture fix.
+- test_web_server_files 64 passed, 1 failed: test_upload_overwrite_keeps_the_file_group. The test's own chown gets EINVAL in the
+  gate sandbox, before product code runs. A direct call of upload_managed_file outside the sandbox kept the group.
+- Wider list of 533 files, stopped when parked. A file missing here has NOT run. The run was killed, so a last row with no counts
+  is the kill, not a result:
+```
+rc=1 tests/hermes_cli/test_web_server.py 1 failed, 173 passed in 36.56s
+rc=1 tests/hermes_cli/test_profiles.py 1 failed, 99 passed, 3 skipped in 27.49s
+rc=0 tests/hermes_cli/test_gateway_multiplex_lifecycle.py 43 passed in 3.75s
+rc=0 tests/hermes_cli/test_web_server_host_header.py 60 passed, 1 warning in 7.65s
+rc=0 tests/hermes_cli/test_version_info.py 24 passed in 7.84s
+rc=1 tests/hermes_cli/test_profiles_run_elsewhere.py 3 failed, 38 passed in 2.37s
+rc=0 tests/hermes_cli/test_gateway_proc_fallback.py 6 passed, 2 skipped in 0.51s
+rc=0 tests/hermes_cli/test_gateway_s6_dispatch.py 8 passed in 0.51s
+rc=0 tests/hermes_cli/test_profile_distribution.py 53 passed, 1 skipped in 1.53s
+rc=0 tests/hermes_cli/test_profiles_memory_hooks.py 10 passed in 6.49s
+rc=0 tests/hermes_cli/test_update_inventory.py 7 passed in 0.51s
+rc=0 tests/hermes_cli/test_web_server_gateway_topology.py 29 passed in 2.17s
+rc=1 tests/gateway/test_profile_resolution.py 14 errors in 1.02s
+rc=0 tests/hermes_cli/test_gateway_migrate_backends.py 30 passed, 4 skipped in 2.61s
+rc=0 tests/hermes_cli/test_gateway_multiplex_served_record.py 14 passed in 2.10s
+rc=0 tests/hermes_cli/test_dashboard_admin_endpoints.py 61 passed, 1 skipped in 10.20s
+rc=0 tests/hermes_cli/test_update_fleet_check_fail_closed.py 28 passed in 17.84s
+rc=0 tests/hermes_cli/test_update_old_backend_notice.py 50 passed, 1 skipped in 5.51s
+rc=0 tests/hermes_cli/test_update_receipt.py 27 passed in 24.65s
+rc=0 tests/hermes_cli/test_launchd_restart_refresh.py 28 passed in 2.16s
+rc=0 tests/hermes_cli/test_profile_export_credentials.py 13 passed in 4.95s
+rc=0 tests/hermes_cli/test_profiles_sidebar_singleflight_fingerprint.py 8 passed in 2.39s
+rc=0 tests/hermes_cli/test_web_server_profile_unification.py 28 passed in 4.44s
+rc=1 tests/hermes_cli/test_worktree_selfheal.py 2 failed, 8 passed in 2.11s
+rc=0 tests/hermes_cli/test_update_state_compat.py 98 passed in 46.29s
+rc=0 tests/hermes_cli/test_web_profiles_off_loop.py 9 passed in 2.08s
+rc=0 tests/hermes_cli/test_web_server_cron_profiles.py 62 passed in 4.09s
+rc=0 tests/hermes_cli/test_web_server_fs.py 93 passed, 8 skipped in 8.80s
+```
+Reds read (none was compared with the base commit; any other red above was not read):
+- test_web_server: CANONICAL_PROVIDERS missing (not traced; perhaps hermes_cli/models.py, lane 20)
+- test_profiles: CronLockDegraded missing from cron/jobs.py, lane 19
+- test_profiles_run_elsewhere: 2 of 3 are _home_session_guarded missing from hermes_cli/kanban_db.py, lane 21. The third compares
+  a directory's st_size (80 against 60); tmpfs is my guess, not confirmed. Rerun with TMPDIR on disk
+- gateway/test_profile_resolution: TEST_PLACEMENT_ROOT_RECEIPT missing from tests/conftest.py, lane 02
+- test_worktree_selfheal: this row is from before the fixture fix
 
 ## Left
-1. Rerun test_gateway_migrate_multiplex.py whole; settle the 4 failures above (compare with the base commit).
-2. Run the wider related tests (about 209 files: gateway, launchd, profiles, web_server, worktree, update). They have NOT run: that
-   attempt died on an empty -k argument in the runner script.
-3. Port the title search cases from tests/test_hermes_state_core.py (at 3307790714c3) to a new test for title_search.py.
-   Only the endpoint tests are there so far.
-4. Write the lane ledger, make the one final commit, push parity/s3/lane-11.
+1. The rest of the wider test list. To rebuild it: test files that import a lane module and whose name matches gateway, launchd,
+   profile, web, dashboard, worktree, update, version, legacy, service, files, session, git, title or migrate.
+2. The st_size red above.
+3. lane-11.md and lane-11.json (extra_edits: the 5 files above), then the one final commit.
 
-FOLLOWUP: gateway/run_config_loaders.py needs the fork's provider_routing_agent_kwargs kept (callers: gateway/session_execution.py,
-gateway/kanban_boomerang_wake.py, tools/delegation_unit_worker.py). The scaffolded copy lacked it; I appended it as scaffold only.
-On the 256-thread hosts limit test runs to 16 cores (taskset), per the operator.
+FOLLOWUP (lane 32): gateway/run_config_loaders.py must keep the fork's provider_routing_agent_kwargs (3 callers).
+OPERATOR-DECISION to write in the ledger: legacy units are removed AFTER the new definition is written, and a system legacy unit
+that needs root makes the install exit 1 (fork behaviour kept; upstream removes first and continues).
 
 ## persistence/sqlite/conversation/sessions.py against upstream 8868ca718caa
 ```diff
