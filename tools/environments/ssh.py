@@ -618,7 +618,7 @@ class SSHEnvironment(BaseEnvironment):
             return ""
         text = ""
         with contextlib.suppress(OSError):
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
             path.unlink()
         if text and self.log_file:
             with contextlib.suppress(OSError), open(self.log_file, "a", encoding="utf-8") as f:
