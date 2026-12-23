@@ -23,6 +23,7 @@ def unbound_unit_subject(monkeypatch):
     for name in ("browser_vault_fill", "browser_vault_save_login", "browser_vault_enter_code"):
         monkeypatch.setattr(vault, name, getattr(vault, name).__wrapped__)
 
+from agent.vault_backends.base import LoginBackend
 from agent.vault_store import VaultItemMeta
 
 PAN, CVV = "4111111111111111", "8642"
@@ -46,6 +47,7 @@ def _meta(kind="payment", origin=None, allowed=(), fill_supported=True, last4: "
 
 class _Backend:
     name, display_name, needs_unlock = "onepassword", "1Password", False
+    fill_context = LoginBackend.fill_context
 
     def __init__(self, meta, secret=None, error=None):
         self.meta, self.secret, self.error, self.resolved = meta, secret or dict(CARD), error, 0
