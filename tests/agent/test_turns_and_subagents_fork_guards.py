@@ -144,3 +144,34 @@ def test_a_refused_config_read_keeps_card_masking_on():
     refused = ConfigBackendUnavailable.__new__(ConfigBackendUnavailable)
     with patch("hermes_cli.config.load_config_readonly", side_effect=refused):
         assert "4532 0151 1283 0366" not in mask_reply_text("card 4532 0151 1283 0366 ok")
+
+
+def test_an_unexplained_rejection_names_the_request_size_and_the_window_and_keeps_the_session():
+    from agent import turn_overflow
+    agent = types.SimpleNamespace(model="test/model", log_prefix="", _persist_session=lambda *a, **k: None)
+    st = turn_overflow._Recovery(
+        agent=agent, api_messages=[], system_message=None, effective_task_id="t", api_call_count=2,
+        max_compression_attempts=3, messages=[], active_system_prompt=None, conversation_history=None,
+        approx_tokens=155_618, compression_attempts=3)
+    result = turn_overflow._unexplained_rejection_kept(st, 155_618, 1_000_000, "measured").result
+    for part in ("155,618 tokens (counted by the provider)", "1,000,000-token window", "test/model", "/compress"):
+        assert part in result["final_response"]
+    assert not result.get("compression_exhausted")  # the gateway would wipe the session
+
+
+@pytest.mark.parametrize("name", ["cronjob_manage", "cronjob"])
+def test_a_cron_call_sees_the_calling_agents_model(name):
+    """The flagship-route guard judges the CREATOR's provider and model (#922), under the legacy name too."""
+    from agent.tool_executor import _run_agent_tool_execution_middleware
+    from tests.agent.test_route_notes import _make_agent
+    from tools.cronjob_tools import get_current_agent_model
+    agent, seen = _make_agent(), []
+
+    def execute(_args):
+        seen.append(get_current_agent_model())
+        return "{}"
+
+    _run_agent_tool_execution_middleware(
+        agent, function_name=name, function_args={"action": "list"}, effective_task_id="task-1",
+        tool_call_id="call-1", execute=execute)
+    assert seen == [(agent.provider, agent.model)]
