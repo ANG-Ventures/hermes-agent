@@ -535,7 +535,7 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             parts, saved = _spill_largest_text_part(content, tool_use_id, env, config)
             if saved:
                 total_size -= saved
-                tool_messages[idx]["content"] = parts
+                tool_messages[idx]["content"] = parts  # sidecar-exempt: the running batch has no sidecar yet
                 logger.info("Budget enforcement: persisted a text part of tool result %s (%d chars)", tool_use_id, saved)
             continue
         replacement = maybe_persist_tool_result(

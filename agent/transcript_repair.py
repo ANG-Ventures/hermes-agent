@@ -178,7 +178,7 @@ def _same_as_stored(
         if serialized["content"] == encode_content_fn(
             SessionMessagesMixin._loaded_view_content(row["role"], decode_content_fn(row["content"]))
         ):
-            serialized["content"] = row["content"]
+            serialized["content"] = row["content"]  # sidecar-exempt: a compared copy, never sent
         if all(row[column] == serialized[column] for column in _REPLAY_COLUMNS):
             return True
     return False

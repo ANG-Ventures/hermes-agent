@@ -849,7 +849,7 @@ def _transform_codex_reply(agent, turn, turn_id: Any) -> dict[str, Any]:
     rows = [m for m in turn.projected_messages or [] if m.get("role") == "assistant" and m.get("content")]
     final_row = next((m for m in reversed(rows) if m.get("content") == turn.final_text), None)
     if transformed and final_row is not None:
-        final_row["content"] = final
+        final_row["content"] = final  # sidecar-exempt: freshly projected assistant row
     for message in rows if held else ():
         if message is not final_row and not message.get("display_kind"):
             message["display_kind"] = "hidden"

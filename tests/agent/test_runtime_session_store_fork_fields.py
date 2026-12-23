@@ -85,6 +85,17 @@ def test_flush_row_reads_answer_like_the_owner(pair):
     assert store.active_user_row_by_message_uid('s', 'nope') is None
 
 
+def test_a_replaced_tool_result_reaches_its_row(pair):
+    db, store = pair
+    ids = []
+    store.append_messages_batch('s', [{'role': 'user', 'content': 'q'},
+                                      {'role': 'tool', 'tool_call_id': 'c1', 'content': 'full'}], row_ids_out=ids)
+    assert store.set_tool_row_api_content('s', ids[1], 'reference') == 1
+    assert (_row(db, ids[1])['content'], _row(db, ids[1])['api_content']) == ('full', 'reference')
+    assert store.set_tool_row_api_content('s', ids[0], 'x') == 0  # not a tool row
+    assert _row(db, ids[0])['api_content'] is None
+
+
 def test_an_unanswerable_lease_owner_read_never_blocks_later_writes(pair):
     _db, store = pair
     with pytest.raises(WorkerPersistenceError):

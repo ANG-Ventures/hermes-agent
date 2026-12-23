@@ -136,7 +136,7 @@ def replay_recent_images(api_messages: list[dict[str, Any]], keep: int) -> int:
             else:
                 rebuilt.append({"type": "text", "text": value[2]})
         if urls:
-            msg["content"] = rebuilt
+            msg["content"] = rebuilt  # sidecar-exempt: wire copy of a user row, the sidecar was substituted before
             attached += urls
     return attached
 

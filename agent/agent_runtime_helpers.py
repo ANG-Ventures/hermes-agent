@@ -812,7 +812,7 @@ def _normalize_sentinel_encoded_content(messages: list[dict]) -> None:
         content = msg.get("content")
         decoded = SessionDB._decode_content(content)
         if decoded is not content:
-            msg["content"] = decoded
+            msg["content"] = decoded  # sidecar-exempt: the same content decoded; a sidecar still holds what was sent
             # Keep any `_db_persisted` marker: re-encoding reproduces the stored scalar, and dropping
             # it makes the append-only flush re-append this user turn as a duplicate (#125331).
 

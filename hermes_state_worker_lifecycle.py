@@ -184,6 +184,18 @@ def worker_message_api_content(db, conn, session_id, payload):
         row_id, _metadata_patch(payload))}
 
 
+def worker_tool_api_content(db, conn, session_id, payload):
+    """``SessionDB.set_tool_row_api_content``: the bytes sent for a tool row whose output was replaced (fork)."""
+    if (set(payload) != {'row_id', 'api_content', 'turn_lease_holder', 'turn_lease_ttl_seconds'}
+            or not isinstance(payload['api_content'], str)
+            or not isinstance(payload['turn_lease_holder'], (str, type(None)))
+            or type(payload['turn_lease_ttl_seconds']) not in (int, float)):
+        raise RuntimeStoreError('invalid_params')
+    return {'value': db._set_tool_row_api_content_on_conn(
+        conn, session_id, _row_id(payload), payload['api_content'], payload['turn_lease_holder'],
+        payload['turn_lease_ttl_seconds'])}
+
+
 def worker_user_content(db, conn, session_id, payload):
     """Rewrite ONE active user row of this session, same guards as ``SessionDB.set_user_message_content``."""
     if (set(payload) - {'display_metadata', 'display_metadata_patch', 'clear_api_content'} != {'row_id', 'content'}
@@ -242,6 +254,7 @@ WORKER_LIFECYCLE_HANDLERS = {
     'session.billing_route': worker_billing_route,
     'session.api_content': worker_api_content,
     'session.message_api_content': worker_message_api_content,
+    'session.tool_api_content': worker_tool_api_content,
     'session.user_content': worker_user_content,
     'session.finish_reason': worker_finish_reason,
     'session.active_row': worker_active_row,

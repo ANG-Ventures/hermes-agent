@@ -394,7 +394,7 @@ def _store_rewrite_on_tail(agent, messages, raw, final) -> None:
         del tail["display_kind"]
         if final != raw:
             tail.setdefault("api_content", raw)
-    tail["content"] = final
+    tail["content"] = final  # sidecar-exempt: assistant row (checked above); a held turn sets its sidecar on purpose
 
 
 def _micro_compact_after_turn(agent, messages, final_response, logger, task_id) -> None:

@@ -209,7 +209,7 @@ class HostedRoomAuthorityRPC:
         for row, task, generation in rows:
             if row['status'] == 'terminal':
                 receipt = self._terminal(row, task, generation)
-                history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})
+                history.append({**receipt, 'role': 'assistant', 'content': receipt['text']})  # sidecar-exempt: a receipt, not a message row
         return history
 
     async def _results(self, params):

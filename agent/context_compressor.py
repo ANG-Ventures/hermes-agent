@@ -6240,7 +6240,7 @@ def history_before_user_originated_turn(
     handoff, live_view = split_user_originated_turn(messages[index])
     if live_view is None:
         raise ValueError("selected row is not a user-originated turn")
-    live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # never the placeholder
+    live_view["content"] = typed_prompt_content(live_view.get("content"), messages[index])  # sidecar-exempt: user row, split_user_originated_turn dropped it; never the placeholder
     return [message.copy() for message in messages[:index]] + ([handoff] if handoff is not None else []), live_view
 
 
