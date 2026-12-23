@@ -271,10 +271,12 @@ def _steer_once(parent, rnd):
         assert parent.steer("STEER_MARKER also look at the Heron")
 
 
-# What the session flush writes on a row once it is on disk; none of it reaches the wire. v0.21.6 added the row ids
-# and the snapshot, and consumes the two repair notes when it settles the row.
+# What the session flush writes on a row once it is on disk; none of it reaches the wire (the test checks the bytes).
+# v0.21.6 added the row ids and the snapshot, consumes the two repair notes when it settles the row, and copies the
+# stored row's timestamp back onto a live row that had none (``sync_flushed_message_markers``). "ghost" hits the last
+# one: the repair rewrites row 3 before the capture, so its first flush is in the middle of the turn.
 _FLUSH_STAMPS = {"_db_persisted", "_db_persisted_row_id", "_db_row_snapshot", "_row_id", "message_uid",
-                 "_retired_durable_rows", "_unnamed_durable_rows"}
+                 "_retired_durable_rows", "_unnamed_durable_rows", "timestamp"}
 
 
 @pytest.mark.parametrize("case", ["merge", "ghost", "carrier_repeat", "control"])
@@ -302,6 +304,10 @@ def test_captured_rows_are_not_written_for_the_rest_of_the_turn(tmp_path, case):
             for rnd in rec["rounds"]:
                 prefix, _ = _child_prefix(rnd["child"])
                 assert _bytes_equal_to_parent_request(prefix, rec["sent"][0])[0]
+            # The parent's own prompt-cache prefix: every later request repeats the rows sent before the stamps.
+            n = len(prefix)
+            assert n and len(rec["sent"]) >= 3
+            assert len({json.dumps(s[:n], sort_keys=True) for s in rec["sent"]}) == 1
         finally:
             _close(rec, parent)
 
