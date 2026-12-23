@@ -87,7 +87,7 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
         raise ValueError("boomerang routing-unavailable: incomplete persisted identity")
     _validate_policy(route)
     if (credential_ref or {}).get("source") == "delegation_config":
-        from tools.delegate_tool_config import _resolve_delegation_credentials
+        from agent.subagents.config import _resolve_delegation_credentials
         cfg = delegation_cfg or {}
         endpoint = cfg.get("base_url")
         if (not isinstance(endpoint, str) or not route.get("base_url")

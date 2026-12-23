@@ -428,7 +428,7 @@ def heartbeat_progress_fn(job_dir_ref: Callable[[], Optional[Path]]) -> Callable
 
 def _children_token() -> tuple:
     """Activity of every live subagent in THIS process (only this unit's tree lives here)."""
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
 
     with _active_subagents_lock:
         agents = [(sid, rec.get("agent")) for sid, rec in _active_subagents.items()]
@@ -489,7 +489,7 @@ def build_parent_and_runner(
     The one reconstruction used by gateway restart recovery and by the detached child process.
     Credentials are re-resolved from the profile's own config/secrets, never read from the record."""
     from run_agent import AIAgent
-    from tools.delegate_tool import _resolve_delegation_credentials, build_recovered_delegation_runner
+    from agent.subagents.spawn import _resolve_delegation_credentials, build_recovered_delegation_runner
 
     execution = record.get("execution") or {}
     route = record.get("route") or {}
@@ -613,7 +613,7 @@ def _release_session_db(session_db) -> None:
 def spawn_mode() -> str:
     """``in_process`` / ``scoped`` (restart-safe) or ``degraded`` (stay a thread): systemd without a user
     bus, or native Windows, where the child cannot be cancelled as a process group (no ``killpg``)."""
-    from tools.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
+    from terminal_backends.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
 
     if _IS_WINDOWS:
         return "degraded"
@@ -641,8 +641,8 @@ class DetachedSpawn:
 def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
                 continuation: Optional[str], live_delegation_id: Optional[str]) -> Optional[DetachedSpawn]:
     """Spawn the detached child for one attempt; None when the host cannot make it restart-safe."""
-    from tools.environments.local import served_profile_child_env
-    from tools.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
+    from terminal_backends.local import served_profile_child_env
+    from terminal_backends.process_registry import _IS_WINDOWS, restart_safe_gateway_child_argv
 
     if _IS_WINDOWS:
         return None  # no process-group cancel (spawn_mode); the unit runs in-process
@@ -766,9 +766,9 @@ def wait_for_result(job_dir: Path, pid: int, create_time: Optional[float],
 def _isolate_process_checkpoint(job_dir: Path) -> None:
     """This process has its own ProcessRegistry; its checkpoint must not replace the gateway's
     ``<home>/processes.json`` (``_write_checkpoint`` writes only the caller's own entries)."""
-    import tools.process_registry as process_registry_module
+    import terminal_backends.process_registry as process_registry_module
 
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     # This entry runs in the unit's own process, regardless of the owning profile's runtime knobs
     # or the runtime it fell back from. It must coordinate even when the gateway has restarted.
