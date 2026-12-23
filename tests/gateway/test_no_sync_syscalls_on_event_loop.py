@@ -175,19 +175,12 @@ PER_MESSAGE_BASELINE = frozenset({
     # wecom adapter -> wecom/media.py). 20 -> 14: qqbot _load_media, line send_*, run.py
     # _launch_detached_restart_command and start_gateway read_raw_config no longer resolve on
     # the loop in upstream's structure. Nothing new reaches the loop.
-    "gateway/platforms/api_server.py _handle_cron_fire -> config-lock:load_config",
     "gateway/platforms/api_server.py _handle_toolsets -> config-lock:load_config",
-    # /moa slash-command branch, not the general message path.
-    "gateway/run_inbound.py _hm_cmd_moa -> config-lock:load_config",
     "gateway/run_startup.py _start_log_startup_environment -> config-lock:load_config",
     "gateway/run_topics.py _send_telegram_topic_setup_image -> realpath:.resolve",
-    "gateway/slash_commands.py _handle_update_command -> realpath:.resolve",
     "gateway/slash_commands_model.py _handle_codex_runtime_command -> config-lock:load_config",
     "plugins/platforms/line/adapter.py _handle_media -> realpath:.resolve",
     # Parity slice 2 (upstream v0.23.0): one path resolve each in new upstream coroutines.
-    "gateway/platforms/api_server_bot_chat.py admit_peer_turn -> realpath:.resolve",
-    "gateway/run_profile_reconcile.py _multiplex_for_added_profile -> realpath:.resolve",
-    "gateway/session_bot.py recover_bot_deliveries -> realpath:.resolve",
     "gateway/session_readiness.py readiness -> realpath:.resolve",
 })
 
