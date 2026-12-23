@@ -258,7 +258,8 @@ def test_one_shot_sessions_are_not_offered_continue():
     assert "continue" in full["parameters"]["properties"]["action"]["enum"]
     oneshot = oneshot_delegate_function(full)
     assert "action" not in oneshot["parameters"]["properties"]
-    assert "continue" not in json.dumps(oneshot["parameters"])
+    # The verb, not the word: the fork's inherit_context text says a fork "continues" the conversation.
+    assert "'continue'" not in json.dumps(oneshot["parameters"])
 
 
 def test_one_shot_sessions_refuse_continue_without_consuming_it(monkeypatch):
@@ -321,7 +322,8 @@ def test_joined_result_handle_can_continue_the_same_child(background):
     registry = delegate_task_tool.registry
     model, parent = _ScriptedModel(), _parent()
     with patch("run_agent.AIAgent", side_effect=model), \
-            patch("agent.subagents.batch._resolve_async_wake_sid", return_value=None):
+            patch("agent.subagents.batch._resolve_async_wake_sid", return_value=None), \
+            patch("agent.subagents.spawn._resolve_async_wake_sid", return_value=None):  # a continue / a spawn
         out = json.loads(registry.dispatch("delegate_task", {"goal": "write parser", "background": background},
                                            parent_agent=parent))
         if background:

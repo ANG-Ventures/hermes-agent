@@ -46,6 +46,7 @@ from agent.subagents.config import (
     _resolve_child_runtime, _resolve_delegation_credentials,
     _subagent_auto_approve, _subagent_auto_deny,
 )
+from agent.subagents import batch as _batch_mod
 from agent.subagents.batch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch, _settle_refused_transcripts
 from agent.subagents.progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
@@ -5241,6 +5242,15 @@ def _delegate_task_impl(
                     _jc._delegate_join_late = True
                 except Exception:
                     pass
+        _child_by_id = {_i: _c for _i, _t, _c in children}
+
+        def _record_finished(entry):
+            # Upstream #116000: a finished child of a detached unit is on the unit's row before the join, so an
+            # owner death loses only the children still running. Boot recovery reads it.
+            unit_id = getattr(children[0][2], "_delegation_unit_id", None)
+            if not honor_parent_interrupt and isinstance(unit_id, str) and entry.get("status") != TIMED_OUT_RUNNING:
+                _batch_mod.record_unit_child(unit_id, entry)
+
         if n_tasks == 1:
             # Single task -- run directly (no thread pool overhead)
             _i, _t, child = children[0]
@@ -5254,6 +5264,7 @@ def _delegate_task_impl(
                 owner_session_record=_origin_owner_session_record,
             )
             results.append(result)
+            _record_finished(result)
         else:
             # Batch -- run in parallel with per-task progress lines
             completed_count = 0
@@ -5358,6 +5369,7 @@ def _delegate_task_impl(
                             }
                         results.append(entry)
                         completed_count += 1
+                        _record_finished(entry)
 
                         # Print per-task completion line above the spinner
                         idx = entry["task_index"]
@@ -5411,6 +5423,12 @@ def _delegate_task_impl(
             results[:] = [
                 _join_late_result(_e, transcript=_task_transcript(_e)) for _e in results
             ]
+
+        # Upstream (batch._execute_and_aggregate): the id action='continue' takes, on joined results too.
+        for entry in results:
+            _sid = getattr(_child_by_id.get(entry.get("task_index")), "_subagent_id", None)
+            if isinstance(_sid, str) and _sid:
+                entry["subagent_id"] = _sid
 
         # Cap subagent summaries against the parent's remaining context
         # headroom (split across the batch) before they enter the parent's
