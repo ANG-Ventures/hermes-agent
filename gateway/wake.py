@@ -163,9 +163,8 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     """
     event._gateway_accepted = False
     # A draining gateway answers new work with a drain notice and discards queued follow-ups,
-    # so a wake admitted now would never run. Refuse it so the caller keeps it for a retry. Fork: a chat
-    # on the in-process queue spools it for the next boot instead (t_cff27691).
-    if _runner_draining(adapter) and not _drain_spools_wake(adapter, event):
+    # so a wake admitted now would never run. Refuse it so the caller keeps it for a retry.
+    if _runner_draining(adapter):
         raise WakeNotAccepted("gateway is draining; retry after restart", reason="runtime_draining")
     await adapter.handle_message(event)
     if event._gateway_accepted is not True:
@@ -175,8 +174,6 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
     # a claimed turn and the pending discard drops a queued follow-up. Refuse it so the producer
     # retries it after the restart.
     if _runner_draining(adapter):
-        if _drain_spools_wake(adapter, event):
-            return  # left unmarked, so the drain gates spool it rather than run it
         raise WakeNotAccepted("gateway began draining during admission; retry after restart",
                               reason="runtime_draining")
     # No drain began before or during admission, so the producer takes this receipt as final and
@@ -186,15 +183,6 @@ async def admit_internal_event(adapter: Any, event: Any) -> None:
 
 def _runner_draining(adapter: Any) -> bool:
     return getattr(getattr(adapter, "gateway_runner", None), "_draining", False) is True
-
-
-def _drain_spools_wake(adapter: Any, event: Any) -> bool:
-    """Fork: True when the draining runner keeps *event* in the restart spool, answered after the boot."""
-    from gateway.run_busy import chat_queue_in_process
-    runner = getattr(adapter, "gateway_runner", None)
-    if not chat_queue_in_process(runner, event.source):
-        return False
-    return bool(runner._queue_during_drain_enabled(runner._effective_busy_input_mode(event.source)))
 
 
 # Marks a deliver_wake event, so the busy path admits it as the gateway's own wake (identityless,

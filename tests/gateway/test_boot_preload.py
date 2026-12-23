@@ -34,11 +34,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # Adding an exclusion that some runtime code imports lazily must land here,
 # with the reason it can never be reached inside a gateway process.
 KNOWN_UNCOVERED_LAZY: dict[str, str] = {
-    "tui_gateway.entry": (
-        "TUI process entry point (installs signal handlers at import); lazily imported only by "
-        "tui_gateway.session_registry's deferred agent build, which runs in a TUI backend that "
-        "already imported it at boot"
-    ),
     "tui_gateway.server": (
         "importing it rebinds sys.stdout and installs signal handlers, so it cannot be "
         "preloaded into a messaging gateway; its lazy sites are dashboard/serve code and "

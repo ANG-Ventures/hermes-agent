@@ -21,7 +21,6 @@ gateway/run.py::main::setdefault 'AI_AGENT'  # (b): popped from every cron scrip
 gateway/run.py::main::setdefault 'HERMES_AGENT'  # (b): popped from every cron script child env (cron/scheduler_script.py, t_7fee0f83)
 gateway/session_context.py::set_current_session_id::set 'HERMES_SESSION_ID'  # (b): guarded by _HERMES_GATEWAY != 1, so never written in a gateway; per-turn, not start-path
 gateway/platforms/yuanbao.py::AutoSetHomeMiddleware._persist_home::set 'YUANBAO_HOME_CHANNEL'  # (b): written on an inbound Yuanbao message (live adapter); the runner has no adapters
-gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_ID'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
-gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_SECRET'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
-gateway/relay/__init__.py::_provision_each_platform::set 'GATEWAY_RELAY_DELIVERY_KEY'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
-gateway/session_kanban.py::bind_worker_context::update env  # (b): a dispatcher-spawned kanban worker's private daemon binding its own claim before its turn; never a messaging gateway or the cron runner
+gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_ID'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_SECRET'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children
+gateway/relay/__init__.py::self_provision_relay::set 'GATEWAY_RELAY_DELIVERY_KEY'  # (b): relay self-provisioning at adapter start; GATEWAY_RELAY_* are scrubbed from children

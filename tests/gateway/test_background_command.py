@@ -79,7 +79,7 @@ class TestRunBackgroundTask:
             "model": "test", "provider": None, "base_url": None, "api_key": None,
             "api_mode": None, "command": None, "args": None,
         })
-        monkeypatch.setattr(dt, "_run_single_child", lambda *a, **kw: {
+        monkeypatch.setattr(dt, "_run_single_child", lambda **kw: {
             "task_index": 0, "status": "completed", "summary": "child work product",
             "api_calls": 1, "duration_seconds": 0, "model": "test", "exit_reason": "completed",
         })

@@ -69,6 +69,6 @@ def test_finite_turn_reply_carries_no_messaging_footer(monkeypatch):
     monkeypatch.setattr(runtime_footer, "build_footer_line", lambda **kwargs: "FOOTER-139666")
     source = SimpleNamespace(platform=Platform.LOCAL)
     with finite_turn_scope(True):
-        finite = asyncio.run(_Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0))
+        finite = _Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0)
     assert finite == ""
-    assert asyncio.run(_Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0)) == "FOOTER-139666"
+    assert _Harness()._hmwa_runtime_footer_line({"model": "m"}, source, 1.0) == "FOOTER-139666"

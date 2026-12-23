@@ -41,7 +41,6 @@ def test_turn_runner_hands_relay_metadata_to_run_conversation(api, owner):
         return {'final_response': 'ok'}
     turn = TurnRunner(SimpleNamespace(session_authority=None, _consume_pending_native_image_paths=lambda key: []),
                       TurnContext(message='hello', session_id=ref.session_id, session_key='api',
-                                  _run_still_current=lambda: True,
                                   source=SimpleNamespace(user_id='u', user_name='U', is_bot=False)))
     for payload in (row['payload'], {'text': 'human'}):
         token = api_execution.set(prepare_api_execution(owner, ref, payload))

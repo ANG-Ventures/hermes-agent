@@ -73,7 +73,6 @@ def test_api_author_is_admission_scoped_not_session_identity(api, owner):
     agent = SimpleNamespace(run_conversation=run)
     turn = TurnRunner(SimpleNamespace(session_authority=None, _consume_pending_native_image_paths=lambda key: []),
                       TurnContext(message='hello', session_id=ref.session_id, session_key='api',
-                                  _run_still_current=lambda: True,
                                   source=SimpleNamespace(user_id='authenticated', user_name='Owner', is_bot=False)))
     for payload in (row['payload'], {'text': 'human'}):
         prepared = prepare_api_execution(owner, ref, payload)
