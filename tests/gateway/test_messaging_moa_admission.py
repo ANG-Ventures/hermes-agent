@@ -24,6 +24,7 @@ async def test_moa_prompt_is_admitted_and_its_preset_runs_on_that_turn_only(monk
     from gateway.session_authority import initialize_session_authority
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
     runner = GatewayRunner(GatewayConfig())
+    runner.chat_queue_in_process = False  # the admitted path; the fork queues chats in process by default
     adapter = Adapter()
     runner.adapters = {Platform.TELEGRAM: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='moa')
