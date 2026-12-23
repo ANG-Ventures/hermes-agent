@@ -718,7 +718,8 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         row = self._read_one("SELECT role FROM messages WHERE id = ? AND session_id = ? AND active = 1", (int(row_id), session_id))
         return row[0] if row else None
 
-    def _carry_parent_timestamps(self, conn, parent_session_id: str, messages: list[dict[str, Any]]) -> None:
+    def _carry_parent_timestamps(self, conn, parent_session_id: str, messages: list[dict[str, Any]],
+                                 cloned_ids: Optional[list[int]] = None) -> None:
         """Adopt the durable parent row's timestamp onto carried handoff rows so the re-inserted child row keeps
         the original's display identity (see _display_dedupe_key). Idempotent; never overwrites a timestamp the
         dict already carries; rows with no match keep their caller-supplied/now_ts value.
@@ -729,7 +730,9 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         the insert falls back to today's behavior (publish-time stamp) and never breaks publish.
 
         Fork: history loads here without timestamps, so an assistant row whose tool arguments a prune shortened
-        matches no donor by content; its call ids name the parent row instead (see _stable_tool_key).
+        matches no donor by content; its call ids name the parent row instead (see _stable_tool_key). Any other
+        rewritten copy (a tool result shortened to a stub) is named by its ``message_uid``. *cloned_ids*: rows
+        the caller clones beside *messages*; each stays a message of its own, so none may donate its identity.
         """
         try:
             candidates = [i for i, msg in enumerate(messages)
@@ -738,9 +741,15 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
                 return
             donors: dict[tuple[Any, ...], list[Any]] = {}
             by_calls: dict[tuple[Any, ...], Any] = {}
+            by_uid: dict[tuple[str, str], Any] = {}
+            cloned = frozenset(cloned_ids or ())
             for row in conn.execute(
-                    "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
+                    "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name, message_uid FROM messages "
                     "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
+                if row["id"] in cloned:
+                    continue
+                if row["message_uid"]:
+                    by_uid.setdefault((row["role"], row["message_uid"]), row["timestamp"])
                 if row["role"] == "assistant" and (call_ids := _complete_call_ids(row["tool_calls"])):
                     by_calls.setdefault(call_ids, row["timestamp"])
                 donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
@@ -756,6 +765,8 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
                     msg["timestamp"] = queue.pop(0)
                 elif msg.get("role") == "assistant" and (
                         stamp := by_calls.get(_complete_call_ids(tool_calls))) is not None:
+                    msg["timestamp"] = stamp
+                elif (stamp := by_uid.get((msg.get("role"), message_uid_or_none(msg)))) is not None:
                     msg["timestamp"] = stamp
         except Exception:
             return  # Best-effort: a failed carry falls back to the publish-time stamp, never breaks publish.
@@ -993,7 +1004,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         rewind_ids += [row_id for row_id in unseen if row_id not in weak_claims]
         rewind_ids = list(dict.fromkeys(rewind_ids))
         # Identity carry (#59661) BEFORE the originals are rewound/archived — see archive_and_compact.
-        self._carry_parent_timestamps(conn, session_id, compacted_messages)
+        self._carry_parent_timestamps(conn, session_id, compacted_messages, clone_ids)
         if rewind_ids:
             placeholders = _placeholders(rewind_ids)
             conn.execute(
@@ -1140,7 +1151,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         # durable row's timestamp so display dedupe still collapses generations. Runs BEFORE the
         # originals are rewound/archived so they can donate: the fork's loader omits ``timestamp``
         # unless ``include_timestamp`` is set, so a carried dict from a display/resume load has none.
-        self._carry_parent_timestamps(conn, session_id, compacted_messages)
+        self._carry_parent_timestamps(conn, session_id, compacted_messages, clone_ids)
         if rewind_ids:
             placeholders = _placeholders(rewind_ids)
             conn.execute("UPDATE messages SET active = 0, compacted = 0 "
