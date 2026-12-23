@@ -9,3 +9,4 @@ docs/sync/review/canary-lanes-20261222/lane-06.json
 docs/sync/review/canary-lanes-20261222/lane-07.json
 docs/sync/review/canary-lanes-20261222/lane-08.json
 docs/sync/review/canary-lanes-20261222/lane-10-hygiene-loop.json
+docs/sync/review/canary-lanes-20261222/lane-11-bot-dm.json

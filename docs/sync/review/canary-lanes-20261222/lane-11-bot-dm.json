@@ -1,0 +1,40 @@
+[
+  {
+    "id": "R149-DM",
+    "feature": "background_process_agent_notify (default off) and the NO_REPLY hint on completion turns",
+    "registry_row": 149,
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_bot_dm_completion.py::test_a_bot_dm_is_sent_and_its_reply_reaches_the_sender",
+        "existing": false
+      },
+      {
+        "id": "tests/gateway/test_completion_silence_hint.py::test_bot_dm_delivery_spawn_requires_completion",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/terminal_tool_background.py::spawn_background_process",
+        "removed": "the completion_required parameter (main before this change)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_bot_dm_completion.py::test_a_bot_dm_is_sent_and_its_reply_reaches_the_sender",
+          "tests/gateway/test_completion_silence_hint.py::test_bot_dm_delivery_spawn_requires_completion"
+        ],
+        "failure": "AssertionError: the DM was not sent: {'error': \"Delivery to @researcher failed to start: ... unexpected keyword argument 'completion_required'\"}"
+      },
+      {
+        "consumer": "tools/terminal_tool_background.py::spawn_background_process",
+        "removed": "proc_session.completion_required = True",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_bot_dm_completion.py::test_a_bot_dm_is_sent_and_its_reply_reaches_the_sender"
+        ],
+        "failure": "AssertionError: the teammate's reply never came back to the sender: []"
+      }
+    ],
+    "not_covered": [],
+    "note": "Bot DM half of row 149 (card t_f1a6893a). For the registry: add the canary id to the row's tests. The existing id's stand-in accepted any keyword until this change."
+  }
+]
