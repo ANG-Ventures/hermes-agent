@@ -102,6 +102,8 @@ RUNTIME_FIELDS = frozenset({
     "interval_fire_tick",
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
     "replay_pending", "next_run_expr",
+    # per-run fields of the merged upstream scheduler (hermes-home 19632)
+    "last_run_silent", "last_delivery_reached_none", "last_delivery_reached_none_execution_id",
 })
 REPEAT_COMPLETED = "repeat.completed"
 
