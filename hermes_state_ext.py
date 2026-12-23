@@ -1,7 +1,7 @@
-"""Fork-owned pure helpers for hermes_state.py.
+"""Fork-owned pure helpers for the session store (``persistence/sqlite``).
 
-This module intentionally imports nothing from hermes_state. Keep SQL execution,
-connection handling, and SessionDB methods in hermes_state.py.
+This module intentionally imports nothing from the store. Keep SQL execution and
+connection handling in ``persistence/sqlite``.
 """
 
 from __future__ import annotations
@@ -104,3 +104,38 @@ def _session_title_search_score(row: Any, tokens: List[str], needle: str) -> Tup
     elif needle in title:
         best_tier = 2
     return (-matched, best_tier)
+
+
+def _trigram_fts_config_enabled() -> bool:
+    """Whether the trigram FTS index is enabled by config (default True).
+
+    Reads ``session_store.trigram_fts`` from config.yaml. The trigram index
+    roughly doubles the on-disk footprint of every message (it stores a full
+    second copy of message content plus a trigram token index); on large,
+    busy installs it can dominate state.db size (observed: ~2GB of a 4.5GB
+    DB) and slow synchronous queries enough to stall the dashboard event
+    loop. Setting ``session_store.trigram_fts: false`` disables it: CJK /
+    substring message search degrades to the existing LIKE fallback (same
+    degradation as a SQLite build without the trigram tokenizer); base FTS,
+    title/session search, and message writes are unaffected.
+
+    Lazy import + fail-open so the store keeps zero hard deps on the CLI
+    config layer (tests and standalone scripts open a store directly).
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly()
+        section = cfg.get("session_store")
+        if not isinstance(section, dict):
+            return True
+        val = section.get("trigram_fts", True)
+        if isinstance(val, bool):
+            return val
+        # Tolerate integer 0/1 written in YAML or produced by env-var
+        # substitution; anything else fails open (trigram stays enabled).
+        if isinstance(val, int):
+            return bool(val)
+        return True
+    except Exception:
+        return True
