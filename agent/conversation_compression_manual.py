@@ -147,7 +147,7 @@ def compress_now(
             # same trigger label as the gateway /compress path, so the core never logs trigger=UNATTRIBUTED.
             # An automatic owner (``trigger``) names itself instead.
             defer_context_engine_notification=True,
-            **(dict(trigger=trigger, trigger_reason=trigger) if trigger else dict(trigger_reason="manual_compress_command")),
+            trigger_reason=trigger or "manual_compress_command", **({"trigger": trigger} if trigger else {}),
             **({"task_id": task_id} if task_id != "default" else {}),
             **({"snapshot_is_current": snapshot_is_current} if snapshot_is_current is not None else {}),
             **({"verbatim_tail": tail_rows} if tail_rows else {}))
