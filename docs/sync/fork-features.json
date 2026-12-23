@@ -1898,24 +1898,5 @@
       "gateway"
     ],
     "proposed_canary": "tests/fork_canaries/test_fork_canary_gateway_boot_preload.py (RED-proven t_a9b48c67: the call deleted from start_gateway, 4 of 7 red; the call moved below MCP discovery, 2 of 7 red)"
-  },
-  {
-    "feature": "the session-hygiene and /compress agents are built off the gateway event loop",
-    "tests": [
-      "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py",
-      "tests/gateway/test_no_agent_construction_on_event_loop.py"
-    ],
-    "paths": [
-      "gateway/run_turn*.py",
-      "gateway/slash_commands_session.py"
-    ],
-    "why": "AIAgent.__init__ waits on the process-global context-engine load lock (20-60 s measured 2026-09-24), so a build on the loop freezes every chat and drops the Discord websocket. Fixed by #976 (0883cf4a67); the 2026-10-03 parity sync (2d966948b0) took upstream's inline hygiene build with nothing red, because the AST contract read only run.py and slash_commands.py. Upstream 8868ca718c still builds inline, in gateway/run_turn_hygiene.py::_hmwa_hygiene_build_agent: on a parity merge keep the asyncio.to_thread there and in the /compress builder. Card t_7f99f3c4.",
-    "lifecycle": "upstream-intended",
-    "upstream_ref": null,
-    "absorbed_date": null,
-    "surfaces": [
-      "gateway"
-    ],
-    "proposed_canary": "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py (RED-proven t_7f99f3c4: _build_hyg_agent() called directly, 1 of 1 red)"
   }
 ]
