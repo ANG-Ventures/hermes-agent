@@ -23,6 +23,7 @@ import uuid
 from collections import deque
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home, mkdir_under_hermes_home
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar, cast
@@ -36,12 +37,12 @@ from hermes_state_common import (
 # Re-exported for back-compat (fork): the schema/FTS constants and the trigram config gate
 # moved to hermes_state_common, but fork tests and scripts still read them off hermes_state
 # (``from hermes_state import SCHEMA_VERSION``, ``hs._trigram_fts_config_enabled()``).
-from hermes_state_common import (  # noqa: F401
+from hermes_state_common import (
     FTS_STORAGE_VERSION, MAX_FTS5_QUERY_CHARS, SCHEMA_VERSION, _trigram_fts_config_enabled,
 )
 # Same for the repair helpers upstream split into hermes_state_repair: fork callers and tests
 # (tests/test_state_db_recover_hint_pasteable.py) reach them through this facade.
-from hermes_state_repair import (  # noqa: F401
+from hermes_state_repair import (
     _MAX_PERSISTENT_REPAIR_ATTEMPTS, _REPAIR_BACKUP_MIN_FREE_BYTES, _backup_db_file, _db_fingerprint,
     _db_opens_cleanly, _persistent_repair_attempts_exhausted, _persistent_repair_exhausted_error,
     _repair_ledger_path,
@@ -92,6 +93,8 @@ from hermes_state_dbfile import (
     register_live_writer, unregister_live_writer,
 )
 from hermes_state_messages import SessionMessagesMixin
+from hermes_state_prune_rewrite import SessionPruneRewriteMixin
+from hermes_state_api_content import SessionApiContentMixin
 from hermes_state_coverage import SessionCoverageMixin
 from hermes_state_rewind import SessionRewindMixin
 from hermes_state_wal import (
@@ -100,7 +103,7 @@ from hermes_state_wal import (
 )
 from hermes_state_repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from hermes_state_titles import SessionTitlesMixin
-from hermes_state_tool_retries import SessionToolRetriesMixin
+from hermes_state_prompt_refresh import SessionPromptRefreshMixin
 from hermes_state_usage import SessionUsageMixin
 from hermes_state_maintenance import SessionMaintenanceMixin
 from hermes_state_gateway import SessionGatewayMixin
@@ -342,16 +345,16 @@ def _deployed_hermes_home_root() -> Optional[Path]:
 
 
 _STATE_DB_GUARD_BYPASS = False
-_STATE_DB_GUARD_EXTRA_DENY_ROOTS: Tuple[Path, ...] = ()
+_STATE_DB_GUARD_EXTRA_DENY_ROOTS: tuple[Path, ...] = ()
 
 
-def _production_state_roots() -> List[Path]:
+def _production_state_roots() -> list[Path]:
     """Every root whose state DB a test-context process must never open (fork).
 
     Shared by :func:`_ensure_test_isolation`, ``hermes_cli.kanban_db._production_kanban_roots``
     and ``plugins/blackbox/store.py`` so the three guards agree on one deny-list.
     """
-    roots: List[Path] = []
+    roots: list[Path] = []
     real_root = _real_platform_state_root()
     if real_root is not None:
         roots.append(real_root)
@@ -463,7 +466,7 @@ _REVIEW_HARNESS_PREFIXES = (
 )
 
 
-def _is_background_review_harness_message(msg: Dict[str, Any]) -> bool:
+def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
     """Persisted harness prompt (older builds wrote the forked curator's turns
     into real sessions; replaying them hijacks the session)."""
     if not isinstance(msg, dict) or msg.get("role") not in {"user", "system"}:
@@ -472,11 +475,11 @@ def _is_background_review_harness_message(msg: Dict[str, Any]) -> bool:
     return isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
 
 
-def _strip_background_review_harness(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _strip_background_review_harness(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop harness messages and the curator-mode assistant reply that immediately followed each."""
     if not messages:
         return messages
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     skip_next_assistant = False
     previous_was_harness = False
     for msg in messages:
@@ -500,7 +503,7 @@ def _strip_background_review_harness(messages: List[Dict[str, Any]]) -> List[Dic
 _STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
 
 
-def _is_stale_tool_call_marker_message(msg: Dict[str, Any]) -> bool:
+def _is_stale_tool_call_marker_message(msg: dict[str, Any]) -> bool:
     """Assistant tool-call turn whose content is a bare ``[marker]`` (an older
     conversation_loop persisted a local template's marker as the final response)."""
     if not isinstance(msg, dict) or msg.get("role") != "assistant" or not msg.get("tool_calls"):
@@ -509,7 +512,7 @@ def _is_stale_tool_call_marker_message(msg: Dict[str, Any]) -> bool:
     return isinstance(content, str) and bool(_STALE_TOOL_CALL_MARKER_RE.fullmatch(content.strip()))
 
 
-def _strip_stale_tool_call_markers(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _strip_stale_tool_call_markers(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Blank stale ``[marker]`` assistant content (replaying it teaches the model
     to keep emitting it); tool_call/result pairing stays intact."""
     repaired = 0
@@ -609,14 +612,14 @@ def _close_time_checkpoint_configurable() -> bool:
             and hasattr(sqlite3.Connection, "setconfig"))
 
 
-def divert_session_transcript_jsonl(session_id: str, messages) -> "Optional[Path]":
+def divert_session_transcript_jsonl(session_id: str, messages) -> Optional[Path]:
     """Append pending messages to HERMES_HOME/sessions/<id>.jsonl (state.db was replaced under a
     live process). Returns the path, or None if nothing to write."""
     sid = str(session_id or "").strip()
     if not sid or not messages:
         return None
     sessions_dir = get_hermes_home() / "sessions"
-    sessions_dir.mkdir(parents=True, exist_ok=True)
+    make_user_dir(sessions_dir, parents=True, exist_ok=True)
     path = sessions_dir / f"{sid}.jsonl"
     with path.open("a", encoding="utf-8") as handle:
         for msg in messages:
@@ -628,7 +631,7 @@ def divert_session_transcript_jsonl(session_id: str, messages) -> "Optional[Path
 
 # Process-wide shared SessionDB registry: long-lived in-process callers share ONE writer
 # connection per resolved path via hermes_state_registry.acquire(); one-shots use SessionDB() + close().
-def _foreign_state_db_holders(db_path: Path) -> List[Tuple[int, str]]:
+def _foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
     """Compatibility delegate to the state-holder authority."""
     return _state_holders.foreign_state_db_holders(db_path)
 
@@ -666,7 +669,7 @@ def _model_skew_key(provider: str, model: str):
     return (p, m)
 
 
-def _effective_last_active_visible_clause(alias: str = "s") -> Tuple[str, List[str]]:
+def _effective_last_active_visible_clause(alias: str = "s") -> tuple[str, list[str]]:
     """SQL predicate for rows whose denormalized recency should be non-NULL."""
     return (
         f"(({alias}.parent_session_id IS NULL OR {_BRANCH_CHILD_SQL.format(a=alias)}) "
@@ -712,7 +715,8 @@ class SessionDB(
     SessionSessionsMixin, SessionFtsSetupMixin, SessionSearchMixin, SessionSchemaMixin,
     SessionPortabilityMixin, SessionTelegramTopicsMixin, SessionCompressionMixin,
     SessionGatewayMixin, SessionMaintenanceMixin, SessionUsageMixin, SessionTitlesMixin,
-    SessionMessagesMixin, SessionCoverageMixin, SessionRewindMixin, SessionProfileRepairMixin, SessionToolRetriesMixin,
+    SessionMessagesMixin, SessionPruneRewriteMixin, SessionApiContentMixin, SessionCoverageMixin, SessionRewindMixin, SessionProfileRepairMixin,
+    SessionPromptRefreshMixin,
 ):
     """SQLite-backed session storage with FTS5 search; many reader threads, one writer (WAL)."""
 
@@ -720,7 +724,7 @@ class SessionDB(
     # sources have their own lifecycle owners; unknown sources fail closed.
     # See #60609.  `recovered` = placeholders `hermes sessions recover` synthesizes for
     # orphaned messages (no live owner, never stamped ended_at); without it they are immortal.
-    _AUTO_PRUNE_STALE_OPEN_SOURCES: Tuple[str, ...] = (
+    _AUTO_PRUNE_STALE_OPEN_SOURCES: tuple[str, ...] = (
         "cli", "cron", "kanban", "acp", "api_server", "subagent", "tool", "recovered",
     )
 
@@ -782,7 +786,7 @@ class SessionDB(
         )
 
     @staticmethod
-    def _session_row_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    def _session_row_dict(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
         for column in ("system_prompt", "tool_names"):
             if f"_{column}_resolved" in data:
@@ -831,7 +835,7 @@ class SessionDB(
         except Exception as exc:
             logger.warning("%s close failed for %s: %s", label, self.db_path, exc)
 
-    def __init__(self, db_path: Path = None, read_only: bool = False):
+    def __init__(self, db_path: Path | None = None, read_only: bool = False):
         self.db_path = db_path or _default_db_path()
         _ensure_test_isolation(self.db_path)  # before any connection/pragma/mkdir
         self.read_only = read_only
@@ -851,7 +855,7 @@ class SessionDB(
         # Read-path split (WAL only): reads borrow from a BOUNDED read-only pool so they
         # never queue behind writer flushes on self._lock (see _read_ctx); unbounded
         # per-thread connections pinned fds for the process lifetime and hit EMFILE.
-        self._read_pool: "queue.LifoQueue[sqlite3.Connection]" = queue.LifoQueue(maxsize=_READ_POOL_MAX)
+        self._read_pool: queue.LifoQueue[sqlite3.Connection] = queue.LifoQueue(maxsize=_READ_POOL_MAX)
         # Permits bound PEAK descriptors (the pool bounds only the idle set), shared per
         # DATABASE PATH; acquired non-blocking so a permitless reader degrades to the writer lock.
         # One permit per live read connection, held from before the open in _get_read_conn() until after the
@@ -883,7 +887,7 @@ class SessionDB(
         # replace cannot limp through in-place surgery (inode: mv/new-file; application_id: cp).
         self._db_file_identity: Optional[tuple] = None
         self._db_file_application_id: int = 0
-        self._db_sidecar_identity: Dict[str, tuple] = {}
+        self._db_sidecar_identity: dict[str, tuple] = {}
         self._db_replaced = self._db_wal_generation_lost = False
         # Durable capture of a lost WAL generation (see _capture_retired_generation): once per handle.
         self._retired_generation_capture: Optional[Path] = None
@@ -952,16 +956,18 @@ class SessionDB(
             # Serialize zero-byte check, quarantine, connect and schema commit so concurrent
             # openers don't race the absent-path -> schema-commit window.
             if not self.db_path.exists() or has_invalid_sqlite_header_preopen(self.db_path):
-                # The lock file lives in the db's directory: repair or refuse that directory first.
-                preflight_db_writability(self.db_path, db_label="state.db", dirs_only=True)
+                # The directory must be writable before the lock file can be created in it; the
+                # directory never vanishes mid-quarantine, so checking it unlocked is race-free.
+                preflight_db_writability(self.db_path, db_label="state.db", directory_only=True)
                 with quarantine_cross_process_lock(self.db_path) as lock_acquired:
                     if not lock_acquired:
                         logger.warning(
                             "startup quarantine lock for %s not acquired within 5s; proceeding",
                             self.db_path,
                         )
-                    # Under the lock: a concurrent opener's quarantine renames this file, and a
-                    # main db that vanishes mid-preflight is refused as read-only (CI 43663228054).
+                    # Preflight under the lock: unlocked, it can list state.db just before a
+                    # concurrent opener renames it aside, and os.access on the vanished path
+                    # then reports a writable DB as "read-only for this user".
                     preflight_db_writability(self.db_path, db_label="state.db")
                     self._handle_quarantine_if_invalid(already_locked=lock_acquired)
                     self._connect_and_init_with_lock_patience()
@@ -1195,11 +1201,13 @@ class SessionDB(
             return self._get_read_conn()
 
     @contextmanager
-    def _read_ctx(self) -> Iterator[sqlite3.Connection]:
+    def _read_ctx(self, *, reopen: bool = True) -> Iterator[sqlite3.Connection]:
         """Yield a connection for read-only statements: a pooled read-only
         connection with NO lock under WAL; otherwise (non-WAL, open failure,
         ceiling reached) the writer connection under self._lock — deliberate
-        degradation: slower beats EMFILE, which the supervisor cannot see."""
+        degradation: slower beats EMFILE, which the supervisor cannot see.
+        ``reopen=False``: a read after ``close()`` raises instead of reopening the
+        writer (an optional reader must not hold a home that is being deleted)."""
         conn = self._checkout_read_conn()
         if conn is not None:
             try:
@@ -1220,6 +1228,8 @@ class SessionDB(
             return
         with self._lock:
             if self._conn is None:  # close() raced a still-unwinding reader
+                if not reopen:
+                    raise sqlite3.ProgrammingError(f"SessionDB for {self.db_path} is closed")
                 self._reopen_after_close_locked(context="read")
             conn = cast(sqlite3.Connection, self._conn)
             if self._wal_active or self.read_only:  # WAL: no SHARED-lock wait; ro: opened with the read budget
@@ -1487,7 +1497,7 @@ class SessionDB(
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchone())
 
-    def _read_all(self, sql: str, params: Any = ()) -> List[sqlite3.Row]:
+    def _read_all(self, sql: str, params: Any = ()) -> list[sqlite3.Row]:
         """``fetchall()`` of one read-only statement via ``_read_ctx``."""
         return self._read_retrying_ioerr(lambda conn: conn.execute(sql, params).fetchall())
 
@@ -1679,7 +1689,7 @@ class SessionDB(
             and classify_persistence_error(exc) == "corrupt"
         )
 
-    def _corrupt_error(self, prefix: str = "") -> "StateDbCorruptError":
+    def _corrupt_error(self, prefix: str = "") -> StateDbCorruptError:
         """Build the quarantine error for this handle (message assembled once)."""
         return StateDbCorruptError(f"{prefix}{_STATE_DB_CORRUPT_MSG} (cause: {self._db_corrupt_reason})")
 
@@ -1807,7 +1817,7 @@ class SessionDB(
         time.sleep(min(jitter, max(deadline - now, 0.001)))
         return True
 
-    def _foreign_state_db_holders(self) -> List[Tuple[int, str]]:
+    def _foreign_state_db_holders(self) -> list[tuple[int, str]]:
         """Foreign processes holding this DB or its WAL sidecars (see hermes_state_holders)."""
         return _foreign_state_db_holders(self.db_path)
 
@@ -2179,7 +2189,7 @@ class SessionDB(
             tuple(lineage))
         return bool(rows)
 
-    def list_meta_prefix(self, prefix: str) -> List[Tuple[str, str]]:
+    def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
         """``[(key, value), ...]`` for state_meta keys starting with the literal
         ``prefix`` (LIKE wildcards escaped) — e.g. ``loop:<session_id>`` rows."""
         if not prefix:
@@ -2359,20 +2369,20 @@ class SessionDB(
     def _collect_orphan_effective_last_active_targets(
         self,
         conn: sqlite3.Connection,
-        parent_ids: List[str],
-    ) -> Tuple[List[str], List[str]]:
+        parent_ids: list[str],
+    ) -> tuple[list[str], list[str]]:
         if not parent_ids:
             return [], []
         from hermes_state_common import _id_chunks
         # Chunked like every other IN-list over session ids: a bulk prune/delete hands this
         # thousands of parents at once (SQLITE_LIMIT_VARIABLE_NUMBER, legacy ceiling 999).
-        children: List[str] = []
+        children: list[str] = []
         for chunk in _id_chunks(parent_ids):
             children.extend(row["id"] for row in conn.execute(
                 f"SELECT id FROM sessions WHERE parent_session_id IN ({_sql_placeholders(chunk)})",
                 chunk,
             ).fetchall())
-        roots: List[str] = []
+        roots: list[str] = []
         for child_id in children:
             root_id = self._resolve_effective_last_active_root(conn, child_id)
             if root_id and root_id not in roots:
@@ -2382,7 +2392,7 @@ class SessionDB(
     def _recompute_effective_last_active_many(
         self,
         conn: sqlite3.Connection,
-        session_ids: List[str],
+        session_ids: list[str],
     ) -> None:
         for session_id in dict.fromkeys(sid for sid in session_ids if sid):
             self._recompute_effective_last_active(conn, session_id)
@@ -2473,13 +2483,13 @@ class SessionDB(
             self._record_effective_last_active_backfill(conn)
         self._execute_write(_do)
 
-    def audit_effective_last_active(self, limit: int = 100) -> List[Dict[str, Any]]:
+    def audit_effective_last_active(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._read_ctx() as conn:
             rows = conn.execute(
                 "SELECT id, effective_last_active FROM sessions ORDER BY started_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-            drift: List[Dict[str, Any]] = []
+            drift: list[dict[str, Any]] = []
             for row in rows:
                 expected = self._expected_effective_last_active(conn, row["id"])
                 stored = row["effective_last_active"]
@@ -2799,7 +2809,7 @@ class SessionDB(
 
     def most_recent_interrupt_close_session(
         self, *, source: str = "cli", within_seconds: Optional[float] = None
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[dict[str, Any]]:
         """Return the most-recent human-facing session whose LAST active message
         was closed by an interrupted turn (``finish_reason='interrupt_close'``),
         or ``None``.
@@ -2850,7 +2860,7 @@ class SessionDB(
             "last_ts": last_ts,
         }
 
-    def get_last_turn_usage(self, session_id: str) -> Optional[Dict[str, int]]:
+    def get_last_turn_usage(self, session_id: str) -> Optional[dict[str, int]]:
         """Return the most recent turn's token split for a session, or None.
 
         The per-turn snapshot is persisted to the sessions row by
@@ -2909,10 +2919,10 @@ class SessionDB(
         *,
         reason: str,
         prompt: str = "",
-        created_at: float = None,
+        created_at: float | None = None,
         ttl_seconds: float = 48 * 3600,
         reason_priority: int = 0,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[dict[str, Any]]:
         """Persist a desktop/TUI restart-resume marker.
 
         Repeated writers are monotonic toward non-continuation: callers pass a
@@ -2974,7 +2984,7 @@ class SessionDB(
 
         return self._execute_write(_do)
 
-    def get_desktop_resume_marker(self, session_id: str) -> Optional[Dict[str, Any]]:
+    def get_desktop_resume_marker(self, session_id: str) -> Optional[dict[str, Any]]:
         if not session_id:
             return None
         with self._read_ctx() as conn:
@@ -2988,7 +2998,7 @@ class SessionDB(
         self,
         session_id: str,
         *,
-        marker_created_at: float = None,
+        marker_created_at: float | None = None,
     ) -> bool:
         if not session_id:
             return False
@@ -3016,11 +3026,11 @@ class SessionDB(
         session_id: str,
         *,
         marker_created_at: float,
-        now: float = None,
+        now: float | None = None,
         freshness_window_seconds: float = 3600,
         replay_window_seconds: float = 300,
         replay_threshold: int = 3,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Atomically consume an eligible marker and record its replay mark.
 
         The durable breaker is checked before incrementing: threshold=3 allows
@@ -3149,7 +3159,7 @@ class SessionDB(
         self,
         *,
         ttl_seconds: float = 48 * 3600,
-        now: float = None,
+        now: float | None = None,
     ) -> int:
         timestamp = float(now if now is not None else time.time())
         try:
@@ -3173,17 +3183,18 @@ class SessionDB(
 
     def _finish_session_list_rows(
         self,
-        rows: List[sqlite3.Row],
+        rows: list[sqlite3.Row],
         *,
         project_compression_tips: bool,
         include_children: bool,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Shared tail of the denorm fast path: the SAME row projection, tip projection and
         ``unread`` stamp as the CTE path in ``list_sessions_rich`` (``_list_row`` /
-        ``_project_compression_tips``), so the two paths produce byte-identical rows."""
+        ``project_compression_tips``), so the two paths produce byte-identical rows."""
         sessions = [self._list_row(row) for row in rows]
         if project_compression_tips and not include_children:
-            sessions = self._project_compression_tips(sessions, False)
+            from hermes_state_session_list import project_compression_tips as _project_tips
+            sessions = _project_tips(self, sessions, False)
         for s in sessions:
             s["unread"] = self.session_unread(s)
         return sessions
@@ -3191,20 +3202,20 @@ class SessionDB(
     def _list_sessions_rich_denorm(
         self,
         *,
-        source: str = None,
-        exclude_sources: List[str] = None,
-        cwd_prefix: str = None,
+        source: str | None = None,
+        exclude_sources: list[str] | None = None,
+        cwd_prefix: str | None = None,
         limit: int = 20,
         offset: int = 0,
         min_message_count: int = 0,
         project_compression_tips: bool = True,
         include_archived: bool = False,
         archived_only: bool = False,
-        id_query: str = None,
-    ) -> List[Dict[str, Any]]:
+        id_query: str | None = None,
+    ) -> list[dict[str, Any]]:
         """Indexed two-stage order_by_last_active path gated by config."""
         where_clauses = ["s.effective_last_active IS NOT NULL"]
-        params: List[Any] = []
+        params: list[Any] = []
         if source:
             where_clauses.append("s.source = ?")
             params.append(source)
@@ -3314,7 +3325,7 @@ class SessionDB(
     def _clone_message_tail_rows(
         self,
         conn,
-        row_ids: List[int],
+        row_ids: list[int],
         session_id: str,
         *,
         retarget: bool = False,
@@ -3416,7 +3427,7 @@ class SessionDB(
                     f"at or after target id={target_message_id}"
                 )
 
-    def restore_ids(self, session_id: str, ids: List[int]) -> int:
+    def restore_ids(self, session_id: str, ids: list[int]) -> int:
         """Reactivate the inactive rows in ``ids`` for ``session_id``.
 
         Idempotent: rows that are already active, from another session, or
@@ -3460,7 +3471,7 @@ class SessionDB(
         query: str,
         limit: int = 20,
         include_archived: bool = True,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Search surfaced sessions by title, channel/thread name, and platform.
 
         Titles are human-assigned intent (``/title`` on any platform, the
@@ -3492,8 +3503,8 @@ class SessionDB(
 
         # Candidate fetch: any token substring-hits title or display_name, or
         # names a platform. Python does the real ranking; SQL just narrows.
-        or_clauses: List[str] = []
-        params: List[Any] = []
+        or_clauses: list[str] = []
+        params: list[Any] = []
         for tok in tokens:
             or_clauses.append("LOWER(COALESCE(s.title, '')) LIKE ? ESCAPE '\\'")
             params.append(_session_title_search_like(tok))
@@ -3538,7 +3549,7 @@ class SessionDB(
                 item[0],
             ),
         )
-        out: List[Dict[str, Any]] = []
+        out: list[dict[str, Any]] = []
         for _, row in ranked[:limit]:
             if _session_title_search_score(row, tokens, needle)[0] == 0:
                 continue  # candidate row that no token actually scored on
@@ -3553,7 +3564,7 @@ class SessionDB(
         include_archived: bool = False,
         archived_only: bool = False,
         include_children: bool = False,
-    ) -> Dict[str, int]:
+    ) -> dict[str, int]:
         """Count sessions by source without hydrating session rows.
 
         Mirrors the picker/listing surface by hiding non-listable child rows
@@ -3586,7 +3597,7 @@ class AsyncSessionDB:
     """Async door onto SessionDB: every call runs via asyncio.to_thread so a blocking SQLite call
     never freezes the event loop (no method returns a live cursor)."""
 
-    def __init__(self, db: "SessionDB") -> None:
+    def __init__(self, db: SessionDB) -> None:
         self._db = db
 
     def __getattr__(self, name: str):
