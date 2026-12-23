@@ -14,7 +14,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools.delegate_tool import DELEGATE_TASK_SCHEMA, delegate_task
+from agent.subagents.spawn import delegate_task
+from tools.delegate_task_tool import DELEGATE_TASK_SCHEMA
 
 _SPAWN_SECTION = "Subagent Spawning (Orchestrator Role)"
 _CREDS = {
@@ -67,8 +68,8 @@ def _child():
 def _spawn(cfg, *, depth=0, **kwargs):
     """Run delegate_task with a mocked AIAgent; return (child, AIAgent kwargs)."""
     with (
-        patch("tools.delegate_tool._resolve_delegation_credentials", return_value=_CREDS),
-        patch("tools.delegate_tool._load_config", return_value=cfg),
+        patch("agent.subagents.spawn._resolve_delegation_credentials", return_value=_CREDS),
+        patch("agent.subagents.config._load_config", return_value=cfg),
         patch("run_agent.AIAgent") as MockAgent,
     ):
         child = _child()
@@ -124,7 +125,7 @@ def test_per_task_leaf_beats_top_level_orchestrator():
 
 
 def test_explicit_orchestrator_at_floor_downgrades_with_warning(caplog):
-    caplog.set_level(logging.WARNING, logger="tools.delegate_tool")
+    caplog.set_level(logging.WARNING, logger="agent.subagents.spawn")
     # parent depth 1, max_spawn_depth 2 -> child depth 2 is the floor
     child, kwargs = _spawn({"max_spawn_depth": 2}, depth=1, role="orchestrator")
     _assert_leaf(child, kwargs)
@@ -142,7 +143,7 @@ def test_kill_switch_forces_leaf_even_when_requested():
 
 
 def test_spawn_logs_one_attribution_line(caplog):
-    caplog.set_level(logging.INFO, logger="tools.delegate_tool")
+    caplog.set_level(logging.INFO, logger="agent.subagents.spawn")
     _spawn({"max_spawn_depth": 5}, depth=1)
     lines = [
         r.getMessage() for r in caplog.records

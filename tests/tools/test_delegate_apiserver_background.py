@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from gateway.session_context import set_session_vars
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -75,7 +75,7 @@ def _fake_parent():
 
 
 def _patch_delegate(monkeypatch):
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     # The child double is also the ``effective_agent`` the fork's
     # ``_build_durable_background_spec`` reads to persist the restart-safe
@@ -141,6 +141,7 @@ def _patch_delegate(monkeypatch):
     monkeypatch.setattr(dt, "_build_child_agent", clobbering_build_child)
     monkeypatch.setattr(dt, "_run_single_child", fast_child)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     # The children are in-process doubles: pin the in-gateway path (detached runs a real process).
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)
     return dt
@@ -190,7 +191,7 @@ def test_apiserver_background_detaches_only_with_the_history_declaration(monkeyp
     dt = _patch_delegate(monkeypatch)
     dispatched = []
     monkeypatch.setattr(
-        "tools.async_delegation.dispatch_async_delegation_batch",
+        "agent.subagents.background.dispatch_async_delegation_batch",
         lambda *a, **k: dispatched.append(k) or {"status": "dispatched", "delegation_id": "d1"},
     )
     APIServerAdapter._bind_api_server_session(

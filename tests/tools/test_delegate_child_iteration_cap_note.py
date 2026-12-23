@@ -7,8 +7,8 @@ parent marked as capped. No countdown: the note appears exactly once.
 from unittest.mock import MagicMock, patch
 
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent
-from tools.delegate_tool_progress import _build_child_system_prompt
+from agent.subagents.spawn import _build_child_agent
+from agent.subagents.progress import _build_child_system_prompt
 
 
 def test_built_child_prompt_states_the_real_cap_once():
@@ -25,12 +25,12 @@ def test_built_child_prompt_states_the_real_cap_once():
 
 
 def test_no_cap_note_without_a_cap():
-    assert "tool-calling iterations" not in _build_child_system_prompt("g")
+    assert "tool-calling iterations" not in _build_child_system_prompt()
 
 
 def test_cap_note_says_the_cap_is_per_turn():
     """Prism 02b566ecf97c: a correction turn starts a fresh IterationBudget, so the cap bounds a turn."""
-    prompt = _build_child_system_prompt("g", max_iterations=7)
+    prompt = _build_child_system_prompt(max_iterations=7)
     assert "up to 7 tool-calling iterations per turn" in prompt
     assert "for this task" not in prompt
 
@@ -38,7 +38,7 @@ def test_cap_note_says_the_cap_is_per_turn():
 def test_cap_note_limits_the_capped_marker_to_the_first_turn():
     """Prism 3cc85b2a9d20: a schema-correction turn that hits the cap keeps the first turn's exit_reason,
     so the note only promises the capped marker for the first turn."""
-    prompt = _build_child_system_prompt("g", max_iterations=7)
+    prompt = _build_child_system_prompt(max_iterations=7)
     assert "When this happens on your first turn, your result returns to the parent marked as capped" in prompt
     assert "a cap reached on a later correction turn is not marked" in prompt
 

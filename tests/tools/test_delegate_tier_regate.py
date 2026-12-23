@@ -10,7 +10,7 @@ import inspect
 from unittest.mock import patch
 
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent, _resolve_delegation_credentials
+from agent.subagents.spawn import _build_child_agent, _resolve_delegation_credentials
 
 
 class _FakeChild:
@@ -21,6 +21,7 @@ class _FakeChild:
         self.service_tier = kwargs.get("service_tier")
         self.request_overrides = dict(kwargs.get("request_overrides") or {})
         self.session_id = "child-session"
+        self._session_db = None
 
 
 def _ultrafast_parent():
@@ -60,7 +61,7 @@ def _spawn(parent, cfg):
         )
 
 
-@patch("tools.delegate_tool._load_config", return_value={})
+@patch("agent.subagents.config._load_config", return_value={})
 def test_inherit_child_on_other_model_drops_ungated_tier(_cfg):
     child = _spawn(_ultrafast_parent(), {"model": "gpt-5.4-mini"})
     assert child.model == "gpt-5.4-mini"
@@ -70,13 +71,13 @@ def test_inherit_child_on_other_model_drops_ungated_tier(_cfg):
     assert child.request_overrides.get("extra_body") == {"k": 1}
 
 
-@patch("tools.delegate_tool._load_config", return_value={})
+@patch("agent.subagents.config._load_config", return_value={})
 def test_inherit_child_on_same_route_keeps_tier(_cfg):
     child = _spawn(_ultrafast_parent(), {})
     assert child.request_overrides.get("service_tier") == "ultrafast"
 
 
-@patch("tools.delegate_tool._load_config", return_value={})
+@patch("agent.subagents.config._load_config", return_value={})
 def test_explicit_delegation_tier_survives_regate(_cfg):
     child = _spawn(
         _ultrafast_parent(),

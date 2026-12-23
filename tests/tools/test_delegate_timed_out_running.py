@@ -10,7 +10,7 @@ relaunched the same brief, so two trees ran at once. These tests pin:
 - a child that genuinely fails has its whole live subtree cancelled;
 - ``action='list'`` reports depth + parent id for every live descendant.
 
-Real imports of tools.delegate_tool against a temp fleet home; only the
+Real imports of agent.subagents.spawn against a temp fleet home; only the
 agents are stubs.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ def fleet_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_registry():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._active_subagents_lock:
         delegate_tool._active_subagents.clear()
@@ -97,7 +97,7 @@ def _wait_until(pred, timeout=5.0):
 
 
 def _registered(*ids):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._active_subagents_lock:
         return all(i in delegate_tool._active_subagents for i in ids)
@@ -106,9 +106,9 @@ def _registered(*ids):
 def test_timeout_while_working_returns_timed_out_running_and_late_result_arrives(
     fleet_home, monkeypatch, caplog
 ):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _slow(self):
@@ -144,9 +144,9 @@ def test_timeout_while_working_returns_timed_out_running_and_late_result_arrives
 
 
 def test_parent_failure_reaps_grandchildren(fleet_home, monkeypatch, caplog):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
 
     def _spin(self):
         # Test-only sentinel: runs until interrupted, then records the stop.
@@ -188,7 +188,7 @@ def test_parent_failure_reaps_grandchildren(fleet_home, monkeypatch, caplog):
 
 
 def test_detached_descendant_is_not_reaped(fleet_home):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     parent = _Agent(None, depth=0)
     mid = _Agent("sa-0-mid", parent=parent)
@@ -204,9 +204,9 @@ def test_detached_descendant_is_not_reaped(fleet_home):
 
 
 def test_list_shows_depth_and_parent_for_two_level_tree(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     release = threading.Event()
 
     def _wait(self):

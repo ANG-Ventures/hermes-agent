@@ -290,7 +290,7 @@ def test_delegation_config_model_alias_resolves(monkeypatch):
     Resolved at READ time (the config file is the user's, not our record).
     The resolved pair is what the runtime provider resolution is asked for.
     """
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     import hermes_cli.runtime_provider as rp
 
     seen: dict = {}
@@ -317,7 +317,7 @@ def test_delegation_config_unresolvable_alias_provider_fails_loud():
     """An alias resolving to a provider with no credentials raises a message
     NAMING that provider — instead of silently inheriting the parent's
     provider and letting the fallback chain serve a different model."""
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     with pytest.raises(ValueError) as exc:
         dt._resolve_delegation_credentials({"model": "grok"}, parent_agent=None)
@@ -325,7 +325,7 @@ def test_delegation_config_unresolvable_alias_provider_fails_loud():
 
 
 def test_delegation_config_plain_model_is_untouched():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     creds = dt._resolve_delegation_credentials(
         {"model": "claude-opus-5"}, parent_agent=None

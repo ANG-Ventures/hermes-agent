@@ -25,7 +25,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
     from openai import OpenAI
     import agent.auxiliary_client as auxiliary
     import model_tools
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     from tools import delegate_tool_fork as dt_fork
     from gateway import kanban_home_route as hr
 
@@ -39,7 +39,7 @@ def test_automatic_wake_dispatch_to_executor(monkeypatch, tmp_path, scenario):
         kb.init_db()
         monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [])
         monkeypatch.setattr(model_tools, "check_toolset_requirements", lambda **kw: {})
-        monkeypatch.setattr(dt, "_load_config", lambda: {"model": "wrong-worker", "fallback_providers": [], "max_iterations": 8})
+        monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "wrong-worker", "fallback_providers": [], "max_iterations": 8})
         sentinel = "AUTO-WIRE-" + uuid.uuid4().hex
         def reply(body):
             text = json.dumps(body)

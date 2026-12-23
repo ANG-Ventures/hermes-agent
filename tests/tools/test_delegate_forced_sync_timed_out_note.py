@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import tools.delegate_tool as dt
+import agent.subagents.spawn as dt
 
 
 @pytest.fixture(autouse=True)
@@ -75,14 +75,14 @@ def _run_cron_background(monkeypatch, child, timeout_s):
              "api_mode": None, "command": None, "args": None}
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: child)
     monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
-    monkeypatch.setattr(dt, "_get_child_timeout", lambda: timeout_s)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: timeout_s)
     dispatched = []
-    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation_batch",
+    monkeypatch.setattr("agent.subagents.background.dispatch_async_delegation_batch",
                         lambda *a, **k: dispatched.append(k) or {"status": "dispatched", "delegation_id": "d1"})
     # Cron: async delivery unsupported and no origin session id to wake => forced synchronous join.
     with (
         patch("gateway.session_context.async_delivery_supported", return_value=False),
-        patch("tools.async_delegation._current_origin_session_id", return_value=""),
+        patch("agent.subagents.background._current_origin_session_id", return_value=""),
     ):
         out = json.loads(dt.delegate_task(goal="slow work", background=True, parent_agent=_parent()))
     assert dispatched == [], "a cron-bound background call was detached"

@@ -35,7 +35,7 @@ def fleet_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_registry():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     def _clear():
         with delegate_tool._active_subagents_lock:
@@ -142,7 +142,7 @@ def _blocked_api_streaming(agent):
 def _blocked_tool(agent):
     """One long tool call: real tool heartbeat thread + real activity callback."""
     from agent.tool_executor import _heartbeat_touch_fn, _run_tool_activity_heartbeat
-    from tools.environments.base import set_activity_callback, touch_activity_if_due
+    from terminal_backends.environment import set_activity_callback, touch_activity_if_due
 
     agent._current_tool = "terminal"
     agent._touch_activity("executing tool: terminal")
@@ -176,9 +176,9 @@ def _blocked_tool(agent):
 def test_blocked_child_is_reaped_at_hung_child_seconds_with_no_budget(
     fleet_home, monkeypatch, behavior
 ):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     monkeypatch.setattr(delegate_tool, "_get_hung_child_seconds", lambda: HUNG)
     _Child = _real_agent_cls()
     parent = _Child(None, depth=0)
@@ -203,9 +203,9 @@ def test_blocked_child_is_reaped_at_hung_child_seconds_with_no_budget(
 
 
 def test_progressing_child_is_not_reaped(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     monkeypatch.setattr(delegate_tool, "_get_hung_child_seconds", lambda: HUNG)
 
     def _streaming_tokens(agent):
@@ -225,9 +225,9 @@ def test_progressing_child_is_not_reaped(fleet_home, monkeypatch):
 
 def test_wall_cap_still_applies_when_child_timeout_is_set(fleet_home, monkeypatch):
     """child_timeout>0: a child that keeps progressing is still stopped at the wall."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     monkeypatch.setattr(delegate_tool, "_get_hung_child_seconds", lambda: 60.0)
     monkeypatch.setattr(delegate_tool, "_get_child_max_wall_seconds", lambda _c: 1.0)
 
@@ -286,9 +286,9 @@ def test_tool_heartbeat_survives_agents_without_the_kwarg():
     ],
 )
 def test_hung_child_seconds_config(fleet_home, monkeypatch, cfg, want):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_load_config", lambda: cfg)
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: cfg)
     got = delegate_tool._get_hung_child_seconds()
     expected = {
         "default": delegate_tool.DEFAULT_HUNG_CHILD_SECONDS,
@@ -360,10 +360,10 @@ def _real_stream_behavior(token: str | None, duration: float):
 
 def test_empty_delta_trickle_is_reaped_through_real_stream_loop(fleet_home, monkeypatch):
     """A stream that only trickles content-free chunks is hung (C1)."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     monkeypatch.setattr(delegate_tool, "_get_hung_child_seconds", lambda: HUNG)
     _Child = _real_agent_cls()
     parent = _Child(None, depth=0)
@@ -382,10 +382,10 @@ def test_empty_delta_trickle_is_reaped_through_real_stream_loop(fleet_home, monk
 
 
 def test_token_trickle_through_real_stream_loop_is_not_reaped(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "0")
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     monkeypatch.setattr(delegate_tool, "_get_hung_child_seconds", lambda: HUNG)
     _Child = _real_agent_cls()
     parent = _Child(None, depth=0)

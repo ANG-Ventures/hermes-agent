@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 
 _TAIL = "; drop the override to fork, or report this line; a brief-only child only when the person asked for one by name"

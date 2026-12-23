@@ -16,7 +16,7 @@ import logging
 import pytest
 
 from tools import delegate_tool_fork as fork
-from tools.delegate_tool_progress import renders_failure_notice
+from agent.subagents.progress import renders_failure_notice
 from tests.tools.test_fork_pin_kept_until_served import PIN, _run_fork, _status_error
 
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")  # AIAgent init probes its lane-door base_url (t_cb24c786)
@@ -30,7 +30,7 @@ def _quota(cls="quota_model"):
 
 @pytest.mark.parametrize("cls", ["quota_model", "quota_seat"])
 def test_quota_refusal_on_a_pooled_lane_runs_the_fork_once_more_on_the_pools_next_seat(monkeypatch, caplog, cls):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [_quota(cls), "served"])
     assert results[0]["status"] == "completed", results[0]
     assert len(requests) == 2
@@ -51,7 +51,7 @@ def test_after_the_retry_is_served_later_calls_carry_the_childs_own_headers(monk
 
 
 def test_a_retry_that_fails_too_refuses_the_fork_and_never_reaches_another_model(monkeypatch, caplog):
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [_quota()] * 20)
     assert results[0]["error"].startswith("fork refused:"), results[0]
     assert requests[0][PIN] == parent.last_served_by
@@ -65,7 +65,7 @@ def test_a_retry_that_fails_too_refuses_the_fork_and_never_reaches_another_model
 def test_a_non_quota_pin_refusal_is_not_retried(monkeypatch, caplog):
     err = _status_error(503, message="pinned sub unavailable: drain; a pinned request is never re-routed")
     err.body = {"error": "pinned sub unavailable: drain; a pinned request is never re-routed"}
-    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
         parent, child, requests, fallbacks, results = _run_fork(monkeypatch, [err])
     assert results[0]["error"].startswith("fork refused: the relay refused the parent's seat"), results[0]
     assert len(requests) == 1 and "boomerang.fork_pin_retry" not in caplog.text
@@ -94,7 +94,7 @@ def test_live_wake_parent_refusal_posts_no_failure_notice_but_keeps_log_and_coun
     monkeypatch.setattr(fork, "is_live_wake_parent", lambda parent: True)
     token = fork.FORK_REFUSAL.set(refusal)
     try:
-        with caplog.at_level(logging.INFO, logger="tools.delegate_tool"):
+        with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"):
             _run_fork(monkeypatch, [_quota()] * 20, parent_setup=setup)
     finally:
         fork.FORK_REFUSAL.reset(token)

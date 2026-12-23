@@ -45,7 +45,7 @@ def test_cold_parent_carries_the_gateway_provider_routing_filters(monkeypatch):
     assert {k: seen.get(k) for k in FILTERS} == FILTERS
 
     # ...and the child built off that parent inherits them (default path, no delegation override).
-    from tools.delegate_tool_config import _resolve_child_runtime
+    from agent.subagents.config import _resolve_child_runtime
 
     parent = SimpleNamespace(model="cfg-model", provider="openrouter", base_url="http://localhost:1",
                              api_key="k", api_mode="chat_completions", **{k: seen.get(k) for k in FILTERS})

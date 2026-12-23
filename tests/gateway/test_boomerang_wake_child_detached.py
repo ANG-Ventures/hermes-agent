@@ -23,8 +23,9 @@ from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_STO
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401 (env is a fixture)
     _REAL_RUN_ENTRY, _card, _claimed_entry, _verdict, _worker_close, env,
 )
-from tools import delegate_tool, delegate_tool_registry as reg
-from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN, _attach_child
+from agent.subagents import spawn as delegate_tool
+from agent.subagents import registry as reg
+from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN, _attach_child
 
 
 def _bare_agent():
@@ -345,7 +346,7 @@ def test_explicit_stop_during_provider_backoff_keeps_its_message(tmp_path, monke
     ``abort_turn_on_interrupt``, which clears the message before it returns. The supervisor still has to
     hand the wake the explicit stop, or it reads 'no interrupt reason recorded' and starts another child."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     parent, child = _bare_agent(), _BackoffChild("sa-backoff-x")
     box = {}
     th = threading.Thread(target=lambda: box.setdefault("entry", delegate_tool._run_single_child(0, ah.GOAL, child, parent)))
@@ -394,7 +395,7 @@ def test_explicit_stop_through_live_supervisor_is_not_rerun(tmp_path, monkeypatc
     """Send-back t_cc0f520a (Prism e7e1b222e9f6): the real supervisor must carry the stop's message,
     or every owner stop reads 'no interrupt reason recorded' and is re-run (or falls back)."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     parent, child = _bare_agent(), _StubChild("sa-live-x")
     box = {}
     th = threading.Thread(target=lambda: box.setdefault("entry", delegate_tool._run_single_child(0, ah.GOAL, child, parent)))
@@ -416,7 +417,7 @@ def test_owner_stop_on_the_live_supervisor_runs_one_child_and_keeps_the_wake(env
     """End to end on the real supervisor: the owner's stop gives exactly one child run, outcome
     failed, and the plain card wake is delivered."""
     env["monkeypatch"].setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
-    env["monkeypatch"].setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    env["monkeypatch"].setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     tid = _card(env)
     _worker_close(tid)
     entry = _claimed_entry(env, tid)
@@ -489,7 +490,7 @@ def test_explicit_stop_after_timed_out_running_keeps_its_message_on_the_late_ent
     """The late-completion entry (a child past its timeout, still running) carries the stop's message
     too, so a joined late result is told apart the same way."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "qa"))
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     parent, child = _bare_agent(), _StubChild("sa-late-x")
     entry = delegate_tool._run_single_child(0, ah.GOAL, child, parent)
     assert entry["status"] == delegate_tool.TIMED_OUT_RUNNING

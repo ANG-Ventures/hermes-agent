@@ -15,7 +15,7 @@ import pytest
 import agent.fork_ext.relay_headers as rh
 from agent.usage_pricing import CanonicalUsage
 from plugins.blackbox.fork_floor import observe_call
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 from tools import delegate_tool_fork as fork
 
 _URL = "http://127.0.0.1:18818/anthropic"

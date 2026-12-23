@@ -20,7 +20,7 @@ from openai import OpenAI
 
 from gateway import kanban_boomerang_wake as wake
 from run_agent import AIAgent
-from tools import delegate_tool as dt
+from agent.subagents import spawn as dt
 
 
 @contextmanager
@@ -130,7 +130,7 @@ def test_real_boomerang_fails_over_to_wire_sentinel(monkeypatch, tmp_path, scena
 
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr(model_tools, "check_toolset_requirements", lambda **kw: {})
-    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "wrong-worker-default", "fallback_providers": [], "max_iterations": 8})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "wrong-worker-default", "fallback_providers": [], "max_iterations": 8})
     monkeypatch.setenv("SYNTHETIC_FALLBACK_KEY", "synthetic-key")
     parent = None
     sentinel = "BOOMERANG-WIRE-" + uuid.uuid4().hex
@@ -272,7 +272,7 @@ def test_non_claude_fork_refused_on_first_call_429_sends_nothing_to_the_chain(mo
 
     monkeypatch.setattr(model_tools, "get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr(model_tools, "check_toolset_requirements", lambda **kw: {})
-    monkeypatch.setattr(dt, "_load_config", lambda: {"model": "wrong-worker-default", "fallback_providers": [], "max_iterations": 8})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {"model": "wrong-worker-default", "fallback_providers": [], "max_iterations": 8})
     monkeypatch.setattr(fork, "fork_eligible", lambda *a, **kw: (True, ""))
     with bounded_alarm(), endpoints("UNUSED") as (base, trace):
         chain = [{"provider": "openrouter", "model": "second-model", "base_url": base + "/second/v1"},

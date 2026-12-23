@@ -27,7 +27,7 @@ from unittest.mock import MagicMock
 
 def _real_slot_child(sid, tmp_path):
     from run_agent import AIAgent
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     child = types.SimpleNamespace(_pending_steer=None, _pending_steer_lock=threading.Lock())
     for name in ("steer", "_drain_pending_steer"):
@@ -39,7 +39,7 @@ def _real_slot_child(sid, tmp_path):
 
 # r1 7dac78ce253e -------------------------------------------------------------
 def test_r1_7dac_thousands_of_steers_in_one_batch_do_not_hit_the_recursion_limit(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     led = _SteerLedger(None)
     texts = [f"steer-{i}" for i in range(3000)]
@@ -107,7 +107,7 @@ def test_r1_ae8c_interrupt_clear_drops_the_slot_and_those_steers_stay_missed(tmp
 
 # r1 d066ae096b35 -------------------------------------------------------------
 def test_r1_d066_durable_ledger_copy_is_redacted(tmp_path):
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     secret = "sk-proj-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0"
     led = _SteerLedger(tmp_path / "steer.jsonl")
@@ -150,7 +150,7 @@ def test_f3_control_model_reads_it_then_it_is_delivered(tmp_path):
 def _loop_child(sid, tmp_path):
     """A real AIAgent behind the delegate ledger, driven through run_conversation."""
     from tests.agent.test_pre_api_steer_drain_turn_bound import _make_agent
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     agent = _make_agent()
     led = _SteerLedger.for_child(agent, sid)
@@ -204,7 +204,7 @@ def test_f3_the_loop_interrupt_after_injection_leaves_the_steer_missed(tmp_path)
 # r1 f983a90e -----------------------------------------------------------------
 def test_r1_f983_parent_close_before_the_run_starts_fails_the_run():
     import run_agent
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     child = MagicMock()
     child._subagent_id = "sa-f983"
@@ -224,7 +224,7 @@ def test_r1_f983_parent_close_before_the_run_starts_fails_the_run():
 
 
 def test_r1_f983_build_attaches_the_door_before_publishing_the_child():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     tree = ast.parse(inspect.getsource(dt._build_child_agent))
     door = publish = None
@@ -257,7 +257,7 @@ def test_r1_2910_direct_child_steer_is_ledgered_and_reported_missed(tmp_path):
 
 # r2 32e5dda430de -------------------------------------------------------------
 def test_r2_32e5_trailing_separator_is_not_an_exact_tiling():
-    from tools.delegate_tool import _SteerLedger
+    from agent.subagents.spawn import _SteerLedger
 
     open_ = [{"seq": 1, "text": "a", "state": "accepted"}]
     assert _SteerLedger._tile("a\n", open_) is None  # base: settles "a"

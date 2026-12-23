@@ -437,7 +437,7 @@ def _cut_route_servable(parent: Any, provider: str, now: Optional[float]) -> boo
     then: refused, never run on another model or lane. No record: nothing compared, main decides."""
     try:
         from plugins.blackbox.fork_floor import parent_facts
-        from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+        from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
         cut = (isinstance(getattr(parent, "_fork_turn_prefix", None), list)
                or getattr(parent, "_fork_turn_in_flight", False) is True or DETACHED_FROM_PARENT_TURN.get() is not parent)
         calls = [parent_facts(parent, cut=cut, now=time.time() if now is None else now)]
@@ -624,7 +624,7 @@ def apply_fork_overlay(child: Any, parent: Any) -> Dict[str, Any]:
     # always inside its turn, whichever rows _parent_history returns. A record never breaks a fork.
     try:
         from plugins.blackbox.fork_floor import parent_facts
-        from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+        from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
         cut = child._fork_turn_in_flight or DETACHED_FROM_PARENT_TURN.get() is not parent
         child._fork_parent = parent_facts(parent, cut=cut, now=time.time())
     except Exception:
@@ -673,7 +673,7 @@ def live_parent_no_fork_count() -> int:
 def is_live_wake_parent(parent: Any) -> bool:
     """True when *parent* is the live agent (or a view cut from it) a boomerang WAKE child is built
     from, i.e. not the route-only parent of ``no_live_parent``."""
-    from tools.delegate_tool_child_run import DETACHED_FROM_PARENT_TURN
+    from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
 
     return (DETACHED_FROM_PARENT_TURN.get() is parent
             and getattr(parent, "_boomerang_route_source", None) != "session-rehydrated")
@@ -738,7 +738,7 @@ def build_fork_frame(goal: str, parent_session_id: Any, delegation_id: Any,
     in_flight = ("A turn is in flight in the parent and its content is not visible to you.\n"
                  if turn_in_flight else "")
     # The fork's iteration cap: the inherited prompt is the parent's, so the frame (uncached) says it.
-    from tools.delegate_tool_progress import iteration_cap_note
+    from agent.subagents.progress import iteration_cap_note
     cap_note = iteration_cap_note(max_iterations)
     cap_line = f"{cap_note}\n" if cap_note else ""
     return (

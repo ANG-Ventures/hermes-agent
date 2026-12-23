@@ -14,7 +14,7 @@ Both the direct path (``_run_single_child``) and the late path (after
 ``timed_out_running``) are pinned here, plus the positive control: a child that
 completes normally does NOT reap the grandchild it left running.
 
-Real imports of tools.delegate_tool against a temp fleet profile home; only the
+Real imports of agent.subagents.spawn against a temp fleet profile home; only the
 agents are stubs.
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ def fleet_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_registry():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._active_subagents_lock:
         delegate_tool._active_subagents.clear()
@@ -101,7 +101,7 @@ def _wait_until(pred, timeout=5.0):
 
 
 def _registered(*ids):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._active_subagents_lock:
         return all(i in delegate_tool._active_subagents for i in ids)
@@ -128,7 +128,7 @@ def _failed_return():
 
 
 def _spawn_grandchild(owner, sid):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     g = _Agent(sid, parent=owner, depth=2, behavior=_spin)
     t = threading.Thread(
@@ -153,16 +153,16 @@ def _spawn_grandchild(owner, sid):
     ],
 )
 def test_terminal_outcome_classifier(result, expected):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     assert delegate_tool._classify_child_outcome(result) == expected
 
 
 def test_returned_api_failure_is_failed_and_reaps_subtree(fleet_home, monkeypatch):
     """F1+F4, direct path: failed/error, and the live grandchild is stopped."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     parent = _Agent(None, depth=0)
     box = {}
 
@@ -184,9 +184,9 @@ def test_returned_api_failure_is_failed_and_reaps_subtree(fleet_home, monkeypatc
 
 def test_late_returned_api_failure_is_failed_and_reaps_subtree(fleet_home, monkeypatch):
     """F1+F4, late path (Argus t_orch_fail shape): after timed_out_running."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     parent = _Agent(None, depth=0)
     box = {}
     release = threading.Event()
@@ -224,9 +224,9 @@ def test_reaped_grandchild_late_nudge_into_closed_orchestrator_is_refused(
     That orchestrator's steering is closed, so the ledgered steer must be
     refused: no ``accept`` that no record reports.
     """
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     parent = _Agent(None, depth=0)
     box = {}
     release = threading.Event()
@@ -274,9 +274,9 @@ def test_reaped_grandchild_late_nudge_into_closed_orchestrator_is_refused(
 
 def test_completed_child_leaves_its_running_grandchild_alone(fleet_home, monkeypatch):
     """Positive control: a legitimate completion is not a failure; no reap."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: None)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: None)
     parent = _Agent(None, depth=0)
     box = {}
 
