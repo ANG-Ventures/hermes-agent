@@ -7,6 +7,7 @@ from tests.gateway.test_messaging_slash_command_fifo import _rows, _start_a
 from tests.waiting import async_wait_until
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 @pytest.mark.parametrize('command', ['/queue', '/steer'])  # _Agent cannot steer: the queue fallback
 async def test_edited_busy_command_is_queued_as_its_own_turn(monkeypatch, command):
@@ -24,6 +25,7 @@ async def test_edited_busy_command_is_queued_as_its_own_turn(monkeypatch, comman
     assert _rows(rig) == ['A', 'C', 'C:edit:u101'], _rows(rig)
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_edited_goal_kickoff_is_admitted_as_its_own_turn(monkeypatch):
     """The same rebuild on the idle path: ``/goal`` kicks off with the command's message id, so an

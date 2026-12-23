@@ -1012,14 +1012,23 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
 
         Rebind the session identity from THIS call's own arguments before any local or proxy
         execution: recursive queued turns bypass the top-level message handler and would otherwise
-        inherit the outer turn's coherent identity."""
-        from gateway.session_context import reset_session_vars, restore_session_vars
+        inherit the outer turn's coherent identity. The actor (who asked) and the turn's event are not on
+        *source*: the caller bound them for this very turn (``_set_session_env``, ``scoped_turn_actor``), and
+        a mid-turn fold clears the actor on that event, so both carry over."""
+        from gateway.session_context import (
+            _SESSION_TURN_EVENT, _UNSET, _bound_session_value, reset_session_vars, restore_session_vars,
+        )
+        actor_id, actor_name = (
+            None if (value := _bound_session_value(name)) is _UNSET else value
+            for name in ("HERMES_SESSION_ACTOR_ID", "HERMES_SESSION_ACTOR_NAME"))
+        turn_event = _SESSION_TURN_EVENT.get()
         reset_tokens = reset_session_vars()
         session_tokens: list = []
         try:
             session_tokens = self._set_session_vars_for_source(
                 source=source, session_key=turn_kwargs.get("session_key"), session_id=session_id,
                 message_id=turn_kwargs.get("event_message_id"),
+                actor_id=actor_id, actor_name=actor_name, turn_event=turn_event,
             )
             # Turn admission (gateway.max_concurrent_turns): the handler's permit is reused only in
             # its own task, never by an independently spawned child.
@@ -1736,7 +1745,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         self._session_state(session_key).conversation.queued_events.append(
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
-                         message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt)
+                         message_id=_leftover_steer_message_id(display_metadata), channel_prompt=channel_prompt,
+                         allow_gateway_control=False)  # replayed later: never the answer to an open prompt
         )
         logger.info(
             "Leftover /steer queued behind pending follow-up for session %s (%d chars)",

@@ -54,10 +54,11 @@ def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path
         return payload[0]["compact_threshold"] if payload else None
 
     assert after_edit("compression:\n  codex_responses_native: auto\n") == 427_808
-    assert after_edit("compression:\n  codex_responses_compact_threshold: 2048\n") == 2048
+    assert after_edit("compression:\n  codex_responses_native: auto\n  codex_responses_compact_threshold: 2048\n") == 2048
     assert after_edit("compression:\n  enabled: false\n") is None
-    assert after_edit("compression:\n  checkpoint_required: true\n") is None
-    assert after_edit("compression: {}\n") == 427_808
+    assert after_edit("compression:\n  codex_responses_native: auto\n  checkpoint_required: true\n") is None
+    assert after_edit("compression: {}\n") is None  # fork default: off unless set
+    assert after_edit("compression:\n  codex_responses_native: auto\n") == 427_808
     # A fallback can still be active at cache lookup. The primary is restored later in the turn.
     agent.api_mode, agent._fallback_activated = "chat_completions", True
     assert after_edit("compression:\n  codex_responses_native: false\n") is None

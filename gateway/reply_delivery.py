@@ -55,13 +55,17 @@ async def settle_queued_local_reply(runner, context, result, text, original, can
 
 def local_silence_verdict(result: dict, kind, expected, *, candidate: bool | None = None) -> bool:
     """A settled verdict is immutable; only successful eligible turns can become silent."""
-    from gateway.response_filters import is_intentional_silence_agent_result, silence_allowed
+    from gateway.response_filters import (
+        is_intentional_silence_agent_result, is_machinery_display_kind, silence_allowed,
+    )
     if type(result.get('silenced')) is bool:
         return result['silenced']
     eligible = silence_allowed(kind, expected) if candidate is None else candidate
     return (eligible
             and not any(result.get(key) for key in ('failed', 'partial', 'interrupted', 'error'))
-            and is_intentional_silence_agent_result(result, result.get('final_response') or ''))
+            # Fork: a machinery turn may end in a note plus a marker line, as every other delivery path reads it.
+            and is_intentional_silence_agent_result(
+                result, result.get('final_response') or '', internal=is_machinery_display_kind(kind)))
 
 
 def settle_managed_reply(store, result: dict, automation_kind: str | None, *, session_id: str) -> str:

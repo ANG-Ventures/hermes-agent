@@ -216,6 +216,7 @@ async def test_a_pre_gateway_dispatch_rewrite_does_not_hide_an_accepted_stop(mon
     assert getattr(event, "_interrupt_accepted", False) is True
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_accepted_stop_drops_a_held_burst_before_its_slow_reply(monkeypatch):
     """A non-serial adapter's held busy burst whose window ends while the /stop reply is still in
@@ -396,6 +397,7 @@ async def test_a_drain_started_under_a_settled_refusal_releases_the_session():
     await async_wait_until(lambda: key not in adapter._active_sessions, timeout=5)
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_a_message_during_a_refusal_after_the_owner_finished_keeps_the_held_burst(monkeypatch):
     """A shared Signal group: the owner's held burst B, a stranger's refused /stop still replying when

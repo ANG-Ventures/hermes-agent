@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +80,7 @@ async def test_clarify_card_waits_for_an_explanation_still_sending():
 
     runner = SimpleNamespace(_ctx=SimpleNamespace(_status_adapter=SimpleNamespace(send_clarify=send_clarify)),
                              _approval_owner=None, _clarify_context_send=explanation)
+    runner._status_adapter_now = partial(TurnRunner._status_adapter_now, runner)
     card = asyncio.ensure_future(TurnRunner._send_shared_clarify(runner, entry=None))
     for _ in range(20):  # let the card task run as far as it can
         await asyncio.sleep(0)
@@ -123,6 +125,7 @@ async def test_clarify_card_posts_when_its_explanation_send_never_returns(monkey
 
     runner = SimpleNamespace(_ctx=SimpleNamespace(_status_adapter=SimpleNamespace(send_clarify=send_clarify)),
                              _approval_owner=None, _clarify_context_send=concurrent.futures.Future())
+    runner._status_adapter_now = partial(TurnRunner._status_adapter_now, runner)
     await asyncio.wait_for(TurnRunner._send_shared_clarify(runner, entry=None), 5)
     assert order == ["card"]
 
@@ -143,6 +146,7 @@ async def test_a_question_cancelled_while_its_explanation_sends_posts_no_card():
     runner = SimpleNamespace(_ctx=SimpleNamespace(_status_adapter=SimpleNamespace(send_clarify=send_clarify),
                                                   _run_still_current=lambda: True),
                              _approval_owner=None, _clarify_context_send=explanation)
+    runner._status_adapter_now = partial(TurnRunner._status_adapter_now, runner)
     entry = clarify_gateway.register("cid-withdrawn", "sess-withdrawn", "Send it?", ["yes", "no"])
     card = asyncio.ensure_future(TurnRunner._send_shared_clarify(runner, entry, session_key="sess-withdrawn"))
     for _ in range(5):
@@ -178,6 +182,7 @@ async def test_the_card_waits_only_for_what_is_left_of_the_explanation_budget(mo
                              _run_still_current=lambda: True,
                              source=SimpleNamespace(platform="telegram", is_bot=False)),
         _schedule=lambda coro, _msg: asyncio.run_coroutine_threadsafe(coro, loop))
+    runner._status_adapter_now = partial(TurnRunner._status_adapter_now, runner)
     monkeypatch.setattr("gateway.run_turn_progress.local_viewer_turn", lambda _r: False)
     monkeypatch.setattr("gateway.bot_peer_notices.automatic_notices_allowed", lambda _s: True)
     sink = delivery.clarify_context_sink(runner)

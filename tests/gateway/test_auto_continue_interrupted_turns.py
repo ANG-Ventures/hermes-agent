@@ -29,7 +29,7 @@ from gateway.run import (
 )
 from gateway.session import SessionSource, SessionStore
 from hermes_cli.config import DEFAULT_CONFIG
-from hermes_state import AsyncSessionDB, SessionDB
+from hermes_state import SessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -68,9 +68,8 @@ def _runner(tmp_path: Path, monkeypatch, *, platform: Platform = Platform.TELEGR
         sessions_dir=tmp_path / "sessions",
         config=GatewayConfig(),
     )
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
-    runner._session_db = AsyncSessionDB(db)
+    db = SessionDB(db_path=tmp_path / "state.db")  # seeds the file the store opens
+    runner._session_db = runner.session_store.persistence
     runner.adapters = {platform: adapter}
 
     async def _scheduled_resume_stub(_adapter, _event, _session_key, *_rest):
@@ -146,17 +145,14 @@ async def test_restart_loop_guard_records_at_most_once_per_gateway_boot(
     entry = _entry(runner)
     _mark_pending(runner, entry)
     recorded = MagicMock(return_value=False)
-    inspected = MagicMock(return_value=False)
     monkeypatch.setattr(restart_loop_guard, "check_and_record", recorded)
-    monkeypatch.setattr(restart_loop_guard, "is_restart_loop_tripped", inspected)
 
     runner._schedule_resume_pending_sessions()
     await asyncio.gather(*runner._background_tasks)
     runner._schedule_resume_pending_sessions()
     await asyncio.gather(*runner._background_tasks)
 
-    recorded.assert_called_once()
-    inspected.assert_called_once()
+    recorded.assert_called_once()  # the boot's verdict is reused, not read again
     db.close()
 
 
@@ -548,7 +544,7 @@ async def test_auto_disposition_lives_until_detached_resume_turn_exits(
     await GatewayRunner._run_startup_resume_event(
         runner,
         adapter,
-        MagicMock(),
+        MagicMock(metadata=None),  # no claim token: nothing to supersede
         entry.session_key,
     )
     assert entry.session_key in runner._startup_resume_active

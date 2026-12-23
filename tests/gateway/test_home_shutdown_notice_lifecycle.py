@@ -25,6 +25,7 @@ def runner(tmp_path, monkeypatch):
     runner, adapter = make_restart_runner()
     runner.config.platforms[Platform.TELEGRAM].home_channel = HomeChannel(
         platform=Platform.TELEGRAM, chat_id=HOME_CHAT, name="Family")
+    runner._restart_drain_timeout = 0.05  # the fork's default waits minutes for a live turn before interrupting it
     runner._home_shutdown_notice = None
     runner._planned_takeover_shutdown = False
     return runner, adapter

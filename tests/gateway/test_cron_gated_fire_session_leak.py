@@ -461,22 +461,24 @@ def test_unchanged_monitor_ticks_admit_nothing_and_a_change_runs_the_agent_once(
                 assert len(changed_runs(requests)) == 1, f'the valid replacement lost the alert ({value})'
                 monkeypatch.setattr(scheduler, '_apply_monitor_gate', gate_then_pause)
             monkeypatch.setattr(scheduler, '_apply_monitor_gate', real)
-            # Unclaimed fire, jobs.json write denied while publishing the hash: still alerts once.
+            # Unclaimed fire, job store write denied while publishing the hash: still alerts once. (Fork: the
+            # monitor hash is a runtime field, kept in cron's runtime database and not in jobs.json.)
             from cron import monitor as cron_monitor
-            real_stage, denied = cron_jobs._stage_jobs_payload, []
+            from cron import runtime_state
+            real_upsert, denied = runtime_state.upsert_rows, []
 
-            def deny(dest, rows):
+            def deny(conn, rows, **kwargs):
                 if cron_monitor.hash_monitor_output('disk') in str(rows) and not denied:
-                    denied.append(dest)
-                    raise OSError('jobs.json is not writable')
-                return real_stage(dest, rows)
+                    denied.append(rows)
+                    raise OSError('the job store is not writable')
+                return real_upsert(conn, rows, **kwargs)
             (owner.home / 'monitor-value').write_text('disk')
-            monkeypatch.setattr(cron_jobs, '_stage_jobs_payload', deny)
+            monkeypatch.setattr(runtime_state, 'upsert_rows', deny)
             requests = asked()
             await asyncio.to_thread(scheduler.run_job, cron_jobs.get_job(monitor['id']))
             await _settled(authority)
-            monkeypatch.setattr(cron_jobs, '_stage_jobs_payload', real_stage)
-            assert denied and len(changed_runs(requests)) == 1, 'a jobs.json write failure dropped the alert'
+            monkeypatch.setattr(runtime_state, 'upsert_rows', real_upsert)
+            assert denied and len(changed_runs(requests)) == 1, 'a job store write failure dropped the alert'
         finally:
             _stop(authority, db)
 

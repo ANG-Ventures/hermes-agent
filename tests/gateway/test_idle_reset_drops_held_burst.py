@@ -47,6 +47,7 @@ async def _rig(monkeypatch):
     return adapter, authority, running, finish, executed
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 @pytest.mark.parametrize('command,dropped,refused,choice', [
     ('new', True, False, 'once'), ('reset', False, False, 'cancel'),
@@ -115,6 +116,7 @@ async def test_idle_command_after_a_turn_settles_the_held_text(monkeypatch, comm
     await asyncio.to_thread(close_stores_under, authority.persistence.scope.profile_dir)
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 @pytest.mark.parametrize('text', ['yes', 'no'])
 async def test_held_text_cannot_answer_a_later_reset(monkeypatch, text):

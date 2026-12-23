@@ -1563,7 +1563,6 @@ def _state_home() -> Path:
 # Every child-visible start-path env write (spec §5.6): the _HERMES_GATEWAY marker, ~/.hermes/.env +
 # project .env, the turn-lease seed and the config.yaml -> env bridge. The cron script runner runs the same
 # function, so a script sees one env whichever process starts it. AC-17 forbids raw os.environ writes here.
-from dotenv import load_dotenv  # fork tests monkeypatch gateway.run.load_dotenv
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.process_bootstrap import (  # re-exported: callers and tests use these names
@@ -2202,13 +2201,11 @@ def _describe_state_db_write_lock_holders(store: Any, window_s: float) -> str:
     Resolves the DB handle here, off the event loop: ``SessionStore._routing_persistence`` can take the
     store's lock (t_41843f70; tests/gateway/test_no_agent_construction_on_event_loop.py).
     """
-    from persistence_assembly import store_location
+    from persistence_assembly import describe_store_lock_holders
     routing = getattr(store, "_routing_persistence", None)
-    db_path = store_location(routing.scope) if routing is not None else None
-    if not db_path:
+    if routing is None:
         return "holder unknown: no routing state.db"
-    from persistence.sqlite._state.lockowners import describe_write_lock_holders
-    return describe_write_lock_holders(db_path, window_s)
+    return describe_store_lock_holders(routing.scope, window_s)
 
 
 def _best_effort(fn: Callable[[], Any], debug_msg: Optional[str] = None) -> Any:
@@ -3541,11 +3538,9 @@ async def _resolve_footer_message_stats(
     count: Optional[int] = None
     if session_db is not None and session_id:
         try:
-            row = await session_db.get_session(session_id)
-            if row is not None:
-                _raw = row.get("message_count")
-                if _raw is not None:
-                    count = int(_raw)
+            row = await session_db.aio.sessions.get(session_id)
+            if row is not None and row.message_count is not None:
+                count = int(row.message_count)
         except Exception:
             count = None
 
@@ -6086,6 +6081,14 @@ class GatewayRunner(
         background.add(task)
         task.add_done_callback(background.discard)
 
+    async def _stored_message_rows(self, session_id: str, **page: Any) -> list[dict[str, Any]]:
+        """A session's active stored rows as wire dicts, read off the loop. Damaged ``tool_calls`` text reads
+        ``{"unparseable": True}`` so the resume gates can fail closed; *page* is ``TranscriptRead`` paging."""
+        from persistence.conversation.messages import TranscriptRead
+        rows = await self._session_db.aio.messages.read_transcript(
+            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **page))
+        return [row.as_wire_row() for row in rows]
+
     async def _prepare_boot_resume_work_check(self, platform=None) -> int:
         """Record which resume-pending sessions still have UNFINISHED work.
 
@@ -6151,10 +6154,7 @@ class GatewayRunner(
                 _stop_session_id = getattr(entry, "session_id", None)
                 if self._session_db is not None and _stop_session_id:
                     try:
-                        _stop_rows = await self._session_db.get_messages(
-                            _stop_session_id,
-                            preserve_unparseable_tool_calls=True,
-                        )
+                        _stop_rows = await self._stored_message_rows(_stop_session_id)
                     except Exception as exc:
                         logger.warning(
                             "user_stopped supersession check failed for %s; "
@@ -6185,10 +6185,7 @@ class GatewayRunner(
             if self._session_db is None or not session_id:
                 continue
             try:
-                messages = await self._session_db.get_messages(
-                    session_id,
-                    preserve_unparseable_tool_calls=True,
-                )
+                messages = await self._stored_message_rows(session_id)
                 decisions[entry.session_key] = has_resumable_work(messages)
             except Exception as exc:
                 logger.warning(
@@ -6797,10 +6794,7 @@ class GatewayRunner(
                 )
             else:
                 try:
-                    messages = await self._session_db.get_messages(
-                        entry.session_id,
-                        preserve_unparseable_tool_calls=True,
-                    )
+                    messages = await self._stored_message_rows(entry.session_id)
                     assessment = assess_interrupted_turn(messages)
                 except Exception as exc:
                     logger.warning(
@@ -7099,22 +7093,13 @@ class GatewayRunner(
                 entry["replay_request_ids"] = request_ids[-100:]
             if len(marks) >= threshold:
                 try:
-                    # ``_save`` is documented "while the caller holds ``_lock``" and
-                    # this whole method now runs on a worker thread (the deferred
-                    # SELF ``record_replay`` hands it to ``asyncio.to_thread``), so
-                    # the single-threaded accident that made the bare call benign is
-                    # gone: the read/mutate/persist must be one locked critical
-                    # section or it can interleave with a loop-side store write and
-                    # persist a torn snapshot. ``_lock`` is a plain, non-reentrant
-                    # ``threading.Lock``, so this inlines ``suspend_session``'s body
-                    # rather than calling it. Loading is deliberately NOT forced
-                    # here: an unloaded store has no entry to suspend, which is the
-                    # pre-existing behaviour of this branch.
-                    with self.session_store._lock:
-                        session_entry = self.session_store._entries.get(session_key)
-                        if session_entry and not session_entry.suspended:
-                            session_entry.suspended = True
-                            self.session_store._save()
+                    # ``suspend_session`` changes the entry under the store lock and writes the
+                    # index after releasing it: storage I/O under that lock stalls every session
+                    # behind it (persistence/core/io_guard.py). An already suspended or unknown
+                    # session writes nothing.
+                    session_entry = self.session_store._entries.get(session_key)
+                    if session_entry and not session_entry.suspended:
+                        self.session_store.suspend_session(session_key)
                 except Exception:
                     pass
                 if not entry.get("armed", False):
@@ -7367,12 +7352,7 @@ class GatewayRunner(
             try:
                 # Newest row only (same filter, ORDER BY id DESC LIMIT 1 on the session index): the
                 # full transcript load this replaced scaled with session size on the /stop path.
-                rows = await self._session_db.get_messages(
-                    session_id,
-                    preserve_unparseable_tool_calls=True,
-                    latest=True,
-                    limit=1,
-                )
+                rows = await self._stored_message_rows(session_id, latest=True, limit=1)
                 for row in reversed(rows or []):
                     if not isinstance(row, dict):
                         continue

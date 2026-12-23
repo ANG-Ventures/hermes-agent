@@ -71,6 +71,7 @@ class _AuthorityAdapter(Adapter):
         return True
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_authority_busy_follow_up_deletes_its_own_progress_bubbles(monkeypatch):
     """The production shape: real GatewayRunner, adapter, SessionAuthority and drain over SQLite (as
@@ -200,7 +201,7 @@ async def test_busy_follow_up_loop_notice_keeps_its_bubble_cleanup_without_adapt
         if label != "loop completion":
             return None
         return SimpleNamespace(state=SimpleNamespace(awaiting_response=True),
-                               complete_tick=lambda _text: {"message": "loop done"})
+                               complete_tick=lambda _text, **_judge: {"message": "loop done"})
 
     async def executor(fn, *args):
         return fn(*args)
