@@ -4076,7 +4076,7 @@ F=("*.pyc", ".coverage")
 p=Path(sys.argv[1])
 if not p.is_absolute() or str(p.resolve())!=str(p) or p.is_symlink(): sys.exit(12)
 if not p.exists(): sys.exit(0)
-A=sys.argv[2:];S=A.pop(0)if A and A[0]in('check','clean','dirt','saved')else''
+V=sys.argv[2:];S=V.pop(0)if V and V[0]in('check','clean','dirt','saved')else''
 X=set(sys.stdin.read().split('\0'))if S in('dirt','saved')else()
 def git(repo,*args,i=None):
  r=subprocess.run(['git','-C',str(repo),*args],capture_output=True,timeout=12,input=(i or '').encode())
@@ -4157,7 +4157,7 @@ def unq(l):
  try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
  except Exception:return l.strip(b'"')
 def lent(p):
- for w in{p.parent.parent,*(Path(x).parent for x in A),Path('/srv/ci/scratch')}:
+ for w in{p.parent.parent,*(Path(x).parent for x in V),Path('/srv/ci/scratch')}:
   for s in('*/','*/*/','*/*/*/'):
    A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
    for g in w.glob(s+'.git'):
