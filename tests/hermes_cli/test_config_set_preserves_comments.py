@@ -92,19 +92,21 @@ def test_list_index_write_keeps_comments(_isolated_hermes_home):
         if "#" in line and "api_key" not in line:
             assert line in text
     assert "rotated quarterly" in text
-    assert config_mod.yaml.safe_load(text)["custom_providers"][0]["api_key"] == "new"
+    # The key itself moves to .env (upstream); config.yaml keeps a reference that resolves to it.
+    stored = config_mod.yaml.safe_load(text)["custom_providers"][0]["api_key"]
+    assert stored.startswith("${") and config_mod.get_env_value(stored[2:-1]) == "new"
 
 
 def _force_lossy_render(monkeypatch):
     """Simulate a render path that cannot keep comments (PyYAML fallback)."""
-    import utils
+    import utils.files
 
     monkeypatch.setattr(config_mod, "_targeted_config_edit", lambda *a, **k: None)
 
     def _boom(*_a, **_k):
         raise RuntimeError("ruamel unavailable")
 
-    monkeypatch.setattr(utils, "roundtrip_yaml_render", _boom)
+    monkeypatch.setattr(utils.files, "roundtrip_yaml_render", _boom)
 
 
 def test_refuses_with_diff_when_comments_would_be_lost(_isolated_hermes_home, monkeypatch, capsys):
