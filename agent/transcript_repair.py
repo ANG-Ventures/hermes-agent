@@ -189,6 +189,8 @@ def _rewrite_row(
 
     # Owned columns only: same-process metadata writes (a reaction, a backfill) stay as committed.
     assignments = ", ".join(f"{column} = ?" for column in _OWNED_COLUMNS)
+    if target_row["role"] == "tool" and target_row["content"] != serialized["content"]:
+        assignments += ", api_content = NULL"  # replay would send the old bytes instead of the rewrite
     conn.execute(
         f"UPDATE messages SET {assignments} WHERE id = ? AND session_id = ?",
         [*(serialized[column] for column in _OWNED_COLUMNS), int(target_row["id"]), session_id],

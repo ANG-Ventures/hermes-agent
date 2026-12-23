@@ -223,6 +223,7 @@ def _prepend_corruption_marker(tool_msg: dict, marker: str) -> None:
         except TypeError:
             existing = str(existing)
     tool_msg["content"] = f"{marker}\n{existing}" if existing else marker
+    drop_stale_api_content(tool_msg)  # replay would send the sidecar and hide the marker
     # The tool result was rewritten in place; a stamped dict's persisted row is now stale.
     from agent.context_compressor import _DB_PERSISTED_MARKER
     tool_msg.pop(_DB_PERSISTED_MARKER, None)
