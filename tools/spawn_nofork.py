@@ -410,6 +410,7 @@ def process_hook_installed() -> bool:
 def spawn_popen(args: Sequence[str], *, new_session: bool = False, **kwargs) -> subprocess.Popen:
     """Popen(close_fds=True[, start_new_session]); no fork_exec where fork copies the parent."""
     cls = _popen_class(subprocess.Popen) if eligible(args, kwargs) else subprocess.Popen
+    # detached-spawn: ok — a pass-through; the caller that asks for new_session owns the group
     return cls(args, start_new_session=new_session, **kwargs)
 
 

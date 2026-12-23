@@ -355,6 +355,7 @@ def page_console_session_lost(text: str) -> bool:
             [sys.executable, str(script), "page", "--producer", SESSION_LOST_PRODUCER, "--key", key,
              "--via", "fleet-alert", "--severity", "critical", "--text", text],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # detached-spawn: ok — the page is sent while the gateway dies and must outlive it
             start_new_session=True, close_fds=True)
         return True
     except Exception:

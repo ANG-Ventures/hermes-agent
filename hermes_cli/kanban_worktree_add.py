@@ -57,6 +57,7 @@ def run_git_group(argv: Sequence[str], timeout: float,
     """``argv`` in its own session; on timeout every process of that group is killed, then
     :class:`WorktreeAddTimeout` is raised. Never raises on a non-zero exit."""
     proc = subprocess.Popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            # detached-spawn: ok — awaited git; timeout or interrupt kills the group (_kill_group)
                             text=True, encoding="utf-8", errors="replace", start_new_session=True, env=env)
     try:
         out, err = proc.communicate(timeout=timeout)

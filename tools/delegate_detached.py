@@ -693,6 +693,7 @@ def spawn_child(*, record: Dict[str, Any], attempt_id: str, profile_home: Path,
             popen = subprocess.Popen(  # noqa: S603 -- fixed argv
                 dispatch.argv, cwd=cwd,
                 stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT, env=env,
+                # detached-spawn: ok — detached delegation child, must survive a gateway restart
                 start_new_session=True,
             )
     finally:
