@@ -51,8 +51,10 @@ def _run(tmp_path, steps, extra_config=None):
                     deadline = time.monotonic() + 45
                     while True:
                         snap = (await rpc(ws, 'session.resume', session_id=sid))['result']
-                        if not snap['running'] and not snap['pending'] and (
-                                'RECOVERY_ACK_' + params['text']) in json.dumps(snap['messages']):
+                        # Fork: a route note ("effort high → low") may precede the text the model echoes.
+                        if not snap['running'] and not snap['pending'] and any(
+                                'RECOVERY_ACK_' in str(m.get('content')) and params['text'] in str(m['content'])
+                                for m in snap['messages']):
                             break
                         assert time.monotonic() < deadline, ('turn never settled', snap)
                         await asyncio.sleep(.1)

@@ -1,6 +1,6 @@
-"""#134889 F1: ``agent.restart_drain_timeout`` stays 0, and a turn a restart interrupts says so.
+"""#134889 F1: a turn a restart interrupts says so.
 
-With the 0 s default a restart or stop interrupts in-flight turns at once. The admission settles
+Upstream defaults ``agent.restart_drain_timeout`` to 0 s, the fork to 180 s; a turn that outlives it is interrupted. The admission settles
 ``interrupted`` (never replayed: ``tests/gateway/test_journey_new_session_queued_work.py`` restart
 case, ``tests/gateway/test_prompt_queued_transfer.py`` owner-restart case), and its
 ``message.complete`` carries a named notice in ``warning``, the slot Ink and Desktop already render.
@@ -22,12 +22,13 @@ from gateway.session_settlement_recovery import (
 from tui_gateway.contracts.registry import EVENTS
 
 
-def test_restart_drain_timeout_default_stays_zero():
+def test_restart_drain_timeout_default_stays_at_the_forks_value():
+    """Ruling (parity slice 2, lane 12): the fork's defaults do not move to upstream's (0 here)."""
     from gateway.restart import DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT
     from hermes_cli.config import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG['agent']['restart_drain_timeout'] == 0
-    assert DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT == 0.0
+    assert DEFAULT_CONFIG['agent']['restart_drain_timeout'] == 180
+    assert DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT == 180.0
 
 
 class _Stream:
