@@ -64,18 +64,14 @@ def test_precompiled_bytecode_survives_the_first_cli_launch(tmp_path):
     (repo / "scripts").mkdir(parents=True)
     (repo / "hermes_cli").mkdir()
     for name in ("scripts/run_tests.sh", "scripts/_activation.sh", "scripts/persist_git_alternates.sh",
-                 "hermes_cli/main_web_build.py"):
+                 "hermes_cli/main_web_build.py", "hermes_cli/checkout_bytecode.py"):
         shutil.copy(root / name, repo / name)
     (repo / "hermes_cli/__init__.py").write_text("", encoding="utf-8")
-    # The three names the real sweep takes from hermes_cli.main, without that module's imports.
+    # Importing the real main restores an interrupted update's files, so the runner must not import it.
     (repo / "hermes_cli/main.py").write_text(
-        "import shutil\nfrom pathlib import Path\n"
+        "from pathlib import Path\n"
         "PROJECT_ROOT = Path(__file__).resolve().parents[1]\n"
-        "def _read_git_revision_fingerprint(_root):\n    return 'git:HEAD:new'\n"
-        "def _clear_bytecode_cache(root):\n"
-        "    caches = list(root.rglob('__pycache__'))\n"
-        "    for cache in caches:\n        shutil.rmtree(cache)\n"
-        "    return len(caches)\n",
+        "(PROJECT_ROOT / 'main-imported').touch()\n",
         encoding="utf-8",
     )
     # Stands in for the suite: the first thing it does is what a launched CLI does.
@@ -85,6 +81,7 @@ def test_precompiled_bytecode_survives_the_first_cli_launch(tmp_path):
         "sys.path.insert(0, str(root))\nsys.dont_write_bytecode = True\n"
         "compiled = lambda: sorted(p.name for p in root.glob('hermes_cli/__pycache__/*.pyc'))\n"
         "before = compiled()\n"
+        "assert not (root / 'main-imported').exists(), 'the runner imported hermes_cli.main'\n"
         "from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed\n"
         "_sweep_stale_bytecode_if_checkout_changed()\n"
         "print('BEFORE', before)\nprint('AFTER', compiled())\n"

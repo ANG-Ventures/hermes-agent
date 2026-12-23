@@ -193,12 +193,12 @@ cd "$REPO_ROOT"
 # The first CLI a test launches deletes every __pycache__ when the checkout
 # changed since the last launch (hermes_cli/main_web_build.py), and children run
 # with PYTHONDONTWRITEBYTECODE, so on a fresh checkout every later process
-# compiled its imports from source. Do that sweep here, before compiling.
+# compiled its imports from source. Do that sweep here, before compiling. Passing the
+# root keeps hermes_cli.main unimported: its import restores an interrupted update's files.
 echo "▶ pre-compiling bytecode cache"
-sweep_home="$(mktemp -d)"
-HERMES_HOME="$sweep_home" PYTHONPATH="$REPO_ROOT" "$PYTHON" -c \
-  'from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed as sweep; sweep()' >/dev/null 2>&1 || true
-rm -rf -- "$sweep_home"
+PYTHONPATH="$REPO_ROOT" "$PYTHON" -c \
+  'import sys; from pathlib import Path; from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed as sweep; sweep(Path(sys.argv[1]))' \
+  "$REPO_ROOT" >/dev/null 2>&1 || true
 "$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
 
 bash "$SCRIPT_DIR/persist_git_alternates.sh" "$REPO_ROOT"
