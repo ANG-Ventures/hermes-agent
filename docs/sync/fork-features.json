@@ -6766,6 +6766,7 @@
       "gateway/platforms/api_server_runs.py",
       "gateway/run_shutdown.py",
       "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
       "gateway/slash_commands_session.py",
       "gateway/turn_lease.py"
     ],
@@ -7119,6 +7120,7 @@
     "paths": [
       "gateway/run_shutdown.py",
       "gateway/run_turn.py",
+      "gateway/run_turn_*.py",
       "gateway/slash_commands_session.py"
     ],
     "why": "A late agent got a full close by session id, so the turn that followed lost its browser, its sandbox and the context engine binding; an entry that had moved to its compressed child was pointed back at the parent. hermes-agent 1244 (t_f8274214).",
@@ -7150,11 +7152,14 @@
     ],
     "paths": [
       "agent/conversation_compression.py",
+      "agent/conversation_compression_*.py",
       "gateway/platforms/api_server_openai_routes.py",
       "gateway/platforms/yuanbao.py",
+      "gateway/platforms/yuanbao_*.py",
       "plugins/context_engine/lcm/bypass.py",
       "plugins/context_engine/lcm/compaction.py",
       "plugins/context_engine/lcm/engine.py",
+      "plugins/context_engine/lcm/engine_*.py",
       "plugins/context_engine/lcm/tokens.py",
       "tools/tool_result_storage.py"
     ],
