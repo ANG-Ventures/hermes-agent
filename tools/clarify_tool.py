@@ -10,6 +10,13 @@ MAX_QUESTIONS = 5  # independent questions per call
 # Per-choice cap. Surfaces wrap long choice text (newlines kept), so anything longer is rejected here, at the
 # source, instead of a surface silently dropping a choice that ``choices_offered`` still reports as shown.
 MAX_CHOICE_CHARS = 8000
+# wait=false: question and options share one chat message (Discord: 2000 characters, 80 per button).
+ASK_QUESTION_CHARS = 280
+ASK_CHOICE_CHARS = 75
+_ASK_POSTED = (
+    "Not asked yet: the question goes out right under your final message of this turn. End the turn normally and "
+    "do not repeat the question or its options in that message. The answer arrives later as a user message that "
+    "quotes the question, or as a typed reply.")
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -108,12 +115,42 @@ def _result(normalized: List[dict], reply: dict) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-def clarify_tool(questions, callback: Optional[Callable] = None) -> str:
+def _build_asks(questions: List[dict], normalized: List[dict]) -> tuple:
+    """Validate the wait=false form -> ``(asks, error)``. ``irreversible`` has no default: a mis-tap
+    is easy, so the agent has to say for every question whether one would matter."""
+    asks = []
+    for index, (item, entry) in enumerate(zip(questions, normalized)):
+        choices = entry["choices_offered"] or []
+        where = f"questions[{index}]"
+        if not 2 <= len(choices) == len(item["choices"]) or entry["multi_select"]:
+            return None, f"{where}: wait=false needs 2 to {MAX_CHOICES} non-blank choices and no multi_select."
+        if not isinstance(item.get("irreversible"), bool):
+            return None, (f"{where}.irreversible is required with wait=false: true if an answer spends money or "
+                          "starts something that cannot be undone, else false.")
+        if len(entry["question"]) > ASK_QUESTION_CHARS or max(map(len, choices)) > ASK_CHOICE_CHARS:
+            return None, (f"{where}: wait=false allows {ASK_QUESTION_CHARS} characters for the question and "
+                          f"{ASK_CHOICE_CHARS} per choice. Put the detail in your message.")
+        asks.append({"question": entry["question"], "choices": choices, "irreversible": item["irreversible"],
+                     "prefix": f"{index + 1}. " if len(questions) > 1 else ""})
+    return asks, None
+
+
+def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = True,
+                 ask_callback: Optional[Callable] = None) -> str:
     """Ask 1-5 questions in one call. ``callback(questions) -> {"answers", "outcome", "notice"?}``
-    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list."""
+    is platform injected (cli.py / gateway / tui_gateway) and receives the normalized list.
+    ``wait=False`` goes to ``ask_callback(asks) -> bool`` where the surface has one (messaging
+    gateway) and returns before anyone answers; elsewhere it asks and waits as usual."""
     normalized, error = _normalize_questions(questions)
     if error:
         return tool_error(error)
+    if not wait and ask_callback is not None:
+        asks, error = _build_asks(questions, normalized)
+        if error:
+            return tool_error(error)
+        if not ask_callback(asks):
+            return tool_error("There is no chat to post the question to.")
+        return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
     if callback is None:
         return tool_error(_UNAVAILABLE)
     try:
@@ -131,7 +168,12 @@ CLARIFY_SCHEMA = {
     "name": "clarify",
     "description": (
         "Ask the user one or more questions when you need a decision, "
-        "clarification, or feedback before proceeding. Pass every question "
+        "clarification, or feedback before proceeding. In a chat "
+        "(Discord, Telegram, ...) end your turn with wait=false when the "
+        "work can stop there: the call returns at once, the options appear "
+        "under your final message (as buttons where the chat has them), and the answer arrives later "
+        "as a user message, even hours later. The default waits for the "
+        "answer. Pass every question "
         f"in `questions` (1-{MAX_QUESTIONS} entries) — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
@@ -173,9 +215,25 @@ CLARIFY_SCHEMA = {
                             "maxItems": MAX_CHOICES,
                         },
                         "multi_select": {"type": "boolean"},
+                        "irreversible": {
+                            "type": "boolean",
+                            "description": (
+                                "Required with wait=false. true if any answer "
+                                "spends money or starts something that cannot "
+                                "be undone: no buttons, the user types it."
+                            ),
+                        },
                     },
                     "required": ["question"],
                 },
+            },
+            "wait": {
+                "type": "boolean",
+                "description": (
+                    "false: post the question under your final message and "
+                    f"return at once (2-{MAX_CHOICES} choices each, question up to "
+                    f"{ASK_QUESTION_CHARS} characters, choice up to {ASK_CHOICE_CHARS}). Default true."
+                ),
             },
         },
         "required": ["questions"],
