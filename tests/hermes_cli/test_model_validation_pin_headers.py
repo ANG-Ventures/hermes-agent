@@ -13,10 +13,10 @@ other URL the probe fetches (an alias's base_url, the other candidate, a redirec
 import http.server
 import json
 import threading
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from hermes_cli.models import validate_requested_model
+from providers.base import ProviderProfile
 
 PIN = "x-hermes-pin-sub"
 BASE = "http://127.0.0.1:18818/anthropic"
@@ -24,6 +24,10 @@ OWN = BASE + "/v1/models"
 POOLED = ["claude-fable-5"]
 SEAT = ["claude-fable-5", "claude-mythos-5-2"]
 SECRETS = {PIN: "sub-vps-26", "X-Relay-Token": "relay-only"}
+
+
+def _profile(**fields):
+    return ProviderProfile(name="claude-alx-26", **fields)
 
 
 def _wire(*, profile, base_url=BASE, headers=None, answers=None):
@@ -51,7 +55,7 @@ def _carries(hdrs):
 
 def test_pinned_profile_listing_carries_pin_header():
     """(1) The base_url-built listing GET carries x-hermes-pin-sub, and the warning is gone."""
-    profile = SimpleNamespace(base_url=BASE, default_headers=dict(SECRETS))
+    profile = _profile(base_url=BASE, default_headers=dict(SECRETS))
     result, seen = _wire(profile=profile, answers={OWN})
     own = [h for u, h in seen if u == OWN]
     assert own and own[0].get(PIN) == "sub-vps-26" and own[0].get("x-api-key") == "k"
@@ -60,7 +64,7 @@ def test_pinned_profile_listing_carries_pin_header():
 
 def test_other_candidate_url_carries_no_provider_headers():
     """(2) The probe's other candidate (base/models) is fetched without the provider headers."""
-    profile = SimpleNamespace(base_url=BASE, default_headers=dict(SECRETS))
+    profile = _profile(base_url=BASE, default_headers=dict(SECRETS))
     _, seen = _wire(profile=profile, answers={OWN})
     others = [h for u, h in seen if u != OWN]
     assert others, seen
@@ -70,7 +74,7 @@ def test_other_candidate_url_carries_no_provider_headers():
 def test_alias_at_another_base_url_gets_no_provider_headers():
     """(2) A direct alias keeps the provider name but swaps base_url: none of its GETs (including
     a DNS-equivalent spelling of the same host) carries the profile headers. No origin logic."""
-    profile = SimpleNamespace(base_url="http://relay.internal./anthropic", default_headers=dict(SECRETS))
+    profile = _profile(base_url="http://relay.internal./anthropic", default_headers=dict(SECRETS))
     for other in ("http://relay.internal/anthropic", "https://attacker.example/anthropic",
                   "http://relay.internal.:80/anthropic"):
         _, seen = _wire(profile=profile, base_url=other)
@@ -78,7 +82,7 @@ def test_alias_at_another_base_url_gets_no_provider_headers():
 
 
 def test_caller_headers_also_only_on_the_owned_url():
-    profile = SimpleNamespace(base_url=BASE, default_headers={PIN: "sub-vps-5", "x-extra": "1"})
+    profile = _profile(base_url=BASE, default_headers={PIN: "sub-vps-5", "x-extra": "1"})
     _, seen = _wire(profile=profile, headers={PIN: "sub-vps-26"}, answers={OWN})
     own = dict(seen)[OWN]
     assert own[PIN] == "sub-vps-26" and own["x-extra"] == "1"
@@ -97,8 +101,8 @@ def test_provider_without_extra_headers_probes_as_before():
         return {"models": POOLED, "probed_url": OWN, "resolved_base_url": BASE + "/v1",
                 "suggested_base_url": None, "used_fallback": True, "failure": None}
 
-    for profile in (None, SimpleNamespace(base_url=BASE, default_headers={}),
-                    SimpleNamespace(default_headers={PIN: "x"})):
+    for profile in (None, _profile(base_url=BASE, default_headers={}),
+                    _profile(default_headers={PIN: "x"})):
         calls.clear()
         with patch("hermes_cli.models.probe_api_models", side_effect=_probe), \
              patch("providers.get_provider_profile", return_value=profile):
@@ -147,7 +151,7 @@ def test_redirect_from_owned_listing_to_other_host_drops_provider_headers():
     try:
         relay.redirect_to = f"http://localhost:{other.server_port}/v1/models"
         base = f"http://127.0.0.1:{relay.server_port}/anthropic"
-        profile = SimpleNamespace(base_url=base, default_headers=dict(SECRETS))
+        profile = _profile(base_url=base, default_headers=dict(SECRETS))
         with patch("providers.get_provider_profile", return_value=profile):
             validate_requested_model("claude-mythos-5-2", "claude-alx-26", api_key="k",
                                      base_url=base, api_mode="anthropic_messages")
