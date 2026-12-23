@@ -1680,8 +1680,10 @@ DEFAULT_CONFIG = {
         #               allocator (t_30537365).
         #   "default" - on a pool host. This host takes placement="studio" plus a non-blank studio_reason, and
         #               the call is refused without the reason (t_4b6e6c7a).
-        # When no host can be leased the child still runs here, and the reply's first line says so.
+        # No host can be leased: "opt_in" runs the child here and the reply's first line says so; "default" never
+        # does, the child waits pool_wait_seconds for a host and then fails.
         "pool_placement": "off",
+        "pool_wait_seconds": 600,
         "surface_child_process_notifications": False,
     },
     # Ephemeral prefill messages file — JSON list of {role, content} dicts injected at the start of

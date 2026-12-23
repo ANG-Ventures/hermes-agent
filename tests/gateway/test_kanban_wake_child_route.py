@@ -65,7 +65,7 @@ def test_default_unchanged_no_override_runs_the_parent_route(monkeypatch):
     calls = _capture_delegate(monkeypatch)
     assert ah._run_child_delegate(_parent(), "goal", "fork") == ("completed", "ok")
     [kw] = calls
-    assert set(kw) == {"goal", "inherit_context", "inherit_mode", "parent_agent"}
+    assert set(kw) == {"goal", "inherit_context", "inherit_mode", "parent_agent", "studio_reason"}
     assert kw["inherit_mode"] == "fork" and kw["inherit_context"] is True
 
 
@@ -75,7 +75,7 @@ def test_fresh_wake_child_runs_the_parent_route_with_the_brief_and_no_history(mo
     calls = _capture_delegate(monkeypatch)
     assert ah._run_child_delegate(_parent(), "goal", ah.MODE_FRESH) == ("completed", "ok")
     [kw] = calls
-    assert set(kw) == {"goal", "context", "parent_route_only", "parent_agent"}
+    assert set(kw) == {"goal", "context", "parent_route_only", "parent_agent", "studio_reason"}
     assert kw["parent_route_only"] is True and kw["context"] == ah.FRESH_BRIEF
 
 
@@ -231,7 +231,7 @@ def test_failed_override_reruns_on_the_parent_route(monkeypatch, caplog):
         wcr.CURRENT_ROUTE.reset(tok)
     first, second = calls
     assert first["provider"] == "claude-elr"
-    assert set(second) == {"goal", "inherit_context", "inherit_mode", "parent_agent"}   # the parent's route + chain
+    assert set(second) == {"goal", "inherit_context", "inherit_mode", "parent_agent", "studio_reason"}   # the parent's route + chain
     assert second["inherit_mode"] == "fork"
     assert route["fell_back"] == ("wake-model opus failed (provider claude-elr: 529 overloaded), "
                                   "ran on parent claude-elr/claude-fable-5-2")
@@ -494,7 +494,7 @@ def test_effort_alone_keeps_the_parent_route_and_fork(monkeypatch):
     finally:
         wcr.CURRENT_ROUTE.reset(tok)
     [kw] = calls
-    assert kw == {"goal": "goal", "inherit_context": True, "parent_agent": kw["parent_agent"],
+    assert kw == {"goal": "goal", "inherit_context": True, "parent_agent": kw["parent_agent"], "studio_reason": kw["studio_reason"],
                   "inherit_mode": "fork", "reasoning_effort": "medium"}
 
 

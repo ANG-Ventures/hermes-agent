@@ -490,11 +490,88 @@ def test_a_child_of_a_parent_on_a_pool_host_stays_with_it(by_default, monkeypatc
     assert (lease, note) == (None, None) and outcome.host == "192.0.2.7" and by_default["admit"] == []
 
 
-def test_a_pool_outage_in_default_mode_still_runs_the_child_and_labels_it(by_default, monkeypatch):
+@pytest.fixture
+def quick_wait(by_default, monkeypatch):
+    """1/100 of the wait's clock; records what the pager is told."""
+    monkeypatch.setattr(dpp, "_pool_wait_s", lambda: 0.3)
+    monkeypatch.setattr(dpp, "PAUSE_POLL_S", 0.01)
+    pages = []
+    monkeypatch.setattr(dpp, "_pager", lambda verb, *args: pages.append((verb, args)))
+    by_default["pages"] = pages
+    return by_default
+
+
+def _refuse(monkeypatch, until=None):
+    asks = []
+
+    def admit(cid, hosts, cancelled=None):
+        asks.append(cid)
+        if until is not None and len(asks) > until:
+            return _HOST, f"rid-{cid}"
+        return None, dpp.Refusal("no_capacity", "no lease (no_headroom)", "ace-ai closed:cpu_hot; nas-fleet stale")
+
+    monkeypatch.setattr(dpp, "_admit", admit)
+    return asks
+
+
+def test_default_mode_waits_for_a_host_and_takes_it(quick_wait, monkeypatch):
+    asks, said = _refuse(monkeypatch, until=3), []
+    lease, _note, outcome = dpp.acquire("sa-1", None, on_wait=lambda text, report: said.append((text, report)))
+    assert lease is not None and outcome.label == "ace-ai (pool)" and len(asks) == 4
+    assert said == [("waiting: no pool host yet (no_capacity)", r) for r in (True, False, False)]
+
+
+def test_default_mode_never_runs_a_child_here_when_the_pool_is_out(fleet_home, quick_wait, monkeypatch):
+    """Owner ruling, Discord 1585232323077607447: no fail-open to the Studio. The child fails with the host states."""
+    import tools.delegate_tool as dt
+
+    asks = _refuse(monkeypatch)
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-out", parent=parent, behavior=lambda self: pytest.fail("the child ran"))
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "goal", child, parent)
+    assert entry["status"] == "error" and child.calls == [] and len(asks) > 1
+    assert "ace-ai closed:cpu_hot; nas-fleet stale" in entry["error"] and "\n" not in entry["error"]
+    assert child._placement_label == "none (not started, no pool host: no_capacity)"
+    assert dpp.counters() == {"not_started:no_capacity": 1}
+    (verb, args), = quick_wait["pages"]
+    assert verb == "page" and args[1].startswith("1 delegated child failed: no pool host within")
+    n, line = dpp.batch_summary([child._placement_outcome, dpp.Outcome("ace-ai", True)])
+    assert n == 0 and line == "NO POOL HOST: 1 of 2 children did not start: no_capacity 1."
+
+
+def test_a_cancelled_waiter_stops_and_pages_nobody(quick_wait, monkeypatch):
+    asks = _refuse(monkeypatch)
+    lease, _note, outcome = dpp.acquire("sa-1", None, cancelled=lambda: bool(asks))
+    assert lease is None and outcome.reason == "cancelled" and len(asks) == 1 and quick_wait["pages"] == []
+
+
+def test_the_wait_is_ten_minutes_unless_configured(monkeypatch):
+    import tools.delegate_tool as dt
+
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    monkeypatch.setattr(dt, "_load_config", lambda: {})
+    assert dpp._pool_wait_s() == 600 == DEFAULT_CONFIG["delegation"]["pool_wait_seconds"]
+    monkeypatch.setattr(dt, "_load_config", lambda: {"pool_wait_seconds": 30})
+    assert dpp._pool_wait_s() == 30
+
+
+def test_the_refusal_carries_each_hosts_state(burst, monkeypatch):
+    from hermes_cli.fleet_placement import alloc_client
+
+    for detail in ({"reasons": ["ace-ai closed: cpu", "nas-fleet stale"]},
+                   {"hosts": {"ace-ai": {"reason": "closed: cpu"}, "nas-fleet": {"reason": "stale"}}}):
+        monkeypatch.setattr(alloc_client, "admit", lambda *_a, detail=detail, **_kw: types.SimpleNamespace(
+            host=None, reservation_id=None, reason="no headroom", detail=detail))
+        host, refusal = dpp._admit("sa-1", [_HOST])
+        assert host is None and refusal.hosts == "ace-ai closed: cpu; nas-fleet stale"
+
+
+def test_opt_in_fallback_is_counted_and_labelled(pool, monkeypatch):
     monkeypatch.setattr(dpp, "_admit", lambda *_a: (None, dpp.Refusal("no_capacity", "no lease")))
     monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
-    lease, note, fell = dpp.acquire("sa-1", None)
-    assert lease is None and "the pool is the default placement but" in note and fell.local_fallback
+    lease, note, fell = dpp.acquire("sa-1", "pool")
+    assert lease is None and "LOCALLY" in note and fell.local_fallback
     placed = dpp.Outcome("ace-ai", True)
     n, line = dpp.batch_summary([fell, placed, fell])
     assert n == 2 and line.startswith("POOL FALLBACK: 2 of 3 children ran on ") and "no_capacity 2" in line
@@ -523,11 +600,13 @@ def test_dispatch_warning_names_the_fault_and_is_silent_when_the_pool_can_take_t
     assert dpp.dispatch_warning(["studio"]) is None and len(asked) == 1  # nothing bound for the pool: no ask
     _shadow(monkeypatch, {"host": None, "reason": "no_headroom"})
     line = dpp.dispatch_warning([None, "studio"])
-    assert line.startswith("POOL FALLBACK: 1 of 2 children will run on studio unless") and "no_headroom" in line
+    assert line.startswith("NO POOL HOST NOW: 1 of 2 children wait for one for up to 600 s") and "no_headroom" in line
     _shadow(monkeypatch, ConnectionRefusedError("refused"))
     assert "the allocator did not answer" in dpp.dispatch_warning([None])
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [])
     assert "no active pool host" in dpp.dispatch_warning([None])
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
+    assert dpp.dispatch_warning(["pool", None]).startswith("POOL FALLBACK: 1 of 2 children will run on studio unless")
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OFF)
     assert "pool_placement is off" in dpp.dispatch_warning(["pool"]) and dpp.dispatch_warning([None]) is None
 
@@ -546,4 +625,4 @@ def test_schema_says_the_pool_is_the_default_only_in_default_mode(monkeypatch):
     monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
     top, placement, reason = texts()
     assert "fleet pool host by default" in top and "studio_reason" in top
-    assert "Omitted = 'pool', the default" in placement and "refused without" in placement and "Required" in reason
+    assert "Omitted = 'pool', the default" in placement and "refused without" in placement and "never runs here" in placement and "Required" in reason

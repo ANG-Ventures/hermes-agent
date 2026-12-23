@@ -9,6 +9,8 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
 - ``default`` (t_4b6e6c7a): every child whose commands would run on this host goes to the pool, fork children included.
   Running here takes ``placement: "studio"`` plus a non-blank ``studio_reason``; without the reason the call is refused
   before any child is built (:func:`settle_tasks`). A child whose parent already runs on a pool host stays with it.
+  No fail-open here (owner ruling, Discord 1585232323077607447): a child without a lease waits for one for
+  ``delegation.pool_wait_seconds`` (600) and then fails with one line; it never runs on this host instead.
 - An eligible child leases a host from the Fleet Work Allocation System through ``alloc_client`` (consumer
   ``kanban``: the pool hosts enroll that consumer, and a child's commands cost what a worker's do), builds the
   ``TERMINAL_*`` values with ``kanban_worker_hosts.placement_env`` and binds them as a terminal scope inside the
@@ -17,9 +19,9 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
 - The lease is released when the child's handles are released (every exit path, the late-completion path too).
 - Children of one process ask the allocator through one lane (``ASK_SLOTS`` at a time, starts spaced), and a slow or
   refused ask is retried with jittered backoff until the child's ``ASK_BUDGET_S`` is spent (t_8c9f70c0).
-- Every failure then fails OPEN to local with a loud line in the child's goal (its transcript), a counter and one
+- ``opt_in``: every failure then fails OPEN to local with a loud line in the child's goal, a counter and one
   #alerts episode per outage (``episode_pager``). The dispatch reply opens with :func:`dispatch_warning`, the batch
-  result with :func:`batch_summary`. Placement never refuses a child for an allocator fault.
+  result with :func:`batch_summary`.
 - Studio agent pause (t_e48a3549, ``hermes_cli/studio_agent_pause.py``): while it is on, a child whose commands would
   run on this host never falls back. It asks for a pool lease with no time budget, whatever ``placement`` it asked
   for; ``placement: "studio"`` (it needs this host) waits for the resume instead.
@@ -53,6 +55,8 @@ PLACEMENT_STUDIO = "studio"
 MODE_OFF, MODE_OPT_IN, MODE_DEFAULT = "off", "opt_in", "default"
 ENV_KEY_PREFIX = "delegate-pool:"
 NOTE_PREFIX = "[pool placement]"
+#: ``Outcome.host`` of a child that got no pool host in ``default`` mode: it never started.
+NOT_STARTED = "none"
 _RM_TIMEOUT_S = 8
 
 # Sized from the live allocator, 2026-12-22 (t_8c9f70c0): 715 real admits in 1 h p50 0.65 s, p95 2.2 s, max 4.5 s;
@@ -109,6 +113,13 @@ def mode() -> str:
     except Exception:
         return MODE_OFF
     return value if value in (MODE_OPT_IN, MODE_DEFAULT) else MODE_OFF
+
+
+def _pool_wait_s() -> float:
+    """``delegation.pool_wait_seconds``: how long a ``default`` mode child waits for a lease before it fails."""
+    from tools.delegate_tool_config import _knob
+    return _knob("pool_wait_seconds", None, lambda v: max(1.0, float(v)), 600.0,
+                 "delegation.pool_wait_seconds=%r is not a valid number; using default 600")
 
 
 def _wants_pool(placement) -> bool:
@@ -188,6 +199,8 @@ class Outcome(NamedTuple):
 
     @property
     def label(self) -> str:
+        if self.host == NOT_STARTED:
+            return f"none (not started, no pool host: {self.reason})"
         if self.studio_reason:
             return f"{_shown(self.host)} (studio_reason: {self.studio_reason})"
         if not self.requested:
@@ -244,13 +257,16 @@ def _unplaced_outcome(placement, studio_reason) -> Outcome:
 
 def dispatch_warning(placements: List[object]) -> Optional[str]:
     """First line of a dispatch reply when the pool cannot take its children now, else None. The children start after
-    the reply, so this asks the scorer once (nothing is booked); each child still tries for ``ASK_BUDGET_S``."""
+    the reply, so this asks the scorer once (nothing is booked); each child still does its own asking."""
     n = sum(1 for p in placements if _wants_pool(p))
     if not n or _pause_applies():
         return None
     fault = _dispatch_fault()
     if fault is None:
         return None
+    if mode() == MODE_DEFAULT:
+        return (f"NO POOL HOST NOW: {n} of {len(placements)} children wait for one for up to {_pool_wait_s():.0f} s and "
+                f"then fail (none runs here): {fault.detail}.")
     where = _shown(_unplaced_host())
     head = f"POOL FALLBACK: {n} of {len(placements)} children"
     if fault.code == "knob_off":
@@ -273,16 +289,18 @@ def _dispatch_fault() -> Optional[Refusal]:
 
 def batch_summary(outcomes: List[object]) -> Tuple[Optional[int], Optional[str]]:
     """``(local fall-backs, first line)`` of a finished batch; the count is None when no child was to run on the pool,
-    the line None when none fell back."""
+    the line None when every such child got a pool host."""
     asked = [o for o in outcomes if isinstance(o, Outcome) and o.requested]
     if not asked:
         return None, None
-    fell = Counter(o.reason for o in asked if o.local_fallback)
-    n = sum(fell.values())
-    if not n:
+    fell = [o.reason for o in asked if o.local_fallback]
+    lost = [o.reason for o in asked if o.host == NOT_STARTED]
+    if not fell and not lost:
         return 0, None
-    why = ", ".join(f"{code} {k}" for code, k in fell.most_common())
-    return n, f"POOL FALLBACK: {n} of {len(outcomes)} children ran on {_shown(socket.gethostname())}: {why}."
+    why = ", ".join(f"{code} {k}" for code, k in Counter(fell or lost).most_common())
+    if fell:
+        return len(fell), f"POOL FALLBACK: {len(fell)} of {len(outcomes)} children ran on {_shown(socket.gethostname())}: {why}."
+    return 0, f"NO POOL HOST: {len(lost)} of {len(outcomes)} children did not start: {why}."
 
 
 # ── admission lane ──────────────────────────────────────────────────────────
@@ -312,6 +330,7 @@ def _ask_turn(deadline: float) -> Iterator[bool]:
 class Refusal(NamedTuple):
     code: str     # fixed code: the only part that reaches the pager
     detail: str
+    hosts: str = ""  # each candidate's state in the allocator's last refusal
 
 
 #: Deferred answers of alloc_client; any other refusal is the scorer's.
@@ -327,6 +346,16 @@ def _candidates(hosts: List[object]) -> Tuple[object, List[str]]:
     return table, [(table.resolve(n) or n) for n in names] if table is not None else names
 
 
+def _host_states(detail) -> str:
+    """One line of per-host states from a refusal: allocd's ``reasons``, or the in-process scorer's ``hosts`` rows."""
+    if not isinstance(detail, dict):
+        return ""
+    lines = detail.get("reasons")
+    if not lines and isinstance(detail.get("hosts"), dict):
+        lines = [f"{h} {row.get('reason') or 'refused'}" for h, row in detail["hosts"].items() if isinstance(row, dict)]
+    return "; ".join(" ".join(str(x).split()) for x in lines) if isinstance(lines, list) else ""
+
+
 def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool] = lambda: False):
     """``(PoolHost, reservation id)`` or ``(None, Refusal)`` once the budget is spent. Never raises."""
     from hermes_cli import kanban_headroom as kh
@@ -336,7 +365,7 @@ def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool
     # One id for every retry: allocd hands back the row it may have booked for an ask we gave up on.
     job_id = f"delegate:{_safe_id(child_task_id)}#{uuid.uuid4().hex[:12]}"
     began = time.monotonic()
-    deadline, asks, last = began + ASK_BUDGET_S, 0, "lane_busy"
+    deadline, asks, last, states = began + ASK_BUDGET_S, 0, "lane_busy", ""
     while True:
         with _ask_turn(deadline) as mine:
             if cancelled():
@@ -360,12 +389,13 @@ def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool
                 return None, Refusal("not_a_pool_host", f"allocator picked {r.host}, not a pool host")
             return host, r.reservation_id
         last = r.reason or "refused"
+        states = _host_states(getattr(r, "detail", None)) or states
         pause = min(_BACKOFF_MAX_S, _BACKOFF_FIRST_S * 2 ** (asks - 1)) * random.uniform(0.5, 1.0)
         if time.monotonic() + pause >= deadline:
             break
         time.sleep(pause)
     code = last if last in _DEFERRED or last == "lane_busy" else "no_capacity"
-    return None, Refusal(code, f"no lease ({last}) after {asks} asks in {time.monotonic() - began:.0f} s")
+    return None, Refusal(code, f"no lease ({last}) after {asks} asks in {time.monotonic() - began:.0f} s", states)
 
 
 # ── fall-back episode ───────────────────────────────────────────────────────
@@ -414,11 +444,15 @@ def _report(t: _Tally) -> None:
     if t.fell:
         n = sum(t.fell.values())
         why = ", ".join(f"{code} {k}" if len(t.fell) > 1 else code for code, k in t.fell.most_common())
+        batch = (f"Batch: {t.asked} bound for the pool, {t.placed} placed. Allocator: {t.asks} asks, slowest "
+                 f"{t.slowest:.1f} s. Per child: grep 'delegate pool placement' in agent.log.")
+        if mode() == MODE_DEFAULT:
+            _pager("page", "--text", f"{n} delegated {'child' if n == 1 else 'children'} failed: no pool host within "
+                                     f"{_pool_wait_s():.0f} s: {why}. {batch}")
+            return
         where = "the Studio" if _shown(_unplaced_host()) == "studio" else f"gateway host {_unplaced_host()}"
         _pager("page", "--text",
-               f"{n} delegated {'child' if n == 1 else 'children'} fell back to {where}: {why}. "
-               f"Batch: {t.asked} bound for the pool, {t.placed} placed. Allocator: {t.asks} asks, slowest "
-               f"{t.slowest:.1f} s. Per child: grep 'delegate pool placement' in agent.log.")
+               f"{n} delegated {'child' if n == 1 else 'children'} fell back to {where}: {why}. {batch}")
     elif t.placed:
         _pager("clear", "--clear-hold-s", str(_PAGER_CLEAR_HOLD_S), "--resolve-text",
                "RESOLVED: delegated children bound for the pool are placed there again.")
@@ -451,6 +485,18 @@ def _pause_applies() -> bool:
     return sap.state() is not None and _unplaced_host() == socket.gethostname()
 
 
+def _tell_wait(child_task_id: str, why: str, on_wait: Callable[[str, bool], None], next_report: float) -> float:
+    """One pass of a wait: ``on_wait(why, report)``, ``report`` True once per ``PAUSE_REPORT_S``. Returns the next one."""
+    report = time.monotonic() >= next_report
+    if report:
+        next_report = time.monotonic() + PAUSE_REPORT_S
+    try:
+        on_wait(why, report)
+    except Exception as exc:
+        logger.debug("delegate pool placement: wait of child %s not reported: %s", child_task_id, exc)
+    return next_report
+
+
 def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bool],
                        on_wait: Callable[[str, bool], None],
                        ) -> Optional[Tuple[Optional[PoolLease], Optional[str], Outcome]]:
@@ -475,15 +521,43 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
                 full = got.code in _DEFERRED or got.code in ("lane_busy", "no_capacity")
                 why = "waiting: Studio paused, pool full" if full else f"waiting: Studio paused, no pool host ({got.code})"
                 logger.info("delegate pool placement: child %s %s: %s", child_task_id, why, got.detail)
-            report = time.monotonic() >= next_report
-            if report:
-                next_report = time.monotonic() + PAUSE_REPORT_S
-            try:
-                on_wait(why, report)
-            except Exception as exc:
-                logger.debug("delegate pool placement: wait of child %s not reported: %s", child_task_id, exc)
+            next_report = _tell_wait(child_task_id, why, on_wait, next_report)
             time.sleep(PAUSE_POLL_S)
     return None
+
+
+def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: Callable[[str, bool], None],
+                   ) -> Tuple[Optional[PoolLease], str, Outcome]:
+    """``default`` mode: a lease within ``delegation.pool_wait_seconds``, else a child that never starts
+    (``Outcome.host`` is ``NOT_STARTED`` and the note is its error line). Never this host."""
+    budget = _pool_wait_s()
+    deadline, next_report = time.monotonic() + budget, 0.0
+    last = Refusal("lane_busy", "the allocator gave no answer in time")
+    while True:
+        got = _try_place(child_task_id, lambda: cancelled() or time.monotonic() >= deadline)
+        if not isinstance(got, Refusal):
+            with _lane_lock:
+                _tally.placed += 1
+            return got
+        if cancelled():
+            return None, f"{NOTE_PREFIX} cancelled while waiting for a pool host.", Outcome(
+                _unplaced_host(), True, "cancelled")
+        if got.code != "cancelled":  # else the deadline cut this ask short: the refusal before it is the reason
+            last = got
+        if time.monotonic() + PAUSE_POLL_S >= deadline:
+            break
+        logger.info("delegate pool placement: child %s waits for a pool host: %s", child_task_id, last.detail)
+        next_report = _tell_wait(child_task_id, f"waiting: no pool host yet ({last.code})", on_wait, next_report)
+        time.sleep(PAUSE_POLL_S)
+    _count(f"not_started:{last.code}")
+    with _lane_lock:
+        _tally.fell[last.code] += 1
+    line = (f"Not started: no pool host took this child within {budget:.0f} s: {last.detail}."
+            + (f" Hosts: {last.hosts}." if last.hosts else "")
+            + " It never runs on this host instead; dispatch it again later, or, only if it needs this host, with "
+              "placement \"studio\" and a studio_reason.")
+    logger.warning("delegate pool placement: child %s: %s", child_task_id, line)
+    return None, line, Outcome(NOT_STARTED, True, last.code)
 
 
 def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambda: False,
@@ -494,8 +568,9 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
 
     ``lease`` is None when the child runs unplaced; ``note`` is the transcript line, None when the task neither asked
     nor gave a ``studio_reason``.
-    Waits at most ``ASK_BUDGET_S`` for the lease (plus the bounded probe), less once ``cancelled()``; with no time
-    budget while the Studio agent pause is on. Never raises.
+    ``outcome.host`` is ``NOT_STARTED`` when the child must not run at all; ``note`` is then its error line.
+    Waits at most ``ASK_BUDGET_S`` for the lease (``default`` mode: ``delegation.pool_wait_seconds``) plus the bounded
+    probe, less once ``cancelled()``; with no time budget while the Studio agent pause is on. Never raises.
     """
     paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait)
     if paused is not None:
@@ -507,7 +582,10 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
                     f"pool host. studio_reason: {outcome.studio_reason}")
     else:
         with _tallied():
-            lease, note, outcome = _place(child_task_id, placement, cancelled)
+            if mode() == MODE_DEFAULT:
+                lease, note, outcome = _wait_for_pool(child_task_id, cancelled, on_wait)
+            else:
+                lease, note, outcome = _place(child_task_id, placement, cancelled)
     if child_host_recorder is not None:
         try:
             child_host_recorder(outcome)
@@ -516,7 +594,7 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
     return lease, note, outcome
 
 
-def _place(child_task_id: str, placement, cancelled: Callable[[], bool],
+def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
            ) -> Tuple[Optional[PoolLease], str, Outcome]:
     def _fallback(reason: str, detail: str) -> Tuple[None, str, Outcome]:
         _count(f"fallback:{reason}")
@@ -527,13 +605,12 @@ def _place(child_task_id: str, placement, cancelled: Callable[[], bool],
             with _lane_lock:
                 _tally.fell[reason] += 1
         where = "LOCALLY on the gateway host" if local else f"where its parent's run, on {host}"
-        asked = "placement \"pool\" was requested" if placement == PLACEMENT_POOL else "the pool is the default placement"
-        note = f"{NOTE_PREFIX} {asked} but this child runs its commands {where}: {detail}."
+        note = f"{NOTE_PREFIX} placement \"pool\" was requested but this child runs its commands {where}: {detail}."
         logger.warning("delegate pool placement: child %s falls back to %s: %s: %s", child_task_id,
                        "local" if local else host, reason, detail)
         return None, note, Outcome(host, True, reason)
 
-    if placement != PLACEMENT_POOL and mode() != MODE_DEFAULT:
+    if placement != PLACEMENT_POOL:
         return _fallback("invalid_value", f"unknown placement value {placement!r} (\"pool\" or \"studio\")")
     got = _try_place(child_task_id, cancelled)
     if isinstance(got, Refusal):

@@ -2713,7 +2713,8 @@ def _run_single_child(
             logger.debug("Child cwd seed failed: %s", e)
 
         # Pool placement (delegation.pool_placement + the task's placement, t_30537365, t_4b6e6c7a): lease a
-        # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
+        # fleet pool host for this child's terminal/file commands. No lease: opt_in runs it here with a loud goal
+        # line, default mode fails the child.
         from tools import delegate_pool_placement as _dpp
 
         _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
@@ -2723,6 +2724,8 @@ def _run_single_child(
             studio_reason=getattr(child, "_delegate_studio_reason", None))
         child._placement_label = _pool_outcome.label
         child._placement_outcome = _pool_outcome
+        if _pool_outcome.host == _dpp.NOT_STARTED:
+            raise RuntimeError(_pool_note)
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             try:
@@ -5594,8 +5597,8 @@ def _p(type_: str, description: str, **extra) -> dict:
 _PLACEMENT_DEFAULT_DESCRIPTION = (
     "Where this child's terminal, file and execute_code commands run. Omitted = 'pool', the default: a fleet pool host "
     "leased from the allocator, as the pool worker account with that host's own credentials (the model loop and the "
-    "web/browser/kanban/memory tools stay here). Its edits stay on that host unless it pushes. When no host can be "
-    "leased within 45 s the child runs here, and the reply, its goal and the operator's page say so. "
+    "web/browser/kanban/memory tools stay here). Its edits stay on that host unless it pushes. A child that gets no "
+    "host waits (10 min unless delegation.pool_wait_seconds says otherwise) and then fails; it never runs here instead. "
     "'studio' = run on this host. Only for a child that must read live state here (the agent home, state.db, logs, "
     "the vault, macOS tools) or your checkout; it needs studio_reason and is refused without one. While the operator "
     "has paused new agents here, every child waits for a pool host and a 'studio' child waits for the resume. "

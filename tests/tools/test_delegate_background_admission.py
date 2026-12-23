@@ -348,7 +348,7 @@ def test_dispatch_and_completion_say_where_each_task_runs(monkeypatch):
 
 
 def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypatch):
-    """t_4b6e6c7a: in ``default`` mode a pool outage runs the children here; both messages say so before all else."""
+    """t_4b6e6c7a: in ``opt_in`` mode a pool outage runs the child here; both messages say so before all else."""
     from tools import async_delegation_store as store
     from tools import delegate_pool_placement as dpp
     from tools.process_registry_notifications import _format_async_delegation
@@ -356,7 +356,7 @@ def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypa
     dt, _seen = _seams(monkeypatch)
     set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
                      async_delivery=True)
-    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [])
     monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
     ran = dt._run_single_child

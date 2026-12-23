@@ -1902,6 +1902,8 @@ delegation:
   # pool_placement: off                       # Where a child's terminal/file commands run: off = this host; opt_in = a fleet
                                               # pool host when the task says placement: "pool"; default = a pool host unless the
                                               # task says placement: "studio" with a non-blank studio_reason.
+  # pool_wait_seconds: 600                    # pool_placement: default only: how long a child waits for a pool host before it
+                                              # fails (it never runs on this host instead).
   # inherit_mcp_toolsets: true                # When explicit child toolsets are narrowed, also keep the parent's MCP toolsets (default: true). Set false for strict intersection.
   # model: "google/gemini-3-flash-preview"    # Override model for subagents (empty = inherit parent)
   # provider: "openrouter"                    # Override provider for subagents (empty = inherit parent)
