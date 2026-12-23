@@ -53,7 +53,7 @@ print("PROBE" + json.dumps({"wanted": wanted, "owner": owner}))
 def start_up(tmp_path_factory):
     home = tmp_path_factory.mktemp("hermes-home")
     env = {**os.environ, "PYTHONPATH": str(_REPO_ROOT), "HERMES_HOME": str(home)}
-    done = subprocess.run([sys.executable, "-c", _PROBE], cwd=_REPO_ROOT, env=env, capture_output=True, text=True,
+    done = subprocess.run([sys.executable, "-c", _PROBE], cwd=_REPO_ROOT, env=env, capture_output=True, text=True, check=False,
                           timeout=120)
     assert done.returncode == 0, done.stderr[-2000:]
     return json.loads(done.stdout.split("PROBE", 1)[1])

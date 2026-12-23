@@ -7627,5 +7627,46 @@
     "surfaces": [
       "agent"
     ]
+  },
+  {
+    "feature": "A heredoc written to a file and then run in the same command asks, and a floor command inside a data heredoc asks",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_heredoc_write_then_run.py"
+    ],
+    "paths": [
+      "approval/detection/fetch_exec.py",
+      "approval/detection/patterns.py",
+      "approval/gate.py"
+    ],
+    "why": "Upstream reads the body of a cat heredoc as data. Ruling 2 of lane 13 (parity slice 3, 2026-12-23) accepts that only while a command that writes such a body and then runs the file still asks, whatever the file is called. The first slice 3 merge also approved a root delete, mkfs or reboot in a data heredoc without a word, because each of the two scans left it to the other.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "The five fork tool modules stay in the fixed module list, so every fork tool is registered",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_tool_modules.py"
+    ],
+    "paths": [
+      "tools/registry.py",
+      "tools/browser_tool.py",
+      "tools/mem0_remember_tool.py",
+      "tools/mixture_of_agents_tool.py",
+      "tools/session_model_tool.py",
+      "tools/skill_search.py"
+    ],
+    "why": "Upstream replaced the scan of tools/ with a fixed list in tools/registry.py. A fork module missing from it is silently absent: no import error, the model just has no such tool. Operator must-run of lane 45 (parity slice 3, 2026-12-23).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
   }
 ]
