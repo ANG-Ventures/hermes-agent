@@ -80,6 +80,8 @@ A busy parent's transcript may still be folded from the database after the exist
 
 ### 5.3 Cold/database parent
 
+Owner ruling 2026-12-23 (t_fdefac57): a cold wake has no prompt cache to reuse, so its child runs on the `opus` slot, not on the session's model. `kanban_wake_child_route.cold_route` applies that to the route resolved below; Fable, Mythos and Astra are dropped from its fallback chain. A warm fork keeps the parent's model.
+
 Replace the raw global route assembly in _db_parent with the normal session-aware resolver for the resolved owner's session key and source. Preserve channel override context as well as /model overrides. Pass the same effective fallback policy supplied by normal gateway construction.
 
 Reuse canonical resolver logic, but account for its side effects: _resolve_session_agent_runtime currently clears a runner-level pre-agent notice field and reconciles session overrides. Background invocation must not consume another foreground turn's notice. Prefer a small shared resolution helper returning route and notice locally over invoking a stateful foreground wrapper concurrently. Do not hold a gateway-wide lock over network credential resolution.

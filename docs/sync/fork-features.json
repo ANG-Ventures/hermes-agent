@@ -5546,6 +5546,7 @@
       "tests/gateway/test_kanban_notifier_wake_load_gate.py",
       "tests/gateway/test_kanban_wake_child_hook_pass.py",
       "tests/gateway/test_kanban_wake_child_route.py",
+      "tests/tools/test_cold_wake_opus_slot.py",
       "tests/gateway/test_kanban_wake_defer.py",
       "tests/gateway/test_kanban_wake_disposition.py",
       "tests/hermes_cli/test_kanban_failure_ownership.py",

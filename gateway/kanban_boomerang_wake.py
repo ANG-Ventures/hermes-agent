@@ -3349,8 +3349,10 @@ def _live_agent(runner: Any, session_key: str) -> tuple:
 def _db_parent(runner: Any, home: Any) -> Any:
     """Route-only parent when no live agent exists (``no_live_parent``): an AIAgent on the gateway's
     runtime for the home session. It carries no transcript: its child runs fresh on the written
-    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride."""
+    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride.
+    The model is the ``opus`` slot, not the session's (``cold_route``, t_fdefac57)."""
     from run_agent import AIAgent
+    from gateway.kanban_wake_child_route import cold_route
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
     # Fail closed on an unreadable provider_routing: building the parent anyway would send the
@@ -3363,12 +3365,13 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
+    model, runtime, chain = cold_route(model, runtime, runner._refresh_fallback_model())
     kw = dict(runtime)
     kw.pop("_fallback_notice", None)
     # The runtime kwargs carry no model unless a fallback route chose one; without it the child's
     # every turn sent model="" (400, puppet lane 2026-10-24). Same precedence as a gateway turn.
     kw["model"] = model
-    kw["fallback_model"] = runner._refresh_fallback_model()
+    kw["fallback_model"] = chain
     # The same routing filters a live gateway turn builds its agent with; the child inherits them.
     kw.update(provider_routing_agent_kwargs(getattr(runner, "_provider_routing", None) or {}))
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
