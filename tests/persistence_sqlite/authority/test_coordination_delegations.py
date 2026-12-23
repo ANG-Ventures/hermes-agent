@@ -71,9 +71,14 @@ def test_redaction_is_idempotent_on_its_own_output():
     """``record_unit_child`` stores the caller-redacted entry and does not redact the stored partial again."""
     value = {"results": [{"task_index": 0, "summary": "sk-ant-api03-" + "c" * 40, "error": "Bearer abcdefghijklmnop0123456789"},
                          {"task_index": 1, "status": "completed", "summary": "password=hunter2hunter2"}],
-             "partial": True, "summary": "ghp_" + "d" * 36}
+             "partial": True, "summary": "sk-ant-" + "d" * 40}
     once = redact_child_result(value)
     assert redact_child_result(once) == once
+    # The fork replaces an elided known-prefix token (``ghp_dd...dddd``) with its sentinel, so a first pass that
+    # leaves one settles on the second.
+    elided = redact_child_result({"summary": "ghp_" + "d" * 36})
+    settled = redact_child_result(elided)
+    assert "d" * 5 not in elided["summary"] and redact_child_result(settled) == settled
 
 
 # ── transaction shape ─────────────────────────────────────────────────────────

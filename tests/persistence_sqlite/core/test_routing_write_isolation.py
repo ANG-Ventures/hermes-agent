@@ -32,7 +32,6 @@ written — the guard is expected to fire first, and the counts prove it did.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from pathlib import Path
 
@@ -41,13 +40,13 @@ import pytest
 import persistence_assembly
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
+from persistence.sqlite._state.guard import _real_platform_state_root
 from persistence_assembly import profile_scope
 
-#: The real Hermes root, derived the same way the guard itself derives it
-#: (``persistence.sqlite._state.guard``) — via ``os.path.expanduser``,
-#: NOT ``Path.home()`` (tests monkeypatch that) and NOT ``HERMES_REAL_HOME``
-#: (in a kanban worker env that is the plain home dir, not the Hermes root).
-REAL_ROOT = (Path(os.path.expanduser("~")) / ".hermes").resolve()
+#: The real Hermes root as the guard itself derives it: from the OS account's home, NOT ``$HOME``
+#: or ``Path.home()`` (a sandboxed run moves both) and NOT ``HERMES_REAL_HOME`` (in a kanban worker
+#: env that is the plain home dir, not the Hermes root).
+REAL_ROOT = _real_platform_state_root()
 PROD_DB = REAL_ROOT / "state.db"
 
 # These probe the live-DB guard against the real root on purpose (read-only counts); the
