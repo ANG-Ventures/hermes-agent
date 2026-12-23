@@ -220,6 +220,10 @@ def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monk
         (sub / ".git" / "info" / "attributes").write_text("* filter=x\n")
         git(sub, "config", "filter.x.clean", str(hook))
         os.utime(sub / "code.py", (1, 1))
+        # The capture that precedes the removal reads this tree too, as it always did; only the removal is asked here.
+        remove = ks.remove_workspace_dir
+        monkeypatch.setattr(ks, "remove_workspace_dir",
+                            lambda *a, **kw: ((tmp_path / "ran").unlink(), remove(*a, **kw))[1])
     elif shape == "annotated_tag":  # on the pushed HEAD: only the tag object is unpublished
         git(ws, "tag", "-a", "-m", "ONLY COPY", "keep")
     elif shape == "stash":
