@@ -76,6 +76,21 @@ class TestDrainWaitsForBackgroundDelegations:
         )
 
 
+    @pytest.mark.parametrize("kept_by", ["attempt_id", "kanban_unit", "detached_unit"])
+    def test_a_delegation_the_next_boot_recovers_does_not_hold_the_restart(self, kept_by):
+        """Fork: only a delegation the restart would LOSE is waited for (assembly ledger line [12])."""
+        import agent.subagents.background as ad
+
+        runner, _ = make_restart_runner()
+        base = runner._drain_work_counts()[-1], runner._active_work_count()
+        with ad._records_lock:
+            ad._records["lost"] = {"status": "running"}
+        assert (runner._drain_work_counts()[-1], runner._active_work_count()) == (base[0] + 1, base[1] + 1)
+        with ad._records_lock:
+            ad._records["lost"][kept_by] = "x"
+        assert (runner._drain_work_counts()[-1], runner._active_work_count()) == base
+
+
 class TestManagedWorkerDelegationDrain:
     """The orphan/owner-death path in agent/managed_worker.py must drain in-flight
     background subagents before the process-group SIGKILL."""

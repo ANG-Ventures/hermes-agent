@@ -1511,3 +1511,24 @@ class TestRunEventsHeadFlush:
             assert first, "no body byte arrived before the first event"
 
             resp.close()
+
+
+@pytest.mark.asyncio
+async def test_a_run_gives_its_pool_thread_back_without_its_log_tag(monkeypatch):
+    """Fork (t_ad30510c): the next job on the thread must not log under the finished run's session."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import hermes_logging
+    from gateway.platforms import api_server_runs
+
+    tag, seen = hermes_logging._session_context, []
+
+    def turn():
+        seen.append(getattr(tag, "session_id", None))
+        tag.session_id = "finished-run"
+
+    with ThreadPoolExecutor(max_workers=1) as one_thread:
+        monkeypatch.setattr(api_server_runs, "api_turn_executor", lambda: one_thread)
+        for _ in range(2):
+            await api_server_runs._submit_api_worker(asyncio.get_running_loop(), turn)
+    assert seen == [None, None]
