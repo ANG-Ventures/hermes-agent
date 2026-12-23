@@ -34,24 +34,41 @@
   },
   {
     "id": "BUILDCANCEL",
-    "feature": "An agent whose build outlives a cancelled hygiene or /compress turn is closed once; the session row stays open",
+    "feature": "An agent that outlives its cancelled hygiene or /compress turn is released once: its own files close, and the turn that followed keeps its browser and engine progress",
     "nodeids": [
-      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open", "existing": false}
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_released_once_and_the_session_stays_open", "existing": false},
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed", "existing": false},
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_cancelled_builds_leave_no_files_open", "existing": false}
     ],
     "consumers": [
       {
         "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._build_agent_off_loop",
-        "removed": "the _close_abandoned task",
+        "removed": "release_only=True (the full close)",
         "red": true,
-        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open"],
-        "failure": "Failed: the agent finished after the cancel and was never closed"
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_released_once_and_the_session_stays_open",
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed[hygiene-build]",
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed[compress-build]"
+        ],
+        "failure": "AssertionError: the late agent took this from the new turn"
       },
       {
-        "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._build_agent_off_loop",
-        "removed": "agent._end_session_on_close = False",
+        "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._defer_agent_cleanup_until_future_done",
+        "removed": "release_only=True (the full close, main before this change)",
         "red": true,
-        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open"],
-        "failure": "AssertionError: the live session row was ended"
+        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed[hygiene-summary]"],
+        "failure": "AssertionError: the late agent took this from the new turn"
+      },
+      {
+        "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._release_late_agent",
+        "removed": "the release (nothing freed)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_released_once_and_the_session_stays_open",
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_a_late_agent_takes_nothing_from_the_turn_that_followed",
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_cancelled_builds_leave_no_files_open"
+        ],
+        "failure": "Failed: the agent finished after the cancel and was never released"
       }
     ],
     "not_covered": []

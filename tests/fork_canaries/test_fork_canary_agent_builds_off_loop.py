@@ -1,5 +1,5 @@
 """Fork canaries: every agent the gateway builds for itself is built off the event loop, and an abandoned
-build is still closed (t_f8274214; the hygiene liveness canary is test_fork_canary_hygiene_build_off_loop.py).
+build is still released (t_f8274214; the hygiene liveness canary is test_fork_canary_hygiene_build_off_loop.py).
 
 ``AIAgent.__init__`` waits on the process-global context-engine load lock (20-60 s measured 2026-09-24).
 
@@ -7,12 +7,14 @@ RED, one per test:
 * API runs: in ``api_server_runs._execute_run`` call ``self._create_agent(...)`` directly.
 * /compress: in ``_build_manual_compression_agent`` call ``_build_tmp_agent()`` directly.
 * cancel: in ``GatewayShutdownMixin._build_agent_off_loop`` use a bare ``await asyncio.to_thread(build)``.
+* late release: in ``_build_agent_off_loop`` or ``_defer_agent_cleanup_until_future_done`` drop ``release_only=True``.
 * moved session: drop the ``attempt.session_id`` checks in ``gateway/run_turn.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
 import threading
 import types
@@ -68,7 +70,7 @@ def build(monkeypatch):
         def __init__(self, **kwargs):
             build.agents.append(self)
             self.session_id, self._session_db = kwargs["session_id"], kwargs.get("session_db")
-            self.closes = 0
+            self.closes = self.releases = 0
             self.tools = None
             self.context_compressor = MagicMock(
                 _last_compress_aborted=False, _last_summary_error=None, _last_aux_model_failure_model=None)
@@ -81,6 +83,9 @@ def build(monkeypatch):
         def close(self):
             self.closes += 1
             RealAgent._finalize_owned_session_row(self)  # the real rule for ending the session row
+
+        def release_clients(self):
+            self.releases += 1
 
         def _compress_context(self, messages, *_args, **_kwargs):
             return self.compress(messages), None
@@ -200,7 +205,7 @@ async def test_api_run_ended_during_the_build_starts_no_turn(api, build, how, st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["hygiene", "compress"])
-async def test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open(gateway, build, path):
+async def test_agent_whose_build_was_cancelled_is_released_once_and_the_session_stays_open(gateway, build, path):
     turn = asyncio.create_task(getattr(gateway, path)())
     await build.wait_started()
     turn.cancel()
@@ -209,11 +214,109 @@ async def test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_st
     assert gateway.runner._active_deferred_agent_worker_count() == 1, "shutdown cannot see the running build"
     build.release.set()
     agent = build.agents[0]
-    await _eventually(lambda: agent.closes, "the agent finished after the cancel and was never closed")
+    await _eventually(lambda: agent.releases, "the agent finished after the cancel and was never released")
     await _eventually(lambda: not gateway.runner._deferred_agent_cleanup_tasks, "the cleanup never finished")
-    assert (len(build.agents), agent.closes) == (1, 1)
+    assert (len(build.agents), agent.releases, agent.closes) == (1, 1, 0)
     assert gateway.runner._active_deferred_agent_worker_count() == 0
     assert gateway.db.get_session(gateway.entry.session_id)["ended_at"] is None, "the live session row was ended"
+
+
+@pytest.fixture
+def real_build(monkeypatch, tmp_path):
+    """Real agents on the LCM engine. The gateway's own build waits in ``build``, or its summary does."""
+    import run_agent
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    monkeypatch.delenv("LCM_DATABASE_PATH", raising=False)
+    build = _Build()
+    build.window, build.home = "build", home
+    runtime = dict(api_key="test", base_url="https://openrouter.ai/api/v1", provider="openrouter")
+
+    class SlowRealAgent(RealAgent):
+        def __init__(self, **kwargs):
+            if build.window == "build":
+                build.block()
+            super().__init__(**{**kwargs, **runtime})
+            self._memory_manager = MagicMock()  # what compression.checkpoint_required loads
+            build.agents.append(self)
+
+        def _compress_context(self, messages, *_args, **_kwargs):
+            build.block()
+            return messages, None
+
+    build.live_agent = lambda gateway: RealAgent(
+        model="test-model", quiet_mode=True, skip_memory=True, skip_context_files=True,
+        session_id=gateway.entry.session_id, session_db=gateway.db, **runtime)
+    monkeypatch.setattr(run_agent, "AIAgent", SlowRealAgent)
+    monkeypatch.setattr("agent.agent_init._enforce_minimum_context", lambda _agent: None)  # hygiene runs at 100
+    yield build
+    build.release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path, window", [("hygiene", "build"), ("compress", "build"), ("hygiene", "summary")])
+async def test_a_late_agent_takes_nothing_from_the_turn_that_followed(gateway, real_build, path, window):
+    """/stop, then a new message: the abandoned agent finishes while the new turn runs on the same session."""
+    from tools import browser_tool
+
+    build, sid = real_build, gateway.entry.session_id
+    build.window = window
+    turn = asyncio.create_task(getattr(gateway, path)())
+    await build.wait_started()
+    turn.cancel()
+    await asyncio.wait([turn])
+    live = build.live_agent(gateway)
+    engine = live.context_compressor
+    assert engine.name == "lcm"
+    browser_tool._active_sessions[sid] = browser = {"session_name": "live-turn"}
+    try:
+        build.release.set()
+        await _eventually(lambda: not gateway.runner._deferred_agent_cleanup_tasks, "the cleanup never finished")
+        [late] = build.agents
+        engine._last_compacted_store_id = 7
+        engine._persist_frontier_marker()
+        kept = {"browser": browser_tool._active_sessions.get(sid) is browser,
+                "engine progress": engine._lifecycle.get_by_session(sid).current_frontier_store_id}
+        assert kept == {"browser": True, "engine progress": 7}, "the late agent took this from the new turn"
+        assert late.context_compressor is None, "the late agent kept its context engine open"
+        assert late._memory_manager.shutdown_all.call_count == 1, "the late agent kept its memory provider running"
+        assert not late._memory_manager.on_session_end.called, "the live session was reported as ended"
+    finally:
+        browser_tool._active_sessions.pop(sid, None)
+        live.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_builds_leave_no_files_open(gateway, real_build):
+    from gateway.status import count_fds_on
+
+    def _open_files():
+        stats = [p.stat() for p in real_build.home.glob("*.db*")]
+        return count_fds_on({(st.st_dev, st.st_ino) for st in stats})
+
+    if _open_files() is None:
+        pytest.skip("no /dev/fd on this platform")
+    was_enabled = gc.isenabled()
+    gc.disable()  # only an explicit release can pass
+    try:
+        before = _open_files()
+        for _ in range(6):
+            real_build.started.clear()
+            real_build.release.clear()
+            turn = asyncio.create_task(gateway.compress())
+            await real_build.wait_started()
+            turn.cancel()
+            await asyncio.wait([turn])
+            real_build.release.set()
+            await _eventually(lambda: not gateway.runner._deferred_agent_cleanup_tasks, "the cleanup never finished")
+        assert len(real_build.agents) == 6
+        assert _open_files() - before == 0
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.asyncio
