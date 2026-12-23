@@ -40,7 +40,7 @@ from tests.e2e.core._pending_fixes import known_failure
 from tests.e2e.core.terminal._pty import cmdline, poll, session_members
 from tests.e2e.core.terminal._vt import Screen
 from tests.fakes.fake_llm_provider import write_hermes_home
-from tests.e2e.environ_snapshot import environ_snapshot
+from tests.fixtures.child_env import hermes_child_env, prebuilt_tui_env
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 TITLE = "Scripted session title"
@@ -226,9 +226,9 @@ def child_base_env() -> dict[str, str]:
     behavioral vars such as ``TERMINAL_ENV``) and the provider/tmux prefixes. Scrubbed here, at
     the launch, because module-scoped fixtures start the TUI before the function-scoped hermetic
     fixture has run (Prism 2a9d928660c9, t_50fc8d17)."""
-    return {k: v for k, v in environ_snapshot().items()
-            if not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))
-            and not _looks_like_credential(k) and k not in _HERMES_BEHAVIORAL_VARS}
+    return hermes_child_env(
+        lambda k: not k.startswith(("HERMES_", "TMUX", "OPENAI_", "OPENROUTER_", "ANTHROPIC_"))
+        and not _looks_like_credential(k) and k not in _HERMES_BEHAVIORAL_VARS)
 
 
 class TmuxTui:
@@ -262,7 +262,7 @@ class TmuxTui:
         env.update(HOME=str(self.home), HERMES_HOME=str(self.hermes_home), PYTHONPATH=str(REPO_ROOT),
                    TMPDIR=str(root / "tmp"), LANG="C.UTF-8", LC_ALL="C.UTF-8", PYTHONUNBUFFERED="1",
                    HERMES_STATE_DB_GUARD_BYPASS="1", HERMES_TUI_INLINE="1" if inline else "0",
-                   HERMES_TUI_DIR=str(tui_dir or private_tui_dir(root)))
+                   **prebuilt_tui_env(tui_dir or private_tui_dir(root)))
         env.update(env_extra or {})
         self._gateway_home = env["HERMES_HOME"]  # env_extra may point several TUIs at one home
         argv = [sys.executable, "-m", "hermes_cli.main", "--tui", *args]
