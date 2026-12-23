@@ -120,8 +120,8 @@ GOAL_REPORT_LINE = (
 )
 GOAL_REPORT_PREFIX = GOAL_CHECKIN_PREFIX + ": report due]"
 GOAL_REPORT_PROMPT_TEMPLATE = (
-    GOAL_REPORT_PREFIX + "\nGoal: {goal}\n\n" + GOAL_REPORT_LINE + " Then stop: whatever you were waiting on "
-    "still wakes you on its own."
+    GOAL_REPORT_PREFIX + "\nGoal: {goal}\n\n" + GOAL_REPORT_LINE + " Then act on anything "
+    "in it that waits on you; otherwise stop: whatever you were waiting on still wakes you on its own."
 )
 
 
