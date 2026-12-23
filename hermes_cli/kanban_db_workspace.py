@@ -628,6 +628,7 @@ def _cleanup_worktree_workspace(
                 wp, task_id, reason, ",".join(owners),
             )
             return
+        release_lsp_clients(str(wp.resolve(strict=False)))
         _kb._audit_workspace_deletion(
             wp, task_id=task_id, reason=reason, allowed=False,
             detail="worktree-kept",

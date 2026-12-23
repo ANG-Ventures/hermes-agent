@@ -121,7 +121,7 @@ def test_rewritten_mirror_alone_requires_a_recovery_bundle(board, tmp_path):
     assert survivor["kind"] == "bundle", survivor
     manifest = json.loads(Path(survivor["sidecar"]).read_text())
     assert manifest["bundles"]
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
     # The published content really is the implementation.
     restored = tmp_path / "restored"
     git(tmp_path, "clone", "-b", "main", str(tmp_path / "hermes-home.git"), str(restored))
@@ -209,7 +209,7 @@ def test_landed_escape_accepts_a_verified_published_commit(board, tmp_path):
     assert entry["published"]["sha"] == landed_sha
     assert entry["matched_by"] == "canonical"
     assert json.loads(Path(survivor["sidecar"]).read_text())["landed"][0]["sha"] == landed_sha
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_landed_escape_accepts_a_content_match_on_a_rewriting_mirror(board, tmp_path):

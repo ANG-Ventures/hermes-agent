@@ -91,7 +91,7 @@ def test_clean_shallow_head_behind_an_advanced_remote_is_published(board, tmp_pa
     assert survivor["refs"][0]["head"] == head
     assert survivor["refs"][0]["matched_by"] == "live-ancestor"
     assert not kb.list_attachments(board, tid)
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_unpublished_work_on_a_shallow_clone_is_bundled(board, tmp_path):

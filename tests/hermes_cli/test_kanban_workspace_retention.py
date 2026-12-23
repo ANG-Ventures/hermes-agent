@@ -178,8 +178,8 @@ def test_gc_defers_linked_parent_until_child_finishes(kanban_home, parent_kind):
          claim_expires=int(time.time()) + 3600)
     assert _gc(done_retention_days=3) == 0
     assert (ws / "handoff.txt").read_text(encoding="utf-8") == "still needed"
-    assert "active-children-need-handoff" in kb.workspace_deletion_log_path().read_text(encoding="utf-8")
     if parent_kind == "scratch":
+        assert "active-children-need-handoff" in kb.workspace_deletion_log_path().read_text(encoding="utf-8")
         _set(child, status="done", claim_expires=None)
         assert _gc(done_retention_days=3) == 0
         assert not ws.exists()
@@ -926,7 +926,7 @@ def test_non_live_repo_root_rows_do_not_make_a_done_worktree_ambiguous(
                                         reason="live-refusal-retry")
     audit = kb.workspace_deletion_log_path().read_text(encoding="utf-8")
     assert "ambiguous-owner" not in audit, audit
-    assert not wt.exists(), audit
+    assert wt.exists() and "worktree-kept" in audit, audit
 
 
 def test_live_repo_root_row_with_a_cwd_inside_still_refuses(
@@ -1022,94 +1022,6 @@ def test_live_linked_worktree_still_owns_a_nested_checkout(
     assert kb._live_owners_of_path(b_wt) == [live]
 
 
-# Prism 82b32d35654c on #1132: removing a clean checkout detached at a pushed
-# commit must not force-delete a wt/ branch whose own tip is unpushed.
-
-
-def test_cleanup_keeps_a_wt_branch_whose_tip_is_unpushed(kanban_home, tmp_path):
-    import shutil
-    from hermes_cli import kanban_db_workspace as kbw
-    if shutil.which("git") is None:  # pragma: no cover - env dependent
-        pytest.skip("git not available")
-
-    def git(*args, cwd):
-        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
-                              text=True, check=False, timeout=60)
-
-    remote = tmp_path / "remote.git"
-    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git("init", "-b", "main", cwd=repo)
-    git("config", "user.email", "t@example.com", cwd=repo)
-    git("config", "user.name", "T", cwd=repo)
-    git("remote", "add", "origin", str(remote), cwd=repo)
-    (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    git("add", "README.md", cwd=repo)
-    git("commit", "-m", "init", cwd=repo)
-    git("push", "-u", "origin", "main", cwd=repo)
-    # wt/t_b carries a local-only commit no other ref names.
-    git("branch", "wt/t_b", "main", cwd=repo)
-    git("checkout", "wt/t_b", cwd=repo)
-    (repo / "local.txt").write_text("unpushed\n", encoding="utf-8")
-    git("add", "local.txt", cwd=repo)
-    git("commit", "-m", "unpushed", cwd=repo)
-    tip = git("rev-parse", "wt/t_b", cwd=repo).stdout.strip()
-    git("checkout", "main", cwd=repo)
-    wt = repo / ".worktrees" / "t_b"
-    res = git("worktree", "add", "--detach", str(wt), "origin/main", cwd=repo)
-    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
-        pytest.skip("git worktree add unavailable: %s" % res.stderr)
-    own = _mktask("done worktree card")
-    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
-    for i in range(2):
-        _set(_mktask(f"dir card on the repo root {i}"), status="done",
-             workspace_kind="dir", workspace_path=str(repo))
-
-    with kb.connect_closing() as conn:
-        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_b", conn=conn,
-                                        reason="live-refusal-retry")
-    assert not wt.exists()
-    assert git("rev-parse", "--verify", "wt/t_b", cwd=repo).stdout.strip() == tip
-
-
-def test_cleanup_deletes_a_wt_branch_at_the_checked_head(kanban_home, tmp_path):
-    """Control: the usual case, branch tip == the clean, pushed HEAD."""
-    import shutil
-    from hermes_cli import kanban_db_workspace as kbw
-    if shutil.which("git") is None:  # pragma: no cover - env dependent
-        pytest.skip("git not available")
-
-    def git(*args, cwd):
-        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
-                              text=True, check=False, timeout=60)
-
-    remote = tmp_path / "remote.git"
-    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git("init", "-b", "main", cwd=repo)
-    git("config", "user.email", "t@example.com", cwd=repo)
-    git("config", "user.name", "T", cwd=repo)
-    git("remote", "add", "origin", str(remote), cwd=repo)
-    (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    git("add", "README.md", cwd=repo)
-    git("commit", "-m", "init", cwd=repo)
-    git("push", "-u", "origin", "main", cwd=repo)
-    wt = repo / ".worktrees" / "t_c"
-    res = git("worktree", "add", "-b", "wt/t_c", str(wt), "main", cwd=repo)
-    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
-        pytest.skip("git worktree add unavailable: %s" % res.stderr)
-    own = _mktask("done worktree card")
-    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
-
-    with kb.connect_closing() as conn:
-        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_c", conn=conn,
-                                        reason="done")
-    assert not wt.exists()
-    assert git("rev-parse", "--verify", "--quiet", "wt/t_c", cwd=repo).returncode != 0
-
-
 # Prism 82b32d35654c (round 3) on #1132: an ENCLOSING linked-worktree row is
 # not a direct owner, so it must not exempt the repo-root row. With no row at
 # or below the candidate, both stay owners and the path stays ambiguous.
@@ -1126,52 +1038,3 @@ def test_enclosing_linked_worktree_row_is_not_a_direct_owner(kanban_home, tmp_pa
     wt_card = _mktask("done linked worktree card")
     _set(wt_card, status="done", workspace_kind="worktree", workspace_path=str(a_wt))
     assert kb._live_owners_of_path(sub) == ["<ambiguous-owner>", *sorted([root, wt_card])]
-
-
-# Prism 223eff50bada on #1132: a remote-tracking ref naming the wt/ branch tip
-# (possibly stale) does not authorise deleting the branch; only tip == the
-# checked HEAD does.
-
-
-def test_cleanup_keeps_a_wt_branch_a_remote_ref_names(kanban_home, tmp_path):
-    import shutil
-    from hermes_cli import kanban_db_workspace as kbw
-    if shutil.which("git") is None:  # pragma: no cover - env dependent
-        pytest.skip("git not available")
-
-    def git(*args, cwd):
-        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
-                              text=True, check=False, timeout=60)
-
-    remote = tmp_path / "remote.git"
-    git("init", "--bare", "-b", "main", str(remote), cwd=tmp_path)
-    repo = tmp_path / "repo"
-    repo.mkdir()
-    git("init", "-b", "main", cwd=repo)
-    git("config", "user.email", "t@example.com", cwd=repo)
-    git("config", "user.name", "T", cwd=repo)
-    git("remote", "add", "origin", str(remote), cwd=repo)
-    (repo / "README.md").write_text("hi\n", encoding="utf-8")
-    git("add", "README.md", cwd=repo)
-    git("commit", "-m", "init", cwd=repo)
-    git("push", "-u", "origin", "main", cwd=repo)
-    git("checkout", "-b", "wt/t_d", cwd=repo)
-    (repo / "b.txt").write_text("b\n", encoding="utf-8")
-    git("add", "b.txt", cwd=repo)
-    git("commit", "-m", "b", cwd=repo)
-    tip = git("rev-parse", "wt/t_d", cwd=repo).stdout.strip()
-    # A remote-tracking ref this clone believes in; the remote never had it.
-    git("update-ref", "refs/remotes/origin/wt/t_d", tip, cwd=repo)
-    git("checkout", "main", cwd=repo)
-    wt = repo / ".worktrees" / "t_d"
-    res = git("worktree", "add", "--detach", str(wt), "origin/main", cwd=repo)
-    if res.returncode != 0 or not wt.is_dir():  # pragma: no cover
-        pytest.skip("git worktree add unavailable: %s" % res.stderr)
-    own = _mktask("done worktree card")
-    _set(own, status="done", workspace_kind="worktree", workspace_path=str(wt))
-
-    with kb.connect_closing() as conn:
-        kbw._cleanup_worktree_workspace(own, str(wt), "wt/t_d", conn=conn,
-                                        reason="done")
-    assert not wt.exists()
-    assert git("rev-parse", "--verify", "wt/t_d", cwd=repo).stdout.strip() == tip

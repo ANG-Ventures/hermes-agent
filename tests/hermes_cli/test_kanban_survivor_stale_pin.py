@@ -70,7 +70,7 @@ def test_completion_with_pin_vs_configured_root(home, monkeypatch, pin):
         kinds = [r[0] for r in conn.execute(
             'SELECT kind FROM task_events WHERE task_id=?', (tid,))]
     assert status == 'done'
-    assert 'workspace_held' not in kinds
+    assert 'workspace_survivor' in kinds and 'workspace_held' in kinds  # git data keeps the tree (t_75cd16e1)
 
 
 def test_candidates_are_union_and_never_raise(home, monkeypatch):

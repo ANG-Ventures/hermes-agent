@@ -182,8 +182,7 @@ def test_replaced_identity_that_commits_the_old_bytes_completes(board, remote, t
         "landed": [{"repo_path": str(live), "sha": new_head}]})
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
-    assert _held(board, tid) is None
+    assert ws.exists() and "git checkout" in _held(board, tid)  # git data keeps the tree (t_75cd16e1)
 
 
 def test_replaced_identity_ignoring_only_derived_dirs_completes(board, remote, tmp_path):
@@ -200,7 +199,7 @@ def test_replaced_identity_ignoring_only_derived_dirs_completes(board, remote, t
         "changed_files": ["a/new.py"], "landed": [{"repo_path": str(live), "sha": new_head}]})
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_same_identity_repo_with_ignored_local_files_completes(board, remote, tmp_path):
@@ -220,7 +219,7 @@ def test_same_identity_repo_with_ignored_local_files_completes(board, remote, tm
         "changed_files": ["a/more.py"], "landed": [{"repo_path": str(live), "sha": head}]})
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 # --- P9: vanished repo, ignored by the replacement root, unbound claim --------
@@ -244,11 +243,11 @@ def test_unbound_claim_completes_but_its_cleanup_keeps_ignored_bytes(board, remo
     assert kb.get_task(board, tid).status == "done"
     # ...but it buys no deletion: the vanished repo's bytes are still here.
     assert (a / "lost_impl.py").read_text(encoding="utf-8") == f"UNPUBLISHED_{tid}\n"
-    assert "unbound" in _held(board, tid)
+    assert "git checkout" in _held(board, tid)
 
 
-def test_bound_claim_for_vanished_repo_reclaims(board, remote):
-    """Positive control: per-repository authority bound to the card deletes."""
+def test_bound_claim_for_vanished_repo_completes(board, remote):
+    """Positive control: per-repository authority bound to the card completes it."""
     tid = kb.create_task(board, title="p9 bound")
     remote["headRefName"] = f"operator/{tid}-landed-elsewhere"
     ws, a = _dispatched(board, tid)
@@ -258,5 +257,4 @@ def test_bound_claim_for_vanished_repo_reclaims(board, remote):
                      survivor_pr=PR)
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
-    assert _held(board, tid) is None
+    assert ws.exists() and "git checkout" in _held(board, tid)  # git data keeps the tree (t_75cd16e1)

@@ -4278,7 +4278,9 @@ def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, 
                 preserve(conn, task_id, cleanup=True, workspace=workspace)
                 held = local_hold(workspace)   # read last: a clone made while the capture ran counts
             if held:
-                raise SurvivorUnavailable(f"survivor_unavailable: workspace held: {held}")
+                stored = conn.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?",
+                                      (task_id,)).fetchone()   # an earlier, more specific hold stays the reason
+                raise SurvivorUnavailable((stored and stored[0]) or f"survivor_unavailable: workspace held: {held}")
         shutil.rmtree(workspace)  # noqa: gate-dominance -- caller gates liveness; branches above refuse missing survivor proof
         return True
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
