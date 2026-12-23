@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from tools.process_registry import (
+from terminal_backends.process_registry import (
     _DRAIN_DEADLINE_SECONDS,
     _DRAIN_MAX_BYTES,
     ProcessRegistry,
@@ -143,7 +143,7 @@ def test_reconcile_drain_deadline_when_pipe_never_gaps(incident_session, monkeyp
     """Deterministic incident shape: reads ALWAYS return data — no EOF, no
     would-block gap, ever (the codex-login spinner cadence). The drain must
     stop at its own deadline/byte cap, not rely on the pipe cooperating."""
-    import tools.process_registry as pr_mod
+    import terminal_backends.process_registry as pr_mod
 
     registry, session, proc = incident_session
     real_os_read = os.read

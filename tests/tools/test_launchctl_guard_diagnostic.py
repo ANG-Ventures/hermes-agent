@@ -7,9 +7,9 @@ from tools.terminal_tool_guards import gateway_lifecycle_block
 
 
 def test_bootstrap_rejection_does_not_invent_keepalive(tmp_path, monkeypatch):
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     plist = tmp_path / "com.example.schedule.plist"
     plist.write_bytes(plistlib.dumps({
         "Label": "com.example.schedule",
@@ -65,9 +65,9 @@ def test_interpreter_kill_rejection_names_the_owned_process_route(tmp_path, monk
 def test_submit_and_bootstrap_rejections_name_the_detached_runner(tmp_path, monkeypatch):
     """The refusal names the sanctioned route, so the model runs it instead of asking the
     owner to paste the line (t_a9dbb0cd). Inline and in-script forms; behaviour unchanged."""
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     (tmp_path / "s.sh").write_text("#!/bin/sh\nlaunchctl submit -l com.x.y -- /bin/true\n")
     (tmp_path / "b.sh").write_text("#!/bin/sh\nlaunchctl bootstrap gui/501 /nonexistent/com.x.plist\n")
 

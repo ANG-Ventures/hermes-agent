@@ -309,9 +309,9 @@ def test_detail_reports_hit_for_blocked_and_none_for_allowed():
 
 
 def test_terminal_refusal_names_the_tripping_token(tmp_path, monkeypatch):
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     blocked = gateway_lifecycle_block(
         command=f"echo ok\n{SYSTEMCTL}", env=None, env_type="local", cwd=str(tmp_path),
         workdir=None, session_key="t_4fded0bd",

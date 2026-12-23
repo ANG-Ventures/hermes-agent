@@ -57,7 +57,7 @@ print(r["delegation_id"])
 BOOT = r'''
 import json, sys
 from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 if hasattr(ad, "enqueue_pending_outbox"):
     ad.enqueue_pending_outbox(current_boot_id=sys.argv[1])
 events = []
