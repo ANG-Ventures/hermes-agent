@@ -124,7 +124,9 @@
   {
     "feature": "systemd restart exits 0, darwin/launchd exits 75",
     "tests": [
-      "tests/gateway/test_gateway_shutdown.py::test_gateway_stop_systemd_service_restart_exits_cleanly"
+      "tests/gateway/test_gateway_shutdown.py::test_gateway_stop_systemd_service_restart_exits_cleanly",
+      "tests/gateway/test_gateway_shutdown.py::test_planned_service_exit_issues_no_restart_of_its_own",
+      "tests/gateway/test_gateway_shutdown.py::test_planned_service_exit_is_nonzero_on_macos_even_with_a_systemd_variable"
     ],
     "paths": [
       "gateway/run.py",
@@ -137,8 +139,7 @@
     "parity_census": {"sync": "2026-10-01", "date": "2026-10-03", "fork_sha": "2d966948b0", "upstream_sha": "612d8e44a2", "card": "t_c5133ddc", "verdict": "KEPT-FORK", "evidence": "Fork INVOCATION_ID/darwin exit-code branch in gateway/run_shutdown.py: fork 1, upstream 0. Deliberate deployment divergence (do not upstream), unchanged."},
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "No test of this row runs on macOS: the registered one is skipif(darwin), because this deliberate divergence makes the systemd-0 variant false there. test_planned_service_exit_issues_no_restart_of_its_own asserts exit code 75 on both platforms but reads the ambient INVOCATION_ID, so it goes red under systemd-run --scope or a systemd service (measured t_11272f83, 2026-12-22); it is not registered until it clears that variable. ACTION (fork-side only): add monkeypatch.delenv(\"INVOCATION_ID\", raising=False) there and register it, plus a test that sets sys.platform to darwin AND INVOCATION_ID and asserts 75. Do NOT 'fix' this by porting the branch upstream."
+    ]
   },
   {
     "feature": "hygiene compaction announces in-chat on success",
@@ -169,7 +170,8 @@
     "feature": "moa toolset present and its tool registered",
     "tests": [
       "tests/agent/test_fork_custom_toolsets.py::TestForkCustomToolsetsPresent::test_moa_toolset_resolves_mixture_of_agents",
-      "tests/agent/test_fork_custom_toolsets.py::TestMixtureOfAgentsToolRegistered::test_module_imports_and_self_registers"
+      "tests/agent/test_fork_custom_toolsets.py::TestMixtureOfAgentsToolRegistered::test_module_imports_and_self_registers",
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[moa]"
     ],
     "paths": [
       "toolsets.py",
@@ -367,7 +369,8 @@
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_bridge_dispatch",
       "tests/tools/test_delegate_toolset_scope.py::TestToolsetIntersection::test_strip_blocked_removes_delegation",
       "tests/hermes_cli/test_capability_gap.py::test_drill_shape_through_the_real_scope_branch",
-      "tests/hermes_cli/test_capability_gap.py::test_named_scope_reason_is_recorded_through_tool_executor"
+      "tests/hermes_cli/test_capability_gap.py::test_named_scope_reason_is_recorded_through_tool_executor",
+      "tests/fork_canaries/test_fork_canary_tool_scope_gate.py::test_out_of_scope_call_is_blocked_before_plugins_and_never_runs"
     ],
     "paths": [
       "agent/fork_ext/tool_gate.py",
@@ -383,8 +386,7 @@
     "surfaces": [
       "agent",
       "delegation"
-    ],
-    "coverage_gap": "The 2026-08-30 repoint to test_search_catalog_is_scoped_to_session_toolsets checks catalog filtering only: with either scope check turned off it stays green (t_11272f83, 2026-12-22). The check in agent/tool_executor.py::_unwrap_tool_search_call is guarded by test_drill_shape_through_the_real_scope_branch and test_named_scope_reason_is_recorded_through_tool_executor; the one in model_tools.py by test_drill_shape_through_the_bridge_dispatch. Still open: replacing the pre_tool_block_from_builtin_gate call in agent/tool_executor.py with None leaves every related test green. ACTION: end-to-end canary on that gate."
+    ]
   },
   {
     "feature": "state pure fork helpers preserve denorm gate and platform session search",
@@ -1201,7 +1203,8 @@
     "surfaces": [
       "gateway"
     ],
-    "proposed_canary": "tests/gateway/test_resume_inflight_guidance.py (RED-proven 2026-10-18 t_f34a6e21: `disposition = {}` in place of the _startup_resume_modes read in gateway/run_turn_runner.py -> 1 failed (test_dispatch_site_consumes_the_scheduler_disposition), 8 passed; restored -> 9 passed)"
+    "proposed_canary": "tests/gateway/test_resume_inflight_guidance.py (RED-proven 2026-10-18 t_f34a6e21: `disposition = {}` in place of the _startup_resume_modes read in gateway/run_turn_runner.py -> 1 failed (test_dispatch_site_consumes_the_scheduler_disposition), 8 passed; restored -> 9 passed)",
+    "coverage_gap": "The registered tests read the source for the inflight_note argument: gateway/run_turn_runner.py passing an empty note instead of _describe_inflight_tool_calls(ctx.history) stays green (t_db9527c4, 2026-12-22). ACTION: end-to-end canary, a resumed turn whose request names the unanswered tool call."
   },
   {
     "feature": "kanban PR acceptance gate: the human review lane (`human` / `human:<name>`) reads with the ambient login, never as a profile",
@@ -1317,7 +1320,8 @@
   {
     "feature": "/goal continuation re-fires only after a turn that changed state (write-class tool call) or a human message; read-only/no-tool wakes leave the next nudge to the idle check-in (t_c4ac59ae)",
     "tests": [
-      "tests/gateway/test_goal_continuation_turn_effect.py"
+      "tests/gateway/test_goal_continuation_turn_effect.py",
+      "tests/fork_canaries/test_fork_canary_gateway_turn_wiring.py::test_a_finished_turn_says_whether_it_changed_anything"
     ],
     "paths": [
       "hermes_cli/goal_turn_effects.py",
@@ -1338,7 +1342,8 @@
   {
     "feature": "turn-lease flush window: an inbound while the previous turn still holds the turn lease (slot released, persist/deliver running) is queued, not dispatched; stale holder = invalidated, not superseded; a lease rejection holds the prompts queued behind it (t_d659b247)",
     "tests": [
-      "tests/gateway/test_turn_lease_flush_window.py"
+      "tests/gateway/test_turn_lease_flush_window.py",
+      "tests/fork_canaries/test_fork_canary_gateway_turn_wiring.py::test_the_turn_lease_can_ask_the_gateway_whether_a_turn_was_stopped"
     ],
     "paths": [
       "gateway/turn_lease.py",
@@ -1454,7 +1459,8 @@
       "gateway",
       "discord",
       "telegram"
-    ]
+    ],
+    "coverage_gap": "The source guard does not see a loader reached through a local variable: gateway/run_goals.py::_post_turn_manager calling factory(sid) on the event loop stays green (t_db9527c4, 2026-12-22). ACTION: canary that times the loop while the goal manager loads."
   },
   {
     "feature": "cron preflight caches primary-home profile_routes on the config files' stat signature",
@@ -1955,7 +1961,8 @@
     "tests": [
       "tests/agent/test_redact_secret_served.py",
       "tests/agent/test_redact_served_replies_logs.py",
-      "tests/agent/test_redact_whole_vault.py"
+      "tests/agent/test_redact_whole_vault.py",
+      "tests/fork_canaries/test_fork_canary_served_secret_mask.py::test_a_value_cached_at_gateway_start_stays_masked_after_its_record_is_gone"
     ],
     "paths": [
       "agent/redact.py",
@@ -1973,8 +1980,7 @@
       "cli",
       "gateway",
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run.py::start_gateway._start_vault_mask. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Shape redaction: US SSN and TOTP seeds, private-tracker cookies, PASS= test counters left alone",
@@ -2005,7 +2011,9 @@
       "tests/gateway/test_route_known_stale_session.py",
       "tests/agent/test_fallback_next_seat_banner.py",
       "tests/gateway/test_route_notice_alerts_mute.py",
-      "tests/gateway/test_route_notice_redelivery.py"
+      "tests/gateway/test_route_notice_redelivery.py",
+      "tests/fork_canaries/test_fork_canary_route_note_member_quote.py::test_a_members_route_note_reaches_the_next_member_as_a_quote",
+      "tests/gateway/test_hosted_room_discussion.py::test_member_control_frames_are_relabelled_before_the_next_prompt"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -2048,8 +2056,7 @@
       "gateway",
       "cli",
       "tui"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/hosted_room_discussion.py::<module>. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Sticky fallback: a session that fell back stays on the warm fallback until the return gate opens",
@@ -2060,7 +2067,16 @@
       "tests/agent/test_extra_usage_only_backoff.py",
       "tests/gateway/test_fast_off_command_during_fallback.py",
       "tests/agent/test_switch_model_fallback_prune.py::test_switch_closes_persisted_sticky_episode",
-      "tests/agent/test_fallback_budget_cut_sticky.py"
+      "tests/agent/test_fallback_budget_cut_sticky.py",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_codex_native_compaction_lets_the_session_return_to_its_primary",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_pinned_route_without_capacity_is_not_called_when_a_rung_refuses_the_context",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_rate_limited_pinned_route_is_not_called_when_a_rung_refuses_the_context",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_typed_model_switch_closes_the_fallback_after_the_reply",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_an_in_place_compaction_lets_the_session_return_to_its_primary",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so",
+      "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_reports_a_live_fallback_that_has_no_stored_episode",
+      "tests/run_agent/test_same_pool_fallback.py::test_b_context_rejection_on_a_fallback_rung_does_not_end_the_turn",
+      "tests/gateway/test_model_switch_reply_first.py::test_cached_agent_real_sqlite_has_no_write_before_confirmation[fallback]"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -2089,8 +2105,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/slash_commands.py::GatewaySlashCommandsMixin._clear_fallback_for_user_route, agent/turn_overflow.py::_return_to_pinned_route, agent/conversation_compression.py::compress_context, agent/codex_runtime.py::_record_codex_app_server_compaction. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Capability-gated fallback hops and observed context ceilings (a hop that cannot carry the turn is skipped)",
@@ -2174,7 +2189,11 @@
       "tests/agent/test_confab_notice_compaction_stats.py",
       "tests/agent/test_confab_notice_contract_fixes.py",
       "tests/agent/test_confab_notice_streaming_e2e.py",
-      "tests/tui_gateway/test_confab_notice_render.py"
+      "tests/tui_gateway/test_confab_notice_render.py",
+      "tests/agent/test_confab_notice_e2e.py::TestConfabNoticeEndToEnd::test_db_reloaded_tool_event_is_not_sent_in_iteration_summary",
+      "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_consume_content_window",
+      "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_displace_preserved_summary",
+      "tests/hermes_cli/test_resume_display.py::TestDisplayResumedHistory::test_tool_notice_is_not_misattributed_to_scaffold"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -2200,8 +2219,7 @@
       "gateway",
       "cli",
       "tui"
-    ],
-    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/cli_agent_setup_mixin.py::_collect_resume_entries. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Durable handoff for a turn cut by a provider failure, and /resume-handoff",
@@ -2209,7 +2227,8 @@
       "tests/agent/test_turn_handoff_wiring.py",
       "tests/gateway/test_turn_handoff_session_boundary.py",
       "tests/gateway/test_resume_handoff_command.py",
-      "tests/agent/test_turn_handoff.py"
+      "tests/agent/test_turn_handoff.py",
+      "tests/fork_canaries/test_fork_canary_turn_handoff.py::test_the_next_request_carries_the_cut_turns_work"
     ],
     "paths": [
       "agent/turn_context.py",
@@ -2230,8 +2249,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "No test checks that the cut turn's handoff text reaches the next turn: with agent/turn_context.py::_merge_turn_handoff_context returning its input unchanged, no registered test turned red (t_11272f83, 2026-12-22), and no shipped test was found that catches it. Deleting the consume_handoff_context call itself does turn test_turn_handoff_wiring.py red (it reads the source for the call). ACTION: end-to-end canary, a turn cut by a provider failure whose handoff text reaches the next request."
+    ]
   },
   {
     "feature": "Compaction announcements carry typed before/after stats; manual /compress shows the breakdown and a progress ack",
@@ -2242,7 +2260,10 @@
       "tests/gateway/test_compress_command.py::test_compress_command_granular_model_line_shows_session_reasoning",
       "tests/agent/test_compaction_announce.py",
       "tests/agent/test_compaction_stats_reconcile.py",
-      "tests/agent/test_inturn_compaction_stats_replay.py"
+      "tests/agent/test_inturn_compaction_stats_replay.py",
+      "tests/gateway/test_compress_command.py::test_compress_command_renders_granular_breakdown_on_real_compression",
+      "tests/gateway/test_session_hygiene.py::test_hygiene_msgcount_announces_limit_not_count",
+      "tests/run_agent/test_discord_note_summary_cross_turn_prefix.py::test_compaction_summary_row_replays_unstamped"
     ],
     "paths": [
       "agent/auxiliary_client.py",
@@ -2263,8 +2284,7 @@
       "gateway",
       "cli",
       "tui"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run.py::GatewayRunner._announce_hygiene_compaction, gateway/run.py::_build_gateway_agent_history. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Compression deadlines: no-progress guard never tighter than the aux deadline; hygiene deadline escalation; operator value vs shipped default",
@@ -2301,7 +2321,11 @@
       "tests/agent/test_per_class_skew_calibration.py",
       "tests/agent/test_context_compressor.py",
       "tests/agent/test_context_compressor.py::TestCalibration::test_skew_default_is_identity",
-      "tests/context_engine/test_lcm_calibration_config.py"
+      "tests/context_engine/test_lcm_calibration_config.py",
+      "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_a_new_session_compacts_at_the_threshold_configured_for_its_model",
+      "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_two_compactions_that_free_nothing_stop_the_automatic_retries",
+      "tests/agent/test_compaction_threshold_reresolve.py::test_update_model_reresolves_per_model_threshold",
+      "tests/agent/test_compaction_score_same_request.py"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -2326,8 +2350,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/agent_init.py::_compression_threshold, agent/conversation_compression.py::compress_context. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Codex OAuth pool ownership: single-use refresh transactions, no cross-account adoption",
@@ -2358,7 +2381,8 @@
     "feature": "Codex window policy (codex_context_policy) and the one-time 272K price-tier notice",
     "tests": [
       "tests/agent/test_codex_context_policy.py",
-      "tests/agent/test_codex_tier_notice.py"
+      "tests/agent/test_codex_tier_notice.py",
+      "tests/fork_canaries/test_fork_canary_codex_tier_notice.py::test_the_first_prompt_above_the_tier_is_announced_once"
     ],
     "paths": [
       "agent/auxiliary_client.py",
@@ -2376,14 +2400,14 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/turn_usage.py::record_response_usage. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Model slot names (sol, opus, ...) resolved to a real id per turn",
     "tests": [
       "tests/plugins/blackbox/test_turn_model_slot.py",
-      "tests/agent/test_model_slot_swept_seats.py"
+      "tests/agent/test_model_slot_swept_seats.py",
+      "tests/fork_canaries/test_fork_canary_model_slots.py::test_the_next_turn_is_sent_to_the_slots_new_model"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -2404,8 +2428,7 @@
       "cli",
       "cron",
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/turn_context.py::build_turn_context. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "One model registry resolver for every writer that persists a model id; built-in id identity",
@@ -2420,7 +2443,13 @@
       "tests/agent/test_model_registry_meta_view.py",
       "tests/agent/test_model_registry_price_tiers.py",
       "tests/hermes_cli/test_model_registry_placeholder_catalog.py",
-      "tests/tools/test_delegate_tool_fork_entrypoint.py"
+      "tests/tools/test_delegate_tool_fork_entrypoint.py",
+      "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_cron_preflight_checks_the_credential_for_the_id_the_job_runs_on",
+      "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_create_says_which_slot_it_stored",
+      "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_edit_says_which_slot_it_stored",
+      "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_retired_id_rewritten_and_logged_with_caller",
+      "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_oneshot_path_sends_the_successor",
+      "tests/hermes_cli/test_slot_canonical_writers.py::test_batch_set_model_keeps_stdout_one_record_per_card"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -2470,7 +2499,7 @@
       "cron",
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): cron/scheduler_preflight.py::_preflight_check_provider_key, hermes_cli/main.py::_rewrite_retired_cli_model, hermes_cli/kanban.py::_cmd_create, hermes_cli/kanban.py::_cmd_edit, hermes_cli/kanban_db.py::_model_override_comments. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/kanban_db.py::_model_override_comments. ACTION: end-to-end canary."
   },
   {
     "feature": "Worker/cron flagship policy: Fable and Mythos restrictions at create and dispatch",
@@ -2480,7 +2509,11 @@
       "tests/hermes_cli/test_kanban_pinned_sub_refusal.py",
       "tests/cron/test_cron_never_runs_on_fable.py",
       "tests/tools/test_async_delegation_kanban_runtime.py",
-      "tests/agent/test_fable_reserved_pin_fallback_t_7aee352b.py"
+      "tests/agent/test_fable_reserved_pin_fallback_t_7aee352b.py",
+      "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_json_marks_the_flagship_route",
+      "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_text_marks_the_flagship_route",
+      "tests/hermes_cli/test_kanban_sub_pin_optin.py::test_cli_set_model_pin_accepted_with_flag_refused_without",
+      "tests/gateway/test_kanban_route_announce.py::test_spawn_route_summary_names_each_task_route"
     ],
     "paths": [
       "cron/fork_ext/fable_refusal.py",
@@ -2508,13 +2541,13 @@
       "kanban",
       "cron",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_output.py::_pin_badge, gateway/kanban_watchers.py::_format_spawn_routes. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Custom providers declare reasoning_efforts; a \"does not offer\" 400 retries on the same provider",
     "tests": [
-      "tests/agent/test_custom_provider_efforts.py"
+      "tests/agent/test_custom_provider_efforts.py",
+      "tests/agent/test_error_classifier.py::TestClassifyApiError::test_reasoning_field_rejection_is_reasoning_mandatory"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -2538,7 +2571,9 @@
       "tests/gateway/test_reasoning_persistent.py",
       "tests/agent/test_persistent_reasoning.py",
       "tests/gateway/test_reasoning_persistent_run_sync.py",
-      "tests/agent/transports/test_codex_app_server_persistent.py"
+      "tests/agent/transports/test_codex_app_server_persistent.py",
+      "tests/fork_canaries/test_fork_canary_persistent_reasoning.py::test_a_child_gets_the_parents_effort_but_never_its_persistent_mode",
+      "tests/agent/test_persistent_reasoning.py::test_fork_and_background_review_drop_persistent"
     ],
     "paths": [
       "agent/background_review.py",
@@ -2576,8 +2611,7 @@
       "cli",
       "gateway",
       "tui"
-    ],
-    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, 2026-12-22): tools/delegate_tool_config.py::_resolve_child_runtime. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Preserved thinking on relays: per-provider flag and contiguous thinking window",
@@ -2611,7 +2645,10 @@
     "tests": [
       "tests/agent/test_anthropic_limits_catalog.py",
       "tests/agent/test_image_eviction_policy.py",
-      "tests/agent/test_request_body_budget.py"
+      "tests/agent/test_request_body_budget.py",
+      "tests/fork_canaries/test_fork_canary_request_body_preflight.py::test_oversized_request_is_shrunk_before_hooks_and_the_user_is_told_why",
+      "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_routes_to_image_remediation_not_compression",
+      "tests/agent/test_413_compression.py::TestHTTP413Compression::test_provider_body_413_without_images_fails_once_with_actionable_telemetry"
     ],
     "paths": [
       "agent/anthropic_adapter.py",
@@ -2634,7 +2671,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/turn_api_request.py::build_api_request, agent/turn_api_error.py::handle_api_error, agent/turn_api_call.py::perform_api_call. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): agent/turn_api_call.py::perform_api_call. ACTION: end-to-end canary."
   },
   {
     "feature": "Documents priced per page and audio per second in token estimates",
@@ -2731,7 +2768,12 @@
       "tests/agent/test_model_metadata_local_ctx.py::TestRelayLaneSkipsLocalReprobe::test_relay_lane_with_known_window_makes_no_http_call",
       "tests/tools/test_delegate_child_cache_ttl.py::test_explicit_1h_kept_on_subscription_lane",
       "tests/agent/test_banner_quota_cause_and_seat_bound.py",
-      "tests/agent/test_wait_notice_capacity.py"
+      "tests/agent/test_wait_notice_capacity.py",
+      "tests/fork_canaries/test_fork_canary_relay_door_lane_identity.py::test_a_credit_lane_door_failure_leaves_the_pooled_lanes_usable",
+      "tests/run_agent/test_relay_door_503.py::test_door_503_past_the_budget_fails_over_once_to_the_first_non_door_route",
+      "tests/run_agent/test_same_pool_fallback.py::test_a_drain_past_the_wait_skips_every_same_pool_lane",
+      "tests/run_agent/test_same_pool_fallback.py::test_c_pool_exhaustion_skips_same_pool_lanes_for_that_model",
+      "tests/agent/test_pinned_face_quota_429.py::test_a_pinned_quota_model_does_not_skip_the_pool"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -2753,8 +2795,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/chat_completion_helpers.py::_behind_down_door, agent/chat_completion_helpers.py::_mark_door_down. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Recursive deletes of the Hermes home's protected roots refused",
@@ -2855,7 +2896,9 @@
       "tests/agent/test_curator.py::test_own_profile_skill_at_31_days_is_not_archived",
       "tests/agent/test_curator.py::test_fleet_tree_windows_come_from_skill_tier_not_config",
       "tests/agent/test_skill_split.py",
-      "tests/test_curator_security_fixes.py"
+      "tests/test_curator_security_fixes.py",
+      "tests/fork_canaries/test_fork_canary_curator_skill_split.py::test_curator_run_splits_the_oversized_skill_and_says_so",
+      "tests/fork_canaries/test_fork_canary_curator_skill_split.py::test_curator_dry_run_reports_the_split_and_writes_nothing"
     ],
     "paths": [
       "agent/curator.py",
@@ -2872,8 +2915,7 @@
     "surfaces": [
       "cron",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/curator.py::_split_agent_tree. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Tool guardrails: per-turn caps deny only the capped tool, the turn continues; a delegated child is told its iteration cap",
@@ -2904,7 +2946,14 @@
     "tests": [
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py",
       "tests/agent/test_empty_tool_name_loop_dampening.py",
-      "tests/agent/test_tool_result_call_order.py"
+      "tests/agent/test_tool_result_call_order.py",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_budget_replaced_tool_result_reload_replays_what_was_sent",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_persisted_corruption_marker_clears_the_stored_sidecar",
+      "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
@@ -2959,7 +3008,9 @@
   {
     "feature": "Prior-turn multimodal payloads expire from the request",
     "tests": [
-      "tests/agent/test_multimodal_turn_lifecycle.py"
+      "tests/agent/test_multimodal_turn_lifecycle.py",
+      "tests/agent/test_tool_call_incremental_persistence.py::test_flush_sanitized_active_user_and_tool_rows_do_not_append_duplicates",
+      "tests/agent/test_413_compression.py::TestHTTP413Compression::test_live_and_rebuilt_anthropic_history_share_prior_image_projection"
     ],
     "paths": [
       "agent/session_persistence.py",
@@ -3036,7 +3087,11 @@
       "tests/cli/test_service_tier_parse.py",
       "tests/agent/test_switch_model_request_overrides.py",
       "tests/cli/test_codex_service_tier_table.py::test_fallback_rung_slot_service_tier_through_config_loader",
-      "tests/run_agent/test_service_tier_route_change.py"
+      "tests/run_agent/test_service_tier_route_change.py",
+      "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_tui_reads_back_the_word_for_the_live_tier",
+      "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_reaches_the_wire",
+      "tests/fork_canaries/test_fork_canary_service_tier_contracts.py::test_api_request_tier_is_dropped_on_a_route_that_does_not_sell_it",
+      "tests/tui_gateway/test_fast_session_scope.py::TestConfigGetFastSessionScope::test_reads_prebuild_pin"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -3071,14 +3126,17 @@
       "cli",
       "tui"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tui_gateway/methods_config.py::_cfg_get_fast, gateway/platforms/api_server.py::APIServerAdapter._create_agent, hermes_cli/fast_mode_contracts.py::ultrafast_contract_accepts. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/fast_mode_contracts.py::ultrafast_contract_accepts. ACTION: end-to-end canary."
   },
   {
     "feature": "Per-stage timing logs for agent build and the post-loop turn tail",
     "tests": [
       "tests/agent/test_turn_step_timing.py",
       "tests/agent/test_build_stage_clock.py",
-      "tests/agent/test_cross_process_turn_lease.py"
+      "tests/agent/test_cross_process_turn_lease.py",
+      "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_agent_build_line_names_each_stage_and_the_tool_sub_stages",
+      "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_turn_tail_line_includes_the_final_reply_flush",
+      "tests/fork_canaries/test_fork_canary_stage_timing_logs.py::test_gateway_post_run_line_names_both_steps"
     ],
     "paths": [
       "agent/agent_init.py",
@@ -3101,8 +3159,7 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/agent_init.py::init_agent, agent/turn_final_response.py::finish_text_response, gateway/run_turn_runner.py::TurnRunner.run_sync, model_tools.py::_compute_tool_definitions. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Failover classes: malformed-conversation 400 never cascades; Retry-After honoured on 503/529",
@@ -3275,7 +3332,11 @@
       "tests/plugins/memory/test_mem0_capture_router_op_binary.py",
       "tests/plugins/memory/test_mem0_capture_router_retry.py",
       "tests/plugins/memory/test_mem0_selfhost.py",
-      "tests/plugins/memory/test_mem0_temporal.py"
+      "tests/plugins/memory/test_mem0_temporal.py",
+      "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_turns_world_facts_are_filed_by_the_capture_router",
+      "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_half_configured_router_keeps_the_profiles_turns_off_the_shared_queue",
+      "tests/fork_canaries/test_fork_canary_mem0_capture.py::test_a_secret_extracted_from_a_turn_is_forgotten_and_never_recalled",
+      "tests/agent/test_background_review_mem0_remember.py::test_secret_shaped_fact_is_refused_before_any_network_call"
     ],
     "paths": [
       "plugins/memory/mem0/__init__.py",
@@ -3302,7 +3363,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): plugins/memory/mem0/__init__.py::Mem0MemoryProvider._build_capture_router, plugins/memory/mem0/__init__.py::Mem0MemoryProvider._capture_router_config_error, plugins/memory/mem0/__init__.py::Mem0MemoryProvider._get_capture_pipeline, plugins/memory/mem0/__init__.py::Mem0MemoryProvider.remember, plugins/memory/mem0/__init__.py::Mem0MemoryProvider.initialize (_gbrain_enabled forced off), plugins/memory/mem0/capture_scrub.py::filter_facts (secret scrub passes everything), plugins/memory/mem0/__init__.py::Mem0MemoryProvider.__init__ (load_history_hint_config, load_gbrain_config). ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83. capture_retention.py, capture_experience.py and history_hint.py are tested only by plugins/memory/mem0/test_*.py. Those files sit outside tests/, so no conftest isolates the home and one of them writes under the real ~/.hermes; six do not collect. They are not registered. ACTION: move them under tests/plugins/memory/."
+    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): plugins/memory/mem0/__init__.py::Mem0MemoryProvider.initialize (_gbrain_enabled forced off), plugins/memory/mem0/__init__.py::Mem0MemoryProvider.__init__ (load_history_hint_config, load_gbrain_config). ACTION: end-to-end canary. capture_retention.py, capture_experience.py and history_hint.py are tested only by plugins/memory/mem0/test_*.py. Those files sit outside tests/, so no conftest isolates the home and one of them writes under the real ~/.hermes; six do not collect. They are not registered. ACTION: move them under tests/plugins/memory/."
   },
   {
     "feature": "Cron lanes: no_agent scripts run in their own runner process, not in the gateway",
@@ -3345,7 +3406,12 @@
       "tests/cron/test_runtime_state_split.py",
       "tests/cron/test_claim_heartbeat_lock_free.py",
       "tests/cron/test_cron_definitions_only.py",
-      "tests/cron/test_mirror_flush_single_flight.py"
+      "tests/cron/test_mirror_flush_single_flight.py",
+      "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[list]",
+      "tests/fork_canaries/test_fork_canary_cron_store_pair.py::test_install_from_a_live_store_pauses_the_jobs_and_leaves_the_author_store_alone[id-keyed]",
+      "tests/hermes_cli/test_profile_distribution.py::TestInstall::test_install_pauses_shipped_cron_jobs_and_skips_runtime_state",
+      "tests/hermes_cli/test_profile_distribution.py::TestUpdate::test_update_merges_cron_jobs_without_losing_local_state",
+      "tests/cron/test_store_pair_lint.py::test_no_pair_file_handling_outside_store_pair"
     ],
     "paths": [
       "cron/jobs.py",
@@ -3366,8 +3432,7 @@
     "surfaces": [
       "cron",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/profile_distribution.py::_merge_cron_store. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Cron lifecycle journal: pause, resume, edit and vanished-job evidence; a pause names its reason",
@@ -3427,7 +3492,13 @@
       "tests/gateway/test_delivery_ledger.py::TestFailedDayReport::test_crossing_threshold_files_exactly_one_item_naming_the_chat",
       "tests/cron/test_cron_alerts_audience_gate.py",
       "tests/cron/test_cron_logs_audience_gate.py",
-      "tests/cron/test_cron_logs_digest_gate.py"
+      "tests/cron/test_cron_logs_digest_gate.py",
+      "tests/gateway/test_route_notice_alerts_mute.py::test_route_notice_in_logs_writes_agent_log_and_posts_nothing",
+      "tests/cron/test_cron_alerts_audience_gate.py::test_agent_audience_alerts_row_goes_to_inbox_not_posted",
+      "tests/cron/test_cron_logs_audience_gate.py::test_agent_row_writes_one_log_row_and_posts_nothing",
+      "tests/cron/test_cron_logs_digest_gate.py::test_green_no_agent_logs_row_is_spooled_not_posted",
+      "tests/gateway/test_wake_budget_and_digest.py::test_deadman_page_for_a_queued_card_takes_no_slot_and_is_recorded_once",
+      "tests/gateway/test_kanban_wake_coalescing.py::test_cap_refusal_files_one_inbox_item_per_episode"
     ],
     "paths": [
       "cron/fork_ext/alerts_audience_gate.py",
@@ -3450,8 +3521,7 @@
     "surfaces": [
       "cron",
       "discord"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/response_filters.py::write_route_notice_agent_log, gateway/wake.py::record_deadman_suppression, gateway/wake.py::record_wake_refusal. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Failed no_agent runs quote the script's FINDINGS; rc 76 is deferred; a declared findings_rc is not a failure",
@@ -3501,7 +3571,10 @@
       "tests/cron/test_scheduler.py",
       "tests/cron/test_job_fallback_chain.py",
       "tests/cron/test_cron_fallback_alert.py",
-      "tests/cron/test_codex_execution_paths.py::test_cron_per_job_api_max_retries_override"
+      "tests/cron/test_codex_execution_paths.py::test_cron_per_job_api_max_retries_override",
+      "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_uses_job_declared_chain",
+      "tests/cron/test_init_fallback_job_chain.py::test_init_fallback_without_job_chain_keeps_global_chain",
+      "tests/cron/test_cron_pinned_job_fallback.py::test_pinned_job_dns_blip_does_not_land_on_the_global_chain"
     ],
     "paths": [
       "cron/scheduler.py",
@@ -3513,13 +3586,13 @@
     "absorbed_date": null,
     "surfaces": [
       "cron"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): cron/scheduler.py::_job_fallback_chain. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "hermes cron run <id or name> --wait runs one job synchronously",
     "tests": [
-      "tests/cron/test_run_job_now.py"
+      "tests/cron/test_run_job_now.py",
+      "tests/hermes_cli/test_cron_cli_exit_status.py::test_cron_run_wait_missing_job_exits_nonzero"
     ],
     "paths": [
       "cron/scheduler.py",
@@ -3574,7 +3647,7 @@
       "gateway",
       "cron"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): cron/lifecycle_guard.py::_systemd_self_unit, cron/lifecycle_guard.py::_profile_derived_self_names. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): cron/lifecycle_guard.py::_systemd_self_unit, cron/lifecycle_guard.py::_profile_derived_self_names. ACTION: end-to-end canary."
   },
   {
     "feature": "Transient provider capacity on a recurring job does not page; code-formatted [SILENT] is silence",
@@ -3597,7 +3670,9 @@
   {
     "feature": "model=auto pins a new cron to the creating agent's model",
     "tests": [
-      "tests/tools/test_cron_auto_model.py"
+      "tests/tools/test_cron_auto_model.py",
+      "tests/fork_canaries/test_fork_canary_cron_auto_model.py::test_auto_stores_the_creating_agents_own_model[model-auto]",
+      "tests/fork_canaries/test_fork_canary_cron_auto_model.py::test_auto_stores_the_creating_agents_own_model[config-default-auto]"
     ],
     "paths": [
       "agent/turn_context.py",
@@ -3614,7 +3689,7 @@
     "surfaces": [
       "cron"
     ],
-    "coverage_gap": "Removing the _publish_cron_auto_model(agent) call in agent/turn_context.py leaves tests/tools/test_cron_auto_model.py green (t_11272f83, 2026-12-22): the tests set the agent model themselves. ACTION: end-to-end canary, a real turn that creates a cron with model=auto."
+    "coverage_gap": "Removing one of the two publishers of the creating agent's model (agent/turn_context.py::_publish_cron_auto_model, agent/tool_executor.py::_execute_with_agent_model) stays green, because the other stores the same model; removing both turns test_fork_canary_cron_auto_model.py red (t_db9527c4, 2026-12-22)."
   },
   {
     "feature": "User follow-ups and queued items survive a gateway restart (spool and one replay)",
@@ -3729,7 +3804,11 @@
     "feature": "Checkout admission hold: consumers of one shared checkout do not start turns while it moves",
     "tests": [
       "tests/gateway/test_checkout_admission.py",
-      "tests/hermes_cli/test_kanban_c7_slice_a.py"
+      "tests/hermes_cli/test_kanban_c7_slice_a.py",
+      "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_message_during_a_hold_gets_the_maintenance_reply_and_no_turn",
+      "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_cron_dispatch_is_refused_during_a_hold",
+      "tests/fork_canaries/test_fork_canary_cron_dispatch_gate_wiring.py::test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed[checkout-hold]",
+      "tests/fork_canaries/test_fork_canary_cron_dispatch_gate_wiring.py::test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed[drain]"
     ],
     "paths": [
       "gateway/checkout_admission.py",
@@ -3749,8 +3828,7 @@
     "surfaces": [
       "gateway",
       "tui"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run.py::GatewayRunner._checkout_admission_gate. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "A user who gets a turn-error notice pages the operator; a watchdog-cut turn tells the person",
@@ -3924,7 +4002,16 @@
       "tests/gateway/test_user_stopped_never_resumes.py",
       "tests/gateway/test_stop_resume_nonstop_race.py",
       "tests/gateway/test_stop_clears_pending_clarify.py",
-      "tests/gateway/test_stop_marker_slow_write_attribution.py"
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_holder_never_stalls_the_marker_inside_its_transaction",
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_stop_does_not_mark_replacement_after_transcript_read",
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_busy_stop_binds_before_interrupt_hook_await",
+      "tests/gateway/test_user_stopped_never_resumes.py::test_stopped_mid_tool_turn_is_never_resumed",
+      "tests/gateway/test_stop_resume_nonstop_race.py::test_older_resume_does_not_erase_newer_stop",
+      "tests/gateway/test_stop_resume_nonstop_race.py::test_stale_stop_landing_after_resume_does_not_relatch",
+      "tests/gateway/test_stop_clears_pending_clarify.py::test_stop_cancels_pending_clarify",
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_fast_marker_write_names_no_holder",
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_marker_write_is_bound_to_the_session_stop_saw",
+      "tests/gateway/test_stop_marker_slow_write_attribution.py::test_stop_stages_carry_store_substages_and_invoke_lag"
     ],
     "paths": [
       "gateway/run.py",
@@ -3946,7 +4033,8 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ]
+    ],
+    "coverage_gap": "Left out by name: tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return (red on pool hosts and on main, where SQLite 3.46.1 runs without WAL; not a canary). A new test in that file must be added here by hand."
   },
   {
     "feature": "agent.resume_interrupted_turns=always and the resume interlock after a restart",
@@ -3980,7 +4068,9 @@
   {
     "feature": "background_process_agent_notify (default off) and the NO_REPLY hint on completion turns",
     "tests": [
-      "tests/gateway/test_completion_silence_hint.py"
+      "tests/gateway/test_completion_silence_hint.py",
+      "tests/tools/test_watch_patterns.py::TestPerSessionRateLimit::test_strike_limit_disable_requires_the_exit_notice",
+      "tests/tools/test_watch_patterns.py::TestLifetimeCap::test_sparse_matches_disable_after_lifetime_cap"
     ],
     "paths": [
       "gateway/run.py",
@@ -3998,7 +4088,8 @@
     "surfaces": [
       "gateway",
       "cli"
-    ]
+    ],
+    "coverage_gap": "Broken on main, so no test can be registered yet: tools/terminal_tool.py passes completion_required to tools/terminal_tool_background.py::spawn_background_process, which has no such parameter, so the bot DM delivery in tools/bot_mode_dm.py raises TypeError (read by t_3fb9a858 and t_db9527c4, 2026-12-22). The fix is on branch parity/s2/lane-08. ACTION: land it with a test and register that."
   },
   {
     "feature": "Voice notes: transient STT retried, terminal failure visible, a note cut by /stop is carried",
@@ -4038,8 +4129,7 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run_busy.py::GatewayBusySessionMixin._queued_watch_notification_count. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Internal events never impersonate the user and reuse the pinned session context; /branch child keeps the parent's prefix",
@@ -4116,7 +4206,9 @@
   {
     "feature": "Dead running-agent reaper and per-session quiescence",
     "tests": [
-      "tests/gateway/test_quiescence_reaper.py"
+      "tests/gateway/test_quiescence_reaper.py",
+      "tests/fork_canaries/test_fork_canary_gateway_turn_wiring.py::test_a_running_turn_is_known_to_the_reaper_by_its_task",
+      "tests/gateway/test_quiescence_task_tracking.py::test_persist_active_agents_writes_keys"
     ],
     "paths": [
       "gateway/run.py",
@@ -4129,7 +4221,8 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ]
+    ],
+    "coverage_gap": "Nothing checks that the reaper is started: with the _reap_dead_running_agents_loop task removed from gateway/run_startup.py every registered test stays green (t_db9527c4, 2026-12-22). ACTION: end-to-end canary on gateway start."
   },
   {
     "feature": "Footer, /status and /context never show -1 or a pre-compaction figure; msgs field",
@@ -4137,7 +4230,15 @@
       "tests/gateway/test_stale_prompt_tokens_readers.py",
       "tests/gateway/test_footer_consumer_in_turn.py",
       "tests/gateway/test_runtime_footer.py::test_format_footer_messages_count_and_limit",
-      "tests/gateway/test_runtime_footer.py::test_format_footer_messages_count_only_when_no_limit"
+      "tests/gateway/test_runtime_footer.py::test_format_footer_messages_count_only_when_no_limit",
+      "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+      "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one",
+      "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message",
+      "tests/fork_canaries/test_fork_canary_context_command.py::test_context_after_a_compaction_without_estimate_never_shows_the_stored_figure",
+      "tests/gateway/test_stale_prompt_tokens_readers.py::test_status_after_compaction_shows_post_compaction_estimate",
+      "tests/gateway/test_stale_prompt_tokens_readers.py::test_status_after_compaction_without_estimate_never_falls_back_to_stored",
+      "tests/gateway/test_stale_prompt_tokens_readers.py::test_status_stored_negative_sentinel_is_not_rendered",
+      "tests/gateway/test_stale_prompt_tokens_readers.py::test_context_after_compaction_shows_post_compaction_estimate"
     ],
     "paths": [
       "gateway/run_turn.py",
@@ -4153,8 +4254,7 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "channel_overrides '*' default and the PLATFORM TOKEN MISSING log",
@@ -4189,7 +4289,11 @@
     "tests": [
       "tests/gateway/test_discord_dead_home_wake.py",
       "tests/gateway/test_admitted_completion_sweep.py",
-      "tests/gateway/test_async_delegation_receipt_hygiene.py"
+      "tests/gateway/test_async_delegation_receipt_hygiene.py",
+      "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_lost_in_memory_reaches_the_chat_again",
+      "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_in_the_transcript_is_settled_and_not_repeated",
+      "tests/gateway/test_discord_dead_home_wake.py::test_wake_into_dead_group_channel_runs_no_turn",
+      "tests/gateway/test_discord_dead_home_wake.py::test_dead_thread_under_live_parent_is_detected"
     ],
     "paths": [
       "gateway/admitted_completion_sweep.py",
@@ -4205,8 +4309,7 @@
     "surfaces": [
       "gateway",
       "discord"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/run_notifications.py::GatewayNotificationsMixin._async_delegation_watcher. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Webhook deliver_only failures retryable under the same id; api_server bind waits out TIME_WAIT",
@@ -4267,7 +4370,15 @@
     "feature": "Send targets: subagent and in-turn bare sends go to the origin chat, plugin commands get the channel",
     "tests": [
       "tests/gateway/test_cron_session_contextvar.py",
-      "tests/gateway/test_plugin_command_channel_context.py"
+      "tests/gateway/test_plugin_command_channel_context.py",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_chat_turn]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_subagent]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]",
+      "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged",
+      "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context"
     ],
     "paths": [
       "tools/send_message_tool.py"
@@ -4280,13 +4391,13 @@
       "gateway",
       "discord",
       "telegram"
-    ],
-    "coverage_gap": "The origin routing of a bare send or react, for a subagent and for a turn whose origin cannot be resolved, has no registered test: tests/tools/test_send_message_origin.py and tests/tools/test_subagent_send_origin.py skip as whole modules when python-telegram-bot is absent, which is the plain lane. Ignoring the send-origin in tools/send_message_tool.py::_interactive_origin, or not binding it in tools/delegate_tool.py, leaves every registered test green. ACTION: make those two files run without python-telegram-bot, then register them."
+    ]
   },
   {
     "feature": "Discord per-profile slash menu scope with stale-command cleanup",
     "tests": [
-      "tests/gateway/test_discord_slash_scope.py"
+      "tests/gateway/test_discord_slash_scope.py",
+      "tests/gateway/test_discord_slash_commands.py::test_registration_applies_the_profiles_slash_scope"
     ],
     "paths": [
       "plugins/platforms/discord/adapter.py",
@@ -4514,7 +4625,11 @@
       "tests/hermes_cli/test_kanban_worktree_port.py",
       "tests/hermes_cli/test_placement_cpu_saturable.py",
       "tests/hermes_cli/test_placement_host_inventory.py",
-      "tests/hermes_cli/test_placement_work_estimate.py"
+      "tests/hermes_cli/test_placement_work_estimate.py",
+      "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_worker_boot_remembers_its_host_when_env_files_drop_the_placement",
+      "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_card_is_not_started_on_a_host_that_lacks_its_skills_capability",
+      "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_spawned_worker_is_told_the_cards_requirements_and_route_hash",
+      "tests/fork_canaries/test_fork_canary_kanban_placement.py::test_create_stores_a_portable_worktree_and_says_so"
     ],
     "paths": [
       "hermes_cli/cli_single_query.py",
@@ -4562,8 +4677,7 @@
     "absorbed_date": null,
     "surfaces": [
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/main.py::_capture_kanban_placement, hermes_cli/kanban_db_dispatch.py::_attached_skill_gap, hermes_cli/kanban_db_dispatch.py::_default_spawn, hermes_cli/kanban.py::_cmd_create. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban Studio default-deny: a card starts on the Studio only for a named capability",
@@ -4656,7 +4770,10 @@
       "tests/hermes_cli/test_kanban_priority_door.py",
       "tests/hermes_cli/test_kanban_proc_bounds.py",
       "tests/hermes_cli/test_kanban_resources.py",
-      "tests/hermes_cli/test_kanban_worker_cpu_priority.py"
+      "tests/hermes_cli/test_kanban_worker_cpu_priority.py",
+      "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_resource_verb_records_lists_and_holds_the_closeout",
+      "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_edit_asap_marks_the_card_for_an_operator_only",
+      "tests/hermes_cli/test_kanban_memory_guard_fwa.py::test_fleet_admission_with_the_load_gate_off_keeps_the_memory_guards"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -4685,7 +4802,7 @@
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_resource, hermes_cli/kanban_db.py::SqliteRecordStore.set_asap, hermes_cli/kanban_db_dispatch.py::fleet_admission_active, hermes_cli/kanban_db.py::_notify_orphan_sweep. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/kanban_db.py::_notify_orphan_sweep. ACTION: end-to-end canary."
   },
   {
     "feature": "Kanban dispatch pause, fleet pause hold, drained and unknown pins",
@@ -4703,7 +4820,9 @@
       "tests/tui_gateway/test_kanban_dispatch_pause_web.py",
       "tests/hermes_cli/test_kanban_worker_pool.py::test_drained_pin_wait_posts_one_logs_line_after_15_min",
       "tests/hermes_cli/test_kanban_worker_pool.py::test_drained_pin_latch_survives_a_tick_the_card_is_missing_from",
-      "tests/hermes_cli/test_kanban_worker_pool.py::test_unknown_pin_blocks_the_card_naming_the_accepted_spellings"
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_unknown_pin_blocks_the_card_naming_the_accepted_spellings",
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_prose_host_line_with_a_pool_is_refused",
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_typo_pin_is_refused_with_one_comment_per_park"
     ],
     "paths": [
       "gateway/kanban_watchers_common.py",
@@ -4725,8 +4844,7 @@
     "absorbed_date": null,
     "surfaces": [
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban survivors: work is captured to a durable git ref before a workspace is reclaimed",
@@ -4803,7 +4921,25 @@
       "tests/hermes_cli/test_kanban_survivor_stale_bases.py",
       "tests/hermes_cli/test_kanban_survivor_storage.py",
       "tests/hermes_cli/test_kanban_survivor_walk_bound.py",
-      "tests/kanban/test_workspace_reclaim.py"
+      "tests/kanban/test_workspace_reclaim.py",
+      "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_complete_refuses_a_superseder_that_lacks_the_prs_content",
+      "tests/fork_canaries/test_fork_canary_kanban_survivors.py::test_reclaim_workspaces_captures_the_tree_before_deleting_it",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk",
+      "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url",
+      "tests/hermes_cli/test_kanban_clone.py::test_cli_dispatch_skips_kanban_db",
+      "tests/hermes_cli/test_kanban_clone.py::test_cli_forwards_the_git_clone_options_workers_use",
+      "tests/hermes_cli/test_kanban_clone.py::test_filter_is_kept_when_there_is_no_mirror",
+      "tests/hermes_cli/test_kanban_clone.py::test_public_mirror_owner_clone_borrows_from_a_mirror",
+      "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_pushes_not_pushed_survivor_and_comments_ref",
+      "tests/kanban/test_workspace_reclaim.py::test_held_done_card_is_captured_verified_and_deleted",
+      "tests/kanban/test_workspace_reclaim.py::test_capture_whose_sha_does_not_verify_keeps_the_tree",
+      "tests/kanban/test_workspace_reclaim.py::test_tree_changed_after_capture_is_held",
+      "tests/fork_canaries/test_fork_canary_kanban_survivor_push.py::test_archive_command_pushes_unpublished_work_before_deleting_it",
+      "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_failure_is_commented_and_never_blocks",
+      "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_archive_push_keeps_remote_url_out_of_argv",
+      "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_ignores_preconfigured_alias_on_the_workspace_repo[pushurl]",
+      "tests/hermes_cli/test_kanban_survivor_push_not_pushed.py::test_push_ignores_preconfigured_alias_on_the_workspace_repo[url]",
+      "tests/agent/lsp/test_workspace_release.py::test_workspace_removal_releases_only_its_language_servers"
     ],
     "paths": [
       "hermes_cli/kanban.py",
@@ -4821,14 +4957,14 @@
       "hermes_cli/kanban_superseded_open.py",
       "hermes_cli/kanban_survivor.py"
     ],
-    "why": "A finished card's workspace was deleted with unpushed work in it. The survivor capture runs on completion and before every cleanup. Audit t_11272f83, id K05.",
+    "why": "A finished card's workspace was deleted with unpushed work in it. The survivor capture runs on completion and before every cleanup. Audit t_11272f83, id K05. tests/hermes_cli/test_kanban_carry_background.py is registered test by test: a new test in that file must be added here by hand.",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_complete, hermes_cli/kanban_ops.py::_cmd_reclaim_workspaces, hermes_cli/kanban_parser.py::_base_check_setup, hermes_cli/kanban_parser.py::_clone_setup, hermes_cli/kanban_db_workspace.py::_cleanup_worktree_workspace. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83. Left out by name: tests/hermes_cli/test_kanban_carry_background.py::test_over_the_old_caps_is_carried (timing test, not a canary: it goes red on a loaded host) and test_three_gib_120k_entries_is_carried_and_the_tick_returns_fast in the same file (opt-in, skips unless CARRY_BIG_FIXTURE=1)."
+    "coverage_gap": "Left out by name: tests/hermes_cli/test_kanban_carry_background.py::test_over_the_old_caps_is_carried (timing test, not a canary: it goes red on a loaded host) and test_three_gib_120k_entries_is_carried_and_the_tick_returns_fast in the same file (opt-in, skips unless CARRY_BIG_FIXTURE=1)."
   },
   {
     "feature": "Kanban PR handoff gates: open PR is review, freshness, one card per PR, head drift, draft hold, after-merge edges",
@@ -4847,7 +4983,20 @@
       "tests/hermes_cli/test_kanban_pr_freshness.py",
       "tests/hermes_cli/test_kanban_pr_freshness_draft_flip.py",
       "tests/hermes_cli/test_kanban_pr_intent.py",
-      "tests/hermes_cli/test_kanban_pr_proof.py"
+      "tests/hermes_cli/test_kanban_pr_proof.py",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[complete]",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_handoff_citing_an_old_head_is_refused_by_name[request-review]",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_link_tool_tells_the_model_what_the_edge_waits_for",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_notifier_reads_pr_state_so_a_merged_card_is_not_posted_as_a_block",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_fork_head_with_same_branch_name_uses_push_time_not_base_start_head",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_incident_replay_pr_at_32m_kill_at_90m_is_review",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_no_start_head_fresh_push_is_review",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_old_commit_pushed_during_run_is_a_handback",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_pr_head_differs_from_start_head_is_review",
+      "tests/hermes_cli/test_kanban_timeout_handback.py::test_pr_on_page_two_is_found",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_home_lint_names_a_done_card_whose_pr_is_still_open",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk",
+      "tests/hermes_cli/test_kanban_clone.py::test_cli_accepts_double_dash_before_url"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -4881,8 +5030,7 @@
     "absorbed_date": null,
     "surfaces": [
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_request_review, hermes_cli/kanban_parser.py::_base_check_setup, hermes_cli/kanban_parser.py::_clone_setup, hermes_cli/kanban.py::kanban_command, tools/kanban_tools.py::_handle_link. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban evidence gates on complete, block, comment and review",
@@ -4901,7 +5049,16 @@
       "tests/hermes_cli/test_kanban_reopen_review_provenance.py",
       "tests/hermes_cli/test_kanban_review_hold.py",
       "tests/hermes_cli/test_kanban_review_negative_result.py",
-      "tests/hermes_cli/test_kanban_review_schema_v2.py"
+      "tests/hermes_cli/test_kanban_review_schema_v2.py",
+      "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_existing_candidate_reopen_can_be_sent_back",
+      "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata0-expected_identity0]",
+      "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata1-expected_identity1]",
+      "tests/hermes_cli/test_kanban_reopen_review_provenance.py::test_reopen_binds_candidate_run_without_mixing_review_identity[metadata2-expected_identity2]",
+      "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_refuses_the_card_with_no_wake_and_still_schedules_the_other",
+      "tests/hermes_cli/test_kanban_schedule_atomic.py::test_schedule_requires_wake_and_commits_it_atomically",
+      "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_usage_error_prints_the_whole_verb_schema_then_the_cause",
+      "tests/fork_canaries/test_fork_canary_kanban_evidence_gates.py::test_schedule_reason_that_reads_as_a_close_gate_is_refused_before_the_park",
+      "tests/hermes_cli/test_kanban_close_on_guard.py::test_block_reason_is_refused_before_the_transition"
     ],
     "paths": [
       "agent/prompt_builder.py",
@@ -4937,7 +5094,7 @@
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_schedule, hermes_cli/kanban_parser.py::_schema_on_usage_error._SchemaOnError.error, hermes_cli/kanban.py::_cmd_block, hermes_cli/kanban_db.py::schedule_task. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/kanban.py::_cmd_block. ACTION: end-to-end canary."
   },
   {
     "feature": "Kanban mint gates: overlap, requires words, retired repo, skill resolve, mint lint, needs record",
@@ -4951,7 +5108,8 @@
       "tests/hermes_cli/test_kanban_card_skill_refusal.py",
       "tests/hermes_cli/test_kanban_mint_lint.py",
       "tests/hermes_cli/test_kanban_mint_scratch.py",
-      "tests/hermes_cli/test_kanban_sendback_no_worker.py"
+      "tests/hermes_cli/test_kanban_sendback_no_worker.py",
+      "tests/fork_canaries/test_fork_canary_kanban_no_worker.py::test_dispatch_tick_journals_a_stranded_operator_only_card"
     ],
     "paths": [
       "hermes_cli/kanban.py",
@@ -4979,8 +5137,7 @@
     "surfaces": [
       "kanban",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban worker identity, exit receipts, route visibility, provider-health probes, failure ownership",
@@ -5003,7 +5160,11 @@
       "tests/hermes_cli/test_kanban_worker_chat_identity.py",
       "tests/hermes_cli/test_kanban_worker_git_identity.py",
       "tests/hermes_cli/test_kanban_worker_route_runtime_pin.py",
-      "tests/hermes_cli/test_kanban_cohort_death.py"
+      "tests/hermes_cli/test_kanban_cohort_death.py",
+      "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed",
+      "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove",
+      "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
+      "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -5044,7 +5205,7 @@
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/cli_single_query.py::_run_quiet_single_query, hermes_cli/cli_single_query.py::_run_single_query_mode, hermes_cli/kanban_specify.py::_profile_author, hermes_cli/oneshot.py::_run_agent, plugins/kanban/dashboard/plugin_api.py::add_comment, hermes_cli/kanban.py::_cmd_block (safe_comment_provenance). ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/kanban.py::_cmd_block (safe_comment_provenance). ACTION: end-to-end canary."
   },
   {
     "feature": "Kanban board durability: mutation journal and replay, IOERR diagnostic, idle anchor, archive read, storage backend setting",
@@ -5059,7 +5220,10 @@
       "tests/hermes_cli/test_kanban_journal.py",
       "tests/hermes_cli/test_kanban_linear_backend_switch.py",
       "tests/hermes_cli/test_kanban_request_changes_coverage_journal.py",
-      "tests/hermes_cli/test_kanban_sqlite_seam_contract.py"
+      "tests/hermes_cli/test_kanban_sqlite_seam_contract.py",
+      "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_first_disk_io_error_on_a_board_is_diagnosed",
+      "tests/fork_canaries/test_fork_canary_kanban_board_durability.py::test_dispatcher_leader_holds_every_board_open",
+      "tests/hermes_cli/test_kanban_core_functionality.py::test_gateway_dispatcher_disables_corrupt_board_without_traceback"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -5091,7 +5255,7 @@
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/kanban_watchers_dispatcher.py::_KanbanDispatcher.tick_once_for_board, gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher, gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._kba_sidecar_identity, gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._kanban_notifier_watcher_loop._collect (note_board_ioerr). ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._kanban_notifier_watcher_loop._collect (note_board_ioerr). ACTION: end-to-end canary."
   },
   {
     "feature": "Kanban Linear backend and one-way mirror (shipped off)",
@@ -5166,7 +5330,8 @@
       "tests/hermes_cli/test_kanban_linear_w6.py",
       "tests/hermes_cli/test_kanban_mirror_egress.py",
       "tests/hermes_cli/test_kanban_mirror_sender.py",
-      "tests/hermes_cli/test_kanban_sync_planner.py"
+      "tests/hermes_cli/test_kanban_sync_planner.py",
+      "tests/fork_canaries/test_fork_canary_kanban_linear_credentials.py::test_missing_credentials_are_named_and_nothing_changes"
     ],
     "paths": [
       "hermes_cli/kanban.py",
@@ -5199,7 +5364,7 @@
       "tools/kanban_tools.py",
       "tools/kanban_tools_*.py"
     ],
-    "why": "Shipped off. The capture hooks in kanban_db must stay for the backend to be switched on later. Audit t_11272f83, id K11.",
+    "why": "Shipped off. The capture hooks in kanban_db must stay for the backend to be switched on later. Audit t_11272f83, id K11. tests/hermes_cli/test_kanban_linear_checkpoint.py is registered test by test: a new test in that file must be added here by hand.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
@@ -5225,7 +5390,15 @@
       "tests/hermes_cli/test_kanban_home_index.py",
       "tests/hermes_cli/test_kanban_session_closeout.py",
       "tests/plugins/kanban_home_cards/test_kanban_home_cards.py",
-      "tests/tools/test_kanban_live_comment_handback.py"
+      "tests/tools/test_kanban_live_comment_handback.py",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_card_id_alone_reaches_the_board_that_holds_the_card",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_an_unknown_board_is_refused_and_not_created",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_tool_write_to_an_enrolled_but_unconfigured_board_reports_repair",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_show_lists_the_notifications_that_were_withheld",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_a_closed_card_shows_what_it_produced",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_completion_removes_the_workspace_on_the_pool_host",
+      "tests/fork_canaries/test_fork_canary_kanban_card_ownership.py::test_gc_removes_an_archived_card_s_workspace_on_the_pool_host",
+      "tests/hermes_cli/test_kanban_linear_cli_recovery.py::test_config_only_rebuild_shows_confirmed_migrated_records"
     ],
     "paths": [
       "gateway/slash_commands.py",
@@ -5266,8 +5439,7 @@
     "surfaces": [
       "kanban",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/kanban_tools.py::_board, tools/kanban_tools.py::_recovered_show, hermes_cli/kanban.py::_cmd_show, tools/kanban_tools.py::_handle_show, hermes_cli/kanban_ops.py::_gc_remove_workspaces, hermes_cli/kanban_db_workspace.py::_cleanup_workspace. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban lifecycle lines: home route, digest, file sink, agent inbox, failure notices, orphan menu",
@@ -5284,7 +5456,8 @@
       "tests/gateway/test_kanban_notify_failures.py",
       "tests/gateway/test_kanban_orphan_menu.py",
       "tests/gateway/test_kanban_prism_answers.py",
-      "tests/plugins/test_kanban_home_facet.py"
+      "tests/plugins/test_kanban_home_facet.py",
+      "tests/fork_canaries/test_fork_canary_kanban_session_routes.py::test_a_route_another_process_wrote_for_the_chat_is_not_overwritten"
     ],
     "paths": [
       "gateway/kanban_alerts_home.py",
@@ -5326,8 +5499,7 @@
       "kanban",
       "gateway",
       "discord"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/session_persistence.py::SessionPersistenceMixin._save_sessions_json. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban boomerang wake: a background child handles mechanical wakes; stale, deferred and contended wakes",
@@ -5355,7 +5527,11 @@
       "tests/hermes_cli/test_kanban_failure_ownership.py",
       "tests/hermes_cli/test_kanban_wake_gate.py",
       "tests/test_boomerang_deadman_trigger_cursor.py",
-      "tests/test_kanban_boomerang_wake_field.py"
+      "tests/test_kanban_boomerang_wake_field.py",
+      "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_a_loaded_host_is_a_line_and_the_gate_reports_notify",
+      "tests/fork_canaries/test_fork_canary_kanban_wake_gate.py::test_wake_on_an_idle_host_starts_the_turn_and_the_gate_reports_wake",
+      "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_real_no_env_cli_create",
+      "tests/hermes_cli/test_kanban_boomerang_create_default.py::test_triage_decomposition_children_follow_root"
     ],
     "paths": [
       "gateway/kanban_boomerang_wake.py",
@@ -5388,15 +5564,16 @@
     "surfaces": [
       "kanban",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_db_graph.py::decompose_triage_task, gateway/kanban_watchers_common.py::_wake_downgrade_reason, hermes_cli/kanban.py::_cmd_notify_status. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban dispatcher tick contract: gate series, per-step wall attribution",
     "tests": [
       "tests/gateway/test_kanban_gate_series.py",
       "tests/hermes_cli/test_kanban_cli_dispatch_load_gate.py",
-      "tests/hermes_cli/test_kanban_tick_spawn_contract.py"
+      "tests/hermes_cli/test_kanban_tick_spawn_contract.py",
+      "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases",
+      "tests/fork_canaries/test_fork_canary_kanban_tick_contract.py::test_live_root_walk_runs_once_per_tick"
     ],
     "paths": [
       "gateway/kanban_gate_series.py",
@@ -5416,8 +5593,7 @@
     "surfaces": [
       "kanban",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_db.py::kanban_home, gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_body, gateway/kanban_watchers.py::GatewayKanbanWatchersMixin._run_kanban_dispatcher._tick_once. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Browser identity leases and rail preflight for kanban workers; capability-gap events",
@@ -5431,7 +5607,10 @@
       "tests/hermes_cli/test_browser_resolution_gate.py",
       "tests/hermes_cli/test_kanban_browser_lease.py",
       "tests/tools/test_browser_lease_ended_session.py",
-      "tests/tools/test_browser_lease_screenless.py"
+      "tests/tools/test_browser_lease_screenless.py",
+      "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_placed_worker_does_not_resolve_its_endpoint_to_this_machine_s_browser",
+      "tests/fork_canaries/test_fork_canary_kanban_browser_rail.py::test_browser_cdp_names_the_missing_rail_and_its_fix",
+      "tests/hermes_cli/test_browser_resolution_gate.py::test_join_spawns_the_ace_ai_ephemeral_with_the_lease_env_only"
     ],
     "paths": [
       "agent/tool_executor.py",
@@ -5468,8 +5647,7 @@
     "absorbed_date": null,
     "surfaces": [
       "kanban"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/browser_tool_cdp.py::_placed_loopback, tools/browser_cdp_tool.py::browser_cdp. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Kanban clones and worktrees: mirror-backed clone, scratch policy, stub repair, copy-on-write cache",
@@ -5492,7 +5670,15 @@
       "tests/hermes_cli/test_kanban_workspace_refusal_page_latch.py",
       "tests/hermes_cli/test_kanban_workspace_retention.py",
       "tests/hermes_cli/test_kanban_workspace_retired_root.py",
-      "tests/hermes_cli/test_worktree_cache_learned_cooldown.py"
+      "tests/hermes_cli/test_worktree_cache_learned_cooldown.py",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_in_a_workspace_that_leads_off_the_volume[ready]",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_in_a_workspace_that_leads_off_the_volume[review]",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_in_a_workspace_that_is_gone[ready]",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_in_a_workspace_that_is_gone[review]",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim[ready]",
+      "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_on_a_volume_lost_after_the_claim[review]",
+      "tests/fork_canaries/test_fork_canary_kanban_pr_handoff.py::test_base_check_verb_fails_a_branch_far_behind_trunk"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -5521,8 +5707,7 @@
     "surfaces": [
       "kanban",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban_db_dispatch.py::_dispatch_once_locked, hermes_cli/kanban_parser.py::_base_check_setup. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "/boomerang and inherit_mode=fork: a child that continues the parent's cached prefix",
@@ -5533,7 +5718,14 @@
       "tests/tools/test_fork_bridge_seed_refused.py",
       "tests/tools/test_boomerang_parent_routing.py",
       "tests/tools/test_delegate_tool_fork_evidence.py",
-      "tests/tools/test_delegate_tool_fork_mode.py"
+      "tests/tools/test_delegate_tool_fork_mode.py",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_runs_the_task_as_the_next_turn",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_starts_from_the_parents_transcript",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_result_reports_only_its_own_work",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_schema_retry_of_a_fork_child_reports_only_its_own_work",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_without_a_task_starts_no_turn",
+      "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+      "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_live_schema_retry_of_a_fork_child_reports_only_its_own_work"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -5558,8 +5750,7 @@
     "surfaces": [
       "cli",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): cli.py::HermesCLI._handle_boomerang_command, tools/delegate_tool_child_run.py::_ChildRun.await_child, tools/delegate_tool_child_run.py::_ChildRun.await_child._run_with_thread_capture. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Background delegation survives a gateway restart (detached process, kanban runtime unit, cancel attribution)",
@@ -5570,7 +5761,15 @@
       "tests/gateway/test_kanban_dispatcher_standby.py",
       "tests/tools/test_delegate_restart_recovery.py",
       "tests/tools/test_delegate_detached.py",
-      "tests/tools/test_delegation_unit_worker.py"
+      "tests/tools/test_delegation_unit_worker.py",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_dispatchers_command_line_runs_the_unit",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[8192-invalidating stale cache]",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[131072-Reconciling stale]",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_codex_route_log_hides_the_url_password",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_client_log_hides_the_url_password",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_env_refresh_log_hides_the_url_password",
+      "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_a_detached_unit_runs_outside_the_gateway_process"
     ],
     "paths": [
       "agent/client_lifecycle.py",
@@ -5600,8 +5799,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/main.py::_build_cli_parser, gateway/run_notifications.py::GatewayNotificationsMixin._drain_kanban_delegation_cards, agent/model_metadata.py::_resolve_custom_codex_route_context_length, tools/delegate_tool.py::_delegate_task_impl. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Delegated children: pool placement, board-signing grant, background QoS, admission release",
@@ -5698,7 +5896,7 @@
       "cli",
       "gateway"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/memory_tool_store.py::MemoryStore.rendered_file_error. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): tools/memory_tool_store.py::MemoryStore.rendered_file_error. ACTION: end-to-end canary."
   },
   {
     "feature": "Web tools: paid daily budgets, dead-backend breaker, local PDF reading, keyed fallback before anonymous",
@@ -5709,7 +5907,9 @@
       "tests/tools/test_web_extract_local_pdf.py",
       "tests/tools/test_web_search_budget_callers.py",
       "tests/tools/test_web_extract_budget.py",
-      "tests/tools/test_web_keyed_fallbacks.py"
+      "tests/tools/test_web_keyed_fallbacks.py",
+      "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_dead_backend_is_tried_once_then_skipped",
+      "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_a_recovered_backend_closes_the_outage"
     ],
     "paths": [
       "tools/web_backend_breaker.py",
@@ -5729,8 +5929,7 @@
       "cli",
       "gateway",
       "cron"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/web_tools_extract.py::_breaker_extract. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Terminal guards: pkill argument order, polling loops, script snapshots, shell lint on write, caps under the executor deadline",
@@ -5740,7 +5939,8 @@
       "tests/tools/test_file_operations_lint_shell.py",
       "tests/tools/test_terminal_schema_cap_freshness.py",
       "tests/tools/test_gateway_foreground_deafness.py",
-      "tests/tools/test_session_scratch_and_script_snapshot.py"
+      "tests/tools/test_session_scratch_and_script_snapshot.py",
+      "tests/tools/test_gateway_foreground_deafness.py::TestPollingLoopGuard::test_gateway_turn_refuses_the_incident_loop"
     ],
     "paths": [
       "tools/file_operations_lint.py",
@@ -5879,7 +6079,8 @@
     "feature": "Browser Use route bound to the daemon's selected target for vault operations",
     "tests": [
       "tests/tools/test_browser_use_vault_target.py",
-      "tests/tools/test_browser_use_vault_transaction.py"
+      "tests/tools/test_browser_use_vault_transaction.py",
+      "tests/fork_canaries/test_fork_canary_browser_use_route.py::test_vault_fill_after_navigate_never_touches_the_old_tab"
     ],
     "paths": [
       "tools/browser_tool.py",
@@ -5895,8 +6096,7 @@
     "surfaces": [
       "cli",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/browser_tool.py::browser_navigate. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Model names: picker hide and order, inline provider syntax, -m alias resolution, alias hot reload, excluded_providers",
@@ -5974,7 +6174,8 @@
     "tests": [
       "tests/gateway/test_env_write_sites.py",
       "tests/hermes_cli/test_kanban_worker_gh_lane_scrub.py",
-      "tests/hermes_cli/test_process_env_files.py"
+      "tests/hermes_cli/test_process_env_files.py",
+      "tests/fork_canaries/test_fork_canary_cron_script_env.py::test_a_script_child_gets_the_environment_from_before_the_overlay"
     ],
     "paths": [
       "cron/scheduler_script.py",
@@ -5993,14 +6194,15 @@
     "surfaces": [
       "gateway",
       "cron"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): cron/scheduler_script.py::_run_job_script. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Printed CLI hints survive a real shell",
     "tests": [
       "tests/hermes_cli/test_cli_hint.py",
-      "tests/test_state_db_recover_hint_pasteable.py"
+      "tests/test_state_db_recover_hint_pasteable.py",
+      "tests/hermes_cli/test_exit_summary_resume_hint.py::TestExitSummaryResumeHint::test_title_resume_hint_round_trips_through_a_real_shell[dou\"ble]",
+      "tests/fork_canaries/test_fork_canary_setup_restore_hint.py::test_the_printed_restore_command_restores_the_old_config"
     ],
     "paths": [
       "cli.py",
@@ -6024,15 +6226,15 @@
     "absorbed_date": null,
     "surfaces": [
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/cli_session_mixin.py::CLISessionMixin._print_exit_summary, hermes_cli/setup.py::_run_setup_wizard_impl. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Goal judge fallback chain and goal status delivery",
     "tests": [
       "tests/gateway/test_goal_no_self_chain.py",
       "tests/hermes_cli/test_goal_judge_fallback.py",
-      "tests/gateway/test_goal_status_delivery_dedupe.py"
+      "tests/gateway/test_goal_status_delivery_dedupe.py",
+      "tests/fork_canaries/test_fork_canary_goal_judge_probe.py::test_a_judged_goal_leaves_a_complete_stage_trace"
     ],
     "paths": [
       "gateway/goal_status_delivery.py",
@@ -6048,7 +6250,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/goals.py::goal_judge_available (chain_config). ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): hermes_cli/goals.py::goal_judge_available (chain_config). ACTION: end-to-end canary."
   },
   {
     "feature": "state.db write lock: holder ledger, hold history, side checkpointer",
@@ -6084,7 +6286,12 @@
       "tests/hermes_state/test_session_list_denorm_acceptance.py",
       "tests/test_hermes_state_core.py",
       "tests/test_hermes_state_maintenance.py::TestCompressionChainProjection",
-      "tests/hermes_state/test_archive_retires_routing.py"
+      "tests/hermes_state/test_archive_retires_routing.py",
+      "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_info_says_the_session_is_pinned",
+      "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+      "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+      "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_list_says_which_sessions_are_pinned"
     ],
     "paths": [
       "gateway/run_turn_runner.py",
@@ -6113,8 +6320,7 @@
       "tui",
       "cli",
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tui_gateway/server.py::_session_info, tui_gateway/server.py::_session_live_item. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Provider discovery deferred to the first registry read",
@@ -6144,7 +6350,8 @@
   {
     "feature": "Backup full tier excludes regenerable bulk",
     "tests": [
-      "tests/hermes_cli/test_backup_regenerable_bulk.py"
+      "tests/hermes_cli/test_backup_regenerable_bulk.py",
+      "tests/hermes_cli/test_backup.py::TestShouldExclude::test_full_tier_file_count_cut"
     ],
     "paths": [
       "hermes_cli/backup.py",
@@ -6195,7 +6402,11 @@
       "tests/tui_gateway/test_gui_surface_toolsets.py::TestDisabledToolsetsHonored::test_final_session_tools_exclude_denied",
       "tests/tui_gateway/test_gui_surface_toolsets.py::TestDisabledToolsetsHonored::test_denylist_strips_fold_in_on_config_path",
       "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_isolated_turn_then_reaps",
-      "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_in_process_turn"
+      "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_in_process_turn",
+      "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_the_footer_rides_the_final_message_as_metadata",
+      "tests/tui_gateway/test_tui_gateway_server.py::test_session_resume_does_not_rebind_after_client_gone_interrupt_claim",
+      "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+      "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_no_footer_unless_it_is_switched_on"
     ],
     "paths": [
       "tui_gateway/compute_host.py",
@@ -6213,8 +6424,7 @@
     "surfaces": [
       "tui",
       "api_server"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tui_gateway/server.py::_run_prompt_submit.run_body. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "ACP: background delegate_task joins inline",
@@ -6327,7 +6537,13 @@
     "tests": [
       "tests/hermes_cli/test_kanban_review_load_gates.py",
       "tests/hermes_cli/test_kanban_review_policy_home.py",
-      "tests/hermes_cli/test_kanban_review_sendback.py"
+      "tests/hermes_cli/test_kanban_review_sendback.py",
+      "tests/hermes_cli/test_kanban_review_sendback.py::test_cli_operator_kind_machine_reaches_the_event",
+      "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_defaults_to_human_kind",
+      "tests/hermes_cli/test_kanban_review_sendback.py::test_operator_send_back_records_machine_kind",
+      "tests/hermes_cli/test_kanban_review_load_gates.py::test_milestone_only_completes_slice_cards_in_place",
+      "tests/hermes_cli/test_kanban_review_load_gates.py::test_round_cap_blocks_fourth_round_for_orchestrator",
+      "tests/hermes_cli/test_kanban_review_policy_home.py::test_board_home_wins_over_profile_value"
     ],
     "paths": [
       "hermes_cli/config_defaults.py",
@@ -6392,7 +6608,14 @@
     "tests": [
       "tests/agent/test_cpa_auth_unavailable.py",
       "tests/agent/test_pool_stalled_504.py",
-      "tests/agent/test_relay_stall_capacity_fallback.py"
+      "tests/agent/test_relay_stall_capacity_fallback.py",
+      "tests/fork_canaries/test_fork_canary_relay_error_contract.py::test_a_registered_lane_asks_the_relay_for_stated_error_classes",
+      "tests/fork_canaries/test_fork_canary_relay_error_contract.py::test_a_seat_quota_on_the_relay_does_not_bench_the_lane",
+      "tests/agent/test_relay_error_class.py::test_build_api_kwargs_anthropic_messages_apr_carries_accepts_and_session",
+      "tests/agent/test_relay_error_class.py::test_build_api_kwargs_chat_completions_bpr_carries_accepts",
+      "tests/agent/test_relay_error_class.py::test_conn_class_wins_over_a_lying_429_status",
+      "tests/agent/test_relay_stall_capacity_fallback.py::test_read_phase_stall_classifies_pool_stalled",
+      "tests/agent/test_cpa_auth_unavailable.py::test_error_classifier_does_not_call_it_overloaded"
     ],
     "paths": [
       "agent/chat_completion_helpers.py",
@@ -6406,8 +6629,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/chat_completion_helpers.py. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Request-signing values masked in the summariser's input",
@@ -6471,7 +6693,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/turn_context.py::_preflight_request_tokens_split. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, checked again by t_db9527c4, 2026-12-22): agent/turn_context.py::_preflight_request_tokens_split. ACTION: end-to-end canary."
   },
   {
     "feature": "Background processes started with notify survive a gateway restart and report on the next boot",
@@ -6489,8 +6711,7 @@
     "absorbed_date": null,
     "surfaces": [
       "gateway"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): tools/process_registry.py::ProcessRegistry.hand_off_to_next_boot. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Session hygiene reads live last-call tokens, not a stale stored peak",
@@ -6512,7 +6733,9 @@
   {
     "feature": "Agent construction and skill scans run off the event loop; a stopped turn that still holds the lease is bounded and named",
     "tests": [
-      "tests/gateway/test_stop_zombie_turn_lease.py"
+      "tests/gateway/test_stop_zombie_turn_lease.py",
+      "tests/fork_canaries/test_fork_canary_hygiene_build_off_loop.py::test_event_loop_keeps_turning_while_the_hygiene_agent_builds",
+      "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def"
     ],
     "paths": [
       "gateway/turn_lease.py"
@@ -6524,7 +6747,7 @@
     "surfaces": [
       "gateway"
     ],
-    "coverage_gap": "The off-loop half has no working test. tests/gateway/test_no_agent_construction_on_event_loop.py scans gateway/run.py and gateway/slash_commands.py only, and the construction sites moved to gateway/run_turn.py and gateway/slash_commands_session.py. The 2026-10-01 parity merge (2d966948b0) already dropped asyncio.to_thread around _build_hyg_agent in gateway/run_turn.py with nothing red (t_11272f83, 2026-12-22). ACTION: restore it, and scan every gateway module."
+    "coverage_gap": "The manual /compress build (gateway/slash_commands_session.py, local closure _build_tmp_agent) has no test that drives it: calling the closure directly on the event loop stays green (lane manifest 10, 2026-12-22). ACTION: end-to-end canary."
   },
   {
     "feature": "Terminal backend: execution identity kept out of the shared shell snapshot; output survives a high stdout fd",
@@ -6557,7 +6780,8 @@
       "tests/hermes_cli/test_backup.py::TestSafeCopyDb::test_backup_restart_counts_as_progress_not_stall",
       "tests/hermes_cli/test_backup.py::TestSafeCopyDb::test_concurrent_writes_do_not_restart_the_copy",
       "tests/hermes_cli/test_backup.py::TestSafeCopyDb::test_rollback_journal_copy_lets_writers_commit",
-      "tests/hermes_cli/test_backup.py::TestWorktreeUnpushedCommitBundles::test_unpushed_worktree_commits_are_recoverable_from_archive"
+      "tests/hermes_cli/test_backup.py::TestWorktreeUnpushedCommitBundles::test_unpushed_worktree_commits_are_recoverable_from_archive",
+      "tests/hermes_cli/test_backup.py::TestShouldExclude::test_excludes_root_scratch_trees"
     ],
     "paths": [
       "hermes_cli/backup.py",
@@ -6570,13 +6794,13 @@
     "absorbed_date": null,
     "surfaces": [
       "cli"
-    ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/backup.py. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    ]
   },
   {
     "feature": "Toolset session_model (read or switch the session's own model) is defined and its tool is in the core bundle",
     "tests": [
-      "tests/tools/test_session_model_tool.py::test_tool_is_in_the_core_bundle"
+      "tests/tools/test_session_model_tool.py::test_tool_is_in_the_core_bundle",
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[session_model]"
     ],
     "paths": [
       "toolsets.py"
@@ -6593,7 +6817,9 @@
   {
     "feature": "Read-only toolsets file_read and skills_read resolve to read tools only",
     "tests": [
-      "tests/agent/test_readonly_toolsets.py"
+      "tests/agent/test_readonly_toolsets.py",
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[file_read]",
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_a_saved_fork_toolset_offers_the_model_its_tools[skills_read]"
     ],
     "paths": [
       "toolsets.py"
@@ -6606,6 +6832,248 @@
       "gateway",
       "cli",
       "cron"
+    ]
+  },
+  {
+    "feature": "Split UTF-16 surrogates in tool-input deltas repaired before the SDK accumulator",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_tool_json_surrogates.py::test_split_emoji_in_tool_arguments_arrives_whole"
+    ],
+    "paths": [
+      "agent/anthropic_stream_repair.py",
+      "agent/chat_completion_helpers.py",
+      "agent/chat_completion_helpers_*.py"
+    ],
+    "why": "A character split over two stream deltas (an emoji in a tool argument) reached the tool broken. Audit t_11272f83, id A26.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "Inactivity watchdog for cron and gateway agent runs: a silent run is cut from its own thread while the scheduler or the event loop is blocked",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_cron_inactivity_watchdog.py::test_silent_run_is_cut_while_the_scheduler_thread_is_blocked",
+      "tests/cron/test_scheduler.py::TestRunJobSessionPersistence::test_run_job_timeout_finalizes_original_session",
+      "tests/fork_canaries/test_fork_canary_gateway_watchdog_thread.py::test_a_hung_turn_is_cut_while_the_event_loop_is_blocked"
+    ],
+    "paths": [
+      "agent/inactivity_watch.py",
+      "cron/scheduler.py",
+      "cron/scheduler_*.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py"
+    ],
+    "why": "A hung run was cut only by the loop it was blocking. The watchdog runs in its own thread. agent/inactivity_watch.py::wait_for_future_or_inactivity and wait_for_task_or_inactivity have no caller, so nothing guards them. Audit t_11272f83, id A43.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cron"
+    ]
+  },
+  {
+    "feature": "The turn row records what the last request contained, and /compress counts the live system prompt and tools",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_request_composition.py::test_turn_row_records_what_the_last_request_contained",
+      "tests/fork_canaries/test_fork_canary_request_composition.py::test_compress_reply_counts_the_live_system_prompt_and_tools"
+    ],
+    "paths": [
+      "agent/turn_request_assembly.py",
+      "agent/model_metadata.py",
+      "agent/model_metadata_*.py",
+      "gateway/slash_commands.py",
+      "gateway/slash_commands_*.py"
+    ],
+    "why": "The figures shown were estimates of the messages alone. /context and /usage use agent/context_breakdown.py and do not read this record. Audit t_11272f83, id A46.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "Telegram boot-redelivery high-water mark: an update answered before a kill runs no second turn, one never answered still runs",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_answered_update_redelivered_after_a_kill_runs_no_second_turn",
+      "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_redelivered_update_that_was_never_answered_still_runs"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/run_*.py",
+      "gateway/telegram_redelivery.py"
+    ],
+    "why": "Telegram sends unconfirmed updates again after a restart, and an answered message was answered twice. Audit t_11272f83, id T01.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "telegram"
+    ]
+  },
+  {
+    "feature": "mem0 provider: its manifest is in the tree, the fork's provider loads, and a fact saved while the store is down lands later",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_manifest_is_in_the_tree_and_the_setup_surfaces_read_it",
+      "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_configured_provider_is_the_forks_and_recall_reaches_the_model",
+      "tests/fork_canaries/test_fork_canary_mem0_provider.py::test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later"
+    ],
+    "paths": [
+      "plugins/memory/mem0/__init__.py",
+      "plugins/memory/mem0/plugin.yaml"
+    ],
+    "why": "A merge that drops plugin.yaml or takes upstream's provider turns memory off without an error. Row 'mem0 plugin fork half' covers the capture and recall parts.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "Core tool bundle carries the fork's tools: skill_search, kanban_attachment_read, mem0_remember, session_model, browser_lease_release",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[skill_search]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[kanban_attachment_read]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[mem0_remember]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[session_model]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_session_on_a_platform_bundle_is_offered_the_fork_tool[browser_lease_release]",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_every_full_platform_bundle_resolves_every_fork_name",
+      "tests/fork_canaries/test_fork_canary_core_bundle.py::test_a_platform_with_no_saved_toolset_list_keeps_its_skills_tools"
+    ],
+    "paths": [
+      "toolsets.py"
+    ],
+    "why": "A tool missing from _HERMES_CORE_TOOLS is not offered to any platform session, and nothing else fails.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli",
+      "kanban"
+    ]
+  },
+  {
+    "feature": "LCM context engine host seams: tools, session lifecycle, message timestamps, slash command and token counter reach the vendored engine",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_the_model_can_search_the_conversation_with_lcm_grep",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_discord_message_is_found_by_its_platform_and_chat",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_api_chat_completions]",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_cli_resume]",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_resumed_message_is_found_under_the_day_it_was_sent[_cli_after_undo]",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_restart_during_an_lcm_search_tells_the_agent_to_run_it_again",
+      "tests/fork_canaries/test_fork_canary_lcm_host_seams.py::test_a_turn_that_only_searched_lcm_does_not_restart_the_goal_loop",
+      "tests/context_engine/test_lcm_media_token_accounting.py::test_production_loader_registers_the_host_counter",
+      "tests/agent/test_context_engine_host_contract.py::test_engine_collector_forwards_register_command_to_plugin_manager",
+      "tests/agent/test_plugin_context_engine_init.py::test_active_context_engine_tools_survive_explicit_platform_toolsets",
+      "tests/agent/test_per_model_threshold_init_ordering.py::test_plugin_engine_gets_model_thresholds_before_initial_update_model",
+      "tests/agent/test_session_reset_fix.py::TestResetSessionState::test_previous_summary_cleared_on_reset",
+      "tests/agent/test_commit_memory_session_context_engine.py::test_commit_memory_session_notifies_context_engine",
+      "tests/gateway/test_undo_redo_half_turn.py::test_cached_agent_evicted_after_undo_and_after_redo",
+      "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer",
+      "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted",
+      "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary",
+      "tests/agent/test_api_content_midturn_lcm_compaction.py::test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent[live-shape]",
+      "tests/agent/test_fallback_unclassified_dead_letter.py::test_body_scrub_drops_leak_corpus",
+      "tests/agent/test_context_engine_released_on_evict.py::test_release_clients_shuts_down_context_engine_once"
+    ],
+    "paths": [
+      "acp_adapter/session.py",
+      "agent/agent_init.py",
+      "agent/conversation_compression.py",
+      "agent/fallback_events.py",
+      "agent/tool_executor.py",
+      "gateway/auto_resume.py",
+      "gateway/platforms/api_server.py",
+      "gateway/platforms/api_server_openai_routes.py",
+      "gateway/session_transcript.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/cli_session_mixin.py",
+      "hermes_cli/goal_turn_effects.py",
+      "hermes_cli/tools_config.py",
+      "plugins/context_engine/__init__.py",
+      "run_agent.py"
+    ],
+    "why": "The host calls the vendored engine at 22 places inside files upstream also ships; a merge can drop any of them while the plugin still loads. Other host lines that mention the engine, and the plugin's own code, were not removed. Audit t_11272f83, id P03.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "google-ai-ultra provider from the vendored google plugin: registration, its own client, refresh before expiry, rotated refresh token stored",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",
+      "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_with_time_left_is_used_as_is",
+      "tests/plugins/model_providers/test_google_ai_ultra.py::test_registers_ultra_and_leaves_fork_gemini_alone",
+      "tests/plugins/model_providers/test_google_ai_ultra.py::test_explicit_effort_wins_over_suffix",
+      "tests/plugins/model_providers/test_google_ai_ultra.py::test_pool_refreshes_ultra_rows_ahead_of_expiry_and_keeps_grants_unforked",
+      "tests/agent/test_provider_client_seam.py::test_an_out_of_tree_profile_supplies_the_client_through_create_openai_client",
+      "tests/agent/test_auxiliary_provider_supplied_client.py::test_native_profile_supplies_the_auxiliary_client[sync]"
+    ],
+    "paths": [
+      "agent/agent_runtime_helpers.py",
+      "agent/auxiliary_client.py",
+      "agent/credential_pool.py",
+      "agent/credential_pool_plugin.py",
+      "hermes_cli/auth_oauth_grants.py",
+      "plugins/model-providers/google-ai-ultra/__init__.py",
+      "providers/base.py",
+      "plugins/model-providers/_google_official/*.py"
+    ],
+    "why": "The provider lives in a vendored plugin and is reached through host seams in files upstream also ships. Audit t_11272f83, id P04.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ]
+  },
+  {
+    "feature": "Toolset messaging names send_message and survives a saved platform_toolsets list",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_fork_toolsets.py::test_messaging_toolset_still_names_send_message"
+    ],
+    "paths": [
+      "toolsets.py"
+    ],
+    "why": "Deliberate divergence: the fork's origin routing for sends is built on this toolset. send_message is not a registered model tool, so the name is what is checked.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "Home Assistant as an outside plugin: the loader offers its toolset and refuses a plugin that needs a newer agent",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_ha_plugin_loader.py::test_the_home_assistant_plugin_gives_the_model_its_toolset",
+      "tests/fork_canaries/test_fork_canary_ha_plugin_loader.py::test_a_home_assistant_plugin_that_needs_a_newer_agent_is_refused"
+    ],
+    "paths": [
+      "hermes_cli/plugins_loader.py"
+    ],
+    "why": "Home Assistant leaves this repository for a plugin. The stub in the test registers tools only; the messaging adapter is not covered here.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
     ]
   }
 ]

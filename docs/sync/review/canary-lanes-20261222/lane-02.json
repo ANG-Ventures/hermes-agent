@@ -1,5 +1,14 @@
 [
  {
+  "id": "NOTE",
+  "feature": "History only: docs/sync/fork-features.json is authoritative",
+  "nodeids": [],
+  "consumers": [],
+  "not_covered": [
+   "Every id of this manifest was put on its row of docs/sync/fork-features.json on 2026-12-22 (t_db9527c4). Register, move or drop a canary there, not here."
+  ]
+ },
+ {
   "id": "A23",
   "feature": "Request-body byte budget and image-aware remediation; Anthropic limits catalog",
   "nodeids": [
