@@ -45,6 +45,7 @@ Log lines (grep ``kanban wake deferred``):
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -140,6 +141,8 @@ class PendingWakes:
         # The notifier tick and a control-socket wake can write at once, each from its own thread:
         # serialized, and each write snapshots the rows inside the lock, so the last one is complete.
         self._write_lock = threading.Lock()
+        # Held while a control row is being made durable: a same-key retry is answered only after that.
+        self.control_lock = asyncio.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -430,8 +433,6 @@ async def record(runner: Any, **fields: Any) -> dict:
     Raises ``OSError`` when the write fails; the row is rolled back first so a
     retried claim does not leave a memory-only twin that fires later.
     """
-    import asyncio
-
     state = _state(runner)
     key = row_key(fields.get("board"), fields["sub"])
     previous = state.rows.get(key)
@@ -457,29 +458,32 @@ def _control_key(params: dict) -> str:
     return "control|" + (str(params.get("idempotency_key") or "").strip() or uuid.uuid4().hex)
 
 
-def control_pending(runner: Any, params: dict) -> Optional[str]:
-    """The downgrade reason of the row already waiting under this request's idempotency key, else None."""
-    row = _state(runner).rows.get(_control_key(params))
-    return str(row["reason"]) if row else None
+async def control_pending(runner: Any, params: dict) -> Optional[str]:
+    """The downgrade reason of the DURABLE row already waiting under this request's idempotency key, else None."""
+    state = _state(runner)
+    async with state.control_lock:
+        row = state.rows.get(_control_key(params))
+        return str(row["reason"]) if row else None
 
 
 async def record_control(runner: Any, *, params: dict, sub: dict, profile: str, reason: str) -> bool:
     """Park one downgraded control wake durably. False = not durable: the caller still owns the message."""
-    import asyncio
-
     state = _state(runner)
     key = _control_key(params)
-    state.rows[key] = {
-        "control": {k: v for k, v in params.items() if k != "defer"},
-        "task_id": "control wake", "platform": str(params["platform"]).strip().lower(),
-        "chat_id": sub["chat_id"], "sub": sub, "sub_profile": profile,
-        "human_owner": params.get("human_owner") is True, "reason": reason, "first_seen": time.time(),
-    }
-    try:
-        await asyncio.to_thread(state.write)
-    except OSError:
-        state.rows.pop(key, None)
-        return False
+    async with state.control_lock:
+        if key in state.rows:
+            return True  # a concurrent request with the same key made it durable
+        state.rows[key] = {
+            "control": {k: v for k, v in params.items() if k != "defer"},
+            "task_id": "control wake", "platform": str(params["platform"]).strip().lower(),
+            "chat_id": sub["chat_id"], "sub": sub, "sub_profile": profile,
+            "human_owner": params.get("human_owner") is True, "reason": reason, "first_seen": time.time(),
+        }
+        try:
+            await asyncio.to_thread(state.write)
+        except OSError:
+            state.rows.pop(key, None)
+            return False
     logger.info("kanban wake deferred for control wake on %s/%s: %s; fires when the gate clears or after %ds",
                 params["platform"], sub["chat_id"], reason, ceiling_seconds())
     return True
@@ -500,8 +504,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     ``downgrade(row)`` answers the gate for the row's profile (``None`` = clear);
     the default is the notifier's ``_wake_downgrade_reason`` with ``human_owner=True``.
     """
-    import asyncio
-
     from gateway.config import Platform as _Platform
     from gateway.kanban_watchers_common import _to_thread_process_service, _wake_downgrade_reason
     from gateway.kanban_watchers_notifier import _adapter_for_subscription

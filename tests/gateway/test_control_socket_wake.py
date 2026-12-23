@@ -832,3 +832,31 @@ def test_unroutable_wake_is_refused_not_deferred(store, tmp_path, monkeypatch):
     result = asyncio.run(runner._deliver_control_wake(_params(defer=True)))
     assert result["delivered"] is False and "route rejected" in result["error"]
     assert runner._kanban_pending_wakes.rows == {}
+
+
+def test_same_key_retry_is_not_told_deferred_while_the_first_write_can_still_fail(store, tmp_path, monkeypatch):
+    import threading
+
+    _human_turn(store)
+    runner, _ = _deferring_runner(store, tmp_path)
+    started, release = threading.Event(), threading.Event()
+
+    def failing_write():
+        started.set()
+        release.wait(5)
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner._kanban_pending_wakes, "write", failing_write)
+
+    async def scenario():
+        params = _params(defer=True, idempotency_key="k1")
+        first = asyncio.create_task(runner._deliver_control_wake(params))
+        await asyncio.to_thread(started.wait, 5)
+        retry = asyncio.create_task(runner._deliver_control_wake(params))
+        await asyncio.sleep(0.1)
+        assert not retry.done()
+        release.set()
+        return await asyncio.gather(first, retry)
+
+    assert all("deferred" not in r for r in asyncio.run(scenario()))
+    assert runner._kanban_pending_wakes.rows == {}

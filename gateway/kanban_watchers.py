@@ -1997,7 +1997,7 @@ class GatewayKanbanWatchersMixin:
         # never downgrades it, dispatcher proc_paused and the lane still do.
         # Only a running notifier loop drains the deferred rows.
         defer = gated and params.get("defer") is True and getattr(self, "_kanban_defer_ticking", False)
-        waiting = _defer.control_pending(self, params) if defer else None
+        waiting = await _defer.control_pending(self, params) if defer else None
         if waiting:
             return {"delivered": False, "error": f"deferred: {waiting}", "downgraded": waiting, "deferred": True}
         downgrade = await _to_thread_process_service(

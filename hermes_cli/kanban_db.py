@@ -18217,22 +18217,78 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         raise
 
 
+class WaitingChildrenError(ValueError):
+    """Archive refused: open cards wait on the target (t_6b639ece). A ValueError, so the dashboard answers 409.
+
+    An archived parent satisfies a gating edge like a done one, so archiving an UNFINISHED card released its
+    children at once: on 2026-12-22 two children of a dropped step went ready ahead of its open predecessor."""
+
+
+def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Row]:
+    """``(id, status, title, kind)`` of every card a gating edge from the unfinished ``task_id`` still holds."""
+    return conn.execute(
+        "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
+        "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
+        "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        "AND p.status NOT IN ('done', 'archived') "
+        "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
+        (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
+    ).fetchall()
+
+
+def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) -> None:
+    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind. Runs in the archive's write txn,
+    so a refused edge leaves the graph as it was. The old edge goes: an ``after-merge`` one outlives an archive."""
+    from hermes_cli import kanban_after_merge as am
+    target = get_task(conn, new_parent)
+    if target is None or target.status in ("done", "archived") or new_parent == task_id:
+        state = "unknown" if target is None else target.status
+        raise WaitingChildrenError(
+            f"--reparent {new_parent} ({state}) would hold nothing; name another card that is still open")
+    for child in _waiting_children(conn, task_id):
+        cid, kind = child["id"], child["kind"]
+        if child["status"] == "running":
+            raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
+        conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
+        if cid == new_parent or _would_cycle(conn, new_parent, cid):
+            raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
+        if kind == LINK_KIND_BLOCKS:
+            am.refuse_close_condition_deadlock(conn, new_parent, cid)
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) "
+            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind", (new_parent, cid, kind))
+        _append_event(conn, cid, "unlinked", {"parent": task_id, "child": cid})
+        _append_event(conn, cid, "linked", {"parent": new_parent, "child": cid, "kind": kind})
+        _inherit_notify_subs(conn, cid, (new_parent,))
+
+
+def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
+    """Raise :class:`WaitingChildrenError` naming each child the archive would release. Runs in its write txn."""
+    held = _waiting_children(conn, task_id)
+    if not held:
+        return
+    names = "; ".join(f"{c['id']} [{c['status']}] {c['title']}" for c in held)
+    open_parents = [pid for pid, kind in parent_links(conn, task_id)
+                    if kind in GATING_LINK_KINDS and get_task(conn, pid).status not in ("done", "archived")]
+    hint = f"--reparent {open_parents[0]}" if open_parents else "--reparent <open card>"
+    raise WaitingChildrenError(
+        f"{len(held)} card(s) wait on it and would stop waiting: {names}. "
+        f"Use {hint} to make them wait on that card instead, or --release-children to let them go")
+
+
 @_home_session_guarded("archive")
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
                  release_children: bool = False, reparent: Optional[str] = None) -> bool:
     """Archive ``task_id``. Raises :class:`kanban_open_pr.ClosedUnmergedPrError` (no state change) when
     the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189), and
-    :class:`kanban_archive_guard.WaitingChildrenError` when open cards wait on it and neither
+    :class:`WaitingChildrenError` when open cards wait on it and neither
     ``release_children`` nor ``reparent`` (an open card they wait on instead) was given (t_6b639ece).
 
     A *running* task's host-local worker is terminated after commit (#76196):
     the kill is contingent on THIS caller winning the archive transition, and
     ``archived`` is terminal so no dispatcher can spawn a duplicate off the
     released claim. ``signal_fn`` is the test seam for the termination signal."""
-    from hermes_cli import kanban_archive_guard as _kag
     _archive_closed_pr_gate(conn, task_id)
-    if reparent:
-        _kag.reparent_children(conn, task_id, reparent)
     # Capture the live worker BEFORE the UPDATE nulls worker_pid (t_89dfa2c9).
     # Archive used to drop the pid, end the run and rmtree the workspace while
     # the worker process kept running: t_cfbbf9a9's worker ran 12 more minutes
@@ -18247,8 +18303,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
     with write_txn(conn):
-        if not release_children:
-            _kag.refuse_if_waiting(conn, task_id, reparent)
+        if reparent:
+            _reparent_children(conn, task_id, reparent)
+        elif not release_children:
+            _refuse_if_waiting(conn, task_id)
         prior = conn.execute(
             "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),

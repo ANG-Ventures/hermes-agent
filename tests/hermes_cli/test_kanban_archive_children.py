@@ -9,7 +9,7 @@ import pytest
 
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_archive_guard import WaitingChildrenError
+from hermes_cli.kanban_db import WaitingChildrenError
 
 
 @pytest.fixture
@@ -99,3 +99,38 @@ def test_library_callers_get_the_same_refusal(conn, chain):
         kb.archive_task(conn, parent)
     assert isinstance(exc.value, ValueError) and child in str(exc.value)
     assert _status(conn, parent) == "todo"
+
+
+def test_refused_reparent_leaves_the_graph_unchanged(conn):
+    """One child is the target itself: its edge is refused, and the other child keeps its old prerequisite."""
+    parent = kb.create_task(conn, title="parent", assignee="worker")
+    kids = [kb.create_task(conn, title=f"kid {i}", assignee="worker", parents=[parent]) for i in range(2)]
+    with pytest.raises(WaitingChildrenError):
+        kb.archive_task(conn, parent, reparent=max(kids))
+    assert _status(conn, parent) != "archived"
+    assert [kb.parent_ids(conn, k) for k in kids] == [[parent], [parent]]
+
+
+def test_reparented_after_merge_child_no_longer_waits_on_the_archived_card(conn):
+    parent = kb.create_task(conn, title="parent", assignee="worker")
+    target = kb.create_task(conn, title="target", assignee="worker")
+    child = kb.create_task(conn, title="child", assignee="worker", parents=[parent], parents_kind="after-merge")
+    assert kb.archive_task(conn, parent, reparent=target)
+    assert kb.parent_links(conn, child) == [(target, "after-merge")]
+
+
+def test_child_in_review_is_named_too(conn, chain):
+    _, parent, child = chain
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (child,))
+    with pytest.raises(WaitingChildrenError, match=child):
+        kb.archive_task(conn, parent)
+
+
+def test_hint_never_names_a_provenance_parent(conn, chain):
+    grandparent, parent, _ = chain
+    for i in range(8):  # ids are random: some sort before the real prerequisite
+        source = kb.create_task(conn, title=f"source {i}", assignee="worker")
+        kb.link_tasks(conn, source, parent, kind="derived-from")
+    with pytest.raises(WaitingChildrenError, match=f"--reparent {grandparent} "):
+        kb.archive_task(conn, parent)

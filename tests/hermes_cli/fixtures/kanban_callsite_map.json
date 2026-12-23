@@ -397,7 +397,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 2,
+     "count": 3,
      "kind": "handle",
      "mode": "positional"
     },
@@ -412,7 +412,25 @@
      "kind": "store"
     },
     {
+     "callee": "hermes_cli.kanban_db.child_ids",
+     "count": 1,
+     "kind": "store"
+    },
+    {
      "callee": "hermes_cli.kanban_db.delete_archived_task",
+     "count": 1,
+     "kind": "store"
+    }
+   ],
+   "_cmd_archive.archive_one": [
+    {
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.archive_task",
      "count": 1,
      "kind": "store"
     }
