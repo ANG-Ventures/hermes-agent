@@ -32,11 +32,13 @@ from cron.scheduler import tick
 # on the generation this process booted on (tests/cron/test_completion_tail_imports.py).
 from cron import (
     delivery_outcome, delivery_queue, incidents, lifecycle_guard, notepad, occurrences, quota_hold,
-    scheduler_authority, scheduler_failure_copy, scheduler_worker_failure, unreachable_retry,
+    scheduler_authority, scheduler_failure_copy, scheduler_shutdown_skip, scheduler_worker_failure,
+    unreachable_retry,
 )
 from gateway import media_policy, media_repair, response_filters
 from gateway.outbound import send  # explicit `deliver: <platform>:<chat>` targets resolve and send here
 from hermes_cli import sqlite_util
+from hermes_cli.observability import shared_metrics_contract  # the run's metric is recorded at finish
 
 __all__ = [
     "JOBS_FILE",
