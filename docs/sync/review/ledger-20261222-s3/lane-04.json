@@ -1,0 +1,38 @@
+{
+  "lane": "04",
+  "card": "t_99e30ce9",
+  "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+  "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+  "resolved": [
+    "gateway/run_busy.py",
+    "gateway/run_inbound.py",
+    "gateway/run_inbound_transcription.py",
+    "gateway/run_inbound_hooks.py",
+    "gateway/session_state.py",
+    "tests/gateway/test_session_race_guard.py",
+    "tests/gateway/test_retry_replacement.py"
+  ],
+  "deleted": ["tests/gateway/test_stop_kills_chat_processes.py"],
+  "extra_edits": [
+    "gateway/queue_mgmt.py",
+    "gateway/fork_ext/restart_followups.py",
+    "tests/gateway/test_busy_voice_note_transcribed_once.py",
+    "tests/gateway/test_stop_keeps_chat_processes.py"
+  ],
+  "followups": [
+    "gateway/slash_commands.py (lane 05), _handle_stop_command: do not take upstream's process sweep (R3-5): no chat_process_ids / stop_chat_processes / stopped_reply; reply EphemeralReply(t(...)) as the fork does. Guard: tests/gateway/test_stop_keeps_chat_processes.py[idle].",
+    "gateway/run_agent_cache.py (lane 32), _interrupt_and_clear_session: must keep the fork's keyword arguments release_running_state and invoke_timing; run_busy._busy_stop_command passes invoke_timing. No caller may pass it process ids (R3-5); _schedule_chat_process_stop then has no caller and can go.",
+    "gateway/run_agent_cache.py (lane 32), _release_running_agent_state: release through mark_release_queued + self._release_active_session_lease, not upstream's release_soon (double release). Already so on parity/s3/lane-32-wip: confirm in the final branch.",
+    "gateway/run.py (lane 32), _BusySteerOutcome: field demoted_for_startup_resume: bool = False. Already on parity/s3/lane-32-wip: confirm.",
+    "gateway/run.py (lane 32): drop the import of legacy_lease_token_property and the line _turn_lease_tokens = legacy_lease_token_property(). Already on parity/s3/lane-32-wip: confirm.",
+    "tests/gateway/test_turn_lease.py (no lane): it uses the dropped _turn_lease_tokens view; read runner._session_state(key).turn's lease token instead.",
+    "gateway/run_goals.py (lane 39), _post_turn_hooks_after_delivery: accept stop_epoch and pass it to _run_post_turn_hooks; run_inbound passes it.",
+    "hermes_cli/goals/__init__.py (lane 39): is_goal_synthetic_text must be exported; run_busy imports it. Already on parity/s3/lane-39-wip: confirm.",
+    "tests/gateway/test_stop_durable_recovery.py (no lane), cases 4 and 5: they assert upstream's process sweep on an idle and a fallback /stop (killed_process_batches, fb_killed); drop those asserts under R3-5.",
+    "gateway/stop_processes.py (no lane): dead once lanes 05 and 32 hold no import of it; delete it together with its use in tests/gateway/test_stop_durable_recovery.py.",
+    "tests/gateway/test_voice_stt_transient_retry.py (no lane): tools.transcription_tools -> speech.transcription.transcriber, and 6 cases must expect upstream's second line [User sent audio: <path>] after the quoted transcript (07baa6840d2).",
+    "tests/gateway/{test_inbound_record,test_steer_inbound_record,test_voice_inbound_accounting,test_voice_restart_cancel_recovery,test_voice_stt_cancelled_by_stop,test_voice_stt_provider_envelopes,test_telegram_audio_vs_voice}.py and tests/discord/test_restart_voice_backfill_stt_e2e.py (no lane): tools.transcription_tools -> speech.transcription.transcriber.",
+    "tests/gateway/test_stop_clears_pending_clarify.py (no lane): tools.clarify_gateway -> approval.clarify_gateway.",
+    "tests/gateway/test_stop_turn_lease_leak.py (no lane): its _FakeAdapter needs _discard_text_debounce and _event_session_key; upstream's /stop calls them."
+  ]
+}
