@@ -168,6 +168,11 @@ def linear_excluded_cards(conn: sqlite3.Connection) -> set[str]:
     return {r[0] for r in conn.execute(LINEAR_EXCLUDED_SELECT)} if has_linear_exclusion_table(conn) else set()
 
 
+def linear_included_cards(conn: sqlite3.Connection) -> set[str]:
+    """Every stored card id in the Linear scope, on the caller's snapshot; the complement of the exclusions."""
+    return {r[0] for r in conn.execute("SELECT id FROM tasks")} - linear_excluded_cards(conn)
+
+
 def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
     included card (a reopen, a new prerequisite). Inside the caller's write transaction."""

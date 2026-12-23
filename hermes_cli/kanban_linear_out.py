@@ -155,8 +155,7 @@ CARD_ID = "linear_card_id"
 
 def unrecoverable_cards(conn: sqlite3.Connection) -> list[str]:
     """The included cards :data:`CARD_ID` refuses, whether or not anything of them is pending."""
-    return sorted(card for (card,) in conn.execute("SELECT id FROM tasks").fetchall()
-                  if not recoverable_task_id(card) and included(conn, card))
+    return sorted(card for card in cap.linear_included_cards(conn) if not recoverable_task_id(card))
 
 
 def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str]] = None,
