@@ -42,6 +42,8 @@ def repo(tmp_path):
     _git(["push", "-q", "origin", "main"], clone)
     _git(["fetch", "-q", "origin"], clone)
     (clone / ".worktrees").mkdir()
+    # Off by default on the fork (parity ruling, lane 19); these tests are about the sweep when it is on.
+    _set_worktrees_config("worktrees:\n  archive_dirty: true\n")
     return clone
 
 
@@ -333,7 +335,7 @@ def test_the_pruner_removes_a_tree_only_when_everything_irreproducible_is_archiv
     if mode == "classic":
         _set_worktrees_config("worktrees:\n  archive_dirty: false\n")
     else:
-        _set_worktrees_config("worktrees:\n  archive_max_file_mb: 1\n")
+        _set_worktrees_config("worktrees:\n  archive_dirty: true\n  archive_max_file_mb: 1\n")
     (repo / ".git" / "info").mkdir(exist_ok=True)
     (repo / ".git" / "info" / "exclude").write_text("build/\n*.secret\n.env\n__pycache__/\ntest_durations.json\n",
                                                    encoding="utf-8")
@@ -387,9 +389,10 @@ def test_prune_older_than_bounds_what_the_sweep_removes(repo, capsys):
     assert _archives(repo) == []
 
 
-def test_archive_dirty_false_keeps_the_classic_never_delete_dirty_pruner(repo):
+@pytest.mark.parametrize("config", ["", "worktrees:\n  archive_dirty: false\n"], ids=["fork-default", "explicit"])
+def test_archive_dirty_false_keeps_the_classic_never_delete_dirty_pruner(repo, config):
     """I6: the opt-out removes exactly what the classic pruner removes and archives nothing."""
-    _set_worktrees_config("worktrees:\n  archive_dirty: false\n")
+    _set_worktrees_config(config)
     clean = _tree(repo, "lane-clean")
     dirty = _tree(repo, "lane-dirty", dirty=True)
     unpushed = _tree(repo, "hermes-unpushed", unpushed=True)

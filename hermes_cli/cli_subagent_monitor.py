@@ -120,7 +120,7 @@ class SubagentMonitor:
     def poll_soon(self):
         """Let the spinner thread's next tick poll the gateway, instead of the caller blocking the
         UI loop on it."""
-        self._last_poll = 0
+        self._last_poll = float("-inf")
 
     def tick(self):
         now = time.monotonic()
