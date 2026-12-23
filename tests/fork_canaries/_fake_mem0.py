@@ -30,8 +30,9 @@ class FakeMem0:
                 raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 body = json.loads(raw or b"{}")
                 path = self.path.partition("?")[0]
-                code, payload = store._answer(self.command, path, body)
+                # Logged before the row is stored: a test that waits for the row then finds its request in the log.
                 store.requests.append((self.command, path, body))
+                code, payload = store._answer(self.command, path, body)
                 out = json.dumps(payload).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")

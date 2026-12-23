@@ -27,7 +27,8 @@ def _overlay(monkeypatch):
 
 def test_a_script_child_gets_the_environment_from_before_the_overlay(cron_env, _overlay):  # noqa: F811
     """RED-PROVABLE: drop ``strip_overlay(env)`` from ``_run_job_script``: the script sees the gateway's shim
-    directory first on PATH, and its git author."""
+    directory first on PATH, and its git author. Or set ``env["PATH"] = "/usr/bin:/bin"`` after it: the script
+    loses the PATH the gateway was started with."""
     from cron.scheduler_script import _run_job_script
     from hermes_cli.main import _apply_process_env_files
 
@@ -39,6 +40,9 @@ def test_a_script_child_gets_the_environment_from_before_the_overlay(cron_env, _
         "import json, os\nprint(json.dumps([os.environ['PATH'], os.environ.get('GIT_AUTHOR_NAME')]))\n",
         encoding="utf-8")
     os.environ.pop("GIT_AUTHOR_NAME", None)
+    own = str(cron_env / "operator-tools")  # a directory no system default PATH has
+    os.environ["PATH"] = os.pathsep.join([own, os.environ["PATH"]])
+    before = os.environ["PATH"].split(os.pathsep)
 
     _apply_process_env_files()  # what the gateway does at start
     assert os.environ["GIT_AUTHOR_NAME"] == "gateway-bot", "the overlay never applied; the canary proves nothing"
@@ -47,3 +51,4 @@ def test_a_script_child_gets_the_environment_from_before_the_overlay(cron_env, _
     assert ok, out
     path, author = json.loads(out)
     assert str(shim) not in path.split(os.pathsep) and author is None, (path, author)
+    assert [p for p in path.split(os.pathsep) if p in before] == before, f"the script lost its own PATH: {path}"

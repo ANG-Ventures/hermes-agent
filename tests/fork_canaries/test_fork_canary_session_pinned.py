@@ -1,7 +1,7 @@
 """Fork canary: opening a chat says whether it is pinned on the server (audit S08).
 
-Surface: ``tui_gateway/server.py::_session_info`` (upstream's file), the ``session.info`` payload every client
-reads. The live-session list (``_session_live_item``) is held by
+Surfaces: ``tui_gateway/server.py::_session_info`` (upstream's file), the ``session.info`` payload every client
+reads, and ``tui_gateway/methods_session.py::_session_row_summary``, the ``session.list`` rows. The live-session list (``_session_live_item``) is held by
 ``tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions``; the platform and
 channel name search by ``tests/test_hermes_state_core.py::TestSearchSessionsByTitle``.
 """
@@ -31,3 +31,22 @@ def test_session_info_says_the_session_is_pinned(tmp_path, monkeypatch):
     finally:
         db.close()
     assert info["kept"].get("pinned") is True and info["plain"].get("pinned") is False
+
+
+def test_session_list_says_which_sessions_are_pinned(tmp_path, monkeypatch):
+    """RED-PROVABLE: drop the ``"pinned"`` key from ``_session_row_summary``: the client's session list shows no
+    pin at all."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        for key in ("kept", "plain"):
+            db.create_session(session_id=key, source="desktop")
+            db.append_message(key, "user", "hello")
+        db.set_session_pinned("kept", True)
+        monkeypatch.setattr(server, "_get_db", lambda: db)
+        monkeypatch.setattr(server, "_load_cfg", lambda: {})
+        answer = server._methods["session.list"]("r1", {})
+    finally:
+        db.close()
+    rows = {row["id"]: row for row in answer["result"]["sessions"]}
+    assert set(rows) == {"kept", "plain"}, answer
+    assert rows["kept"].get("pinned") is True and rows["plain"].get("pinned") is False
