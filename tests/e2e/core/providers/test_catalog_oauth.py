@@ -49,7 +49,8 @@ KNOWN: dict[str, Known] = {
         "dropping the NOUS_INFERENCE_BASE_URL override"),
 }
 
-_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TZ"})
+# MALLOC_ARENA_MAX: a child under the suite's address-space cap runs out of threads or aborts without it.
+_PASSTHROUGH_ENV = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TZ", "MALLOC_ARENA_MAX"})
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY")
 
 

@@ -482,7 +482,8 @@ def _serve(spool: Path) -> None:  # pragma: no cover - runs in the child process
 # Test-process side ----------------------------------------------------------------------------
 
 
-_KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV", "SYSTEMROOT")
+# MALLOC_ARENA_MAX: a child under the suite's address-space cap runs out of threads or aborts without it.
+_KEEP_ENV = ("PATH", "LANG", "LC_ALL", "TMPDIR", "PYTHONPATH", "VIRTUAL_ENV", "SYSTEMROOT", "MALLOC_ARENA_MAX")
 
 
 class GatewayProcess:

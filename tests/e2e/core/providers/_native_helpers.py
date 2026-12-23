@@ -29,8 +29,9 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 TURN_TIMEOUT = 180.0
 
 _SECRET_ENV_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY", "_SESSION_TOKEN")
+# MALLOC_ARENA_MAX: a child under the suite's address-space cap runs out of threads or aborts without it.
 _PASSTHROUGH_ENV = frozenset({
-    "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ",
+    "PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "MALLOC_ARENA_MAX",
     "SYSTEMROOT", "SystemRoot", "COMSPEC", "PATHEXT", "WINDIR", "TEMP", "TMP",
 })
 

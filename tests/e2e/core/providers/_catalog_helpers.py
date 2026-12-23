@@ -75,7 +75,8 @@ KEYLESS_PROVIDERS = {
 CREDENTIAL_FREE_HOSTS = frozenset({"models.dev:443"})
 
 _SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_ACCESS_KEY", "_KEY")
-_PASSTHROUGH = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ"})
+# MALLOC_ARENA_MAX: a child under the suite's address-space cap runs out of threads or aborts without it.
+_PASSTHROUGH = frozenset({"PATH", "LANG", "LANGUAGE", "USER", "LOGNAME", "SHELL", "TMPDIR", "TZ", "MALLOC_ARENA_MAX"})
 
 
 class CatalogGap(AssertionError):
