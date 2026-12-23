@@ -1661,7 +1661,7 @@ def ported_host(conn, task_id: str, workspace_path: Optional[str]) -> Optional[s
 # The port bind kept it on ci-box, which cannot serve studio-state, so it waited not_portable:requires:studio-state
 # for 4.5 h and never reached the Studio default-deny check (no studio_default_deny code, no wake, admit/override
 # inert). The bind ends ONLY for that case: a hard requirement the bound host cannot serve. And only after the clone
-# there is proven clean and fully pushed (the remote-GC predicate, kanban_survivor._REMOTE_PROOF in check mode): the
+# there is proven clean and fully pushed (kanban_survivor._REMOTE_PROOF): the
 # card is re-pointed to a FRESH local scratch path, which the spawn fills from origin at the clone's head
 # (:func:`materialize_handover`). A clone with local work keeps the card held, named, on that host.
 HANDOVER_EVENT = "worktree_handed_over"
@@ -1705,7 +1705,7 @@ def hard_missing(row, caps, host: str) -> List[str]:
 
 
 def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[bool, str]:
-    """``(True, head sha or "" when the path is gone)`` when the clone on ``host`` passes remote GC's proof (clean,
+    """``(True, head sha or "" when the path is gone)`` when the clone on ``host`` passes ``_REMOTE_PROOF`` (clean,
     no stash, every local commit on a remote, HEAD on a remote ref), else ``(False, why)``. Read-only.
 
     The ssh runs under a router reservation on ``host`` (zero footprint, short TTL, released after): the router sees
@@ -1713,7 +1713,7 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     from hermes_cli.fleet_placement import alloc_client
     from hermes_cli.kanban_survivor import _REMOTE_PROOF
     from hermes_cli.kanban_worker_pool import _ssh_argv
-    cmd = "python3 -c " + shlex.quote(_REMOTE_PROOF) + " " + shlex.quote(path) + " check"
+    cmd = "python3 -c " + shlex.quote(_REMOTE_PROOF) + " " + shlex.quote(path)
     try:
         grant = alloc_client.admit("kanban", job_id=f"port-probe:{host.name}:{path}", ttl_s=PROBE_LEASE_S,
                                    footprint={"ram_gb": 0.0, "threads": 0.0}, candidates=[host.name])

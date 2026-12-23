@@ -14942,7 +14942,7 @@ def safe_remove_workspace_dir(
         from hermes_cli.kanban_survivor import remove_workspace_dir
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, outcome=AUDIT_ATTEMPT,
                                   detail='remote=' + remote_host.name)
-        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host, remote_root=remote_root)
+        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host)
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason,
                                   outcome=AUDIT_DELETE if removed else AUDIT_FAILED,
                                   detail='remote=' + remote_host.name)
