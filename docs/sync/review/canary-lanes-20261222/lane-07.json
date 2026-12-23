@@ -1,0 +1,554 @@
+[
+  {
+    "id": "L01",
+    "feature": "/boomerang and inherit_mode=fork: a child that continues the parent's cached prefix",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_runs_the_task_as_the_next_turn",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_starts_from_the_parents_transcript",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_result_reports_only_its_own_work",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_without_a_task_starts_no_turn",
+        "existing": false
+      },
+      {
+        "id": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_live_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "cli.py::HermesCLI._handle_boomerang_command",
+        "removed": "self._pending_agent_seed = seed",
+        "red": true,
+        "failure": "AssertionError: /boomerang queued no agent turn",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_runs_the_task_as_the_next_turn",
+        "existing": false
+      },
+      {
+        "consumer": "cli.py::HermesCLI._handle_boomerang_command",
+        "removed": "the whole handler",
+        "red": true,
+        "failure": "AssertionError: /boomerang queued no agent turn",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_slash_boomerang_runs_the_task_as_the_next_turn",
+        "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool_child_run.py::_ChildRun.await_child",
+        "removed": "the fork_run_inputs call",
+        "red": true,
+        "failure": "AssertionError: the fork child started cold",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_starts_from_the_parents_transcript",
+        "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool_child_run.py::_ChildRun.await_child._run_with_thread_capture",
+        "removed": "strip_inherited_from_result",
+        "red": true,
+        "failure": "AssertionError: the child was credited with the parent's tool calls",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_fork_child_result_reports_only_its_own_work",
+        "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool_child_run.py::_validate_child_output_schema",
+        "removed": "strip_inherited_from_result",
+        "red": true,
+        "failure": "AssertionError: the schema retry credited the child with the parent's tool calls",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_run_single_child",
+        "removed": "the fork_run_inputs call",
+        "red": true,
+        "failure": "assert 'PARENT-ONLY-OUTPUT kestrel 12 percent' in '[{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"verify the canary\", \"cache_control\": {\"type\": \"ephemeral\", \"ttl\": \"1h\"}}]}]'",
+        "red_test": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_run_single_child._run_with_thread_capture",
+        "removed": "strip_inherited_from_result, first turn",
+        "red": true,
+        "failure": "AssertionError: [{'tool': 'terminal', 'args_bytes': 29, 'input_summary': {'argument_keys': ['command'], 'targets': {}}, 'result_bytes': 37, ...}]",
+        "red_test": "tests/tools/test_delegate_tool_fork_evidence.py::test_fork_child_tool_trace_excludes_inherited_parent_tool_rounds",
+        "existing": true
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_apply_output_schema",
+        "removed": "strip_inherited_from_result, after a schema retry",
+        "red": true,
+        "failure": "AssertionError: the live schema retry credited the child with the parent's tool calls",
+        "red_test": "tests/fork_canaries/test_fork_canary_boomerang_fork.py::test_live_schema_retry_of_a_fork_child_reports_only_its_own_work",
+        "existing": false
+      }
+    ],
+    "not_covered": [],
+    "note": "The three tools/delegate_tool_child_run.py consumers are not on the production path today; the canaries drive _ChildRun directly. delegate_tool._run_single_child is the live supervisor and has its own copies of these calls. tests/tools/test_delegate_tool_fork_evidence.py holds its fork_run_inputs call and its first-turn strip, but stays green (4 passed) when the strip after a schema retry in _apply_output_schema is removed; test_live_schema_retry_of_a_fork_child_reports_only_its_own_work holds that one. In both schema-retry paths the strip is a second guard: the retry passes no history, so the tests make the retry return the inherited rows."
+  },
+  {
+    "id": "L02",
+    "feature": "Background delegation survives a gateway restart (detached process, kanban runtime unit, cancel attribution)",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_dispatchers_command_line_runs_the_unit",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[8192-invalidating stale cache]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[131072-Reconciling stale]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_codex_route_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_client_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_env_refresh_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_a_detached_unit_runs_outside_the_gateway_process",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "hermes_cli/main.py::_build_cli_parser",
+        "removed": "build_delegation_unit_parser(subparsers)",
+        "red": true,
+        "failure": "SystemExit: 2 (argparse refuses the delegation-unit command)",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_dispatchers_command_line_runs_the_unit",
+        "existing": false
+      },
+      {
+        "consumer": "gateway/run_notifications.py::GatewayNotificationsMixin._drain_kanban_delegation_cards",
+        "removed": "the drain_profile call",
+        "red": true,
+        "failure": "AssertionError: assert [] == ['unit answer']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
+        "existing": false
+      },
+      {
+        "consumer": "gateway/run_notifications.py::GatewayNotificationsMixin._async_delegation_watcher",
+        "removed": "the _drain_kanban_delegation_cards call (its only production caller)",
+        "red": true,
+        "failure": "AssertionError: assert [] == ['unit answer']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_the_gateway_delivers_a_finished_units_answer",
+        "existing": false
+      },
+      {
+        "consumer": "agent/model_metadata.py::_reconcile_local_cached_context_length",
+        "removed": "redact_url, below-minimum branch",
+        "red": true,
+        "failure": "AssertionError: ['Live local probe for canary-local-model@http://ace:<password>@127.0.0.1:9/v1 reports 8,192 (< minimum 64,000); invalidating stale cache — agent init should reject']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[8192-invalidating stale cache]",
+        "existing": false
+      },
+      {
+        "consumer": "agent/model_metadata.py::_reconcile_local_cached_context_length",
+        "removed": "redact_url, reconcile branch",
+        "red": true,
+        "failure": "AssertionError: ['Reconciling stale local cache entry canary-local-model@http://ace:<password>@127.0.0.1:9/v1: 200,000 -> 131,072 (live probe)']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_context_reconcile_log_hides_the_url_password[131072-Reconciling stale]",
+        "existing": false
+      },
+      {
+        "consumer": "agent/model_metadata.py::_resolve_custom_codex_route_context_length",
+        "removed": "redact_url",
+        "red": true,
+        "failure": "AssertionError: [\"Using Codex OAuth context length 272,000 for model 'gpt-5.3-codex' (codex_responses route at http://ace:<password>@127.0.0.1:9/v1)\"]",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_codex_route_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "consumer": "agent/client_lifecycle.py::ClientLifecycleMixin._client_log_context",
+        "removed": "redact_url",
+        "red": true,
+        "failure": "AssertionError: ['OpenAI client created (canary, shared=True) thread=MainThread:123398828697472 provider=openai-api base_url=http://ace:<password>@127.0.0.1:9/v1 model=canary']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_client_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "consumer": "agent/client_lifecycle.py::ClientLifecycleMixin._try_refresh_env_client_credentials",
+        "removed": "redact_url",
+        "red": true,
+        "failure": "AssertionError: ['Applied updated .env credentials for openai-api: endpoint http://ace:<password>@127.0.0.1:9/v1']",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_env_refresh_log_hides_the_url_password",
+        "existing": false
+      },
+      {
+        "consumer": "tools/delegate_tool.py::_delegate_task_impl",
+        "removed": "the delegate_detached.spawn_mode block",
+        "red": true,
+        "failure": "AssertionError: [{'type': 'async_delegation', 'delegation_id': 'deleg_1d175632', 'attempt_id': 'deleg_1d175632:g0:dff32837', 'attempt_generation': 0, ...}]",
+        "red_test": "tests/fork_canaries/test_fork_canary_delegation_restart.py::test_a_detached_unit_runs_outside_the_gateway_process",
+        "existing": false
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "L06",
+    "feature": "Web tools: paid daily budgets, dead-backend breaker, local PDF reading, keyed fallback before anonymous",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_dead_backend_is_tried_once_then_skipped",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_a_recovered_backend_closes_the_outage",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/web_tools_extract.py::_breaker_extract",
+        "removed": "open_until (skip while open)",
+        "red": true,
+        "failure": "AssertionError: assert ['firecrawl',...crawl', 'exa'] == ['firecrawl', 'exa', 'exa']",
+        "red_test": "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_dead_backend_is_tried_once_then_skipped",
+        "existing": false
+      },
+      {
+        "consumer": "tools/web_tools_extract.py::_breaker_extract",
+        "removed": "record_failure (open the breaker)",
+        "red": true,
+        "failure": "AssertionError: assert ['firecrawl',...crawl', 'exa'] == ['firecrawl', 'exa', 'exa']",
+        "red_test": "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_dead_backend_is_tried_once_then_skipped",
+        "existing": false
+      },
+      {
+        "consumer": "tools/web_tools_extract.py::_breaker_extract",
+        "removed": "record_success (close the outage)",
+        "red": true,
+        "failure": "AssertionError: the next outage was not a new episode",
+        "red_test": "tests/fork_canaries/test_fork_canary_web_extract_breaker.py::test_a_recovered_backend_closes_the_outage",
+        "existing": false
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "L07",
+    "feature": "Terminal guards: pkill argument order, polling loops, script snapshots, shell lint on write, caps under the executor deadline",
+    "nodeids": [
+      {
+        "id": "tests/tools/test_gateway_foreground_deafness.py::TestPollingLoopGuard::test_gateway_turn_refuses_the_incident_loop",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/terminal_tool.py::_plan_execution",
+        "removed": "the _gateway_polling_loop_guidance call",
+        "red": true,
+        "failure": "AssertionError: assert (None == 'error' or None)",
+        "red_test": "tests/tools/test_gateway_foreground_deafness.py::TestPollingLoopGuard::test_gateway_turn_refuses_the_incident_loop",
+        "existing": true
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "L11",
+    "feature": "Tool contract: undeclared arguments rejected, write read-back, vision path aliases, parallel execute_code RPC",
+    "nodeids": [
+      {
+        "id": "tests/tools/test_vision_native_fast_path.py::TestHandleVisionAnalyzeFastPath::test_path_aliases_resolve_like_image_url",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/vision_tools.py::_handle_vision_analyze",
+        "removed": "the path / image_path / file_path aliases",
+        "red": true,
+        "failure": "AssertionError: alias 'path' did not resolve: str: {\"error\": \"image_url is required\", \"success\": false}",
+        "red_test": "tests/tools/test_vision_native_fast_path.py::TestHandleVisionAnalyzeFastPath::test_path_aliases_resolve_like_image_url",
+        "existing": true
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "L12",
+    "feature": "Browser Use route bound to the daemon's selected target for vault operations",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_browser_use_route.py::test_vault_fill_after_navigate_never_touches_the_old_tab",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/browser_tool.py::browser_navigate",
+        "removed": "retire_route(effective_task_id)",
+        "red": true,
+        "failure": "AssertionError: the vault wrote to the tab the agent had left",
+        "red_test": "tests/fork_canaries/test_fork_canary_browser_use_route.py::test_vault_fill_after_navigate_never_touches_the_old_tab",
+        "existing": false
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "S04",
+    "feature": "Process start environment shared by gateway and script runner (process_env_files)",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_cron_script_env.py::test_a_script_child_gets_the_environment_from_before_the_overlay",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "cron/scheduler_script.py::_run_job_script",
+        "removed": "strip_overlay(env)",
+        "red": true,
+        "failure": "AssertionError: ('/wtmp/8e4a/pytest-of-ace/pytest-66/test_a_script_child_gets_the_e0/.hermes/gateway-shim:/home/ace/.hermes-worker/bin...al/games:/snap/bin:/home/ace/.local/bin:/home/ace/.local/bin:/home/ace/.local/bin:/home/ace/.local/bin'",
+        "red_test": "tests/fork_canaries/test_fork_canary_cron_script_env.py::test_a_script_child_gets_the_environment_from_before_the_overlay",
+        "existing": false
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "S05",
+    "feature": "Printed CLI hints survive a real shell",
+    "nodeids": [
+      {
+        "id": "tests/hermes_cli/test_exit_summary_resume_hint.py::TestExitSummaryResumeHint::test_title_resume_hint_round_trips_through_a_real_shell[dou\"ble]",
+        "existing": true
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_setup_restore_hint.py::test_the_printed_restore_command_restores_the_old_config",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "hermes_cli/cli_session_mixin.py::CLISessionMixin._print_exit_summary",
+        "removed": "hint_value (hand-written double quotes instead)",
+        "red": true,
+        "failure": "AssertionError: bash refused the printed hint 'hermes -c \"dou\"ble\" -p dev'",
+        "red_test": "tests/hermes_cli/test_exit_summary_resume_hint.py::TestExitSummaryResumeHint::test_title_resume_hint_round_trips_through_a_real_shell[dou\"ble]",
+        "existing": true
+      },
+      {
+        "consumer": "hermes_cli/setup.py::_run_setup_wizard_impl",
+        "removed": "hint_value on both paths",
+        "red": true,
+        "failure": "AssertionError: \"cp /wtmp/8e4a/pytest-of-ace/pytest-69/test_the_printed_restore_comma0/Ace's hermes home/backups/config/config.yaml.pre-setup.20261222-132850 /wtmp/8e4a/pytest-of-ace/pytest-69/test_the_printed_restore_comma0/Ace's hermes ho",
+        "red_test": "tests/fork_canaries/test_fork_canary_setup_restore_hint.py::test_the_printed_restore_command_restores_the_old_config",
+        "existing": false
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "S06",
+    "feature": "Goal judge fallback chain and goal status delivery",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_goal_judge_probe.py::test_a_judged_goal_leaves_a_complete_stage_trace",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "plans/goal-judge-fallback/stage_probe.py::pytest_sessionstart",
+        "removed": "chain.run_attempt = attempt",
+        "red": true,
+        "failure": "AssertionError: run_attempt is not traced",
+        "red_test": "tests/fork_canaries/test_fork_canary_goal_judge_probe.py::test_a_judged_goal_leaves_a_complete_stage_trace",
+        "existing": false
+      },
+      {
+        "consumer": "plans/goal-judge-fallback/stage_probe.py::pytest_sessionstart",
+        "removed": "chain._stop = stop",
+        "red": true,
+        "failure": "AssertionError: _stop is not traced",
+        "red_test": "tests/fork_canaries/test_fork_canary_goal_judge_probe.py::test_a_judged_goal_leaves_a_complete_stage_trace",
+        "existing": false
+      },
+      {
+        "consumer": "plans/goal-judge-fallback/stage_probe.py::pytest_sessionstart",
+        "removed": "the TracedPopen swap of the judge child",
+        "red": true,
+        "failure": "AssertionError: the judge child is not traced",
+        "red_test": "tests/fork_canaries/test_fork_canary_goal_judge_probe.py::test_a_judged_goal_leaves_a_complete_stage_trace",
+        "existing": false
+      }
+    ],
+    "not_covered": [
+      "stage_probe's agent.deadline.kill_process_tree hook: goal_judge_chain._stop calls it only on Windows (POSIX uses os.killpg), so no test on Linux or macOS can reach it"
+    ]
+  },
+  {
+    "id": "S08",
+    "feature": "Session list and search: platform name match, archive retires routing, trigram gate",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_info_says_the_session_is_pinned",
+        "existing": false
+      },
+      {
+        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "existing": true
+      },
+      {
+        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "existing": true
+      },
+      {
+        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tui_gateway/server.py::_session_info",
+        "removed": "the pinned key",
+        "red": true,
+        "failure": "AssertionError: assert (None is True)",
+        "red_test": "tests/fork_canaries/test_fork_canary_session_pinned.py::test_session_info_says_the_session_is_pinned",
+        "existing": false
+      },
+      {
+        "consumer": "tui_gateway/server.py::_session_live_item",
+        "removed": "the pinned key",
+        "red": true,
+        "failure": "AssertionError: assert {'current': F...ount': 1, ...} == {'current': F...ount': 1, ...}",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "existing": true
+      },
+      {
+        "consumer": "hermes_state.py::SessionDB.search_sessions_by_title",
+        "removed": "platform name match",
+        "red": true,
+        "failure": "AssertionError: assert [] == ['dc']",
+        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "existing": true
+      },
+      {
+        "consumer": "hermes_state.py::SessionDB.search_sessions_by_title",
+        "removed": "channel / thread name match",
+        "red": true,
+        "failure": "AssertionError: assert [] == ['s1']",
+        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "existing": true
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "S12",
+    "feature": "Full backup carries unpushed worktree commits and a multi-GB state.db",
+    "nodeids": [
+      {
+        "id": "tests/hermes_cli/test_backup.py::TestShouldExclude::test_excludes_root_scratch_trees",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "hermes_cli/backup.py",
+        "removed": "51edc448a reverted: root wt/ and worktrees/ excluded again",
+        "red": true,
+        "failure": "AssertionError: assert not True",
+        "red_test": "tests/hermes_cli/test_backup.py::TestShouldExclude::test_excludes_root_scratch_trees",
+        "existing": true
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "U01",
+    "feature": "TUI gateway: per-turn system_context, disabled_toolsets honoured, client source, footer, disconnect interrupts",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_the_footer_rides_the_final_message_as_metadata",
+        "existing": false
+      },
+      {
+        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_session_resume_does_not_rebind_after_client_gone_interrupt_claim",
+        "existing": true
+      },
+      {
+        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_isolated_turn_then_reaps",
+        "existing": true
+      },
+      {
+        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "existing": true
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_no_footer_unless_it_is_switched_on",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tui_gateway/server.py::_run_prompt_submit.run_body",
+        "removed": "payload[\"footer\"] = footer",
+        "red": true,
+        "failure": "AssertionError: {'text': 'pong', 'usage': {}, 'status': 'complete'}",
+        "red_test": "tests/fork_canaries/test_fork_canary_tui_turn_payload.py::test_the_footer_rides_the_final_message_as_metadata",
+        "existing": false
+      },
+      {
+        "consumer": "tui_gateway/session_lifecycle.py::_reattach_refusal",
+        "removed": "the 4009 refusal while an interrupt settles",
+        "red": true,
+        "failure": "KeyError: 'error' (session.resume succeeded instead of being refused with 4009)",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_session_resume_does_not_rebind_after_client_gone_interrupt_claim",
+        "existing": true
+      },
+      {
+        "consumer": "tui_gateway/session_lifecycle.py::_schedule_ws_orphan_reap",
+        "removed": "the interrupt of a turn whose client left",
+        "red": true,
+        "failure": "AssertionError: assert [] == [('isolated-s...solated-sid')]",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_ws_orphan_reap_interrupts_isolated_turn_then_reaps",
+        "existing": true
+      },
+      {
+        "consumer": "tui_gateway/methods_session.py::session.interrupt",
+        "removed": "the _interrupt_session_turn call",
+        "red": true,
+        "failure": "assert (False)",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "existing": true
+      }
+    ],
+    "not_covered": [],
+    "note": "7c7429e57's code in tui_gateway/server.py now lives in tui_gateway/session_lifecycle.py. The existing footer test (tests/tui_gateway/test_desktop_runtime_footer.py::TestFooterIsMetadataNotText::test_complete_payload_shape) does go red, but it greps the source text; the new canary runs a turn and reads the frame."
+  }
+]

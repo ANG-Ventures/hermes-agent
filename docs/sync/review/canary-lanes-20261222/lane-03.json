@@ -1,0 +1,429 @@
+[
+  {
+    "id": "G05",
+    "feature": "Checkout admission hold: consumers of one shared checkout do not start turns while it moves",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_message_during_a_hold_gets_the_maintenance_reply_and_no_turn",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_cron_dispatch_is_refused_during_a_hold",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run.py::GatewayRunner._checkout_admission_gate",
+        "removed": "gate = process_gate(\"gateway\") -> None",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_message_during_a_hold_gets_the_maintenance_reply_and_no_turn",
+          "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_cron_dispatch_is_refused_during_a_hold"
+        ],
+        "failure": "AssertionError: a turn started while the shared checkout was held"
+      },
+      {
+        "consumer": "gateway/run.py::GatewayRunner._checkout_admission_gate",
+        "removed": "the whole method (returns None)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_message_during_a_hold_gets_the_maintenance_reply_and_no_turn",
+          "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_cron_dispatch_is_refused_during_a_hold"
+        ],
+        "failure": "AssertionError: a turn started while the shared checkout was held"
+      },
+      {
+        "consumer": "gateway/run_inbound.py (message admission)",
+        "removed": "the _checkout_admission_gate() call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_checkout_admission_hold.py::test_message_during_a_hold_gets_the_maintenance_reply_and_no_turn"
+        ],
+        "failure": "AssertionError: a turn started while the shared checkout was held"
+      }
+    ],
+    "not_covered": [],
+    "note": "The audit names only the gateway/run.py consumer. The serve/TUI gate (tui_gateway/server.py::enable_checkout_admission) was not re-measured on this card."
+  },
+  {
+    "id": "G13",
+    "feature": "/stop fences: a stopped turn never auto-resumes, stop marker compare-and-clear, pending clarify cancelled",
+    "nodeids": [
+      {
+        "id": "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_stop_does_not_mark_replacement_after_transcript_read",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_stop_marker_slow_write_attribution.py::test_busy_stop_binds_before_interrupt_hook_await",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_user_stopped_never_resumes.py::test_stopped_mid_tool_turn_is_never_resumed",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_stop_resume_nonstop_race.py::test_older_resume_does_not_erase_newer_stop",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_stop_resume_nonstop_race.py::test_stale_stop_landing_after_resume_does_not_relatch",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_stop_clears_pending_clarify.py::test_stop_cancels_pending_clarify",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run.py",
+        "removed": "its hunks of commit 4e31b55e8",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return",
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_stop_does_not_mark_replacement_after_transcript_read",
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_busy_stop_binds_before_interrupt_hook_await"
+        ],
+        "failure": "AssertionError: assert datetime.datetime(...) is None (the replacement session was marked stopped)"
+      },
+      {
+        "consumer": "gateway/run_agent_cache.py",
+        "removed": "its owner binding from commit 4e31b55e8",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_busy_stop_binds_before_interrupt_hook_await"
+        ],
+        "failure": "AssertionError: assert datetime.datetime(...) is None (the replacement session was marked stopped)"
+      },
+      {
+        "consumer": "gateway/session.py",
+        "removed": "its hunks of commit 4e31b55e8",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return"
+        ],
+        "failure": "AssertionError: ('wait_s', 'PHASE=user_stopped ... wait_s=- ...')"
+      },
+      {
+        "consumer": "hermes_state.py",
+        "removed": "its hunks of commit 4e31b55e8",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return"
+        ],
+        "failure": "AssertionError: PHASE=user_stopped ... upsert_s=0.001 ... fallback_s=2.515"
+      },
+      {
+        "consumer": "gateway/run.py (boot gate)",
+        "removed": "the user_stopped branch",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_user_stopped_never_resumes.py::test_stopped_mid_tool_turn_is_never_resumed"
+        ],
+        "failure": "test_stopped_mid_tool_turn_is_never_resumed failed (no assertion line captured)"
+      },
+      {
+        "consumer": "gateway/session.py::SessionStore.clear_user_stopped",
+        "removed": "the newer-stop compare",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_resume_nonstop_race.py::test_older_resume_does_not_erase_newer_stop"
+        ],
+        "failure": "AssertionError: assert True is False"
+      },
+      {
+        "consumer": "gateway/session.py::SessionStore.mark_user_stopped",
+        "removed": "the already-resumed compare",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_resume_nonstop_race.py::test_stale_stop_landing_after_resume_does_not_relatch"
+        ],
+        "failure": "AssertionError: assert True is False"
+      },
+      {
+        "consumer": "gateway/run_agent_cache.py::_interrupt_and_clear_session",
+        "removed": "the pending clarify cancel",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_stop_clears_pending_clarify.py::test_stop_cancels_pending_clarify"
+        ],
+        "failure": "AssertionError: assert _ClarifyEntry(clarify_id='stopclr0001', ...)"
+      }
+    ],
+    "not_covered": [],
+    "note": "The audit's silent result does not reproduce: existing tests go red for all four files, so no new test was written. They live in tests/gateway, which the tests/fork_canaries gate does not run."
+  },
+  {
+    "id": "G22",
+    "feature": "Footer, /status and /context never show -1 or a pre-compaction figure; msgs field",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+        "removed": "the whole method (returns '')",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message"
+        ],
+        "failure": "AssertionError: the reply lost its footer: ['answer to hi']"
+      },
+      {
+        "consumer": "gateway/run_turn.py (turn path)",
+        "removed": "the _hmwa_runtime_footer_line call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message"
+        ],
+        "failure": "AssertionError: the reply lost its footer: ['answer to hi']"
+      },
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+        "removed": "_footer_context_tokens -> raw last_prompt_tokens",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message"
+        ],
+        "failure": "AssertionError: not the post-compaction context figure: 'canary-model · ~405k/1M (40%) · 0/400msgs'"
+      },
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+        "removed": "the message_count/message_limit kwargs",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_reply_ends_with_the_post_compaction_figure_and_message_count",
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_unknown_context_is_left_out_not_shown_as_minus_one"
+        ],
+        "failure": "AssertionError: the message count is missing: 'canary-model · ~95.1k/1M (10%)'"
+      },
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_deliver_turn_response",
+        "removed": "the trailing footer send",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_turn_footer.py::test_streamed_reply_gets_the_footer_as_its_own_message"
+        ],
+        "failure": "AssertionError: a streamed turn must send only the trailing footer: []"
+      }
+    ],
+    "not_covered": [
+      "/status and /context: the audit names only the footer consumer, and their readers were not removed or measured on this card"
+    ],
+    "note": "Removing the method already turned tests/gateway/test_footer_consumer_*.py red; only the call in the turn path was silent."
+  },
+  {
+    "id": "G25",
+    "feature": "Delegation wakes acked at consumption; a wake for a deleted home channel runs no turn",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_lost_in_memory_reaches_the_chat_again",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_in_the_transcript_is_settled_and_not_repeated",
+        "existing": false
+      },
+      {
+        "id": "tests/gateway/test_discord_dead_home_wake.py::test_wake_into_dead_group_channel_runs_no_turn",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_discord_dead_home_wake.py::test_dead_thread_under_live_parent_is_detected",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run_notifications.py::GatewayNotificationsMixin._async_delegation_watcher",
+        "removed": "await sweep_admitted_completions(self)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_lost_in_memory_reaches_the_chat_again",
+          "tests/fork_canaries/test_fork_canary_delegation_wake_receipt.py::test_wake_in_the_transcript_is_settled_and_not_repeated"
+        ],
+        "failure": "AssertionError: the lost delegation wake was never offered again"
+      },
+      {
+        "consumer": "plugins/platforms/discord/adapter.py::DiscordAdapter.handle_message",
+        "removed": "the dead-home diversion",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_discord_dead_home_wake.py::test_wake_into_dead_group_channel_runs_no_turn",
+          "tests/gateway/test_discord_dead_home_wake.py::test_dead_thread_under_live_parent_is_detected"
+        ],
+        "failure": "AssertionError: assert ([MessageEvent...]) == []"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "G28",
+    "feature": "Send targets: subagent and in-turn bare sends go to the origin chat, plugin commands get the channel",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_chat_turn]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_subagent]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged",
+        "existing": false
+      },
+      {
+        "id": "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "tools/send_message_tool.py::_interactive_origin",
+        "removed": "the send-origin lookup",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
+        ],
+        "failure": "AssertionError: sent to []; the home channel is 900000000000000001: {'error': \"No target chat specified and the current channel could not be resolved for discord. To reply to the channel you're in, just return your message as the reply (don"
+      },
+      {
+        "consumer": "tools/send_message_tool.py::_has_messaging_origin",
+        "removed": "the send-origin lookup",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
+        ],
+        "failure": "AssertionError: sent to [('900000000000000001', 'progress')]; the home channel is 900000000000000001: {'success': True, 'platform': 'discord', 'chat_id': '900000000000000001', 'message_id': '1', 'note': 'Sent to discord home channel (chat_i"
+      },
+      {
+        "consumer": "tools/send_message_tool.py::_handle_send",
+        "removed": "the _resolve_send_target call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_chat_turn]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_subagent]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged"
+        ],
+        "failure": "AssertionError: sent to [('900000000000000001', 'progress')]; the home channel is 900000000000000001: {'success': True, 'platform': 'discord', 'chat_id': '900000000000000001', 'message_id': '1', 'note': 'Sent to discord home channel (chat_i"
+      },
+      {
+        "consumer": "tools/send_message_tool.py::_handle_react",
+        "removed": "the _resolve_send_target call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]"
+        ],
+        "failure": "AssertionError: reacted in [('900000000000000001', 'ok')]; the home channel is 900000000000000001: {'success': True}"
+      },
+      {
+        "consumer": "tools/send_message_tool.py::_resolve_send_target",
+        "removed": "the _warn_unexpected_home_fallback call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged"
+        ],
+        "failure": "AssertionError: a session send that fell back to the home channel left no trace"
+      },
+      {
+        "consumer": "gateway/run_inbound.py::_hm_dispatch_quick_and_plugin_commands",
+        "removed": "the _session_env_scope binding",
+        "red": true,
+        "red_by": [
+          "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context"
+        ],
+        "failure": "AssertionError: assert '' == 'discord'"
+      }
+    ],
+    "not_covered": [],
+    "note": "tests/tools/test_subagent_send_origin.py and test_send_message_origin.py cover the first consumers but skip as whole files without python-telegram-bot (default scripts/run_tests.sh environment)."
+  },
+  {
+    "id": "T01",
+    "feature": "Telegram boot-redelivery high-water mark",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_answered_update_redelivered_after_a_kill_runs_no_second_turn",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_redelivered_update_that_was_never_answered_still_runs",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run.py::GatewayRunner._is_telegram_boot_redelivered_duplicate",
+        "removed": "the whole method (returns False)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_answered_update_redelivered_after_a_kill_runs_no_second_turn"
+        ],
+        "failure": "AssertionError: the same Telegram message was answered twice"
+      },
+      {
+        "consumer": "gateway/run.py::GatewayRunner._is_telegram_boot_redelivered_duplicate",
+        "removed": "the boot-time read_hwm (mark = None)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_answered_update_redelivered_after_a_kill_runs_no_second_turn"
+        ],
+        "failure": "AssertionError: the same Telegram message was answered twice"
+      },
+      {
+        "consumer": "gateway/run_turn.py (session resolve)",
+        "removed": "the _is_telegram_boot_redelivered_duplicate call",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_telegram_boot_redelivery.py::test_answered_update_redelivered_after_a_kill_runs_no_second_turn"
+        ],
+        "failure": "AssertionError: the same Telegram message was answered twice"
+      }
+    ],
+    "not_covered": []
+  }
+]

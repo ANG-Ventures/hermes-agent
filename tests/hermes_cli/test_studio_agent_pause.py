@@ -58,6 +58,24 @@ def test_an_unreadable_file_fails_open_with_one_loud_line(home, caplog, raw):
     assert len(lines) == 1 and sap.MARKER_NAME in lines[0]
 
 
+@pytest.mark.parametrize("raw, want, warnings", [
+    (None, (), 0),
+    ("{exempt_cron_jobs: }", (), 0),
+    ("{exempt_cron_jobs: [abc123, morning brief]}", ("abc123", "morning brief"), 0),
+    ("{exempt_cron_jobs: abc123}", (), 1),
+    ("{exempt_cron_jobs: [abc123, 970335]}", (), 1),
+    ("{exempt_cron_jobs: ['']}", (), 1),
+    ("[abc123]", (), 1),
+])
+def test_exempt_cron_jobs_reads_a_list_or_warns_once(tmp_path, monkeypatch, caplog, raw, want, warnings):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(sap, "_warned_exempt", None)
+    (tmp_path / "config.yaml").write_text(f"studio_agent_pause: {raw}\n" if raw else "{}\n", encoding="utf-8")
+    with caplog.at_level(logging.WARNING, logger=sap.logger.name):
+        assert [sap.exempt_cron_jobs() for _ in range(3)] == [want] * 3
+    assert len([r for r in caplog.records if "exempt_cron_jobs IGNORED" in r.getMessage()]) == warnings
+
+
 # -- kanban worker runs -----------------------------------------------------------
 
 def test_studio_card_queues_portable_card_goes_to_the_pool_and_removal_releases(home):
