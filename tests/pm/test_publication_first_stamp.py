@@ -38,16 +38,15 @@ def test_worker_selection_creating_config_stamps_current_version(request, tmp_pa
     doc = hermes_yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
     assert doc["_config_version"] == _latest_version()
     assert doc["plugins"] == {"enabled": ["plain"], "disabled": []}
-    assert doc["browser"]["engine"] == "lightpanda"
-    assert "user_data_dir" in doc["browser"]
-    notices = claim_kept_notices()
-    assert len(notices) == 1
-    assert "browser.user_data_dir" in notices[0]
+    # Fork (ruling R1, FORK_KEEPS_BROWSER_TOOLS): the built-in browser tools still read AGENT_BROWSER_*,
+    # so a first stamp neither moves those settings nor leaves a notice about them.
+    assert "browser" not in doc
+    assert claim_kept_notices() == []
     assert check_config_version() == (_latest_version(), _latest_version())
     assert post_update.step_migrate_config() == {"ok": True, "skipped": "up-to-date"}
 
 
-def test_admit_plugin_set_change_creating_config_stamps_and_adopts_browser_env(request, tmp_path, monkeypatch):
+def test_admit_plugin_set_change_creating_config_stamps_and_leaves_browser_env(request, tmp_path, monkeypatch):
     client = request.getfixturevalue("client")
     home = tmp_path / "home"
     home.mkdir()
@@ -61,7 +60,7 @@ def test_admit_plugin_set_change_creating_config_stamps_and_adopts_browser_env(r
     doc = hermes_yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
     assert doc["_config_version"] == _latest_version()
     assert doc["plugins"] == {"enabled": ["plain"], "disabled": []}
-    assert doc["browser"] == {"engine": "lightpanda"}
+    assert "browser" not in doc  # fork, ruling R1: AGENT_BROWSER_* stays where the built-in tools read it
     assert check_config_version() == (_latest_version(), _latest_version())
     assert post_update.step_migrate_config() == {"ok": True, "skipped": "up-to-date"}
 
