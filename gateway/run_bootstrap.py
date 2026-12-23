@@ -772,11 +772,6 @@ def _start_gateway_early_environment_probe() -> None:
         logger.debug("early environment probe did not start", exc_info=True)
 
 
-def _import_openai_sdk() -> None:
-    import openai.types.chat  # noqa: F401 -- the cycle a turn and the boot preload deadlocked on
-    from openai import OpenAI  # noqa: F401
-
-
 async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = False,
                         verbosity: Optional[int] = 0, force: bool = False, idle_exit: bool = False) -> bool:
     """Start the gateway and run until interrupted; False if it failed to start (non-zero exit so
@@ -804,6 +799,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # HERMES_EXEC_ASK + the messaging TERMINAL_CWD default: set here (not at import) so incidental
     # gateway.run imports from CLI code don't poison them. Shared with the cron script runner (§5.6).
     _apply_start_env()
+    from gateway.boot_preload import hold_turns, release_turns
     from hermes_cli.update_proxy_env import restore_user_proxy_env
     restore_user_proxy_env()  # a gateway an update restarted keeps the user's proxy env, not the update's
 
@@ -875,10 +871,9 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             runner = GatewayRunner(resolved_config)
         finally:
             unpin_launch_store(_launch_store_pin)
-        # The session authority runs recovered and local turns from here on, while the boot preload below
-        # imports the same packages in its own thread. Two threads inside ``openai``'s import cycle end in
-        # ``_DeadlockError`` and the turn fails, so that package is complete before the first turn.
-        await asyncio.to_thread(_best_effort, _import_openai_sdk, "openai SDK import failed: %s")
+        # Ordering rule: no turn starts until the boot preload below has finished. The authority schedules
+        # recovered turns from here on; they wait in their drain (gateway/boot_preload.py, hold_turns).
+        hold_turns()
         await initialize_gateway_runtime(runner)
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
@@ -969,6 +964,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             await loop.run_in_executor(None, run_boot_preload)
         except Exception as e:
             logger.warning("Boot preload failed, gateway starts without it: %s", e, exc_info=True)
+        release_turns()
 
         _early_verdict = await _start_gateway_run_runner(runner, _signal_initiated_shutdown)
         if _early_verdict is not None:
@@ -1005,6 +1001,7 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         return verdict
 
     finally:
+        release_turns()  # a start that failed before the preload: held drains exit instead of outliving it
         try:
             if runner is not None:
                 from gateway.run_runtime import drain_gateway_runtime
