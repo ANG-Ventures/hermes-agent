@@ -83,7 +83,8 @@ def test_config_readers_never_call_deepcopy_variant(config_home, monkeypatch):
     assert _get_cron_approval_mode() == "deny"
     assert load_permanent_allowlist() == set()
     assert calls["legacy"] == 0
-    assert calls["readonly"] == 4  # one readonly load per function
+    # One readonly load per function, plus the disk sync of the governing allowlist (upstream eea7c437eb).
+    assert calls["readonly"] == 5
 
 
 def test_readers_return_live_cache_without_corrupting_it(

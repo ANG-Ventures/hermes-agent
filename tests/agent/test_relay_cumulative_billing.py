@@ -54,6 +54,10 @@ def _response(usage):
 
 def _agent(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # The Portal's own rate card; the suite's network fence refuses the live endpoint.
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *a, **k: {
+        "anthropic/claude-fable-5.1": {"pricing": {
+            "prompt": "0.000005", "completion": "0.000025", "cache_read": "0.0000005", "cache_write": "0.00000625"}}})
     from run_agent import AIAgent
 
     a = AIAgent(api_key="k", base_url="https://inference-api.nousresearch.com/v1", provider="nous",
