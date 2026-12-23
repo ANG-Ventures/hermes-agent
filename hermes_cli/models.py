@@ -1968,8 +1968,9 @@ def _cpa_effective_base_url(profile_base_url: str) -> str:
 
 def fast_gate_base_url(provider: Optional[str], base_url: Optional[str]) -> Optional[str]:
     """The live endpoint a request-path Fast gate passes: cpa's verdict is bound to its configured
-    endpoint, so cpa passes it; every other provider keeps its existing endpoint-free verdict."""
-    return base_url if str(provider or "").strip().lower() == "cpa" else None
+    endpoint and Bedrock's to the endpoint's region, so those two pass it; every other provider keeps
+    its existing endpoint-free verdict."""
+    return base_url if str(provider or "").strip().lower() in {"cpa", "bedrock"} else None
 
 
 def pre_agent_rung_request_overrides(runtime: dict, entry: dict) -> Optional[dict]:
