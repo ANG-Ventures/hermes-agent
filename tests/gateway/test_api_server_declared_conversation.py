@@ -22,6 +22,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from tests.waiting import async_wait_until
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import (
     APIServerAdapter,
@@ -373,6 +374,7 @@ class TestRunsHandlerPrecedence:
                 headers=_headers(KEY),
             )
             assert resp.status in (200, 202)
+            await async_wait_until(lambda: seen, what="the agent built off the loop")
 
         assert seen and seen[0]["session_id"] == "sess-live"
 
@@ -391,6 +393,7 @@ class TestRunsHandlerPrecedence:
                 headers=_headers(KEY),
             )
             assert resp.status in (200, 202)
+            await async_wait_until(lambda: seen, what="the agent built off the loop")
 
         assert seen and seen[0]["session_id"] == "explicit-session"
         # KEY still resolves to its own conversation, never the explicit one.
