@@ -3839,7 +3839,8 @@
       "tests/gateway/test_watchdog_interrupted_turn_notice.py",
       "tests/gateway/test_turn_error_pager.py",
       "tests/gateway/test_async_delegation_session_binding.py",
-      "tests/gateway/test_async_delegation_session_binding.py::test_kanban_wake_dropped_by_child_refusal_pages"
+      "tests/gateway/test_async_delegation_session_binding.py::test_kanban_wake_pinned_to_a_child_reaches_its_human_owner",
+      "tests/gateway/test_async_delegation_session_binding.py::test_page_dropped_wake_once_per_room_episode"
     ],
     "paths": [
       "gateway/platforms/base.py",
