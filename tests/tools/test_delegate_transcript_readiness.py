@@ -143,6 +143,27 @@ async def test_published_children_open_before_any_child_starts(
             child.close()
 
 
+def test_child_of_a_parent_without_a_row_is_still_built(tmp_path, offline_children):
+    """A detached or recovered delegation can outlive its parent's session row. The parent FK then rejects
+    the reservation; the child is built unreserved and its first flush writes the row unparented."""
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    child = _build_child_agent(
+        task_index=0, goal="Synthetic inspection", context=None, toolsets=["file"], model=None,
+        max_iterations=2, task_count=1, parent_agent=_parent(db, "20261108_000000_gone", None),
+    )
+    try:
+        assert db.get_session(child.session_id) is None
+        messages = [{"role": "user", "content": "inspect"}, {"role": "assistant", "content": "done"}]
+        child._flush_messages_to_session_db(messages, [])
+        assert db.get_session(child.session_id)["parent_session_id"] is None
+        assert [m["content"] for m in db.get_messages(child.session_id)] == ["inspect", "done"]
+    finally:
+        child.close()
+        db.close()
+
+
 @pytest.mark.asyncio
 async def test_failed_reservation_closes_unpublished_child_and_a_later_build_can_retry(
     tmp_path,
