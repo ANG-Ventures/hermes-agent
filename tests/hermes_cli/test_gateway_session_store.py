@@ -323,6 +323,26 @@ def test_undo_and_retry_rewind_by_the_durable_row_id(store):
     assert retry.live_text == "two" and retry.turns_undone == 1
 
 
+def test_the_undo_core_writes_through_the_gateway(store):
+    """Fork /undo N and /redo: ``hermes_undo`` rewinds to an assistant row and restores by id over the wire."""
+    db, client = store
+    base = client.rpc
+
+    async def rpc(method, *, _timeout=None, **params):
+        result = await base(method, _timeout=_timeout, **params)
+        if method == "session.mutate":
+            return {"rewound_ids": [12, 13]} if params["operation"] == "rewind" else {"restored_count": 2}
+        return result
+    client.rpc = rpc
+    db.open_session(cli("local-old", resumed=True))
+    assert db.rewind_to_message("local-old", 12, require_user_role=False)["rewound_ids"] == [12, 13]
+    assert db.restore_ids("local-old", [12, 13]) == 2
+    rewind, restore = [p for m, p in client.calls if m == "session.mutate"]
+    assert rewind["payload"] == {"target_message_id": 12, "half_turn": True}
+    assert restore["operation"] == "restore" and restore["payload"] == {"message_ids": [12, 13]}
+    assert rewind["expected_generation"] == restore["expected_generation"] == 0
+
+
 def test_rewind_refuses_when_the_warm_view_diverged(store):
     db, client = store
     _with_history(client)

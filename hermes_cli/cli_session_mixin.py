@@ -847,9 +847,8 @@ class CLISessionMixin:
         input buffer. Returns the number of turns undone (None when nothing changed).
         """
         from cli import logger
-        if self._session_db is None or _is_gateway_store(self._session_db):
-            # No durable store, or a viewer of the shared gateway: its one rewind verb cuts at user
-            # turns (``session.mutate rewind``), so N counts user turns here, as upstream does.
+        if self._session_db is None:
+            # No durable store: the half-turn core needs stored rows, so N counts warm user turns.
             return self._undo_user_turns(n, prefill=prefill)
         if not self.session_id:
             print("(._.) No active session to undo.")
@@ -920,7 +919,7 @@ class CLISessionMixin:
         and fires the memory providers' ``rewound`` hook. Returns ``(live_text, archived_count)``,
         or None after printing ``failure_key`` when the durable rewind refused (history untouched).
         ``failure_key=None`` refuses without printing: the caller has a fallback of its own.
-        A local rewind is banked in the shared undo core, so /redo restores it (fork).
+        The rewind is banked in the shared undo core, so /redo restores it (fork).
         """
         from cli import logger
         from agent.context_compressor import history_before_user_originated_turn
@@ -932,7 +931,7 @@ class CLISessionMixin:
         removed_text = self._undo_content_to_text(live_view.get("content"))
 
         active_before = None
-        if self._session_db is not None and not _is_gateway_store(self._session_db):
+        if self._session_db is not None:
             with contextlib.suppress(Exception):  # only /redo banking below needs it
                 active_before = list(self._session_db.get_active_message_ids(self.session_id))
         if self._session_db is not None and self.session_id:
@@ -984,10 +983,6 @@ class CLISessionMixin:
         if not self.session_id:
             print("(._.) No active session to redo.")
             return
-        if _is_gateway_store(self._session_db):
-            # The gateway owns this session's rows and has no verb that restores rewound ones yet.
-            print("(._.) /redo is not available while this chat runs on the shared gateway.")
-            return
         try:
             import hermes_undo
 
@@ -1021,8 +1016,11 @@ class CLISessionMixin:
         from cli import logger
         if self._session_db is not None and self.session_id:
             try:
+                sid = self.session_id
+                if _is_gateway_store(self._session_db):
+                    sid = self._session_db.transcript_id(sid)
                 self.conversation_history = self._session_db.get_messages_as_conversation(
-                    self.session_id, include_timestamp=True
+                    sid, include_timestamp=True
                 )
             except Exception as e:
                 logger.debug("rewind: active history reload failed: %s", e)

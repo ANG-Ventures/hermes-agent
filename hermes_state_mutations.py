@@ -42,9 +42,14 @@ def validate_action(operation, payload):
     if operation == 'import' and set(payload) == {'sessions'} and isinstance(payload['sessions'], list):
         return
     if (operation == 'rewind' and 'target_message_id' in payload
-            and not set(payload) - {'target_message_id', 'preserve_compaction_handoff'}
+            and not set(payload) - {'target_message_id', 'preserve_compaction_handoff', 'half_turn'}
             and type(payload['target_message_id']) is int and payload['target_message_id'] > 0
-            and type(payload.get('preserve_compaction_handoff', False)) is bool):
+            and type(payload.get('preserve_compaction_handoff', False)) is bool
+            and type(payload.get('half_turn', False)) is bool):
+        return
+    # Fork /redo: the ``rewound_ids`` one rewind receipt reported.
+    if (operation == 'restore' and set(payload) == {'message_ids'} and isinstance(payload['message_ids'], list)
+            and payload['message_ids'] and all(type(i) is int and i > 0 for i in payload['message_ids'])):
         return
     required = {'rename': {'title'}, 'archive': {'archived'}}
     if operation == 'sidebar':
@@ -97,7 +102,7 @@ def apply_action(db, conn, session_id, operation, payload, *, prepared=None):
         from hermes_state_mutation_branch import branch_in_transaction
         return branch_in_transaction(db, conn, session_id, payload, prepared)
     from hermes_state_mutation_reset import reset_in_transaction
-    handlers = {'delete': _delete, 'import': _import, 'rewind': _rewind, 'reset': reset_in_transaction}
+    handlers = {'delete': _delete, 'import': _import, 'rewind': _rewind, 'restore': _restore, 'reset': reset_in_transaction}
     if operation in handlers:
         return handlers[operation](db, conn, session_id, payload)
     affected = set()
@@ -134,7 +139,9 @@ def _rewind(db, conn, session_id, payload):
     # detail); a row a rewind or undo already took back, an assistant row or an unknown id does not.
     row = conn.execute('SELECT role FROM messages WHERE id=? AND session_id=? AND active=1',
                        (payload['target_message_id'], physical)).fetchone()
-    if row is None or row['role'] != 'user':
+    # ``half_turn`` (fork, /undo N): the cut may also start at the assistant's half of an exchange.
+    half_turn = payload.get('half_turn', False)
+    if row is None or row['role'] not in (('user', 'assistant', 'tool') if half_turn else ('user',)):
         if _summarized_by_compaction(conn, physical, payload['target_message_id']):
             raise RuntimeStoreError('invalid_params', field='target_message_id', detail=COMPACTED_TARGET_DETAIL)
         raise RuntimeStoreError('invalid_params', field='target_message_id',
@@ -142,8 +149,11 @@ def _rewind(db, conn, session_id, payload):
     # A composite compaction carrier (summary + the next ask in one row) keeps its handoff, as
     # main's rewind does; the receipt reports the live ask, so /retry resubmits it, not the summary.
     live = _carrier_live_view(db, conn, physical, payload['target_message_id'])
+    if half_turn:
+        db._raise_if_rewind_would_orphan_tool(physical, payload['target_message_id'], conn=conn)
     target, ids, head, replacement = rewind_in_transaction(db, conn, physical, payload['target_message_id'],
-        preserve_compaction_handoff=live is not None or payload.get('preserve_compaction_handoff', False))
+        preserve_compaction_handoff=live is not None or payload.get('preserve_compaction_handoff', False),
+        require_user_role=not half_turn)
     # Receipts are JSON: publish the same public message shape get_messages() returns (decoded
     # content/tool_calls, no internal display_identity BLOB / display_order).
     target = db._row_to_message_dict(target, warn_context='rewind receipt', summary_flag=True)
@@ -152,8 +162,21 @@ def _rewind(db, conn, session_id, payload):
     from agent.message_metadata import typed_prompt_content  # /retry, /undo: the typed ask, not the placeholder
     target['content'] = typed_prompt_content(target.get('content'), target)
     conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
-    return {session_id, physical}, {'rewound_count': len(ids), 'target_message': target,
+    return {session_id, physical}, {'rewound_count': len(ids), 'rewound_ids': ids, 'target_message': target,
         'new_head_id': head, 'replacement_message_id': replacement}
+
+
+def _restore(db, conn, session_id, payload):
+    """Fork /redo: reactivate the rows one rewind took back (its receipt's ``rewound_ids``)."""
+    from hermes_state_mutation_guards import require_idle
+    from hermes_state_mutation_transcript import restore_in_transaction
+    from hermes_state_local_lineage import local_physical_target
+    physical = local_physical_target(conn, session_id)
+    require_idle(db, conn, list({session_id, physical}))
+    restored = restore_in_transaction(db, conn, physical, payload['message_ids'])
+    if restored:
+        conn.execute('UPDATE sessions SET runtime_generation=runtime_generation+1 WHERE id=?', (session_id,))
+    return {session_id, physical}, {'restored_count': restored}
 
 
 # The refusal's ``detail`` for a target compaction summarized: ``compacted:`` is the machine-readable

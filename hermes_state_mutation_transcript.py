@@ -37,3 +37,27 @@ def rewind_in_transaction(self, conn, session_id, target_message_id, *,
     head_id = conn.execute(
         "SELECT MAX(id) FROM messages WHERE session_id = ? AND active = 1", (session_id,)).fetchone()[0]
     return target_row, ids, head_id, replacement_message_id
+
+
+def restore_in_transaction(self, conn, session_id, message_ids):
+    """Reactivate exactly *message_ids*, all or none; returns how many rows came back.
+
+    0 when the transcript moved on since the rewind: a row is gone, already live or was compacted, or a
+    newer user turn (or a rewind's replacement handoff) now follows the cut, where the old rows would land
+    out of order. Any viewer can add that turn, so the undoing client's own redo stack cannot tell.
+    """
+    from agent.context_compressor import is_compaction_summary_message, user_originated_turn_view
+    ids = sorted(set(message_ids))
+    match = f"session_id = ? AND active = 0 AND compacted = 0 AND id IN ({_placeholders(ids)})"
+    if conn.execute(f"SELECT COUNT(*) FROM messages WHERE {match}", (session_id, *ids)).fetchone()[0] != len(ids):
+        return 0
+    for row in conn.execute("SELECT * FROM messages WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ?",
+                            (session_id, ids[0])).fetchall():
+        message = self._row_to_message_dict(row, warn_context='restore check', summary_flag=True)
+        if is_compaction_summary_message(message) or user_originated_turn_view(message) is not None:
+            return 0
+    conn.execute(f"UPDATE messages SET active = 1 WHERE {match}", (session_id, *ids))
+    message_count, tool_call_count = self._active_transcript_counts(conn, session_id)
+    conn.execute(f"{_SET_COUNTERS_SQL}, redo_count = COALESCE(redo_count, 0) + 1 WHERE id = ?",
+                 (message_count, tool_call_count, session_id))
+    return len(ids)

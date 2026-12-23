@@ -32,7 +32,7 @@ _READS = frozenset({
     "get_session", "get_session_title", "get_session_by_title", "resolve_resume_session_id",
     "get_messages_as_conversation", "get_resume_conversations", "assert_resume_safe",
     "is_kanban_owned_session", "list_sessions_rich", "search_sessions", "get_next_title_in_lineage",
-    "get_handoff_state", "get_meta", "get_compression_tip", "resolve_session_by_title", "get_messages",
+    "get_handoff_state", "get_meta", "get_compression_tip", "resolve_session_by_title",
     "session_count", "sanitize_title", "session_yolo_enabled",
     "get_session_model_config_value",
 })
@@ -43,7 +43,7 @@ _GATEWAY_OWNED = frozenset({
     "maybe_auto_prune_and_vacuum", "set_meta", "update_token_counts", "close",
 })
 # Mutations the owner refuses without the execution generation they were read at (hermes_state_runtime).
-_GENERATION_FENCED = frozenset({"delete", "rewind", "reset", "branch", "model", "compress", "workspace"})
+_GENERATION_FENCED = frozenset({"delete", "rewind", "restore", "reset", "branch", "model", "compress", "workspace"})
 _COUNTED_REPAIRS = frozenset({"prune_empty_ghost_sessions", "finalize_orphaned_compression_sessions"})
 # Launch options main's ``cli.main`` takes that are creation policy on the gateway session.
 _LAUNCH_POLICY = ("model", "provider", "toolsets", "reasoning", "api_key", "base_url", "max_turns",
@@ -264,6 +264,40 @@ class GatewaySessionStore:
             prefix=prefix, live_view=live_view,
             live_text=live_text if live_text is not None else flatten_message_text(live_view.get("content")),
             rewound_count=int(receipt.get("rewound_count") or 0), turns_undone=len(durable_user) - user_ordinal)
+
+    # -- the shared undo core's store (fork: ``hermes_undo`` runs in this CLI, the gateway writes) ----
+    def transcript_id(self, session_id):
+        """The row set holding the live transcript: a compression or reset may have moved it past the id
+        this CLI keeps."""
+        from hermes_state_local_lineage import local_physical_target
+        db = self._db()
+        if db is None:
+            return session_id
+        with db._read_ctx() as conn:
+            return local_physical_target(conn, session_id)
+
+    def get_messages(self, session_id, include_inactive=False):
+        db = self._db()
+        return db.get_messages(self.transcript_id(session_id), include_inactive=include_inactive) if db else []
+
+    def get_active_message_ids(self, session_id):
+        db = self._db()
+        return db.get_active_message_ids(self.transcript_id(session_id)) if db else []
+
+    def rewind_to_message(self, session_id, target_message_id, require_user_role=True, *,
+                          preserve_compaction_handoff=False):
+        payload = {"target_message_id": target_message_id}
+        if not require_user_role:
+            payload["half_turn"] = True
+        if preserve_compaction_handoff:
+            payload["preserve_compaction_handoff"] = True
+        return self._mutate(session_id, "rewind", payload)
+
+    def restore_ids(self, session_id, ids):
+        return int(self._mutate(session_id, "restore", {"message_ids": list(ids)})["restored_count"])
+
+    def bump_redo_count(self, session_id):
+        """Counted by the gateway in the ``restore`` commit."""
 
     def set_session_yolo(self, session_id, enabled):
         """Main's ``/yolo`` persist hook: the gateway session's own bypass (``config.set yolo``, persisted
