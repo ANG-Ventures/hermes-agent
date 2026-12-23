@@ -111,8 +111,13 @@ def run_preflight_compression(
         and (not v._preflight_compression_blocked or provider_overflow_preflight)
         and (not defer_preflight(request_pressure_tokens) or provider_overflow_preflight)
         and not _compression_cooldown
-        and _should_compress_request(
-            compressor, _rough_pressure_tokens, messages, anchored_tokens=_anchored_pressure,
+        and (
+            _should_compress_request(
+                compressor, _rough_pressure_tokens, messages, anchored_tokens=_anchored_pressure,
+            )
+            # After a provider overflow the RAW estimate holds the request back, so it must also be
+            # able to compact it: a calibrated "fits" would end the turn with attempts left.
+            or (provider_overflow_preflight and compressor.should_compress(request_pressure_tokens))
         )
     ):
         # Managed local runtime: grow the context window before compressing (last
