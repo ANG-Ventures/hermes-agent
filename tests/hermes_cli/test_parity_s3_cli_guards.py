@@ -1,7 +1,9 @@
 """Fork behaviour of the classic CLI and the gateway service client that parity slice 3 re-applied by hand and
-that no test named (the lanes' NO-GUARD lists, ledger-20261222-s3 lanes 10 and 11)."""
+that no test named (the lanes' NO-GUARD lists, ledger-20261222-s3 lanes 03, 10, 11 and 39)."""
 import json
 import logging
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -86,3 +88,43 @@ def test_cli_reasoning_persistent_is_a_session_mode_on_the_primary_route(
     mixin.CLICommandsMixin._handle_reasoning_command(stub, f"/reasoning {typed}")
     assert persistent_reasoning.is_persistent_config(stub.reasoning_config) is accepted
     assert accepted or stub.reasoning_config is before
+
+
+def test_a_denied_repeat_call_counts_as_a_detected_loop(monkeypatch):
+    """``deny`` is the fork's guardrail verdict (lane 03): the harness refused the call, as ``block`` does."""
+    from hermes_cli.observability import shared_metrics_harness as harness
+
+    recorded = []
+    monkeypatch.setattr(harness, "_active", lambda _agent: True)
+    monkeypatch.setattr(harness, "_record_guard", lambda _agent, signal, detector: recorded.append((signal, detector)))
+    code, detector = next(iter(harness._GUARD_DETECTORS.items()))
+    harness.record_guardrail_decision(object(), "deny", code)
+    assert recorded == [("loop_detected", detector)]
+
+
+def test_a_reworded_objective_keeps_its_progress_although_the_edit_was_a_save():
+    """The fork counts saves in ``revision`` (lane 39), so the edit moves it along with the goal text."""
+    from hermes_cli.goals.progress import objective_changed_only
+
+    before = {"goal": "ship it", "edited_round_key": None, "revision": 3, "status": "active", "turns_used": 2}
+    reworded = {**before, "goal": "ship the notes", "edited_round_key": "r1", "revision": 4}
+    assert objective_changed_only(before, reworded)
+    assert not objective_changed_only(before, {**reworded, "turns_used": 3})
+
+
+def test_service_status_answers_before_the_worker_grant_is_claimed():
+    """The dispatcher's grant is single-use: a read-only probe run first must not bind it to its own pid (lane 10)."""
+    probe = "\n".join([
+        "import sys, types",
+        "ctx = types.ModuleType('agent.delegation_context')",
+        "ctx.claim_kanban_worker_authority = lambda: print('CLAIMED')",
+        "sys.modules['agent.delegation_context'] = ctx",
+        "import hermes_cli.gateway_runtime_cli as rc",
+        "def answer(_args): print('ANSWERED'); raise SystemExit(0)",
+        "rc.cmd_gateway_service_status = answer",
+        "sys.argv = ['hermes', 'gateway', 'service-status', '--json']",
+        "import hermes_cli.main",
+    ])
+    done = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, encoding="utf-8",
+                          cwd=Path(__file__).resolve().parents[2], timeout=60, check=False)
+    assert done.stdout.split() == ["ANSWERED"], done.stderr[-800:]
