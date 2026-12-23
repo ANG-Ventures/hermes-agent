@@ -133,6 +133,7 @@ def _fake_cli() -> _FakeCLI:
         _on_notice_clear=noop,
         _on_reaction=noop,
         _pending_title=False,
+        _ensure_gateway_session=noop,  # a no-op for a worker, whose session store is not the gateway's
     )))
     return cli
 
@@ -160,7 +161,6 @@ def test_dispatcher_env_reaches_chat_q_agent_identity(monkeypatch, tmp_path):
     import run_agent as run_agent_mod
     monkeypatch.setattr(run_agent_mod, "AIAgent", fake_agent)
     monkeypatch.setattr(cli_mod, "_active_agent_ref", None)
-    monkeypatch.setattr(cli_mod, "_prepare_deferred_agent_startup", lambda: None)
     monkeypatch.setattr(mcp_startup, "wait_for_mcp_discovery", lambda: None)
     monkeypatch.setattr(credits_tracker, "seed_credits_at_session_start", lambda _agent: None)
 
