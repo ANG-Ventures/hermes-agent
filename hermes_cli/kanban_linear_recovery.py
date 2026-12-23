@@ -219,8 +219,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
         if checkpoint:
             details[iid]["checkpoint_stored_description"] = node["description"]
         if checkpoint or "status" in card or "priority" in card:
-            from hermes_cli.kanban_db import VALID_STATUSES
-            _checked(type(card.get("status")) is str and card["status"] in VALID_STATUSES
+            _checked(type(card.get("status")) is str and card["status"] in lt.CARD_STATUSES
                      and type(card.get("priority")) is int,
                      f"issue {iid}: record status or priority unreadable")
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]

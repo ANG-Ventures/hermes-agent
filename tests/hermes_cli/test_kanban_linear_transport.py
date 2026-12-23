@@ -23,7 +23,7 @@ from hermes_cli import kanban_linear_transport as lt
 
 TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
 NS = "sandbox-linear-w1"
-STATES = ("Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+STATES = ("Backlog", "Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
 
 
 class FakeLinear:
@@ -141,7 +141,8 @@ class FakeLinear:
 
     def _node(self, i: dict) -> dict:
         state = next((s for s in STATES if f"state-{s.lower()}" == i.get("state")), None)
-        kind = {"Done": "completed", "Archived": "canceled", "Triage": "triage", "Running": "started"}
+        kind = {"Done": "completed", "Archived": "canceled", "Triage": "triage", "Running": "started",
+                "Backlog": "backlog"}
         attachments = list(i["attachments"].values())
         return {"id": i["id"], "title": i["title"], "description": i["description"], "priority": i["priority"],
                 "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},

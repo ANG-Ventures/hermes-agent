@@ -63,11 +63,11 @@ import urllib.parse
 from typing import Any, Dict, List, Tuple
 
 from hermes_cli import sqlite_safe_read as _ssr
-from hermes_cli.kanban_db import VALID_LINK_KINDS, VALID_STATUSES
+from hermes_cli.kanban_db import VALID_LINK_KINDS
 from hermes_cli.kanban_linear_edges import _TASK_ID_RE
 from hermes_cli.kanban_linear_intake import _SCOPE_RE, _UUID_RE, Enrollment
 from hermes_cli.kanban_linear_stage import _DDL, _RECOVERY_DDL, SCHEMA_VERSION, STAGED_STATUS
-from hermes_cli.kanban_linear_transport import (ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME, COMMENT_EXACT_V1,
+from hermes_cli.kanban_linear_transport import (ATTRIBUTION_AUTHOR, ATTRIBUTION_TIME, CARD_STATUSES, COMMENT_EXACT_V1,
                                                     TransportRefused, attribution_shape, comment_entry)
 
 RESULT_SCHEMA = "linear-stage-show/1"
@@ -176,7 +176,7 @@ def _verify_details(rows, task_ids, active_pairs):
             if record and record != _RECORD_PAIR:   # partial pair
                 raise ValueError
             status, priority = d.pop("record_status", None), d.pop("record_priority", None)
-            if record and (type(status) is not str or status not in VALID_STATUSES or type(priority) is not int):
+            if record and (type(status) is not str or status not in CARD_STATUSES or type(priority) is not int):
                 raise ValueError
             d["record"] = ({"availability": "recorded", "status": status, "priority": priority, "note": RECORD_NOTE}
                            if record else
