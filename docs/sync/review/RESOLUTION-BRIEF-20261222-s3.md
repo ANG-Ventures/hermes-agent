@@ -225,7 +225,7 @@ Your clone still has conflict markers in every other lane's files, so nothing im
     print("scaffold ready:", len(set(stages) - mine), "files filled")
     PY
 
-I measured it with all files on upstream's side: 3,570 modules swept, and once the stand-ins for the first two files were in, 64 failed to import. 32 of those were the third one, which I then added to the script. Most of the rest are fork names that another lane still has to restore.
+I ran this script in a fresh clone with every file on upstream's side and imported 3,570 modules one by one: 32 failed. Most of those are fork names that another lane still has to restore. I ran no test file, so the test side is unproven.
 
 Copy your resolved files out BEFORE you run the scaffold, and commit only from that copy. A red test can mean "another lane's file is on upstream's side here". Check which file the failing name belongs to. If it is not yours, record the test in your ledger as `BLOCKED-BY lane NN` and go on. `tests/conftest.py` is upstream's in the scaffold too.
 
