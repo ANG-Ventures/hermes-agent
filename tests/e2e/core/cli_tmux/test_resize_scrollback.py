@@ -38,6 +38,7 @@ def _reply(turn: int) -> str:
     return "\n".join(" ".join(words[j:j + 21]) for j in range(0, len(words), 21))
 
 
+@pytest.mark.slow_test(120, reason="28 s alone, over 60 s with two CLI suites next to it on a pool host")
 def test_resizes_keep_each_transcript_line_once_in_tmux_scrollback(tmp_path: Path) -> None:
     require_tmux()
     sock = f"hermes-e2e-{uuid.uuid4().hex[:8]}"

@@ -109,6 +109,7 @@ def _await_cron(tenants: dict[str, H.Tenant], fires: int, log: Path | None = Non
                              f"--- serve.log tail ---\n{tail}") from None
 
 
+@pytest.mark.slow_test(200, reason="waits for two real minute-aligned cron fires, so over 60 s by design")
 def test_desktop_backend_never_crosses_tenants(fleet, request: pytest.FixtureRequest) -> None:
     root, tenants, backends = fleet
 

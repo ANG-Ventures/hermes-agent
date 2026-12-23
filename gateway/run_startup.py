@@ -1284,6 +1284,12 @@ class GatewayStartupMixin:
             if _bg is not None:
                 self._track_task_in(_bg, task)
 
+    def _start_running_agents_reaper(self) -> None:
+        task = asyncio.create_task(self._reap_dead_running_agents_loop())
+        # PERMANENT watcher tag: untagged, it reads as live work and an auto-started gateway never idles out.
+        task._hermes_supervised_watcher = True  # type: ignore[attr-defined]
+        self._retain_background_task(task)
+
     def _open_faulthandler_log(self):
         """Open (append) ``<log_dir>/gateway_faulthandler.log``, creating the directory."""
         from gateway.run import get_hermes_home
@@ -2176,7 +2182,7 @@ class GatewayStartupMixin:
         self._install_plugin_message_injector()
         # Busy-gateway-quiescence reaper: evicts _running_agents entries whose turn task is done().
         try:
-            self._retain_background_task(asyncio.create_task(self._reap_dead_running_agents_loop()))
+            self._start_running_agents_reaper()
         except Exception:
             logger.warning("failed to start running-agent reaper loop", exc_info=True)
         # A boot that could not start every configured platform is not a normal run: stamp ``degraded``

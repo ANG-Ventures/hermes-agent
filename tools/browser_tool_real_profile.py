@@ -18,6 +18,7 @@ from tools import browser_tool_cloud as _cloud
 from tools import browser_tool_install as _install
 from tools import browser_tool_lightpanda_fallback as _lp
 from tools import browser_tool_session as _session
+from hermes_cli.process_identity import own_process_groups, release_process_group_once_empty
 
 _RP = "browser.use_real_profile is on, but "
 
@@ -28,7 +29,9 @@ def _terminate_real_profile_chrome() -> None:
     from tools.browser_lightpanda import _terminate
     _bt = _origin()
     while _bt._real_profile_chrome_procs:
-        _terminate(_bt._real_profile_chrome_procs.pop(), what="real-profile chrome")
+        chrome_proc = _bt._real_profile_chrome_procs.pop()
+        _terminate(chrome_proc, what="real-profile chrome")
+        release_process_group_once_empty(chrome_proc.pid, proc=chrome_proc)
 
 
 def _cdp_http_ready(http_cdp: str) -> bool:
@@ -200,9 +203,11 @@ def _launch_real_profile_chrome(real_binary: str, copy_dir: str) -> Tuple[Option
         chrome_argv.append("--headless=new")
     try:
         chrome_proc = subprocess.Popen(chrome_argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       # detached-spawn: ok — owned via own_process_groups right below
                                        stdin=subprocess.DEVNULL, start_new_session=True, env=browser_env)
     except (subprocess.SubprocessError, OSError) as e:
         return None, f"{_RP}the launch failed: {e}"
+    own_process_groups([chrome_proc.pid])  # a SIGKILLed Hermes must not leave Chrome holding the copy
     _bt._real_profile_chrome_procs.append(chrome_proc)
 
     deadline = time.monotonic() + 30.0

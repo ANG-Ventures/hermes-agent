@@ -1072,7 +1072,7 @@ del _name, _method
 _HOOK_TIMEOUT_CACHE_LOCK = threading.Lock()
 # Sentinel distinct from every real signature AND from ``None`` (= "no config file to key on").
 _UNRESOLVED_HOOK_TIMEOUT_SIG = object()
-_HOOK_TIMEOUT_CACHE: Dict[str, Any] = {"sig": _UNRESOLVED_HOOK_TIMEOUT_SIG, "value": None}
+_HOOK_TIMEOUT_CACHE: Dict[str, Any] = {"sig": _UNRESOLVED_HOOK_TIMEOUT_SIG, "value": None, "path": None}
 
 
 def _reset_hook_callback_timeout_cache() -> None:
@@ -1080,13 +1080,33 @@ def _reset_hook_callback_timeout_cache() -> None:
     with _HOOK_TIMEOUT_CACHE_LOCK:
         _HOOK_TIMEOUT_CACHE["sig"] = _UNRESOLVED_HOOK_TIMEOUT_SIG
         _HOOK_TIMEOUT_CACHE["value"] = None
+        _HOOK_TIMEOUT_CACHE["path"] = None
 
 
 def _hook_timeout_config_signature() -> Any:
-    """Signature of the config the hook timeout was read from; ``None`` = nothing to key on."""
+    """Signature of the config the hook timeout was read from; ``None`` = nothing to key on.
+
+    Stat-only: ``_load_config_cache_sig`` hashes a file younger than 2 s on every call, and each file
+    operation on the loop can cost a 5 ms GIL handover while a thread parses YAML. The ``settling``
+    flag flips once when the file turns 2 s old, so a same-tick rewrite the stat cannot see is re-read
+    then instead of being pinned.
+    """
     try:
-        from hermes_cli.config import _load_config_cache_sig, get_config_path
-        return _load_config_cache_sig(get_config_path())[1]
+        from utils import file_signature, mtime_is_racy
+        from hermes_cli import managed_scope
+        from hermes_cli.config import get_config_path
+        from hermes_cli.config_backend import config_version_or_none
+        user = config_version_or_none(get_config_path())
+        managed_dir = managed_scope.get_managed_dir()
+        try:
+            managed = file_signature((managed_dir / "config.yaml").stat()) if managed_dir else None  # config-reader: ok — managed overlay
+        except OSError:
+            managed = None
+        if user is None and managed is None:
+            return None
+        # (mtime_ns, size, inode, ctime_ns); a remote backend's version is an opaque token.
+        stats = [s for s in (user, managed) if s and len(s) == 4 and all(isinstance(n, int) for n in s)]
+        return user, managed, any(mtime_is_racy(max(s[0], s[3])) for s in stats)
     except Exception:
         return None
 
@@ -1097,18 +1117,30 @@ def _resolve_hook_callback_timeout() -> float:
     Memoized against the config cache signature: the config is read only when ``config.yaml`` (or
     the managed overlay) has actually changed. Every other call is a dict lookup, so the
     per-message hook path does no config work at all -- see the note on ``_HOOK_TIMEOUT_CACHE``.
+
+    A changed file is not waited for: ``save_config()`` holds the config lock for ~200 ms, and this
+    runs on the event loop. While a writer has it, the last value read from the same file stands and
+    a later message picks up the new one.
     """
+    from hermes_cli.config import _CONFIG_LOCK, get_config_path
     sig = _hook_timeout_config_signature()
     cached_sig = _HOOK_TIMEOUT_CACHE["sig"]
     if sig is not None and cached_sig == sig:
         value = _HOOK_TIMEOUT_CACHE["value"]
         if isinstance(value, float):
             return value
-    resolved = _resolve_hook_callback_timeout_uncached()
+    path = str(get_config_path())
+    with _HOOK_TIMEOUT_CACHE_LOCK:
+        last = _HOOK_TIMEOUT_CACHE["value"] if _HOOK_TIMEOUT_CACHE["path"] == path else None
+    if not _CONFIG_LOCK.acquire(blocking=not isinstance(last, float)):
+        return last
+    try:
+        resolved = _resolve_hook_callback_timeout_uncached()
+    finally:
+        _CONFIG_LOCK.release()
     if sig is not None:
         with _HOOK_TIMEOUT_CACHE_LOCK:
-            _HOOK_TIMEOUT_CACHE["sig"] = sig
-            _HOOK_TIMEOUT_CACHE["value"] = resolved
+            _HOOK_TIMEOUT_CACHE.update(sig=sig, value=resolved, path=path)
     return resolved
 
 

@@ -6677,6 +6677,7 @@ class GatewayRunner(
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                # detached-spawn: ok — restart helper, must outlive the gateway it restarts
                 start_new_session=True,
             )
             logger.info(

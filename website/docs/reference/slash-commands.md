@@ -256,6 +256,10 @@ The messaging gateway supports the following built-in commands inside Telegram, 
 | `/fast [normal\|fast\|ultrafast\|auto\|cold\|status]` | Fast mode — OpenAI Priority Processing / Anthropic Fast Mode, or OpenAI Ultrafast (`ultrafast`). `auto`/`cold` open a bounded fast window per turn / per session. |
 | `/retry` | Retry the last message. |
 | `/undo` | Remove the last exchange. |
+| `/redo [N]` | Restore what the last N `/undo` calls removed (default 1). |
+| `/boomerang <task>` | Run a task in a subagent forked from this session; its result returns to this chat. Works while a turn runs. |
+| `/resume-handoff` | Resume work from a turn that a provider failure cut short. |
+| `/overview [fast]` | Show this chat's session card overview: counts, and what would unblock each blocked card. Messaging only. |
 | `/sethome` (alias: `/set-home`) | Mark the current chat as the platform home channel for deliveries. |
 | `/compress [here [N] \| focus topic]` | Manually compress conversation context. `/compress here [N]` keeps the most recent N exchanges (default 2) verbatim and summarizes the rest. A focus topic narrows what a full summary preserves. |
 | `/topic [off\|help\|session-id]` | **Telegram DM only.** Manage user-managed multi-session topic mode. `/topic` enables it or shows status; `/topic off` disables it and clears bindings; `/topic help` shows usage; `/topic <session-id>` inside a topic restores a previous session. See [Multi-session DM mode](../user-guide/messaging/telegram.md#multi-session-dm-mode-topic). |

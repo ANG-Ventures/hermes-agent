@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 # Read-only SessionDB methods main's CLI calls (served by the WAL reader).
 _READS = frozenset({
+    "prompt_refresh_epoch",  # fork: refused, it logged a traceback at every /quit
     "get_session", "get_session_title", "get_session_by_title", "resolve_resume_session_id",
     "get_messages_as_conversation", "get_resume_conversations", "assert_resume_safe",
     "is_kanban_owned_session", "list_sessions_rich", "search_sessions", "get_next_title_in_lineage",

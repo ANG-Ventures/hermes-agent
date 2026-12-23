@@ -19,6 +19,12 @@ from tools import browser_tool_session as bt_session
 from tools import browser_tool_install as bt_install
 
 
+@pytest.fixture(autouse=True)
+def _no_supervisor_for_fake_chromes(monkeypatch):
+    monkeypatch.setattr(bt_real_profile, "own_process_groups", lambda pgids: None)
+    monkeypatch.setattr(bt_real_profile, "release_process_group_once_empty", lambda pgid, **kw: True)
+
+
 def _auth_db(path, value=None):
     """Store/read a marker in a real auth DB so snapshot fixtures exercise SQLite."""
     import sqlite3
@@ -137,6 +143,8 @@ class TestRealProfileCdpLaunch:
             return Mock(wait=Mock(return_value=0), returncode=0)
 
         class FakeChrome:
+            pid = 2147483000  # no such process: the owner-death supervisor is stubbed below
+
             def poll(self):
                 return None
 
@@ -179,6 +187,8 @@ class TestRealProfileCdpLaunch:
         closed = {"n": 0}
 
         class FakeChrome:
+            pid = 2147483000  # no such process: the owner-death supervisor is stubbed below
+
             def poll(self):
                 return None
 
@@ -569,6 +579,8 @@ class TestReviewRound3:
         proc = Mock(returncode=0, stdout="", stderr="")
 
         class FakeChrome:
+            pid = 2147483000  # no such process: the owner-death supervisor is stubbed below
+
             def poll(self):
                 return None
 
