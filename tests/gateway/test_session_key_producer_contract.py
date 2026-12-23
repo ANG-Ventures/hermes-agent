@@ -22,12 +22,12 @@ ROOT = Path(__file__).resolve().parents[2]
 # wake, kanban, cron or restart producer re-labelling a chat) is the #659
 # Discord bug class and must route through the adapter resolver contract
 # (``canonicalize_session_source``) instead of being added here.
-ALLOWED_CHANNEL_LITERALS = {
+ALLOWED_CHANNEL_LITERALS: set[tuple[str, str]] = set(
     # parity 2026-10-01: upstream rewrote TeamsAdapter._on_message (``_CHAT_TYPES`` table) and
     # TelegramAdapter._build_message_event (conditional expression) — still single producers,
     # no bare ``chat_type="channel"`` literal left for the lint to allowlist.
-    ("plugins/platforms/telegram/adapter.py", "TelegramAdapter.get_chat_info"),
-}
+    # parity 2026-12-22: upstream dropped the literal in TelegramAdapter.get_chat_info too.
+)
 
 
 def _channel_literal_sites(path: Path):
