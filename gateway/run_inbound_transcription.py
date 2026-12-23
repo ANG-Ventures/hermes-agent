@@ -312,8 +312,8 @@ class GatewayInboundTranscriptionMixin:
             try:
                 # A hung STT call must leave a start line at INFO (upstream); the clip's path stays at DEBUG,
                 # INFO is metadata only (fork).
-                logger.info("stt: chat=%s transcription started", _STT_LOG_CHAT.get())
-                logger.debug("Transcribing user voice: %s", path)
+                logger.info("Transcribing user voice (chat=%s)", _STT_LOG_CHAT.get())
+                logger.debug("Transcribing clip %s", path)
                 transcript, note = await self._transcribe_one_clip(
                     path, transcribe_audio, transcribe_audio_local_fallback,
                 )
