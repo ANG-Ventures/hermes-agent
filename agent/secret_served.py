@@ -54,7 +54,8 @@ _PRINTABLE_CLASS = "printable"
 _NOTES_CLASS = "notes"  # free text: only its code-shaped tokens are registered (module docstring)
 _ALNUM_RUN = re.compile(r"[A-Za-z]+|\d+")
 _DIGIT_GROUPS = re.compile(r"\d+(?:-\d+)+")  # 8246-1953: a grouped numeric code
-_TOKEN_PUNCT = ".,;:!?()[]{}<>\"'`"  # what a sentence puts around a token
+# bcdef-83925, 4f2a-9c1e-77b0: equal-width hex groups of 4+ chars, a recovery code (needs a digit and a letter)
+_HEX_GROUPS = re.compile(r"[0-9A-Fa-f]{4,}(?:-[0-9A-Fa-f]{4,})+")
 _DATE = re.compile(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[Tt].*)?|(\d{1,2})-(\d{1,2})-(\d{4})")  # 2026-12-10[T22:41:00Z]
 
 
@@ -75,15 +76,18 @@ def _is_date(t: str) -> bool:
 
 def _code_token(tok: str) -> bool:
     """A note token that reads as a code (backup code, PIN), not a word, model number, date or address:
-    all digits or hyphen-joined digit groups, or letters and digits in 3+ runs that mix case, or in 4+ runs
+    all digits or hyphen-joined digit groups, or equal-width hex groups of 4+ chars holding a digit and a
+    letter, or letters and digits in 3+ runs that mix case, or in 4+ runs
     (Prism 97f116dfe0c6, f3464d0550d0). A date or ISO timestamp is never a code (Prism 1dba6ce8cd3c)."""
-    t = tok.strip(_TOKEN_PUNCT)
+    t = tok.strip(".,;:!?()[]{}<>\"'`")
     if _is_date(t):
         return False
     if t.isdigit() or _DIGIT_GROUPS.fullmatch(t):
         return True
     if not (any(c.isdigit() for c in t) and any(c.isalpha() for c in t)):
         return False
+    if _HEX_GROUPS.fullmatch(t) and len({len(g) for g in t.split("-")}) == 1:
+        return True  # a fixed-width hex recovery code; spark-e047 and msa2-1 are not hex throughout (Prism e760bde5920a)
     runs = len(_ALNUM_RUN.findall(t))
     if runs >= 3 and any(c.islower() for c in t) and any(c.isupper() for c in t):
         return True  # k7Qp2xRa; a capitalised word plus digits (Windows11, iPhone16) is a word
@@ -209,8 +213,7 @@ def _forms(value: str, tokens: bool = True, notes: bool = False):
     seen = set()
     toks = value.split() if tokens else ()
     if notes:
-        # In a sentence a code is followed by a full stop or a comma: register it as written and bare.
-        toks = [f for t in toks if _code_token(t) for f in dict.fromkeys((t, t.strip(_TOKEN_PUNCT)))]
+        toks = [t for t in toks if _code_token(t)]
     for cand in (value, value.strip(), *value.splitlines(), *(ln.strip() for ln in value.splitlines()), *toks):
         if len(cand) < MIN_LEN:
             continue

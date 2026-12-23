@@ -331,7 +331,7 @@ def test_unknown_class_prose_leaves_stored_replies_alone_but_its_code_is_masked(
     """t_c1db3ed9: a prose field nobody classed (class ``unknown``) was word-tokenised, so a stored reply lost
     ordinary words ("Two <mask>, both checked just now."). The row the store writes keeps its words; a code
     inside the same value, and a one-token ``unknown`` value, are still masked."""
-    _serve(fleet, "Old login revoked, new one printed and rotated; holds the answers. Code k7Qp2xRa.", cls="unknown")
+    _serve(fleet, "Old login revoked, new one printed and rotated; holds the answers. Code k7Qp2xRa here.", cls="unknown")
     _serve(fleet, "zzTOKENzz0123456789", cls="unknown")
     plain = "Two answers, both checked just now: printed, rotated and revoked."
     db.append_message(SID, "assistant", content=plain, api_content=plain)
