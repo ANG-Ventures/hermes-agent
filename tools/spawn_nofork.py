@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 # Platforms where fork_exec copies the parent's address space under the GIL.
 _FORK_COPIES_PARENT = sys.platform == "darwin"
 _FORK_ONLY_KWARGS = frozenset({
-    "preexec_fn", "pass_fds", "close_fds", "start_new_session", "process_group",
+    "preexec_fn", "close_fds", "start_new_session", "process_group",
     "user", "group", "extra_groups", "umask", "shell", "executable", "startupinfo",
     "creationflags", "restore_signals",
 })

@@ -249,7 +249,7 @@ def _start_dispatcher(python: str, items: List[Tuple[Any, str, List[str]]], slot
     """Send ``items`` to a warm dispatcher and start a daemon thread that fills ``slots`` as results stream
     in. A slot left empty when the run ends tells its callback to spawn the hook the old way."""
     from agent.secret_scope import is_multiplex_active
-    from tools.environments.local import build_subprocess_env
+    from terminal_backends.local import build_subprocess_env
     request = (json.dumps({"hooks": [{"script": os.path.expanduser(script), "args": args, "timeout": spec.timeout}
                                      for spec, script, args in items], "stdin": stdin_json}) + "\n").encode("utf-8")
     budget = max(spec.timeout for spec, _, _ in items) + _DISPATCH_SLACK_S

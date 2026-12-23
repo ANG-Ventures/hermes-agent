@@ -863,7 +863,7 @@ def _fake_ssh(script_out, *, check_rc=0, rc=0):
 @pytest.fixture
 def sock(tmp_path, monkeypatch):
     import tempfile
-    from tools.environments.ssh import control_socket_path
+    from terminal_backends.ssh import control_socket_path
     monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     s = control_socket_path("kanbanw", "ace-media", 22, "run7")
     s.parent.mkdir(parents=True, exist_ok=True)

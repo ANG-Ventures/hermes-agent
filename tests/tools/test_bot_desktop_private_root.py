@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from tools.bot_desktop import runtime, sandbox_host
-from tools.environments import streams
+from terminal_backends import streams
 
 
 class _Env:

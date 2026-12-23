@@ -19,7 +19,7 @@ from gateway.session_context import (
     set_session_vars,
 )
 from tools.code_execution_env import _build_child_env
-from tools.environments.local import _make_run_env
+from terminal_backends.local import _make_run_env
 
 _BOUND = dict(
     platform="discord", source="gateway", chat_id="1554668201428918292", chat_type="group",

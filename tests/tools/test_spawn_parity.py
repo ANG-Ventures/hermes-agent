@@ -17,7 +17,7 @@ import sys
 import pytest
 
 import tools.spawn_nofork as nofork
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 
 pytestmark = pytest.mark.platforms("posix")
 
