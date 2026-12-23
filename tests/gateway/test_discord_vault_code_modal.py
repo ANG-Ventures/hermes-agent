@@ -108,6 +108,12 @@ def _sent_view(channel):
     return channel.send.call_args.kwargs["view"]
 
 
+def _press_enter_code(view, interaction):
+    """With discord.py installed the decorated handler is a ``Button``; with the test stub it is the plain method."""
+    callback = getattr(view.enter_code, "callback", None)
+    return callback(interaction) if callback is not None else view.enter_code(interaction, None)
+
+
 def _enter_code_page(seen):
     """Patches for a page with one OTP field; ``seen['expr']`` is the JS that writes the code."""
     from tools import browser_vault_tool
@@ -143,9 +149,9 @@ def test_author_enters_the_code_through_the_modal_and_it_is_never_posted_or_logg
     assert "login.example.com" in channel.send.call_args.kwargs["content"]
 
     click = _interaction(AUTHOR)
-    _run(loop, view.enter_code(click, None))
+    _run(loop, _press_enter_code(view, click))
     modal = click.response.send_modal.call_args.args[0]
-    modal.code.value = f" {CODE} "
+    modal.code = SimpleNamespace(value=f" {CODE} ")  # discord.py's own field has a read-only value
     submit = _interaction(AUTHOR)
     _run(loop, modal.on_submit(submit))
     worker.join(10)
@@ -166,7 +172,7 @@ def test_another_allowlisted_user_cannot_open_or_submit_the_modal(loop):
     view = _sent_view(channel)
 
     stranger = _interaction(OTHER)
-    _run(loop, view.enter_code(stranger, None))
+    _run(loop, _press_enter_code(view, stranger))
     stranger.response.send_modal.assert_not_awaited()
     assert stranger.response.send_message.call_args.kwargs["ephemeral"] is True
     forged = _interaction(OTHER)

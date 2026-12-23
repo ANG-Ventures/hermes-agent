@@ -209,8 +209,6 @@ class TestBranchDiscordThread:
         classic in-place branch. This is the exact path that regressed (#230):
         the native-slash source-builder dropped parent_chat_id.
         """
-        import sys
-        discord_mod = sys.modules.get("discord")
         # Build the REAL adapter source-builder path.
         from types import SimpleNamespace
         from plugins.platforms.discord import adapter as adapter_mod
@@ -239,6 +237,7 @@ class TestBranchDiscordThread:
         # A thread interaction: patch discord.Thread/DMChannel so isinstance works.
         class StubThread: pass
         class StubDM: pass
+        discord_mod = adapter_mod.discord
         orig_t, orig_dm = discord_mod.Thread, discord_mod.DMChannel
         discord_mod.Thread, discord_mod.DMChannel = StubThread, StubDM
         adapter_mod.discord.Thread, adapter_mod.discord.DMChannel = StubThread, StubDM
