@@ -23239,12 +23239,13 @@ def _insert_dispatcher_comment(
     body: str,
 ) -> None:
     now = int(time.time())
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments "
         "(task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, 'kanban-dispatcher', ?, NULL, NULL, ?)",
         (task_id, body, now),
     )
+    _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
     _append_event(
         conn,
         task_id,
