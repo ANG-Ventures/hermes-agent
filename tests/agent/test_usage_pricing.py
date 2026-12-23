@@ -1898,7 +1898,7 @@ def _argon_turn(tmp_path, monkeypatch, model, requested):
     # base_url is the bridge's real loopback port: stub every probe init and pricing would send there
     # (the /models fetch stays stubbed for the rest of the test, incl. compute_turn_cost).
     monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
-    monkeypatch.setattr("agent.agent_init.query_ollama_num_ctx", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.agent_init_ollama.query_ollama_num_ctx", lambda *_a, **_k: None)
     monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *_a, **_k: 256_000)
     resp = construct_type(type_=ChatCompletion, value={
         "id": "c", "object": "chat.completion", "created": 1, "model": model,
