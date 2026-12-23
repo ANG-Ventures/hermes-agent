@@ -20,11 +20,13 @@ turn N with the first request of turn N+1 using the blackbox comparator.
 """
 
 import copy
+import json
 
 from agent.agent_runtime_helpers import _prepend_corruption_marker
 from agent.context_compressor import ContextCompressor, _estimate_msg_budget_tokens, salvage_grown_transcript
 from agent.model_metadata import estimate_messages_tokens_rough
 from agent.prompt_builder import STEER_MARKER_OPEN
+from agent.replay_cleanup import _INTERRUPTED_NOTICES
 from agent.tool_dispatch_helpers import make_tool_result_message
 from agent.tool_executor import _finalize_tool_batch
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
@@ -68,8 +70,9 @@ def _run_turn(agent, user_text, history, responses, *, steer=None, output='{"out
     def _execute(assistant_message, messages, effective_task_id, api_call_count=0):
         if steer:
             assert agent.steer(steer)
-        for tc in assistant_message.tool_calls:
-            messages.append(make_tool_result_message("web_search", output, tc.id))
+        for i, tc in enumerate(assistant_message.tool_calls):
+            text = output if isinstance(output, str) else output[i]
+            messages.append(make_tool_result_message(tc.function.name, text, tc.id))
             # The real sequential executor flushes each result as it lands,
             # BEFORE the end-of-batch output budget and steer delivery.
             agent._flush_messages_to_session_db(messages)
@@ -94,8 +97,9 @@ def _turn_boundary_violations(prev_request, next_request):
     return [v for v in compare(prev_fp, next_fp, turn_boundary=True) if v["segment"] == "messages"]
 
 
-def _two_turns(tmp_path, *, steer=None, **tool_kwargs):
+def _two_turns(tmp_path, *, steer=None, calls=(("web_search", "c1"),), **tool_kwargs):
     agent = _make_agent()
+    agent.valid_tool_names = {*agent.valid_tool_names, *(name for name, _ in calls)}
     db_path = tmp_path / "state.db"
     session_id = "steer-cross-turn"
     _attach_real_session_db(agent, db_path, session_id)
@@ -105,7 +109,9 @@ def _two_turns(tmp_path, *, steer=None, **tool_kwargs):
         "run the command, then reply DONE",
         [],
         [
-            _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(name="web_search", call_id="c1")]),
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=[
+                # Distinct arguments: the loop drops repeated identical calls.
+                _mock_tool_call(name=n, call_id=c, arguments=json.dumps({"command": c})) for n, c in calls]),
             _mock_response(content="DONE"),
         ],
         steer=steer,
@@ -161,6 +167,24 @@ def test_budget_replaced_tool_result_reload_replays_what_was_sent(tmp_path):
     assert _turn_boundary_violations(sent_n[-1], sent_n1[0]) == []
 
 
+def test_interrupted_command_notice_is_not_hidden_by_the_spill_sidecar(tmp_path):
+    """Default budget, five ~42,000 character results, the last one interrupted: the budget spills it, and the
+    marker is its last line, so the preview never shows it. The reload must send the UNKNOWN-effect notice."""
+    outputs = [json.dumps({"output": "x" * 42_000, "exit_code": 0})] * 4
+    outputs.append(json.dumps({"output": "y" * 42_500 + "\n[Command interrupted]", "exit_code": 130}))
+    sent_n, sent_n1, history = _two_turns(
+        tmp_path, calls=[("terminal", f"c{i}") for i in range(5)], output=outputs,
+        turn_budget=BudgetConfig().turn_budget)
+
+    def last_tool(messages):
+        return [m for m in messages if m.get("role") == "tool"][-1]
+
+    spilled = last_tool(sent_n[-1]["messages"])["content"]
+    assert PERSISTED_OUTPUT_TAG in spilled and "[Command interrupted]" not in spilled
+    assert last_tool(history)["api_content"] == spilled
+    assert last_tool(sent_n1[0]["messages"])["content"] == _INTERRUPTED_NOTICES[0]
+
+
 def test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only(tmp_path):
     agent = _make_agent()
     db = _attach_real_session_db(agent, tmp_path / "state.db", "repersist")
@@ -195,10 +219,11 @@ def test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar():
     def tool(call_id):
         return {"role": "tool", "tool_call_id": call_id, "content": BIG_OUTPUT, "api_content": f"reference {call_id}"}
 
-    rows = [tool("c1"), tool("c2")]
+    same = {"api_content": "same reference\n" * 40}
+    rows = [{**tool("c1"), **same}, {**tool("c2"), **same}]
     assert ContextCompressor._dedupe_tool_results(rows) == 1
     assert "api_content" not in rows[0]
-    assert rows[1] == tool("c2")  # not rewritten: still replays what was sent
+    assert rows[1] == {**tool("c2"), **same}  # not rewritten: still replays what was sent
 
     assert ContextCompressor._demote_tool_result_at(rows, 1, {"c2": ("web_search", "{}")}, 200)
     assert rows[1]["content"] != BIG_OUTPUT and "api_content" not in rows[1]
@@ -207,6 +232,42 @@ def test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar():
     salvaged = salvage_grown_transcript(source, source, budget=10**6)
     assert salvaged[1]["content"] != BIG_OUTPUT and "api_content" not in salvaged[1]
     assert salvaged[-1] == source[-1]
+
+
+def test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated():
+    """Equal stored outputs, but the newer row replays a cut copy: the older one is the only full output sent."""
+    full = {"role": "tool", "tool_call_id": "c1", "content": BIG_OUTPUT}
+    cut = {**full, "tool_call_id": "c2", "api_content": BIG_OUTPUT[:1500] + "[truncated]"}
+    rows = [dict(full), dict(cut)]
+    assert ContextCompressor._dedupe_tool_results(rows) == 0
+    assert rows == [full, cut]
+
+
+def test_persisted_corruption_marker_clears_the_stored_sidecar(tmp_path):
+    """The marker is saved with the repaired arguments, so no later reload makes it again."""
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "marker")
+    try:
+        call = {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": '{"q": '}}
+        rows = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+            make_tool_result_message("web_search", BIG_OUTPUT, "c1"),
+        ]
+        agent._flush_messages_to_session_db(rows)
+        rows[2]["content"] = "reference"
+        agent._flush_messages_to_session_db(rows)
+        assert db.get_messages("marker")[2]["api_content"] == "reference"
+
+        assert agent._sanitize_tool_call_arguments(rows) == 1
+        marked = rows[2]["content"]
+        assert marked != "reference" and marked.endswith("reference")
+        agent._flush_messages_to_session_db(rows)
+        stored = db.get_messages("marker")
+        assert len(stored) == 3
+        assert stored[2]["content"] == marked and stored[2]["api_content"] is None
+    finally:
+        db.close()
 
 
 def test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar():

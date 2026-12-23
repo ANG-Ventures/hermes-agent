@@ -3424,7 +3424,9 @@ class ContextCompressor(SummaryDispatchMixin, MicroCompactionMixin, ContextEngin
         content_hashes: set = set()
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
-            content = msg.get("content") or ""
+            # Compare what replays: equal stored outputs differ on the wire when one carries a sidecar.
+            sidecar = msg.get("api_content")
+            content = sidecar if isinstance(sidecar, str) and sidecar else msg.get("content") or ""
             # Non-string/multimodal-envelope shapes can't be hashed by text.
             if msg.get("role") != "tool" or not isinstance(content, str) or len(content) < _PRUNE_MIN_CHARS:
                 continue
