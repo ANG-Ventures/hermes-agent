@@ -34,6 +34,13 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+try:
+    import fcntl  # POSIX only; without it the page dedup state is unlocked
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
+
+from hermes_constants import get_hermes_home
+
 logger = logging.getLogger("agent.shell_hooks")
 
 MISSING_HOOK_POLICIES: Tuple[str, ...] = ("restore_then_fail_closed", "fail_closed", "fail_open_and_page")
@@ -310,9 +317,7 @@ def spawn_with_self_heal(spec: Any, stdin_json: str, spawn_once: Callable[[Any, 
 
 
 def _shared_root() -> Path:
-    from agent import shell_hooks
-
-    home = shell_hooks.get_hermes_home().expanduser().resolve()
+    home = get_hermes_home().expanduser().resolve()
     return home.parent.parent if home.parent.name == "profiles" else home
 
 
@@ -338,16 +343,12 @@ def page_missing_hook(path: str, outcome: str = "files missing") -> bool:
 
 def page_once(path: str, outcome: str) -> None:
     """Page at most once per hook per window, off the verdict path (C5 #46)."""
-    from agent import shell_hooks
-
-    home = shell_hooks.get_hermes_home()
+    home = get_hermes_home()
     _dispatch_page(lambda: _page_once_sync(home, path, outcome), path)
 
 
 def _page_once_sync(home: Path, path: str, outcome: str) -> None:
     """Page at most once per hook per window, across processes (state file under the profile home)."""
-    from agent import shell_hooks
-
     key = (str(home), path)
     with _page_lock:
         now = time.time()
@@ -355,8 +356,8 @@ def _page_once_sync(home: Path, path: str, outcome: str) -> None:
         try:
             state_dir.mkdir(parents=True, exist_ok=True)
             with (state_dir / "missing-hook-pages.lock").open("a+") as lock:
-                if shell_hooks.fcntl is not None:
-                    _flock_bounded(lock, shell_hooks.fcntl)
+                if fcntl is not None:
+                    _flock_bounded(lock, fcntl)
                 state_file = state_dir / "missing-hook-pages.json"
                 try:
                     stamps = json.loads(state_file.read_text(encoding="utf-8-sig"))
@@ -375,7 +376,7 @@ def _page_once_sync(home: Path, path: str, outcome: str) -> None:
                     # stamp would make the interval test false forever and
                     # silence the page for good (FleetReview 41486fc0cadb).
                     last = 0.0
-                if now - last >= PAGE_INTERVAL_SECONDS and shell_hooks._page_missing_hook(path, outcome):
+                if now - last >= PAGE_INTERVAL_SECONDS and page_missing_hook(path, outcome):
                     stamps[path] = now
                     tmp = state_file.with_suffix(".json.tmp")
                     tmp.write_text(json.dumps(stamps), encoding="utf-8")
@@ -383,7 +384,7 @@ def _page_once_sync(home: Path, path: str, outcome: str) -> None:
                     _pages[key] = now
         except OSError as exc:
             logger.error("missing shell hook %s: page dedup state unavailable: %s", path, exc)
-            if now - _pages.get(key, 0) >= PAGE_INTERVAL_SECONDS and shell_hooks._page_missing_hook(path, outcome):
+            if now - _pages.get(key, 0) >= PAGE_INTERVAL_SECONDS and page_missing_hook(path, outcome):
                 _pages[key] = now
 
 

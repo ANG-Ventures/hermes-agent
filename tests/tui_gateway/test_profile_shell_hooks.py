@@ -94,9 +94,9 @@ def test_hook_subprocess_sees_the_session_profile_home(tmp_path, monkeypatch):
     )
     spec = shell_hooks.ShellHookSpec(
         event="pre_tool_call", command=shlex.join([sys.executable, str(script)]))
-    assert '"reason": "%s"' % launch in shell_hooks._spawn_once(spec, "{}")["stdout"]
+    assert '"reason": "%s"' % launch in shell_hooks.spawn.spawn_hook(spec, "{}")["stdout"]
     token = set_hermes_home_override(str(session_home))
     try:
-        assert '"reason": "%s"' % session_home in shell_hooks._spawn_once(spec, "{}")["stdout"]
+        assert '"reason": "%s"' % session_home in shell_hooks.spawn.spawn_hook(spec, "{}")["stdout"]
     finally:
         reset_hermes_home_override(token)

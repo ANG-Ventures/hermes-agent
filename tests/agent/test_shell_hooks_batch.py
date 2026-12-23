@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import shell_hooks, shell_hooks_batch
+from agent import shell_hooks, shell_hooks_batch, shell_hooks_missing
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the dispatcher forks (POSIX only)")
 
@@ -159,7 +159,7 @@ def _count_spawns(monkeypatch) -> list:
             seen.append(argv[1])
         return real(argv, *a, **kw)
 
-    monkeypatch.setattr(shell_hooks.subprocess, "Popen", popen)
+    monkeypatch.setattr(shell_hooks.spawn.subprocess, "Popen", popen)
     return seen
 
 
@@ -268,7 +268,7 @@ def test_matcher_filters_before_any_process_starts(manager, monkeypatch, hook_di
 
 
 def test_absent_hook_gets_the_same_missing_hook_verdict(manager, monkeypatch, hook_dir: Path) -> None:
-    monkeypatch.setattr(shell_hooks, "_page_missing_hook", lambda path, *a: True)
+    monkeypatch.setattr(shell_hooks_missing, "page_missing_hook", lambda path, *a: True)
     spawns = _count_spawns(monkeypatch)
     _register(hook_dir, ["block_json", "absent"], batch=False)
     per_hook = _fire(manager)
@@ -294,9 +294,9 @@ def test_non_python_and_flagged_commands_are_not_batched() -> None:
 
 def test_config_flag_parses_and_defaults_on() -> None:
     entry = [{"command": "/usr/bin/python3 /h/a.py"}]
-    assert shell_hooks._parse_hooks_block({"pre_tool_call": entry})[0].batch is True
-    assert shell_hooks._parse_hooks_block({"batch_python_hooks": False, "pre_tool_call": entry})[0].batch is False
-    assert shell_hooks._parse_hooks_block({"batch_python_hooks": "no", "pre_tool_call": entry})[0].batch is True
+    assert shell_hooks.spec._parse_hooks_block({"pre_tool_call": entry})[0].batch is True
+    assert shell_hooks.spec._parse_hooks_block({"batch_python_hooks": False, "pre_tool_call": entry})[0].batch is False
+    assert shell_hooks.spec._parse_hooks_block({"batch_python_hooks": "no", "pre_tool_call": entry})[0].batch is True
 
 
 def test_outside_invoke_hook_spawns_on_its_own(monkeypatch, hook_dir: Path) -> None:
