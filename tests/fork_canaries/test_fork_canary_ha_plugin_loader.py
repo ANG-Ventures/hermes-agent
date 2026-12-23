@@ -5,6 +5,8 @@ toolset name, same four tools, ``kind: platform``, ``requires_hermes`` in its ma
 depends on the plugin loader. The stub plugin here has that plugin's manifest shape and no network code.
 
 The in-tree toolset is taken out first when it is still there, so this reads the same before and after the merge.
+Upstream also moves ``toolsets`` to ``tools.toolsets`` and lists plugin tools behind the tool-search bridge; both are
+handled (bridge off in the test's config), and the file passes on upstream 8868ca718c as it is.
 
 RED: in ``hermes_cli/plugins_loader.py`` make ``_load_plugin_scoped`` skip ``requires_hermes_error`` (the
 too-new plugin loads), or let ``_load_plugin_scoped`` return before ``register_fn(ctx)`` (no tools).
@@ -24,7 +26,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def plugin_home(tmp_path, monkeypatch):
     """``install(requires)`` -> the loaded plugin record, in a home that lists the toolset for the CLI."""
     import model_tools  # registers the in-tree tools before they are taken out
-    import toolsets
+    try:
+        from tools import toolsets  # upstream's home of the module
+    except ImportError:
+        import toolsets
     from tools.registry import invalidate_check_fn_cache, registry
     from hermes_cli import plugins, version_info
 
@@ -39,7 +44,7 @@ def plugin_home(tmp_path, monkeypatch):
     monkeypatch.delitem(toolsets.TOOLSETS, "homeassistant", raising=False)
     in_tree = {name: registry._tools.pop(name) for name in HA_TOOLS & set(registry._tools)}
     registry._generation += 1
-    model_tools._tool_defs_cache.clear()
+    model_tools._clear_tool_defs_cache()
     managers = []
 
     def install(requires):
@@ -58,7 +63,8 @@ def plugin_home(tmp_path, monkeypatch):
         (folder / "__init__.py").write_text(
             "def register(ctx):\n    from .tools import register_tools\n    register_tools(ctx)\n", encoding="utf-8")
         (home / "config.yaml").write_text(
-            "plugins:\n  enabled: [homeassistant]\nplatform_toolsets:\n  cli: [homeassistant]\n", encoding="utf-8")
+            "plugins:\n  enabled: [homeassistant]\nplatform_toolsets:\n  cli: [homeassistant]\n"
+            "tools:\n  tool_search:\n    enabled: 'off'\n", encoding="utf-8")
         plugins.discover_plugins(force=True)
         manager = plugins.get_plugin_manager()
         managers.append(manager)
@@ -72,7 +78,7 @@ def plugin_home(tmp_path, monkeypatch):
         manager.unload()
     registry._tools.update(in_tree)
     registry._generation += 1
-    model_tools._tool_defs_cache.clear()
+    model_tools._clear_tool_defs_cache()
     invalidate_check_fn_cache()
 
 

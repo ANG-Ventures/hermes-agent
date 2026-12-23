@@ -47,6 +47,8 @@ class GatewayBoot:
         monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "u1")
         monkeypatch.setenv("TELEGRAM_HOME_CHANNEL", CHAT)  # else a one-time "no home channel" notice is sent
         monkeypatch.setattr(gateway_run, "_hermes_home", home)
+        # A class attribute built from the launch home at import: a custom HERMES_HOME would be read here.
+        monkeypatch.setattr(gateway_run.GatewayRunner, "_VOICE_MODE_PATH", home / "gateway_voice_mode.json", raising=False)
         monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
         monkeypatch.setattr("agent.model_metadata.get_model_context_length", lambda *a, **k: 1_000_000)
         self.adapter = _Adapter()

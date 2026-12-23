@@ -3,6 +3,11 @@
 Each test gets back what it changed directly in process-wide state: ``os.environ``, the kanban worker table, the
 delegation completion queue and the logging set-up. Modules are looked up in ``sys.modules`` and never imported here,
 so a canary about what an entry point imports still sees a clean start.
+
+By design, logging set up before the first canary (at collection) is dropped and not rebuilt afterwards. That cannot
+matter in the two ways these files are run: the directory as one process, and ``scripts/run_tests_parallel.py`` with
+one process per file. Every test in such a process is a canary. Only a hand-made run that puts other directories
+after this one would see it.
 """
 
 import logging
@@ -15,11 +20,13 @@ _PYTEST_KEYS = {"PYTEST_CURRENT_TEST"}  # pytest's own, rewritten between a test
 
 
 def _tables():
-    """The kanban worker registries that are loaded, as mutable dicts."""
+    """The kanban worker registries that are loaded, as mutable dicts. One that a merge moved or renamed is skipped:
+    its own canary must go red, not every canary's set-up."""
     kb = sys.modules.get("hermes_cli.kanban_db")
     if kb is None:
         return []
-    return [getattr(kb, name) for name in ("_worker_processes", "_worker_identities", "_recent_worker_exits")]
+    return [t for name in ("_worker_processes", "_worker_identities", "_recent_worker_exits")
+            if (t := getattr(kb, name, None)) is not None]
 
 
 def _completion_queue():
