@@ -123,5 +123,7 @@ def test_a_fact_saved_while_the_store_is_down_is_queued_and_lands_later(agent, s
     assert_queue_in_temp_home(agent._memory_manager.get_provider("mem0"), home)
     assert wait_until(lambda: [r["memory"] for r in store.rows] == ["Ace keeps the spare key at the office."]), \
         "the queued fact never reached the store"
-    landed = store.sent("POST", "/memories")[-1]
+    posts = store.sent("POST", "/memories")
+    assert len(posts) == 2, f"expected the refused save and one retry: {posts}"
+    landed = posts[-1]
     assert (landed["user_id"], landed["agent_id"], landed["infer"]) == ("canary", "canary-agent", False)

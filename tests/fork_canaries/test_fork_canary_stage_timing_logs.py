@@ -29,7 +29,8 @@ def _lines(caplog, prefix):
 
 
 def test_agent_build_line_names_each_stage_and_the_tool_sub_stages(monkeypatch, caplog):
-    """RED-PROVABLE: in agent/agent_init.py drop ``_clk.finish(...)`` or stub ``BuildStageClock`` (no line); in
+    """RED-PROVABLE: in agent/agent_init.py drop ``_clk.finish(...)`` or stub ``BuildStageClock`` (no line), or drop
+    any ``_clk.lap(...)`` (its time is booked on the next stage and its name leaves the line); in
     model_tools.py turn ``with substage("tools.checks")`` or ``with substage("tools.tool_search")`` into
     ``if True`` (that name leaves the line)."""
     import model_tools
@@ -49,7 +50,8 @@ def test_agent_build_line_names_each_stage_and_the_tool_sub_stages(monkeypatch, 
     line = lines[0]
     assert "session=canary-build platform=telegram total_ms=" in line
     stages = {part.split(":wall=")[0] for part in line.split(" stages=", 1)[1].split(";")}
-    assert {"client", "tools", "session", "memory", "context_engine", "finalize"} <= stages, line
+    assert {"slot", "client", "tools", "session", "memory", "context_length", "context_engine",
+            "finalize"} <= stages, line
     assert "tools.checks" in stages, line
     assert "tools.tool_search" in stages, line
 

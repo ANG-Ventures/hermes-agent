@@ -51,7 +51,7 @@
     "feature": "/stop fences: a stopped turn never auto-resumes, stop marker compare-and-clear, pending clarify cancelled",
     "nodeids": [
       {
-        "id": "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return",
+        "id": "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_holder_never_stalls_the_marker_inside_its_transaction",
         "existing": true
       },
       {
@@ -85,7 +85,7 @@
         "removed": "its hunks of commit 4e31b55e8",
         "red": true,
         "red_by": [
-          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return",
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_holder_never_stalls_the_marker_inside_its_transaction",
           "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_stop_does_not_mark_replacement_after_transcript_read",
           "tests/gateway/test_stop_marker_slow_write_attribution.py::test_busy_stop_binds_before_interrupt_hook_await"
         ],
@@ -105,7 +105,7 @@
         "removed": "its hunks of commit 4e31b55e8",
         "red": true,
         "red_by": [
-          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return"
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_holder_never_stalls_the_marker_inside_its_transaction"
         ],
         "failure": "AssertionError: ('wait_s', 'PHASE=user_stopped ... wait_s=- ...')"
       },
@@ -114,9 +114,9 @@
         "removed": "its hunks of commit 4e31b55e8",
         "red": true,
         "red_by": [
-          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return"
+          "tests/gateway/test_stop_marker_slow_write_attribution.py::test_idle_holder_never_stalls_the_marker_inside_its_transaction"
         ],
-        "failure": "AssertionError: PHASE=user_stopped ... upsert_s=0.001 ... fallback_s=2.515"
+        "failure": "AssertionError: ('wait_s', 'PHASE=user_stopped ... wait_s=- ...')"
       },
       {
         "consumer": "gateway/run.py (boot gate)",
