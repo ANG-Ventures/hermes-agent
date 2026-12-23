@@ -147,18 +147,18 @@ def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, *,
         payload = json.dumps(dict(route=route, messages=messages, max_tokens=max_tokens,
                                   affinity_scope=get_affinity_scope(), conversation=get_conversation_context(),
                                   session_id=_runtime_main_value('session_id'),
-                                  cache_scope=_runtime_main_value('cache_scope')))
+                                  cache_scope=_runtime_main_value('cache_scope'))).encode('utf-8')
         # -m uses THIS source checkout, not the installed runtime's editable root.
         # stderr goes to an unlinked file, read only to explain a worker_error.
         err = tempfile.TemporaryFile()
-        proc = subprocess.Popen(
-            [sys.executable, '-m', 'hermes_cli.goal_judge_chain'],
-            cwd=str(Path(__file__).resolve().parent.parent), env=env,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-            text=True, encoding='utf-8',
-            # detached-spawn: ok — awaited judge attempt; _stop() kills the group at its deadline
-            start_new_session=os.name == 'posix',
-        )
+        # A deprioritised kanban worker's judge starts at normal priority (t_c8c14453).
+        from agent import shell_hook_spawner
+        proc = shell_hook_spawner.popen([sys.executable, '-m', 'hermes_cli.goal_judge_chain'], err, env,
+                                        str(Path(__file__).resolve().parent.parent),
+                                        timeout=deadline - time.monotonic())
+    except subprocess.TimeoutExpired:
+        err.close()
+        return dict(category='timeout')
     except (OSError, ValueError, TypeError):
         if err is not None:
             err.close()
