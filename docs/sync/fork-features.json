@@ -7697,5 +7697,23 @@
     "surfaces": [
       "cli"
     ]
+  },
+  {
+    "feature": "a kanban worker's CLI store answers the resume, title and empty-session calls",
+    "tests": [
+      "tests/hermes_cli/test_worker_session_store.py"
+    ],
+    "paths": [
+      "hermes_cli/worker_session_store.py",
+      "cli.py",
+      "hermes_cli/cli_agent_setup_mixin.py"
+    ],
+    "why": "Parity slice 3 left workers on upstream's plugin stand-in, which raises AttributeError for each (t_4ef80608).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
   }
 ]

@@ -839,8 +839,8 @@ class CLIAgentSetupMixin:
         if self._session_db is None:
             try:
                 if in_process:
-                    from hermes_state_registry import acquire
-                    self._session_db = acquire()
+                    from hermes_cli.worker_session_store import WorkerSessionStore
+                    self._session_db = WorkerSessionStore()
                 else:
                     from hermes_cli.gateway_session_store import session_store
                     self._session_db = session_store()

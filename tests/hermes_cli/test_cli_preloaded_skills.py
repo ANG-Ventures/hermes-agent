@@ -99,7 +99,7 @@ def test_kanban_worker_builds_the_in_process_agent(monkeypatch, task):
     every other classic CLI is a viewer of the shared gateway."""
     import cli as cli_mod
     import run_agent
-    import hermes_state_registry
+    from hermes_cli import worker_session_store
     from hermes_cli import gateway_agent, gateway_session_store, gateway_tools, mcp_startup
 
     built = []
@@ -117,7 +117,7 @@ def test_kanban_worker_builds_the_in_process_agent(monkeypatch, task):
     monkeypatch.setattr(run_agent, "AIAgent", fake("in_process"))
     monkeypatch.setattr(gateway_agent, "GatewayAgent", fake("gateway"))
     monkeypatch.setattr(gateway_tools, "bind", lambda _agent: None)
-    monkeypatch.setattr(hermes_state_registry, "acquire", lambda *_a, **_k: local_store)
+    monkeypatch.setattr(worker_session_store, "WorkerSessionStore", lambda *_a, **_k: local_store)
     monkeypatch.setattr(mcp_startup, "ensure_mcp_discovery_before_agent_build", lambda **_k: None)
     monkeypatch.setattr(cli_mod.HermesCLI, "_ensure_runtime_credentials", lambda self: True)
     monkeypatch.setattr(cli_mod.HermesCLI, "_ensure_gateway_session", lambda self: None)

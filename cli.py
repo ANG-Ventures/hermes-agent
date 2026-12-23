@@ -1078,8 +1078,8 @@ class HermesCLI(CLIBacktrackMixin, CLIInitMixin, CLITuiRuntimeMixin, CLIProcessN
         self._session_db = None
         self._session_db_unavailable = False
         try:
-            from hermes_state_registry import acquire
-            self._session_db = acquire()
+            from hermes_cli.worker_session_store import WorkerSessionStore
+            self._session_db = WorkerSessionStore()
         except Exception as exc:
             self._session_db_unavailable = True
             logger.warning("Failed to initialize SessionDB: this worker's transcript will NOT be saved: %s", exc)
