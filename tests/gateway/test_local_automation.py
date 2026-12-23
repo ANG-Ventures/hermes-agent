@@ -27,5 +27,6 @@ def test_local_watch_match_without_an_observer_is_a_note(tmp_path):
     _probe(tmp_path, 'watch')
 
 
+@pytest.mark.slow_test(120, reason='three gateway boots, each with the fork boot preload')
 def test_local_completion_survives_owner_kill_without_duplicate(tmp_path):
     _probe(tmp_path, 'restart')

@@ -84,6 +84,8 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     (home / 'config.yaml').write_text(json.dumps({
         'gateway': {'multiplex_profiles': False},
+        # Upstream's default: the restart interrupts the held turn. The fork's default waits 180 s for it.
+        'agent': {'restart_drain_timeout': 0},
         'model': {'provider': 'custom', 'default': 'original', 'base_url': url, 'context_length': 64000},
         'auxiliary': {'title_generation': {'enabled': False},
                       'compression': {'provider': 'custom', 'model': 'summary', 'base_url': url}},

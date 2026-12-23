@@ -159,6 +159,8 @@ def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
         'model': {'provider': 'openrouter', 'default': 'openai/gpt-5', 'base_url': url,
                   'api_key': 'loopback-only', 'api_mode': 'chat_completions'},
         'auxiliary': {'title_generation': {'enabled': False}},
+        # An in-process unit: one on the fork's kanban runtime is another process and refuses the handoff.
+        'delegation': {'background_runtime': 'in_process'},
         'display': {'background_process_notifications': 'off'},
         'plugins': {'enabled': ['output_mark']},
     }
