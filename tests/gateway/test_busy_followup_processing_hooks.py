@@ -26,6 +26,7 @@ class HookAdapter(Adapter):
         self.hooks.append((event.message_id, 'complete', outcome))
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_busy_followup_fires_processing_hooks_once(monkeypatch):
     from gateway.config import GatewayConfig, Platform
@@ -88,6 +89,7 @@ async def _busy_hook_owner(monkeypatch, adapter):
     return authority, adapter.build_source(chat_id='busy-chat', chat_type='dm', user_id='fixture-user'), gate
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_busy_followup_success_waits_for_its_reply_and_a_failed_send_reports_failure(monkeypatch):
     """The follow-up's observer sends its reply after settlement: SUCCESS only once that send
@@ -120,6 +122,7 @@ async def test_busy_followup_success_waits_for_its_reply_and_a_failed_send_repor
     assert [h for h in adapter.hooks if h[0] == 'm2'] == [('m2', 'start'), ('m2', 'complete', ProcessingOutcome.FAILURE)]
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_busy_followup_released_by_a_pause_keeps_its_lifecycle_when_it_runs(monkeypatch):
     """A pause releases the follow-up's observer with a notice while its row stays queued. The turn
@@ -141,6 +144,7 @@ async def test_busy_followup_released_by_a_pause_keeps_its_lifecycle_when_it_run
     await _wait_for(lambda: ('m2', 'complete', ProcessingOutcome.SUCCESS) in adapter.hooks)
     assert [h for h in adapter.hooks if h[0] == 'm2'] == [('m2', 'start'), ('m2', 'complete', ProcessingOutcome.SUCCESS)]
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_rewritten_busy_followup_preserves_processing_hooks(monkeypatch):
     """A pre_gateway_dispatch rewrite must retain a busy follow-up's executor-owned lifecycle."""

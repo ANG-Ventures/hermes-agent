@@ -34,6 +34,7 @@ async def _plugin_row(authority, runner, adapter, source, route, session_id):
     return next(asdict(row) for row in rows if row.payload['text'] == '/new')
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_plugin_sent_slash_text_restores_as_text_on_a_chat_route(tmp_path, monkeypatch):
     runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'human-1')

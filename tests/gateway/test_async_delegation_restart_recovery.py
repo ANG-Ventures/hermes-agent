@@ -258,6 +258,8 @@ async def test_async_injection_ack_outcome_distinguishes_delivery_from_ended_ses
     runner.session_store._ensure_loaded = MagicMock()
     runner.session_store._entries = {
         "agent:main:telegram:dm:123": SimpleNamespace(
+            session_id="sess-parent",
+            platform=Platform.TELEGRAM,
             origin=SessionSource(
                 platform=Platform.TELEGRAM,
                 chat_id="123",

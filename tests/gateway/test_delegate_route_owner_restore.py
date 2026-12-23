@@ -182,13 +182,16 @@ def test_transient_reopen_failure_at_cold_load_keeps_route_for_the_hand_back(tmp
     child, as state.db has it, and the next message hands it back."""
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner, _profile_runtime_scope
+    from gateway.session import SessionStore
     from persistence.core.errors import TransientStoreError
 
     with _profile_runtime_scope(tmp_path):
         runner, source, chat, child = _taken_over_chat(tmp_path, request)
         key = runner.session_store._generate_session_key(source)
         runner.session_store.persistence.sessions.end(child, "agent_close")
-        runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+        with monkeypatch.context() as unloaded:  # the fork's runner loads the index while it is built
+            unloaded.setattr(SessionStore, "_ensure_loaded", lambda self: None)
+            runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
         request.addfinalizer(runner.close_all_session_db_handles)
         request.addfinalizer(runner.session_store.close_all_db_handles)
         store = runner.session_store
@@ -219,13 +222,16 @@ def test_failed_cold_load_reopen_keeps_settings_changed_while_it_ran(tmp_path, r
     read as ended while the reopen runs."""
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner, _profile_runtime_scope
+    from gateway.session import SessionStore
     from persistence.core.errors import TransientStoreError
 
     with _profile_runtime_scope(tmp_path):
         runner, source, chat, child = _taken_over_chat(tmp_path, request)
         key = runner.session_store._generate_session_key(source)
         runner.session_store.persistence.sessions.end(child, "agent_close")
-        runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
+        with monkeypatch.context() as unloaded:  # the fork's runner loads the index while it is built
+            unloaded.setattr(SessionStore, "_ensure_loaded", lambda self: None)
+            runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
         request.addfinalizer(runner.close_all_session_db_handles)
         request.addfinalizer(runner.session_store.close_all_db_handles)
         store = runner.session_store

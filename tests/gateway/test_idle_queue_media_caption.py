@@ -37,12 +37,15 @@ async def test_bare_caption_on_a_photo_runs_the_photo(command):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("command", ["/queue", "/steer"])
-async def test_bare_command_without_media_still_shows_usage(command):
+@pytest.mark.parametrize(("command", "answer"), [
+    ("/queue", "Queue is empty."),  # fork: a bare /queue lists what is queued
+    ("/steer", "/steer"),
+])
+async def test_bare_command_without_media_is_answered_not_run(command, answer):
     reply, sent = await _send(command, media=False)
 
     assert sent is None
-    assert command in reply
+    assert answer in reply
 
 
 @pytest.mark.asyncio

@@ -104,6 +104,6 @@ async def test_disconnected_stream_keeps_partial_reply_marked_interrupted(discon
     if disconnect:
         assert reply_row["content"] and LONG_REPLY.startswith(reply_row["content"])
         assert len(reply_row["content"]) < len(LONG_REPLY.strip())
-        assert (reply_row["finish_reason"], status) == ("interrupted", "interrupted")
+        assert (reply_row["finish_reason"], status) == ("interrupt_close", "interrupted")  # fork: the row names the close
     else:
         assert (reply_row["content"], reply_row["finish_reason"], status) == (SHORT_REPLY, "stop", "complete")

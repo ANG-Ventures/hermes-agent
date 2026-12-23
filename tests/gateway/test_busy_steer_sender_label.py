@@ -37,7 +37,7 @@ async def _inject(route, source, tmp_path, monkeypatch):
     if route == "explicit":
         await runner._busy_steer_command(event, "key", source)
     elif route == "priority":
-        runner._hm_busy_steer(event, receiver, "key")
+        await runner._hm_busy_steer(event, receiver, "key")
     elif route == "priority_redirect":
         await runner._hm_busy_interrupt(event, source, receiver, "key")
     else:

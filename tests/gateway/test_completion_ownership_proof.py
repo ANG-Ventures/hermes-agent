@@ -8,6 +8,7 @@ from tests.gateway.session_claims import claim
 from tests.gateway.test_automation_compression_media import _admit_human, _discord_owner
 
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 async def test_admitted_completion_survives_a_transient_owner_read_after_compression(tmp_path, monkeypatch):
     from gateway.platforms.event import MessageEvent

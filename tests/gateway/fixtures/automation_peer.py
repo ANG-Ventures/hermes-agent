@@ -112,12 +112,11 @@ async def probe(root, base, mode):
         async with websockets.serve(connector, '127.0.0.1', 0) as relay:
             url = f'http://127.0.0.1:{model.server_port}/v1'
             cfg = {'gateway': {'multiplex_profiles': False, 'chat_queue_in_process': False},  # the durable queue under test
-                'display': {'background_process_agent_notify': 'on'},
                 'model': {'provider': 'custom', 'default': 'local-fixture', 'base_url': url},
                 'streaming': {'enabled': False}, 'terminal': {'cwd': str(home)},
                 # The follower must queue behind the held turn: under the default ``interrupt`` a relay
                 # follow-up redirects the running turn instead of taking its own FIFO row.
-                'display': {'busy_input_mode': 'queue'},
+                'display': {'busy_input_mode': 'queue', 'background_process_agent_notify': 'on'},
                 'approvals': {'mode': 'off'},
                 'auxiliary': {'title_generation': {'enabled': False}}}
             (home / 'config.yaml').write_text(json.dumps(cfg))

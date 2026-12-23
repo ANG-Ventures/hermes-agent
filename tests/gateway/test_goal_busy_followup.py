@@ -43,6 +43,7 @@ async def _telegram_gateway(tmp_path, monkeypatch, instance_id):
 def _reply(text):
     return {"final_response": text, "messages": [], "tools": [], "history_offset": 0, "last_prompt_tokens": 0}
 
+@pytest.mark.usefixtures("durable_chat_queue")  # fork: chats keep the in-process queue by default
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["clear_then_set", "replace", "same_text_again", "storage_reset",
                                     "storage_reset_before_admission", "subgoal_added"])
@@ -64,6 +65,8 @@ async def test_durable_continuation_never_starts_for_a_goal_that_is_gone(tmp_pat
     verdicts = iter([("continue", "one read remains", False, None, False)])
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: next(verdicts, ("done", "finished", False, None, False)))
     source = adapter.build_source(chat_id="42", chat_type="dm", user_id="42")
+    # Fork: a wake answered without tools holds the goal; this file is about the continuation itself.
+    monkeypatch.setattr(runner, "_goals_config", lambda: {"nudge_on_read_only_turns": True})
     route = runner._session_key_for_source(source)
     real_judge = runner._post_turn_goal_continuation
     armed, judged = [], []
