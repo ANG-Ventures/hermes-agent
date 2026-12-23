@@ -478,7 +478,7 @@ class TestTeamsMessageHandling:
             {"name": "other", "platform": "teams", "user_id": "aad-789", "profile": "other"},
         ])
         runner = GatewayRunner.__new__(GatewayRunner)
-        runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=routes)
+        runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=routes, platforms={})
         monkeypatch.setattr(
             "gateway.run._multiplex_profile_homes",
             lambda _config: [("owner", None), ("other", None)],
