@@ -31,6 +31,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+import hermes_time
 from agent.error_classifier import FailoverReason
 from run_agent import AIAgent
 
@@ -238,7 +239,7 @@ def test_primary_is_benched_until_the_stated_reset_and_next_turn_skips_it():
     _run(agent, [err, _response("turn 1")], [], providers)
     assert providers == [PRIMARY, "openrouter"]
     # Bench length is the stated reset (4.3 days), not the 6 h unattributed ceiling.
-    assert agent._rate_limited_until - time.monotonic() > 375875 - 120
+    assert agent._rate_limited_until - hermes_time.deadline_clock() > 375875 - 120
     from agent import fallback_wiring as _fw
 
     decision = _fw.restore_allowed(agent, probe=False)

@@ -10,6 +10,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 from agent.auxiliary_client import clear_runtime_main
 from agent.error_classifier import FailoverReason
 from gateway.config import Platform
@@ -610,7 +611,7 @@ def test_warm_cache_blocked_recovery_keeps_fallback_effort(
         await _drain_scheduled_sends()
         old_model = agent.model
         adapter.messages.clear()
-        agent._rate_limited_until = time.monotonic() + 3600
+        agent._rate_limited_until = hermes_time.deadline_clock() + 3600
         for _ in range(2):
             result = await run_turn(owner, agent, adapter, config)
             assert agent.model == old_model

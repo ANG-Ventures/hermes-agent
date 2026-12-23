@@ -749,6 +749,7 @@ import sqlite3 as _sqlite3
 import time as _time
 import types as _types
 
+import hermes_time
 import agent.auxiliary_client as _ac
 from agent import fallback_events as _fbe
 from agent import fallback_wiring as _fw
@@ -898,7 +899,7 @@ def test_wiring_conn_failover_arms_sticky_not_legacy_clock(wired):
     assert _fail(a, CONN(), reason=_FR.rate_limit) is True
     assert (a.provider, a.model) == OPUS
     assert calls["gate"] == 0
-    assert (a._rate_limited_until or 0) <= _time.monotonic()
+    assert (a._rate_limited_until or 0) <= hermes_time.deadline_clock()
     st = _state(a)
     assert st.active and st.cls == "conn" and st.fallback_model == OPUS[1]
     [row] = _rows(home, "failover")
@@ -984,7 +985,7 @@ def test_wiring_content_policy_keeps_legacy_60s(wired):
     _fbe.stash_api_error(a, _Err("content_policy blocked", 400), 400, {"message": "content_policy"})
     assert _activate(a, reason=_FR.rate_limit) is True
     assert calls["gate"] == 1
-    assert a._rate_limited_until > _time.monotonic()
+    assert a._rate_limited_until > hermes_time.deadline_clock()
     assert _state(a) is None
 
 

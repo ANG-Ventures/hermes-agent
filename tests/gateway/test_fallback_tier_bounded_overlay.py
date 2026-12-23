@@ -20,6 +20,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 import providers
 from agent import fast_mode
 from gateway.run_turn import GatewayTurnMixin
@@ -108,7 +109,7 @@ def _wire_body(agent) -> dict:
 
 
 def _cool_down(agent, on: bool):
-    agent._rate_limited_until = time.monotonic() + 600 if on else 0
+    agent._rate_limited_until = hermes_time.deadline_clock() + 600 if on else 0
 
 
 @pytest.mark.parametrize("mode", ["auto", "cold"])
