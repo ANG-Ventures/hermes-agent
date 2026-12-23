@@ -401,7 +401,6 @@ def check_source(src: str, filename: str = "<src>") -> list[str]:
 _BASELINE: dict[str, int] = {
     # Upstream tests that arrived with parity slice 3 (single-shot kill assertions, same class).
     "tests/hermes_cli/gateway_migrate_backends_apply/test_idle_gateway.py": 1,
-    "tests/hermes_cli/test_gateway_host_stop_refusal.py": 1,
     "tests/hermes_cli/test_update_checkout_scope.py": 1,
     "tests/terminal_backends/test_file_sync_sigint.py": 1,
     "tests/gateway/test_runner_startup_failures.py": 1,
