@@ -169,7 +169,7 @@ def _client_busy(runner, window: float) -> str | None:
         return f"{clients} client(s) attached"
     if _attaching(runner):
         return "client attaching"
-    quiet = time.monotonic() - getattr(runner, "_idle_exit_last_activity", 0.0)
+    quiet = time.monotonic() - getattr(runner, "_idle_exit_last_activity", float("-inf"))
     if quiet < window:
         return f"client activity {quiet:.0f}s ago"
     return None

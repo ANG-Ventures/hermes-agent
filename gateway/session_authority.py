@@ -971,7 +971,7 @@ class SessionAuthority:
             return False
         import time
         now = time.monotonic()
-        if now - self._classic_evict_at.get(route, 0.0) >= 1.0:
+        if now - self._classic_evict_at.get(route, float('-inf')) >= 1.0:
             self._classic_evict_at[route] = now
             runner._hm_evict_idle_stale_agent(route)
             if running(route):
