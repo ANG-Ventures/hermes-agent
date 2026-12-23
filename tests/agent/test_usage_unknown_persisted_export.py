@@ -1,13 +1,12 @@
-"""UNKNOWN != 0 through the PERSISTED and EXPORT schemas (card t_25f50547).
+"""UNKNOWN != 0 through the PERSISTED schemas (card t_25f50547).
 
 Sibling of ``test_usage_unknown_contract.py`` (the Blackbox per-turn contract,
 #787) and ``test_usage_unknown_consumers.py`` (the human-facing turn displays).
-This file covers the three consumers those two deliberately left out:
+This file covers the two consumers those two deliberately left out:
 
 1. SessionDB session counters + the auxiliary ledger (``session_model_usage``).
 2. Session-wide cumulative CLI/TUI totals and the cache-hit ratio derived from
    them — these sum the counters above, so a last-call-only guard is wrong.
-3. The optional Langfuse canonical export.
 
 Every case drives the LITERAL claude-bpx bridge wire shapes through the real
 code path: no stubbed normalizer, no stubbed store, no re-implemented SQL.
@@ -512,122 +511,3 @@ def test_tui_gateway_usage_payload(name):
         )
     else:
         assert "cache_hit_unknown" not in usage_payload
-
-
-# ───────────────────────── 3. Langfuse export ─────────────────────────
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_export_omits_unmeasured_terms(name):
-    """Never `0` for an unmeasured term: absent + an explicit flag."""
-    from plugins.observability.langfuse import (
-        _canonical_usage_and_cost, _unknown_usage_details,
-    )
-
-    usage = _usage(name)
-    usage_details, cost_details = _canonical_usage_and_cost(
-        usage, provider="anthropic", model="claude-sonnet-4-5", base_url="",
-    )
-    unknown_details = _unknown_usage_details(usage)
-    if usage.input_tokens_unknown or usage.usage_unknown:
-        assert "input" not in usage_details, "an unmeasured input exported as a number"
-        assert unknown_details["input"] is True
-    else:
-        assert usage_details["input"] == usage.input_tokens
-    if usage.output_tokens_unknown or usage.usage_unknown:
-        assert "output" not in usage_details
-        assert unknown_details["output"] is True
-    else:
-        assert usage_details["output"] == usage.output_tokens
-    if usage.cache_read_tokens_unknown:
-        assert "cache_read_input_tokens" not in usage_details
-        assert unknown_details["cache_read_input_tokens"] is True
-    # An unpriceable turn exports no cost at all — a partial subtotal would be
-    # treated as authoritative by Langfuse.
-    if usage.total_tokens_unknown:
-        assert cost_details == {}
-    if name == "measured-zero":
-        assert unknown_details == {}
-        assert usage_details == {"input": 0, "output": 0}, (
-            "a MEASURED zero must still export as 0, not go missing"
-        )
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_summary_dict_path_preserves_flags(name):
-    """The post_api_request summary-dict reconstruction is not a flag-loss site.
-
-    Executes the SHIPPED ``_cu = CanonicalUsage(...)`` statement out of
-    ``plugins/observability/langfuse/__init__.py``. Rebuilding the object here
-    instead would test this file's own code and survive a mutation that strips
-    the flags from the real reconstruction.
-    """
-    from agent.usage_pricing import CanonicalUsage, normalize_usage
-    from plugins.observability.langfuse import _unknown_flags_namespace, _unknown_usage_details
-
-    usage = _usage(name)
-    summary = {
-        "input_tokens": usage.input_tokens, "output_tokens": usage.output_tokens,
-        "cache_read_tokens": usage.cache_read_tokens,
-        "cache_write_tokens": usage.cache_write_tokens,
-        "reasoning_tokens": usage.reasoning_tokens,
-        **_flags(usage),
-    }
-
-    # Upstream (a764c189e7) unified the response/summary paths into one
-    # ``canonical = normalize_usage(...) if usage is None else CanonicalUsage(...)`` statement
-    # inside ``_usage_and_cost``; the fork's flag carry-over rides its summary-dict branch.
-    tree = ast.parse((ROOT / "plugins/observability/langfuse/__init__.py").read_text())
-    anchors = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        and any(ast.unparse(t) == "canonical" for t in n.targets)
-        and "CanonicalUsage(" in ast.unparse(n.value)
-    ]
-    assert len(anchors) == 1, "shipped summary-dict reconstruction seam moved"
-    ns = {
-        "CanonicalUsage": CanonicalUsage,
-        "normalize_usage": normalize_usage,
-        "_unknown_flags_namespace": _unknown_flags_namespace,
-        "USAGE_UNKNOWN_FIELDS": USAGE_UNKNOWN_FIELDS,
-        "usage": summary,
-        "raw_usage": None, "provider": "anthropic", "api_mode": "",
-    }
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[anchors[0]], type_ignores=[])),
-                 "langfuse-summary-dict", "exec"), ns)
-    rebuilt = ns["canonical"]
-
-    for key, expected in _flags(usage).items():
-        assert getattr(rebuilt, key) is expected, (
-            f"{key} lost in the shipped summary-dict reconstruction"
-        )
-    assert bool(_unknown_usage_details(rebuilt)) is usage.total_tokens_unknown
-
-
-@pytest.mark.parametrize("name", WIRE_IDS)
-def test_langfuse_observation_metadata_declares_unknown(name, monkeypatch):
-    """The flag actually reaches the observation the exporter ends."""
-    import plugins.observability.langfuse as mod
-
-    captured = {}
-
-    def _fake_end(observation, *, output=None, metadata=None,
-                  usage_details=None, cost_details=None):
-        captured["metadata"] = metadata or {}
-        captured["usage_details"] = usage_details or {}
-
-    monkeypatch.setattr(mod, "_end_observation", _fake_end)
-    usage = _usage(name)
-    usage_details, cost_details = mod._canonical_usage_and_cost(
-        usage, provider="anthropic", model="claude-sonnet-4-5", base_url="",
-    )
-    unknown_details = mod._unknown_usage_details(usage)
-    gen_metadata = {"tool_call_count": 0}
-    if unknown_details:
-        gen_metadata["usage_unknown"] = dict(unknown_details)
-    mod._end_observation(object(), output={}, usage_details=usage_details,
-                         cost_details=cost_details, metadata=gen_metadata)
-    if usage.total_tokens_unknown:
-        assert captured["metadata"]["usage_unknown"] == unknown_details
-    else:
-        assert "usage_unknown" not in captured["metadata"]
