@@ -138,6 +138,7 @@ def _profile_home(target, marker, config):
     (target / '.env').write_text('OPENROUTER_API_KEY=loopback-only\n')
 
 
+@pytest.mark.slow_test(150, reason="two processes and two completion turns after a gateway boot with the fork preload")
 @pytest.mark.platforms("linux")  # the daemon is stopped with SIGINT, which raises on Windows
 def test_handed_off_completion_turn_runs_as_the_parent(tmp_path):
     root = Path(__file__).resolve().parents[2]
