@@ -2121,7 +2121,17 @@ def on_commit(conn: sqlite3.Connection, fn) -> None:
 
 
 def _post_commit_open(conn) -> None:
-    _POST_COMMIT[id(conn)] = (conn, [])
+    _POST_COMMIT[id(conn)] = (conn, [], {})
+
+
+def txn_memo(conn, key: str, compute):
+    """``compute()`` once per outer ``write_txn`` on ``conn``; outside one, on every call."""
+    entry = _POST_COMMIT.get(id(conn))
+    if entry is None or entry[0] is not conn:
+        return compute()
+    if key not in entry[2]:
+        entry[2][key] = compute()
+    return entry[2][key]
 
 
 def _post_commit_mark(conn) -> int:

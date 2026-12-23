@@ -154,6 +154,8 @@ def seen(home, writer):
 
 
 def test_every_stored_event_comment_and_body_reaches_its_hook(seen):
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import GOOD
+
     kb.init_db()
     with kb.connect_closing() as conn:
         tid, other = (kb.create_task(conn, title=t, body="old", triage=t == "a") for t in "ab")
@@ -161,7 +163,13 @@ def test_every_stored_event_comment_and_body_reaches_its_hook(seen):
         kb.edit_task(conn, other, body="edited")
         kb._record_dispatch_collision_warning(conn, tid, [(other, ["hermes_cli/x.py"])])
         assert kb.specify_triage_task(conn, tid, title="a", body="specified", author="ace")
-        assert _count(conn, "task_comments") >= 4
+        third = kb.create_task(conn, title="c", triage=True)
+        assert kb.triage_resolve_task(conn, third, to="todo", reason="go", actor="ace")[0]
+        fourth = kb.create_task(conn, title="d", assignee="builder")
+        run = kb.claim_task(conn, fourth).current_run_id
+        assert kb.request_review(conn, fourth, summary="ready", reviewer="human", expected_run_id=run)
+        assert kb.request_changes(conn, fourth, reason="rework", claimer="apollo", coverage=GOOD)[0]
+        assert _count(conn, "task_comments") >= 6
         seen(conn)
 
 

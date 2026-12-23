@@ -58,8 +58,15 @@ def _load(module: str, strict: bool):
     return None
 
 
+def _modes(conn: sqlite3.Connection):
+    """The switches, read once per transaction: its triggers and its writers all follow the same modes."""
+    from hermes_cli.kanban_db_connect import txn_memo
+
+    return txn_memo(conn, "record_modes", record_switch.modes)
+
+
 def _run(conn: sqlite3.Connection, writers, call: Callable) -> None:
-    modes = record_switch.modes()
+    modes = _modes(conn)
     for switches, module in writers:
         have = {modes[s] for s in switches}
         if have == {"off"}:
@@ -91,7 +98,7 @@ def before_write(conn: sqlite3.Connection) -> None:
     must see (or, switched off, must not see)."""
     from hermes_cli.kanban_lifecycle_guards import sync_wait_triggers
 
-    mode = record_switch.mode("waits")
+    mode = _modes(conn)["waits"]
     _guarded(conn, "wait triggers", mode == "on", lambda: sync_wait_triggers(conn, mode != "off"))
 
 
