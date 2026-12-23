@@ -42,7 +42,7 @@ _NOT_READY = {"success": False, "transcript": "", "error": "Connection error: Co
 
 @pytest.fixture(autouse=True)
 def _no_backoff(monkeypatch):
-    monkeypatch.setattr(run_inbound, "_STT_RETRY_DELAYS_S", (0.0, 0.0), raising=False)
+    monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (0.0, 0.0))
 
 
 def _source(chat="1"):
@@ -228,7 +228,7 @@ async def test_other_exception_is_not_retried():
 
 @pytest.mark.asyncio
 async def test_cancel_during_retry_wait_propagates_without_more_attempts(monkeypatch):
-    monkeypatch.setattr(run_inbound, "_STT_RETRY_DELAYS_S", (30.0, 30.0), raising=False)
+    monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (30.0, 30.0))
     runner = _bare_runner()
     stt = _Script({"/cache/audio/a.ogg": [_NOT_READY]})
     with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=_NO_LOCAL):

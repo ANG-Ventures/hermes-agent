@@ -467,12 +467,11 @@ def test_missed_oneshot_notice_is_delivered_off_the_tick_and_its_lock(home, vclo
 def test_script_lane_skips_bot_chat_drain_and_dead_owner_reap(home, vclock, monkeypatch):
     """Prism P1 8b668b9ca91b: the bot-chat drain and the dead-owner reap were serialized by the
     single .tick.lock; they run only on ticks that took it (agent, all)."""
-    import cron.bot_chat_delivery as bcd
     import cron.scheduler as sched
 
     calls: list = []
-    monkeypatch.setattr(bcd, "drain", lambda *a, **k: calls.append("drain"))
-    monkeypatch.setattr(bcd, "drain_in_background", lambda *a, **k: calls.append("drain_bg"))
+    monkeypatch.setattr("cron.scheduler_authority.reconcile_pending", lambda *a, **k: calls.append("drain"))
+    monkeypatch.setattr("cron.bot_chat_legacy.drain_legacy_pending", lambda *a, **k: calls.append("legacy"))
     monkeypatch.setattr(sched, "_maybe_reap_dead_owners", lambda: calls.append("reap"))
     for lane, sync in (("script", True), ("script", False)):
         sched.tick(verbose=False, sync=sync, lane=lane)

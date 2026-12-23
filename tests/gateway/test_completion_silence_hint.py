@@ -166,7 +166,7 @@ def test_terminal_schema_steers_bounded_jobs_to_process_wait():
     notify = props["notify"]["description"]
     background = props["background"]["description"]
     for text in (notify, background, TERMINAL_TOOL_DESCRIPTION):
-        assert "process(action" in text and "wait" in text
+        assert "process_manage(action" in text and "wait" in text
         assert "nearly every bounded" not in text
         assert "add notify=true for bounded" not in text
         assert "Pair with notify=true" not in text

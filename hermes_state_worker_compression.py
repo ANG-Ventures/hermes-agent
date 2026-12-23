@@ -181,7 +181,7 @@ def worker_boundary(db, conn, sid, payload):
 
 def worker_history(db, conn, sid, payload):
     _fields(payload, ('target', 'include_ancestors', 'include_inactive', 'repair_alternation',
-                      'include_row_ids', 'include_compacted'))
+                      'include_row_ids', 'include_compacted'), ('include_timestamp',))
     if any(type(v) is not bool for k, v in payload.items() if k != 'target'):
         raise RuntimeStoreError('invalid_params')
     view = CompressionSnapshot(db, conn)
@@ -199,7 +199,7 @@ def worker_history(db, conn, sid, payload):
         rows = db._dedupe_display_generations(rows, drop_removed=display)
     return {'messages': db._rows_to_conversation(rows, session_id=target,
         include_ancestors=payload['include_ancestors'], repair_alternation=payload['repair_alternation'],
-        include_row_ids=payload['include_row_ids'])}
+        include_row_ids=payload['include_row_ids'], include_timestamp=payload.get('include_timestamp', False))}
 
 
 
@@ -213,7 +213,7 @@ def archive_on_connection(db, conn, session_id: str, compacted_messages: list[di
         tail_count=tail_count, carried_messages=carried_messages, covered_ids=covered_ids,
         unresolved_held=unresolved_held, held_for_cas=held_for_cas)
 
-def publish_on_connection(db, conn, *, parent_session_id: str, child_session_id: str, source: str, messages: list[dict[str, Any]], model: str | None=None, model_config: dict[str, Any] | None=None, system_prompt: str | None=None, cwd: str | None=None, profile_name: str | None=None, compression_lock_holder: str | None=None, require_compression_lease: bool=True, require_lease_refresh: bool=False, lease_ttl_seconds: float=300.0, watermark: Optional[int]=None, watermark_ceiling: Optional[int]=None):
+def publish_on_connection(db, conn, *, parent_session_id: str, child_session_id: str, source: str, messages: list[dict[str, Any]], model: str | None=None, model_config: dict[str, Any] | None=None, system_prompt: str | None=None, cwd: str | None=None, profile_name: str | None=None, compression_lock_holder: str | None=None, require_compression_lease: bool=True, require_lease_refresh: bool=False, lease_ttl_seconds: float=300.0, watermark: Optional[int]=None, watermark_ceiling: Optional[int]=None, static_prefix_len: Optional[int]=None):
     # The owner's rotation body (lease, closure, child row, timestamps, tail clone, local target,
     # auto-archive lift) on this receipt's connection, so the two paths cannot drift.
     db._publish_compression_child_on_conn(conn, parent_session_id=parent_session_id,
@@ -221,7 +221,7 @@ def publish_on_connection(db, conn, *, parent_session_id: str, child_session_id:
         model_config=model_config, system_prompt=system_prompt, cwd=cwd, profile_name=profile_name,
         compression_lock_holder=compression_lock_holder, require_compression_lease=require_compression_lease,
         require_lease_refresh=require_lease_refresh, lease_ttl_seconds=lease_ttl_seconds,
-        watermark=watermark, watermark_ceiling=watermark_ceiling)
+        watermark=watermark, watermark_ceiling=watermark_ceiling, static_prefix_len=static_prefix_len)
 
 def worker_watermark(db, conn, sid, payload):
     _fields(payload, ())
@@ -310,7 +310,11 @@ def worker_publish(db, conn, sid, payload):
     from hermes_state_sessions import _parse_model_config
     _fields(payload, ('child_session_id', 'source', 'messages', 'model', 'model_config', 'system_prompt',
                       'cwd', 'profile_name', 'compression_lock_holder', 'require_compression_lease',
-                      'require_lease_refresh', 'lease_ttl_seconds', 'watermark', 'watermark_ceiling'))
+                      'require_lease_refresh', 'lease_ttl_seconds', 'watermark', 'watermark_ceiling'),
+            ('static_prefix_len',))
+    static_len = payload.get('static_prefix_len')
+    if static_len is not None and (type(static_len) is not int or static_len < 0):
+        raise RuntimeStoreError('invalid_params')
     child = _text(payload['child_session_id'])
     _text(payload['compression_lock_holder'])
     _watermarks(payload)
@@ -429,7 +433,10 @@ def worker_compression_cleanup(db, conn, sid, payload):
 
 
 def worker_compression_append(db, conn, sid, payload):
-    _fields(payload, ('messages', 'compression_lock_holder', 'turn_lease_holder', 'turn_lease_ttl_seconds'))
+    _fields(payload, ('messages', 'compression_lock_holder', 'turn_lease_holder', 'turn_lease_ttl_seconds'),
+            ('recompute_last_active',))
+    if type(payload.get('recompute_last_active', False)) is not bool:
+        raise RuntimeStoreError('invalid_params')
     _handoff_messages(conn, sid, payload['messages'])
     for key in ('compression_lock_holder', 'turn_lease_holder'):
         if payload[key] is not None:

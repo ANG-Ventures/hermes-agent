@@ -729,10 +729,14 @@ async def drain_gateway_runtime(runner):
     await stop_hosted_service(runner)
     # Withdraw the public ingress callback without disconnecting egress needed
     # by already admitted work. Base adapters refuse before stamping acceptance.
-    for adapter in runner.adapters.values():
-        adapter.set_message_handler(None)
-    for adapters in getattr(runner, '_profile_adapters', {}).values():
-        for adapter in adapters.values():
+    # Fork: a chat on the in-process queue keeps its handler. A message that arrives now is queued,
+    # spooled by the shutdown sweep and answered after the restart; without the handler it is lost.
+    from gateway.config import Platform
+    keeps_chat_queue = getattr(runner, 'chat_queue_in_process', False) is True
+    platforms = [*runner.adapters.items(),
+                 *(item for adapters in getattr(runner, '_profile_adapters', {}).values() for item in adapters.items())]
+    for platform, adapter in platforms:
+        if not (keeps_chat_queue and platform not in (Platform.LOCAL, Platform.API_SERVER)):
             adapter.set_message_handler(None)
 
 

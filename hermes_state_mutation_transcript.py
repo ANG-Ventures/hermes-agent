@@ -4,7 +4,8 @@ from hermes_state_messages import _ACTIVE_IDS_SQL, _SET_COUNTERS_SQL, _placehold
 
 def rewind_in_transaction(self, conn, session_id, target_message_id, *,
                           preserve_compaction_handoff=False, expected_active_ids=None,
-                          expected_target_content=None):
+                          expected_target_content=None, require_user_role=True):
+    """``require_user_role=False`` (fork, half-turn undo) allows a rewind to an assistant row."""
     self._check_transcript_write_guards(
         conn, session_id, None, reject_active_turn_lease=True, reject_active_compression_lock=True)
     if expected_active_ids is not None:
@@ -16,7 +17,7 @@ def rewind_in_transaction(self, conn, session_id, target_message_id, *,
     if row is None:
         raise ValueError(f"message {target_message_id} not found in session {session_id}")
     target_row = dict(row)
-    if target_row.get("role") != "user":
+    if require_user_role and target_row.get("role") != "user":
         raise ValueError(
             f"rewind target must be a 'user' message (got role={target_row.get('role')!r}, id={target_message_id})")
     replacement_message_id = replacement = None

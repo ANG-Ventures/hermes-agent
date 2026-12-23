@@ -73,6 +73,7 @@ def _entry_for(pool: Any, credential_id: Optional[str], api_key_hint: Optional[s
 def _retry_after_backoff(agent: Any, pool: Any, episode: dict[str, Any], *, failed_key: Optional[str],
                          entry_id: Optional[str], credential_id: Optional[str], has_retried_429: bool):
     """Wait out a server-side 401 on an unexpired key, then retry with the store's current key."""
+    from agent.agent_runtime_helpers import _swap_installed
     log = _ra().logger
     step = episode["waits"]
     if step >= len(TRANSIENT_AUTH_BACKOFF_S):
@@ -97,14 +98,14 @@ def _retry_after_backoff(agent: Any, pool: Any, episode: dict[str, Any], *, fail
     # A peer process may have rotated meanwhile: adopt what the store holds now (no POST).
     entry = _entry_for(pool, credential_id or entry_id, failed_key)
     if entry is not None:
-        if agent._swap_credential(pool._sync_nous_entry_from_auth_store(entry)) is False:
+        if not _swap_installed(agent, pool._sync_nous_entry_from_auth_store(entry)):
             return False, has_retried_429
     return True, has_retried_429
 
 
 def recover_auth_failure(agent, pool, *, status_code, has_retried_429, error_context, api_key_hint,
                          credential_id, rotate_and_swap):
-    from agent.agent_runtime_helpers import _is_entitlement_403
+    from agent.agent_runtime_helpers import _is_entitlement_403, _swap_installed
     log = _ra().logger
     if _is_entitlement_403(agent, status_code, error_context):
         log.info(
@@ -160,6 +161,6 @@ def recover_auth_failure(agent, pool, *, status_code, has_retried_429, error_con
             )
             return False, has_retried_429
     log.info("Credential auth failure — refreshed pool entry %s", refreshed_id or "?")
-    if agent._swap_credential(refreshed) is False:
+    if not _swap_installed(agent, refreshed):
         return False, has_retried_429
     return True, has_retried_429

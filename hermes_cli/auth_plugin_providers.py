@@ -208,10 +208,7 @@ def _insert_row(registry: dict, pconfig: Any, after: str) -> None:
     if not dict.__contains__(registry, after):
         registry[pconfig.id] = pconfig
         return
-    rows = list(dict.items(registry))
-    at = [key for key, _ in rows].index(after) + 1
-    registry.clear()
-    registry.update(rows[:at] + [(pconfig.id, pconfig)] + rows[at:])
+    registry.insert_after(after, pconfig)
 
 
 def _user_owns_alias(pp: Any, alias: str) -> bool:

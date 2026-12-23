@@ -371,8 +371,9 @@ class GatewayPluginInjectionMixin:
         in-process lane beside an admitted turn. ``None`` means no authority serves this scope and
         the caller keeps the standalone adapter path; a refused admission is ``False``, logged."""
         from gateway.session_authorities import active_authority
+        from gateway.run_busy import chat_queue_in_process
         authority = active_authority(self)
-        if authority is None:
+        if authority is None or chat_queue_in_process(self, source):
             return None
         import json
         import uuid

@@ -138,3 +138,26 @@ def test_recovered_receipt_books_the_same_failure_verdicts_as_the_firer(tmp_path
         saved = jobs.get_job(job['id'])
         assert (saved['last_status'], saved['failure_streak']) == ('error', 1)
         assert executions.get_execution(execution['id'])['status'] == 'failed'
+
+
+def test_recovered_capped_run_is_booked_as_capped_not_ok(tmp_path, monkeypatch):
+    """The owner returns run_job's turn-cap mark as a job flag; the recovery tail must honour it."""
+    from gateway.session_cron import RUN_JOB_FLAGS
+    assert '_capped' in RUN_JOB_FLAGS  # the mark crosses the owner boundary
+    with jobs.use_cron_store(tmp_path / 'cron'):
+        job = jobs.create_job(prompt='report', schedule='every 1h', deliver='local')
+        execution = executions.create_execution(job['id'], source='test')
+        executions.mark_execution_running(execution['id'])
+        with executions._transaction() as conn:
+            conn.execute('UPDATE executions SET process_id=?,pid=? WHERE id=?', ('old-owner', 999999, execution['id']))
+        params = {'job_id': job['id'], 'request_id': execution['id'], 'extra_prompt': None}
+        journal = scheduler_authority.journal_path(job['id'], execution['id'])
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.write_text(json.dumps({'params': params, 'receipt': None}))
+        peer(monkeypatch, lambda method, params: {
+            'status': 'terminal', 'job': job, 'result': [True, 'document', 'partial report', None],
+            'job_flags': {'_capped': 'max_iterations_reached(60/60)'}})
+        scheduler_authority.reconcile_pending()
+        assert executions.get_execution(execution['id'])['status'] == 'failed'
+        booked = jobs.get_job(job['id'])
+        assert booked['last_status'] == 'error' and booked['last_error'].startswith('capped: ')

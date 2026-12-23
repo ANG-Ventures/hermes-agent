@@ -42,6 +42,7 @@ import struct
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -411,7 +412,7 @@ def iter_deleted_sqlite_sidecar_holders(db_path) -> list[tuple[int, str]]:
 # RETIRES a handle unclosed (lost generation, connection pinned until exit), the handle still
 # holds the old descriptors, so its recorded identity is kept as a strong snapshot instead.
 _LIVE_WRITERS_LOCK = threading.Lock()
-_LIVE_WRITERS: "weakref.WeakSet" = None  # created lazily below (weakref import kept local)
+_LIVE_WRITERS: "weakref.WeakSet" = None  # created lazily below
 _RETAINED_SIDECAR_GENERATIONS: "List[Tuple[str, Dict[str, tuple]]]" = []
 
 DELETED_WAL_CHECK_ENV = "HERMES_STATE_DELETED_WAL_CHECK"

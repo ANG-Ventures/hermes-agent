@@ -4631,6 +4631,15 @@ class _FireOwnership:
         return True
 
 
+def _apply_capped_verdict(job: dict, success: bool, error: Optional[str]) -> tuple[bool, Optional[str], bool]:
+    """``(success, error, capped)``: a run that ended on its turn cap is a failed run. The ordinary tail and
+    the receipt recovery (``cron.scheduler_authority.reconcile_pending``) both book it here."""
+    reason = job.pop("_capped", None)
+    if not (success and reason):
+        return success, error, False
+    return False, f"capped: the run ended on its turn limit ({reason})", True
+
+
 @dataclass
 class _RunDelivery:
     """Mutable outcome of the save/compose/deliver phase, read back by the bookkeeping tail."""
@@ -5001,10 +5010,7 @@ def _run_one_job_body(
             return True
 
         success, error, agent_declared = _apply_agent_failure_marker(job, success, error, final_response)
-        capped_reason = job.pop("_capped", None)
-        capped = bool(success and capped_reason)
-        if capped:
-            success, error = False, f"capped: the run ended on its turn limit ({capped_reason})"
+        success, error, capped = _apply_capped_verdict(job, success, error)
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
         # raise anywhere still tears the deferred agent down.

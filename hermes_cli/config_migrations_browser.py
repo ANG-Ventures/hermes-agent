@@ -9,6 +9,11 @@ import re
 from typing import Any
 
 
+# Fork (parity 2026-12-22, ruling R1): the built-in browser_* tools stay, so browser.backend,
+# browser.extension_control and the AGENT_BROWSER_* settings are still read and must not move.
+# False restores upstream's step.
+FORK_KEEPS_BROWSER_TOOLS = True
+
 # AGENT_BROWSER_* (read by agent-browser, which left Hermes) -> the browser.* key Hermes reads now.
 _AGENT_BROWSER_ENV_KEYS = (
     ("AGENT_BROWSER_EXECUTABLE_PATH", "executable_path"),
@@ -103,6 +108,8 @@ def move_agent_browser_env(home, browser: dict) -> tuple[list[str], list[str]]:
     value that already won over them (:func:`_config_decided`). Returns the ``NAME → browser.key`` moves and
     the notes for a relative profile pinned to an absolute directory, which the user must read."""
     moved, pinned = [], []
+    if FORK_KEEPS_BROWSER_TOOLS:
+        return moved, pinned
     for name, value in _agent_browser_env(home).items():
         key = dict(_AGENT_BROWSER_ENV_KEYS)[name]
         if _config_decided(key, browser.get(key)):
@@ -155,6 +162,8 @@ def migrate_to_52(results: dict[str, Any], quiet: bool) -> None:
     # running it is recorded now, from its pre-v52 files, so its left-core row converts it later
     # while a newer home that installs the camofox plugin itself keeps browser_exec. The
     # browser-extension control lane dispatched to the removed tools, so its key goes too.
+    if FORK_KEEPS_BROWSER_TOOLS:
+        return
     from pathlib import Path
 
     from hermes_cli.config_migrations import _persist_migration, read_raw_config

@@ -265,3 +265,25 @@ def test_extension_control_block_is_dropped(tmp_path, monkeypatch, stamp):
     results = _migrate(home, quiet=True)
     assert _raw(home)["browser"] == {"headed": True}
     assert "removed browser.extension_control" in results["config_added"]
+
+
+@pytest.fixture(autouse=True)
+def _upstream_step(request, monkeypatch):
+    """The tests above pin upstream's step, which the fork has switched off (ruling R1)."""
+    if "fork" not in request.node.name:
+        monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", False)
+
+
+def test_fork_keeps_the_browser_keys_and_env_settings(tmp_path, monkeypatch):
+    from hermes_cli.config_migrations import run_migrations
+
+    config = tmp_path / "config.yaml"
+    before = ("_config_version: 51\nbrowser:\n  backend: \"off\"\n"
+              "  extension_control:\n    enabled: true\n")
+    config.write_text(before, encoding="utf-8")
+    (tmp_path / ".env").write_text("AGENT_BROWSER_ENGINE=lightpanda\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    results = {"env_added": [], "config_added": [], "warnings": []}
+    run_migrations(51, results, quiet=True)
+    assert config.read_text(encoding="utf-8") == before
+    assert results["config_added"] == []

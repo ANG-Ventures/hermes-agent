@@ -44,13 +44,13 @@ def _effective_config() -> dict:
 
 
 def _enabled() -> bool:
-    """``terminal.process_wait_auto_notify`` (default true); true when config is unreadable."""
+    """``terminal.process_wait_auto_notify`` (fork R6: default false, upstream true); false when config is unreadable."""
     from hermes_cli.config import cfg_get
     try:
-        return cfg_get(_effective_config(), "terminal", "process_wait_auto_notify", default=True) is not False
+        return cfg_get(_effective_config(), "terminal", "process_wait_auto_notify", default=False) is True
     except Exception:  # a broken config.yaml must not break process_manage
         logger.debug("process_wait_auto_notify unreadable; using default", exc_info=True)
-        return True
+        return False
 
 
 def _forget(session_id: str) -> None:

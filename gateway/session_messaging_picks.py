@@ -90,7 +90,7 @@ async def apply_chat_pick(authority, ref, owner, live, params, *, principal_id):
         await asyncio.to_thread(_apply_reasoning, runner, live, payload['effort'])
         fields = {'effort': payload['effort']}
     else:
-        async with runner._model_switch_lock():
+        async with runner._model_switch_lock(runner._model_switch_lock_key(live.source)):
             fields = await _pick_model(authority, owner, live, payload, row)
     if fields.get('status') == 'confirmation_required':
         return {'session_id': ref.session_id, 'operation': operation, **fields}

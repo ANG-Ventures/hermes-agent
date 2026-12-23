@@ -16,14 +16,17 @@ def _handoff_rows(messages):
 
 class RuntimeSessionCompressionMixin:
     def _append_compression_messages(self, session_id, messages, compression_lock_holder,
-                                     turn_lease_holder, turn_lease_ttl_seconds):
+                                     turn_lease_holder, turn_lease_ttl_seconds, recompute_last_active=False):
         self._session(session_id)
-        result = self._apply('compression.append', dict(messages=messages,
+        payload = dict(messages=messages,
             compression_lock_holder=compression_lock_holder, turn_lease_holder=turn_lease_holder,
-            turn_lease_ttl_seconds=turn_lease_ttl_seconds))
+            turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+        if recompute_last_active:
+            payload['recompute_last_active'] = True
+        result = self._apply('compression.append', payload)
         from agent.runtime_session_store import apply_row_annotations
         apply_row_annotations(messages, result['annotations'])
-        return result['count']
+        return result
 
     def get_session(self, session_id):
         if session_id != self.scope['session_id']:
@@ -55,10 +58,14 @@ class RuntimeSessionCompressionMixin:
         return self._apply('compression.boundary', {'session_key': session_key, 'source': source})['value']
 
     def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
-                                     repair_alternation=False, include_row_ids=False, include_compacted=False):
-        return self._apply('compression.history', dict(target=session_id, include_ancestors=include_ancestors,
+                                     repair_alternation=False, include_row_ids=False, include_compacted=False,
+                                     include_timestamp=False):
+        payload = dict(target=session_id, include_ancestors=include_ancestors,
             include_inactive=include_inactive, repair_alternation=repair_alternation,
-            include_row_ids=include_row_ids, include_compacted=include_compacted))['messages']
+            include_row_ids=include_row_ids, include_compacted=include_compacted)
+        if include_timestamp:
+            payload['include_timestamp'] = True
+        return self._apply('compression.history', payload)['messages']
 
     def get_active_message_watermark(self, session_id):
         self._session(session_id)
@@ -92,9 +99,10 @@ class RuntimeSessionCompressionMixin:
     def publish_compression_child(self, *, parent_session_id, child_session_id, source, messages,
             model=None, model_config=None, system_prompt=None, cwd=None, profile_name=None,
             compression_lock_holder=None, require_compression_lease=True, require_lease_refresh=False,
-            lease_ttl_seconds=300.0, watermark=None, watermark_ceiling=None):
+            lease_ttl_seconds=300.0, watermark=None, watermark_ceiling=None, static_prefix_len=None):
         self._session(parent_session_id)
-        result = self._apply('compression.publish', dict(child_session_id=child_session_id, source=source,
+        extra = {} if static_prefix_len is None else {'static_prefix_len': static_prefix_len}
+        result = self._apply('compression.publish', dict(extra, child_session_id=child_session_id, source=source,
             messages=_handoff_rows(messages), model=model, model_config=model_config, system_prompt=system_prompt,
             cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
             require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,

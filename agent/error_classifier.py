@@ -1676,8 +1676,9 @@ def _classify_402(error_msg: str, result_fn: Callable[..., Any], code: str = "",
         context: dict[str, Any] = {"usage_window": True}
         if display := _usage_window_display_message(body):
             context["display_message"] = display
-        # No fallback: another model is the user's call (the limit card offers it), never automatic.
-        return result_fn(**{**_V_BILLING, "should_fallback": False}, error_context=context)
+        # Falls back like every billing refusal (fork ruling); upstream sets should_fallback False here and
+        # leaves the switch to the user's limit card.
+        return result_fn(**_V_BILLING, error_context=context)
     transient = any(p in error_msg for p in _USAGE_LIMIT_PATTERNS) and any(
         p in error_msg for p in _USAGE_LIMIT_TRANSIENT_SIGNALS
     )

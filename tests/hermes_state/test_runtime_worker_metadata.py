@@ -113,13 +113,14 @@ def test_turn_prologue_row_backfills_land_through_the_worker_like_direct(worker)
                                       _persist_user_message_override=None, _last_compaction_in_place=True)
         text = [{'role': 'user', 'content': 'question'}]
         sdb.archive_and_compact(sid, text, tail_count=0)
-        _stamp_api_content_sidecar(agent, text, 0, '', 'PLUGIN CONTEXT', preflight_compressed=True)
+        _stamp_api_content_sidecar(agent, text, 0, '', 'PLUGIN CONTEXT')
         sidecar = newest_user(sid)
         sdb.append_messages_batch(sid, [{'role': 'assistant', 'content': 'ok'}])
         parts = [{'role': 'user', 'content': [{'type': 'text', 'text': 'look'},
                                                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AA=='}}]}]
         sdb.append_messages_batch(sid, parts)
-        _append_multimodal_context(agent, parts[0], '', 'PLUGIN CONTEXT', preflight_compressed=False)
+        agent._last_compaction_in_place = False
+        _append_multimodal_context(agent, parts[0], '', 'PLUGIN CONTEXT')
         durable[sid] = (sidecar, newest_user(sid)[0])
     assert durable['owned'] == durable['direct'] == (('question', 'question\n\nPLUGIN CONTEXT'),
                                                      'look\n[screenshot]\nPLUGIN CONTEXT')

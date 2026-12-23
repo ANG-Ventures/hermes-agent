@@ -163,30 +163,74 @@ def _row_id(payload):
     return row_id
 
 
+def _metadata_patch(payload):
+    patch = payload.get('display_metadata_patch')
+    if patch is not None and not isinstance(patch, dict):
+        raise RuntimeStoreError('invalid_params')
+    return patch
+
+
 def worker_message_api_content(db, conn, session_id, payload):
     """Row-addressed sidecar backfill, same guards as ``SessionDB.set_message_api_content``."""
     from hermes_state_messages import _scrub_surrogates
-    if set(payload) != {'row_id', 'content', 'api_content'} or not isinstance(payload['api_content'], str):
+    if (set(payload) - {'display_metadata_patch'} != {'row_id', 'content', 'api_content'}
+            or not isinstance(payload['api_content'], str)):
         raise RuntimeStoreError('invalid_params')
-    return {'value': conn.execute(
+    row_id = _row_id(payload)
+    return {'value': db._update_row_with_metadata_on_conn(
+        conn,
         "UPDATE messages SET api_content=? WHERE id=? AND session_id=? AND role='user' AND active=1 AND content IS ?",
-        (_scrub_surrogates(payload['api_content']), _row_id(payload), session_id,
-         db._encode_content(payload['content']))).rowcount}
+        (_scrub_surrogates(payload['api_content']), row_id, session_id, db._encode_content(payload['content'])),
+        row_id, _metadata_patch(payload))}
 
 
 def worker_user_content(db, conn, session_id, payload):
     """Rewrite ONE active user row of this session, same guards as ``SessionDB.set_user_message_content``."""
-    if set(payload) - {'display_metadata'} != {'row_id', 'content'}:
+    if (set(payload) - {'display_metadata', 'display_metadata_patch', 'clear_api_content'} != {'row_id', 'content'}
+            or type(payload.get('clear_api_content', False)) is not bool):
         raise RuntimeStoreError('invalid_params')
+    row_id, content = _row_id(payload), db._encode_content(payload['content'])
+    where = "WHERE id=? AND session_id=? AND role='user' AND active=1"
     if 'display_metadata' not in payload:
-        return {'value': conn.execute(
-            "UPDATE messages SET content=? WHERE id=? AND session_id=? AND role='user' AND active=1",
-            (db._encode_content(payload['content']), _row_id(payload), session_id)).rowcount}
-    return {'value': conn.execute(
-        "UPDATE messages SET content=?, api_content=NULL, display_metadata=? "
-        "WHERE id=? AND session_id=? AND role='user' AND active=1",
-        (db._encode_content(payload['content']), db._encode_display_metadata(payload['display_metadata']),
-         _row_id(payload), session_id)).rowcount}
+        clear = ', api_content=NULL' if payload.get('clear_api_content') else ''
+        sql, params = f'UPDATE messages SET content=?{clear} {where}', (content, row_id, session_id)
+    else:
+        sql = f'UPDATE messages SET content=?, api_content=NULL, display_metadata=? {where}'
+        params = (content, db._encode_display_metadata(payload['display_metadata']), row_id, session_id)
+    return {'value': db._update_row_with_metadata_on_conn(conn, sql, params, row_id, _metadata_patch(payload))}
+
+
+def worker_finish_reason(db, conn, session_id, payload):
+    """``SessionDB.update_message_finish_reason``: re-stamp one persisted row of this transcript."""
+    if set(payload) != {'row_id', 'finish_reason'} or not isinstance(payload['finish_reason'], str):
+        raise RuntimeStoreError('invalid_params')
+    conn.execute('UPDATE messages SET finish_reason=? WHERE id=? AND session_id=?',
+                 (payload['finish_reason'], _row_id(payload), session_id))
+    return {'value': None}
+
+
+def worker_active_row(db, conn, session_id, payload):
+    """``SessionDB.resolve_active_row_id`` on the receipt connection."""
+    from hermes_state_messages import ACTIVE_CLONES_SQL
+    if set(payload) != {'row_id'}:
+        raise RuntimeStoreError('invalid_params')
+    row_id = _row_id(payload)
+    origin = conn.execute('SELECT active FROM messages WHERE id=? AND session_id=?', (row_id, session_id)).fetchone()
+    if origin is None:
+        return {'value': None}
+    if origin[0]:
+        return {'value': row_id}
+    clones = conn.execute(ACTIVE_CLONES_SQL, (row_id, session_id)).fetchall()
+    return {'value': int(clones[0][0]) if len(clones) == 1 else None}
+
+
+def worker_user_row_by_uid(db, conn, session_id, payload):
+    """``SessionDB.active_user_row_by_message_uid`` on the receipt connection."""
+    from hermes_state_messages import ACTIVE_USER_ROW_BY_UID_SQL
+    if set(payload) != {'message_uid'} or not isinstance(payload['message_uid'], str):
+        raise RuntimeStoreError('invalid_params')
+    row = conn.execute(ACTIVE_USER_ROW_BY_UID_SQL, (session_id, payload['message_uid'])).fetchone()
+    return {'value': None if row is None else [int(row[0]), db._decode_content(row[1]), row[2]]}
 
 
 WORKER_LIFECYCLE_HANDLERS = {
@@ -199,6 +243,9 @@ WORKER_LIFECYCLE_HANDLERS = {
     'session.api_content': worker_api_content,
     'session.message_api_content': worker_message_api_content,
     'session.user_content': worker_user_content,
+    'session.finish_reason': worker_finish_reason,
+    'session.active_row': worker_active_row,
+    'session.user_row_by_uid': worker_user_row_by_uid,
     'session.create': worker_create,
     'session.end': worker_end,
     'session.lifecycle': worker_lifecycle,

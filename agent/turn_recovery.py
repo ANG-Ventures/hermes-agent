@@ -2336,18 +2336,19 @@ def route_classified_error(
                 retry_count = max(retry_count - 1, 0)
                 return _verdict("continue")
 
-    # Never switch models on a plan limit: the limit card offers that to the user.
-    _usage_window_limit = bool((getattr(classified, "error_context", None) or {}).get("usage_window"))
+    # A plan limit (usage-window 402) falls back like any other billing refusal (operator ruling, parity
+    # slice 2): one provider's limit must not end a turn while the chain has a healthy route. Upstream
+    # ends the turn here with a limit card; the card still shows when no fallback takes it.
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None
          and not _cpa_transient_429_retries_in_place(api_error, classified))
         or (_is_transport_failure and retry_count >= 2)
-    ) and not _usage_window_limit
+    )
     # A rate limit whose own stated reset outlasts the turn (t_b7884174: Retry-After
     # 375875 s on a 7d_oi cap) cannot be slept out: the pool already had its turn in
     # recover_after_classification, so fail over on THIS error, never after a 600 s sleep.
     _long_reset_s = _rate_limit_reset_outlasts_turn(error_context) if (
-        is_rate_limited and not _usage_window_limit and _wrapped_output_cap_budget is None) else None
+        is_rate_limited and _wrapped_output_cap_budget is None) else None
     if _long_reset_s is not None:
         logger.warning(
             "rate limit on %s/%s states a reset in %.0fs, beyond the turn budget: "

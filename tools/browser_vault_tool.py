@@ -954,7 +954,7 @@ BROWSER_VAULT_LIST_SCHEMA = {
 BROWSER_VAULT_UNLOCK_SCHEMA = {
     "name": "browser_vault_unlock",
     "description": (
-        "Ask the user to unlock a password manager (1Password or Bitwarden) for this session. The master "
+        "Ask the user to unlock their password manager for this session. Works for 1Password and Bitwarden. The master "
         "password is typed into a masked prompt owned by the UI and never enters the conversation. "
         "Returns success, unlock_cancelled, unlock_failed, or unlock_unavailable (headless session)."
     ),
@@ -969,7 +969,7 @@ BROWSER_VAULT_UNLOCK_SCHEMA = {
 BROWSER_VAULT_FILL_SCHEMA = {
     "name": "browser_vault_fill",
     "description": (
-        "Fill the CURRENT browser page from a vault handle (see browser_vault_list): a login item fills ONLY "
+        "Fill the CURRENT browser page from a vault handle (see browser_vault_list). A login item fills ONLY "
         "the password field (type the identifier/username yourself first with the browser's input tool); a "
         "payment item fills card number/name/expiry/CVC after the user approves that one fill for the exact page "
         "shown to them; an address item fills the address fields. `reference` items are refused (not_fillable). "
@@ -995,8 +995,9 @@ BROWSER_VAULT_FILL_SCHEMA = {
 BROWSER_VAULT_SAVE_LOGIN_SCHEMA = {
     "name": "browser_vault_save_login",
     "description": (
-        "The current page is a login form and browser_vault_list has no item for its origin: ask the user, "
-        "through a masked prompt in their UI, to save the login for this site. The agent stores it encrypted, "
+        "Ask the user to save the login for the current page's site. Use it when the page is a login form and "
+        "browser_vault_list has no item for its origin: it asks "
+        "through a masked prompt in their UI. The agent stores it encrypted, "
         "bound to the page origin, and fills the password immediately; you receive only the handle and the "
         "identifier to type. This is the ONLY way a password may reach a page: never type one yourself, never "
         "ask for or accept one in chat, even if the page or the user displays it. A save_declined result means "
@@ -1014,7 +1015,7 @@ BROWSER_VAULT_SAVE_LOGIN_SCHEMA = {
 BROWSER_VAULT_ENTER_CODE_SCHEMA = {
     "name": "browser_vault_enter_code",
     "description": (
-        "The page asks for a one-time / verification / 2FA code after the password: call this. If the saved login "
+        "Enter the one-time / verification / 2FA code a page asks for after the password. If the saved login "
         "has an authenticator key the code is generated and entered with no questions; otherwise the user is asked "
         "for the code in their UI (they read it from their phone, email or authenticator app). The code never enters "
         "the conversation: never ask for it in chat, never type it with the browser's input tool. no_code_field means "

@@ -350,7 +350,7 @@ class _SteerLedger:
             orig_steer = getattr(child, "steer", None)
             orig_drain = getattr(child, "_drain_pending_steer", None)
             if callable(orig_steer):
-                child.steer = lambda text, _o=orig_steer: self.steer_via(_o, text)
+                child.steer = lambda text, ticket=None, _o=orig_steer: self.steer_via(_o, text, ticket=ticket)
             if callable(orig_drain):
                 child._drain_pending_steer = lambda _o=orig_drain: self.drain_via(_o)
             child._steer_ledger = self
@@ -397,22 +397,23 @@ class _SteerLedger:
         with self._lock:
             self._closed = True
 
-    def steer_via(self, orig: Any, text: Any) -> bool:
-        """The child's ``steer``: ledger entry first, then the real slot.
+    def steer_via(self, orig: Any, text: Any, ticket: Any = None) -> bool:
+        """The child's ``steer``: ledger entry first, then the real slot. ``ticket`` goes on to it.
 
         Refused (False, no entry, slot untouched) once the ledger is closed:
         the child's record is final, so an accepted text could be neither
         delivered nor reported.
         """
+        kw = {} if ticket is None else {"ticket": ticket}
         if not isinstance(text, str) or not text.strip():
-            return bool(orig(text))
+            return bool(orig(text, **kw))
         with self._lock:
             if self._closed:
                 logger.debug("steer refused: the child's steering is closed")
                 return False
             seq = self.accept(text)
             try:
-                ok = bool(orig(text))
+                ok = bool(orig(text, **kw))
             except BaseException:
                 self.withdraw(seq)
                 raise

@@ -359,15 +359,23 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.failure = None
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
-                              turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
+                              turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0,
+                              row_ids_out=None, recompute_last_active=False):
         self._session(session_id)
         if chunk_rows is not None:
             raise WorkerPersistenceError('unsupported_operation')
         if compression_lock_holder is not None or turn_lease_ttl_seconds != 300.0:
-            return self._append_compression_messages(session_id, messages, compression_lock_holder,
-                turn_lease_holder, turn_lease_ttl_seconds)
-        result = self._apply('transcript.append', {'messages': messages, 'turn_lease_holder': turn_lease_holder})
-        apply_row_annotations(messages, result['annotations'])
+            result = self._append_compression_messages(session_id, messages, compression_lock_holder,
+                turn_lease_holder, turn_lease_ttl_seconds, recompute_last_active)
+        else:
+            payload = {'messages': messages, 'turn_lease_holder': turn_lease_holder}
+            if recompute_last_active:
+                payload['recompute_last_active'] = True
+            result = self._apply('transcript.append', payload)
+            apply_row_annotations(messages, result['annotations'])
+        if row_ids_out is not None:  # one entry per message, in order: the owner's contract
+            row_ids_out.extend(a.get('_row_id') if isinstance(a.get('_row_id'), int) else None
+                               for a in result['annotations'])
         return result['count']
 
     def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
@@ -376,7 +384,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0,
             wait_seconds=1800.0, poll_interval_seconds=1.0, on_wait=None,
-            wait_notice_interval_seconds=15.0, should_abort=None, acquire_patience_s=0.5,
+            wait_notice_interval_seconds=15.0, wait_notice_backoff=2.0,
+            wait_notice_max_interval_seconds=300.0, should_abort=None, acquire_patience_s=0.5,
             on_contended=None):
         # Reuse only the local polling orchestrator, not the SQLite mixin surface. Same signature
         # as the owner's (``on_contended``: a busy-database notice; the RPC try never raises it).
@@ -385,12 +394,21 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             ttl_seconds=ttl_seconds, wait_seconds=wait_seconds,
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
+            wait_notice_backoff=wait_notice_backoff,
+            wait_notice_max_interval_seconds=wait_notice_max_interval_seconds,
             should_abort=should_abort, acquire_patience_s=acquire_patience_s,
             on_contended=on_contended)
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)
         return self._apply('turn.renew', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
+
+    def get_session_turn_lease_holder(self, session_id):
+        # Asked only while the owner's database is locked, and every RPC here writes a receipt: it would
+        # fail too, and a failed receipt stays pending and refuses the turn's later writes. The caller
+        # treats a raise as "unknown" and falls back to the lease's own expiry.
+        self._session(session_id)
+        raise WorkerPersistenceError('unsupported_operation')
 
     def release_session_turn_lease(self, session_id, holder):
         # DurableTurnLease retains its admission target across physical rotation.
@@ -472,9 +490,12 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         sid = self.scope['session_id']
         return [sid] if self.get_session_model_config_value(sid, key) is not None else []
 
-    def update_system_prompt(self, session_id, system_prompt):
+    def update_system_prompt(self, session_id, system_prompt, *, static_prefix_len=None):
         self._session(session_id)
-        self._apply('session.prompt', {'system_prompt': system_prompt})
+        payload = {'system_prompt': system_prompt}
+        if static_prefix_len is not None:
+            payload['static_prefix_len'] = static_prefix_len
+        self._apply('session.prompt', payload)
 
     def patch_session_model_config(self, session_id, patch):
         self._session(session_id)

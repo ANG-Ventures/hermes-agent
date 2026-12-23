@@ -27,11 +27,15 @@ def worker_context(db, conn, session_id, payload):
 
 
 def worker_prompt(db, conn, session_id, payload):
-    if set(payload) != {'system_prompt'} or not (
+    if set(payload) - {'static_prefix_len'} != {'system_prompt'} or not (
             payload['system_prompt'] is None or isinstance(payload['system_prompt'], str)):
         raise RuntimeStoreError('invalid_params')
-    conn.execute('UPDATE sessions SET system_prompt_hash=?, system_prompt=NULL WHERE id=?',
-                 (db._store_system_prompt(conn, payload['system_prompt']), session_id))
+    static_len = payload.get('static_prefix_len')
+    if static_len is not None and (type(static_len) is not int or static_len < 0):
+        raise RuntimeStoreError('invalid_params')
+    # The split length is replaced with the prompt it splits, as SessionDB.update_system_prompt does.
+    conn.execute('UPDATE sessions SET system_prompt_hash=?, system_prompt=NULL, system_prompt_static_len=? WHERE id=?',
+                 (db._store_system_prompt(conn, payload['system_prompt']), static_len, session_id))
     db._delete_unreferenced_system_prompts(conn)
     return {'value': None}
 

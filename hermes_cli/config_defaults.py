@@ -394,9 +394,6 @@ DEFAULT_CONFIG = {
         # the general cap, never raise it. Bridged to
         # TERMINAL_GATEWAY_MAX_FOREGROUND_TIMEOUT.
         "gateway_max_foreground_timeout": 600,
-        # Free-disk threshold (GB) below which terminal output carries a
-        # low-disk warning. Bridged to TERMINAL_DISK_WARNING_GB.
-        "disk_warning_gb": 500.0,
         "daemon_term_grace_seconds": 2.0,
         # Max seconds a one-shot CLI run (-q/-Q/-z) lingers for tracked notify_on_complete
         # background processes to finish. The dying parent owns their stdout pipes, so exiting
@@ -3007,6 +3004,10 @@ DEFAULT_CONFIG = {
         # None = unbounded boot-resume fan-out; a positive int throttles.
         "startup_resume_concurrency": None,
         "delivery_ledger": True,
+        # Fork: a chat message that arrives mid-turn goes to the in-process queue, which the /queue verbs,
+        # /stop hold, steer, person-first order and restart spool act on. false moves chats to the session
+        # authority's durable queue instead, which those do not see.
+        "chat_queue_in_process": True,
         # Seconds to wait for one platform to connect at startup/reconnect; raise on "discord
         # connect timed out" loops (many slash commands to sync). 0/negative = wait forever. Bridged
         # to HERMES_GATEWAY_PLATFORM_CONNECT_TIMEOUT, which wins if set explicitly.

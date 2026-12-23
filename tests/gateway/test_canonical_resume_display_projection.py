@@ -41,7 +41,7 @@ def _seed(db):
         'id': 'call_1', 'type': 'function',
         'function': {'name': 'read_file', 'arguments': json.dumps({'path': 'notes.txt'})}}])
     db.append_message('old-tui', 'tool', 'file body', tool_name='read_file', tool_call_id='call_1')
-    steer = steer_user_row('focus on the numbers')
+    steer = steer_user_row('focus on the numbers', agent=None)
     db.append_message('old-tui', 'user', steer['content'], display_kind=steer['display_kind'])
     db.append_message('old-tui', 'assistant', 'done')
     db.end_session('old-tui', 'tui_shutdown')

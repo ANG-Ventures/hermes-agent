@@ -92,11 +92,11 @@ kimi_oauth = KimiProfile(
     auth_type="oauth_external",
     fixed_temperature=OMIT_TEMPERATURE,
     default_max_tokens=32000,
-    default_headers={
+    default_headers=LazyHeaders({
         "HTTP-Referer": "https://hermes-agent.nousresearch.com",
         "X-Title": "Hermes Agent",
-        "User-Agent": f"HermesAgent/{get_version_info().base_version}",
-    },
+        "User-Agent": lambda: hermes_user_agent("HermesAgent"),
+    }),
     default_aux_model="kimi-for-coding",
 )
 

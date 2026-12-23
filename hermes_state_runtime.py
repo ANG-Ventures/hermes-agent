@@ -823,7 +823,8 @@ def row_annotations(messages):
 
 
 def _worker_append(db, conn, session_id, payload):
-    if set(payload) - {'messages', 'turn_lease_holder'} or 'messages' not in payload:
+    if (set(payload) - {'messages', 'turn_lease_holder', 'recompute_last_active'} or 'messages' not in payload
+            or type(payload.get('recompute_last_active', False)) is not bool):
         raise RuntimeStoreError('invalid_params')
     messages = payload['messages']
     if not isinstance(messages, list) or len(messages) > 1000:
@@ -840,7 +841,8 @@ def _worker_append(db, conn, session_id, payload):
     holder = payload.get('turn_lease_holder')
     if holder is not None:
         _text(holder)
-    count = db._append_messages_in_transaction(conn, session_id, messages, turn_lease_holder=holder)
+    count = db._append_messages_in_transaction(conn, session_id, messages, turn_lease_holder=holder,
+                                               recompute_last_active=payload.get('recompute_last_active', False))
     return {'count': count, 'annotations': row_annotations(messages)}
 
 

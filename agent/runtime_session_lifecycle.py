@@ -68,17 +68,43 @@ class RuntimeSessionLifecycleMixin:
 
     # The turn prologue's row-addressed backfills (agent/turn_context.py) for a user row another
     # writer materialized first (in-place preflight compaction, an early flush, a submit-time row).
-    def set_message_api_content(self, session_id, row_id, content, api_content):
+    def set_message_api_content(self, session_id, row_id, content, api_content, display_metadata_patch=None):
         self._session(session_id)
-        return self._apply('session.message_api_content',
-                           {'row_id': row_id, 'content': content, 'api_content': api_content})['value']
+        payload = {'row_id': row_id, 'content': content, 'api_content': api_content}
+        if display_metadata_patch:
+            payload['display_metadata_patch'] = display_metadata_patch
+        return self._apply('session.message_api_content', payload)['value']
 
-    def set_user_message_content(self, session_id, row_id, content, display_metadata=None):
+    def set_user_message_content(self, session_id, row_id, content, display_metadata=None, *,
+                                 display_metadata_patch=None, clear_api_content=False):
         self._session(session_id)
         payload = {'row_id': row_id, 'content': content}
         if display_metadata is not None:
             payload['display_metadata'] = display_metadata
+        if display_metadata_patch:
+            payload['display_metadata_patch'] = display_metadata_patch
+        if clear_api_content:
+            payload['clear_api_content'] = True
         return self._apply('session.user_content', payload)['value']
+
+    # The agent flush's row reads and its in-place finish_reason stamp (fork; agent/session_persistence.py,
+    # agent/route_identity.py).
+    def update_message_finish_reason(self, session_id, row_id, finish_reason):
+        self._session(session_id)
+        self._apply('session.finish_reason', {'row_id': row_id, 'finish_reason': finish_reason})
+
+    def resolve_active_row_id(self, session_id, row_id):
+        self._session(session_id)
+        if isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
+            return None
+        return self._apply('session.active_row', {'row_id': row_id})['value']
+
+    def active_user_row_by_message_uid(self, session_id, message_uid):
+        self._session(session_id)
+        if not isinstance(message_uid, str) or not message_uid:
+            return None
+        row = self._apply('session.user_row_by_uid', {'message_uid': message_uid})['value']
+        return None if row is None else tuple(row)
 
     def end_session(self, session_id, end_reason):
         self._session(session_id)

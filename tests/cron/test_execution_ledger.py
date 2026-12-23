@@ -195,7 +195,8 @@ def test_finish_pruning_work_is_bounded_by_history_cap_not_proof_count(monkeypat
             conn.execute("DROP TRIGGER IF EXISTS execution_proof_insert")
             conn.execute("DROP TRIGGER IF EXISTS execution_proof_update")
             for index in conn.execute("PRAGMA index_list(executions)").fetchall():
-                if index["name"] in {"idx_executions_rewind_proof", "idx_executions_prunable_finish"}:
+                if index["name"] in {"idx_executions_rewind_proof", "idx_executions_prunable_finish",
+                                     "idx_executions_prunable_finish_v2", "idx_executions_terminal_finish_v2"}:
                     conn.execute('DROP INDEX ' + index["name"])
             if any(r["name"] == "rewind_proof" for r in conn.execute("PRAGMA table_info(executions)")):
                 conn.execute("ALTER TABLE executions DROP COLUMN rewind_proof")

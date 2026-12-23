@@ -214,7 +214,9 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         from gateway.dead_home_wake import dead_home_of
         runner = getattr(adapter, "gateway_runner", None)
         is_dead = getattr(adapter, "_is_dead_channel", None)
+        from gateway.run_busy import chat_queue_in_process
         if (runner is not None and wake_kind is None and not metadata
+                and not chat_queue_in_process(runner, source)
                 and not (callable(is_dead) and dead_home_of(source, is_dead))):
             from gateway.session_automation import admit_route_wake
             from hermes_state_runtime import RuntimeStoreError

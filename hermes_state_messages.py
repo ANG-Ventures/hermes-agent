@@ -81,6 +81,14 @@ _LIVE_IDENTITY_SQL = ("SELECT id, role, content, tool_call_id, tool_calls, messa
                       "WHERE session_id = ? AND active = 1 ORDER BY id LIMIT ?")
 _SET_COUNTERS_SQL = "UPDATE sessions SET message_count = ?, tool_call_count = ?"
 _RESET_COUNTERS_SQL = "UPDATE sessions SET message_count = 0, tool_call_count = 0 WHERE id = ?"
+# Shared by SessionDB and the worker receipts (hermes_state_worker_lifecycle), so the two cannot drift.
+ACTIVE_CLONES_SQL = (
+    "SELECT c.id FROM messages c JOIN messages o ON o.id = ? "
+    "WHERE c.session_id = ? AND c.active = 1 AND c.id > o.id AND c.role = o.role "
+    "AND c.content IS o.content AND c.timestamp = o.timestamp")
+ACTIVE_USER_ROW_BY_UID_SQL = (
+    "SELECT id, content, api_content FROM messages WHERE session_id = ? AND message_uid = ? "
+    "AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1")
 _SET_DISPLAY_META_SQL = "UPDATE messages SET display_metadata = ? WHERE id = ?"
 _ARCHIVE_ACTIVE_SQL = "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ? AND active = 1"
 _SHADOWED_CHECKPOINT_ROWS_SQL = ("SELECT id, codex_reasoning_items FROM messages WHERE session_id = ? AND active = 1 "
@@ -1179,17 +1187,21 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
                                   display_metadata_patch: Optional[dict[str, Any]]) -> int:
         """One UPDATE plus, when it matched and ``display_metadata_patch`` is given, the patch merged into
         that row's ``display_metadata``: one transaction, so the two can never land apart."""
-        def _do(conn):
-            rowcount = conn.execute(sql, params).rowcount
-            if rowcount is None or rowcount < 0:
-                rowcount = conn.execute("SELECT changes()").fetchone()[0]
-            if rowcount > 0 and display_metadata_patch:
-                row = conn.execute("SELECT display_metadata FROM messages WHERE id = ?", (row_id,)).fetchone()
-                meta = dict(self._decode_display_metadata(row[0]) or {}) if row is not None else {}
-                meta.update(display_metadata_patch)
-                conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), row_id))
-            return rowcount
-        return self._execute_write(_do)
+        return self._execute_write(
+            lambda conn: self._update_row_with_metadata_on_conn(conn, sql, params, row_id, display_metadata_patch))
+
+    def _update_row_with_metadata_on_conn(self, conn, sql: str, params: tuple, row_id: int,
+                                          display_metadata_patch: Optional[dict[str, Any]]) -> int:
+        """:meth:`_update_row_with_metadata` on the caller's transaction (the worker receipts share it)."""
+        rowcount = conn.execute(sql, params).rowcount
+        if rowcount is None or rowcount < 0:
+            rowcount = conn.execute("SELECT changes()").fetchone()[0]
+        if rowcount > 0 and display_metadata_patch:
+            row = conn.execute("SELECT display_metadata FROM messages WHERE id = ?", (row_id,)).fetchone()
+            meta = dict(self._decode_display_metadata(row[0]) or {}) if row is not None else {}
+            meta.update(display_metadata_patch)
+            conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), row_id))
+        return rowcount
 
     def active_user_row_by_message_uid(self, session_id: str, message_uid: str) -> Optional[tuple[int, Any, Any]]:
         """``(row id, content, api_content)`` of the active user row carrying *message_uid*, else ``None``.
@@ -1197,8 +1209,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
         if not session_id or not isinstance(message_uid, str) or not message_uid:
             return None
         row = self._read_one(
-            "SELECT id, content, api_content FROM messages WHERE session_id = ? AND message_uid = ? "
-            "AND role = 'user' AND active = 1 ORDER BY id DESC LIMIT 1", (session_id, message_uid))
+            ACTIVE_USER_ROW_BY_UID_SQL, (session_id, message_uid))
         return None if row is None else (int(row[0]), self._decode_content(row[1]), row[2])
 
     def set_user_message_content(self, session_id: str, row_id: int, content: Any,
@@ -1250,11 +1261,7 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
             return None
         if origin[0]:
             return row_id
-        clones = self._read_all(
-            "SELECT c.id FROM messages c JOIN messages o ON o.id = ? "
-            "WHERE c.session_id = ? AND c.active = 1 AND c.id > o.id AND c.role = o.role "
-            "AND c.content IS o.content AND c.timestamp = o.timestamp",
-            (row_id, session_id))
+        clones = self._read_all(ACTIVE_CLONES_SQL, (row_id, session_id))
         return int(clones[0][0]) if len(clones) == 1 else None
 
     def deactivate_messages_by_display_kind(self, session_id: str, display_kind: str) -> int:

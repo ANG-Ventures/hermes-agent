@@ -21,8 +21,9 @@ _HERMES_CORE_TOOLS = [
     "browser_vision", "browser_console", "browser_cdp", "browser_dialog",
     "browser_lease_release",  # kanban workers only (its check_fn): ends this run's own identity lease
     "browser_vault_list", "browser_vault_unlock", "browser_vault_fill", "browser_vault_save_login", "browser_vault_enter_code",  # ride with the browser
-    # Upstream's browser_exec / browser_vault are in no fork toolset by default (parity 2026-12-22 ruling R1):
-    # the fork keeps the browser_* tools above. browser_exec registers in its own "browser-use" toolset.
+    # Ruling R1 (parity 2026-12-22): the fork keeps the browser_* tools above; browser_exec's check_fn offers it
+    # (and hides them) only when browser.backend is "browser-use". Upstream's browser_vault is not registered.
+    "browser_exec",
     "text_to_speech",
     "todo_list", "memory",
     # Background-review mem0 write. Resident here so the review fork, which inherits the parent's

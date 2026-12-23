@@ -45,7 +45,7 @@ def handle_burst_enter(cli, event, buf) -> bool:
     burst.
     """
     now = monotonic()
-    if now - getattr(cli, "_tui_last_text_change", 0.0) >= RAPID_INPUT_ENTER_WINDOW_S:
+    if now - getattr(cli, "_tui_last_text_change", float("-inf")) >= RAPID_INPUT_ENTER_WINDOW_S:
         return False
     pasted_newline_before = now - getattr(cli, "_tui_paste_burst_at", float("-inf")) < BURST_END_QUIET_S
     cli._tui_paste_burst_at = now
@@ -57,7 +57,7 @@ def handle_burst_enter(cli, event, buf) -> bool:
     if key_processor is None or loop is None or key_processor.input_queue or pasted_newline_before:
         return True  # inside (or the tail of) a multi-line paste
     with_newline = buf.document
-    changed_at = getattr(cli, "_tui_last_text_change", 0.0)
+    changed_at = getattr(cli, "_tui_last_text_change", float("-inf"))
     held = cli._tui_held_enter = object()
 
     def _settle() -> None:

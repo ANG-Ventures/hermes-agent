@@ -952,11 +952,12 @@ class TestClassifier:
         other.body["display_message"] = "x"
         assert "display_message" not in classify_api_error(other, provider="nous", model="m").error_context
 
-    def test_window_402_never_falls_back_to_another_model(self):
-        """A plan limit is the user's call (the limit card offers a switch): never the fallback chain."""
+    def test_window_402_may_fall_back_to_another_model(self):
+        """Fork ruling (parity slice 2): a plan limit fails over like any billing refusal. End to end:
+        tests/run_agent/test_usage_window_402_falls_back.py."""
         from agent.error_classifier import classify_api_error
         c = classify_api_error(self._err(402, "usage_window_and_credits_exhausted", "used up"), provider="nous", model="m")
-        assert c.should_fallback is False
+        assert c.should_fallback is True
 
     def test_window_402_code_from_another_upstream_keeps_main_rules(self):
         from agent.error_classifier import FailoverReason, classify_api_error
@@ -1119,6 +1120,7 @@ class TestBlockedResponseCapture:
         from unittest.mock import patch
 
         from agent.turn_api_error import handle_api_error
+        from agent.turn_retry_state import TurnRetryState
         from run_agent import AIAgent
         with patch("model_tools.get_tool_definitions", return_value=[]), \
                 patch("model_tools.check_toolset_requirements", return_value={}), \
@@ -1135,7 +1137,7 @@ class TestBlockedResponseCapture:
         with patch.object(agent, "_capture_credits", lambda r, **kw: seen.append((r, kw))), \
                 patch("tools.interpreter_shutdown.interpreter_shutting_down", return_value=True):
             verdict = handle_api_error(
-                agent, api_error=error, _retry=None, thinking_spinner=None, messages=[], api_messages=[],
+                agent, api_error=error, _retry=TurnRetryState(), thinking_spinner=None, messages=[], api_messages=[],
                 api_kwargs={}, system_message="", active_system_prompt="", conversation_history=[],
                 approx_tokens=0, retry_count=0, max_retries=1, compression_attempts=0, max_compression_attempts=1,
                 api_call_count=1, api_request_id="r", api_start_time=0.0, effective_task_id="t", turn_id="u")

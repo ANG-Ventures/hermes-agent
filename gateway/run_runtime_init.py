@@ -15,6 +15,8 @@ class GatewayRuntimeInitMixin:
         self._show_reasoning = self._load_show_reasoning()
         self._busy_input_mode = self._load_busy_input_mode()
         self._busy_text_mode = self._load_busy_text_mode()
+        # Fork: who queues a chat message that arrives mid-turn (gateway.run_busy.chat_queue_in_process).
+        self.chat_queue_in_process = self._load_chat_queue_in_process()
         self._stop_releases_queue = self._load_stop_releases_queue()
         self._queue_release_mode = self._load_queue_release_mode()
         # Secondary-profile busy modes snapshotted at multiplex startup; handlers never reread config.

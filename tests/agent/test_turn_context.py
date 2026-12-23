@@ -271,7 +271,8 @@ def test_prefetch_runs_for_substantive_user_message():
 
 def test_memory_turn_start_runs_before_compaction_hooks_and_prefetch(monkeypatch):
     """t_0b8b363a: providers hear the turn as soon as its message is known, so a search started in
-    on_turn_start overlaps compaction and the pre_llm_call hooks; prefetch_all comes after both."""
+    on_turn_start overlaps compaction and the pre_llm_call hooks; prefetch_all comes after both.
+    Upstream v0.23.0 collects the hook context before compaction."""
     import agent.turn_context as tc
     import agent.turn_context_compaction as tcc
 
@@ -285,7 +286,7 @@ def test_memory_turn_start_runs_before_compaction_hooks_and_prefetch(monkeypatch
     monkeypatch.setattr(tc, "_collect_pre_llm_call_context",
                         lambda *a, **k: order.append("pre_llm_call") or real_hooks(*a, **k))
     _build(agent, user_message="what did we decide about the deploy pipeline?")
-    assert order == ["on_turn_start", "compaction", "pre_llm_call", "prefetch_all"]
+    assert order == ["on_turn_start", "pre_llm_call", "compaction", "prefetch_all"]
 
 
 # ── Per-turn author ──────────────────────────────────────────────────────────

@@ -81,7 +81,7 @@ async def install(runner, live):
 @pytest.mark.parametrize('variant', ['already_replaced', 'in_progress', 'connected_true'])
 @pytest.mark.parametrize('aspect', ['progress', 'typing'])
 async def test_turn_survives_adapter_replacement(variant, aspect, monkeypatch):
-    import gateway.run_turn_runner as rtr
+    import gateway.run_turn_progress as rtr
     import plugins.platforms.discord.adapter as da
     monkeypatch.setattr(da, '_DISCORD_TYPING_REFRESH_INTERVAL_SECONDS', .02)
     clock = SimpleNamespace(t=1000.)

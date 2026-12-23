@@ -246,6 +246,17 @@ def get_browser_backend() -> str:
     return "" if isinstance(raw, bool) else str(raw or "").strip().lower()
 
 
+def set_browser_use_mode(enabled: bool) -> None:
+    """``/browser use [off]`` on every surface: persist ``browser.backend`` for the current profile and drop
+    cached tool availability. A live agent keeps its tools (prompt cache); the next one built gets the swap."""
+    from hermes_cli.config import load_config, save_config
+    from tools.registry import invalidate_check_fn_cache
+    config = load_config()
+    config.setdefault("browser", {})["backend"] = _BROWSER_USE_PROVIDER if enabled else "off"
+    save_config(config)
+    invalidate_check_fn_cache()
+
+
 def is_browser_use_cli_mode() -> bool:
     """True when ``browser_exec`` replaces the built-in ``browser_*`` tools: only on an explicit
     ``browser.backend: browser-use``. Camofox always keeps the built-in tools (no CDP surface)."""

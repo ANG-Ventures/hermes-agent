@@ -256,9 +256,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # CLI that never wired commentary. Commentary it cannot see must not be recorded as a
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.
         want_interim_messages = (bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat
-                                 and not held and not _finite_viewer_turn())
+                                 and not ctx.mute_interim_messages and not held and not _finite_viewer_turn())
         if want_stream_deltas or want_interim_messages:
             try:
+                from gateway.response_filters import is_machinery_display_kind
                 from gateway.stream_consumer import GatewayStreamConsumer
                 adapter = self._runner._delivery_adapter_for(ctx.source)
                 if adapter:
@@ -277,7 +278,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     # Internal-event turns (bg-process completions) resolve silence with the
                     # internal rule; hold their preview until the final text is known so a
                     # "note + NO_REPLY" never flashes on screen.
-                    consumer_cfg.internal_event = ctx.persist_user_display_kind == "internal_notification"
+                    consumer_cfg.internal_event = is_machinery_display_kind(ctx.persist_user_display_kind)
                     if consumer_cfg.internal_event:
                         from gateway.response_filters import internal_short_note_words
                         consumer_cfg.internal_short_note_words = internal_short_note_words(ctx.user_config)
@@ -1423,9 +1424,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         """One durable notice per emitted reply, including cross-session wakes; once per
         fallback episode when the emitting session is the pinned one on its own fallback."""
         from agent.chat_completion_helpers import chat_pin_own_fallback, format_chat_pin_notice
-        from gateway.response_filters import is_intentional_silence_agent_result
+        from gateway.response_filters import is_intentional_silence_agent_result, is_machinery_display_kind
         if not final_response or is_intentional_silence_agent_result(
-            result, final_response, internal=self._ctx.persist_user_display_kind == "internal_notification",
+            result, final_response, internal=is_machinery_display_kind(self._ctx.persist_user_display_kind),
         ):
             return
         store = getattr(self._runner, "session_store", None)

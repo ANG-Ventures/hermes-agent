@@ -217,7 +217,7 @@ async def test_busy_queue_copy_keeps_the_merge_mark(tmp_path, monkeypatch):
     for name in ("cap_reply", "log_items"):
         monkeypatch.setattr(queue_mgmt, name, lambda *a, **k: None)
     monkeypatch.setattr(queue_mgmt, "held_note", lambda *a, **k: "")
-    rig.runner._busy_enqueue_prompt(merged, rig.ka, merged.source, "check again\nswitch to priority speed")
+    await rig.runner._busy_enqueue_prompt(merged, rig.ka, merged.source, "check again\nswitch to priority speed")
     copy = queued[0]
     assert copy is not merged and copy.inbound_merged
     assert rig.runner._try_agent_verb(agent, "steer", copy.text, rig.ka, event=copy)

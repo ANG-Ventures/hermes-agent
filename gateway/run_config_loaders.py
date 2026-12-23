@@ -388,6 +388,13 @@ class GatewayConfigLoadersMixin:
         return mode
 
     @staticmethod
+    def _load_chat_queue_in_process() -> bool:
+        """``gateway.chat_queue_in_process`` (fork): absent/null/true -> chats keep the in-process queue;
+        only an explicit false moves them to the session authority's durable FIFO."""
+        from gateway.run import _load_gateway_config
+        return is_truthy_value(cfg_get(_load_gateway_config(), "gateway", "chat_queue_in_process"), default=True)
+
+    @staticmethod
     def _load_stop_releases_queue() -> bool:
         """``display.stop_releases_queue``: absent/null/false -> /stop HOLDS queued prompts (default)."""
         from gateway.run import _load_gateway_config
