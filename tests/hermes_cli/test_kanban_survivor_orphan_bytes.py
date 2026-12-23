@@ -220,7 +220,9 @@ def test_same_identity_repo_with_ignored_local_files_completes(board, remote, tm
         "changed_files": ["a/more.py"], "landed": [{"repo_path": str(live), "sha": head}]})
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
+    assert (a / "local.env").exists()  # completes; the ignored file keeps the tree (t_75cd16e1)
+    (a / "local.env").unlink()
+    assert ks.remove_workspace_dir(board, tid, ws)
 
 
 # --- P9: vanished repo, ignored by the replacement root, unbound claim --------
@@ -258,5 +260,8 @@ def test_bound_claim_for_vanished_repo_reclaims(board, remote):
                      survivor_pr=PR)
 
     assert kb.get_task(board, tid).status == "done"
-    assert not ws.exists()
+    # The claim answers for the repository, not for its files the replacement ignores (t_75cd16e1).
+    assert "ignored" in _held(board, tid)
+    shutil.rmtree(a)
+    assert ks.remove_workspace_dir(board, tid, ws)
     assert _held(board, tid) is None

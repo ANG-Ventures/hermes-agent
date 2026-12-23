@@ -33,3 +33,13 @@ def rest_pr(view):
         "title": view.get("title"),
         "body": view.get("body"),
     }
+
+
+def proof_accepts(monkeypatch, root):
+    """Let the shipped workspace proof count bare repositories under ``root`` as GitHub.
+
+    The proof has no hook that widens its remote list, so a test edits its text."""
+    from hermes_cli import kanban_survivor as ks
+    g = "G=('https://github.com/',"
+    assert ks._REMOTE_PROOF.count(g) == 1
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, f"{g}{str(root) + '/'!r},"))

@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.hermes_cli._survivor_gh_fake import proof_accepts
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_reclaim as kr
@@ -30,6 +31,7 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setattr(ks, "_temporary_roots", lambda: [tmp_path / "temporary"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    proof_accepts(monkeypatch, tmp_path)
     monkeypatch.setattr(kb, "_process_cwd_within", lambda path: False)  # the test runner's own cwd scan
     with kb.connect_closing() as conn:
         yield conn
@@ -137,6 +139,50 @@ def test_dry_run_holds_an_oversize_patch_when_the_tarball_fits(board, tmp_path, 
     applied = kr.sweep(board, dry_run=False, min_age_days=0)
     assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], (dry, applied)
     assert applied[0]["bytes"] == dry[0]["bytes"] and ws.is_dir()
+
+
+def _pushed_repo(ws, tmp_path):
+    repo, bare = ws / "repo", tmp_path / "remote.git"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.name", "T")
+    git(repo, "config", "user.email", "t@example.invalid")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    git(repo, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "HEAD:main")
+    git(repo, "checkout", "-q", "-b", "side")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "side")
+    git(repo, "push", "-q", "origin", "side")
+    git(repo, "checkout", "-q", "main")
+    return bare
+
+
+@pytest.mark.parametrize("when", ["before", "after_capture", "never"])
+def test_a_branch_deleted_on_the_remote_keeps_the_tree(board, tmp_path, monkeypatch, when):
+    """t_75cd16e1: the clone's tracking ref outlives the remote branch, so `stranded` read this tree as pushed."""
+    tid, ws = held_done_card(board)
+    bare = _pushed_repo(ws, tmp_path)
+    if when == "before":
+        git(bare, "update-ref", "-d", "refs/heads/side")
+    elif when == "after_capture":
+        real = kr.capture
+
+        def capture(*a):
+            out = real(*a)
+            git(bare, "update-ref", "-d", "refs/heads/side")
+            return out
+        monkeypatch.setattr(kr, "capture", capture)
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
+    assert [r["outcome"] for r in dry] == ["held" if when == "before" else "would-reclaim"], dry
+    rows = kr.sweep(board, dry_run=False, min_age_days=0)
+    if when == "never":
+        assert [r["outcome"] for r in rows] == ["reclaimed"] and not ws.exists()
+        return
+    assert [r["outcome"] for r in rows] == ["held"], rows
+    assert git(ws / "repo", "rev-parse", "side")
+    held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?", (tid,)).fetchone()[0]
+    assert "a branch, tag or stash has none" in held and kr.reclaimable(held), held
 
 
 def test_card_in_review_is_not_touched(board):

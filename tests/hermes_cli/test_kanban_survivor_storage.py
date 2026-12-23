@@ -94,7 +94,8 @@ def test_disposable_git_storage_never_authorizes_cleanup(board, tmp_path, mode, 
         restored = tmp_path / "restored"
         git(tmp_path, "clone", receipt["bundles"][0]["path"], restored)
         assert (restored / "implementation.py").read_text() == "value = 42\n"
-        assert not ws.exists()
+        # Deleting the main repository would break the worktree that uses it (t_75cd16e1).
+        assert ws.exists() is (storage == "linked")
 
 
 @pytest.mark.parametrize("mode", ["live", "origin", "landed"])

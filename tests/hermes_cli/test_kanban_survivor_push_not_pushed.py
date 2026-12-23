@@ -71,7 +71,7 @@ def test_archive_pushes_not_pushed_survivor_and_comments_ref(board, tmp_path):
     (repo / "design.md").write_text("the exhaustion design\n")
     (repo / "ignored.txt").write_text("must not be pushed")
     assert kb.archive_task(board, tid)
-    assert not ws.exists()
+    assert (repo / "ignored.txt").exists()  # in no survivor, so it keeps the tree (t_75cd16e1)
     survivor = json.loads(board.execute(
         "SELECT survivor FROM task_workspace_survivors WHERE task_id = ?", (tid,)).fetchone()[0])
     assert survivor["kind"] == "patch" and survivor["notice"] == "NOT PUSHED"

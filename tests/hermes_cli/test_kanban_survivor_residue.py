@@ -12,11 +12,13 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from tests.hermes_cli._survivor_gh_fake import proof_accepts
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_survivor as ks
@@ -150,6 +152,113 @@ def test_local_real_edit_beside_residue_is_not_clean(board, dirt):
     kb.complete_task(board, tid)
     survivor = kb.latest_run(board, tid).metadata.get("survivor") or {}
     assert survivor.get("kind") != "ref", survivor
+
+
+# ------------------------------------------------------------------ the same proof, run on this host (t_75cd16e1)
+
+def _local_held(conn, tid):
+    row = conn.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id=?", (tid,)).fetchone()
+    return (row and row[0]) or ""
+
+
+def _side(ws, *, push=False):
+    git(ws, "checkout", "-q", "-b", "side")
+    (ws / "code.py").write_text("side = 1\n")
+    git(ws, "commit", "-qam", "side")
+    if push:
+        git(ws, "push", "-q", "origin", "side")
+    git(ws, "checkout", "-q", "main")
+
+
+@pytest.mark.parametrize("shape,why", [
+    ("branch", "a branch, tag or stash has none"), ("stale_branch", "a branch, tag or stash has none"),
+    ("tag", "a branch, tag or stash has none"), ("blob_tag", "a branch, tag or stash has none"),
+    ("stash", "stashes"), ("rebase", "is in progress"), ("borrower", "another clone borrows objects"),
+    ("worktree", "a linked worktree still uses"), ("ignored", "ignored or untracked work"),
+    ("remote_gone", "HEAD durability unknown"), ("bare", "bare repository"),
+    ("uncaptured", "local commits not on any remote")])
+def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monkeypatch, shape, why):
+    """HEAD is pushed and the tree is clean, so `_capture` is satisfied; the rest was deleted unseen."""
+    proof_accepts(monkeypatch, tmp_path)
+    if shape in ("bare", "uncaptured"):
+        # A card of loose directories: `_repos` finds neither a bare repository nor one under build output.
+        tid = kb.create_task(board, title="loose fixture")
+        ws = kbw.resolve_workspace(kb.get_task(board, tid))
+        kbw.set_workspace_path(board, tid, ws)
+    else:
+        tid, ws = local_card(board)
+    bare = tmp_path / f"{tid}.git"
+    if shape in ("branch", "stale_branch", "tag", "remote_gone"):
+        _side(ws, push=shape in ("stale_branch", "remote_gone"))
+        if shape == "stale_branch":
+            git(bare, "update-ref", "-d", "refs/heads/side")
+            assert git(ws, "rev-parse", "origin/side")
+        elif shape == "tag":
+            git(ws, "tag", "keep", "side")
+            git(ws, "branch", "-qD", "side")
+        elif shape == "remote_gone":
+            bare.rename(tmp_path / "moved.git")
+    elif shape == "blob_tag":
+        (tmp_path / "only").write_text("ONLY COPY\n")
+        git(ws, "tag", "keep", git(ws, "hash-object", "-w", str(tmp_path / "only")))
+    elif shape == "stash":
+        (ws / "code.py").write_text("stashed = 1\n")
+        git(ws, "stash", "-q")
+    elif shape == "rebase":
+        (ws / ".git" / "rebase-merge").mkdir()
+    elif shape == "borrower":
+        git(ws, "clone", "-q", "--shared", str(ws), str(ws.parent / "t_other"))
+    elif shape == "worktree":
+        git(ws, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
+    elif shape == "ignored":
+        (ws / ".git" / "info" / "exclude").write_text(".env\n")
+        (ws / ".env").write_text("ONLY COPY\n")
+    else:
+        inner = ws / ("store" if shape == "bare" else "node_modules/pkg")
+        make_repo(inner, tmp_path / "inner.git")
+        if shape == "bare":
+            for child in (inner / ".git").iterdir():
+                child.rename(inner / child.name)
+            (inner / ".git").rmdir()
+        else:
+            _commit(inner)
+    assert kb.complete_task(board, tid, summary="done")
+    assert ws.is_dir() and any(ws.iterdir())
+    assert why in _local_held(board, tid), _local_held(board, tid)
+
+
+@pytest.mark.parametrize("shape", ["one_branch", "live_side_branch", "unpushed_head", "residue"])
+def test_completion_still_removes_a_tree_with_nothing_unsaved(board, tmp_path, monkeypatch, shape):
+    proof_accepts(monkeypatch, tmp_path)
+    tid, ws = local_card(board)
+    if shape != "one_branch":
+        _side(ws, push=True)
+    if shape == "unpushed_head":  # saved as a patch, as before
+        git(ws, "checkout", "-q", "-b", "work")
+        _commit(ws)
+        (ws / "new.py").write_text("untracked = 1\n")
+    elif shape == "residue":
+        residue(ws)
+    assert kb.complete_task(board, tid)
+    assert not ws.exists(), _local_held(board, tid)
+    patches = [a.filename for a in kb.list_attachments(board, tid) if a.filename.endswith(".patch")]
+    assert bool(patches) is (shape == "unpushed_head")
+
+
+def test_completion_keeps_the_tree_when_the_proof_gives_no_answer(board, monkeypatch):
+    """...and that hold is not final: the next cleanup asks again."""
+    tid, ws = local_card(board)
+    real = subprocess.run
+
+    def slow(argv, **kw):
+        if argv[0] == sys.executable:
+            raise subprocess.TimeoutExpired(argv, 60)
+        return real(argv, **kw)
+    monkeypatch.setattr(ks.subprocess, "run", slow)
+    assert not ks.remove_workspace_dir(board, tid, ws)
+    assert (ws / "code.py").exists() and "did not finish" in _local_held(board, tid)
+    monkeypatch.setattr(ks.subprocess, "run", real)
+    assert ks.remove_workspace_dir(board, tid, ws)
 
 
 # ------------------------------------------------------------------ remote proof (python -c over ssh)

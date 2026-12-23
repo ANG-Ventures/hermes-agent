@@ -3510,7 +3510,7 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
                   f"({type(exc).__name__}); repair the row or recover the workspace by hand")
         _hold(conn, task_id, reason)
         raise _refusal(reason) from exc
-    if cleanup and held:
+    if cleanup and held and not held.startswith(_PROOF_HELD):  # that proof is asked again after this capture
         raise SurvivorUnavailable(held)
     if cleanup and previous and previous.get("kind") == "none":
         # A no-ref close records a deployment assertion, not a durable copy of
@@ -4197,11 +4197,13 @@ except Exception as e:
 '''
 
 
+_PROOF_HELD = "survivor_unavailable: workspace held: "
+
+
 def prove_local(workspace, mode, repos=()):
     """Run ``_REMOTE_PROOF`` on this host against ``workspace``; raise with its reason unless every question passes."""
     from hermes_cli import kanban_db_workspace as kbw
     from hermes_cli.config import read_host_root_config
-    held = "survivor_unavailable: workspace held: "
     kanban = read_host_root_config().get("kanban")
     root = kanban.get("workspaces_root") if isinstance(kanban, dict) else None
     roots = sorted({str(r) for r, _board, _spelled in kbw._managed_scratch_roots(root if isinstance(root, str) else None)})
@@ -4211,10 +4213,10 @@ def prove_local(workspace, mode, repos=()):
             input="\0".join(map(str, repos)), capture_output=True, text=True, encoding="utf-8",
             errors="surrogateescape", timeout=60, env=_git_env(), cwd=_ext.neutral_cwd())
     except subprocess.TimeoutExpired as exc:
-        raise SurvivorUnavailable(held + "the proof did not finish in 60 s") from exc
+        raise SurvivorUnavailable(_PROOF_HELD + "the proof did not finish in 60 s") from exc
     if proc.returncode:
         why = proc.stderr.strip().encode("utf-8", "replace").decode()[:200]
-        raise SurvivorUnavailable(held + (why or f"proof rc={proc.returncode}"))
+        raise SurvivorUnavailable(_PROOF_HELD + (why or f"proof rc={proc.returncode}"))
 
 
 def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False, remote_host=None,

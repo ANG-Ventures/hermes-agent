@@ -313,7 +313,12 @@ def capture(conn, task_id: str, p: Plan) -> dict:
 
 def verify_unchanged(workspace: Path, reclaimed: dict) -> None:
     """The deleter's last read: the tree must still be what the capture holds."""
-    if plan(workspace).fingerprint != reclaimed["fingerprint"]:
+    try:
+        now = plan(workspace).fingerprint
+    except ks.SurvivorUnavailable as exc:  # keep the "reclaim held" spelling: the next sweep asks again
+        why = str(exc).removeprefix("survivor_unavailable: ")
+        raise ks.SurvivorUnavailable(f"survivor_unavailable: reclaim held ({why})") from exc
+    if now != reclaimed["fingerprint"]:
         raise ks.SurvivorUnavailable("survivor_unavailable: reclaim held (workspace changed after its capture)")
 
 

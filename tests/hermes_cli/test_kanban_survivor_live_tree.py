@@ -175,7 +175,11 @@ def test_landed_missing_repo_explicit_rescue_requires_bound_ref_for_cleanup(
         held = survivor_mod._state(board, tid)[1]
         assert held is not None and "recorded repository missing" in held
     else:
-        assert not ws.exists()
+        # The claim answers for the vanished repository; its leftover files are ignored by the
+        # replacement and in no survivor, so they keep the tree until they are gone (t_75cd16e1).
+        assert "ignored" in survivor_mod._state(board, tid)[1]
+        shutil.rmtree(child)
+        assert kb.safe_remove_workspace_dir(ws, task_id=tid, reason="test", conn=board)
         assert survivor_mod._state(board, tid)[1] is None
 
 
@@ -562,7 +566,9 @@ def test_landed_allows_ignored_workspace_files(board, tmp_path):
         "changed_files": [".gitignore"],
         "landed": [{"repo_path": str(live), "sha": head}],
     })
-    assert not ws.exists()
+    assert (ws / "scratch.log").exists()  # completes, and the ignored file keeps the tree (t_75cd16e1)
+    (ws / "scratch.log").unlink()
+    assert kb.safe_remove_workspace_dir(ws, task_id=tid, reason="test", conn=board)
 
 
 def test_landed_accepts_byte_identical_rewritten_workspace_history(board, tmp_path):

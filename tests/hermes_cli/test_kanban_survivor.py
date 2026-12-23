@@ -65,6 +65,9 @@ def test_completion_captures_patch_before_deleting(board, tmp_path, nested):
     assert patch.name == "implementation.patch"
     data = patch.read_bytes()
     assert b"must not be captured" not in data
+    assert (repo / "ignored.txt").exists()  # in no survivor, so it keeps the tree (t_75cd16e1)
+    (repo / "ignored.txt").unlink()
+    kb._cleanup_workspace(board, tid)
     assert not ws.exists()
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     assert survivor["sha256"] == hashlib.sha256(data).hexdigest()
@@ -481,7 +484,7 @@ def test_scratch_remote_restores_after_cleanup(board, tmp_path, url_kind):
     git(repo, "commit", "-m", "implementation")
     git(repo, "push", "origin", "HEAD:main")
     assert kb.complete_task(board, tid)
-    assert not ws.exists() and not remote.exists()
+    assert remote.exists()  # a bare repository is in no survivor, so it keeps the tree (t_75cd16e1)
     survivor = kb.latest_run(board, tid).metadata["survivor"]
     assert survivor["kind"] == "bundle"
     restored = tmp_path / "restored"
@@ -538,6 +541,9 @@ def test_unpublished_bundle_restores_dirty_binary_and_history(board, tmp_path, r
         assert kb.complete_task(board, tid)
         assert "survivor=bundle" in kb.get_task(board, tid).result
         assert "NOT PUSHED" in kb.get_task(board, tid).result
+    assert (repo / "ignored.txt").exists()  # in no survivor, so it keeps the tree (t_75cd16e1)
+    (repo / "ignored.txt").unlink()
+    kb._cleanup_workspace(board, tid)
     assert not ws.exists()
     restored = tmp_path / "restored"
     git(tmp_path, "clone", first["bundles"][0]["path"], str(restored))
