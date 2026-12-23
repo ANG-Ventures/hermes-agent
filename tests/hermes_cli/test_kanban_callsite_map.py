@@ -39,9 +39,9 @@ def test_kanban_callsite_census_resolves_the_shapes_the_review_named():
     assert has(tools["_handle_create"], kind="raw_sql", callee="conn.execute:SELECT")
     # the auto-heartbeat bridge opens its board through ``_board``
     assert has(tools["heartbeat_current_worker_from_env"], kind="open", callee="tools.kanban_tools._board")
-    # ... and its two heartbeat writes, made through ``fn(conn, ...)``, are recorded, not dropped
-    assert has(tools["heartbeat_current_worker_from_env"], kind="handle",
-               callee="tools.kanban_tools.<dynamic:fn>")
+    # ... and its two heartbeat writes, made inside lambdas, are recorded, not dropped
+    for callee in ("hermes_cli.kanban_db.heartbeat_claim", "hermes_cli.kanban_db_dispatch.heartbeat_worker"):
+        assert has(tools["heartbeat_current_worker_from_env"], kind="handle", callee=callee)
     # a helper's ``kb`` parameter is the kanban_db module
     assert has(tools["_existing_task"], kind="handle", callee="hermes_cli.kanban_db.SqliteRecordStore")
     assert has(tools["_existing_task"], kind="store", callee="hermes_cli.kanban_db.get_task")

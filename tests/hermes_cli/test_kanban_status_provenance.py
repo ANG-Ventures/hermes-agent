@@ -23,10 +23,11 @@ def status_api(monkeypatch):
         if endpoint == "graphql":
             return {"data": {"repository": {"pullRequest": {
                 "headRefOid": head, "baseRefName": "main", "state": "MERGED",
-                "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
-                    {"context": "required", "app": {"databaseId": 17}},
-                ]}},
             }}}}
+        if endpoint.endswith("/branches/main") and "/rules/" not in endpoint:
+            # the fork reads protection over REST: its App token has no Administration:read (t_b5b407c8)
+            return {"protected": True, "protection": {"required_status_checks": {
+                "contexts": ["required"], "checks": [{"context": "required", "app_id": 17}]}}}
         if "/rules/branches/" in endpoint:
             return [[]]
         if "/check-runs" in endpoint:
@@ -34,7 +35,7 @@ def status_api(monkeypatch):
         if "/statuses" in endpoint:
             return [[{
                 "id": 42, "context": "required", "state": state["status_state"],
-                "creator": {"login": "trusted-app[bot]", "type": "Bot", "id": 1700},
+                "creator": None,  # nobody named; a NAMED creator that is not the pin's bot reads "missing"
                 "target_url": "https://github.com/acme/repo/actions/runs/42",
                 "isRequired": True,
             }]]

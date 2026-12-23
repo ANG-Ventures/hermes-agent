@@ -166,12 +166,12 @@ def test_deployed_root_is_a_live_root_for_isolation(tmp_path, monkeypatch):
 
 def test_explicit_db_path_is_refused_for_a_drill(tmp_path, monkeypatch):
     """kb.connect(db_path=<live>/kanban.db) bypasses kanban_db_path(); the write guard refuses."""
-    import hermes_state
+    from persistence.sqlite import _holder as state_holder
     import hermes_test_context
 
     live = (tmp_path / "prodhome" / ".hermes")
     live.mkdir(parents=True)
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live.resolve(),))
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live.resolve(),))
     monkeypatch.setattr(hermes_test_context, "_in_test_context", lambda: False)
     monkeypatch.delenv("HERMES_HOME", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
@@ -293,8 +293,8 @@ def test_case_alias_below_the_live_root_is_live_board_state(live_root, monkeypat
     monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
     with pytest.raises(kb.KanbanLiveBoardRefusedError):
         kb.kanban_db_path()
-    import hermes_state
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live_root.resolve(),))
+    from persistence.sqlite import _holder as state_holder
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live_root.resolve(),))
     with pytest.raises(kb.LiveBoardWriteRefused):
         kb.connect(db_path=alias_board / "kanban.db")
     assert (board / "kanban.db").stat().st_size == 0
@@ -316,8 +316,8 @@ def test_sandbox_home_in_a_symlinked_live_kanban_dir_is_refused(live_root, monke
     monkeypatch.setenv("HERMES_KANBAN_SANDBOX", "1")
     with pytest.raises(kb.KanbanLiveBoardRefusedError, match="board state"):
         kb.kanban_db_path()
-    import hermes_state
-    monkeypatch.setattr(hermes_state, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live_root.resolve(),))
+    from persistence.sqlite import _holder as state_holder
+    monkeypatch.setattr(state_holder, "_STATE_DB_GUARD_EXTRA_DENY_ROOTS", (live_root.resolve(),))
     with pytest.raises(kb.LiveBoardWriteRefused):
         kb.connect(db_path=home / "kanban.db")
     assert (external / "boards" / "proj" / "kanban.db").stat().st_size == 0

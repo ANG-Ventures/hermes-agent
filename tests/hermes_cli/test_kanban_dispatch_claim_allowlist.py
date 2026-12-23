@@ -101,6 +101,9 @@ def test_profiles_import_failure_without_allowlist_keeps_gate_disabled(kanban_ho
     cannot be imported (upstream behaviour unchanged)."""
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="local card", assignee="default")
+        # The fork's flagship gate reads the assignee's profile too and refuses what it cannot read
+        # (test_flagship_model_guard.py); this case is about the allowlist gate alone.
+        monkeypatch.setattr("hermes_cli.model_policy.assignee_default_model", lambda assignee: None)
         monkeypatch.setitem(sys.modules, "hermes_cli.profiles", None)
         res = kbd.dispatch_once(conn, dry_run=True)
     assert [t for t, _a, _w in res.spawned] == [tid]
