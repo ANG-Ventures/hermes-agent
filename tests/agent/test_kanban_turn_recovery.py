@@ -44,6 +44,9 @@ from agent.kanban_turn_recovery import (
     worker_claim_is_live,
 )
 from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",
@@ -1128,14 +1131,13 @@ def test_cli_goal_mode_continues_after_a_successful_authorized_recovery(
 
 
 def _real_flush_agent(tmp_path, sid="S-rec"):
-    """A real ``SessionDB`` behind the real flush: the durability contract is the store's."""
+    """A real store behind the real flush: the durability contract is the store's."""
     from run_agent import AIAgent
-    from hermes_state import SessionDB
 
-    db = SessionDB(db_path=tmp_path / "state.db")
-    db.create_session(sid, source="cli")
+    db = storage_handle(tmp_path)
+    seed_session(db, sid, "cli")
     agent = SimpleNamespace(
-        _session_db=db, _session_db_created=True, _persist_disabled=False, session_id=sid,
+        _session_db=db, persistence=db, _session_db_created=True, _persist_disabled=False, session_id=sid,
         _session_persist_lock=None, _flushed_db_message_ids=set(), _flushed_db_message_session_id=None,
         _last_flushed_db_idx=0, _persist_user_message_idx=None, _persist_user_message_override=None,
         _persist_user_message_timestamp=None, _pending_cli_user_message=None,
@@ -1151,24 +1153,24 @@ def _lock_writes(db):
     def _locked(*_a, **_k):
         raise sqlite3.OperationalError("database is locked")
 
-    db.append_messages_batch = _locked
+    db.messages.append_batch = _locked
 
 
 def _storage_busy_turn(agent, db, prior):
     """The original turn: its flush hits a held write lock, so its new rows stay unsaved."""
     turn = [*prior, {"role": "user", "content": "accepted input"},
             {"role": "assistant", "content": "partial answer"}]
-    real_write = db.append_messages_batch
+    real_write = db.messages.append_batch
     _lock_writes(db)
     try:
         assert agent._flush_messages_to_session_db(turn, prior) is False
     finally:
-        db.append_messages_batch = real_write
+        db.messages.append_batch = real_write
     return {**_storage_busy(), "messages": turn}
 
 
 def _contents(db, sid="S-rec"):
-    return [m.get("content") for m in db.get_messages(sid)]
+    return [m.get("content") for m in transcript_rows(db, sid)]
 
 
 @pytest.mark.parametrize("wire_persist", [True, False], ids=["persisted", "unwired-base-shape"])
@@ -1228,9 +1230,8 @@ def test_pending_write_keeps_the_original_history_boundary(clear_kanban_env, tmp
     from agent.kanban_turn_recovery import persist_pending_transcript
 
     agent, db = _real_flush_agent(tmp_path)
-    db.append_message("S-rec", "user", "old q")
-    db.append_message("S-rec", "assistant", "old a")
     prior = [{"role": "user", "content": "old q"}, {"role": "assistant", "content": "old a"}]
+    seed_messages(db, "S-rec", *prior)
     result = _storage_busy_turn(agent, db, prior=prior)
 
     assert persist_pending_transcript(agent, result["messages"], prior) is True

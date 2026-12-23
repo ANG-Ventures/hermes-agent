@@ -490,6 +490,7 @@ class TestRunConversation:
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
+            patch("agent.usage_pricing.fetch_endpoint_model_metadata", return_value={}),  # pricing reads /models
         ):
             result = agent.run_conversation("answer me")
         # Empty after retries keeps the pre-existing status (not a failed turn: cron stays silent,
@@ -521,6 +522,7 @@ class TestRunConversation:
             patch.object(agent, "_persist_session"),
             patch.object(agent, "_save_trajectory"),
             patch.object(agent, "_cleanup_task_resources"),
+            patch("agent.usage_pricing.fetch_endpoint_model_metadata", return_value={}),  # pricing reads /models
         ):
             result = agent.run_conversation("answer me")
         # Empty after retries keeps the pre-existing status (not a failed turn: cron stays silent,

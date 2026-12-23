@@ -105,15 +105,19 @@ FAILED_TURN_WIRE_MARKER = "[Hermes: this turn failed before the model replied; n
 PARTIAL_FAILED_TURN_WIRE_MARKER = (
     "[Hermes: this turn failed before the model replied; some of its tool actions may already have run.]"
 )
-_WIRE_MARKERS = {FAILED_TURN_NOTICE: FAILED_TURN_WIRE_MARKER, PARTIAL_FAILED_TURN_NOTICE: PARTIAL_FAILED_TURN_WIRE_MARKER}
+# Every notice ``untyped_failed_turn_display_kind`` accepts; the last two also say actions may already have run.
+_WIRE_MARKERS = {
+    FAILED_TURN_NOTICE: FAILED_TURN_WIRE_MARKER,
+    PARTIAL_FAILED_TURN_NOTICE: PARTIAL_FAILED_TURN_WIRE_MARKER,
+    AUTOMATION_INTERRUPTED_NOTICE: PARTIAL_FAILED_TURN_WIRE_MARKER,
+    LOST_CHAT_TURN_NOTICE: PARTIAL_FAILED_TURN_WIRE_MARKER,
+}
 
 
 def untyped_failed_turn_display_kind(role: Any, content: Any) -> Optional[str]:
     """``FAILED_TURN_DISPLAY_KIND`` for a boundary row persisted before the closers typed it
     (exact notice text, so a real reply quoting it stays a reply); read-side only."""
-    if role == "assistant" and isinstance(content, str) and content.strip() in (
-        FAILED_TURN_NOTICE, PARTIAL_FAILED_TURN_NOTICE, AUTOMATION_INTERRUPTED_NOTICE, LOST_CHAT_TURN_NOTICE,
-    ):
+    if role == "assistant" and isinstance(content, str) and content.strip() in _WIRE_MARKERS:
         return FAILED_TURN_DISPLAY_KIND
     return None
 

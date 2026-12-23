@@ -116,11 +116,14 @@ def run_preflight_compression(
         and not _compression_cooldown
         and (
             # A provider-proven overflow: the higher of the two estimates, past the summary cooldown.
+            # An engine without the cooldown keyword (LCM) still gets the higher estimate: a calibrated "fits"
+            # would end the turn with attempts left (t_12b41b72).
             compressor.should_compress(
                 max(request_pressure_tokens, _trigger_compare_tokens_for(
                     compressor, _rough_pressure_tokens, messages, _anchored_pressure)),
-                ignore_cooldown=True)
-            if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
+                **({"ignore_cooldown": True}
+                   if accepts_keyword_argument(compressor.should_compress, "ignore_cooldown") else {}))
+            if provider_overflow_preflight
             else _should_compress_request(
                 compressor, _rough_pressure_tokens, messages, anchored_tokens=_anchored_pressure,
             )

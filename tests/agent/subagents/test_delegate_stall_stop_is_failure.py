@@ -4,6 +4,9 @@ Both watchdogs end a stuck child with the cooperative stop a user's ``/stop`` us
 inside the grace window used to report ``interrupted`` exactly like a user stop, so its parent could not
 tell a stall (a failure to recover from) from a stop someone asked for. The heartbeat's stale verdict now
 reports the child as the timeout it is, and the async stall monitor stamps its stall context on the unit.
+
+Fork: upstream's ``_run_single_child`` stale-verdict case is not here. The fork's hung-child reaper owns that stop
+and reports ``timeout`` / ``no_progress`` (operator ruling 2026-12-22; tests/tools/test_delegate_hung_child.py).
 """
 import threading
 
@@ -17,28 +20,11 @@ _INTERRUPTED = {"final_response": "Operation interrupted.", "interrupted": True,
                 "messages": [{"role": "assistant", "content": "PARTIAL-WORK"}]}
 
 
-class _UnwindingChild(_Child):
-    """Wedged (frozen activity) until the stop arrives, then unwinds the way an interrupted loop does."""
-
-    def run_conversation(self, **_kwargs):
-        self.interrupted.wait(timeout=10)
-        return dict(_INTERRUPTED)
-
-
 class _StoppedChild(_Child):
     """Stopped by its parent or the user: interrupted with no stale verdict behind it."""
 
     def run_conversation(self, **_kwargs):
         return dict(_INTERRUPTED)
-
-
-def test_child_that_unwinds_on_the_stale_verdict_is_a_timeout(monkeypatch):
-    _fast_watchdog(monkeypatch, grace=5.0)
-    entry = delegate_tool._run_single_child(0, "review", child=_UnwindingChild("stuck"), parent_agent=_parent())
-    assert (entry["status"], entry["exit_reason"]) == ("timeout", "timeout"), entry
-    assert "stopped making progress" in entry["error"], entry
-    assert entry["summary"] == "PARTIAL-WORK", "what it had so far is kept"
-    assert delegation_wakes_parent({"type": "async_delegation", "is_batch": True, "results": [entry]})
 
 
 def test_child_stopped_without_a_stale_verdict_stays_interrupted(monkeypatch):

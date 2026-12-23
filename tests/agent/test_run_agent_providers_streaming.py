@@ -578,7 +578,8 @@ class TestStreamingApiCall:
     @pytest.mark.parametrize("platform", ["cron", "cli"])  # inline and worker request paths
     @pytest.mark.parametrize("probe", ["ok", "probe_503", "stop_on_booking"])
     def test_trailer_before_stream_5xx_booked_before_unmask_probe(self, agent, monkeypatch, platform, probe):
-        """A metered trailer before an in-stream 5xx is debited once, before the probe POST, never as the probe's."""
+        """A metered trailer before an in-stream 5xx is debited once, before the probe POST, never as the probe's.
+        The stream dies with a 500: the fork never probes a capacity 503 (``_relay_or_capacity_5xx``)."""
         from openai._models import construct_type
         from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
         import agent.turn_usage as tu
@@ -592,7 +593,7 @@ class TestStreamingApiCall:
         def create(**kw):
             seen.append((bool(kw.get("stream")), stats()))
             if kw.get("stream"):
-                return iter([trailer, SimpleNamespace(model="test/model", choices=[], error_type="503", error_message="busy")])
+                return iter([trailer, SimpleNamespace(model="test/model", choices=[], error_type="500", error_message="busy")])
             if probe == "probe_503":
                 raise type("ProbeErr", (Exception,), {"status_code": 503})("probe busy")
             reply = _mock_response(content="probe", finish_reason="stop")

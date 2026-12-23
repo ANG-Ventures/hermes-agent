@@ -85,7 +85,10 @@ def settle_turn_end_steer(agent) -> TurnEndSettlement:
     if callable(settle):
         return settle()
     user_stop = is_user_stop(agent)
-    leftover = None if user_stop else (getattr(agent, "_drain_leftover_steer", None) or agent._drain_pending_steer)()
+    # Fork: the drain that also closes steering comes before the plain one (t_2b16f0e6).
+    leftover = None if user_stop else (
+        getattr(agent, "_drain_leftover_steer", None) or getattr(agent, "_drain_pending_steer_and_close", None)
+        or agent._drain_pending_steer)()
     if user_stop:
         agent.clear_interrupt(hard_cancel=True)
     else:

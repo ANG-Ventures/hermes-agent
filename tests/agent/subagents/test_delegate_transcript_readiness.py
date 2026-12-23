@@ -162,21 +162,20 @@ async def test_published_children_open_before_any_child_starts(
 def test_child_of_a_parent_without_a_row_is_still_built(tmp_path, offline_children):
     """A detached or recovered delegation can outlive its parent's session row. The parent FK then rejects
     the reservation; the child is built unreserved and its first flush writes the row unparented."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
 
-    db = SessionDB(tmp_path / "state.db")
-    parent = _parent(db, "20261108_000000_gone", None)
-    parent.persistence = db._store  # as AIAgent takes it from the stand-in: the child opens the same profile's store
+    db = open_persistence(profile_scope(home=tmp_path))
     child = _build_child_agent(
         task_index=0, goal="Synthetic inspection", context=None, toolsets=["file"], model=None,
-        max_iterations=2, task_count=1, parent_agent=parent,
+        max_iterations=2, task_count=1, parent_agent=_parent(db, "20261108_000000_gone", None),
     )
     try:
-        assert db.get_session(child.session_id) is None
+        assert session_row(db, child.session_id) is None
         messages = [{"role": "user", "content": "inspect"}, {"role": "assistant", "content": "done"}]
         child._flush_messages_to_session_db(messages, [])
-        assert db.get_session(child.session_id)["parent_session_id"] is None
-        assert [m["content"] for m in db.get_messages(child.session_id)] == ["inspect", "done"]
+        assert session_row(db, child.session_id)["parent_session_id"] is None
+        assert [m["content"] for m in transcript_rows(db, child.session_id)] == ["inspect", "done"]
     finally:
         child.close()
         db.close()

@@ -123,8 +123,10 @@ def test_local_batch_runs_once_per_entry_through_agent_and_persists_pairs(mcp_se
     assert any(sum(m["role"] == "tool" for m in s) == 2 for s in snapshots)
 
 
-@pytest.mark.parametrize(("tools", "source"), [(["SEND_EMAIL", "FETCH_EMAILS"], "FETCH_EMAILS"), (["SEND_EMAIL"], None)])
+@pytest.mark.parametrize(("tools", "source"), [(["SEND_EMAIL", "FETCH_EMAILS"], "FETCH_EMAILS"), (["SEND_EMAIL"], "SEND_EMAIL")])
 def test_connector_batch_result_is_wrapped_as_the_entry_the_gateway_tagged_untrusted(monkeypatch, tools, source):
+    """Fork: every connector result is remote text (_is_untrusted_tool), so a batch the gateway
+    tagged nowhere is wrapped too, under its first connector entry."""
     from run_agent import AIAgent
     from tools.connectors.gateway import bridge
     from tools.connectors.gateway.client import ConnectorClient

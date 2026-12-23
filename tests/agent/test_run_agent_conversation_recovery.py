@@ -1070,13 +1070,12 @@ class TestRetryExhaustion:
     def test_invalid_response_returns_error_not_crash(self, agent, metered):
         """Exhausted retries on invalid (empty choices) response must not IndexError."""
         self._setup_agent(agent)
-        # Return response with empty choices every time
-        bad_resp = SimpleNamespace(
+        # Return response with empty choices every time (a new object per attempt, as a provider does)
+        agent.client.chat.completions.create.side_effect = lambda **_kw: SimpleNamespace(
             choices=[],
             model="test/model",
             usage=SimpleNamespace(prompt_tokens=41, completion_tokens=7, total_tokens=48) if metered else None,
         )
-        agent.client.chat.completions.create.return_value = bad_resp
         # The conversation loop was extracted out of run_agent.py; the retry
         # paths import jittered_backoff lazily from agent.retry_utils — patch
         # all of them so the retry waits don't burn 18+ seconds of real wall-clock time here.
@@ -1099,7 +1098,8 @@ class TestRetryExhaustion:
         assert result["failure_retryable"] is True
         attempts = agent.client.chat.completions.create.call_count
         assert attempts > 0
-        assert agent.session_api_calls == (attempts if metered else 0)
+        # Fork: every HTTP-200 the loop rejects is a call in the ledger, one without usage as UNKNOWN tokens.
+        assert agent.session_api_calls == attempts
         assert agent.session_input_tokens == (41 * attempts if metered else 0)
         assert agent.session_output_tokens == (7 * attempts if metered else 0)
         assert agent._usage_anchor is None

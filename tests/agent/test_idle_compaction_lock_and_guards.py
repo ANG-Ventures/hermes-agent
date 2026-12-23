@@ -26,7 +26,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from agent.turn_context import build_turn_context
-from hermes_state import SessionDB
 
 from tests.agent.test_compression_concurrent_fork import _build_agent_with_db
 from tests.fixtures.storage_seed import seed_session
@@ -128,9 +127,9 @@ def test_idle_compaction_status_emitted_by_default(tmp_path: Path) -> None:
 def test_idle_compaction_bookkeeping_raise_keeps_turn_state(tmp_path: Path) -> None:
     """C5 #42: the post-compaction token estimate is telemetry. If it raises,
     the turn must still get the re-derived history and re-anchored index."""
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = storage_handle(tmp_path)
     sid = "IDLE_BOOKKEEPING"
-    db.create_session(sid, source="cli")
+    seed_session(db, sid, "cli")
     agent = _prep_idle_agent(db, sid)
     calls = []
 
@@ -145,7 +144,8 @@ def test_idle_compaction_bookkeeping_raise_keeps_turn_state(tmp_path: Path) -> N
                lambda *a, **k: None):
         ctx = _run_prologue(agent, _history(), estimate=_estimate)
 
-    agent.context_compressor.compress.assert_called_once()
+    # The mock engine rebuilds rows without a uid, so it is asked again for the history before the staged ask.
+    assert agent.context_compressor.compress.call_count == 2
     assert len(calls) == 2
     assert agent._blackbox_compaction.get("idle_compaction_fired") is True
     # Re-anchored on the compacted list (mock compressor output), not the

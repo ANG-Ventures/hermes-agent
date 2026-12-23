@@ -125,6 +125,7 @@ def test_a_rung_that_resolves_but_cannot_build_is_skipped_for_the_next(
     import agent.anthropic_adapter as adapter
 
     monkeypatch.setattr(adapter, "_anthropic_sdk", None)  # the SDK is not installed
+    monkeypatch.setattr(adapter, "_anthropic_sdk_retry_at", float("inf"))  # fork: a miss is retried after a while
     agent = _agent(broken_process_provider, [
         {"provider": "custom", "model": "anthropic-rung", "base_url": fallback_url + "/anthropic",
          "api_key": "fb-key", "api_mode": "anthropic_messages"},

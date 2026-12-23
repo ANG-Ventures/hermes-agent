@@ -112,9 +112,10 @@ def test_post_llm_turn_modules_are_preloaded_before_first_api_call(tmp_path):
     assert not missing, f"post-LLM modules imported lazily after first API call: {missing}"
 
 
-def test_bypassing_preload_exposes_late_tool_executor_import(tmp_path):
+def test_bypassing_preload_exposes_a_late_post_llm_import(tmp_path):
     late_bypass = _probe_late_imports(tmp_path, bypass=True)
-    assert {"agent.tool_executor", "agent.turn_finite_completions"} <= late_bypass
+    # The fork's turn start already imports agent.tool_executor, so only the finite-completions module shows here.
+    assert "agent.turn_finite_completions" in late_bypass
 
 
 def test_worker_handoff_n1_gate_matches_only_first_run_tool_executor_import_crash():

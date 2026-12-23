@@ -355,7 +355,7 @@ def card_knob(name: str) -> bool:
     try:
         from hermes_cli.config import load_config_readonly
         value = (load_config_readonly().get("security") or {}).get(name)
-    except Exception:
+    except (Exception, SystemExit):  # ConfigBackendUnavailable is a SystemExit: a refused read keeps the default
         return default
     if value is None:
         return default

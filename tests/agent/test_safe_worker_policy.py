@@ -131,11 +131,14 @@ def test_safe_worker_never_discovers_or_invokes_customizations(tmp_path, mode):
             from agent.safe_worker_policy import _bind_safe_worker_policy
             _bind_safe_worker_policy(safe_mode=mode == "safe", ignore_user_config=True, config={"plugins": {"enabled": ["sentinel"]}})
         reads = []
-        bundled_providers = Path.cwd() / "plugins" / "model-providers"
+        package_dir = Path.cwd() / "plugins"
+        bundled_providers = package_dir / "model-providers"
         def audit(event, args):
             if event != "open" or args[1] == "w":
                 return
             path = Path(str(args[0]))
+            if path in (package_dir / "__init__.py", package_dir / "__pycache__" / f"__init__.{sys.implementation.cache_tag}.pyc"):
+                return  # the empty bundled package file, imported on the way to the bundled providers
             if "plugins" in path.parts and not path.is_relative_to(bundled_providers):
                 reads.append(str(args[0]))
         sys.addaudithook(audit)

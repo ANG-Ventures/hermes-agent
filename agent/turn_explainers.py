@@ -244,13 +244,12 @@ class TurnExplainersMixin:
             if persistence_cause == "locked":
                 # Name who held the write lock (t_c54736c9): the raw diagnostic, like a Details: line.
                 from agent.redact import redact_sensitive_text
-                from persistence.sqlite._state.lockowners import last_timeout_holder
-                from persistence_assembly import profile_scope, store_location
+                from persistence_assembly import profile_scope, store_location, store_lock_holder
 
                 # Scoped to the failing store: a multiplexed process serves several profiles, and
                 # another store's holder must not reach this chat (Prism eb32d69446e1).
                 store_path = db_path or store_location(profile_scope())
-                holder = last_timeout_holder(store_path) if store_path else None
+                holder = store_lock_holder(store_path) if store_path else None
                 if holder:  # argv reaches chat here, not only the log: redact it
                     body = f"{body} [state.db write-lock holder: {redact_sensitive_text(holder)}]"
         else:

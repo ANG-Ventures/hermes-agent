@@ -176,7 +176,8 @@ def _is_whole_call_admission_rejected(result: str) -> bool:
     return (
         isinstance(data, dict)
         and data.get("status") == "rejected"
-        and data.get("reason") == "admission_failed"
+        # ``started: false`` is the fork's refusal (delegate_tool_admission): any reason, nothing ran.
+        and (data.get("reason") == "admission_failed" or data.get("started") is False)
         and "delegation_id" not in data
         and "results" not in data
     )

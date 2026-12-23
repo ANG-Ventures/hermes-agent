@@ -776,6 +776,8 @@ def test_turn_that_crosses_the_trigger_splices_the_summary_prepared_during_its_t
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
+        # The fork refreshes the tool list at a compaction: keep this agent's, or the real one refills the window.
+        patch("tools.schemas.get_tool_definitions", return_value=tool_defs),
     ):
         result = agent.run_conversation("continue", conversation_history=_messages(30)[1:])
 

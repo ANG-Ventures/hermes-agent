@@ -111,7 +111,7 @@ def _corpus_turn(data: st.DataObject):
                   display_kind=st.just("model_switch")),
         st.builds(user, st.just(snapshot), _todo_snapshot_synthetic=st.just(True)),
         st.builds(user, st.just(lsp)),
-        st.builds(steer_user_row, st.just("use the staging cluster")),
+        st.builds(steer_user_row, st.just("use the staging cluster"), agent=st.none()),  # the fork requires agent
     )
     asks = [human, notice, f"{human}\n\n{TODO_INJECTION_HEADER}\nquoted old list\n{TODO_INJECTION_FOOTER}", "earlier ask"]
     history = []
@@ -137,6 +137,7 @@ def _corpus_turn(data: st.DataObject):
     return history, tail, wire, clean, kind, note
 
 
+@pytest.mark.slow_test(240, reason="30 generated turns, one real agent and store each (0.4-1.8 s on a loaded host)")
 @settings(max_examples=30, derandomize=False)  # one real agent and store per example: bounded for the per-file budget
 @given(data=st.data())
 def test_generated_turns_select_the_current_row_by_identity_only(data: st.DataObject):
@@ -476,6 +477,7 @@ def test_run_conversation_keeps_history_when_the_turn_merges_after_a_notice(tmp_
                     assert {m.get("message_uid") for m in msgs[idx + 1:]} <= agent._current_turn_uids, shape
                     second = wire()  # the next iteration still carries the turn's context, and the prefix is stable
                     assert second[:len(first)] == first and "PLUGIN-CTX" in json.dumps(second[len(first) - 1]["content"])
+                    agent._open_steer()  # run_conversation opens steering at every turn start (t_2b16f0e6)
                     assert agent.steer("use staging")
                     apply_pending_steer_to_tool_results(agent, msgs, 2)
                     agent._persist_session(msgs, ctx.conversation_history)

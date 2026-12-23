@@ -227,9 +227,9 @@ def _spoken_reply_note() -> str:
     except ImportError:
         return VOICE_TURN_NOTE
     from utils import is_truthy_value
-    enabled = voice.get("concise_responses", True) if isinstance(voice, dict) else True
+    enabled = voice.get("concise_responses", False) if isinstance(voice, dict) else False  # fork default: off (R6)
     extra = voice_instructions(voice)
-    parts = (VOICE_TURN_NOTE if is_truthy_value(enabled, default=True) else "",
+    parts = (VOICE_TURN_NOTE if is_truthy_value(enabled, default=False) else "",
              f"[Voice instructions from the user: {extra}]" if extra else "")
     return "\n".join(part for part in parts if part)
 

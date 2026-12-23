@@ -13,25 +13,9 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.tools.test_delegate_continue import _completion, _parent as _continue_parent
+from tests.tools.test_delegate_continue import _completion, _parent
 from tests.tools.test_delegate_resumable import _db_rows, _FailingModel, _forget_process_state, _git
 from tests.tools.test_delegate_resumable_pins import _backdate, _repo, _run, _store_path
-
-
-def _parent():
-    parent = _continue_parent()
-    # The durable child route deep-copies these (fork); a bare MagicMock attribute cannot be copied.
-    parent._fallback_chain = None
-    for name in ("providers_allowed", "providers_ignored", "providers_order", "provider_sort",
-                 "provider_require_parameters", "provider_data_collection"):
-        setattr(parent, name, None)
-    return parent
-
-
-def _archive_dirty(on):
-    """The fork keeps ``worktrees.archive_dirty`` off by default (slice 2 lane 19, ruling 2)."""
-    from hermes_constants import get_hermes_home
-    (get_hermes_home() / "config.yaml").write_text(json.dumps({"worktrees": {"archive_dirty": on}}))
 
 
 def _tree(repo, name, *, dirty):
@@ -68,7 +52,9 @@ def _continue_now(parent, sid, tree):
 @pytest.mark.parametrize("mode", ["classic", "archive"])
 def test_a_sweep_planned_before_a_continue_keeps_the_tree_the_continue_pinned(tmp_path, mode):
     from hermes_cli import worktree_ops, worktree_sweep
-    _archive_dirty(mode == "archive")
+    from hermes_constants import get_hermes_home
+    # Both spelled out: the fork ships archive_dirty off (R6).
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"worktrees": {"archive_dirty": mode == "archive"}}))
     parent = _parent()
     repo = _repo(tmp_path / "repo")
     dirty = mode == "archive"  # classic removes only clean merged trees; the archive sweep takes dirty ones
@@ -94,7 +80,6 @@ def test_a_sweep_planned_before_a_continue_keeps_the_tree_the_continue_pinned(tm
 
 def test_a_pin_taken_while_the_archive_snapshot_ran_keeps_the_tree(tmp_path):
     from hermes_cli import worktree_archive, worktree_ops
-    _archive_dirty(True)
     parent = _parent()
     repo = _repo(tmp_path / "repo")
     resumed = _tree(repo, "subagent-resumed", dirty=True)

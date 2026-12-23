@@ -1,4 +1,4 @@
-"""Subagent iteration budget: the fork caps it at 250 by default; ``unlimited`` lifts it, a positive int caps.
+"""Subagent iteration budget: the fork's cap by default (ruling R3-2), ``unlimited`` lifts it, a positive int caps.
 
 Drives the real ``delegate_task`` spawn path against a temp HERMES_HOME config.yaml; only the child
 ``AIAgent`` class is replaced so no provider is called.
@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import run_agent  # the patch target, imported up front rather than inside the patched call
+from agent.subagents.config import DEFAULT_MAX_ITERATIONS
 from agent.subagents.spawn import delegate_task
 from hermes_cli.config import TURN_LIMIT_UNLIMITED
 from hermes_constants import get_hermes_home
@@ -24,6 +25,7 @@ def _parent():
     parent.model = "anthropic/claude-sonnet-4"
     parent.platform = "cli"
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
+    parent._fallback_chain = parent.provider_require_parameters = parent.provider_data_collection = None
     parent._session_db = None
     parent._delegate_depth = 0
     parent._active_children = []
@@ -31,11 +33,6 @@ def _parent():
     parent._print_fn = None
     parent.tool_progress_callback = None
     parent.thinking_callback = None
-    # The durable child route deep-copies these (fork); a bare MagicMock attribute cannot be copied.
-    parent._fallback_chain = None
-    for name in ("providers_allowed", "providers_ignored", "providers_order", "provider_sort",
-                 "provider_require_parameters", "provider_data_collection"):
-        setattr(parent, name, None)
     return parent
 
 
@@ -53,13 +50,12 @@ def _spawned_child_budget(config_text: str) -> int:
     "model:\n  default: test/model\n",              # no delegation section at all
     "delegation:\n  max_concurrent_children: 2\n",   # section present, key unset
 ])
-def test_unset_delegation_max_iterations_keeps_the_fork_cap(config_text):
-    """Upstream's migration 57 made the default unlimited; the fork keeps its cap (slice 3 ruling R3-2)."""
-    assert _spawned_child_budget(config_text) == 250
+def test_unset_delegation_max_iterations_keeps_the_forks_cap(config_text):
+    assert _spawned_child_budget(config_text) == DEFAULT_MAX_ITERATIONS == 250
 
 
-def test_explicit_unlimited_delegation_max_iterations_spawns_an_unlimited_child():
-    # The same spelling agent.max_turns takes.
+def test_unlimited_delegation_max_iterations_spawns_an_unlimited_child():
+    # Explicit, same spelling agent.max_turns takes.
     assert _spawned_child_budget("delegation:\n  max_iterations: unlimited\n") == TURN_LIMIT_UNLIMITED
 
 

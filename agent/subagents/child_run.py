@@ -832,6 +832,21 @@ def _mark_fenced_attempt(entry: dict[str, Any], session_id: Optional[str]) -> No
             release(session_id)
 
 
+def _interrupted_partial(child: Any, result: dict[str, Any]) -> str:
+    """The last real assistant text of an interrupted run, or "" (shared with the fork's entry in ``spawn.py``)."""
+    from session_rules.turns import flatten_message_text
+    placeholders = {"", str(result.get("final_response") or "").strip(), "Operation interrupted."}
+    # Compaction can rewrite a continue's saved prefix. Never borrow the earlier run's answer.
+    messages, prior = result.get("messages") or [], getattr(child, "_delegate_continue_history", None)
+    if prior:
+        start = result.get("current_turn_user_idx")
+        if type(start) is not int or not 0 <= start < len(messages) or messages[start].get("role") != "user":
+            start = len(prior) if messages[:len(prior)] == prior else len(messages)
+        messages = messages[start:]
+    return next((t for m in reversed(messages) if m.get("role") == "assistant"
+                 and (t := flatten_message_text(m.get("content")).strip()) not in placeholders), "")
+
+
 def _build_result_entry(
     child: Any, result: dict[str, Any], task_index: int, duration: float, schema: _SchemaOutcome,
 ) -> dict[str, Any]:
@@ -848,17 +863,7 @@ def _build_result_entry(
         # The loop's final_response is a placeholder here ("Operation interrupted…", also appended as the closing
         # assistant row); the completion must carry what the child actually had so far — its last real assistant
         # text — and keep the placeholder as the error.
-        from session_rules.turns import flatten_message_text
-        placeholders = {"", summary.strip(), "Operation interrupted."}
-        # Compaction can rewrite a continue's saved prefix. Never borrow the earlier run's answer.
-        messages, prior = result.get("messages") or [], getattr(child, "_delegate_continue_history", None)
-        if prior:
-            start = result.get("current_turn_user_idx")
-            if type(start) is not int or not 0 <= start < len(messages) or messages[start].get("role") != "user":
-                start = len(prior) if messages[:len(prior)] == prior else len(messages)
-            messages = messages[start:]
-        partial = next((t for m in reversed(messages) if m.get("role") == "assistant"
-                        and (t := flatten_message_text(m.get("content")).strip()) not in placeholders), "")
+        partial = _interrupted_partial(child, result)
         if partial:
             interrupt_note, summary = summary.strip(), partial
         if (stale_after := result.get("_stale_stop_seconds")) is not None:

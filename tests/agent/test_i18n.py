@@ -8,6 +8,7 @@ import pytest
 import hermes_yaml as yaml
 
 from agent import i18n
+from agent.reasoning_effort import offered_effort_levels
 
 
 LOCALES_DIR = Path(__file__).resolve().parents[2] / "locales"
@@ -174,7 +175,11 @@ def test_reasoning_help_advertises_ultra(lang: str):
     status = raw["gateway"]["reasoning"]["status"]
     unknown = raw["gateway"]["reasoning"]["unknown_arg"]
 
-    assert "xhigh|max|ultra|reset" in status
+    # Upstream renders the levels the session's route offers (agent.reasoning_effort.offered_effort_levels).
+    assert "{levels}|reset" in status
+    assert "xhigh|max|ultra|reset" in i18n.t(
+        "gateway.reasoning.status", lang=lang, level="high", scope="s", display="d",
+        levels="|".join(offered_effort_levels("openrouter", "some/unlisted-model")))
     assert "high, xhigh, max, ultra" in unknown
 
 
