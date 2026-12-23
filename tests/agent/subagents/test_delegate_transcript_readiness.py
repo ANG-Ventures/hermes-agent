@@ -165,9 +165,11 @@ def test_child_of_a_parent_without_a_row_is_still_built(tmp_path, offline_childr
     from hermes_state import SessionDB
 
     db = SessionDB(tmp_path / "state.db")
+    parent = _parent(db, "20261108_000000_gone", None)
+    parent.persistence = db._store  # as AIAgent takes it from the stand-in: the child opens the same profile's store
     child = _build_child_agent(
         task_index=0, goal="Synthetic inspection", context=None, toolsets=["file"], model=None,
-        max_iterations=2, task_count=1, parent_agent=_parent(db, "20261108_000000_gone", None),
+        max_iterations=2, task_count=1, parent_agent=parent,
     )
     try:
         assert db.get_session(child.session_id) is None

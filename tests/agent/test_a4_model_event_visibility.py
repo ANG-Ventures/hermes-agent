@@ -123,7 +123,7 @@ def test_switch_announce_is_pure_emission_no_context_mutation():
 def _bare_compressor(model, summary_model, config_pinned):
     """Construct a ContextCompressor via __new__ so no heavy init / network
     fires, then set only the fields update_model's reset logic reads."""
-    from agent.context_compressor import ContextCompressor
+    from agent.context_compressor import ContextCompressor, RefillWatch
 
     cc = ContextCompressor.__new__(ContextCompressor)
     cc.model = model
@@ -140,6 +140,7 @@ def _bare_compressor(model, summary_model, config_pinned):
     cc._per_model_builtins = True
     cc.summary_model = summary_model
     cc._summary_model_is_config_pinned = config_pinned
+    cc._refill_watch = RefillWatch()
     return cc
 
 

@@ -3984,7 +3984,8 @@ def try_activate_fallback(
         return False  # an explicit persistent session never fails over to another route (t_470c9456)
     from agent import fallback_wiring as _fw
     from agent.fallback_cooldown import (
-        _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _provider_reset_delay, switch_deferred_by_reset,
+        _RATE_LIMIT_FAILOVER_REASONS, _fallback_chain_exhausted, _on_primary_route, _provider_reset_delay,
+        switch_deferred_by_reset,
     )
     # t_855481e7: a fork child whose first call is unserved never falls over with the fork prefix.
     from tools.delegate_tool_fork import raise_if_fork_unserved
@@ -4047,10 +4048,8 @@ def try_activate_fallback(
         # Only start cooldown when leaving the primary provider.  If we're
         # already on a fallback and chain-switching, the primary wasn't the
         # source of the 429 so the cooldown should not be reset/extended.
-        fallback_already_active = bool(getattr(agent, "_fallback_activated", False))
-        current_provider = (getattr(agent, "provider", "") or "").strip().lower()
-        primary_provider = ((agent._primary_runtime or {}).get("provider") or "").strip().lower()
-        if (not fallback_already_active) or (primary_provider and current_provider == primary_provider):
+        # A provider NAME is not the primary route: two ``custom`` endpoints share it.
+        if not getattr(agent, "_fallback_activated", False) or _on_primary_route(agent):
             # Provider-supplied window (reset_at) is the floor, via the shared
             # _primary_cooldown_seconds; on top of it, escalate on CONSECUTIVE
             # rate-limits: 1x → 2x → 4x → 8x → ... → 4h cap. The first 429 must

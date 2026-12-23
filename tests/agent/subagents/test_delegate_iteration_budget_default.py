@@ -1,4 +1,4 @@
-"""Subagent iteration budget: unlimited by default (like ``agent.max_turns``), a positive int caps.
+"""Subagent iteration budget: the fork caps it at 250 by default; ``unlimited`` lifts it, a positive int caps.
 
 Drives the real ``delegate_task`` spawn path against a temp HERMES_HOME config.yaml; only the child
 ``AIAgent`` class is replaced so no provider is called.
@@ -31,6 +31,11 @@ def _parent():
     parent._print_fn = None
     parent.tool_progress_callback = None
     parent.thinking_callback = None
+    # The durable child route deep-copies these (fork); a bare MagicMock attribute cannot be copied.
+    parent._fallback_chain = None
+    for name in ("providers_allowed", "providers_ignored", "providers_order", "provider_sort",
+                 "provider_require_parameters", "provider_data_collection"):
+        setattr(parent, name, None)
     return parent
 
 
@@ -47,10 +52,15 @@ def _spawned_child_budget(config_text: str) -> int:
 @pytest.mark.parametrize("config_text", [
     "model:\n  default: test/model\n",              # no delegation section at all
     "delegation:\n  max_concurrent_children: 2\n",   # section present, key unset
-    "delegation:\n  max_iterations: unlimited\n",    # explicit, same spelling agent.max_turns takes
 ])
-def test_unset_delegation_max_iterations_spawns_an_unlimited_child(config_text):
-    assert _spawned_child_budget(config_text) == TURN_LIMIT_UNLIMITED
+def test_unset_delegation_max_iterations_keeps_the_fork_cap(config_text):
+    """Upstream's migration 57 made the default unlimited; the fork keeps its cap (slice 3 ruling R3-2)."""
+    assert _spawned_child_budget(config_text) == 250
+
+
+def test_explicit_unlimited_delegation_max_iterations_spawns_an_unlimited_child():
+    # The same spelling agent.max_turns takes.
+    assert _spawned_child_budget("delegation:\n  max_iterations: unlimited\n") == TURN_LIMIT_UNLIMITED
 
 
 def test_positive_delegation_max_iterations_still_caps_the_child():

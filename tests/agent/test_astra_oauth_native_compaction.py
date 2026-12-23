@@ -106,7 +106,8 @@ def _checkpoint_history(model):
 
 @pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"])
 def test_large_context_picker_replays_checkpoint_only_with_native_compaction(model, tmp_path, monkeypatch):
-    agent = _native_codex_agent(f"{model}-900k", tmp_path, monkeypatch)
+    # "auto" is opt-in on the fork (R6: compression.codex_responses_native defaults to false).
+    agent = _native_codex_agent(f"{model}-900k", tmp_path, monkeypatch, mode="auto")
     history = [*_checkpoint_history(model), {"role": "user", "content": "next"}]
 
     def request():
@@ -127,7 +128,7 @@ def test_large_context_picker_replays_checkpoint_only_with_native_compaction(mod
     assert any(item.get("content") == old_reply for item in local["input"])
 
 
-@pytest.mark.parametrize("mode", [None, "true"])
+@pytest.mark.parametrize("mode", ["auto", "true"])
 def test_new_codex_model_retries_without_native_compaction_on_rejection(tmp_path, monkeypatch, mode):
     agent = _native_codex_agent("future-model", tmp_path, monkeypatch, mode=mode)
     requests = []
@@ -203,13 +204,19 @@ def test_old_false_is_preserved_and_offered_auto_once_per_profile(tmp_path, monk
     assert native_compaction_context_management(agent, is_codex_backend=True) is None
 
 
+def test_an_unset_mode_sends_no_native_compaction(tmp_path, monkeypatch):
+    """Fork R6: a profile that never set the key keeps Hermes's own summaries."""
+    agent = _native_codex_agent("gpt-6.3-astra", tmp_path, monkeypatch)
+    assert native_compaction_context_management(agent, is_codex_backend=True) is None
+
+
 def test_installer_and_cli_preserve_the_three_native_modes(tmp_path, monkeypatch):
     from hermes_cli import config
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert config.seed_config_file(config.get_config_path())
     key = "codex_responses_native"
-    assert config.load_config()["compression"][key] == "auto"
+    assert config.load_config()["compression"][key] is False  # fork R6; upstream ships "auto"
     for value, expected in [("false", False), ("true", True), ("auto", "auto")]:
         config.set_config_value(f"compression.{key}", value)
         assert config.load_config()["compression"][key] == expected

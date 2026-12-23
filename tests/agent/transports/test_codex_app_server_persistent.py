@@ -760,7 +760,7 @@ def test_persistent_turn_failure_never_activates_a_fallback():
 
     tried: list = []
     agent = _agent(_has_pending_fallback=lambda: True, _try_activate_fallback=lambda **kw: tried.append(kw) or True,
-                   _buffer_diagnostic_status=lambda *a: None)
+                   _buffer_diagnostic_status=lambda *a: None, log_prefix="")
     assert activate_codex_app_server_fallback(agent, {"error": "rate limit exceeded"}) is False
     assert tried == []
     agent.reasoning_config = {"enabled": True, "effort": "medium"}

@@ -1827,6 +1827,14 @@ def _status_403(c: _Ctx) -> Verdict:
     # wrapped in ``type=server_error`` needs rotation or WAF fallback, not a
     # retry loop on the same credential.
     xai_spend = c.provider_slug == "xai-oauth" and c.code == _XAI_SPENDING_LIMIT_ERROR_CODE
+    # Periodic subscription quota wall wearing an AUTH status (fork, 2026-09-29, kimi via cpa: ``403
+    # access_terminated_error "You've reached your 5-hour usage limit. Your quota will reset
+    # ..."``) fell into the bare-403 ``auth`` bucket and announced "(auth refresh)". A named usage
+    # limit plus a reset signal is a quota, never an auth fault. Same shape as a quota 429. Before the
+    # permission-type rule (a relay types the same wall ``permission_error``) and the wall words, which also
+    # name daily/weekly windows; it declines every billing phrase itself.
+    if not xai_spend and _is_periodic_quota_wall(c):
+        return _V_RATE_LIMIT
     # A provider's own structured spending-limit code outranks its type label; anything else that
     # calls itself a permission refusal is an access-control block — a different provider or a key
     # with the right allowance can serve it, the credential in hand never did anything wrong.
@@ -1834,13 +1842,6 @@ def _status_403(c: _Ctx) -> Verdict:
     # specific cause, and a reasoning refusal must stop rather than fall back.
     if not xai_spend and _permission_refusal_403(c):
         return _region_403(c) or _reasoning_403(c) or _V_POLICY_BLOCKED
-    # Periodic subscription quota wall wearing an AUTH status (fork, 2026-09-29, kimi via cpa: ``403
-    # access_terminated_error "You've reached your 5-hour usage limit. Your quota will reset
-    # ..."``) fell into the bare-403 ``auth`` bucket and announced "(auth refresh)". A named usage
-    # limit plus a reset signal is a quota, never an auth fault. Same shape as a quota 429. Before the
-    # wall words, which also name daily/weekly windows; it declines every billing phrase itself.
-    if not xai_spend and _is_periodic_quota_wall(c):
-        return _V_RATE_LIMIT
     billing = xai_spend or any(p in c.msg for p in _403_404_WALL_PATTERNS)
     if billing:
         return _V_BILLING

@@ -100,7 +100,7 @@ AGENT_RUNTIME_POST_HOOK_TOOL_NAMES = frozenset({
     "todo_list", "session_search", "memory", "clarify", "read_terminal", "desktop_preview",
     "drive_preview", "annotate_preview", "read_window_below", "manage_connections", "manage_catalog", "setup_mcp",
     "gui_tour", "set_theme", "setup_beat",
-    "delegate_task",
+    "delegate_task", "browser_vault", "video_read",
     # Fork (parity 2026-08-29): ``message_agent`` (Bot Mode teammate DM) is an inline tool that
     # emits its own post_tool_call hook like its siblings, so it is declared here; the fork drift
     # guard (TestAgentRuntimePostHookOwnershipSync) keeps this set in step with the inline table.

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -36,6 +37,11 @@ from agent.confab_notice import (
     is_metadata_only_tool_notice,
 )
 from hermes_state import SessionDB
+
+
+def _sans_archive_paths(content):
+    """The builtin summary lists the archived tool outputs by file path, and each arm archives its own files."""
+    return re.sub(r"\S*/pruned/\S+", "<archive>", content) if isinstance(content, str) else content
 
 VALID_NOTICE = {
     "version": 1,
@@ -412,7 +418,7 @@ class TestConfabNoticeEndToEnd:
         assert ids(event2) == ids(control2)
         assert ids([m for m in event_rows if not is_metadata_only_tool_notice(m)]) == ids(control_rows)
         def transcript(rows):
-            return [(m.get("role"), m.get("content"), m.get("tool_calls"), m.get("tool_call_id"))
+            return [(m.get("role"), _sans_archive_paths(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
                     for m in rows if not is_metadata_only_tool_notice(m)]
         assert transcript(event_rows) == transcript(control_rows)
         assert transcript(event1) == transcript(control1)
@@ -518,7 +524,7 @@ class TestConfabNoticeEndToEnd:
         control1, control2, control_rows = run("control")
         event1, event2, event_rows = run("event")
         def projection(rows):
-            return [(m.get("role"), m.get("content"), m.get("tool_calls"), m.get("tool_call_id"))
+            return [(m.get("role"), _sans_archive_paths(m.get("content")), m.get("tool_calls"), m.get("tool_call_id"))
                     for m in rows if not is_metadata_only_tool_notice(m)]
         assert projection(event1) == projection(control1)
         assert projection(event2) == projection(control2)

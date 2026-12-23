@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import agent.subagents.spawn as dt
-from agent.subagents import dispatch_receipts
+from agent.subagents import background, dispatch_receipts
 from tests.tools.test_delegate import _make_mock_parent
 
 
@@ -33,13 +33,15 @@ def spawns(tmp_path, monkeypatch):
     monkeypatch.setattr("tools.delegate_task_tool.session_joins_delegation", lambda _p: False)
     state: dict = {"units": [], "gate": None}
 
-    def hand_off(call, fields, registration, unit):
+    def hand_off(*, delegation_id=None, **_kw):
         if state["gate"] is not None:
             state["gate"].wait(5)  # admission still in flight
-        state["units"].append(unit.unit_id)
-        return {"status": "dispatched", "delegation_id": unit.unit_id}
+        delegation_id = delegation_id or background._new_delegation_id()
+        state["units"].append(delegation_id)
+        return {"status": "dispatched", "delegation_id": delegation_id}
 
-    monkeypatch.setattr("agent.subagents.batch._hand_off", hand_off)
+    # The fork's whole-function dispatch hands the unit to the registry here (upstream: ``batch._hand_off``).
+    monkeypatch.setattr(background, "dispatch_async_delegation_batch", hand_off)
     return state
 
 
@@ -323,16 +325,19 @@ def test_build_children_failure_releases_claim_for_same_id_retry(spawns, monkeyp
     import pytest
     from agent.subagents import spawn as spawn_mod
 
-    orig_build = spawn_mod._build_children
+    orig_build = spawn_mod._build_child_agent  # the fork builds children inline: one call per task
     parent = _parent("sess-build-retry")
 
     # 1. Returned construction error
-    monkeypatch.setattr(spawn_mod, "_build_children", lambda *a, **kw: ([], "transient child init failure"))
+    def _refuse(*a, **kw):
+        raise ValueError("transient child init failure")
+
+    monkeypatch.setattr(spawn_mod, "_build_child_agent", _refuse)
     err = _delegate(parent, "call_build_err")
     assert "transient child init failure" in err.get("error", "")
     assert len(spawns["units"]) == 0
 
-    monkeypatch.setattr(spawn_mod, "_build_children", orig_build)
+    monkeypatch.setattr(spawn_mod, "_build_child_agent", orig_build)
     ok = _delegate(parent, "call_build_err")
     assert ok.get("status") == "dispatched" and ok.get("replayed") is not True
     assert len(spawns["units"]) == 1
@@ -341,12 +346,12 @@ def test_build_children_failure_releases_claim_for_same_id_retry(spawns, monkeyp
     def _boom(*a, **kw):
         raise RuntimeError("boom during build")
 
-    monkeypatch.setattr(spawn_mod, "_build_children", _boom)
+    monkeypatch.setattr(spawn_mod, "_build_child_agent", _boom)
     with pytest.raises(RuntimeError, match="boom during build"):
         _delegate(parent, "call_build_exc")
     assert len(spawns["units"]) == 1
 
-    monkeypatch.setattr(spawn_mod, "_build_children", orig_build)
+    monkeypatch.setattr(spawn_mod, "_build_child_agent", orig_build)
     ok2 = _delegate(parent, "call_build_exc")
     assert ok2.get("status") == "dispatched" and ok2.get("replayed") is not True
     assert len(spawns["units"]) == 2
@@ -358,20 +363,20 @@ def test_whole_call_admission_failed_releases_claim_but_partial_dispatch_replays
     import json
     from agent.subagents import spawn as spawn_mod
 
-    orig_run_batch = spawn_mod._run_batch
+    orig_hand_off = background.dispatch_async_delegation_batch
     parent = _parent("sess-admit-retry")
 
     # 1. Whole-call first-unit admission_failed rejection -> claim released -> retry succeeds
     monkeypatch.setattr(
-        spawn_mod,
-        "_run_batch",
-        lambda _batch, _bg: json.dumps({"error": "ledger unavailable", "status": "rejected", "reason": "admission_failed"}),
+        background,
+        "dispatch_async_delegation_batch",
+        lambda **_kw: {"error": "ledger unavailable", "status": "rejected", "reason": "admission_failed"},
     )
     rej = _delegate(parent, "call_admit_rej")
     assert rej.get("status") == "rejected" and rej.get("reason") == "admission_failed"
     assert len(spawns["units"]) == 0
 
-    monkeypatch.setattr(spawn_mod, "_run_batch", orig_run_batch)
+    monkeypatch.setattr(background, "dispatch_async_delegation_batch", orig_hand_off)
     ok = _delegate(parent, "call_admit_rej")
     assert ok.get("status") == "dispatched" and ok.get("replayed") is not True
     assert len(spawns["units"]) == 1
@@ -379,7 +384,7 @@ def test_whole_call_admission_failed_releases_claim_but_partial_dispatch_replays
     # 2. Partial dispatch (first unit started, second refused) -> stays admitted -> same-ID retry replays
     partial_calls = []
 
-    def _partial_batch(_batch, _bg):
+    def _partial_batch(*_a, **_kw):
         partial_calls.append(1)
         return json.dumps({
             "status": "dispatched",
@@ -387,7 +392,7 @@ def test_whole_call_admission_failed_releases_claim_but_partial_dispatch_replays
             "error": "second unit admission_failed",
         })
 
-    monkeypatch.setattr(spawn_mod, "_run_batch", _partial_batch)
+    monkeypatch.setattr(spawn_mod, "_delegate_task_impl", _partial_batch)
     first_partial = _delegate(parent, "call_partial_admit")
     assert first_partial["delegation_id"] == "deleg_partial_1"
     replay_partial = _delegate(parent, "call_partial_admit")

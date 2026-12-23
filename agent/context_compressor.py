@@ -5311,14 +5311,13 @@ Write only the summary body. Do not include any preamble or prefix."""
             # Anthropic/Bedrock: summary must lead the first visible message; the real request
             # follows the end marker.
             prefix, suffix = summary + "\n\n" + _SUMMARY_END_MARKER + "\n\n", ""
-            msg["content"] = _append_text_to_content(old_content, prefix, prepend=True)
+            msg["content"] = _append_text_to_content(old_content, prefix, prepend=True)  # sidecar-exempt: carried below
         else:
             # Old tail content is kept as delimited reference BEFORE the summary; the end marker goes last.
             prefix = _MERGED_PRIOR_CONTEXT_HEADER + "\n"
             suffix = "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n" + summary + "\n\n" + _SUMMARY_END_MARKER
-            drop_stale_api_content(msg)
             msg["content"] = _append_text_to_content(
-                _append_text_to_content(old_content, suffix, prepend=False), prefix, prepend=True,
+                _append_text_to_content(old_content, suffix, prepend=False), prefix, prepend=True,  # sidecar-exempt: carry_summary_into_replay_sidecars below
             )
         # Frontends use this to detect a summary-prefixed message.
         msg[COMPRESSED_SUMMARY_METADATA_KEY], msg[COMPRESSED_SUMMARY_HAS_USER_TURN_KEY] = True, bool(self._summary_has_user_turn)
