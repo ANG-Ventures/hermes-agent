@@ -201,6 +201,31 @@ def test_lane_pin_capacity_episode_returns_after_cooldown(tmp_path):
     assert "capacity cooldown passed" in rider and "quota" not in rider
 
 
+@pytest.mark.parametrize("own_url,returns", [
+    ("http://127.0.0.1:18810/anthropic", True),    # the apr relay, with the pin header
+    ("http://10.0.0.9:18801/anthropic", False),    # its own box: a direct pin's warm-seat rule stands
+])
+def test_box_pin_name_returns_after_capacity_cooldown_only_when_the_relay_serves_it(
+        monkeypatch, own_url, returns):
+    """``claude-apx-0`` reads as a direct pin by name, but refused by the relay (``fable_reserved``)
+    with no earlier primary success and a warm fallback it had no way back."""
+    from agent.fork_ext import relay_headers as rh
+
+    urls = {"claude-apr": "http://127.0.0.1:18810/anthropic", "claude-apx-0": own_url}
+    monkeypatch.setattr(rh, "_provider_base_url", urls.get)
+    rh.reset_affinity_relay_origins()
+    now = 1_800_000_000.0
+    try:
+        held, after = (fp.restore_allowed(
+            _pin_state("pool_pressure", now, until_epoch=until), now, probe=True,
+            primary_provider="claude-apx-0", direct_pin_benched=lambda: False)
+            for until in (now + 60, now - 1))
+    finally:
+        rh.reset_affinity_relay_origins()
+    assert not held.allowed
+    assert (after.allowed, after.branch) == ((True, fp.PIN_COOLDOWN_BRANCH) if returns else (False, None)), after
+
+
 @pytest.mark.usefixtures("no_endpoint_probes")
 def test_lane_pin_repeated_capacity_refusal_keeps_the_sticky_cooldown(wired, monkeypatch):
     """The live agent, refused again and again with the identical 503: the same-error backoff

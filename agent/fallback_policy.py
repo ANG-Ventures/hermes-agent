@@ -84,7 +84,8 @@ USER_ROUTE_BRANCH = "user_route"
 # /eligibility, not a direct pin): once the cooldown passes, the primary is
 # retried; a seat still out refuses at once and re-arms the cooldown (t_b163e2e6).
 # pool_pressure: claude-dtlx-0, "pinned sub unavailable: capacity", 5 min cooldown,
-# held 3 h 10 min on its fallback (2026-12-08, t_50251747).
+# held 3 h 10 min on its fallback (2026-12-08, t_50251747). A box-pin name that dials the
+# relay (``claude-apx-0``) is refused for capacity by that relay, so it returns the same way.
 PIN_COOLDOWN_BRANCH = "pin_cooldown"
 PIN_COOLDOWN_CLASSES = frozenset({"quota_seat", "quota_model", "pool_pressure"})
 # The credit-lane relay (claude-elr, openai-elr, or any name it is configured
@@ -957,11 +958,12 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
                         f"transient cause ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
     _pin = primary_provider or state.primary_provider
-    if (state.cls in PIN_COOLDOWN_CLASSES and is_relay_pinned(_pin)
-            and not has_seat_signal(_pin)):
-        return Decision(True, PIN_COOLDOWN_BRANCH,
-                        f"pinned seat refused ({state.cls}); cooldown elapsed, "
-                        "primary has no seat signal")
+    if state.cls in PIN_COOLDOWN_CLASSES and is_relay_pinned(_pin):
+        from agent.fork_ext.relay_headers import pool_capability_lane
+
+        if not has_seat_signal(_pin) or (state.cls == "pool_pressure" and pool_capability_lane(_pin)):
+            return Decision(True, PIN_COOLDOWN_BRANCH,
+                            f"pinned seat refused ({state.cls}); cooldown elapsed")
     if state.cls in CREDIT_COOLDOWN_CLASSES and state.credit_code:
         return Decision(True, CREDIT_COOLDOWN_BRANCH,
                         f"credit lane ({state.cls}); cooldown elapsed, "
