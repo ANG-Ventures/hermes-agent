@@ -298,8 +298,8 @@ def tail_preview(session_id: str, max_len: int = 240) -> Dict[str, Any]:
 
 
 def plan_undo(
-    msgs: List[Dict[str, Any]], n: int
-) -> tuple[Optional[int], Optional[Dict[str, Any]], bool]:
+    msgs: list[dict[str, Any]], n: int
+) -> tuple[Optional[int], Optional[dict[str, Any]], bool]:
     """Where undoing ``n`` half-turns of the active ``msgs`` cuts.
 
     Returns ``(target_id, target_row, preserve_handoff)``; ``target_id`` is None
