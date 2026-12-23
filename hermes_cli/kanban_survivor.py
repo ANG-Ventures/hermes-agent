@@ -517,6 +517,13 @@ def _status_fingerprint(repo, recs):
     return out
 
 
+def _repo_state(repo):
+    """HEAD, status and dirty-file stats of ``repo``, read now: what a deletion compares before and after."""
+    _STATUS_CACHE.pop(os.fspath(repo), None)
+    head = _git(repo, "rev-parse", "HEAD", check=False).stdout
+    return head, list(_status_records(repo)), _STAT_CACHE[os.fspath(repo)]
+
+
 def _residue_only(repo):
     """True when `repo` is dirty ONLY with untracked residue: no tracked change, no other untracked
     entry, no nested repository under a residue dir, no skip-worktree / assume-unchanged flag (status
@@ -4337,7 +4344,7 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
             repos = _repos(workspace)
             if worktree_root is None:
                 prove_local(workspace, "config", repos)  # before this deletion runs any git in the tree
-            heads = [_git(repo, "rev-parse", "HEAD", check=False).stdout for repo in repos]
+            before = {repo: _repo_state(repo) for repo in repos}
             preserve(conn, task_id, cleanup=True, workspace=workspace)
             push_unpushed_survivor(conn, task_id, workspace)
             if worktree_root is None:
@@ -4345,22 +4352,13 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
                 # never looked at keeps the tree, with the reason on the card (t_75cd16e1). A linked worktree
                 # is git's to remove: its refs live in the repository that stays.
                 prove_local(workspace, "saved", repos)
-            # Prism 1ad439690afa: the capture + push took time after the proof's status read. Re-read
-            # every repository ONCE more, uncached, right before the bytes go, and compare it to what
-            # the capture saw: a NEW or CHANGED entry is work that landed after the proof (the captured
-            # dirt itself is covered by the patch just preserved, so equality is the test, not residue).
-            before = {k: list(v) for k, v in _STATUS_CACHE.items()}
-            before_fp = dict(_STAT_CACHE)
-            _STATUS_CACHE.clear()
-            _STAT_CACHE.clear()
-            if (_repos(workspace) != repos
-                    or [_git(repo, "rev-parse", "HEAD", check=False).stdout for repo in repos] != heads):
-                raise SurvivorUnavailable("survivor_unavailable: workspace changed after its proof (a new commit "
-                                          "or repository)")
+            # Prism 1ad439690afa, 9d754ab203e9: the capture, the push and the proof took time, most of it on the
+            # network. Read every repository ONCE more, right before the bytes go: any difference is work that
+            # landed since (the dirt itself is covered by the patch, so equality is the test, not residue).
+            if _repos(workspace) != repos:
+                raise SurvivorUnavailable("survivor_unavailable: workspace changed after its proof (new repository)")
             for repo in repos:
-                k = os.fspath(repo)
-                seen = before.get(k)
-                if _status_records(repo) != seen or _STAT_CACHE.get(k) != before_fp.get(k):
+                if _repo_state(repo) != before[repo]:
                     raise SurvivorUnavailable(
                         "survivor_unavailable: workspace changed after its proof "
                         f"({str(repo.relative_to(workspace)) or '.'})")
