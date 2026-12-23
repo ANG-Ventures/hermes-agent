@@ -615,8 +615,12 @@ def worker_handoff_verdict(o) -> str:
     first = o.runs[o.card1][0] if o.runs[o.card1] else {}
     first_log = o.held_worker_first_log or ""
     if first.get("outcome") == "crashed":
-        m = _CANNOT_IMPORT.search(first_log)
         sid = re.search(r"(?m)^Session:\s*(\S+)", first_log)
+        # The failed import can reach the model as a tool error it answers over, so the worker's own log
+        # ends in its reply; the traceback is then only in errors.log.
+        m = _CANNOT_IMPORT.search(first_log) or (sid and next(filter(None, (
+            _CANNOT_IMPORT.search(r) for r in re.split(r"(?m)^(?=\d{4}-\d{2}-\d{2} )", o.errors_log or "")
+            if f"[{sid.group(1)}]" in r)), None))
         if m:
             name, module = m.group(1), m.group(2)
             inline = "agent/tool_executor.py" in first_log and f"ImportError: {m.group(0)}" in first_log
