@@ -391,8 +391,8 @@ def test_timer_turn_still_wakes_when_another_session_replaced_the_timer(env):
     tid = ev.metadata[fresh.META_KEY][0]["task_id"]
     with kb.connect_closing() as conn, kb.write_txn(conn):
         kb._append_event(conn, tid, "scheduled", {"until": None})
-        conn.execute("UPDATE task_events SET actor_session_id = 'some-other-session' "
-                     "WHERE id = (SELECT MAX(id) FROM task_events)")
+        conn.execute("UPDATE task_events SET actor_session_id = 'some-other-session', created_at = ? "
+                     "WHERE id = (SELECT MAX(id) FROM task_events)", (_enq(ev) + 10,))
     assert fresh.filter_event(ev) is False
 
 
