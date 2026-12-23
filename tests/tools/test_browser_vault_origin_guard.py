@@ -12,6 +12,7 @@ secret-bearing evaluation). Secrets are dummy values in a temporary local vault.
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -81,6 +82,16 @@ class _RecordingBackend(LocalLoginBackend):
         return super().resolve_secret(handle)
 
 
+@pytest.fixture(autouse=True)
+def unbound_unit_subject(monkeypatch):
+    """The page is a stand-in, so run below the fork's document binding (exercised with Chromium in
+    test_browser_vault_target): the origin guard is what is under test."""
+    from tools import browser_vault_tool
+
+    for name in ("browser_vault_fill", "browser_vault_save_login", "browser_vault_enter_code"):
+        monkeypatch.setattr(browser_vault_tool, name, getattr(browser_vault_tool, name).__wrapped__)
+
+
 @pytest.fixture()
 def vault(tmp_path):
     from agent import redact
@@ -101,10 +112,14 @@ def vault(tmp_path):
         redact.clear_vault_redaction_values()
 
 
+@contextmanager
 def _on_page(page: _FakePage):
     from tools import browser_vault_tool
 
-    return patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page)
+    with patch.object(browser_vault_tool, "_ensure_supervisor", return_value=page), \
+         patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as registry:  # the fork's origin/inspection reads
+        registry.get.return_value = page
+        yield
 
 
 def _login(store, origin="https://bank.example", otp=True):

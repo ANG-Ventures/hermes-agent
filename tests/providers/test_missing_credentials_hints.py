@@ -7,6 +7,7 @@ import pytest
 
 from agent.acp_client import ACPClient
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 _HINT = "Run `fake-cli login` to sign in."
 
@@ -24,14 +25,16 @@ def hinted_provider(tmp_path, monkeypatch):
     import providers
     from hermes_cli.auth import PROVIDER_REGISTRY, ProviderConfig
 
+    keep_generation(monkeypatch)  # the fork's registry is additive: monkeypatch.setitem cannot undo a new row
+
     def install(profile_cls):
         profile = profile_cls(name="fake-hinted", auth_type="api_key", env_vars=("FAKE_HINTED_KEY",),
                               base_url="https://api.fake-hinted.test/v1")
         monkeypatch.setattr(providers, "get_provider_profile",
                             lambda name: profile if name == "fake-hinted" else None)
-        monkeypatch.setitem(PROVIDER_REGISTRY, "fake-hinted", ProviderConfig(
+        PROVIDER_REGISTRY["fake-hinted"] = ProviderConfig(
             id="fake-hinted", name="Fake", auth_type="api_key", inference_base_url=profile.base_url,
-            api_key_env_vars=("FAKE_HINTED_KEY",)))
+            api_key_env_vars=("FAKE_HINTED_KEY",))
         return profile
     return install
 
