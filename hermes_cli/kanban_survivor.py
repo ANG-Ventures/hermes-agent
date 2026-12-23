@@ -4141,7 +4141,16 @@ def prove(d):
 def lent(p):
  for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
   for s in('*/','*/*/','*/*/*/'):
-   for a in(*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')):
+   A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
+   for g in w.glob(s+'.git'):
+    if not g.is_file():continue
+    try:
+     D=g.parent/os.fsdecode(g.read_bytes())[8:].rstrip('\r\n')
+     if os.path.isfile(D/'commondir'):D/=os.fsdecode((D/'commondir').read_bytes()).rstrip('\r\n')
+    except FileNotFoundError:continue
+    a=D/'objects/info/alternates'
+    if os.path.exists(a):A.append(a)
+   for a in A:
     try:L=os.fsdecode(a.read_bytes()).split('\n')
     except FileNotFoundError:continue
     if any((os.path.realpath(a.parents[1]/l.strip('"'))+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
