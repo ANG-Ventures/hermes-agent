@@ -145,4 +145,4 @@ def relabel_client_history(history: list) -> list:
     return [dict(row, content=relabel_route_note_content(row["content"]))
             if isinstance(row, dict) and row.get("role") == "user" and "content" in row
             and row.get("display_kind") != ROUTE_NOTE_DISPLAY_KIND else row
-            for row in history]
+            for row in history]  # sidecar-exempt: user rows supplied by the client

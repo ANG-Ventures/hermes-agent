@@ -29,13 +29,41 @@ timestamp) and show in the gate detail as "acknowledged".
 
 ## canary-lane and parity-pr-check (the parity-merge gate)
 
-`python -m scripts.hermes_parity canary-lane [--group plain|ptb] [--changed-from <base>]`
-runs every nodeid registered in `docs/sync/fork-features.json`, one pytest process
-per test file, and reads each item's outcome. Passed or strict-xfailed = covered.
-Failed = RED. Skipped on this platform = RED (not covered; a skipped member of a
-file/class registration is a WARN while a sibling runs). Not collected = RED
-("repoint or record coverage_gap"). `*_ptb.py` nodeids need a real
-python-telegram-bot interpreter (`--ptb-python`, or `--group ptb` under one).
+`python -m scripts.hermes_parity canary-lane --ptb-python <python with python-telegram-bot> [--json <file>]`
+runs every test id of `docs/sync/fork-features.json` and of the lane manifests
+(`docs/sync/review/canary-lanes-*/lane-*.json`) and reads each item's outcome.
+Passed or strict-xfailed = covered. Failed, or a non-strict xfail = RED. Not
+collected = RED ("repoint or record coverage_gap"). Skipped = RED unless
+`docs/sync/fork-canary-skip-allow.txt` names that exact test with a known platform
+and a reason. An input that names no test is RED too: an empty or unreadable
+registry or lane manifest, a row without ids, or a lane manifest that is missing
+from the tree or from `docs/sync/fork-canary-manifests.txt`. Every new lane manifest
+needs its own line there, in the same change, or the lane is red.
+Two shapes: `tests/fork_canaries` as one pytest process
+(`--group dir`: a canary that only passes or fails beside its neighbours shows up
+there), every other id one process per file (`--group files`, which CI splits with
+`--part K/N`).
+Files that need a real python-telegram-bot run under `--ptb-python` (`--group ptb`
+when the current interpreter has it). The last lines are a JSON record and
+GREEN/RED; exit 1 on RED.
+
+Where each registered id runs, by the platform word of its line in the skip list:
+
+| Platform | Runs | When |
+|---|---|---|
+| none (no line) | Linux CI, `fork-canary-lane.yml` | every pull request and push to `main`, `sync/**`, `parity/**` |
+| `sqlite-wal` | Linux CI (its Python has a safe SQLite) | the same |
+| `macos` | the Mac Studio's deploy gate, hermes-home `fleet/continuity-regression.sh` | every deploy and every night |
+| `fleet-host` | the same Studio step, with files of hermes-home and the fleet skills | every deploy and every night |
+| `windows` | nowhere: no fleet gateway runs on Windows | never |
+| `load-dependent` | Linux CI when the runner is quiet; not a canary, on its way out of the registry | sometimes |
+
+The Studio step is `canary-lane --only-platform macos --only-platform fleet-host
+--home-checkout <hermes-home repository>`. It runs exactly those entries under a
+throwaway `HOME`, reads hermes-home from its commits (the vendored files at the commit
+`VENDORED.json` pins), and a skip there is RED. A package or tool the Linux runner can
+have is installed in the workflow, never listed.
+
 With `--changed-from`/`--changed-file-list` it prints `not affected` and exits 0
 when the change touches no registry input, canary, registered test file or
 registered `paths` glob.
@@ -46,7 +74,9 @@ heads, "parity sync" / "upstream sync" titles, > 1,000 commits). Every commit th
 branch itself authored whose subject says fix/restore/regress and that changes
 code outside `tests/` must touch a test file a registry entry names at the head,
 or carry `Canary-Exempt: <reason>` (printed, never silent). Both run in
-`.github/workflows/fork-canary-lane.yml`.
+`.github/workflows/fork-canary-lane.yml`, on every pull request and on pushes to
+`main`, `sync/**` and `parity/**`. A red there is advisory (a warning on a green
+check) until the repository variable `FORK_CANARY_GATE` is `required`.
 
 ## status
 

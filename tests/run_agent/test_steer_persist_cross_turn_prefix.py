@@ -214,6 +214,28 @@ def test_every_replacement_of_a_flushed_tool_row_reaches_its_row_only(tmp_path):
         db.close()
 
 
+def test_a_replacement_that_reaches_no_row_is_logged_once(tmp_path, caplog):
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "norow")
+    try:
+        rows = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]},
+            make_tool_result_message("web_search", "full output", "c1"),
+        ]
+        agent._flush_messages_to_session_db(rows)
+        assert db.deactivate_message("norow", db.get_messages("norow")[-1]["id"]) == 1
+        rows[2]["content"] = "spill reference"
+        for _ in range(3):
+            agent._flush_messages_to_session_db(rows)
+        warned = [r for r in caplog.records if "matched no active row" in r.getMessage()]
+        assert len(warned) == 1, "a lost sidecar must be visible, and only once"
+    finally:
+        db.close()
+        caplog.clear()  # the autouse guard fails any other test that logs this
+
+
 def test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar():
     """Dedupe, demotion and salvage replace the body; a kept sidecar would replay instead of it."""
     def tool(call_id):

@@ -2435,9 +2435,9 @@ def _bounded_recent_json(response: dict[str, Any], sections: list[dict[str, Any]
                 midpoint = (low + high) // 2
                 candidate = dict(section)
                 if segments is None or midpoint <= 0 or midpoint >= len(content):
-                    candidate["content"] = content[:midpoint]
+                    candidate["content"] = content[:midpoint]  # sidecar-exempt: lcm tool result item, not a message
                 else:
-                    candidate["content"] = _lcm_secret_mask.masked_page(
+                    candidate["content"] = _lcm_secret_mask.masked_page(  # sidecar-exempt: lcm tool result item, not a message
                         content, segments, 0, lambda _view, n=midpoint: n
                     ).text
                 candidate["content_truncated"] = midpoint < len(content)

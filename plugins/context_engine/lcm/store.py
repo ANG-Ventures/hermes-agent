@@ -1999,7 +1999,7 @@ class MessageStore:
         ]
         d = dict(zip(cols, row[:len(cols)]))
         d["source"] = _normalize_source_value(d.get("source"))
-        d["content"] = self._cipher.decrypt_text(d.get("content"), field="content")
+        d["content"] = self._cipher.decrypt_text(d.get("content"), field="content")  # sidecar-exempt: LCM store row, it has no sidecar column
         d["tool_calls"] = self._cipher.decrypt_text(d.get("tool_calls"), field="tool_calls")
         d["conversation_id"] = _normalize_conversation_id_value(d.get("conversation_id"))
         # Deserialize tool_calls JSON

@@ -1111,19 +1111,35 @@ def test_hygiene_pre_identity_still_holds():
     assert abs(lhs - stats.pre_tokens) <= 8, (lhs, stats.pre_tokens)
 
 
-@pytest.mark.allow_real_home_io  # deliberate read-only replay against the live lcm.db (skips when absent)
-def test_postfix_reconciles_real_session_sanitized_tail():
+def _lcm_db(tmp_path) -> str:
+    """The live lcm.db; without one (CI, a sandboxed home) the same tables from the committed real-shape session,
+    repeated to pass the replays' 200-message floor."""
+    import sqlite3
+    live = os.path.expanduser("~/.hermes/lcm.db")
+    if os.path.exists(live):
+        return live
+    with open(os.path.join(os.path.dirname(__file__), "fixtures", "hygiene_reconcile_real_shape.json"),
+              encoding="utf-8") as fh:
+        messages = json.load(fh)["messages"] * 2
+    con = sqlite3.connect(tmp_path / "lcm.db")
+    with con:
+        con.execute("CREATE TABLE messages (store_id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+        con.executemany("INSERT INTO messages (session_id, role, content) VALUES ('fixture', ?, ?)",
+                        [(m["role"], m["content"]) for m in messages])
+    con.close()
+    return str(tmp_path / "lcm.db")
+
+
+@pytest.mark.allow_real_home_io  # deliberate read-only replay against the live lcm.db, where there is one
+def test_postfix_reconciles_real_session_sanitized_tail(tmp_path):
     """Real-session replay oracle (Pass-2 bpp B2 — replaces the v0.2 tautology).
     Load a real session from the live lcm.db, build a SANITIZED kept tail
     (assistant content cleaned so it no longer signature-matches raw — the real
     LCM behavior), and assert the fix reconciles, with kept measured over the
-    ACTUAL comp rows (not post-summary-anchor). Skips when no lcm.db (CI)."""
-    import os, sqlite3
+    ACTUAL comp rows (not post-summary-anchor)."""
+    import sqlite3
     from agent.compaction_stats import build_hygiene_stats, hygiene_eligible_msgs
-    db = os.path.expanduser("~/.hermes/lcm.db")
-    if not os.path.exists(db):
-        import pytest
-        pytest.skip("no local lcm.db (CI / fresh checkout)")
+    db = _lcm_db(tmp_path)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         row = con.execute(
@@ -1198,17 +1214,14 @@ def test_text_part_type_sets_agree_across_sites():
     assert set(api_set) == canonical
 
 
-@pytest.mark.allow_real_home_io  # deliberate read-only replay against the live lcm.db (skips when absent)
-def test_preaxis_reconciles_on_real_sessions():
+@pytest.mark.allow_real_home_io  # deliberate read-only replay against the live lcm.db, where there is one
+def test_preaxis_reconciles_on_real_sessions(tmp_path):
     """Codifies the §0.13 investigation: the PRE identity holds on real sessions —
     the 00:48 179K gap is NOT a live bug. Guards a future regression that would
     make the pre partition non-exhaustive."""
-    import os, sqlite3
+    import sqlite3
     from agent.compaction_stats import build_hygiene_stats, hygiene_eligible_msgs
-    db = os.path.expanduser("~/.hermes/lcm.db")
-    if not os.path.exists(db):
-        import pytest
-        pytest.skip("no local lcm.db")
+    db = _lcm_db(tmp_path)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         rows = con.execute(

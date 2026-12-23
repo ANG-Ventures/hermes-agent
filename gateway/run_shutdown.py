@@ -1406,13 +1406,40 @@ class GatewayShutdownMixin:
                 logger.debug(
                     "Deferred agent worker%s finished with an error: %s", f" ({context})" if context else "", exc,
                 )
-            await self._cleanup_agent_resources_off_loop(agent, context=context)
+            await self._cleanup_agent_resources_off_loop(agent, context=context, release_only=True)
 
         self._track_deferred_agent_worker(future, agent)
         tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
         if tasks is None:
             tasks = self._deferred_agent_cleanup_tasks = set()
         self._track_task_in(tasks, asyncio.create_task(_cleanup_when_done()))
+
+    async def _build_agent_off_loop(self, build: Callable[[], Any], *, context: str) -> Any:
+        """Run a throwaway-agent constructor in a worker thread, inside the caller's contextvars.
+
+        The build is visible to the shutdown drain. When the awaiting turn is cancelled mid-build the
+        thread still finishes an agent nobody owns: release it then."""
+        future = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, build)
+        self._track_deferred_agent_worker(future, None)
+
+        async def _release_abandoned() -> None:
+            try:
+                agent = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                return  # loop shutdown; the build may still be running
+            except Exception as exc:
+                logger.debug("Abandoned agent build (%s) failed: %s", context, exc)
+                return
+            await self._cleanup_agent_resources_off_loop(agent, context=context, release_only=True)
+
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
+            if tasks is None:
+                tasks = self._deferred_agent_cleanup_tasks = set()
+            self._track_task_in(tasks, asyncio.create_task(_release_abandoned()))
+            raise
 
     async def _finalize_session_off_loop(
         self, *, session_id: Any, platform: str, reason: str, session_key: Optional[str] = None, **extra: Any,
@@ -1440,9 +1467,10 @@ class GatewayShutdownMixin:
             logger.debug("Session finalize hooks (%s, reason=%s) failed: %s", session_id, reason, finalize_exc)
 
     async def _cleanup_agent_resources_off_loop(
-        self, agent: Any, *, context: str = "", session_key: Optional[str] = None,
+        self, agent: Any, *, context: str = "", session_key: Optional[str] = None, release_only: bool = False,
     ) -> None:
         """Run _cleanup_agent_resources in a worker thread, bounded; on timeout the worker is left alone.
+        ``release_only`` runs _release_late_agent instead: for an agent that outlived the turn that built it.
 
         The teardown fires the memory-provider lifecycle hooks (``flush_pending`` → ``on_session_end`` →
         ``shutdown`` → ``close``), which read credentials/home at call time. In-turn callers carry the
@@ -1456,10 +1484,11 @@ class GatewayShutdownMixin:
             with suppress(Exception):
                 agent._end_session_on_close = False
         ctx_label = f" ({context})" if context else ""
+        cleanup = self._release_late_agent if release_only else self._cleanup_agent_resources
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(
-                    self._run_release_in_profile_scope, self._cleanup_agent_resources, (agent,), session_key,
+                    self._run_release_in_profile_scope, cleanup, (agent,), session_key,
                 ),
                 timeout=self._CLEANUP_TIMEOUT_S,
             )
@@ -1470,6 +1499,15 @@ class GatewayShutdownMixin:
             )
         except Exception as cleanup_exc:
             logger.warning("Agent resource cleanup%s failed: %s (#53175)", ctx_label, cleanup_exc)
+
+    def _release_late_agent(self, agent: Any) -> None:
+        """Free only what ``agent`` itself holds. A newer turn may already run on its session, and close()
+        tears down by session id: that turn's browser, its sandbox and the context engine's session binding."""
+        with _log_suppressed(logging.DEBUG, "Late agent memory shutdown failed: %s"):
+            # No on_session_end: the session goes on. release_clients() keeps the providers, so stop them here.
+            if getattr(agent, "_memory_manager", None) is not None:
+                agent._memory_manager.shutdown_all()
+        self._release_evicted_agent_soft(agent)
 
     def _cleanup_agent_resources(self, agent: Any) -> None:
         """Best-effort cleanup for temporary or cached agent instances."""

@@ -23,6 +23,8 @@ import httpx
 
 from agent.errors import EmptyStreamError
 
+# sidecar-exempt-module: wire conversion of request copies, the sidecar was substituted before
+
 logger = logging.getLogger(__name__)
 
 _bedrock_runtime_client_cache: Dict[str, Any] = {}

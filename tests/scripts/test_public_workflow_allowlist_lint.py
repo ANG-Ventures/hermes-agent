@@ -1,4 +1,4 @@
-"""public-workflow-allowlist-lint (card t_868e850a): the public mirror runs only the 11 allowlisted workflows."""
+"""public-workflow-allowlist-lint (card t_868e850a): the public mirror runs only the allowlisted workflows."""
 from __future__ import annotations
 
 import importlib.util
@@ -14,6 +14,7 @@ EXPECTED = {
     "ci.yaml", "lint.yml", "js-tests.yml", "override-lint.yml", "docs-site-checks.yml",
     "case-collision-check.yml", "contributor-check.yml", "history-check.yml",
     "fleet-secret-scan.yml", "fleet-sast.yml", "cancel-superseded-pr-ci.yml",
+    "fork-canary-lane.yml",  # t_786d87c4: runs on every pull request, main and sync/parity push
 }
 
 
@@ -32,7 +33,7 @@ def tree(tmp_path):
     return tmp_path
 
 
-def test_allowlist_is_exactly_the_ruled_eleven():
+def test_allowlist_is_exactly_the_ruled_set():
     names = {p.rsplit("/", 1)[-1] for p in _mod().load_allowlist(ROOT)}
     assert names == EXPECTED
 

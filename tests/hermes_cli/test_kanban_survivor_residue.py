@@ -168,7 +168,11 @@ def db(tmp_path, monkeypatch):
     # text copy of the proof also accepts that prefix. The shipped proof has no hook that widens G.
     g = "G=('https://github.com/',"
     assert ks._REMOTE_PROOF.count(g) == 1
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, g + repr(str(tmp_path) + "/") + ","))
+    # The lender scan's second root is a real directory on fleet hosts; point it into tmp_path.
+    scratch = "Path('/srv/ci/scratch')"
+    assert ks._REMOTE_PROOF.count(scratch) == 1
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, g + repr(str(tmp_path) + "/") + ",")
+                        .replace(scratch, f"Path({str(tmp_path / 'ci-scratch')!r})"))
     yield c
     c.close()
 
@@ -299,6 +303,116 @@ def test_remote_live_process_in_the_tree_holds(db, tmp_path, monkeypatch):
     assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
     monkeypatch.setattr(ks, "_REMOTE_PROOF", shipped)
     assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+
+
+def _held(db):
+    return db.execute("SELECT held_reason FROM task_workspace_survivors").fetchone()[0]
+
+
+def test_remote_no_readable_cwd_holds(db, tmp_path, monkeypatch):
+    """t_e115e535: /proc is there but no process's cwd could be read: the live-process check saw nothing, keep."""
+    ws = remote_ws(tmp_path)
+    shipped = ks._REMOTE_PROOF
+    blind = shipped.replace("'/proc/self'", repr(str(tmp_path))).replace("os.listdir('/proc')", "['self']")
+    assert blind.count("['self']") == 1 and repr(str(tmp_path)) in blind
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", blind)
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "code.py").exists() and "live process check failed" in _held(db)
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", shipped)
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+
+
+@pytest.mark.parametrize("state", ["rebase", "am", "merge_autostash"])
+def test_remote_operation_in_progress_holds(db, tmp_path, state):
+    """t_e115e535: a stopped `rebase --autostash` is clean and pushed; the edits live only in .git/rebase-merge."""
+    ws = remote_ws(tmp_path)
+    (ws / "code.py").write_text("value = 2\n")
+    git(ws, "commit", "-qam", "second")
+    git(ws, "push", "-q", "origin", "HEAD:main")
+    if state == "rebase":
+        (ws / "code.py").write_text("ONLY COPY\n")
+        git(ws, "-c", "sequence.editor=echo break >", "rebase", "-q", "-i", "--autostash", "HEAD~1")
+        assert (ws / ".git" / "rebase-merge" / "autostash").exists()
+        assert git(ws, "stash", "list") == ""
+    elif state == "am":
+        (ws / ".git" / "rebase-apply").mkdir()
+    else:
+        (ws / ".git" / "MERGE_AUTOSTASH").write_text(git(ws, "rev-parse", "HEAD") + "\n")
+    assert git(ws, "status", "--porcelain") == ""
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "code.py").exists() and "is in progress" in _held(db)
+
+
+def test_remote_core_worktree_elsewhere_holds(db, tmp_path):
+    """t_e115e535: with core.worktree elsewhere, `git status` never sees the loose files in this tree."""
+    ws, other = remote_ws(tmp_path), tmp_path / "elsewhere"
+    other.mkdir()
+    shutil.copy(ws / "code.py", other / "code.py")
+    (ws / "only.txt").write_text("ONLY COPY\n")
+    git(ws, "config", "core.worktree", str(other))
+    assert git(ws, "status", "--porcelain") == ""
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "only.txt").exists() and "unsupported:core_worktree" in _held(db)
+    (ws / "only.txt").unlink()
+    git(ws, "config", "core.worktree", str(ws))  # control: names this very tree
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+
+
+@pytest.mark.parametrize("shape", ["blob", "tree", "annotated_blob", "odd_name"])
+def test_remote_tag_on_unpushed_object_holds_until_pushed(db, tmp_path, shape):
+    """t_e115e535: rev-list skips a ref that names no commit, so the commit rule never saw such a tag."""
+    ws = remote_ws(tmp_path)
+    (ws / "only.txt").write_text("ONLY COPY\n")
+    git(ws, "add", "only.txt")
+    name = "x\u00a0commit" if shape == "odd_name" else "keep"  # Prism ace0d9b7823b: str.split() cuts here
+    sha = git(ws, "write-tree") if shape == "tree" else git(ws, "rev-parse", ":only.txt")
+    git(ws, "rm", "-qf", "only.txt")
+    git(ws, "tag", *(["-a", "-m", "x"] if shape == "annotated_blob" else []), name, sha)
+    git(ws, "remote", "add", "two", str(tmp_path / "two.git"))
+    git(ws, "init", "-q", "--bare", str(tmp_path / "two.git"))
+    assert git(ws, "status", "--porcelain") == ""
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "code.py").exists() and "a branch, tag or stash has none" in _held(db)
+    git(ws, "push", "-q", "two", f"refs/tags/{name}")  # control: any one remote advertising it is enough
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+
+
+@pytest.mark.parametrize("where", ["t_2/repo", "t_2", "ci-scratch/t_2/repo", "relative", "bare", "separate", "linked", "quoted"])
+def test_remote_lender_is_kept_while_a_borrower_exists(db, tmp_path, where):
+    """t_e115e535: a `--shared` clone reads this tree's objects; nothing in the lender itself records that."""
+    ws, bare = tmp_path / "boards" / "default" / "t_11111111", tmp_path / "origin.git"
+    make_repo(ws, bare)
+    near = ws.parent / "t_2" / "repo"
+    borrower = {"t_2/repo": near, "t_2": near.parent, "relative": near, "bare": near, "separate": near,
+                "quoted": near,
+                "linked": tmp_path / "far"}.get(where, tmp_path / where)
+    borrower.parent.mkdir(parents=True, exist_ok=True)
+    out = tmp_path / "out.git"  # Prism d4450c00bea9: the checkout is in the scanned place, its git directory is not
+    git(ws, "clone", "-q", "--shared", *{"bare": ["--bare"], "separate": [f"--separate-git-dir={out}"]}.get(where, []),
+        str(ws), str(borrower))
+    link = {"bare": borrower, "separate": out}.get(where, borrower / ".git") / "objects" / "info" / "alternates"
+    if where == "linked":
+        near.parent.mkdir()
+        git(borrower, "worktree", "add", "-q", "--detach", str(near))
+    if where == "relative":
+        link.write_text(os.path.relpath(ws / ".git" / "objects", link.parents[1]) + "\n")
+    if where == "quoted":  # Prism fd8311bbbae7: git decodes C-style escapes in a quoted line
+        link.write_text('"' + "".join(f"\\{b:03o}" for b in os.fsencode(ws / ".git" / "objects")) + '"\n')
+    assert git(borrower, "cat-file", "-t", "HEAD") == "commit"
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "code.py").exists() and "another clone borrows objects" in _held(db)
+    link.write_text(str(ws) + "-other/.git/objects\n")  # control: a neighbour with a longer name is not this tree
+    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not ws.exists()
+
+
+def test_remote_timeout_is_recorded_as_unknown(db, tmp_path, monkeypatch):
+    """t_e115e535: a dead ssh client does not stop the proof on the host, so the record must not say it failed."""
+    def timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 60)
+    monkeypatch.setattr(ks.subprocess, "run", timeout)
+    assert not ks.remove_workspace_dir(db, "t_11111111", remote_ws(tmp_path), remote_host=HOST)
+    assert "outcome unknown" in _held(db)
 
 
 def test_remote_skip_worktree_edit_with_clean_status_holds(db, tmp_path):

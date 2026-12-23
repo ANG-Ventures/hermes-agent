@@ -235,13 +235,18 @@ def test_isolated_probe_real_installed_harness_ipc(monkeypatch, tmp_path, layout
         with zipfile.ZipFile(wheel) as archive:
             archive.extractall(site)
     else:
-        if layout == 'pm-generation':
-            pytest.skip('PM generation fixture requires optional browser-harness wheel')
         from importlib.metadata import distribution, PackageNotFoundError
         try:
-            site = Path(distribution('browser-harness').locate_file(''))
+            installed = distribution('browser-harness')
         except PackageNotFoundError:
             pytest.skip('browser-harness not installed; optional downloaded wheel unavailable')
+        if layout == 'pm-generation':   # the generation gets the installed package's own files
+            for file in installed.files:
+                if '..' not in file.parts and '__pycache__' not in file.parts:
+                    (site / file).parent.mkdir(parents=True, exist_ok=True)
+                    (site / file).write_bytes(file.read_binary())
+        else:
+            site = Path(installed.locate_file(''))
     private_runtime = tempfile.TemporaryDirectory(prefix='bu-')
     runtime = Path(private_runtime.name)
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

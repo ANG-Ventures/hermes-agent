@@ -7286,7 +7286,7 @@ def _convert_openai_images_to_anthropic(messages: list) -> list:
                 source = {"type": "url", "url": url}
             new_content.append({"type": anth_type, "source": source})
             changed = True
-        converted.append({**msg, "content": new_content} if changed else msg)
+        converted.append({**msg, "content": new_content} if changed else msg)  # sidecar-exempt: wire copy, the sidecar was substituted before
     return converted
 
 

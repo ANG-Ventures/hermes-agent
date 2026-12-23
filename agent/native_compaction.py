@@ -296,7 +296,7 @@ def prune_pre_checkpoint_items(
                 retained_reversed.append(item)
                 user_remaining -= cost
             elif isinstance(item.get("content"), str):
-                truncated = {**item, "content": item["content"][: user_remaining * 4]}
+                truncated = {**item, "content": item["content"][: user_remaining * 4]}  # sidecar-exempt: native Responses item, not a message
                 if truncated["content"].strip():
                     retained_reversed.append(truncated)
                 user_remaining = 0

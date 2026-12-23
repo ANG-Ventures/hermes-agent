@@ -33,6 +33,8 @@ from .externalize import (
 )
 from .message_content import normalize_content_value
 
+# sidecar-exempt-module: copies for LCM's store; the engine drops the sidecar where one replaces an active row
+
 logger = logging.getLogger(__name__)
 
 _MEDIA_TYPE_HINTS = ("image", "audio", "video")
