@@ -666,6 +666,7 @@ class BoomerangWakeState:
 import asyncio  # noqa: E402
 import copy  # noqa: E402
 import contextvars  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
 import re  # noqa: E402
@@ -751,6 +752,10 @@ _VERDICT_RE = re.compile(
 # claim key -> asyncio.Task of the running child. A restart empties it: that is how the
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
+
+#: Wake children run on their own threads, not the loop's default executor (32): the Studio agent pause can hold them for
+#: hours, and every ``asyncio.to_thread`` of the gateway would then wait behind them (t_5cacdb6f).
+_CHILD_THREADS = ThreadPoolExecutor(max_workers=256, thread_name_prefix="boomerang-child")
 
 
 def stop_file_path() -> Path:
@@ -3653,7 +3658,8 @@ async def _run_child_watched(runner: Any, entry: dict, state: BoomerangWakeState
         return "interrupted", _shutdown_reason(runner)
     watcher = asyncio.ensure_future(_note_child_session(entry, state, runner))
     try:
-        return await asyncio.to_thread(run_child, parent, goal or build_goal(entry), mode)
+        return await asyncio.get_running_loop().run_in_executor(
+            _CHILD_THREADS, contextvars.copy_context().run, run_child, parent, goal or build_goal(entry), mode)
     finally:
         watcher.cancel()
 

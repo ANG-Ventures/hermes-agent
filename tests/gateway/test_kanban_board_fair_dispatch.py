@@ -153,7 +153,7 @@ def starvation(boards, monkeypatch, caplog):
 
     caplog.set_level(logging.INFO)
     boards.ready.update(default=0, **{"subs-ace": 4})
-    st = SimpleNamespace(now=10_000, allowance=16, pause=None, stopped=False, spawn=False, held=0,
+    st = SimpleNamespace(now=10_000, allowance=16, pause=None, stopped=False, spawn=False, held=0, load=False,
                          filed=[], resolved=[], resolve_ok=True)
     monkeypatch.setattr(klg.LoadGate, "admit_now", lambda self, **kw: (st.allowance, st.pause))
     monkeypatch.setattr(watchers, "_kanban_dispatch_allowed", lambda: not st.stopped)
@@ -172,6 +172,8 @@ def starvation(boards, monkeypatch, caplog):
             res.claim_refusals = dict.fromkeys(CARDS[st.held:], REFUSAL)
             res.placement_affinity = {tid: {"host": "none"} for tid in CARDS[:st.held]}
             res.placement_waits = dict.fromkeys(CARDS[:st.held], "requires_unsatisfied:gpu")
+            if st.load:
+                res.placement_waits[CARDS[-1]] = "studio_load (held since 01:10: load 190)"
         return res
 
     monkeypatch.setattr(kbd, "dispatch_once", dispatch)
@@ -255,6 +257,15 @@ async def test_only_requires_held_cards_hold_the_episode(starvation):
         (2160, {"held": 4}, 0, 0), (9000, {}, 0, 0),
         (9060, {"held": 0}, 0, 0), (9640, {}, 0, 0), # 44.7 starved minutes
         (9720, {}, 1, 0), (9780, {"held": 4}, 1, 0), # and an all-held tick does not close the open item
+    ])
+
+
+@pytest.mark.asyncio
+async def test_a_hold_of_the_agent_start_line_is_not_starvation(starvation):
+    await starvation.run([
+        (0, {"load": True}, 0, 0), (17000, {}, 0, 0),              # 4.7 h held
+        (17060, {"load": False}, 0, 0), (19760, {}, 0, 0),         # 45 starved minutes, counted from the release
+        (19770, {}, 1, 0), (19800, {"load": True}, 1, 0),          # and a hold does not close an open item
     ])
 
 
