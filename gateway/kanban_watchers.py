@@ -266,12 +266,19 @@ class _SessionOriginReader:
         # where nothing would release it; after close, get_session() takes and returns one per call.
         self._closed = False
 
+    @staticmethod
+    def _file_identity(key: str) -> Optional[tuple]:
+        """``(st_dev, st_ino)`` of the file at *key*; None when it is missing or the filesystem has no inodes."""
+        try:
+            st = os.stat(key)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
     def _handle(self, key: str):
         """``(db, owned)``: the cached handle (``owned`` False), or, after ``close()``, a fresh
         reference the caller must release (``owned`` True)."""
-        from persistence.sqlite._state.common import stat_db_file_identity
-
-        identity = stat_db_file_identity(Path(key))
+        identity = self._file_identity(key)
         with self._lock:
             db, opened_on = self._dbs.get(key), self._identities.get(key)
         if db is not None and opened_on == identity:
