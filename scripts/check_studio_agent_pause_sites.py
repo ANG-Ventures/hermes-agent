@@ -82,14 +82,14 @@ SITES: Dict[Key, Union[Gated, Exempt]] = {
     # conversations
     ("agent", "acp_adapter/session.py", "_make_agent"): Exempt(_CHAT),
     ("agent", "gateway/platforms/api_server.py", "_create_agent"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn.py", "_build_hyg_agent"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn.py", "run_sync"): Exempt(_CHAT),
-    ("agent", "gateway/run_turn_runner.py", "_build_fresh_agent"): Exempt(_CHAT),
+    ("agent", "gateway/run_turn_hygiene.py", "_build_hyg_agent"): Exempt(_CHAT),
+    ("agent", "gateway/run_background.py", "run_sync"): Exempt(_CHAT),
+    ("agent", "gateway/session_execution.py", "_build_fresh_agent"): Exempt(_CHAT),
+    ("agent", "gateway/session_tui_side.py", "_side_agent"): Exempt(_CHAT),
     ("agent", "gateway/slash_commands_session.py", "_build_tmp_agent"): Exempt(_CHAT),
     ("agent", "plugins/platforms/feishu/feishu_comment.py", "_run_comment_agent"): Exempt(_CHAT),
-    ("proc", "plugins/platforms/a2a/adapter.py", "_forward_to_profile"): Exempt(_CHAT),
     ("agent", "tui_gateway/methods_prompt.py", "body"): Exempt(_CHAT, 2),
-    ("agent", "tui_gateway/server.py", "_make_agent"): Exempt(_CHAT),
+    ("agent", "tui_gateway/agent_factory.py", "_make_agent"): Exempt(_CHAT),
     ("proc", "agent/transports/codex_app_server.py", "__init__"): Exempt("the model transport of an agent that runs"),
     # commands
     ("agent", "batch_runner.py", "_process_single_prompt"): Exempt(_TYPED),
@@ -100,6 +100,8 @@ SITES: Dict[Key, Union[Gated, Exempt]] = {
     # no model loop
     ("agent", "gateway/kanban_boomerang_wake.py", "_db_parent"): Exempt(
         "a route-only parent that never runs a turn; its child is a delegate_task child"),
+    ("agent", "gateway/session_cold_review.py", "cold_review_parent"): Exempt(
+        "a parent that never runs a turn; its reviewer is a delegate_task child or a gated background review"),
     ("agent", "hermes_cli/prompt_size.py", "_build_inspection_agent"): Exempt(_NO_AGENT),
     ("proc", "agent/anthropic_credentials.py", "run_oauth_setup_token"): Exempt(_NO_AGENT),
     ("proc", "agent/transports/codex_app_server.py", "check_codex_binary"): Exempt(_NO_AGENT),

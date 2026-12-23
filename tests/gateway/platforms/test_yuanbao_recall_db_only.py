@@ -64,7 +64,7 @@ def test_a_recalled_message_is_not_replayed_from_its_sidecar(tmp_path, monkeypat
     from types import SimpleNamespace
 
     from agent.turn_context import substitute_api_content
-    from gateway.platforms.yuanbao import RecallGuardMiddleware
+    from plugins.platforms.yuanbao.adapter import RecallGuardMiddleware
 
     _pin_db(monkeypatch, tmp_path)
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
