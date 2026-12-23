@@ -1338,7 +1338,7 @@ def test_create_schema_exposes_optional_reasoning_effort():
     assert properties["reasoning_effort"]["enum"] == [
         "",
         "none",
-        *VALID_REASONING_EFFORTS,
+        *(e for e in VALID_REASONING_EFFORTS if e != "persistent"),  # a session-only mode, no card level
     ]
     assert "reasoning_effort" not in kt.KANBAN_CREATE_SCHEMA["parameters"]["required"]
 
@@ -2609,11 +2609,11 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     repo, other = tmp_path / "governed-repo", tmp_path / "unrelated-repo"
     repo.mkdir()
     other.mkdir()
-    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board-home"))  # one board, two profile homes
+    homes = tmp_path / "board-home" / "profiles"  # one board, two profile homes
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
-    for name in ("board-home", "home-owner", "home-filer"):
-        (tmp_path / name).mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-owner"))
+    for name in ("home-owner", "home-filer"):
+        (homes / name).mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(homes / "home-owner"))
     with pdb.connect_closing() as pconn:
         project_id = pdb.create_project(pconn, name="Governed Repo", primary_path=str(repo))
     parent_ws = {"workspace_kind": "worktree"} if case == "omitted" else {
@@ -2622,7 +2622,7 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
         parent_id = kb.create_task(conn, title="steward card", assignee="steward",
                                    project_id=project_id, **parent_ws)
     if case != "other-dir-same-profile":  # there the filer's own store does hold the project
-        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-filer"))
+        monkeypatch.setenv("HERMES_HOME", str(homes / "home-filer"))
     monkeypatch.setenv("HERMES_PROFILE", "builder")
     monkeypatch.setenv("HERMES_KANBAN_TASK", parent_id)
 
