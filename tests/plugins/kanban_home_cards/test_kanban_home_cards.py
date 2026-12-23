@@ -370,7 +370,7 @@ def test_R3_gateway_replay_restart_does_not_reinject(mod, home, inject_timestamp
 
     _card(_board(home), "t_home0001", session_id=SID)
     db = _state_db(mod, SID, 5, header_at=0)
-    stored = db.get_messages_as_conversation(SID, include_timestamp=True)
+    stored = db.get_messages_as_conversation(SID)
     hist, _ = _build_gateway_agent_history(stored, inject_timestamps=inject_timestamps)
     # Precondition: document which arm loses the sidecar.
     assert ("api_content" in hist[0]) is (not inject_timestamps)
@@ -435,8 +435,7 @@ def _user_ids(db, sid):
 def _restart_and_hook(sid, db):
     from gateway.run import _build_gateway_agent_history
 
-    stored = db.get_messages_as_conversation(sid, include_timestamp=True,
-                                             repair_alternation=True)
+    stored = db.get_messages_as_conversation(sid, repair_alternation=True)
     hist, _ = _build_gateway_agent_history(stored, inject_timestamps=True)
     fresh = _load()  # new process: empty in-memory I1 gate
     # These tests pin the R3 dedupe PREDICATE over persisted rows, not the I5
@@ -482,10 +481,14 @@ def test_R3_redo_restores_header_and_dedupe(mod, home):
 def test_R3_inplace_compaction_summarizing_header_away_reinjects(mod, home):
     _card(_board(home), "t_home0001", session_id=SID)
     db = _state_db(mod, SID, 3, header_at=0)
-    db.archive_and_compact(SID, [
-        {"role": "user", "content": "[summary of earlier turns]"},
-        {"role": "assistant", "content": "ok"},
-    ])
+    from persistence.conversation.messages import NewMessage
+    from persistence_assembly import open_persistence, profile_scope
+
+    with open_persistence(profile_scope()) as store:
+        store.messages.compact(SID, [NewMessage.from_live(m) for m in (
+            {"role": "user", "content": "[summary of earlier turns]"},
+            {"role": "assistant", "content": "ok"},
+        )])
     _, out = _restart_and_hook(SID, db)
     assert out and mod.HEADER_PREFIX in out["context"]
 

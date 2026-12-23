@@ -13,7 +13,7 @@ import logging
 
 import pytest
 
-from agent import context_engine as ce
+from agent.context_engine import contract as ce
 from agent.context_engine import (
     ContextEngine,
     should_compress_request,
