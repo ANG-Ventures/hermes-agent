@@ -127,9 +127,30 @@ def test_a_real_format_credential_is_refused_alone_and_beside_every_harmless_sha
 
 
 _KEY, _WORD = _r(32), _r(11, string.ascii_lowercase)
+_PREFIX, _BODY, _STARS = "sk-ant-" + "api03-", _r(93, URL64) + "AA", "*" * 3
+
+
+def _pieces(*sizes: int) -> str:
+    """The body of a key cut into quoted pieces of these sizes, then the rest of it."""
+    out, at = [], 0
+    for n in (*sizes, len(_BODY)):
+        out.append(f"`{_BODY[at:at + n]}`")
+        at += n
+    return " ".join(out)
 
 
 @pytest.mark.parametrize("text", [
+    # a key cut into pieces after its prefix, the first ones short
+    *(f"`{_PREFIX}` {_pieces(*sizes)}" for sizes in ((4,), (3, 5), (8, 8, 8), (4,) * 20)),
+    f"`{_PREFIX}` then `abcd` then `{_BODY}`", f"{_PREFIX}\u200b {_BODY}", f"sk-ant-\u200bapi03- {_BODY}",
+    # a short number or a verdict word under a key that is not a test result's, or beside a login
+    "DB_PASS=123", "smtp_pass=12", "DOOR_PASS=3/3", "db_pass = 123", "SIM_PASS=12", "MY_PASS = slot",
+    "login bob, PASS=123", "ssh root@box PASS=12",
+    # punctuation that is the value's own
+    *(f'{{"{key}": "{_STARS}{tail}"}}' for key in ("password", "api_key") for tail in (":;)", "`", ".", ")")),
+    f'DB_PASSWORD="{_STARS}:;)"', f'X_API_KEY="{_STARS})"', f"DB_PASSWORD={_STARS}:;)", f"DB_PASSWORD={_STARS})",
+    f"X_API_KEY={_STARS}:;)", f"X_API_KEY={_STARS}))))", f"Authorization: Bearer {_STARS}:;)",
+    '{"api_key": "local-test-key;"}', 'X_API_KEY="local-test-key)"', f"x-api-key: {_STARS}:;)",
     # a credential in the place of the harmless value
     f"inbox-ack:8183784c2d88:1798003578:AA{_r(33, URL64)}", f"inbox-ack:8183784c2d88:1798003578:{SHA}{_r(8)}",
     f"inbox-ack:8183784c2d88:bot1798003578:{SHA}", f"ack:8183784c2d88:1798003578:{SHA}", f"1798003578:{SHA}",

@@ -707,8 +707,6 @@ def _should_redact_assignment(key: str, value: str, *, check_keyword: bool) -> b
     # ``***``, ``«redacted:ghp_…»`` → ``«redacted-secret»``). Same guard _redact_python_repr_fields uses.
     if value == "***" or value.startswith("«redacted"):
         return False
-    if _JUDGING.get() and _is_no_credential(value, human_chosen=_has_word_bounded_keyword(key, _PASSWORD_KEY_RE)):
-        return False
     if check_keyword and not _key_has_secret_keyword(key):
         return False
     # A shell rc's ``SSH_AUTH_SOCK=$HOME/.ssh/agent.sock`` is configuration the agent must keep
@@ -1331,7 +1329,7 @@ def _redact_assignments(text: str, *, mask_nonreusable: bool = False) -> str:
             if _bare in _GIT_IDENTITY_NAMES:
                 return m.group(0)
             # ``PASS=174 FAIL=0`` test summary, not a password (fork #1025).
-            if _is_test_pass_counter(m) or (_JUDGING.get() and _is_pass_result(m)):
+            if _is_test_pass_counter(m) or (_JUDGING.get() and (_is_pass_result(m) or _is_no_secret_assignment(m))):
                 return m.group(0)
             if _bare in _PASS_WORD_ENV_NAMES:
                 return m.group(0)
@@ -1708,15 +1706,15 @@ def _json_words(value, acc: set) -> set:
 # A refused text holds its card until the operator releases it by hand, so a shape that recurs on the board and is never a
 # credential is a standing chore. While egress_rules judges a text, a match is spared when the WHOLE of it is one of these
 # shapes; a match with anything else in it counts as before. No other caller spares anything (:data:`_JUDGING`).
-_CLOSING = "`'\"])},;.:"
-_CLOSERS = f"[{re.escape(_CLOSING)}]*"
-# A mask and the punctuation that closes it: in backticks the rules take the closing backtick into the value, so it is no
-# longer the bare mask they leave alone.
+# The punctuation after an unquoted value, which the rules take into it: closing marks, then one sentence mark. In a
+# quoted assignment every character is the value's own, so there nothing is spared.
+_CLOSERS = r"[`'\"\])}]{0,2}[,;.:]?"
 _MASKED_RE = re.compile(rf"\*{{3,}}{_CLOSERS}")
 # Words that say "not a real one", and the plain words seen beside them. A value is a placeholder only when EVERY word of
 # it is listed and one is a marker, so a word added here must be one that no generated key could spell.
 _PLACEHOLDER_MARKERS = frozenset("local test fixture example sample dummy fake synthetic placeholder".split())
 _PLACEHOLDER_WORDS = _PLACEHOLDER_MARKERS | frozenset("api dev eval higher key lower only role token value".split())
+_PLACEHOLDER_RE = re.compile(rf"([a-z]+(?:[-_][a-z]+)+){_CLOSERS}")
 _COUNT_RE = re.compile(rf"\d{{1,3}}(?:/\d{{1,3}})?{_CLOSERS}")
 _VERDICT_WORD_RE = re.compile(rf"[A-Za-z]{{1,5}}{_CLOSERS}")
 _LOGIN_WORD_RE = re.compile(r"(?<![a-z])(?:user(?:name)?|log[io]n|log in|ssh|root|toor|admin|guest|passwd|password)(?![a-z])",
@@ -1724,33 +1722,34 @@ _LOGIN_WORD_RE = re.compile(r"(?<![a-z])(?:user(?:name)?|log[io]n|log in|ssh|roo
 _VALUE_ENDS_RE = re.compile(rf"{_CLOSERS}(?:\s|\Z)")
 _AUTH_SCHEME_RE = re.compile(r"(?:bearer|basic|token|digest)\s+", re.IGNORECASE)
 _VENDOR_PREFIX_ONLY_RE = re.compile(r"sk-ant-[a-z]{2,6}\d{2}-")   # the public prefix with no key after it
-# A key wrapped or spaced after its prefix: the prefix is then all the vendor rule sees of it.
-_VENDOR_SPLIT_KEY_RE = re.compile(rf"{_VENDOR_PREFIX_ONLY_RE.pattern}[^A-Za-z0-9_-]{{1,40}}[A-Za-z0-9_-]{{12,}}")
+# What reads as prose after it. A key wrapped, spaced or quoted away from its prefix, in however many pieces, has a piece
+# that does not: digits beside letters, or capitals inside a word.
+_PROSE_WORD_RE = re.compile(r"[A-Z]?[a-z]{1,15}|[A-Z]{1,5}|\d{1,3}")
+_FAKE_VENDOR_KEY_RE = re.compile(rf"sk-ant-(?:{'|'.join(sorted(_PLACEHOLDER_MARKERS))})(\d*)")
 
 
-def _is_placeholder(value: str) -> bool:
-    words = re.split(r"[-_]", value)
-    return len(words) > 1 and _PLACEHOLDER_WORDS.issuperset(words) and not _PLACEHOLDER_MARKERS.isdisjoint(words)
+def _is_no_credential(value: str) -> bool:
+    """An already-masked value or a placeholder (``local-eval-key``), unquoted."""
+    m = _PLACEHOLDER_RE.fullmatch(value)
+    words = re.split(r"[-_]", m.group(1)) if m else ()
+    return _MASKED_RE.fullmatch(value) is not None or (
+        m is not None and _PLACEHOLDER_WORDS.issuperset(words) and not _PLACEHOLDER_MARKERS.isdisjoint(words))
 
 
-def _is_no_credential(value: str, *, human_chosen: bool = False) -> bool:
-    """An already-masked value, or a placeholder (``local-eval-key``). ``human_chosen``: the key is a password's, and people do
-    pick such words for one, so there a placeholder is not spared."""
-    return _MASKED_RE.fullmatch(value) is not None or (not human_chosen and _is_placeholder(value.rstrip(_CLOSING)))
+def _is_no_secret_assignment(m) -> bool:
+    """Never under a password's key: people do pick such words, and such punctuation, for one."""
+    return not m.group(2) and not _has_word_bounded_keyword(m.group(1), _PASSWORD_KEY_RE) and _is_no_credential(m.group(3))
 
 
 def _is_pass_result(m) -> bool:
-    """A test result under a ``pass`` key, not a password: a count of at most three digits (``sim_pass=12``, ``3/3``; a
-    PIN has four), or ``PASS = slot``, the meaning of a verdict in prose: the bare key, spaces around the ``=``, a word
-    of at most five letters and no login word near it."""
+    """A test result, not a password, with no login word near it: a count of at most three digits (a PIN has four) under
+    ``PASS`` or ``sim_pass``, the two keys the board writes counts under (``sim_pass=12``, ``3/3``), or ``PASS = slot``, the
+    meaning of a verdict in prose: spaces around the ``=`` and a word of at most five letters."""
     name, quote, value = m.group(1), m.group(2), m.group(3)
-    words = re.split(r"[^a-z]+", name.lower())
-    if quote or "pass" not in words:
+    if quote or name not in ("PASS", "sim_pass"):
         return False
-    if _COUNT_RE.fullmatch(value):
-        return not _key_has_secret_keyword("_".join(w for w in words if w != "pass"))
-    return (re.match(r"PASS\s+=\s", m.group(0)) is not None
-            and _VERDICT_WORD_RE.fullmatch(value) is not None
+    verdict = re.match(r"PASS\s+=\s", m.group(0)) is not None and _VERDICT_WORD_RE.fullmatch(value) is not None
+    return ((verdict or _COUNT_RE.fullmatch(value) is not None)
             and _LOGIN_WORD_RE.search(m.string, max(0, m.start() - 120), m.end() + 120) is None)
 
 
@@ -1762,12 +1761,12 @@ def _is_inbox_episode(m) -> bool:
 
 
 def _is_fake_vendor_key(token: str, text: str) -> bool:
-    """A placeholder with a vendor's prefix (``sk-`` + ``ant-fixture123456``), or the prefix alone with no key near it."""
+    """A placeholder with the vendor's prefix (``sk-`` + ``ant-fixture123456``), or the prefix alone and only prose after it."""
     if _VENDOR_PREFIX_ONLY_RE.fullmatch(token):
-        return _VENDOR_SPLIT_KEY_RE.search(text) is None
-    m = re.fullmatch(r"sk-(?:ant-)?([a-z_-]+?)[-_]?(\d*)", token)
-    return m is not None and "1234567890".startswith(m.group(2)) and (
-        m.group(1) in _PLACEHOLDER_MARKERS or _is_placeholder(m.group(1)))
+        return all(_PROSE_WORD_RE.fullmatch(piece) for m in re.finditer(re.escape(token), text)
+                   for piece in re.findall(r"[A-Za-z0-9]+", text[m.end():m.end() + 120]))
+    m = _FAKE_VENDOR_KEY_RE.fullmatch(token)
+    return m is not None and "1234567890".startswith(m.group(1))
 
 
 def _vendor_key_sub(mask, text: str):
@@ -1779,12 +1778,6 @@ def _auth_header_sub(m) -> str:
     if _JUDGING.get() and _is_no_credential(m.group(3)) and (not m.group(2) or _AUTH_SCHEME_RE.fullmatch(m.group(2))):
         return m.group(0)
     return m.group(1) + (m.group(2) or "") + _mask_token(m.group(3))
-
-
-def _secret_header_sub(m) -> str:
-    if _JUDGING.get() and _is_no_credential(m.group(2)):
-        return m.group(0)
-    return m.group(1) + _mask_token(m.group(2))
 
 
 def _bot_token_sub(m) -> str:
@@ -1883,7 +1876,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
         text = _AUTH_HEADER_RE.sub(_auth_header_sub, text)
 
     if ":" in text:
-        text = _SECRET_HEADER_RE.sub(_secret_header_sub, text)
+        text = _SECRET_HEADER_RE.sub(lambda m: m.group(1) + _mask_token(m.group(2)), text)
         text = _TELEGRAM_RE.sub(_bot_token_sub, text)
 
     if "BEGIN" in text and "-----" in text:
@@ -2153,7 +2146,7 @@ _EGRESS_RULES = (
     ("vendor_key", _drop_vendor_keys),
     ("ssn_or_otp_seed", _redact_ssn_and_otp_seeds),
     ("assignment", _redact_assignments),
-    ("auth_header", lambda t: _SECRET_HEADER_RE.sub(_secret_header_sub, _AUTH_HEADER_RE.sub(_auth_header_sub, t))),
+    ("auth_header", lambda t: _SECRET_HEADER_RE.sub("", _AUTH_HEADER_RE.sub(_auth_header_sub, t))),
     ("bot_token", lambda t: _TELEGRAM_RE.sub(_bot_token_sub, t)),
     ("private_key", lambda t: _PRIVATE_KEY_RE.sub("", t)),
     ("url_credential", lambda t: _redact_url_credentials(t, False)),
