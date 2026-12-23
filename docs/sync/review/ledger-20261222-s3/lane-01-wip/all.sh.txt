@@ -1,0 +1,5 @@
+#!/bin/bash
+# every vault test file, one invocation per file, 5 at a time
+cd /Volumes/fleet-scratch/workspaces/default/t_d102d6a7; rm -rf res; mkdir res
+printf '%s\n' "$@" | xargs -P5 -I{} sh -c './tmp/t.sh {} --tb=short > res/$(basename {} .py).txt 2>&1'
+for f in res/*; do printf '%-48s %s\n' "$(basename $f .txt)" "$(tail -1 $f)"; done

@@ -1,0 +1,6 @@
+#!/bin/bash
+# one test file, hermetic HOME, through the runner's env
+cd /Volumes/fleet-scratch/workspaces/default/t_d102d6a7/${TREE:-scaf}
+SB=$(mktemp -d); mkdir -p $SB/.hermes
+env -i PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin HOME=$SB TZ=UTC LANG=C.UTF-8 PYTHONHASHSEED=0 PLAYWRIGHT_BROWSERS_PATH=/Volumes/fleet-scratch/workspaces/default/t_d102d6a7/pw VAULT_TEST_AGENT_BROWSER=/usr/local/bin/agent-browser TMPDIR=${TMPDIR:-/tmp} bash -c "ulimit -v unlimited; timeout 380 .venv/bin/python -m pytest -q -p no:cacheprovider -o addopts= -rs $*" 2>&1
+rm -rf -- "$SB"

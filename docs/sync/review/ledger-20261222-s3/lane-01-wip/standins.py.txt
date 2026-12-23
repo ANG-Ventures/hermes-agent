@@ -1,0 +1,24 @@
+"""SCAFFOLD ONLY, never committed: stand-ins for lane 17's browser files."""
+import re,subprocess,glob
+C=re.compile(r'<<<<<<< [^\n]*\n(.*?)(?:\|\|\|\|\|\|\| [^\n]*\n.*?)?=======\n(.*?)>>>>>>> [^\n]*\n',re.S)
+s=open('bf/sup.py').read(); k=[0]
+def pick(m):
+    k[0]+=1; o,t=m[1],m[2]
+    if k[0]==1: return o.replace('                         dispatch_guard=None)','                         dispatch_guard=None, session_id: Optional[str] = None)')
+    if k[0]==2: return o
+    if k[0]==3: return o.replace('return response\n','return response, document\n',1).replace('state["response"] = response\n','state["response"] = (response, document)\n').replace('                    try:\n                        response = await','                    try:\n                        document = self._document_of(pinned_session)\n                        response = await')
+    if k[0]==4: return t.replace('"session_id": sid}','"session_id": sid, "target_id": target_id}')
+s=C.sub(pick,s); assert k[0]==4
+open('scaf/browser/supervisor.py','w').write(s)
+u=open('repo/tools/browser_use_cli.py').read()
+u=C.sub(lambda m:m[1] or m[2],u)
+u=u.replace('tools.browser_session_cdp','browser.session_cdp').replace('sidecar_daemon_name(session)','sidecar_daemon_name(session)').replace('_sidecar_daemon_name(session)','sidecar_daemon_name(session)')
+open('scaf/tools/browser_use_cli.py','w').write(u)
+R=[('tools.browser_session_cdp','browser.session_cdp'),('tools.environments.streams','terminal_backends.streams'),('tools.bot_desktop','bots.desktop'),
+('tools.browser_supervisor_dialogs','browser.supervisor_dialogs'),('tools.browser_supervisor','browser.supervisor'),('tools.terminal_scope','terminal_backends.terminal_scope'),('tools.browser_lightpanda','browser.lightpanda'),('tools.interrupt','tools.context'),('tools.spill_safety','utils.spill_safety'),('from tools import browser_supervisor','from browser import supervisor')]
+for f in glob.glob('scaf/tools/browser_*.py')+['scaf/tools/rail_preflight.py']:
+    if f.endswith('browser_vault_tool.py') : continue
+    t=open(f).read(); n=t
+    if 'compat' in t[:600] and len(t)<3000: continue
+    for a,b in R: n=n.replace(a,b)
+    if n!=t: open(f,'w').write(n); print(f)
