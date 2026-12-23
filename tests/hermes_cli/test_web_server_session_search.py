@@ -239,6 +239,10 @@ class _FakeTitleSessionDB:
 
 
 def test_desktop_session_search_ranks_title_matches_before_content_matches(monkeypatch):
+    from hermes_state import SessionDB
+
+    # Search projection is mocked, but an owner must initialize the store.
+    SessionDB().close()
     _FakeTitleSessionDB.opened_read_only = None
     monkeypatch.setattr("hermes_state.SessionDB", _FakeTitleSessionDB)
 
