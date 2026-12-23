@@ -141,6 +141,22 @@ def _stepped_rollback_journal_copy(conn: sqlite3.Connection, backup_conn: sqlite
     conn.backup(backup_conn, pages=-1, progress=check_busy, sleep=_ROLLBACK_BUSY_SLEEP_SECONDS)
 
 
+def _wal_copy_until_deadline(conn: sqlite3.Connection, backup_conn: sqlite3.Connection, check_busy) -> None:
+    """One-step backup, restarted while the source reports an extended busy code. sqlite3's backup loop
+    retries only plain SQLITE_BUSY/LOCKED; SQLITE_BUSY_RECOVERY (another connection rebuilding the
+    WAL index) ends it as an error, though the source is readable a moment later."""
+    while True:
+        try:
+            conn.backup(backup_conn, pages=-1, progress=check_busy, sleep=0.1)
+            return
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0)
+            if code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise
+            check_busy(code, 0, 0)  # raises once the source has been busy past the deadline
+            time.sleep(0.1)
+
+
 class _OffThreadCopy:
     """One long sqlite3 call run off the main thread. Python runs signal handlers only on the main
     thread and only between bytecodes, so a one-step backup (a single C ``sqlite3_backup_step``,
@@ -167,6 +183,53 @@ class _OffThreadCopy:
 
     def running(self) -> bool:
         return self.thread.is_alive()
+
+
+def _copy_progress_guard(src: Path, timeout_seconds: float):
+    """The ``sqlite3`` backup progress callback that bounds one copy of *src*: raises once the source stayed locked
+    for *timeout_seconds*, no page moved for the stall deadline, or the size-scaled budget ran out. Shared with the
+    store admin's copy (``persistence/sqlite/admin/_backup.py``), which is the one that copies ``state.db``."""
+    now0 = time.monotonic()
+    busy_deadline = now0 + max(0.0, timeout_seconds)
+    stall_deadline = now0 + _SAFE_COPY_STALL_DEADLINE_S
+    budget_s = _safe_copy_budget_s(src)
+    budget_deadline = now0 + budget_s
+    last_copied = -1
+
+    def _check_backup_progress(status: int, remaining: int, total: int) -> None:
+        nonlocal busy_deadline, stall_deadline, last_copied
+        if status == sqlite3.SQLITE_DONE:
+            return  # a one-step WAL copy reports only here: a finished copy is never "over budget"
+        now = time.monotonic()
+        # Size-scaled absolute cap: bounds a restart-thrashing copy that never stalls but
+        # never converges either.
+        if now > budget_deadline:
+            try:
+                size_note = f"{src.stat().st_size / (1024 ** 3):.2f} GB"
+            except OSError:
+                size_note = "unknown size"
+            raise TimeoutError(
+                f"safe-copy exceeded its {budget_s:.0f}s budget for {size_note} "
+                f"({remaining}/{total} pages remaining; source written faster than it can be copied?)")
+        # Stall cap: abort fast when NO PAGES are being copied at all. A sqlite backup RESTART
+        # (source written mid-copy) resets `copied`, which differs from the previous value and
+        # so counts as progress — work being redone, not a stall. The budget bounds that case.
+        copied = total - remaining
+        if copied != last_copied:
+            last_copied = copied
+            stall_deadline = now + _SAFE_COPY_STALL_DEADLINE_S
+        elif now > stall_deadline:
+            raise TimeoutError(
+                f"safe-copy copied no pages for {_SAFE_COPY_STALL_DEADLINE_S}s "
+                f"({remaining}/{total} pages remaining; locked by another process?)")
+        # Masked: extended codes such as SQLITE_BUSY_RECOVERY are busy too.
+        if status & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if now >= busy_deadline:
+                raise _SQLiteBackupTimeout(f"database remained locked for {timeout_seconds:g} seconds")
+        else:
+            busy_deadline = now + max(0.0, timeout_seconds)
+
+    return _check_backup_progress
 
 
 def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
@@ -198,54 +261,16 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
                 os.close(secure_fd)
         # timeout=0.0 disables sqlite3's implicit busy wait so the progress callback owns the
         # full locked-source deadline instead of adding the default timeout before each callback.
-        conn = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True, timeout=0.0,
+        conn = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True, timeout=0.0,  # health: allow HX015 -- stdlib-only module (Desktop runs it without app imports), so connect_tracked is out of reach
                                check_same_thread=False)
         backup_conn = sqlite3.connect(str(dst), check_same_thread=False)
-        now0 = time.monotonic()
-        busy_deadline = now0 + max(0.0, timeout_seconds)
-        stall_deadline = now0 + _SAFE_COPY_STALL_DEADLINE_S
-        budget_s = _safe_copy_budget_s(src)
-        budget_deadline = now0 + budget_s
-        last_copied = -1
-
-        def _check_backup_progress(status: int, remaining: int, total: int) -> None:
-            nonlocal busy_deadline, stall_deadline, last_copied
-            if status == sqlite3.SQLITE_DONE:
-                return  # a one-step WAL copy reports only here: a finished copy is never "over budget"
-            now = time.monotonic()
-            # Size-scaled absolute cap: bounds a restart-thrashing copy that never stalls but
-            # never converges either.
-            if now > budget_deadline:
-                try:
-                    size_note = f"{src.stat().st_size / (1024 ** 3):.2f} GB"
-                except OSError:
-                    size_note = "unknown size"
-                raise TimeoutError(
-                    f"safe-copy exceeded its {budget_s:.0f}s budget for {size_note} "
-                    f"({remaining}/{total} pages remaining; source written faster than it can be copied?)")
-            # Stall cap: abort fast when NO PAGES are being copied at all. A sqlite backup RESTART
-            # (source written mid-copy) resets `copied`, which differs from the previous value and
-            # so counts as progress — work being redone, not a stall. The budget bounds that case.
-            copied = total - remaining
-            if copied != last_copied:
-                last_copied = copied
-                stall_deadline = now + _SAFE_COPY_STALL_DEADLINE_S
-            elif now > stall_deadline:
-                raise TimeoutError(
-                    f"safe-copy copied no pages for {_SAFE_COPY_STALL_DEADLINE_S}s "
-                    f"({remaining}/{total} pages remaining; locked by another process?)")
-            if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                if now >= busy_deadline:
-                    raise _SQLiteBackupTimeout(f"database remained locked for {timeout_seconds:g} seconds")
-            else:
-                busy_deadline = now + max(0.0, timeout_seconds)
+        _check_backup_progress = _copy_progress_guard(src, timeout_seconds)
 
         if _uses_wal(src):
             # One step: SQLite restarts a multi-step backup whenever another connection writes the
             # source, and a WAL reader never blocks a writer however long the copy takes.
             # Run off the main thread so a SIGTERM is serviced during the copy (_OffThreadCopy).
-            copier = _OffThreadCopy(lambda: conn.backup(
-                backup_conn, pages=-1, progress=_check_backup_progress, sleep=0.1))
+            copier = _OffThreadCopy(lambda: _wal_copy_until_deadline(conn, backup_conn, _check_backup_progress))
             copier.run()
         else:
             _stepped_rollback_journal_copy(conn, backup_conn, _check_backup_progress)
@@ -259,7 +284,7 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
             dst.unlink(missing_ok=True)
         return False
     finally:
-        # Interrupted mid-copy (SIGTERM -> SystemExit): the worker is still inside the C copy with
+        # Interrupted mid-copy (Ctrl-C -> KeyboardInterrupt): the worker is still inside the C copy with
         # both connections, and close() would wait on their mutex until the copy ends. The process
         # is exiting; leave them to it, and the caller unlinks the staging file.
         if copier is None or not copier.running():
@@ -275,10 +300,39 @@ _ABANDONED_STAGING_SECONDS = 2 * 3600
 
 def _reclaim_abandoned_staging(home: Path, prefix: str) -> None:
     horizon = time.time() - _ABANDONED_STAGING_SECONDS
-    for staged in home.glob(f"{prefix}*.partial*"):  # + the copy's -journal
+    for staged in home.glob(f"{prefix}*.partial*"):  # + SQLite's -journal/-wal/-shm
         with suppress(OSError):
             if staged.stat().st_mtime < horizon:
                 staged.unlink()
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    """Make a just-renamed file's directory entry durable; stdlib-only twin of ``utils.fsync_directory``."""
+    if os.name == "nt":
+        return
+    with suppress(OSError):
+        fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+# Above this the staged copy gets the header + schema probe instead of quick_check; mirrors
+# persistence's DEFAULT_INTEGRITY_CHECK_MAX_BYTES, which this stdlib-only file cannot import.
+_QUICK_CHECK_MAX_BYTES = 2 << 30  # 2 GiB
+
+# Staging files a SIGTERM exit must remove (see _exit_on_sigterm).
+_STAGING: set[Path] = set()
+
+
+def _exit_on_sigterm(signum, _frame) -> None:
+    # Not sys.exit(): a handler that runs inside a weakref callback or __del__ (import machinery
+    # fires both) has its SystemExit printed as "Exception ignored" and dropped, and the copy goes on.
+    for path in list(_STAGING):
+        with suppress(OSError):
+            path.unlink()
+    os._exit(128 + signum)
 
 
 def preflight_state_db(home: Path) -> dict:
@@ -293,22 +347,33 @@ def preflight_state_db(home: Path) -> dict:
     # Named before it exists, so a SIGTERM at any point after creation reaches the
     # cleanup below; _safe_copy_db creates it owner-only and refuses a symlink.
     staged = home / f"{prefix}{stamp}-{os.getpid()}.partial"
+    # A WAL-mode copy can leave -wal/-shm open during quick_check. os._exit bypasses
+    # connection.close(), so the SIGTERM handler must remove those sidecars too.
+    staging = {staged, Path(f"{staged}-journal"), Path(f"{staged}-wal"), Path(f"{staged}-shm")}
+    _STAGING.update(staging)
     try:
         if not _safe_copy_db(source, staged):
             raise RuntimeError("SQLite safe copy failed; previous emergency snapshots were retained")
-        connection = sqlite3.connect(str(staged))
+        size = staged.stat().st_size
+        connection = sqlite3.connect(str(staged))  # health: allow HX015 -- staged copy written by this function
         try:
-            result = connection.execute("PRAGMA quick_check").fetchall()
-            if result != [("ok",)]:
-                raise RuntimeError(f"SQLite snapshot integrity check failed: {result}")
+            if size > _QUICK_CHECK_MAX_BYTES:
+                # Stdlib twin of verify_sqlite_integrity's capped probe: a full walk of a multi-GB copy outlasts
+                # the Desktop's pre-flight deadline. A bad header or schema still raises sqlite3.DatabaseError.
+                connection.execute("PRAGMA schema_version").fetchone()
+                connection.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            else:
+                result = connection.execute("PRAGMA quick_check").fetchall()
+                if result != [("ok",)]:
+                    raise RuntimeError(f"SQLite snapshot integrity check failed: {result}")
         finally:
             connection.close()
-        size = staged.stat().st_size
         os.replace(staged, destination)
+        _fsync_parent_dir(destination)
     finally:
-        staged.unlink(missing_ok=True)
-        # A copy stopped mid-write leaves the staging copy's rollback journal behind too.
-        Path(f"{staged}-journal").unlink(missing_ok=True)
+        for path in staging:
+            path.unlink(missing_ok=True)
+        _STAGING.difference_update(staging)
     for old in sorted(home.glob(f"{prefix}*.bak"), reverse=True)[2:]:
         try:
             old.unlink()
@@ -320,5 +385,5 @@ def preflight_state_db(home: Path) -> dict:
 if __name__ == "__main__":
     # The Desktop stops a pre-flight past its deadline with SIGTERM; exit through
     # the staging cleanup instead of dying with a full-size .partial left behind.
-    signal.signal(signal.SIGTERM, lambda signum, _frame: sys.exit(128 + signum))
+    signal.signal(signal.SIGTERM, _exit_on_sigterm)
     print(json.dumps(preflight_state_db(Path(sys.argv[1]))))
