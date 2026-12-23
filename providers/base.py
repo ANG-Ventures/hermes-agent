@@ -461,26 +461,6 @@ class ProviderProfile:
     # *model*; ``()`` = no reasoning control, None = the generic ladder gated by models.dev.
     setup_reasoning_efforts: Callable[[str], Any] | None = None
 
-    # Fork: fields from upstream's later official ``google`` plugin contract, not in v0.23.0, so that
-    # plugin's profiles construct here (t_22ae106a). Consumed in this fork: ``proactive_refresh_margin_seconds``
-    # (agent/credential_pool_plugin.py) and ``single_use_refresh_token``
-    # (hermes_cli/auth_oauth_grants.uses_single_use_refresh_grants); the rest are read by nothing yet.
-    # Opt-in: auxiliary calls forward an explicit max_tokens only on routes known to honor it.
-    forwards_max_tokens: bool = False
-    # In-app PKCE browser sign-in (Desktop/dashboard).
-    start_pkce_login: Callable[[], Any] | None = None
-    # ``disconnect_account(mode="disconnect", sub=None) -> Mapping``: local sign-out vs remote revocation.
-    disconnect_account: Callable[..., Any] | None = None
-    # Proactive OAuth refresh skew in seconds before ``expires_at_ms``; None = pool default (120 s).
-    proactive_refresh_margin_seconds: int | None = None
-    # Env names holding this provider's own secrets (tokens, client secrets).
-    secret_env_vars: tuple[str, ...] = ()
-    # The provider rotates refresh tokens on every use: its pool rows get the same single-grant,
-    # no-profile-fork handling as the built-in single-use-refresh providers.
-    single_use_refresh_token: bool = False
-    # True when ``create_client`` owns this provider's native transport.
-    strict_client: bool = False
-
     # ── Hooks (override in subclass for complex providers) ───
 
     # String-only hooks must not coerce a command-backed key or fall back to
