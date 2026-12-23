@@ -40,7 +40,7 @@ def test_vendored_pin_and_versions_agree():
     assert (VENDORED / "LICENSE").read_text().startswith("MIT License")
 
 
-def test_registers_ultra_and_leaves_fork_gemini_alone(ultra):
+def test_registers_ultra_and_ships_no_bundled_gemini(ultra):
     import providers
 
     assert "GoogleAccountProfile" in {cls.__name__ for cls in type(ultra).__mro__}
@@ -48,8 +48,8 @@ def test_registers_ultra_and_leaves_fork_gemini_alone(ultra):
     assert ultra.single_use_refresh_token is True
     for alias in ("google-account", "solstice", "solstice-oauth"):
         assert providers.get_provider_profile(alias) is ultra
-    gemini = providers.get_provider_profile("gemini")
-    assert type(gemini).__module__ == "plugins.model_providers.gemini"
+    # ``gemini`` moved to the catalog ``google`` plugin (upstream 5829608b491, ruling R3-3).
+    assert providers.get_provider_profile("gemini") is None
 
 
 def test_resolves_gemini_4_neon(ultra):

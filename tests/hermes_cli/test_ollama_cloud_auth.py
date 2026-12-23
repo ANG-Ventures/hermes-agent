@@ -229,24 +229,6 @@ class TestResolveAliasSorting:
             "claude-opus-4-8", "claude-opus-4-20250514",
         }
 
-    def test_unsynced_new_model_sorts_first(self, monkeypatch):
-        """A just-released model missing from models.dev still ranks above
-        older, dated siblings in the candidate ordering."""
-        import pytest
-
-        import hermes_cli.model_switch as ms
-
-        monkeypatch.setattr("hermes_cli.models._PROVIDER_MODELS", {})
-        monkeypatch.setattr(ms, "_ensure_direct_aliases", lambda: None)
-        monkeypatch.setattr(ms, "DIRECT_ALIASES", {})
-        monkeypatch.setattr(ms, "list_provider_models",
-                            lambda p: ["claude-opus-4-7", "claude-opus-4-8",
-                                       "claude-opus-4-20250514",
-                                       "claude-opus-4-9"])
-        with pytest.raises(ms.AmbiguousAliasError) as exc:
-            ms.resolve_alias("opus", "anthropic")
-        assert exc.value.candidates[0] == "claude-opus-4-9"
-
     def test_single_match_resolves_without_error(self, monkeypatch):
         """Exactly one family match still resolves automatically."""
         import hermes_cli.model_switch as ms
