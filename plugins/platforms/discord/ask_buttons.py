@@ -165,9 +165,10 @@ async def _tell(interaction, text: str) -> None:
         logger.info("ask notice not shown: %s", exc)
 
 
-def _paused_notice(source) -> Optional[str]:
-    """The pause notice of the profile that will run this turn: a shared bot's channel can be routed
-    to a profile that is paused on its own, and the runner checks the pause in that profile's home."""
+def _paused_notice(adapter, source) -> Optional[str]:
+    """The notice the runner would refuse this turn with, read in the home it checks the pause in: the
+    routed profile's for the primary bot (``_make_default_profile_message_handler``), the bot owner's
+    for a secondary bot, routed or not (``_make_profile_message_handler``)."""
     from agent.estop import paused_reply
     from gateway.session_identity import identity_of
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
@@ -175,7 +176,8 @@ def _paused_notice(source) -> Optional[str]:
     identity = identity_of(source)
     if identity is None:
         return paused_reply()
-    token = set_hermes_home_override(identity.runtime_home)
+    token = set_hermes_home_override(
+        identity.authorization_home if adapter._owner_profile else identity.runtime_home)
     try:
         return paused_reply()
     finally:
@@ -217,7 +219,7 @@ async def handle_interaction(adapter, interaction) -> None:
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
     # While paused the runner refuses a new turn only after the adapter accepted it: ask first.
-    undelivered = _paused_notice(event.source)  # the key above pinned its identity
+    undelivered = _paused_notice(adapter, event.source)  # the key above pinned its identity
     if undelivered is None:
         try:
             await adapter.handle_message(event)

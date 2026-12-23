@@ -178,34 +178,52 @@ async def test_tap_while_paused_can_be_tapped_again_after_the_resume(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_tap_checks_the_pause_of_the_profile_the_channel_is_routed_to():
+@pytest.mark.parametrize("bot, paused_profile, refused", [
+    (None, "work", True), (None, "intake", False), ("intake", "intake", True), ("intake", "work", False)])
+async def test_tap_checks_the_pause_in_the_home_the_runner_checks(bot, paused_profile, refused):
+    """The channel is routed to ``work``, through the primary bot or through the bot ``intake`` owns."""
+    from agent.estop import paused_reply
     from gateway.profile_routing import parse_profile_routes
     from gateway.run import GatewayRunner
     from hermes_constants import get_hermes_home
 
-    work = get_hermes_home() / "profiles" / "work"
-    work.mkdir(parents=True)
-    (work / "config.yaml").touch()
+    profiles = get_hermes_home() / "profiles"
+    for name in ("work", "intake"):
+        (profiles / name).mkdir(parents=True)
+        (profiles / name / "config.yaml").touch()
     adapter = _adapter()
+    adapter.set_owner_profile(bot)
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(multiplex_profiles=True, profile_routes=parse_profile_routes(
-        [{"name": "work", "platform": "discord", "chat_id": str(THREAD), "profile": "work"}]))
-    runner.adapters, runner._profile_adapters = {Platform.DISCORD: adapter}, {}
+        [{"name": "work", "platform": "discord", "chat_id": str(THREAD), "profile": "work", "bot_profile": bot}]))
+    own = {Platform.DISCORD: adapter}
+    runner.adapters, runner._profile_adapters = ({}, {bot: own}) if bot else (own, {})
     runner._primary_profile_name = "default"
     adapter.gateway_runner = runner
     buttons = await _ask(adapter, _question())
 
-    (work / "ESTOP").touch()  # `hermes -p work pause`; the bot's own home is not paused
-    paused = _tap(buttons[0])
-    await ask_buttons.handle_interaction(adapter, paused)
-    adapter.handle_message.assert_not_awaited()
-    paused.message.edit.assert_not_awaited()
-    paused.followup.send.assert_awaited_once()
+    sentinel = profiles / paused_profile / "ESTOP"
+    sentinel.touch()  # `hermes -p <profile> pause`
+    tap = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, tap)
+    assert adapter.handle_message.await_count == (0 if refused else 1)
+    assert tap.message.edit.await_count == (0 if refused else 1)
+    assert tap.followup.send.await_count == (1 if refused else 0)
+    if refused:
+        sentinel.unlink()
+        await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+        adapter.handle_message.assert_awaited_once()
+        sentinel.touch()
+    event = adapter.handle_message.await_args.args[0]
+    assert event.source.profile == "work"
 
-    (work / "ESTOP").unlink()
-    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
-    adapter.handle_message.assert_awaited_once()
-    assert adapter.handle_message.await_args.args[0].source.profile == "work"
+    # The runner's own handler reaches its pause gate in a scope that gives the same decision.
+    async def gate(_event):
+        return paused_reply()
+
+    runner._handle_message = gate
+    handler = runner._make_profile_message_handler(bot) if bot else runner._make_default_profile_message_handler()
+    assert (await handler(event) is not None) is refused
 
 
 @pytest.mark.asyncio
