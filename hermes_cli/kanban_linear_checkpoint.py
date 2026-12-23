@@ -86,6 +86,66 @@ def withheld_count(obj):
     return sum(obj["withheld"]["kinds"].values()) if "withheld" in obj else 0
 
 
+# t_21816ec3: the texts the send filter refuses, so Linear does not hold them. ``texts``: ``[card, field, code, sha256 of
+# the local text]``, the field as ``linear-release-secret --field`` names it; ``codes``: how many per code; ``waiting``:
+# per card whose own title or body is refused, the comment ids and link parents that wait behind it. A cold rebuild
+# ignores whatever Linear holds under one of these names and reports the name instead. Absent: none, and the witness
+# reads and digests as before. Only a clean witness carries it, and only such a witness may pass the 4096-byte bound.
+TEXTS = "withheld_texts"
+MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
+_FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
+_CODE = re.compile(r"egress:[a-z_]+")
+_HASH = re.compile(r"[0-9a-f]{64}")
+STUB_TITLE = "[withheld: the send filter refuses this card's title or body]"
+
+
+class Withheld:
+    """The names in a witness's :data:`TEXTS` field (``None``: no names), for both sides of the comparison."""
+
+    def __init__(self, held=None):
+        held = held or {"texts": [], "waiting": {}}
+        self.waiting, self.by_card, self.stubs, self.comments = held["waiting"], {}, set(), set()
+        for card, field, code, _ in held["texts"]:
+            self.by_card.setdefault(card, []).append([field, code])
+            if field in ("title", "body"):
+                self.stubs.add(card)
+            else:
+                self.comments.add(field.partition(":")[2])
+        self.comments |= {str(c) for w in self.waiting.values() for c in w["comments"]}
+        self.links = {f"{parent}>{card}" for card, w in self.waiting.items() for parent in w["links"]}
+
+    def detail(self, card):
+        """What the rebuilt ``card`` says about itself; None when nothing of it is withheld."""
+        if card not in self.by_card:
+            return None
+        return {"texts": self.by_card[card], "stub": card in self.stubs,
+                **self.waiting.get(card, {"comments": [], "links": []})}
+
+
+def _texts_ok(held):
+    from collections import Counter
+
+    if not (isinstance(held, dict) and set(held) == {"codes", "texts", "waiting"}
+            and isinstance(held["texts"], list) and held["texts"] and isinstance(held["waiting"], dict)
+            and all(isinstance(t, list) and len(t) == 4 and all(isinstance(x, str) for x in t)
+                    and _TASK.fullmatch(t[0]) and _FIELD.fullmatch(t[1]) and _CODE.fullmatch(t[2])
+                    and _HASH.fullmatch(t[3]) for t in held["texts"])
+            and all(a[:2] < b[:2] for a, b in zip(held["texts"], held["texts"][1:]))
+            and isinstance(held["codes"], dict) and all(type(n) is int for n in held["codes"].values())
+            and held["codes"] == Counter(t[2] for t in held["texts"])):
+        return False
+    stubs = {t[0] for t in held["texts"] if t[1] in ("title", "body")}
+    return all(card in stubs and isinstance(w, dict) and set(w) == {"comments", "links"}
+               and isinstance(w["comments"], list) and isinstance(w["links"], list) and (w["comments"] or w["links"])
+               and all(type(c) is int and c >= 1 for c in w["comments"]) and w["comments"] == sorted(set(w["comments"]))
+               and all(isinstance(p, str) and _TASK.fullmatch(p) for p in w["links"])
+               and w["links"] == sorted(set(w["links"])) for card, w in held["waiting"].items())
+
+
+def _size_ok(obj, size):
+    return size <= (TEXTS_MAX_BYTES if isinstance(obj, dict) and TEXTS in obj else MAX_BYTES)
+
+
 # Version 2 digests bind the informational record rows (status/priority). A version 1 witness, written before them,
 # is read but never confirmed, published or rebuilt from: only an explicit bootstrap recertifies it as version 2.
 FORMAT = 2
@@ -109,18 +169,20 @@ def read(path):
         return None
     with os.fdopen(fd, "rb") as f:
         _require(stat.S_ISREG(os.fstat(f.fileno()).st_mode), "checkpoint is not a regular file")
-        data = f.read(4097)
-    _require(len(data) <= 4096, "checkpoint exceeds its size bound")
+        data = f.read(TEXTS_MAX_BYTES + 1)
+    _require(len(data) <= TEXTS_MAX_BYTES, "checkpoint exceeds its size bound")
     try:
         obj = json.loads(data)
     except (ValueError, UnicodeError) as exc:
         raise CheckpointError("invalid checkpoint") from exc
+    _require(_size_ok(obj, len(data)), "checkpoint exceeds its size bound")
     _require(isinstance(obj, dict) and ("previous" not in obj or (
                  obj.get("state") == "pending" and isinstance(obj["previous"], str)
                  and re.fullmatch(r"[0-9a-f]{32}", obj["previous"])))
              and ("excluded" not in obj or _excluded_ok(obj["excluded"]))
              and ("withheld" not in obj or (obj.get("state") == "clean" and _withheld_ok(obj["withheld"])))
-             and set(obj) - {"previous", "excluded", "withheld"} == {
+             and (TEXTS not in obj or (obj.get("state") == "clean" and _texts_ok(obj[TEXTS])))
+             and set(obj) - {"previous", "excluded", "withheld", TEXTS} == {
                  "version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
              and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
@@ -137,7 +199,7 @@ def read(path):
 def _store(path, obj):
     _require(_secure_io(), 'secure checkpoint I/O unsupported')
     data = _json(obj)
-    _require(len(data) <= 4096, "checkpoint exceeds its size bound")
+    _require(_size_ok(obj, len(data)), "checkpoint exceeds its size bound")
     fd, tmp = tempfile.mkstemp(prefix=".linear-checkpoint-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as f:
@@ -160,6 +222,7 @@ def _changed(path, obj, state, **fields):
     if state != "clean":
         new["digest"] = None
         new.pop("withheld", None)
+        new.pop(TEXTS, None)
     if state != "pending":
         new.pop("previous", None)
     _store(path, new)
@@ -503,9 +566,10 @@ def _stored_form(conn, iid, body):
 def visible_rows(bindings, relations, texts, details):
     by_issue = {b.issue_id: b.task_id for b in bindings}
     for iid, tid in by_issue.items():
-        stored = details[iid]["checkpoint_stored_description"]
-        yield ["card", tid, iid, *texts[iid], hashlib.sha256((stored or "").encode("utf-8")).hexdigest()]
-        yield ["record", tid, details[iid]["record_status"], details[iid]["record_priority"]]
+        if not details[iid].get("withheld", {}).get("stub"):   # a stub's text and record are named, not compared
+            stored = details[iid]["checkpoint_stored_description"]
+            yield ["card", tid, iid, *texts[iid], hashlib.sha256((stored or "").encode("utf-8")).hexdigest()]
+            yield ["record", tid, details[iid]["record_status"], details[iid]["record_priority"]]
         for comment in details[iid]["comments"]:
             # The provider's exact body bytes. A legacy {id, h} index only located the comment: the bytes are
             # certified by the digest (exact local source or exact bootstrap comparison), never by the index.
@@ -543,7 +607,49 @@ def _withheld(links, excluded, cards, sent, known):
     return {"kinds": kinds, "digest": hashlib.sha256(_json([DOMAIN, "withheld", sorted(keys)])).hexdigest()}
 
 
-def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), withheld=None):
+def _refused_texts(conn, tr):
+    """The witness's :data:`TEXTS` field; {} when Linear has confirmed every local change.
+
+    Each unconfirmed key must be a refused text, or a comment or link that waits for a card whose own title or body is
+    refused. Anything else unconfirmed (a failed send, a refusal that is not of a text) refuses the checkpoint.
+    """
+    from collections import Counter
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_transport as lt
+    from hermes_cli.kanban_linear_rebuild import unconfirmed
+
+    pending, judged, texts, waiting = unconfirmed(conn, draining=True), {}, set(), {}
+    excluded = lo.excluded_cards(conn) if pending else set()
+
+    def refused(kind, key, state):
+        if (kind, key) not in judged:
+            try:
+                judged[(kind, key)] = tr.refused_texts(kind, key, state) if state else []
+            except lt.TransportRefused as exc:
+                raise CheckpointError(f"{kind} {key}: {exc.code}") from exc
+        return judged[(kind, key)]
+
+    for ref in sorted(pending):
+        kind, _, key = ref.partition(":")
+        if kind == "link":
+            parent, _, card = key.partition(">")
+            mine, wait = [], ("links", parent)
+            _require(not lo.link_scope(conn, key, excluded=excluded, allow_removed=True), UNSETTLED)
+        else:
+            state = cap._state(conn, kind, key)
+            card = key if kind == "card" else (state or {}).get("task_id")
+            mine, wait = refused(kind, key, state), ("comments", int(key) if kind == "comment" else 0)
+        if not mine:
+            mine = refused("card", card, cap._state(conn, "card", card)) if card and kind != "card" else []
+            _require(mine, UNSETTLED)
+            waiting.setdefault(card, {"comments": [], "links": []})[wait[0]].append(wait[1])
+        texts.update((card, *text) for text in mine)
+    if not texts:
+        return {}
+    return {"codes": dict(Counter(t[2] for t in texts)), "texts": [list(t) for t in sorted(texts)],
+            "waiting": {card: {k: sorted(v) for k, v in w.items()} for card, w in waiting.items()}}
+
+
+def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), withheld=None, refused=None):
     """The projected rows of this exact SQLite snapshot.
 
     ``carried``: the witness's excluded identity set; the mapped excluded cards must be exactly that set.
@@ -552,6 +658,10 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     ``attributed``: bootstrap only, the comment keys whose provider index entry carries attribution: their
     unproven record is projected with the local author and created_at (the comparison then decides).
     ``withheld``: a dict that receives the :func:`_withheld` field of the same snapshot.
+    ``refused``: the :func:`_refused_texts` field of the same snapshot; what it names has no row here.
+
+    A row is compared with the receipt of what Linear holds, so its text is not judged again: a text that was sent and
+    would be refused today is still in Linear, and nothing is sent on this answer.
     """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
     from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
@@ -564,6 +674,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     sent = {(kind, key): rid for kind, key, rid in conn.execute("SELECT * FROM kanban_linear_out_sent")}
     confirmed = {(kind, key): rev for kind, key, rev in conn.execute("SELECT * FROM kanban_linear_out_confirmed")}
     excluded = lo.excluded_cards(conn)
+    named = Withheld(refused)
     cards = set()
     comments = set()
 
@@ -586,15 +697,12 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
         if tid in excluded:
             continue
         cards.add(tid)
+        if tid in named.stubs:
+            continue
         rid = sent.get(("card", tid))
         _require(rid, f"card {tid}: missing confirmed issue identity")
-        try:
-            title, body = tr._wire(tid, title, body)
-            released = tr._released("card", tid)
-            title = lt._project("title", title, tr.real_text, large=tr.large, released=released)
-            body = lt._project("body", body, tr.real_text, large=tr.large, released=released)
-        except lt.TransportRefused as exc:
-            raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
+        title, body = tr._wire(tid, title, body)
+        body = lt.wire_text("body", body)
         iid = lt.linear_id(rid)
         yield exact(["card", tid, iid, title, body, _stored_form(conn, iid, body)], "card", tid)
         # Informational status/priority as the record names them; bound by the digest only, never an execution state.
@@ -613,12 +721,10 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             "SELECT 1 FROM linear_in_comments WHERE local_id=? AND external=1", (cid,)
         ).fetchone()):
             continue  # provider-native comments have no migrated identity/index
+        if key in named.comments:
+            comments.add(key)
+            continue
         _require(rid, f"comment {key}: missing confirmed identity")
-        try:
-            released = tr._released("comment", key)
-            body = lt._project("comment", body, tr.real_text, released=released)
-        except lt.TransportRefused as exc:
-            raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
         plain = lt.comment_record(tid, cid, lt.linear_id(rid), body)
         record = plain
@@ -629,7 +735,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
                                                       projection_proof(lt.comment_record(
                                                           tid, cid, lt.linear_id(rid), body, tuple(stored))))):
             try:
-                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored, released))
+                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution_shape(*stored))
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)
@@ -645,7 +751,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     if withheld is not None:
         withheld.update(held)
     active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
-              if parent in cards and child in cards}
+              if parent in cards and child in cards and f"{parent}>{child}" not in named.links}
     _require(all(("link", key) in sent for key in active), "active link has no confirmed identity")
     for kind, key in sent:
         if kind != "link":
@@ -655,6 +761,8 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
         _require((parent in allowed) == (child in allowed), f"link {key}: crosses the excluded identity set")
         if child in allowed:
             continue   # its record lives on the excluded issue; the edge is wholly inside the excluded set
+        if key in named.links:
+            continue
         if key not in stamps and key in carried_removals and key not in active:
             # A typed removal proven by a retired same-scope incarnation.
             link_kind, value = carried_removals[key]
@@ -679,10 +787,12 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
         yield exact(["active" if mode == "active" else "removed", parent, child, link_kind], "link", key)
 
 
-def _ready(conn, board, settings, enrollment):
-    """Inside the board sync lock and a write transaction: (capture, witness path, witness)."""
+UNSETTLED = "local changes, pause or conflicts remain"
+
+
+def _ready(conn, board, settings, enrollment, tr):
+    """Inside the board sync lock and a write transaction: (capture, witness path, witness, refused texts)."""
     from hermes_cli import kanban_db_capture as cap
-    from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
     _guard_intact(conn)
@@ -692,28 +802,27 @@ def _ready(conn, board, settings, enrollment):
     _check_owner(obj, now.enrollment_id, expected_scope, opened)
     _require(now.revision >= obj["generation"] and obj["state"] != "retired",
              "checkpoint enrollment retired or local generation went backwards")
-    _require(not now.paused and not unconfirmed(conn, draining=True)
-             and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
-             "local changes, pause or conflicts remain")
-    return now, path, obj
+    _require(not now.paused and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
+             UNSETTLED)
+    return now, path, obj, _refused_texts(conn, tr)
 
 
-def _certify(path, conn, tr, obj, excluded):
-    """Publish ``obj`` clean: the strict projection's rows and withheld set, from one snapshot, under one digest."""
+def _certify(path, conn, tr, obj, excluded, refused):
+    """Publish ``obj`` clean: the strict projection's rows and withheld sets, from one snapshot, under one digest."""
     held = {}
-    rows = list(_rows(conn, tr, excluded, withheld=held))
-    obj = {**obj, **({"withheld": held} if held else {})}
-    _changed(path, obj, "clean", digest=digest(obj, rows))
-    return obj
+    rows = list(_rows(conn, tr, excluded, withheld=held, refused=refused))
+    obj = {**obj, **({"withheld": held} if held else {}), **({TEXTS: refused} if refused else {})}
+    return _changed(path, obj, "clean", digest=digest(obj, rows))
 
 
 def publish(conn, board, settings, enrollment, tr):
+    """The clean witness, now or already published for this generation."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
     with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
         with _lock(_path(db)):
-            now, path, obj = _ready(conn, board, settings, enrollment)
+            now, path, obj, refused = _ready(conn, board, settings, enrollment, tr)
             if obj["version"] != FORMAT:
                 _mark_pending(path, obj)   # never confirm or republish an old-format digest on an ordinary tick
                 raise CheckpointError(LEGACY_FORMAT)
@@ -722,9 +831,8 @@ def publish(conn, board, settings, enrollment, tr):
                 if now.revision != obj["generation"]:
                     _mark_pending(path, obj)
                     raise CheckpointError("clean checkpoint and local generation disagree")
-                return now.revision
-            _certify(path, conn, tr, {**obj, "generation": now.revision}, excluded_pairs(obj))
-            return now.revision
+                return obj
+            return _certify(path, conn, tr, {**obj, "generation": now.revision}, excluded_pairs(obj), refused)
 
 
 def _local_excluded(conn):
@@ -754,7 +862,7 @@ def bootstrap(conn, board, settings, enrollment, tr):
     with lo.board_sync_lock(conn):
         db, _ = _bound(conn)
         with kb.write_txn(conn), _lock(_path(db)):
-            now, path, obj = _ready(conn, board, settings, enrollment)
+            now, path, obj, refused = _ready(conn, board, settings, enrollment, tr)
             if obj["state"] == "clean" and obj["version"] == FORMAT and now.revision == obj["generation"]:
                 return {"generation": now.revision, "already_clean": True}
             # A version 1 witness, clean or pending, is recertified by the full comparison below.
@@ -768,17 +876,19 @@ def bootstrap(conn, board, settings, enrollment, tr):
         inventory = intake.Enrollment(settings["namespace"], settings["workspace_id"], settings["team_id"])
         try:
             _, bindings, relations, texts, details, unscoped = recovery._inventory(
-                tr, inventory, True, {tuple(p) for p in pairs})
+                tr, inventory, True, {tuple(p) for p in pairs}, Withheld(refused))
         except recovery.RecoveryRefused as exc:
             raise CheckpointError(str(exc)) from exc
         remote = Counter(_json(r) for r in visible_rows(bindings, relations, texts, details))
         with kb.write_txn(conn), _lock(_path(db)):
-            now, path, obj = _ready(conn, board, settings, enrollment)
-            _require(now.revision == revision and obj == base, "local board or checkpoint changed during bootstrap")
+            now, path, obj, again = _ready(conn, board, settings, enrollment, tr)
+            _require(now.revision == revision and obj == base and again == refused,
+                     "local board or checkpoint changed during bootstrap")
             unproven = []
             attributed = {str(r[2]) for r in visible_rows(bindings, relations, texts, details)
                           if r[0] == "comment" and len(r) == 7}
-            local = Counter(_json(r) for r in _rows(conn, tr, {tuple(p) for p in pairs}, unproven, attributed))
+            local = Counter(_json(r) for r in _rows(conn, tr, {tuple(p) for p in pairs}, unproven, attributed,
+                                                       refused=refused))
             missing, extra = local - remote, remote - local
             _require(not missing and not extra,
                      f"provider inventory does not match local source (missing={sum(missing.values())} "
@@ -789,20 +899,22 @@ def bootstrap(conn, board, settings, enrollment, tr):
         # Commit receipts before publishing clean. Recheck under the same lock order:
         # a local writer can commit between transactions even with the sync lock held.
         with kb.write_txn(conn), _lock(_path(db)):
-            now, path, obj = _ready(conn, board, settings, enrollment)
-            _require(now.revision == revision and obj == base, "board changed before checkpoint publication")
+            now, path, obj, again = _ready(conn, board, settings, enrollment, tr)
+            _require(now.revision == revision and obj == base and again == refused,
+                     "board changed before checkpoint publication")
             next_obj = {**obj, "version": FORMAT, "generation": now.revision}
             next_obj.pop("excluded", None)
             next_obj.pop("withheld", None)
+            next_obj.pop(TEXTS, None)
             if pairs:
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
-            next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs})
+            next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs}, refused)
             kinds = Counter(json.loads(r)[0] for r in local.elements())
             return {"generation": now.revision, "already_clean": False, "cards": kinds["card"],
                     "comments": kinds["comment"], "links": kinds["active"] + kinds["removed"],
                     "receipts": len(unproven), "excluded": len(pairs), "unscoped": unscoped,
-                    "withheld": withheld_count(next_obj)}
+                    "withheld": withheld_count(next_obj), TEXTS: next_obj.get(TEXTS)}
 
 
 def digest(witness, rows):
@@ -812,6 +924,8 @@ def digest(witness, rows):
         head += ["excluded", len(witness["excluded"]), witness["excluded"]]
     if "withheld" in witness:
         head += ["withheld", witness["withheld"]]
+    if TEXTS in witness:
+        head += [TEXTS, witness[TEXTS]]
     h.update(_json(head) + b"\n")
     for row in sorted(_json(r) for r in rows):
         h.update(row + b"\n")

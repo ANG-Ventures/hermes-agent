@@ -1,0 +1,367 @@
+"""The recovery checkpoint of a board with texts the send filter refuses (t_21816ec3).
+
+A refused text never reaches Linear. The checkpoint certifies it by name (card, field, code, hash) instead of staying
+pending, and a cold rebuild gives everything else back and reports each name. What the checkpoint does not name is
+still a refused rebuild. Real ``linear-sync``, ``--rebuild`` and ``show`` against the recorded GraphQL fake; made-up
+texts and secrets only.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import sys
+
+import pytest
+
+from tools import kanban_tools  # noqa: F401  (registers kanban_show)
+from tools.registry import registry
+from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
+from hermes_cli import kanban_linear_transport as lt
+from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched, refused
+from tests.hermes_cli.test_kanban_linear_checkpoint_bootstrap import _iid, _meta
+from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, FAKE_SECRET
+from tests.hermes_cli.test_kanban_linear_secret_release import (  # noqa: F401  (board: the fixture)
+    OPAQUE, _card, _comment, _edit, _release, _vault, board)
+from tests.hermes_cli.test_kanban_linear_transport import NS, TEAM
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+
+SIZE, SECRET = "egress:field_unapproved", "egress:secret_pattern"
+BIG_TITLE, BIG_BODY, BIG_COMMENT = "t" * 201, "b" * 50_001, "c" * 20_001
+KEYED = f"the example key is {FAKE_SECRET}"
+LEGACY_KEYS = {"version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
+
+
+@pytest.fixture
+def fake(board):  # noqa: F811
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + "        recovery_checkpoint: true\n        send: deferred\n")
+    return board
+
+
+def _path():
+    return cp._path(kb.kanban_db_path().resolve())
+
+
+def _witness():
+    return cp.read(_path())
+
+
+def _link(parent, child, kind="blocks"):
+    with contextlib.closing(kb.connect()) as conn:
+        kb.link_tasks(conn, parent, child, kind=kind)
+
+
+def _sync(clean=True):
+    step = cli("linear-sync")
+    assert ("checkpoint: confirmed" in step["stdout"]) is clean, step
+    assert _witness()["state"] == ("clean" if clean else "pending")
+    return step
+
+
+def _show(card):
+    """``show`` by CLI and by the worker tool: the same answer."""
+    step = cli("show", card, "--json")
+    assert step["exit"] == 0, step
+    view = json.loads(step["stdout"])
+    assert json.loads(registry.dispatch("kanban_show", {"board": "default", "task_id": card})) == view
+    return view
+
+
+def _names(view):
+    return [(t["field"], t["code"]) for t in view["recovery"].get("withheld_texts", [])]
+
+
+@contextlib.contextmanager
+def _cold(tmp_path, monkeypatch, name="blank"):
+    """A home that holds only the config and the witness."""
+    with monkeypatch.context() as ctx:
+        (tmp_path / name).mkdir()
+        yield cold(tmp_path / name, ctx)
+
+
+def _board():
+    """good (one plain, one oversize and one keyed comment) and child go; titled and bodied are refused, titled with a
+    comment, a link from good and a link to child."""
+    ids = {"good": _card("good", "plain"), "titled": _card(BIG_TITLE, "fine"), "bodied": _card("bodied", BIG_BODY),
+           "child": _card("child", "plain")}
+    ids["plain"], ids["big"], ids["keyed"] = (_comment(ids["good"], t) for t in ("one note", BIG_COMMENT, KEYED))
+    ids["behind"] = _comment(ids["titled"], "waits for its card")
+    _link(ids["titled"], ids["child"])
+    _link(ids["good"], ids["titled"], kind="derived-from")
+    return ids
+
+
+def _four(ids):
+    return sorted([[ids["titled"], "title", SIZE, lo.text_hash(BIG_TITLE)], [ids["bodied"], "body", SIZE, lo.text_hash(BIG_BODY)],
+                   [ids["good"], f"comment:{ids['big']}", SIZE, lo.text_hash(BIG_COMMENT)],
+                   [ids["good"], f"comment:{ids['keyed']}", SECRET, lo.text_hash(KEYED)]])
+
+
+def test_refused_texts_are_certified_by_name_and_everything_else_is_rebuilt(fake, tmp_path, monkeypatch):
+    ids = _board()
+    step = _sync()
+    assert step["exit"] == 3 and f" withheld_texts=4 ({SIZE}=3, {SECRET}=1); projected" in step["stdout"], step
+    held = _witness()["withheld_texts"]
+    assert held == {"codes": {SIZE: 3, SECRET: 1}, "texts": _four(ids),
+                    "waiting": {ids["titled"]: {"comments": [ids["behind"]], "links": [ids["good"]]}}}
+    # Nothing about the refusal changed: not sent, and not claimable.
+    assert not [t for t in (BIG_TITLE, BIG_BODY, BIG_COMMENT, FAKE_SECRET) if t in fake.sent_text()]
+    with contextlib.closing(kb.connect()) as conn:
+        gate = lo.linear_gate(conn)
+        assert [gate.claim_refusal(conn, ids[n]) for n in ("titled", "bodied", "good", "child")] == [
+            lo.REFUSE_PENDING, lo.REFUSE_PENDING, lo.REFUSE_PENDING, lo.REFUSE_PARENT_PENDING]
+
+    with _cold(tmp_path, monkeypatch):
+        out = matched()["stdout"]
+        assert "staged=4 comments=1 active_links=1 " in out and " withheld_texts=4 " in out, out
+        lines = out.splitlines()
+        for card, field, code, _ in _four(ids):
+            assert f"withheld text: {card} {field} {code}" + (
+                "" if ":" in field else "; the card is a stub") in lines, out
+        assert f"withheld behind {ids['titled']}: comments=1 links=1" in lines
+        assert not kb.kanban_db_path().exists()
+
+        good, child, titled, bodied = (_show(ids[n]) for n in ("good", "child", "titled", "bodied"))
+        assert (good["task"]["title"], good["task"]["body"]) == ("good", "plain") and "stub" not in good["recovery"]
+        assert [(c["id"], c["body"]) for c in good["comments"]] == [(ids["plain"], "one note")]
+        assert _names(good) == [(f"comment:{ids['big']}", SIZE), (f"comment:{ids['keyed']}", SECRET)]
+        assert child["parent_links"] == [{"id": ids["titled"], "kind": "blocks"}] and _names(child) == []
+        for stub, name in ((titled, "title"), (bodied, "body")):
+            assert (stub["task"]["title"], stub["task"]["body"]) == (cp.STUB_TITLE, None) and stub["comments"] == []
+            assert stub["recovery"]["stub"] is True and _names(stub) == [(name, SIZE)]
+            assert stub["task"]["status"] == "blocked" and stub["stage"]["issue_id"] is None
+            assert stub["recovery"]["record"]["availability"] == "unknown"
+        assert titled["recovery"]["waiting_comments"] == [ids["behind"]]
+        assert titled["recovery"]["waiting_parents"] == [ids["good"]]
+        text = cli("show", ids["titled"])["stdout"]
+        assert "Body: (withheld)" in text and f"title ({SIZE})" in text and "(none in Linear)" in text
+        assert f"comments {ids['behind']}; links from {ids['good']}" in text
+        assert f"comment:{ids['keyed']} ({SECRET})" in cli("show", ids["good"])["stdout"]
+
+
+def test_the_set_shrinks_with_each_released_or_edited_text_and_is_no_field_when_empty(fake, tmp_path, monkeypatch):
+    ids = _board()
+    _sync()
+    before = _path().read_bytes()
+    assert cli("linear-sync")["exit"] == 3 and _path().read_bytes() == before     # an idle sync writes no witness
+
+    assert _release(ids["good"], f"comment:{ids['keyed']}")["exit"] == 0
+    assert f" withheld_texts=3 ({SIZE}=3); " in _sync()["stdout"] and KEYED in fake.sent_text()
+    assert _witness()["withheld_texts"]["texts"] == [t for t in _four(ids) if t[2] == SIZE]
+    with _cold(tmp_path, monkeypatch):
+        assert " withheld_texts=3 " in matched()["stdout"]
+        assert [c["body"] for c in _show(ids["good"])["comments"]] == ["one note", KEYED]
+
+    _edit(ids["titled"], title="short enough")
+    assert _witness()["state"] == "pending" and "withheld_texts" not in _witness()
+    _sync()
+    assert [t[1] for t in _witness()["withheld_texts"]["texts"]] == [f for _, f, c, _ in _four(ids) if c == SIZE and f != "title"]
+    assert _witness()["withheld_texts"]["waiting"] == {}
+    _edit(ids["bodied"], body="short enough")
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = 'short enough' WHERE id = ?", (ids["big"],))
+    assert cli("linear-sync")["exit"] == 0
+    assert set(_witness()) == LEGACY_KEYS                                        # the format from before the field
+    with _cold(tmp_path, monkeypatch, "blank2"):
+        out = matched()["stdout"]
+        assert "staged=4 comments=4 active_links=2 " in out and " withheld_texts=0 " in out, out
+        assert _show(ids["titled"])["task"]["title"] == "short enough"
+
+
+@pytest.mark.parametrize("gone", ["comment", "card"])
+def test_a_text_the_witness_does_not_name_is_still_a_refused_rebuild(fake, tmp_path, monkeypatch, gone):
+    ids = _board()
+    _sync()
+    if gone == "comment":
+        meta = _meta(fake, ids["good"])["comments"]
+        del fake.comments[meta.pop(str(ids["plain"]))["id"]]
+    else:
+        del fake.issues[_iid(fake, ids["child"])]
+    with _cold(tmp_path, monkeypatch):
+        refused("inventory does not match checkpoint")
+
+
+@pytest.mark.parametrize("case", ["hash", "code", "field", "dropped", "all_dropped", "waiting"])
+def test_an_altered_certificate_refuses_the_rebuild(fake, tmp_path, monkeypatch, case):
+    ids = _board()
+    _sync()
+    with _cold(tmp_path, monkeypatch) as path:
+        obj = cp.read(path)
+        held = obj["withheld_texts"]
+        if case == "hash":
+            held["texts"][0][3] = "0" * 64
+        elif case == "code":
+            held["texts"][0][2] = "egress:other"
+            held["codes"] = {code: [t[2] for t in held["texts"]].count(code) for _, _, code, _ in held["texts"]}
+        elif case == "field":   # name the comment that is in Linear instead
+            next(t for t in held["texts"] if t[1] == f"comment:{ids['big']}")[1] = f"comment:{ids['plain']}"
+            held["texts"].sort()
+        elif case == "dropped":
+            gone = next(t for t in held["texts"] if t[2] == SECRET)
+            held["texts"].remove(gone)
+            del held["codes"][SECRET]
+        elif case == "all_dropped":
+            del obj["withheld_texts"]
+        else:
+            held["waiting"] = {}
+        cp._store(path, obj)
+        refused("missing endpoint" if case == "all_dropped" else "inventory does not match checkpoint")
+
+
+def test_only_refused_texts_excuse_what_is_not_sent(fake):
+    ids = _board()
+    _sync()
+    # A send that fails is no refusal: the checkpoint waits, refused texts beside it or not.
+    late = _comment(ids["good"], "second note")
+    fake.fail_alias["CommentCreate"] = "synthetic failure"
+    step = _sync(clean=False)
+    assert "checkpoint: unavailable: local changes, pause or conflicts remain" in step["stdout"], step
+    refused("checkpoint is pending")
+    _sync()
+    assert str(late) in _meta(fake, ids["good"])["comments"]
+    # Stores that cannot be read say nothing about a text.
+    _comment(ids["good"], "third note")
+    classes = kb.kanban_home() / "config" / "secret-classes.json"
+    classes.rename(classes.with_suffix(".off"))
+    assert lt.sr.UNREADABLE in _sync(clean=False)["stdout"]
+    classes.with_suffix(".off").rename(classes)
+    _sync()
+    # A person's edit in Linear is a conflict, not a refusal.
+    fake.person_edit(_iid(fake, ids["child"]), description="a person's text")
+    _edit(ids["child"], body="an agent's text")
+    _sync(clean=False)
+
+
+def test_a_sent_card_whose_new_text_is_refused_is_a_stub_and_keeps_its_comments(fake, tmp_path, monkeypatch):
+    card, other = _card("first title", "first body"), _card("other", "plain")
+    sent = _comment(card, "sent before")
+    assert _sync()["exit"] == 0
+    _link(other, card)
+    _edit(card, body=BIG_BODY)
+    late = _comment(card, "after the refused edit")
+    _sync()
+    assert _witness()["withheld_texts"]["texts"] == [[card, "body", SIZE, lo.text_hash(BIG_BODY)]]
+    assert _witness()["withheld_texts"]["waiting"] == {card: {"comments": [late], "links": []}}   # the link was sent
+    # What Linear still shows for a named card is never taken as its text, changed there or not.
+    fake.issues[_iid(fake, card)]["title"] = "changed in linear"
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        view = _show(card)
+        assert (view["task"]["title"], view["task"]["body"]) == (cp.STUB_TITLE, None)
+        assert view["stage"]["issue_id"] == _iid(fake, card) and "first body" not in json.dumps(view)
+        assert [c["id"] for c in view["comments"]] == [sent] and view["recovery"]["waiting_comments"] == [late]
+        assert view["parents"] == [other]
+    fake.issues[_iid(fake, card)]["title"] = "first title"
+    _edit(card, body="second body")
+    assert cli("linear-sync")["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+    with _cold(tmp_path, monkeypatch, "blank2"):
+        matched()
+        assert _show(card)["task"]["body"] == "second body" and len(_show(card)["comments"]) == 2
+
+
+def test_an_older_or_unconfirmed_copy_in_linear_of_a_named_comment_is_not_restored(fake, tmp_path, monkeypatch):
+    card = _card("good", "plain")
+    comment = _comment(card, "first text")
+    _sync()
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = ? WHERE id = ?", (KEYED, comment))
+    _sync()
+    assert str(comment) in _meta(fake, card)["comments"]
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        view = _show(card)
+        assert view["comments"] == [] and _names(view) == [(f"comment:{comment}", SECRET)]
+        assert view["recovery"]["unbound_comments"] == 1
+
+
+def test_a_text_sent_before_its_value_became_known_is_still_in_linear_and_restored(fake, tmp_path, monkeypatch):
+    card, other = _card("good", "plain"), _card("other", "plain")
+    comment = _comment(card, f"it is {OPAQUE}")
+    body = _card("holder", f"it is {OPAQUE}")
+    assert _sync()["exit"] == 0
+    _vault(OPAQUE)
+    _comment(other, "a later note")
+    assert _sync()["exit"] == 0 and "withheld_texts" not in _witness()
+    # Its card's record cannot be written again, so a new comment on it waits: then the card is named.
+    late = _comment(body, "cannot be indexed")
+    _sync()
+    held = _witness()["withheld_texts"]
+    assert [t[:3] for t in held["texts"]] == [[body, "body", SECRET]]
+    assert held["waiting"] == {body: {"comments": [late], "links": []}}
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert [c["id"] for c in _show(card)["comments"]] == [comment]
+        assert _show(body)["recovery"]["stub"] is True
+
+
+def test_a_refused_author_label_is_named_like_the_release_verb_names_it(fake, tmp_path, monkeypatch):
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + f'        comment_attribution: {{approved_ref: "{APPROVED}", team_id: {TEAM}, '
+                                     f"namespace: {NS}}}\n")
+    card = _card("good", "plain")
+    comment = _comment(card, "fine", author=FAKE_SECRET)
+    _sync()
+    assert _witness()["withheld_texts"]["texts"] == [[card, f"author:{comment}", SECRET, lo.text_hash(FAKE_SECRET)]]
+    with _cold(tmp_path, monkeypatch):
+        matched()
+        assert _show(card)["comments"] == [] and FAKE_SECRET not in json.dumps(_show(card))
+    assert _release(card, f"author:{comment}")["exit"] == 0
+    assert cli("linear-sync")["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+
+
+def test_a_bootstrap_certifies_the_same_names(fake, tmp_path, monkeypatch):
+    ids = _board()
+    _sync()
+    ordinary = _witness()["withheld_texts"]
+    with contextlib.closing(kb.connect()) as conn:
+        with kb.write_txn(conn):
+            conn.execute(f"DELETE FROM {cp.PROOF}")                              # as an enrollment from before receipts
+        cp.invalidate(conn)
+    step = cli("linear-sync", "--checkpoint-bootstrap")
+    assert step["exit"] == 0 and " withheld_texts=4 " in step["stdout"], step
+    assert _witness()["withheld_texts"] == ordinary
+    with _cold(tmp_path, monkeypatch):
+        assert " withheld_texts=4 " in matched()["stdout"]
+        assert _show(ids["titled"])["recovery"]["stub"] is True
+
+
+def test_the_witness_rejects_a_malformed_field(tmp_path):
+    card, stub, digest = "t_0000000a", "t_0000000b", "b" * 64
+    base = {"version": cp.FORMAT, "scope": ["default", "w", "t", "n"], "incarnation": "1" * 32, "file": [1, 1],
+            "generation": 1, "state": "clean", "digest": "a" * 64, "serial": "2" * 32}
+    good = {"codes": {SIZE: 1, SECRET: 1}, "texts": [[card, "comment:5", SECRET, digest], [stub, "title", SIZE, digest]],
+            "waiting": {stub: {"comments": [7, 9], "links": [card]}}}
+    path = tmp_path / "w"
+
+    def write(held, **over):
+        path.write_text(json.dumps({**base, "withheld_texts": held, **over}))
+
+    write(good)
+    assert cp.read(path)["withheld_texts"] == good
+    bad = [None, {}, {**good, "extra": 1}, {**good, "texts": []}, {**good, "codes": {SIZE: 2}},
+           {**good, "codes": {SIZE: 1, SECRET: True}}, {**good, "texts": good["texts"][::-1]},
+           {**good, "waiting": {card: {"comments": [7], "links": []}}},           # only a refused card is waited for
+           {**good, "waiting": {stub: {"comments": [], "links": []}}},
+           {**good, "waiting": {stub: {"comments": [9, 7], "links": []}}},
+           {**good, "waiting": {stub: {"comments": ["7"], "links": []}}},
+           {**good, "waiting": {stub: {"comments": [], "links": ["good"]}}}]
+    for i, value in ((0, "good"), (1, "comment"), (1, "author:0"), (2, "secret_pattern"), (3, "b")):
+        texts = [list(t) for t in good["texts"]]
+        texts[0][i] = value
+        bad.append({**good, "texts": texts})
+    for held in bad:
+        write(held)
+        with pytest.raises(cp.CheckpointError, match="invalid checkpoint"):
+            cp.read(path)
+    write(good, state="pending", digest=None)
+    with pytest.raises(cp.CheckpointError):   # a certificate only beside the digest that binds it
+        cp.read(path)
+    # Only a witness with names may pass the old bound.
+    many = {"codes": {SIZE: 60}, "texts": [[f"t_{n:08x}", "body", SIZE, digest] for n in range(60)], "waiting": {}}
+    write(many)
+    assert path.stat().st_size > cp.MAX_BYTES and cp.read(path)["withheld_texts"] == many
+    path.write_text(json.dumps({**base, "scope": ["d" * 5000, "w", "t", "n"]}))
+    with pytest.raises(cp.CheckpointError, match="size bound"):
+        cp.read(path)

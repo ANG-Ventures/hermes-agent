@@ -96,6 +96,7 @@ def _clean_board(board, *, comments=30):
 
 
 def test_report_of_a_clean_board_and_one_with_refused_texts(home):
+    """t_21816ec3: an oversize title, body and comment and two pattern matches, each named by every reader."""
     with contextlib.closing(kb.connect()) as conn:
         def card(title, **kw):
             return kb.create_task(conn, title=f"{MARK} {title}", **kw)
@@ -105,15 +106,17 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
         both = card("t" * 200, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
         child = card("child")
         key = kb.add_comment(conn, good, "lane-a", f"{MARK} token {FAKE_SECRET}")
+        long = kb.add_comment(conn, good, "lane-a", MARK + "x" * 20_000)   # over the comment cap
         kb.add_comment(conn, good, "lane-a", f"{MARK} fine")
         kb.link_tasks(conn, closed, good, kind="derived-from")         # history: withheld
         kb.link_tasks(conn, big, child)                                # a refused card gates one that goes
+        kb.link_tasks(conn, good, both, kind="derived-from")           # and one that waits for a refused card
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (closed,))
     _clean_board("side-board")
 
     done, report = _rehearse(home)
-    assert done.returncode == 1, done.stdout + done.stderr
+    assert done.returncode == 0, done.stdout + done.stderr
     assert MARK not in done.stdout + done.stderr + json.dumps(report) and FAKE_SECRET[:12] not in done.stdout
     assert report["network_attempts"] == {} and report["provider"]["over_cap"] == report["provider"]["over_quota"] == 0
     main, side = report["boards"]
@@ -126,38 +129,17 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
     assert main["board"] == "default" and main["withheld"] == {"derived-from": 1}
     assert main["refused"] == sorted([
         [big, "body", "egress:field_unapproved"], [both, "body", "egress:secret_pattern"],
-        [both, "title", "egress:field_unapproved"], [good, f"comment:{key}", "egress:secret_pattern"]])
-    assert main["refusal_codes"] == {"egress:field_unapproved": 2, "egress:secret_pattern": 2}
-    assert main["waiting"] == {"comment": 1} and behind != key
-    assert main["sent"] == {"card": 2, "comment": 1, "link": 1} and main["local"] == {"card": 4, "comment": 3, "link": 1}
-    # What a refused text does: the rest is sent exactly, but nothing can be rebuilt from Linear. The checkpoint never
-    # turns clean, and without it the refused parent of a sent card is a missing endpoint for the whole board.
-    assert main["checks"] == {"readback exact": True, "cold rebuild matched-to-checkpoint": False,
-                              "CLI show == worker show, every card": False}
-    assert main["checkpoint"] == "pending" and "checkpoint is pending" in main["cold"]["refusal"]
-    assert "missing endpoint" in main["cold_no_checkpoint"]["refusal"] and main["cold_no_checkpoint"]["staged"] == 0
-    assert len(main["shows"]["absent"]) == 4 and main["claims_refused"] == {"linear_parent_pending": 1, "linear_pending": 3}
-    assert "EFFECT of 4 refused text(s): the rest of the board synced" in done.stdout
-
-
-@pytest.mark.parametrize("rewritten", [True, False])
-def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewritten):
-    parent, child = _clean_board("side-board", comments=2)
-    with contextlib.closing(kb.connect(board="side-board")) as conn:
-        kb.add_comment(conn, child, "lane-a", MARK + "x" * 20_000)     # over the comment cap
-        if not rewritten:
-            kb.edit_task(conn, parent, body=f"{MARK} with nothing Linear rewrites")
-    done, report = _rehearse(home, "--board", "side-board")
-    (board,) = report["boards"]
-    assert done.returncode == 1 and board["checkpoint"] == "pending" and board["cold"]["exit"] == 3, done.stdout
-    assert board["sent"] == {"card": 2, "comment": 2, "link": 1} and board["checks"]["readback exact"]
-    cold, shows = board["cold_no_checkpoint"], board["shows"]
-    if rewritten:   # no checkpoint to say that the rewritten description is ours: the rebuild refuses the board
-        assert cold["staged"] == 0 and "source text missing or differs" in cold["refusal"], done.stdout
-        assert shows["absent"] == sorted([parent, child])
-    else:           # both readers agree, and both show the card without the text Linear never got
-        assert cold["staged"] == 2 and shows["absent"] == shows["cli_worker_differ"] == [], done.stdout
-        assert shows["source_differ"] == [child]
+        [both, "title", "egress:field_unapproved"], [good, f"comment:{key}", "egress:secret_pattern"],
+        [good, f"comment:{long}", "egress:field_unapproved"]])
+    assert main["refusal_codes"] == {"egress:field_unapproved": 3, "egress:secret_pattern": 2}
+    assert main["waiting"] == {"comment": 1, "link": 1} and behind != key
+    assert main["sent"] == {"card": 2, "comment": 1, "link": 1} and main["local"] == {"card": 4, "comment": 4, "link": 2}
+    # What a refused text does: the rest is sent exactly and comes back exactly, the refused cards as named stubs.
+    assert len(main["checks"]) == 4 and all(main["checks"].values()), done.stdout
+    assert main["checkpoint"] == "clean" and main["cold"]["staged"] == 4 and main["cold"]["named"] == main["refused"]
+    assert "cold_no_checkpoint" not in main and main["claims_refused"] == {"linear_parent_pending": 1, "linear_pending": 3}
+    assert ("EFFECT of 5 refused text(s): the rest of the board synced; waiting behind a refused card: comment=1, link=1. The "
+            "checkpoint is clean; a cold rebuild from it gets back 4 of 4 cards, 2 of them as a stub") in done.stdout
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

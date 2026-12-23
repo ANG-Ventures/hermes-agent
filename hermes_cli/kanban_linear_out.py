@@ -501,6 +501,9 @@ def retained_comment_id(conn: sqlite3.Connection, key: str) -> bool:
 
 def _remote_id(conn: sqlite3.Connection, enrollment_id: str, kind: str, key: str) -> str:
     """The key's remote id: stored before its first send, reused for every later send."""
+    known = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = ? AND key = ?", (kind, key)).fetchone()
+    if known:   # no write: the checkpoint guard fires on an INSERT OR IGNORE too, and a refused text asks every sync
+        return str(known[0])
     rid = _derived_remote_id(enrollment_id, kind, key)
     with _txn(conn):
         conn.execute("INSERT OR IGNORE INTO kanban_linear_out_sent (kind, key, remote_id) VALUES (?, ?, ?)",
@@ -897,6 +900,13 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
         texts = {"comment": st.get("body"), "author": st.get("author")}
     texts = texts or {}
     return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
+
+
+def remembered_secret(conn: sqlite3.Connection, kind: str, key: str, field: str, digest: str) -> bool:
+    """E1, read only: a secret_pattern refusal of exactly this text is written down (an author label by its value)."""
+    return sr._has(conn, "kanban_linear_out_secret") and conn.execute(
+        "SELECT 1 FROM kanban_linear_out_secret WHERE kind = ? AND field = ? AND hash = ? AND (key = ? OR field = 'author')",
+        (kind, field, digest, key)).fetchone() is not None
 
 
 def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict, sent: Any = None) -> str:

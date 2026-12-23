@@ -11,8 +11,9 @@ that exists.
 
 Per board, through the real CLI parser and the registered tool: ``linear-sync`` until nothing more is sent, a cold
 ``linear-sync --rebuild`` in a blank home that holds only the config and the checkpoint, then ``show`` of every included
-card by CLI and by ``kanban_show``. When the checkpoint cannot be used, the rebuild runs again without it, so the
-output also says what a host with no checkpoint would get back.
+card by CLI and by ``kanban_show``. A text the send filter refuses must be named by the checkpoint, the rebuild and
+``show``, and everything else must come back exactly. When the checkpoint cannot be used, the rebuild runs again without
+it, so the output also says what a host with no checkpoint would get back.
 
 Output: counts, seconds, card ids, field names and refusal codes. Never a card's text. The transport's HTTP layer is
 the fake, and an audit hook refuses (and counts) every socket connect, lookup or datagram and every child process
@@ -21,7 +22,8 @@ The fake answers at once, so the seconds are this machine's own work; a real run
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
 
-Exit 0: every check passed; 1: a check failed or a text was refused; 2: refused to run.
+Exit 0: every check passed (refused texts are listed, and are no failure when every reader names them); 1: a check
+failed; 2: refused to run.
 """
 from __future__ import annotations
 
@@ -293,6 +295,8 @@ def unsent(conn, settings: dict, probe: Probe) -> dict:
             codes = judged(transport, lo.Revision(kind, key, 0, "", lo._payload(kind, key, state)))
             if not codes and (kind, key) in probe.refused:   # refused by size or by the provider, not by egress
                 codes = [("", code_of(probe.refused[(kind, key)]))]
+                if kind == "link" and codes[0][1].count(":") == 2:   # it names a text of its card, which is listed there
+                    codes = []
             found[(kind, key)] = (card, codes)
     return found
 
@@ -318,18 +322,23 @@ def cold_rebuild(board: str, home: Path, blank: Path, fake, *, checkpoint: bool)
         rc, out, err = verb("--board", board, "linear-sync", "--rebuild")
     got = re.search(r"staged=(\d+) .*completeness=([a-z-]+);", out)
     return {"exit": rc, "seconds": time.perf_counter() - start, "requests": len(fake.http) - requests,
-            "staged": int(got[1]) if got else 0, "completeness": got[2] if got else "unknown", "refusal": said(err)}
+            "staged": int(got[1]) if got else 0, "completeness": got[2] if got else "unknown", "refusal": said(err),
+            "named": sorted(list(m) for m in re.findall(r"^withheld text: (\S+) (\S+) ([a-z_:]+)", out, re.M))}
 
 
-def check_shows(board: str, blank: Path, local: dict) -> dict:
+def check_shows(board: str, blank: Path, local: dict, pending: dict, refused: list) -> dict:
     """``show`` of every included card in the rebuilt home, by CLI and by the worker tool; ids of the ones that are
-    absent, differ between the two, or differ from the source board."""
+    absent, differ between the two, or differ from the source board. ``pending`` is what Linear was never sent and
+    ``refused`` the texts among it: such a comment must be absent, such a card a stub, and the card must name both."""
     from tools import kanban_tools  # noqa: F401  (registers kanban_show)
     from tools.registry import registry
     comments: dict = {}
     for (kind, key), value in local.items():
-        if kind == "comment":
+        if kind == "comment" and (kind, key) not in pending:
             comments.setdefault(value[0], {})[int(key)] = value[1]
+    names: dict = {}
+    for tid, field, code in refused:
+        names.setdefault(tid, []).append({"field": field, "code": code})
     step(board, "show of every included card")
     result: dict = {"cards": 0, "absent": [], "cli_worker_differ": [], "source_differ": []}
     start = time.perf_counter()
@@ -346,7 +355,10 @@ def check_shows(board: str, blank: Path, local: dict) -> dict:
             view = json.loads(out)
             if view != worker:
                 result["cli_worker_differ"].append(tid)
-            if ((view["task"]["id"], view["task"]["title"], view["task"]["body"] or "") != (tid, *local[("card", tid)][:2])
+            stub = ("card", tid) in pending
+            shown = (view["task"]["title"], view["task"]["body"] or "") if not stub else view["recovery"].get("stub")
+            if (view["task"]["id"] != tid or shown != (True if stub else local[("card", tid)][:2])
+                    or view["recovery"].get("withheld_texts", []) != names.get(tid, [])
                     or {c["id"]: c["body"] for c in view["comments"]} != comments.get(tid, {})):
                 result["source_differ"].append(tid)
     return {**result, "seconds": time.perf_counter() - start}
@@ -401,7 +413,7 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
     if report["cold"]["exit"]:
         blank = work / f"cold-{board}-no-checkpoint"
         report["cold_no_checkpoint"] = cold_rebuild(board, home, blank, fake, checkpoint=False)
-    report["shows"] = check_shows(board, blank, local)
+    report["shows"] = check_shows(board, blank, local, pending, report["refused"])
     sizes = range(first, len(fake.http))
     biggest = max(sizes, key=lambda i: fake.sizes[i])
     report["requests"] = {"total": len(sizes), "largest_bytes": fake.sizes[biggest], "largest_op": fake.http[biggest]}
@@ -410,6 +422,7 @@ def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: P
         "readback exact": not differ and not conflicts and not report["still_moving"],
         "cold rebuild matched-to-checkpoint": (report["cold"]["completeness"] == "matched-to-checkpoint"
                                                and report["cold"]["staged"] == included),
+        "every refused text named by the rebuild": report["cold"]["named"] == report["refused"],
         "CLI show == worker show, every card": not (shows["absent"] or shows["cli_worker_differ"]
                                                      or shows["source_differ"])}
     return report
@@ -448,13 +461,15 @@ def lines_of(r: dict) -> list:
                  f"source differ={len(s['source_differ'])} seconds={s['seconds']:.1f}")
     if r["refused"]:
         behind = f"; waiting behind a refused card: {count(r['waiting'])}" if r["waiting"] else ""
-        cold = r.get("cold_no_checkpoint", r["cold"])
+        cold, stubs = r.get("cold_no_checkpoint"), len({c for c, field, _ in r["refused"] if ":" not in field})
         lines.append(
             f"EFFECT of {len(r['refused'])} refused text(s): the rest of the board "
             f"{'did not all sync' if r['readback_differ'] or r['still_moving'] else 'synced'}{behind}. The checkpoint "
-            f"stays {r['checkpoint']}, so a cold rebuild from it is {'refused' if r['cold']['exit'] else 'accepted'}; "
-            f"without it a cold host gets back {cold['staged']} of {r['included']} cards. "
-            f"Active cards that cannot be claimed: {count(r['claims_refused'])}.")
+            f"is {r['checkpoint']}; a cold rebuild from it "
+            + (f"is refused, and without it gets back {cold['staged']} of {r['included']} cards. " if cold else
+               f"gets back {r['cold']['staged']} of {r['included']} cards, {stubs} of them as a stub without its text, "
+               f"and names {len(r['cold']['named'])} text(s). ")
+            + f"Active cards that cannot be claimed: {count(r['claims_refused'])}.")
     for what, ids in (("readback differs", r["readback_differ"]), ("show absent", s["absent"]),
                       ("CLI and worker show differ", s["cli_worker_differ"]), ("show differs from source", s["source_differ"])):
         if ids:
@@ -507,7 +522,7 @@ def main(argv: list | None = None) -> int:
                "provider": {"requests": len(fake.http), "hourly_quota": fake.hourly, "over_quota": fake.limited,
                             "request_cap_bytes": fake.request_cap, "over_cap": fake.over_cap}}
     ok = not network and not fake.limited and not fake.over_cap and all(
-        not r["error"] and all(r["checks"].values()) and not r["refused"] for r in reports)
+        not r["error"] and all(r["checks"].values()) for r in reports)
     print(f"== all boards\nprovider: requests={len(fake.http)} of {fake.hourly} an hour, over quota={fake.limited}, "
           f"over the {fake.request_cap}-byte cap={fake.over_cap}\n"
           f"network attempts refused: {sum(network.values())}; child processes refused: {children}\n"
