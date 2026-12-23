@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional
 logger = logging.getLogger("tools.skill_manager_tool")
 
 
-def _refusal(message: str, **extra: Any) -> Dict[str, Any]:
+def _refusal(message: str, **extra: Any) -> dict[str, Any]:
     return {"success": False, "error": message, **extra}
 
 
@@ -50,7 +50,7 @@ class _BackgroundReviewReadMarks:
             return path in self._paths
 
 
-_background_review_read_paths: "_ctxvars.ContextVar[Optional[_BackgroundReviewReadMarks]]" = (
+_background_review_read_paths: _ctxvars.ContextVar[Optional[_BackgroundReviewReadMarks]] = (
     _ctxvars.ContextVar("background_review_read_paths", default=None))
 
 
@@ -181,7 +181,7 @@ def _harness_manifest_block(name: str) -> Optional[str]:
 
 
 def _background_review_write_guard(
-    name: str, skill_dir: Path, action: str) -> Optional[Dict[str, Any]]:
+    name: str, skill_dir: Path, action: str) -> Optional[dict[str, Any]]:
     """Fork: the two limits on autonomous CONTENT writes that upstream's ownership rule (#134289, delete only)
     does not cover. A manifest-listed skill is pinned against every review write, and an external skill is
     writable only inside the curator's shared scope (``is_shared_curatable_path``). Pinned, bundled, hub and
@@ -196,7 +196,7 @@ def _background_review_write_guard(
     return _external_scope_block(name, skill_dir, refuse)
 
 
-def _external_scope_block(name: str, skill_dir: Path, refuse: str) -> Optional[Dict[str, Any]]:
+def _external_scope_block(name: str, skill_dir: Path, refuse: str) -> Optional[dict[str, Any]]:
     """Refusal for a skill under skills.external_dirs, unless the operator opted its shared tree INTO
     curation (``curator.include_shared_dirs`` / ``shared_dirs``)."""
     try:
@@ -210,7 +210,7 @@ def _external_scope_block(name: str, skill_dir: Path, refuse: str) -> Optional[D
     return None
 
 
-def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[Dict[str, Any]]:
+def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[dict[str, Any]]:
     """Refuse autonomous deletes of anything but curator-owned sediment. Content writes are not
     gated by ownership: the review fork exists to improve every skill it learns from, and every
     write is ledgered and reversible, while an archive removes a skill the user relies on."""
@@ -266,7 +266,7 @@ def _background_review_delete_guard(name: str, skill_dir: Path) -> Optional[Dict
 
 
 def _background_review_read_before_write_guard(
-    name: str, target: Path, action: str, file_label: str) -> Optional[Dict[str, Any]]:
+    name: str, target: Path, action: str, file_label: str) -> Optional[dict[str, Any]]:
     """Require review forks to load the exact target before mutating it."""
     if not _is_background_review() or _background_review_has_read(target):
         return None
@@ -344,7 +344,7 @@ def _uncarried_lines(target: Path) -> list:
     return sorted(missing)
 
 
-def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[Dict[str, Any]]:
+def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optional[dict[str, Any]]:
     """Background review never removes a skill entry point (its SKILL.md, or a nested ``<child>/SKILL.md``): that
     unlinks a skill with nothing in .archive to restore (Prism b938dfb108b3, 0725849822bc; no skill is ever
     deleted). A supporting file named SKILL.md (references/SKILL.md) stays under the carry check."""
@@ -359,7 +359,7 @@ def _entry_point_remove_guard(name: str, skill_dir: Path, target: Path) -> Optio
 
 
 def _curator_remove_file_carry_guard(
-    name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[Dict[str, Any]]:
+    name: str, skill_dir: Path, target: Path, file_path: str) -> Optional[dict[str, Any]]:
     """Background curator remove_file only after the file's content is carried elsewhere.
 
     A fold that condenses a reference and then removes the original deletes every line the
@@ -391,7 +391,43 @@ def _curator_remove_file_carry_guard(
         _content_not_carried=True, uncarried_line_count=len(missing))
 
 
-def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, Any]]:
+def _locked_guard(name: str, action: str) -> Optional[dict[str, Any]]:
+    """Refuse every mutating ``skill_manage`` action on a skill the user locked (``hermes curator
+    lock`` / the Desktop lock switch), whoever asks: foreground turns, the background review and the
+    curator pass alike. ``create`` is exempt (the collision check already refuses a name that resolves
+    anywhere). An unreadable sidecar fails CLOSED for the autonomous passes (silently relaxing a
+    lock is the failure this exists to prevent) and open for normal turns, so one corrupt file does
+    not freeze every skill edit. Keyed by directory name, so the bare, ``cat/name`` and
+    frontmatter-name forms all resolve to the same record."""
+    if action == "create" or not name:
+        return None
+    try:
+        from tools import skill_manager_tool as _smt
+        from tools import skill_usage
+        candidates = {name, Path(name).name}
+        if existing := _smt._find_skill(name):
+            candidates.add(existing["path"].name)
+        locked = next((c for c in candidates if skill_usage.is_locked(c)), None)
+    except Exception:
+        logger.warning("locked skill guard lookup failed for %s", name, exc_info=True)
+        if not _is_background_review():
+            return None  # a corrupt sidecar must not freeze every skill edit in normal turns
+        return _refusal(
+            f"Refusing {action} for skill '{name}': its lock state could not be verified because the "
+            f"skills/.usage.json sidecar is unreadable. Leave the skill alone and tell the user; they "
+            f"can repair the sidecar or run `hermes curator unlock {name}`.", _locked=True)
+    if locked:
+        from tools.skill_lock import skill_refusal
+        return _refusal(f"Refusing {action}: {skill_refusal(locked)}", _locked=True)
+    return None
+
+
+def _background_review_preflight(action: str, name: str) -> Optional[dict[str, Any]]:
+    """Guards that run on the bare action/name before any handler, for the single-op AND the
+    batch path: the content lock (every mutating action), then the
+    ownership delete guard or the fork's manifest / shared-scope write guard."""
+    if (locked := _locked_guard(name, action)) is not None:
+        return locked
     if action not in {"edit", "patch", "delete", "write_file", "remove_file"}:
         return None
     from tools import skill_manager_tool as _smt
@@ -404,7 +440,7 @@ def _background_review_preflight(action: str, name: str) -> Optional[Dict[str, A
 
 
 def _curator_consolidation_delete_guard(
-    name: str, absorbed_into: Optional[str]) -> Optional[Dict[str, Any]]:
+    name: str, absorbed_into: Optional[str]) -> Optional[dict[str, Any]]:
     """Fail closed on unverified deletes during the curator consolidation pass. The fork's only
     legitimate delete is a consolidation declared via ``absorbed_into=<umbrella>`` (existence
     validated in ``_delete_skill``); the deterministic inactivity prune never calls skill_manage,

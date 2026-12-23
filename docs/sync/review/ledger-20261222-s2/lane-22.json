@@ -1,0 +1,42 @@
+{
+  "lane": "22",
+  "card": "t_db5e506c",
+  "resolved": [
+    "cron/lifecycle_guard.py",
+    "cron/scheduler_delivery.py",
+    "cron/scheduler_script.py",
+    "plugins/cron_providers/__init__.py",
+    "tests/cron/test_cron_incidents.py",
+    "tests/cron/test_monitor_kind.py",
+    "tests/cron/test_run_one_job.py",
+    "tests/cron/test_scheduler.py",
+    "tests/cron/test_script_claim_heartbeat.py",
+    "tests/cron/test_sessiondb_init_hang.py",
+    "tests/hermes_cli/test_cron_parser_builder.py",
+    "cron/executions.py",
+    "plugins/cron_providers/chronos/__init__.py",
+    "tests/cron/test_preflight_config.py",
+    "tests/tools/test_cronjob_tools.py",
+    "cron/scheduler_tick.py",
+    "tests/cron/test_cleanup_timeout.py",
+    "cron/scheduler_provider.py",
+    "hermes_cli/cron.py",
+    "cron/scheduler.py",
+    "tools/cronjob_tools.py",
+    "cron/jobs.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "cron/jobs_oneshot_diagnostics.py",
+    "cron/scheduler_bookkeeping.py"
+  ],
+  "followups": [
+    "gateway/session_cron.py needs '_capped' added to RUN_JOB_FLAGS (line 158, today only '_model_unreachable' and '_quota_hold_seconds'). Agent jobs now run in the gateway owner on a copy of the job, so the fork's turn-cap verdict set in run_job never reaches run_one_job and a capped run is booked ok. MUST land with this lane; tests/cron/test_scheduler.py::test_run_job_delivers_max_iteration_fallback_summary fails until it does.",
+    "cron/scheduler_authority.py reconcile_pending needs the same capped handling as _run_one_job_body: after _apply_agent_failure_marker, pop '_capped', set success False with the 'capped: ...' error and pass capped=True to _RunDelivery. Otherwise a capped run recovered from its receipt is booked ok.",
+    "tests/cron/test_execution_ledger.py line 198 needs idx_executions_prunable_finish_v2 and idx_executions_terminal_finish_v2 added to the set of indexes it drops, or its DROP COLUMN rewind_proof fails on the new partial index.",
+    "tests/cron/test_cron_lanes.py::test_script_lane_skips_bot_chat_drain_and_dead_owner_reap needs to patch cron.scheduler_authority.reconcile_pending and cron.bot_chat_legacy.drain_legacy_pending instead of the deleted cron.bot_chat_delivery. The rule it pins (script lane runs neither, agent and all run both) is kept in cron/scheduler_tick.py.",
+    "tests/cron/test_registry_rewind.py line 94 needs datetime.timezone.utc (or datetime.UTC) of its own: it reads jobs.timezone, and cron/jobs.py no longer imports that name after upstream's lint pass.",
+    "tests/cron/test_cron_capped_run.py needs its stubs moved from cron.scheduler._deliver_result to cron.delivery_queue.enqueue (execution_id, job, content, for_failure=): agent jobs queue their notice now.",
+    "Other fork test files outside every lane still call run_job(job) for an agent job without an owner, or stub _deliver_result for one. Candidates by static search, not run: tests/cron/ test_codex_execution_paths, test_cron_fallback_alert, test_cron_fallback_alert_e2e, test_cron_job_env, test_cron_kanban_env_isolation, test_cron_never_runs_on_fable, test_cron_script, test_cron_script_kwargs_isolated, test_cron_workdir, test_init_fallback_job_chain, test_manual_run_standdown_keeps_claim, test_oneshot_restart_catchup, test_oneshot_shutdown_replay, test_parallel_pool, test_run_job_now, test_runtime_state_split, test_shutdown_interrupt. Each needs the cron_owner fixture or a delivery_queue.enqueue stub."
+  ]
+}

@@ -106,6 +106,7 @@ class TestOuterGuardNeverTighterThanInner:
 
     def test_resolver_survives_aux_config_failure(self, monkeypatch):
         from agent import conversation_compression as cc
+        from agent.conversation_compression_deadline import DEFAULT_CONTEXT_TIMEOUT_SECONDS
 
         def _boom(*a, **k):
             raise RuntimeError("aux config unavailable")
@@ -114,7 +115,7 @@ class TestOuterGuardNeverTighterThanInner:
             "agent.auxiliary_client._effective_aux_timeout", _boom
         )
         idle, ceiling = cc.resolve_context_compression_timeouts({})
-        assert idle == cc.DEFAULT_CONTEXT_TIMEOUT_SECONDS
+        assert idle == DEFAULT_CONTEXT_TIMEOUT_SECONDS
         assert ceiling >= idle
 
 

@@ -1,0 +1,43 @@
+{
+ "lane": "19",
+ "branch": "parity/s2/lane-19",
+ "base": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce",
+ "theirs": "2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19",
+ "resolved": [
+  "hermes_cli/gitlock.py",
+  "hermes_cli/kanban.py",
+  "hermes_cli/kanban_db_notify.py",
+  "hermes_cli/kanban_pr_acceptance.py",
+  "hermes_cli/loops.py",
+  "hermes_cli/worktree_gc.py",
+  "tests/e2e/core/kanban/_helpers.py",
+  "tests/hermes_cli/test_kanban_cli.py",
+  "tests/hermes_cli/test_kanban_per_profile_cap.py",
+  "tests/hermes_cli/test_kanban_worker_spawn_toolsets.py",
+  "tests/tools/test_kanban_descendant_scope.py",
+  "hermes_cli/kanban_db_connect.py",
+  "tools/kanban_tools_schemas.py",
+  "hermes_cli/goals.py",
+  "hermes_cli/worktree_ops.py",
+  "tests/agent/test_kanban_turn_recovery.py",
+  "tests/hermes_cli/test_kanban_db.py",
+  "tests/hermes_cli/test_kanban_gateway_restart_handoff.py",
+  "agent/kanban_turn_recovery.py",
+  "hermes_cli/kanban_db.py",
+  "hermes_cli/kanban_db_dispatch.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "hermes_cli/kanban_db_context.py",
+  "hermes_cli/kanban_worker_log.py"
+ ],
+ "followups": [
+  "hermes_cli/cli_agent_setup_mixin.py needs `_init_agent` to keep building the in-process `run_agent.AIAgent` when `HERMES_KANBAN_TASK` is set (lane 12). Upstream always builds `GatewayAgent`, which drops the spawn environment that carries pool placement, browser lease and capability modes. Without this the fork's worker launch kept here does not protect the workers.",
+  "hermes_cli/config_defaults.py needs `worktrees.archive_dirty: False` (lane 12, R6; see the operator decision).",
+  "hermes_cli/worktree_sweep.py needs `_DEFAULTS[\"archive_dirty\"] = False` (merged clean, no lane): it is the value used when the config cannot be read.",
+  "tests/hermes_cli/test_kanban_core_functionality.py needs the fork's argv assertions back (line 719 expects upstream's `kanban_worker_client`; the fork asserts `--accept-hooks` before `chat`). Merged clean, no lane.",
+  "tests/gateway/test_kanban_multiplex_served_profile_parity.py line 77 expects `kanban_worker_client`; the fork spawns the CLI. Merged clean, no lane.",
+  "tests/plugins/test_kanban_model_override.py line 159 (`test_spawn_resolves_claimed_task_policy`) expects `kanban_worker_client`; the fork passes the override in argv. Merged clean, no lane.",
+  "tests/cron/test_cron_kanban_env_isolation.py line 395 patches `_worker_argv`, which the fork's `_default_spawn` does not call; patch `_resolve_hermes_argv` instead. Merged clean, no lane."
+ ]
+}

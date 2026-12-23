@@ -6,14 +6,14 @@ providers whose upstream speaks the Anthropic Messages API are wrapped with the
 correct transport regardless of base-URL shape. Task config still wins.
 """
 
-from types import SimpleNamespace
+from providers.base import ProviderProfile
 from unittest.mock import patch
 
 import agent.auxiliary_client as ac
 
 
 def test_resolver_falls_back_to_profile_api_mode():
-    prof = SimpleNamespace(api_mode="anthropic_messages")
+    prof = ProviderProfile(name="acme-mode", api_mode="anthropic_messages")
     with patch("providers.get_provider_profile", return_value=prof):
         provider, model, base_url, api_key, api_mode = ac._resolve_task_provider_model(
             provider="myplugin"
@@ -23,7 +23,7 @@ def test_resolver_falls_back_to_profile_api_mode():
 
 
 def test_task_config_api_mode_still_wins_over_profile():
-    prof = SimpleNamespace(api_mode="anthropic_messages")
+    prof = ProviderProfile(name="acme-mode", api_mode="anthropic_messages")
     with patch("providers.get_provider_profile", return_value=prof), \
          patch.object(ac, "_get_auxiliary_task_config",
                       return_value={"provider": "myplugin", "api_mode": "chat_completions"}):
@@ -37,7 +37,7 @@ def test_task_config_api_mode_still_wins_over_profile():
 
 
 def test_resolver_no_profile_api_mode_leaves_none():
-    prof = SimpleNamespace(api_mode=None)
+    prof = ProviderProfile(name="acme-mode", api_mode=None)
     with patch("providers.get_provider_profile", return_value=prof):
         provider, model, base_url, api_key, api_mode = ac._resolve_task_provider_model(
             provider="plainplugin"

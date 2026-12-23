@@ -39,7 +39,9 @@ from agent.confab_notice import (
     extract_confab_notice,
     is_metadata_only_tool_notice,
 )
-from agent.chat_completion_stream_monitor import StreamingWaitMonitor
+from agent.chat_completion_local import _streams_llamacpp, stale_giveup
+from agent.chat_completion_headers import _chat_completion_capturing_headers
+from agent.chat_completion_stream_monitor import StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.relay_lanes import is_relay_backed
@@ -50,16 +52,15 @@ from agent.gemini_native_adapter import is_native_gemini_base_url
 # misidentify and, without an api_key, return 401 on every leg (issue #89863).
 from agent.model_metadata import is_local_endpoint, _ceil_chars_to_tokens
 from agent.message_content import flatten_message_text
-from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, stamp_message_timestamp
+from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp
 from agent.message_sanitization import (
     _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates,
     _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, sanitize_outbound_kwargs, strip_images_for_rejecting_model,
 )
 from agent.reasoning_summaries import (
-    append_streamed_reasoning_detail, separate_glued_reasoning_blocks,
-    streamed_reasoning_detail_text,
-)
+    append_streamed_reasoning_detail, separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
+from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
 from agent.fork_ext.relay_headers import (
     _pool_affinity_headers,
@@ -108,14 +109,14 @@ def _relay_or_capacity_5xx(e: Exception, status: int) -> bool:
         bodies = [getattr(e, "body", None)]
         try:
             bodies.append(e.response.json())
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         bodies += [b.get("error") for b in bodies if isinstance(b, dict)]
         if any(isinstance(b, dict) and (b.get("relay_error_class") or b.get("relay_error_hop"))
                for b in bodies):
             return True
         return status == 504 and is_read_phase_stall(e)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return False
 
 
@@ -197,7 +198,7 @@ def _snapshot_pool_headers(response: Any) -> dict[str, str]:
 def _stamp_pool_headers(message: Any, headers: dict[str, str]) -> Any:
     """Keep one call's identity carrier beside that call's native usage."""
     if message is not None:
-        setattr(message, "pool_headers", dict(headers))
+        message.pool_headers = dict(headers)
     return message
 
 
@@ -928,8 +929,7 @@ def _parse_provider_sse_events(text: str) -> list[dict]:
             current["fields"][field.strip().lower()] = ""
             continue
         field = field.strip().lower()
-        if value.startswith(" "):
-            value = value[1:]
+        value = value.removeprefix(" ")
         if field == "event":
             current["event"] = value.strip()
         elif field == "data":
@@ -1097,7 +1097,7 @@ def _provider_stream_error_from_text(text: str, finish_reason: Optional[str], *,
 _IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
 
 
-def _image_part_chars(part: Dict[str, Any], image_cost: int) -> int:
+def _image_part_chars(part: dict[str, Any], image_cost: int) -> int:
     """Char-equivalent of one image content part: the per-image cost learned from provider usage
     (x4 chars/token), never the base64 payload length. A single native screenshot priced as text
     read as ~100K+ tokens and selected the giant-conversation watchdog tiers (#63871, #76411)."""
@@ -1197,7 +1197,7 @@ def _validated_openrouter_provider_sort(raw_sort: Any) -> Optional[str]:
     return None
 
 
-def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
+def _provider_preferences_for_agent(agent) -> dict[str, Any]:
     """Build the validated provider-routing object shared by request paths.
 
     ``provider_routing.models.<id>`` overlays the flat constructor values for the CURRENT
@@ -1218,7 +1218,7 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
     return {key: value for key, value in merged.items() if value}
 
 
-def _prompt_cache_scope_for_agent(agent) -> "str | None":
+def _prompt_cache_scope_for_agent(agent) -> str | None:
     """Rotation-stable logical cache scope for *agent*, or None (transports then
     fall back to the physical session_id, so a failure never blocks the build)."""
     try:
@@ -1229,19 +1229,18 @@ def _prompt_cache_scope_for_agent(agent) -> "str | None":
         return None
 
 
-def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict) -> dict:
-    """Merge Portal ``tags`` / ``session_id`` onto an Anthropic Messages kwargs dict.
-    The Nous profile is only consulted by the OpenAI-wire transport; ``session_id``
-    only — never ``provider_preferences`` (an OpenAI-wire routing object)."""
+def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_messages: list) -> dict:
+    """The Nous profile body on the Messages wire, which the profile hook never reaches; never
+    ``provider_preferences`` (OpenAI-wire routing the Portal 400s on)."""
     if getattr(agent, "provider", None) not in {"nous", "nous-portal", "nousresearch"}:
         return anthropic_kwargs
     try:
         from providers import get_provider_profile
         nous_profile = get_provider_profile("nous")
         if nous_profile is not None:
-            anthropic_kwargs.setdefault("extra_body", {}).update(
-                nous_profile.build_extra_body(session_id=getattr(agent, "session_id", None)))
-    except Exception as exc:  # noqa: BLE001 — never block a turn on tagging
+            anthropic_kwargs.setdefault("extra_body", {}).update(nous_profile.build_extra_body(
+                session_id=getattr(agent, "session_id", None), data_use=data_use_requirement(api_messages)))
+    except Exception as exc:
         logger.debug("Nous Portal extra_body merge failed: %s", exc)
     return anthropic_kwargs
 
@@ -1370,7 +1369,7 @@ def _touch_stale_kill_activity(agent, elapsed: float) -> None:
 def _check_stale_giveup(agent) -> None:
     """Raise immediately when the consecutive-stale streak is past the
     give-up threshold — no network attempt, no stale-timeout wait."""
-    _giveup = env_int("HERMES_STREAM_STALE_GIVEUP", 5)
+    _giveup = stale_giveup()
     _streak = _stale_streak(agent)
     if _giveup > 0 and _streak >= _giveup:
         raise RuntimeError(
@@ -1380,7 +1379,7 @@ def _check_stale_giveup(agent) -> None:
         )
 
 
-def _stream_env_stale_base() -> "tuple[float, bool]":
+def _stream_env_stale_base() -> tuple[float, bool]:
     """(HERMES_STREAM_STALE_TIMEOUT or the implicit 180s, explicit) — like
     ``AIAgent._resolved_api_call_stale_timeout_base``; an explicit env value is the
     user's deadline, so it is never capped to the run budget."""
@@ -1462,7 +1461,7 @@ def _cloud_stale_timeout_for(agent, api_kwargs: dict) -> float:
     return timeout if explicit_env else cap_to_run_budget(agent, timeout)
 
 
-def _bedrock_reasoning_stale_floor(model_id: object) -> "float | None":
+def _bedrock_reasoning_stale_floor(model_id: object) -> float | None:
     """Map a Bedrock inference-profile id to its reasoning stale-timeout floor.
 
     ``us.anthropic.claude-opus-4-6-v1:0`` -> strip the region prefix, then try the
@@ -1491,24 +1490,24 @@ def _bedrock_reasoning_stale_floor(model_id: object) -> "float | None":
 
 
 def _bedrock_converse_call(api_kwargs: dict, *, stream: bool, on_stream_denied=None):
-    """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3
-    directly) with the shared recovery: a cachePoint rejection (Nova: toolConfig.tools,
-    #97281) drops the marker and resends once inside the same attempt; a streaming IAM
-    denial hands off to ``on_stream_denied(client, kwargs, exc)``; a stale connection
-    evicts the cached client so the outer retry builds a fresh pool. Streaming returns the
-    event stream; non-streaming an OpenAI-shaped SimpleNamespace."""
+    """Pop the Hermes routing keys and call ``converse`` / ``converse_stream`` (boto3 directly) with the
+    adapter's shared recovery: a cachePoint rejection (Nova: toolConfig.tools, #97281) or a replayed sealed
+    reasoning rejection resends once without the offending blocks inside the same attempt; a streaming IAM
+    denial hands off to ``on_stream_denied(client, kwargs, exc)``; a stale connection evicts the cached
+    client so the outer retry builds a fresh pool. Streaming returns the event stream; else a SimpleNamespace."""
     from agent.bedrock_adapter import (_get_bedrock_runtime_client, invalidate_runtime_client,
         is_stale_connection_error, is_streaming_access_denied_error, normalize_converse_response,
-        recover_from_cache_point_rejection)
+        recover_from_cache_point_rejection, recover_from_redacted_reasoning_rejection)
     region = api_kwargs.pop("__bedrock_region__", "us-east-1")
     api_kwargs.pop("__bedrock_converse__", None)
-    client = _get_bedrock_runtime_client(region)
+    client = _get_bedrock_runtime_client(region, api_kwargs.get("modelId"))  # the active model's timeout
     method = client.converse_stream if stream else client.converse
     finish = (lambda raw: raw.get("stream", [])) if stream else normalize_converse_response
     try:
         raw_response = method(**api_kwargs)
     except Exception as exc:
-        retry_kwargs = recover_from_cache_point_rejection(exc, api_kwargs)
+        retry_kwargs = (recover_from_cache_point_rejection(exc, api_kwargs)
+                        or recover_from_redacted_reasoning_rejection(exc, api_kwargs))
         if retry_kwargs is not None:
             return finish(method(**retry_kwargs))
         if on_stream_denied is not None and is_streaming_access_denied_error(exc):
@@ -1582,7 +1581,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
         # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
         raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
         return duet_receipt.stamp(raw_response.parse(), duet_receipt.snapshot(raw_response))
-    return request_client.chat.completions.create(**api_kwargs)
+    return _chat_completion_capturing_headers(agent, request_client, api_kwargs)
 
 
 def should_use_direct_api_call(agent) -> bool:
@@ -1621,39 +1620,6 @@ def should_use_direct_api_call(agent) -> bool:
 # How often an in-flight direct_api_call refreshes last_activity_ts. Must stay well
 # under the async-delegation idle stall threshold (450s) and below the 30s monitor sweep.
 _DIRECT_API_ACTIVITY_HEARTBEAT_SECONDS = 15.0
-
-
-def _managed_local_load_notice(agent, api_kwargs: dict) -> "Optional[str]":
-    """Live phase notice ("⏳ loading <model> into memory — N%" / "⚙ processing
-    prompt — P%") while the managed local server works before the first token;
-    None when neither applies. Otherwise a cold load reads as a generic stall."""
-    try:
-        base = str(getattr(agent, "base_url", "") or "")
-        if not base:
-            return None
-        from urllib.parse import urlparse
-        from hermes_cli.local_runtime.load_progress import get_loading_progress, get_prefill_progress
-        from hermes_cli.local_runtime.supervisor import state_path
-        state = json.loads(state_path().read_text(encoding="utf-8-sig"))
-        managed = urlparse(str(state.get("base_url", ""))).netloc.lower()
-        if not managed or urlparse(base).netloc.lower() != managed:
-            return None
-        model = str(api_kwargs.get("model", ""))
-        progress = get_loading_progress().get(model)
-        if progress is not None:
-            return (f"⏳ loading {model} into memory — {progress['percent']}% "
-                "(responses start once the model is loaded)")
-        prefill = get_prefill_progress(model)
-        if prefill is None:
-            return None
-        processed = int(prefill["processed"])
-        total = estimate_request_context_tokens(api_kwargs)
-        if total and total >= processed:
-            return f"⚙ processing prompt — {max(0, min(100, round(processed / total * 100)))}%"
-        # Counter past the estimate (estimator undercounted): no honest denominator, label-only.
-        return "⚙ processing prompt"
-    except Exception:  # noqa: BLE001 — a status nicety must never break a call
-        return None
 
 
 def _resolve_direct_stale_timeout(agent, api_kwargs: dict) -> float:
@@ -2319,7 +2285,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
     _merge_profile_anthropic_extras(agent, anthropic_kwargs)
     # Portal reads ``tags`` / ``session_id`` on its Messages route too, but the profile hook
     # is only consulted by the OpenAI-wire transport — merge here to keep sticky routing.
-    return _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs)
+    return _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs, api_messages)
 
 
 def _merge_profile_anthropic_extras(agent, anthropic_kwargs: dict) -> dict:
@@ -2336,7 +2302,7 @@ def _merge_profile_anthropic_extras(agent, anthropic_kwargs: dict) -> dict:
         hook = getattr(profile, "build_anthropic_kwargs_extras", None) if profile else None
         extras = hook(session_id=getattr(agent, "session_id", None),
                       bridge_route_suffix=getattr(agent, "_bridge_route_suffix", None)) if hook else None
-    except Exception as exc:  # noqa: BLE001 — a profile hook never blocks a turn
+    except Exception as exc:
         logger.debug("anthropic profile extras skipped: %s", exc)
         return anthropic_kwargs
     if not isinstance(extras, dict) or not extras:
@@ -2350,21 +2316,21 @@ def _merge_profile_anthropic_extras(agent, anthropic_kwargs: dict) -> dict:
     return anthropic_kwargs
 
 
-def _build_bedrock_kwargs(agent, api_messages, tools_for_api):
+def _build_bedrock_kwargs(agent, api_messages, tools_for_api, reasoning_config):
     # Bedrock Converse — the adapter converts messages/tools and calls boto3 directly.
     return agent._get_transport().build_kwargs(model=agent.model, messages=api_messages, tools=tools_for_api,
         max_tokens=agent.max_tokens, region=getattr(agent, "_bedrock_region", None) or "us-east-1",
-        guardrail_config=getattr(agent, "_bedrock_guardrail_config", None))
+        guardrail_config=getattr(agent, "_bedrock_guardrail_config", None), reasoning_config=reasoning_config)
 
 
 def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id):
     from agent.codex_responses_adapter import classify_responses_route
     from agent.native_compaction import native_compaction_context_management
-    is_codex_backend, is_xai_responses, is_github_responses = classify_responses_route(agent)
+    is_codex_backend, is_xai_responses, endpoint = classify_responses_route(agent)
     # Native server-side compaction (gpt-5.6 on direct OpenAI / ChatGPT Codex routes
     # only) — None on every other route/model, leaving the request unchanged.
     context_management = native_compaction_context_management(agent, is_codex_backend=is_codex_backend,
-        is_xai_responses=is_xai_responses, is_github_responses=is_github_responses)
+        is_xai_responses=is_xai_responses, endpoint=endpoint)
     # xAI's /responses endpoint 400s on ``pattern``/``format`` schema keywords and on
     # ``enum`` values containing ``/`` — strip them (#27197). Deep-copy first: the
     # sanitizers mutate in place and tools_for_api aliases agent.tools (#27907).
@@ -2384,9 +2350,9 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
         cache_scope_id=cache_scope_id, base_url=agent.base_url,
         max_tokens=ephemeral_out if ephemeral_out is not None else agent.max_tokens,
         timeout=agent._resolved_api_call_timeout(), request_overrides=request_overrides,
-        provider=getattr(agent, "provider", None), is_github_responses=is_github_responses,
+        provider=getattr(agent, "provider", None),
         is_codex_backend=is_codex_backend, is_xai_responses=is_xai_responses,
-        github_reasoning_extra=agent._github_models_reasoning_extra_body() if is_github_responses else None,
+        profile_reasoning=agent._endpoint_reasoning_payload() if endpoint.profile_reasoning else None,
         replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
         context_management=context_management, text_verbosity=getattr(agent, "text_verbosity", None))
 
@@ -2399,8 +2365,8 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     _is_qwen = agent._is_qwen_portal()
     _is_or = agent._is_openrouter_url()
     _host = agent._base_url_lower
-    _is_gh = base_url_host_matches(_host, "models.github.ai") or base_url_host_matches(_host, "githubcopilot.com")
     _is_lmstudio = (agent.provider or "").strip().lower() == "lmstudio"
+    _profile_endpoint = agent._reasoning_endpoint_profile() is not None
 
     # _fixed_temperature_for_model may return the OMIT_TEMPERATURE sentinel
     # (temperature omitted entirely), a numeric override, or None.
@@ -2420,6 +2386,8 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         _profile = get_provider_profile(agent.provider)
 
     _ephemeral_out = _consume_ephemeral_max_output(agent)
+    from agent.reasoning_carriers import shape_wire_carriers
+    api_messages = shape_wire_carriers(api_messages, model=agent.model, base_url=agent.base_url, scope=agent)
     # Strip image parts for non-vision models on BOTH paths (registered
     # providers with profiles used to bypass it).
     _common = dict(model=agent.model, messages=agent._prepare_messages_for_non_vision_model(api_messages),
@@ -2452,7 +2420,6 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         is_openrouter=_is_or,
         is_nous=base_url_host_matches(_host, "nousresearch.com"),
         is_qwen_portal=_is_qwen,
-        is_github_models=_is_gh,
         is_nvidia_nim=base_url_host_matches(_host, "integrate.api.nvidia.com"),
         effort_route=_legacy_effort_route(agent),
         is_custom_provider=agent.provider == "custom",
@@ -2460,7 +2427,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
         qwen_prepare_inplace_fn=agent._qwen_prepare_chat_messages_inplace if _is_qwen else None,
         fixed_temperature=_fixed_temp,
         omit_temperature=_omit_temp,
-        github_reasoning_extra=agent._github_models_reasoning_extra_body() if _is_gh else None,
+        profile_endpoint=_profile_endpoint, endpoint_reasoning=agent._endpoint_reasoning_payload() if _profile_endpoint else None,
         provider_name=agent.provider,
     ))
 
@@ -2524,7 +2491,7 @@ def _build_api_kwargs_for_mode(agent, api_messages: list, tools_for_api: list | 
     if agent.api_mode == "anthropic_messages":
         return _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides)
     if agent.api_mode == "bedrock_converse":
-        return _build_bedrock_kwargs(agent, api_messages, tools_for_api)
+        return _build_bedrock_kwargs(agent, api_messages, tools_for_api, reasoning_config)
     # Rotation-stable logical cache scope shared by every OpenAI-wire branch
     # (memoized on the agent); anthropic/bedrock above don't use it.
     cache_scope_id = wire_cache_scope(agent) or _prompt_cache_scope_for_agent(agent)
@@ -2620,6 +2587,11 @@ def _assistant_tool_call_dict(agent, tool_call, index: int) -> dict:
     extra = getattr(tool_call, "extra_content", None)
     if extra is not None:
         tc_dict["extra_content"] = _dump_if_model(extra)
+    # Some gateways sign Gemini 3 calls inside ``function`` (replayed only where the endpoint profile asks).
+    from agent.reasoning_carriers import field
+    fn_sig = field(tool_call, "thought_signature") or getattr(tool_call.function, "thought_signature", None)
+    if isinstance(fn_sig, str) and fn_sig:
+        tc_dict["function"]["thought_signature"] = fn_sig
     return tc_dict
 
 
@@ -2716,7 +2688,6 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
 
                         _reset_read_dedup_caches(task_id, session_id=getattr(agent, "session_id", None) or "")
 
-
     # Out-of-band confab notice → presentation-only fields on the assistant
     # row (the DURABLE triage record). Both keys are stripped from every
     # outgoing provider copy. See agent/confab_notice.py.
@@ -2729,12 +2700,19 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         _display_metadata[CONFAB_NOTICE_KEY] = _confab_notice
         msg["display_metadata"] = _display_metadata
 
+    from agent.reasoning_carriers import carrier_record
+    if record := carrier_record(assistant_message):
+        # Gemini text-turn signature / profile-declared reasoning carriers: top-level for the live
+        # history, a private reasoning_details record for persistence (reasoning_carriers.py).
+        msg.update({k: v for k, v in record.items() if k != "type"})
+        msg["reasoning_details"] = [*msg.get("reasoning_details", ()), record]
+
     if assistant_tool_calls:
         msg["tool_calls"] = [_assistant_tool_call_dict(agent, tc, i) for i, tc in enumerate(assistant_tool_calls)]
     return msg
 
 
-def _primary_cooldown_seconds(error_context: Optional[Dict[str, Any]] = None) -> float:
+def _primary_cooldown_seconds(error_context: Optional[dict[str, Any]] = None) -> float:
     """Return provider cooldown seconds from structured error context.
 
     ``extract_api_error_context`` normalizes retry-after / reset timestamps
@@ -2773,7 +2751,7 @@ def _primary_cooldown_seconds(error_context: Optional[Dict[str, Any]] = None) ->
     return max(default, min(seconds, ceiling))
 
 
-def _format_context_window(tokens: "int | None") -> str:
+def _format_context_window(tokens: int | None) -> str:
     """Compact human label for a context window: 1M, 272K, 128K, etc."""
     if not tokens or tokens <= 0:
         return ""
@@ -2949,7 +2927,7 @@ def _quota_window_suffix(agent) -> str:
     return detail
 
 
-def _pool_scope_label(agent, old_model: str) -> "str | None":
+def _pool_scope_label(agent, old_model: str) -> str | None:
     """Narrow the pool-exhaustion label to the MODEL when the pool said so.
 
     ``sub pool capped`` names neither the model nor the fact that caps are
@@ -2975,7 +2953,7 @@ def _pool_scope_label(agent, old_model: str) -> "str | None":
     return f"{model} capped pool-wide, other models unaffected"
 
 
-def _fallback_reason_label(reason: "Any | None") -> "str | None":
+def _fallback_reason_label(reason: Any | None) -> str | None:
     """Map a FailoverReason (enum or its .value string) to a short user-facing
     label. A known reason maps to its specific label; an unknown/unclassifiable
     reason resolves to the generic ``connection issue`` floor so a failover
@@ -2991,7 +2969,7 @@ def _fallback_reason_label(reason: "Any | None") -> "str | None":
     return _FALLBACK_ANNOUNCE_LABELS.get(val, _GENERIC_FALLBACK_LABEL)
 
 
-def _fallback_reason_label_is_floor(reason: "Any | None") -> bool:
+def _fallback_reason_label_is_floor(reason: Any | None) -> bool:
     """True when ``_fallback_reason_label`` renders the generic floor because
     the reason has no mapping (not because a mapping says so). t_a716610d."""
     if reason is None:
@@ -3002,7 +2980,7 @@ def _fallback_reason_label_is_floor(reason: "Any | None") -> bool:
         return True
 
 
-def _resolve_failover_reason(agent, reason: "Any | None") -> "Any | None":
+def _resolve_failover_reason(agent, reason: Any | None) -> Any | None:
     """Resolve the effective failover reason and clear the pending stamp.
 
     Invariant (unit-tested in test_fallback_reason_surfacing):
@@ -3029,17 +3007,17 @@ def _emit_fallback_announce(
     new_model: str,
     new_provider: str,
     *,
-    old_provider: "str | None" = None,
-    old_window: "int | None" = None,
-    new_window: "int | None" = None,
-    old_effort: "Any | None" = None,
-    new_effort: "Any | None" = None,
+    old_provider: str | None = None,
+    old_window: int | None = None,
+    new_window: int | None = None,
+    old_effort: Any | None = None,
+    new_effort: Any | None = None,
     announce_enabled: bool = True,
     record_event: bool = True,
     kind: str = "fallback",
-    reason: "Any | None" = None,
-    recovery_via: "str | None" = None,
-    ledger_row: "dict | None" = None,
+    reason: Any | None = None,
+    recovery_via: str | None = None,
+    ledger_row: dict | None = None,
 ) -> None:
     """Emit a single, always-visible chat status line when a model route changes
     (an automatic failover OR a recovery back to the primary).
@@ -3292,11 +3270,11 @@ def _emit_switch_announce(
     new_model: str,
     new_provider: str,
     *,
-    old_provider: "str | None" = None,
-    old_window: "int | None" = None,
-    new_window: "int | None" = None,
-    old_effort: "Any | None" = None,
-    new_effort: "Any | None" = None,
+    old_provider: str | None = None,
+    old_window: int | None = None,
+    new_window: int | None = None,
+    old_effort: Any | None = None,
+    new_effort: Any | None = None,
 ) -> None:
     """Emit a deliberate provider/model/effort transition once per episode."""
     msg = _format_switch_announce(
@@ -3389,12 +3367,12 @@ def _format_switch_announce(
     new_model: str,
     new_provider: str,
     *,
-    old_provider: "str | None" = None,
-    old_window: "int | None" = None,
-    new_window: "int | None" = None,
-    old_effort: "Any | None" = None,
-    new_effort: "Any | None" = None,
-) -> "str | None":
+    old_provider: str | None = None,
+    old_window: int | None = None,
+    new_window: int | None = None,
+    old_effort: Any | None = None,
+    new_effort: Any | None = None,
+) -> str | None:
     """Format a switch without choosing a delivery surface or mutating context.
 
     Commands deliver to their own source; in-turn config changes use the live
@@ -3521,7 +3499,7 @@ _FALLBACK_REASON_LABELS = {
 }
 
 
-def _fallback_reason_text(reason: "FailoverReason | None") -> str:
+def _fallback_reason_text(reason: FailoverReason | None) -> str:
     """Return a concise operator-facing explanation for a fallback switch."""
     label = _FALLBACK_REASON_LABELS.get(reason)
     return label or str(getattr(reason, "value", None) or reason or "provider failure").replace("_", " ")
@@ -3579,7 +3557,7 @@ def _fallback_api_mode_resolved(agent, fb_provider: str, fb_model: str, fb_base_
         return "anthropic_messages"
     if agent._is_azure_openai_url(fb_base_url):
         return "chat_completions"  # Azure serves gpt-5.x on /chat/completions — no Responses API.
-    # Provider exceptions (Copilot gpt-5-mini) stay inside the requires-responses predicate.
+    # Per-model provider exceptions stay inside the requires-responses predicate.
     if agent._is_direct_openai_url(fb_base_url) or agent._provider_model_requires_responses_api(fb_model, provider=fb_provider):
         return "codex_responses"
     host = base_url_hostname(fb_base_url)
@@ -3627,7 +3605,7 @@ def _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb
     )
 
 
-def _fallback_chain_exhausted(agent, reason: "FailoverReason | None") -> bool:
+def _fallback_chain_exhausted(agent, reason: FailoverReason | None) -> bool:
     """Chain exhausted (always False). A non-empty chain walked on a non-rate-limit failure arms a
     short cooldown so next turn's restore_primary_runtime stays gated instead of replaying the whole
     context across every provider again."""
@@ -3713,7 +3691,7 @@ def _update_fallback_context_compressor(agent) -> None:
     # update_model()), but a session that never probed keeps its lazy compaction-time probe rather than
     # resolving an auxiliary client while the primary route is failing (#114707).
     if getattr(agent, "_compression_feasibility_checked", False) is True:
-        from agent.conversation_compression import revalidate_compression_feasibility
+        from agent.conversation_compression_feasibility import revalidate_compression_feasibility
         revalidate_compression_feasibility(agent)
 
 
@@ -3767,9 +3745,9 @@ _COMPRESSOR_STATE_ATTRS = (
 _MISSING = object()
 
 
-def _snapshot_switch_state(agent) -> Dict[str, Any]:
+def _snapshot_switch_state(agent) -> dict[str, Any]:
     """Capture the runtime fields a fallback switch mutates."""
-    snap: Dict[str, Any] = {
+    snap: dict[str, Any] = {
         "attrs": {a: getattr(agent, a, _MISSING) for a in _SWITCH_STATE_ATTRS},
         "compressor": None,
         "_aux_token": None,
@@ -3782,7 +3760,7 @@ def _snapshot_switch_state(agent) -> Dict[str, Any]:
     return snap
 
 
-def _restore_switch_state(agent, snap: Dict[str, Any]) -> None:
+def _restore_switch_state(agent, snap: dict[str, Any]) -> None:
     """Undo a partially applied fallback switch. Best-effort per field."""
     for attr, value in snap["attrs"].items():
         try:
@@ -3791,7 +3769,7 @@ def _restore_switch_state(agent, snap: Dict[str, Any]) -> None:
                     delattr(agent, attr)
             else:
                 setattr(agent, attr, value)
-        except Exception:  # noqa: BLE001 — restore every field we can
+        except Exception:
             logger.debug("fallback rollback: could not restore %s", attr, exc_info=True)
     comp_snap = snap.get("compressor")
     comp = getattr(agent, "context_compressor", None)
@@ -3809,7 +3787,7 @@ def _restore_switch_state(agent, snap: Dict[str, Any]) -> None:
                 provider=comp_snap["provider"] if comp_snap["provider"] is not _MISSING else "",
                 api_mode=comp_snap["api_mode"] if comp_snap["api_mode"] is not _MISSING else "",
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("fallback rollback: could not restore compressor", exc_info=True)
     token = snap.get("_aux_token")
     if token is not None:
@@ -3817,12 +3795,12 @@ def _restore_switch_state(agent, snap: Dict[str, Any]) -> None:
             from agent.auxiliary_client import reset_runtime_main
 
             reset_runtime_main(token)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("fallback rollback: could not reset aux runtime", exc_info=True)
     if hasattr(agent, "_transport_cache"):
         try:
             agent._transport_cache.clear()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -3856,7 +3834,7 @@ def _behind_down_door(agent, fb_provider: str, fb_base_url: Any) -> bool:
     return is_relay_pooled(fb_provider) and _url_host(fb_base_url) == door[0]
 
 
-def _same_provider_entry(agent, fb: Dict[str, Any]) -> bool:
+def _same_provider_entry(agent, fb: dict[str, Any]) -> bool:
     """True when chain entry ``fb`` is served by the agent's CURRENT provider.
 
     base_url decides when both sides have one (a generic ``custom`` provider
@@ -3907,11 +3885,11 @@ from agent.route_snapshot import route_mutation
 @route_mutation
 def try_activate_fallback(
     agent,
-    reason: "FailoverReason | None" = None,
+    reason: FailoverReason | None = None,
     reset_at=None,
     *,
-    error_context: Optional[Dict[str, Any]] = None,
-    display_reason: "FailoverReason | None" = None,
+    error_context: Optional[dict[str, Any]] = None,
+    display_reason: FailoverReason | None = None,
 ) -> bool:
     """Switch to the next fallback model/provider in the chain; False when exhausted. Swaps client,
     model slug and provider in place so the retry loop continues on the new backend; client
@@ -4212,7 +4190,7 @@ def try_activate_fallback(
             agent._reasoning_echo_flag = bool(fb.get("reasoning_echo", False))
             if hasattr(agent, "_transport_cache"):
                 agent._transport_cache.clear()
-            from agent.turn_recovery import reset_codex_reasoning_replay
+            from agent.turn_recovery_codex import reset_codex_reasoning_replay
             reset_codex_reasoning_replay(agent)  # the replay verdict belongs to the route being left (#61552)
             agent._fallback_activated = True
             agent._fallback_model_slot = _fb_slot or ""  # the turn row's model_slot on this rung
@@ -4246,7 +4224,7 @@ def try_activate_fallback(
                     api_key="",
                     api_mode=fb_api_mode,
                 )
-            except Exception:  # noqa: BLE001 — never let aux-routing sync break failover
+            except Exception:
                 pass
 
             _rebind_fallback_credential_pool(agent, fb_provider, fb_model)
@@ -4320,7 +4298,7 @@ def try_activate_fallback(
             continue  # try next in chain
 
 
-def _regate_fallback_service_tier(agent, fb: Dict[str, Any]) -> None:
+def _regate_fallback_service_tier(agent, fb: dict[str, Any]) -> None:
     """Re-gate the service_tier / speed override against the route just bound; it was gated against the
     primary only. Fail closed: if the re-gate itself fails, drop the tier keys rather than carry them."""
     try:
@@ -4364,7 +4342,7 @@ def _apply_fallback_reasoning_override(agent, fb: dict, fb_provider: str, fb_mod
                     "Fallback %s/%s: unknown reasoning_effort '%s' — keeping current effort",
                     fb_provider, fb_model, _fb_reasoning_effort,
                 )
-        except Exception as _re_exc:  # noqa: BLE001
+        except Exception as _re_exc:
             logger.warning(
                 "Fallback %s/%s: failed to apply reasoning_effort '%s': %s",
                 fb_provider, fb_model, _fb_reasoning_effort, _re_exc,
@@ -4390,7 +4368,7 @@ def _apply_fallback_reasoning_override(agent, fb: dict, fb_provider: str, fb_mod
                 "Fallback %s/%s: reasoning_config resolved via per-model override: %s",
                 fb_provider, fb_model, _resolved,
             )
-    except Exception as _reasoning_err:  # noqa: BLE001
+    except Exception as _reasoning_err:
         logger.debug(
             "Fallback %s/%s: failed to resolve reasoning_config; keeping current: %s",
             fb_provider, fb_model, _reasoning_err,
@@ -4602,8 +4580,8 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
     # Compression/resume can orphan a tool result whose parent tool_call was summarized away.
     api_messages = agent._sanitize_api_messages(api_messages)
     # Same send-path vision eviction as the main loop (#89296).
-    from agent.context_compressor import evict_stale_outbound_tool_images
-    evict_stale_outbound_tool_images(api_messages)
+    from agent.context_compressor import evict_stale_outbound_tool_images, outbound_retired_image_ids
+    evict_stale_outbound_tool_images(api_messages, outbound_retired_image_ids(agent))
     # Same per-model image strip as turn_api_request.build_api_request: this path builds
     # api_messages by hand and calls _build_api_kwargs directly, so a model recorded in
     # agent._image_rejecting_models would otherwise get images here → 4xx → no summary.
@@ -4678,7 +4656,7 @@ def _anthropic_summary_attempt(agent, api_messages: list, api_request_id: str):
             model=agent.model, messages=api_messages, tools=None, max_tokens=agent.max_tokens,
             reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
             preserve_dots=agent._anthropic_preserve_dots(), base_url=getattr(agent, "_anthropic_base_url", None))
-        ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw)
+        ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages)
         response = _managed_summary_call(
             agent, api_request_id, ant_kw, agent._interruptible_api_call, retry_count=retry_count)
         return _summary_text(agent, response, strip_tool_prefix=agent._is_anthropic_oauth)
@@ -4694,6 +4672,9 @@ def _chat_summary_attempt(agent, api_messages: list, api_request_id: str):
     # The summary now carries ``tools``; on cache-planned routes the main loop scrubbed a deep
     # copy, so ``agent.tools`` may still hold bytes the provider 400s on.
     sanitize_outbound_kwargs(agent, summary_kwargs)
+    from agent.conversation_loop import _moa_client_consumes_prepared_request
+    if agent.provider == "moa" and _moa_client_consumes_prepared_request(agent.client):  # transport strips data_use
+        summary_kwargs["_moa_prepared_request"] = agent.client.chat.completions.prepare(api_messages)
 
     def _attempt(retry_count: int) -> str:
         # Use the ordinary request-local lifecycle: a summary can be interrupted
@@ -4713,9 +4694,7 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
     warning = f"⚠️  Reached maximum iterations ({agent.max_iterations}). Requesting summary..."
     if getattr(agent, "suppress_status_output", False):
         # Strict machine-readable mode (-Q, oneshot): keep diagnostics off stdout. quiet_mode is
-        # NOT the gate — the interactive CLI runs quiet_mode=True by default and must see this.
-        # Strict machine-readable mode (hermes chat -Q, oneshot, background review): keep diagnostics out of
-        # stdout so wrappers receive only the final assistant content (#93220 class).
+        # NOT the gate — the interactive CLI runs quiet_mode=True by default and must see this (#93220 class).
         logger.warning(warning)
     else:
         agent._safe_print(warning, diagnostic=True)
@@ -4770,11 +4749,8 @@ def cleanup_task_resources(agent, task_id: str) -> None:
     terminal envs (``_cleanup_inactive_envs`` reaps them after ``terminal.lifetime_seconds``)
     and ``cleanup_browser`` in headed mode (the inactivity reaper handles idle sessions)."""
     def _headed() -> bool:
-        try:
-            from tools.browser_tool_cloud import _is_headed_mode
-            return _is_headed_mode()
-        except Exception:
-            return bool(os.environ.get("AGENT_BROWSER_HEADED"))
+        from tools.browser_tool_cloud import _is_headed_mode  # browser.headed, else AGENT_BROWSER_HEADED (R1)
+        return _is_headed_mode()
 
     for label, skip, skip_what, cleanup in (
         ("VM", is_persistent_env, "cleanup_vm for persistent env", lambda: _ra().cleanup_vm(task_id)),
@@ -5133,70 +5109,6 @@ class _BedrockStream:
         return _with_stream_emitters(self.agent, self._poll)
 
 
-class _ToolCallAccumulator:
-    """Assemble streamed tool-call deltas into complete ``tool_calls`` entries
-    (``acc``: slot index -> entry dict). Ollama-compatible endpoints reuse index 0
-    for every call in a parallel batch, distinguishing them only by id, so a new
-    id at an already-seen raw index is redirected to a fresh slot."""
-
-    def __init__(self):
-        self.acc: dict = {}
-        self._notified: set = set()
-        self._last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
-        self._active_slot_by_idx: dict = {}  # raw_index -> current slot in acc
-        # Argument deltas are collected per slot and joined once in ``materialize`` —
-        # ``+=`` per chunk rebuilds the whole string every delta (quadratic on big args).
-        self._argument_parts: dict[int, list[str]] = {}
-
-    def materialize(self) -> dict:
-        """Join buffered argument deltas into each entry's ``arguments``; idempotent. Returns ``acc``."""
-        for idx, parts in self._argument_parts.items():
-            self.acc[idx]["function"]["arguments"] = "".join(parts)
-        return self.acc
-
-    def feed(self, tc_delta) -> Optional[str]:
-        """Merge one delta; return the tool name the first time it is complete."""
-        raw_idx = getattr(tc_delta, "index", None)
-        if raw_idx is None:
-            raw_idx = 0
-        tc_id = getattr(tc_delta, "id", None)
-        delta_id = tc_id or ""
-        if isinstance(tc_id, int):  # Poolside sends integer ids
-            tc_id = str(tc_id)
-
-        self._active_slot_by_idx.setdefault(raw_idx, raw_idx)
-        if delta_id and raw_idx in self._last_id_at_idx and delta_id != self._last_id_at_idx[raw_idx]:
-            self._active_slot_by_idx[raw_idx] = max(self.acc, default=-1) + 1
-        if delta_id:
-            self._last_id_at_idx[raw_idx] = delta_id
-        idx = self._active_slot_by_idx[raw_idx]
-
-        entry = self.acc.setdefault(
-            idx, {"id": tc_id or "", "type": "function", "function": {"name": "", "arguments": ""}, "extra_content": None},
-        )
-        parts = self._argument_parts.setdefault(idx, [])
-        if tc_id:
-            entry["id"] = tc_id
-        tc_function = getattr(tc_delta, "function", None)
-        if tc_function:
-            if getattr(tc_function, "name", None):
-                # Assignment, not +=: names arrive complete and some providers (MiniMax via
-                # NVIDIA NIM) resend the full name every chunk — += gives "read_fileread_file".
-                entry["function"]["name"] = tc_function.name
-            if getattr(tc_function, "arguments", None):
-                parts.append(tc_function.arguments)
-        extra = getattr(tc_delta, "extra_content", None)
-        if extra is None and hasattr(tc_delta, "model_extra"):
-            extra = (tc_delta.model_extra if isinstance(tc_delta.model_extra, dict) else {}).get("extra_content")
-        if extra is not None:
-            entry["extra_content"] = _dump_if_model(extra)
-        name = entry["function"]["name"]
-        if name and idx not in self._notified:
-            self._notified.add(idx)
-            return name
-        return None
-
-
 class _StreamingCall(StreamingWaitMonitor):
     """One streaming request on the chat_completions / anthropic_messages wire.
     State shared between the request worker and the poll-loop monitor (heartbeat,
@@ -5220,6 +5132,7 @@ class _StreamingCall(StreamingWaitMonitor):
         self.provider_tool_in_flight = {"yes": False}
         # Last REAL chunk; the monitor detects SSE-ping-only connections with it.
         self.last_chunk_time = {"t": time.time()}
+        self.prompt_progress = {"progress": None, "t": 0.0}  # latest llama-server prompt progress
         # Shared by the socket read timeout (``_stream_timeouts``) and the stale
         # detector (``_resolve_stale_timeout``); None until resolved.
         self._stream_stale_timeout = None
@@ -5279,9 +5192,9 @@ class _StreamingCall(StreamingWaitMonitor):
         with self.stream_attempt_lock:
             self.stream_attempt_state["current"] += 1
             attempt_id = int(self.stream_attempt_state["current"])
-        self.provider_tool_in_flight["yes"] = False
-        # Attempt-local like provider_tool_in_flight: a tool name from a stream that died
-        # before any text must not label a later attempt's partial stub or its retry decision.
+        # Attempt-local: a dead attempt's prompt progress must not mask the next load notice, and
+        # its tool name (died before any text) must not label a later partial stub or retry.
+        self.provider_tool_in_flight["yes"], self.prompt_progress["progress"] = False, None
         self.result["partial_tool_names"] = []
         return attempt_id
 
@@ -5348,7 +5261,7 @@ class _StreamingCall(StreamingWaitMonitor):
         reasoning tags inside it must still reach the display: route through
         the delta callback for tag extraction (the CLI drops non-reasoning text
         once the stream box is closed)."""
-        if self.agent.stream_delta_callback:
+        if self.agent.stream_delta_callback and not getattr(self.agent, "_hold_stream", False):
             self._quiet(lambda: (self.agent.stream_delta_callback(text), self.agent._record_streamed_assistant_text(text)))
 
     def _new_diag(self) -> dict:
@@ -5374,6 +5287,31 @@ class _StreamingCall(StreamingWaitMonitor):
                 diag["first_chunk_at"] = self.last_chunk_time["t"]
             # Delta-length estimate: ~3x cheaper than repr() per chunk.
             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
+
+    def _take_chunk(self, diag, chunk, llamacpp: bool) -> bool:
+        """Count a real chunk; a llama-server prompt-progress chunk (True) is liveness, no first token."""
+        progress = prompt_progress(chunk) if llamacpp else None
+        if progress is None:
+            # A content-free chunk (empty delta) proves liveness only; it must not reset the
+            # delegate hung-child clock (fork #1617).
+            self._count_chunk(diag, chunk, heartbeat=not _chat_chunk_is_progress(chunk))
+            return False
+        self.last_chunk_time["t"] = now = time.time()
+        self.prompt_progress["progress"], self.prompt_progress["t"] = progress, now
+        self.agent._touch_activity("model reading the prompt")
+        return True
+
+    @staticmethod
+    def _chunk_identity(diag, chunk, model_name, response_id, upstream_provider) -> tuple:
+        """Model, response id and serving provider, as the stream reports them."""
+        if hasattr(chunk, "model") and chunk.model:
+            model_name = chunk.model
+        if response_id is None and isinstance(getattr(chunk, "id", None), str) and chunk.id:
+            response_id = chunk.id
+        if upstream_provider is None and isinstance(getattr(chunk, "provider", None), str) and chunk.provider:
+            upstream_provider = chunk.provider  # OpenRouter stamps who served
+            diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
+        return model_name, response_id, upstream_provider
 
     @staticmethod
     def _mark_finish_seen(diag, finish_reason) -> None:
@@ -5529,8 +5467,11 @@ class _StreamingCall(StreamingWaitMonitor):
         refusal_parts: list[str] = []
         reasoning_details: list = []  # OpenRouter replay data (signatures, encrypted blocks)
         pending_text_parts: list[str] = []
+        from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
         tool_calls = _ToolCallAccumulator()
         tool_calls_acc = tool_calls.acc
+        from agent.reasoning_carriers import StreamCarriers
+        carriers = StreamCarriers()
         finish_reason = model_name = usage_obj = None
         response_id = upstream_provider = None  # the provider's own id / serving upstream, from the chunks
         role = "assistant"
@@ -5552,8 +5493,12 @@ class _StreamingCall(StreamingWaitMonitor):
         detail_watch = RunawayStreamWatch()
         runaway = None
 
+        llamacpp = _streams_llamacpp(self.agent)
+
         def _open_stream(next_api_kwargs: dict[str, Any]):
             timeout = _httpx.Timeout(connect=conn_cap, read=read_timeout, write=base_timeout, pool=conn_cap)
+            if llamacpp:
+                next_api_kwargs = with_prompt_progress(next_api_kwargs)
             return self._open_chat_stream({**next_api_kwargs, "stream": True, "timeout": timeout})
 
         def _flush_pending_stream_text():
@@ -5584,14 +5529,14 @@ class _StreamingCall(StreamingWaitMonitor):
                     self.agent._abort_request_openai_client(self._attempt_request_client, reason=reason)
 
         for chunk in _iter_provider_stream_chunks(stream, response=lambda: self._attempt_stream_response):
-            # A content-free chunk (empty delta) proves liveness only; it must not reset the
-            # delegate hung-child clock (fork #1617).
-            self._count_chunk(_diag, chunk, heartbeat=not _chat_chunk_is_progress(chunk))
+            is_progress = self._take_chunk(_diag, chunk, llamacpp)
             if self.agent._interrupt_requested:
                 _close_half_read_stream("interrupt_stream_close_failed")
                 break
             if not self._stream_attempt_is_active(stream_attempt_id):
                 self._discard_stale_stream_chunk(stream_attempt_id, chunk)
+                continue
+            if is_progress:
                 continue
             # Out-of-band confab notice: the contract puts it on the final usage chunk
             # (choices: []), but scan every chunk so an early producer is still consumed.
@@ -5610,13 +5555,8 @@ class _StreamingCall(StreamingWaitMonitor):
                     confab_notice_acc["value"] = None
                 else:
                     confab_notice_acc["value"] = _notice
-            if hasattr(chunk, "model") and chunk.model:
-                model_name = chunk.model
-            if response_id is None and isinstance(getattr(chunk, "id", None), str) and chunk.id:
-                response_id = chunk.id
-            if upstream_provider is None and isinstance(getattr(chunk, "provider", None), str) and chunk.provider:
-                upstream_provider = chunk.provider  # OpenRouter stamps who served
-                _diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
+            model_name, response_id, upstream_provider = self._chunk_identity(
+                _diag, chunk, model_name, response_id, upstream_provider)
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(chunk, finish_reason)
                 usage_obj = usage or usage_obj
@@ -5637,6 +5577,8 @@ class _StreamingCall(StreamingWaitMonitor):
             # whose deltas carry only this field otherwise trips the empty-stream guard (#56516).
             if reasoning_text is None and isinstance(getattr(delta, "model_extra", None), dict):
                 reasoning_text = delta.model_extra.get("reasoning_content") or delta.model_extra.get("reasoning")
+            # A profile-declared text carrier doubles as the readable reasoning.
+            reasoning_text = carriers.feed(delta, reasoning_text)
             if reasoning_text:
                 # Relays also emit reasoning deltas as content-part lists/dicts (upstream
                 # 37fb7adfd6); flatten BEFORE the surrogate splicer, which drops non-strings.
@@ -5741,6 +5683,7 @@ class _StreamingCall(StreamingWaitMonitor):
             "length" if runaway else finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
             response_id=response_id, upstream_provider=upstream_provider, reasoning_details=reasoning_details,
             refusal_parts=refusal_parts, confab_notice=confab_notice_acc["value"])
+        carriers.apply(response)
         if runaway:
             # Cut, not finished: the length path ends the turn on this mark instead of continuing.
             response._runaway_repetition = True
@@ -5821,7 +5764,8 @@ class _StreamingCall(StreamingWaitMonitor):
             mock_tool_calls.append(SimpleNamespace(
                 id=tc["id"], type=tc["type"], extra_content=tc.get("extra_content"),
                 function=SimpleNamespace(name=tc["function"]["name"], arguments=arguments,
-                                         args_repaired=arguments != tc["function"]["arguments"])))
+                                         args_repaired=arguments != tc["function"]["arguments"],
+                                         thought_signature=tc.get("thought_signature"))))
         return mock_tool_calls or None, has_truncated_tool_args
 
     def _finish_chat_stream(self, stream, role, content_parts, reasoning_parts, tool_calls_acc, finish_reason,
@@ -6106,7 +6050,10 @@ class _StreamingCall(StreamingWaitMonitor):
         AnthropicBedrock IAM lacking InvokeModelWithResponseStream, a custom anthropic_messages
         provider emitting SSE events out of order (#72833), or a gateway answering
         with contentless SSE keepalive frames (a degraded gateway answers every
-        streaming request that way, so the retry must change channel to make progress)."""
+        streaming request that way, so the retry must change channel to make progress).
+        llama-server stays on streaming: the router can't cancel a non-streamed request."""
+        if _streams_llamacpp(self.agent):
+            return
         if _is_provider_stream_empty_frame_error(e):
             self.agent._disable_streaming = True
             logger.warning(
@@ -6157,13 +6104,13 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._request_cancelled["value"]:
             logger.debug("Streaming worker caught %s after request cancellation — exiting without retry.", type(e).__name__)
             return False
+        e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         # The transport made a real attempt: append its zero-token blackbox row before
         # retry/failover classification (interrupt-forced closes above are excluded).
         _record_failed_api_call(self.agent, e, self.api_kwargs, self._dispatch)
         self.result["failure_recorded"] = True
-        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
-        # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader,
-        # ECONNRESET) — the retry loop owns recovery.
+        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded))
+        # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
         # anthropic.APIConnectionError: the Anthropic SDK wraps connect/read drops
         # (incl. stale-kill aborts) in its own type, not httpx's.
         _is_conn_err = isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError,
@@ -6185,22 +6132,7 @@ class _StreamingCall(StreamingWaitMonitor):
             self.clients.close_once("stream_options_rejected_retry")
             return True
 
-        if self.deltas_were_sent["yes"]:
-            _partial_tool_in_flight = bool(self.result.get("partial_tool_names")) or self.provider_tool_in_flight["yes"]
-            if not _partial_tool_in_flight and not self._visible_text_delivered():
-                # Deltas fired but nothing visible reached a consumer (whitespace/think-only
-                # deltas, or no display consumer at all) and no tool call is in flight: from
-                # the user's and the model's point of view NOTHING was delivered. The
-                # "partial delivery" stub would be EMPTY and the loop would ask the model to
-                # continue from nowhere, so it repeats the lost step (#112419). Classify as an
-                # undelivered failure instead: same-prefix retry, then the main loop's
-                # fallback/backoff — there is no text to duplicate.
-                logger.warning(
-                    "Stream died after deltas but before any visible text was delivered (0 chars, "
-                    "no tool call in flight); treating as an undelivered stream failure: %s", e)
-                self._quiet(self.agent._reset_stream_delivery_tracking)
-                self.deltas_were_sent["yes"] = False
-                self.first_delta_fired["done"] = False
+        _partial_tool_in_flight = self._forget_invisible_deltas(e)
         if self.deltas_were_sent["yes"]:
             # Died AFTER tokens were delivered: normally no retry (would duplicate
             # text). Exception: a tool call in flight — aborting discards it, so
@@ -6286,6 +6218,9 @@ class _StreamingCall(StreamingWaitMonitor):
         """
         if getattr(self.agent, "_interrupt_requested", False):
             return False
+        if _streams_llamacpp(self.agent):
+            # Same error either way, and the router can't cancel this probe once its watchdog gives up.
+            return False
         status = _extract_status_code(e)
         if status is None or status < 500 or self.deltas_were_sent["yes"]:
             return False
@@ -6359,8 +6294,7 @@ class _StreamingCall(StreamingWaitMonitor):
                 stamp_correlation_headers(self.agent, self.api_kwargs)
                 stamp_bridge_lane(self.agent, self.api_kwargs)
                 stream_attempt_id = self._start_stream_attempt()
-                # Otherwise /stop closes the connection and the retry opens a
-                # FRESH one, blocking up to a full read timeout per attempt.
+                # Else /stop closes the socket and the retry opens a fresh one (a full read timeout each).
                 if self.agent._interrupt_requested:
                     self._cancel_current_stream_attempt("interrupt_before_stream_retry")
                     raise InterruptedError("Agent interrupted before stream retry")
@@ -6369,6 +6303,7 @@ class _StreamingCall(StreamingWaitMonitor):
                         self.agent, lambda: self._call_wire(stream_attempt_id))
                     return  # success
                 except Exception as e:
+                    self._released_attempt = stream_attempt_id  # unwound: kills during the backoff are not wedge kills
                     self._close_managed_stream()
                     if not self._handle_stream_error(e, _stream_attempt, _max_stream_retries):
                         return
@@ -6458,10 +6393,7 @@ class _StreamingCall(StreamingWaitMonitor):
             self.clients.close_once("stale_stream_kill")
         self._shutdown_stale_attempt_socket(_killed_response)
         self._count_stale_attempt()
-        # Reset the timer so we don't kill repeatedly while the worker unwinds.
-        self.last_chunk_time["t"] = time.time()
-        self.agent._emit_diagnostic_wait(f"⚠️ no output from provider for {int(elapsed)}s — reconnecting...")
-        self.agent._touch_activity(f"stale stream detected after {int(elapsed)}s, reconnecting")
+        self._rearm_or_abandon_after_kill(elapsed)
 
     def _cut_for_wall_budget(self) -> None:
         """The turn's cross-lane no-first-byte budget is spent and a lane is still ahead
@@ -6533,14 +6465,13 @@ class _StreamingCall(StreamingWaitMonitor):
             return
         self._stream_stale_timeout = _cloud_stale_timeout_for(self.agent, self.api_kwargs)
 
-    def _partial_stream_stub(self):
+    def _partial_stream_stub(self, error):
         """Tokens already reached the platform: a finish_reason="length" stub fires the
         continuation machinery; tool_calls=None blocks executing incomplete calls.
         Content may be EMPTY (dropped tool call, overflow) — the loop skips appending an
         empty stub and only sends the nudge (placeholder text leaked into the stitched
         response). A text-only death with 0 visible chars never gets here: the error
         handler reclassifies it as undelivered (#112419)."""
-        error = self.result["error"]
         _partial_text = (getattr(self.agent, "_current_streamed_assistant_text", "") or "").strip() or None
         _partial_names = list(self.result.get("partial_tool_names") or [])
         if _partial_names:
@@ -6636,7 +6567,14 @@ class _StreamingCall(StreamingWaitMonitor):
             raise InterruptedError("Agent interrupted during streaming API call")
         if self.agent._interrupt_requested:  # worker returned early before the monitor saw the flag
             raise InterruptedError("Agent interrupted during streaming API call (post-worker)")
-        if self.result["error"] is not None:
+        # Read the outcome once: an abandoned worker can still write into ``self.result`` later.
+        error, response = self.result["error"], self.result["response"]
+        if self._abandon_error is not None:
+            # Same bounded Relay join as /stop (#81521), before the retry opens a new scope.
+            _join_worker_for_relay_teardown(self.worker, label="Abandoned streaming")
+            error, response = self._abandon_error, None
+            self._forget_invisible_deltas(error)  # nothing visible: retry, not a stub
+        if error is not None:
             # A Claude bridge ``safeguard_refusal`` is terminal and must never reach another model
             # (t_997efe88, #1660). The partial-stream stub below would turn it into a length
             # continuation / content-filter fallback; re-raise it so the loop's exception path
@@ -6644,28 +6582,28 @@ class _StreamingCall(StreamingWaitMonitor):
             try:
                 from agent.error_classifier import classify_api_error as _sgr_classify, is_safeguard_refusal as _sgr_is
                 _sgr_cls = _sgr_classify(
-                    self.result["error"],
+                    error,
                     provider=str(getattr(self.agent, "provider", "") or ""),
                     model=str(getattr(self.agent, "model", "") or ""),
                 )
             except Exception:
                 _sgr_cls = None
             if _sgr_cls is not None and _sgr_is(_sgr_cls):
-                raise self.result["error"]
+                raise error
             if self.deltas_were_sent["yes"]:
-                return self._partial_stream_stub()
-            raise self.result["error"]
-        if self.result["response"] is not None:
+                return self._partial_stream_stub(error)
+            raise error
+        if response is not None:
             _reset_stale_streak(self.agent)  # provider proved responsive: clear the breaker
             # A clean streamed response means any earlier partial-stream stub in this turn
             # recovered via continuation, NOT a failover — drop the pending stream-error
             # reason so it can't leak a stale "(connection dropped)" rider onto a later failover.
             self.agent._pending_stream_error_reason = None
-            _record_successful_api_call(self.agent, self.result["response"], self.api_kwargs, self._dispatch)
+            _record_successful_api_call(self.agent, response, self.api_kwargs, self._dispatch)
         # Propagate first-chunk timing for the ``post_api_request`` hook.
         if isinstance(self.clients.diag, dict) and self.clients.diag.get("first_chunk_at"):
             self.agent._last_api_first_chunk_at = float(self.clients.diag["first_chunk_at"])
-        return self.result["response"]
+        return response
 
 
 def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
@@ -6684,5 +6622,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     return _StreamingCall(agent, api_kwargs, on_first_delta).run()
 
 
-__all__ = ["interruptible_api_call", "build_api_kwargs", "build_assistant_message", "try_activate_fallback",
-    "handle_max_iterations", "cleanup_task_resources", "interruptible_streaming_api_call"]
+__all__ = [
+    "build_api_kwargs",
+    "build_assistant_message",
+    "cleanup_task_resources",
+    "handle_max_iterations",
+    "interruptible_api_call",
+    "interruptible_streaming_api_call",
+    "try_activate_fallback",
+]

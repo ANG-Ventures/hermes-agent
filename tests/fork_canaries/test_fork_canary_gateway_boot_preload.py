@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import sys
 from functools import partial
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -53,6 +54,11 @@ def boot(monkeypatch, tmp_path):
     monkeypatch.setattr("hermes_logging.setup_logging", lambda hermes_home, mode: tmp_path)
     monkeypatch.setattr("hermes_logging._add_rotating_handler", lambda *a, **k: None)
     monkeypatch.setattr(gateway_run, "GatewayRunner", _Runner)
+    # The stub runner has no store, so the profile authorities (upstream v0.23.0) are not built here.
+    monkeypatch.setattr("gateway.run_runtime.initialize_gateway_runtime", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_runtime.start_gateway_runtime_api", AsyncMock(return_value=None))
+    monkeypatch.setattr("gateway.run_bootstrap._start_gateway_start_control_socket",
+                        AsyncMock(return_value=SimpleNamespace(stop=AsyncMock(), cleanup_files=lambda: None)))
     monkeypatch.setattr(gateway_run, "_discover_gateway_mcp_tools", _mcp)
     monkeypatch.setattr(boot_preload, "preload_first_party_modules", lambda: events.append("preload"))
     monkeypatch.setattr(code_skew, "_boot_fingerprint", None)

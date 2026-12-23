@@ -1,0 +1,299 @@
+137 rows
+0/5 CopilotACPClient._run_prompt agent/copilot_acp_client.py -> agent/acp_client.py::ACPClient._run_prompt
+      - _prompt_result = _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
+      - if isinstance(_prompt_result, dict):
+      - _stop = str(_prompt_result.get("stopReason") or "").strip()
+      - _text = _apply_acp_refusal_marker("".join(text_parts), _stop)
+      - return _text, "".join(reasoning_parts)
+0/2 _probe_gh_cli_token hermes_cli/copilot_auth.py -> nothing by that name. Last upstream commit touching the name: 2e30ce41
+      - if gh_is_shim_fronted(gh_path, clean_env):
+      - logger.debug("skipping `gh auth token` via %s: gh-shim refuses it", gh_path)
+0/2 EventBridge._poll_once mcp_serve.py -> nothing by that name. Last upstream commit touching the name: e3a962d0
+      - return  # Nothing changed since last poll — skip entirely
+      - self._state_db_mtime = _read_state_db_mtime() or db_mtime
+0/6 _canonical_usage_and_cost plugins/observability/langfuse/__init__.py -> nothing by that name. Last upstream commit touching the name: cdf5732a
+      - UNKNOWN != 0: a term the provider never measured is OMITTED here (absent, never ``0``) and
+      - declared via :func:`_unknown_usage_details`, which the caller attaches to the observation's
+      - metadata (#797)."""
+      - unknown_details = _unknown_usage_details(canonical)
+      - if key not in unknown_details and ((tokens := getattr(canonical, attr)) or key in ("input", "output"))
+      - if unknown_details:
+0/1 _usage_and_cost plugins/observability/langfuse/__init__.py -> nothing by that name. Last upstream commit touching the name: cdf5732a
+      - **vars(_unknown_flags_namespace(usage)),
+1/8 on_post_llm_call plugins/observability/langfuse/__init__.py -> nothing by that name. Last upstream commit touching the name: cdf5732a
+      - unknown_details = _unknown_usage_details(normalize_usage(response.usage, provider=provider, api_mode=api_mode))
+      - except Exception:  # pragma: no cover - fail-open
+      - unknown_details = {}
+      - unknown_details = _unknown_usage_details(_unknown_flags_namespace(usage))
+      - usage_details, cost_details, unknown_details = {}, {}, {}
+      - if unknown_details:
+      - gen_metadata["usage_unknown"] = dict(unknown_details)
+0/1 APPLY_LAYOUT_SCHEMA tools/apply_layout_tool.py -> nothing by that name. Last upstream commit touching the name: 72e7085e
+      - "Apply a saved layout preset to the desktop app when the user "
+0/1 START_CHAT_SCHEMA tools/start_chat_tool.py -> nothing by that name. Last upstream commit touching the name: ba6cf55b
+      - "Start a new chat in the desktop app and send it its first message, so the task runs "
+2/2 is_camofox_mode tools/browser_camofox.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+6/6 camofox_vision tools/browser_camofox.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+8/9 BROWSER_TOOL_SCHEMAS tools/browser_tool.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+      - "description": "Kanban workers only: release the browser identity lease this run took with browser_navigate(lease_identity=...). Releases this run's own lease and nothing
+2/2 browser_navigate tools/browser_tool.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+4/4 browser_vision tools/browser_tool.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+8/8 _fallback_call tools/browser_tool.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+2/2 _resolve_cdp_override tools/browser_tool_cdp.py -> nothing by that name. Similar body: tools/browser_session_cdp.py::reso
+3/3 _get_cdp_override_raw tools/browser_tool_cdp.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+2/2 _ensure_cdp_supervisor tools/browser_tool_cdp.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+2/2 _cleanup_single_browser_session tools/browser_tool_lifecycle.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+0/0 _real_profile_cdp tools/browser_tool_real_profile.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+1/1 _create_cdp_session tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+6/6 _sandbox_socket_dir tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+2/2 sandbox_screenshot_path tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+33/33 _sandbox_wrap tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+5/5 _browser_command_preflight tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+4/4 _spawn_and_collect tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+7/7 _run_browser_command tools/browser_tool_session.py -> nothing by that name. Last upstream commit touching the name: 68500d9f
+5/5 BROWSER_VAULT_LIST_SCHEMA tools/browser_vault_tool.py -> nothing by that name. Last upstream commit touching the name: 3bf97898
+6/6 BROWSER_VAULT_FILL_SCHEMA tools/browser_vault_tool.py -> nothing by that name. Last upstream commit touching the name: 3bf97898
+1/2 BROWSER_VAULT_SAVE_LOGIN_SCHEMA tools/browser_vault_tool.py -> nothing by that name. Last upstream commit touching the name: 3bf97898
+      - "through a masked prompt in their UI, to save the login for this site. The agent stores it encrypted, "
+1/1 BROWSER_VAULT_ENTER_CODE_SCHEMA tools/browser_vault_tool.py -> nothing by that name. Last upstream commit touching the name: 3bf97898
+14/14 TurnRunner.progress_callback gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin.progress_callba
+4/4 TurnRunner._progress_subagent_notice gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._progress_subag
+3/3 TurnRunner._progress_edit_state gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._progress_edit_
+2/2 TurnRunner._roll_progress_overflow_if_needed gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._roll_progress_
+1/1 TurnRunner._reset_progress_bubble gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._reset_progress
+4/4 TurnRunner._progress_absorb gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._progress_absor
+1/1 TurnRunner._drain_progress_on_cancel gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._drain_progress
+9/9 TurnRunner._progress_send_or_edit gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._progress_send_
+4/4 TurnRunner.send_progress_messages gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin.send_progress_m
+2/2 TurnRunner.native_tool_start_callback gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin.native_tool_sta
+1/1 TurnRunner._status_live gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._status_live
+1/1 TurnRunner._send_status_text gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._send_status_te
+80/80 TurnRunner._status_callback_sync gateway/run_turn_runner.py -> gateway/run_turn_progress.py::GatewayTurnProgressMixin._status_callbac
+2/2 TurnRunner._build_fresh_agent gateway/run_turn_runner.py -> gateway/session_execution.py::GatewaySessionAgentMixin._build_fresh_ag
+0/2 GatewaySlashCommandsMixin._hm_cmd_initiate_setup gateway/slash_commands.py -> nothing by that name. Last upstream commit touching the name: 25bf7220
+      - def compose_setup_prompt() -> str:
+      - event, source, "initiate-setup", t("gateway.initiate_setup.ack"), compose_setup_prompt)
+66/68 GatewayTurnMixin._resolve_session_agent_runtime gateway/run_turn.py -> gateway/run_turn_prepare.py::GatewayTurnPrepareMixin._resolve_session_
+      - persisted_route_lookup: Optional["PersistedSessionRouteLookup"] = None,
+      - (``_resolve_gateway_model(user_config)`` and default provider resolution).
+19/22 GatewayTurnMixin._resolve_turn_agent_config gateway/run_turn.py -> gateway/run_turn_prepare.py::GatewayTurnPrepareMixin._resolve_turn_age
+      - reasoning_config: Optional[dict] = None) -> dict:
+      - official Codex App Server (session only, t_470c9456)."""
+      - tier = None if (origin is not None and origin.pre_agent_rung) else service_tier
+4/4 GatewayTurnMixin._is_intentional_silence gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._is_inten
+18/18 GatewayTurnMixin._hmwa_resolve_session gateway/run_turn.py -> gateway/run_turn_prepare.py::GatewayTurnPrepareMixin._hmwa_resolve_ses
+3/3 GatewayTurnMixin._hmwa_hygiene_read_config gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_rea
+2/2 GatewayTurnMixin._hmwa_hygiene_settings gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_set
+15/15 GatewayTurnMixin._hmwa_hygiene_plan gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_pla
+5/5 GatewayTurnMixin._hmwa_hygiene_on_timeout gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_on_
+20/20 GatewayTurnMixin._hmwa_hygiene_apply_result gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_app
+7/7 GatewayTurnMixin._hmwa_hygiene_build_agent gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_bui
+3/4 GatewayTurnMixin._hmwa_hygiene_detached_attempt gateway/run_turn.py -> gateway/run_turn_hygiene.py::GatewayTurnHygieneMixin._hmwa_hygiene_det
+      - task_id=session_entry.session_id or "default", trigger_reason="session_hygiene",
+5/5 GatewayTurnMixin._hmwa_apply_message_timestamp gateway/run_turn.py -> gateway/run_turn_prepare.py::GatewayTurnPrepareMixin._hmwa_apply_messa
+27/30 GatewayTurnMixin._hmwa_shape_agent_response gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_sha
+      - _internal_turn = _silence_kind == "internal_notification"
+      - _silence_reply_expected = agent_result.get("queued_terminal_reply_expected", agent_result.get("effective_reply_expected", reply_expected))
+      - if not _gateway_surface_passes_raw_text(source.platform):
+3/3 GatewayTurnMixin._hmwa_prepend_reasoning gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_pre
+17/18 GatewayTurnMixin._hmwa_runtime_footer_line gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_run
+      - (display.runtime_footer.enabled=false). Fork kwargs (provider, context figure, reasoning,
+5/5 GatewayTurnMixin._hmwa_classify_turn_failure gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_cla
+0/2 GatewayTurnMixin._hmwa_user_transcript_entry gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_use
+      - _user_entry["display_metadata"] = {"gateway_input_owner": prepared.persistence_owner,
+      - **inbound_record.display_metadata(event)}
+21/23 GatewayTurnMixin._hmwa_persist_turn_transcript gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_per
+      - appended_user_rows: List[Dict[str, Any]] = []
+      - async def _append(row: Dict[str, Any]) -> None:
+10/10 GatewayTurnMixin._hmwa_deliver_turn_response gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_del
+1/1 GatewayTurnMixin._hmwa_agent_error_reply gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_age
+16/16 GatewayTurnMixin._hmwa_discard_stale_result gateway/run_turn.py -> gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_dis
+8/9 GatewayTurnMixin._hmwa_prepare_turn gateway/run_turn.py -> gateway/run_turn_prepare.py::GatewayTurnPrepareMixin._hmwa_prepare_tur
+      - _branch_context_note = self._stage_inherited_context_pin(context, _redact_pii, session_key)
+9/9 GatewayTurnMixin._run_background_task_inner gateway/run_turn.py -> gateway/run_background.py::GatewayBackgroundMixin._run_background_task
+10/11 _lifespan hermes_cli/web_server.py -> nothing by that name. Similar body: hermes_cli/web_server_app.py::stan
+      - _log.exception("checkout admission setup failed; consumer will read UNKNOWN")
+9/9 _SlashWorker.run tui_gateway/server.py -> tui_gateway/slash_worker_client.py
+1/1 _start_agent_build tui_gateway/server.py -> tui_gateway/session_registry.py
+6/6 _make_agent tui_gateway/server.py -> tui_gateway/agent_factory.py
+1/1 _init_session tui_gateway/server.py -> tui_gateway/session_registry.py
+1/1 _lazy_resume_info tui_gateway/server.py -> tui_gateway/session_registry.py
+1/1 _session_live_item tui_gateway/server.py -> tui_gateway/session_registry.py
+1/1 _fallback_session_info tui_gateway/server.py -> tui_gateway/session_registry.py
+0/1 _spawn_death_supervisor tools/mcp_tool.py -> nothing by that name. Last upstream commit touching the name: d66b9cd9
+      - start_new_session=True, close_fds=True, text=True, encoding="utf-8", errors="replace")
+3/3 _skill_search_dirs tools/skills_tool.py -> nothing by that name. Similar body: tools/skills_tool.py::skill_search
+5/6 _find_all_skills tools/skills_tool.py -> nothing by that name. Similar body: tools/skills_tool.py::find_all_ski
+      - def _find_all_skills(*, skip_disabled: bool = False, with_paths: bool = False) -> List[Dict[str, Any]]:
+5/6 _locate_skill tools/skills_tool.py -> nothing by that name. Similar body: tools/skills_tool.py::locate_skill
+      - def _locate_skill(name: str, local_category_name: Optional[str], roots, *,
+0/1 _disk_usage_cache tools/terminal_tool_lifecycle.py -> nothing by that name. Last upstream commit touching the name: d99af418
+      - _disk_usage_cache: dict = {"timestamp": float("-inf"), "result": False}
+8/8 GatewayRunner._init_runtime_settings gateway/run.py -> gateway/run_runtime_init.py::GatewayRuntimeInitMixin._init_runtime_set
+2/2 GatewayRunner._init_session_store gateway/run.py -> gateway/run_runtime_init.py::GatewayRuntimeInitMixin._init_session_sto
+9/15 GatewayRunner._init_lifecycle_state gateway/run.py -> gateway/run_runtime_init.py::GatewayRuntimeInitMixin._init_lifecycle_s
+      - self._running_agent_tasks: Dict[str, Any] = {}
+      - self._draining_turns: Dict[str, Any] = {}
+      - self._session_initiated_restart: Dict[str, bool] = {}
+      - self._auto_resume_decisions: Dict[str, Any] = {}
+      - self._boot_resume_has_work: Dict[str, bool] = {}
+      - self._startup_resume_modes: Dict[str, Dict[str, Any]] = {}
+4/4 GatewayRunner._init_runtime_caches gateway/run.py -> gateway/run_runtime_init.py::GatewayRuntimeInitMixin._init_runtime_cac
+1/25 GatewayRunner._persist_active_agents gateway/run.py -> gateway/run_agent_cache.py::GatewayAgentCacheMixin._persist_active_age
+      - Called at every turn boundary (a running-agent slot is claimed or
+      - released) so the dashboard ``/api/status`` readout reflects in-flight
+      - gateway turns in near-real-time.  Without this the file is only
+      - rewritten on lifecycle transitions, so any ``active_agents`` read
+      - between transitions is stale (a turn could start and finish without the
+      - file ever moving).
+      - Deliberately passes ONLY ``active_agents`` — ``gateway_state`` and the
+      - other fields stay ``_UNSET`` so ``write_runtime_status``'s
+      - read-merge-write preserves the current lifecycle state (``running`` /
+      - ``draining`` / …).  Passing ``gateway_state=None`` here would clobber it.
+      - Best-effort: a failed status write must never disrupt a turn.
+      - 🔴 The write itself is OFF-LOOP.  ``write_runtime_status`` does a
+      - read-modify-atomic-write of ``gateway_state.json`` plus a realpath walk
+      - and a psutil ``create_time`` call (``_build_pid_record``).  Measured on
+      - this box: median 0.903ms, max 7.666ms — on an IDLE machine with a small
+      - file.  py-spy caught all three frames as the MainThread top frame on
+      - the live Apollo gateway (2026-09-20, episode 10:33:34 dumps 9/10/11)
+      - reached from ``_handle_message`` at ``run.py:22749``, i.e. once per
+      - inbound message.  When a loop is running we hand the whole thing to a
+      - worker thread; with no running loop (startup, shutdown, sync callers)
+      - it runs inline exactly as before.
+      - "active_agents": self._active_work_count(),
+      - "active_agent_keys": list(self._snapshot_running_agents().keys()),
+      - self._dispatch_runtime_status_write(**payload)
+11/11 _start_gateway_replace_existing_instance gateway/run.py -> gateway/run_bootstrap.py
+2/2 _start_gateway_configure_logging gateway/run.py -> gateway/run_bootstrap.py
+24/24 _start_gateway_make_shutdown_signal_handler gateway/run.py -> gateway/run_bootstrap.py
+13/14 _start_gateway_start_control_socket gateway/run.py -> gateway/run_bootstrap.py
+      - "reload-plugins": reload_plugins_verb(runner, _main_loop)},
+2/2 _start_gateway_start_cron_and_housekeeping gateway/run.py -> gateway/run_bootstrap.py
+1/1 GatewayAdapterLifecycleMixin._run_secondary_profile_reconnect gateway/run_adapters.py -> gateway/run_adapters_recovery.py::GatewaySecondaryReconnectMixin._run_
+0/1 _copilot_model_list hermes_cli/model_setup_flows.py -> nothing by that name. Last upstream commit touching the name: 9b6a9b35
+      - model_list = provider_seam.snapshot().get("_PROVIDER_MODELS", _PROVIDER_MODELS).get("copilot", [])
+0/1 _model_flow_copilot hermes_cli/model_setup_flows.py -> nothing by that name. Last upstream commit touching the name: 9b6a9b35
+      - pconfig = provider_seam.snapshot().get("PROVIDER_REGISTRY", PROVIDER_REGISTRY)[provider_id]
+0/1 _model_flow_copilot_acp hermes_cli/model_setup_flows.py -> nothing by that name. Last upstream commit touching the name: 9b6a9b35
+      - pconfig = provider_seam.snapshot().get("PROVIDER_REGISTRY", PROVIDER_REGISTRY)[provider_id]
+2/6 update_provider_cache_entry hermes_cli/models.py -> nothing by that name. Last upstream commit touching the name: 619b6b7a
+      - so concurrent fetches don't clobber each other's rows. Best-effort, silent on any error.
+      - A :class:`CuratedFallbackModels` result keeps its ``fallback`` flag and never replaces a live row."""
+      - entry = _live_result_entry(fp, models, cache.get(normalized))
+      - _store_cache_entry(normalized, entry, cache)
+0/1 _github_model_catalog_cache_time hermes_cli/models.py -> nothing by that name. Last upstream commit touching the name: 35ac6404
+      - _github_model_catalog_cache_time: float = float("-inf")
+0/3 _COPILOT_MODEL_ALIASES hermes_cli/models_catalog_static.py -> nothing by that name. Last upstream commit touching the name: 35ac6404
+      - ("anthropic/claude-haiku-5.5", "claude-haiku-5.5"),
+      - ("claude-haiku-5-5", "claude-haiku-5.5"),
+      - ("anthropic/claude-haiku-4-5", "claude-haiku-4.5"), ("anthropic/claude-haiku-5-5", "claude-haiku-5.5"),
+0/2 GatewayInboundMixin._hm_pre_gateway_dispatch_hook gateway/run_inbound.py -> gateway/run_inbound_hooks.py::GatewayInboundHooksMixin._hm_pre_gateway
+      - event = dataclasses.replace(_was := event, text=_new_text)
+      - event._deferred_released = getattr(_was, "_deferred_released", False)  # a taken setting stays taken
+5/5 GatewayInboundMixin._hm_dispatch_quick_and_plugin_commands gateway/run_inbound.py -> gateway/run_inbound_hooks.py::GatewayInboundHooksMixin._hm_dispatch_qu
+2/2 GatewayInboundMixin._untranscribed_audio_note gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+54/55 GatewayInboundMixin._transcribe_one_clip gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+      - ) -> Tuple[Optional[str], str]:
+19/22 GatewayInboundMixin._enrich_message_with_transcription gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+      - self, user_text: str, audio_paths: List[str], *, notes_out: Optional[Dict[str, str]] = None,
+      - collects each clip's note as it finishes, so a caller that stops waiting keeps the partials."""
+      - path, transcribe_audio, transcribe_audio_local_fallback, started=_stt_started,
+19/22 GatewayInboundMixin._transcribe_pending_audio_event_once gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+      - STT survives the cancel and the note is persisted there (``_stt_surviving_stop``)."""
+      - _clips: List[Dict[str, Any]] = []
+      - event, text, audio_paths, persist_session_id, persist_owner_key,
+0/1 GatewayInboundMixin._echo_pending_stt_transcripts_once gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+      - setattr(event, "_gateway_pending_stt_echo_sent", True)
+10/11 GatewayInboundMixin._transcribe_and_echo_pending_voice gateway/run_inbound.py -> gateway/run_inbound_transcription.py::GatewayInboundTranscriptionMixin
+      - event, text, persist_session_id=persist_session_id, persist_owner_key=persist_owner_key,
+0/2 GatewayNotificationsMixin._resolve_async_delegation_session gateway/run_notifications.py -> gateway/run_notifications_ownership.py::GatewayNotificationOwnershipMi
+      - if pinned_session_id != session_entry.session_id and _is_delegated_completion_target(pinned_row):
+      - logger.warning("Refusing completion route pin to delegated session %s", pinned_session_id)
+33/33 GatewayNotificationsMixin._send_update_notification gateway/run_notifications.py -> gateway/run_notifications_update.py::GatewayUpdateNotificationsMixin._
+2/2 _sync_agent_to_session hermes_cli/cli_commands_mixin.py -> hermes_cli/cli_session_switch.py
+0/1 _TRANSIENT_PROVIDER_REASONS hermes_cli/cli_single_query.py -> nothing by that name. Last upstream commit touching the name: 1f7cb4f8
+      - "pool_exhausted", "pinned_provider_unavailable",
+0/1 CORE_DECLARED_ENV_NAMES hermes_cli/config.py -> nothing by that name. No commit found by search
+      - CORE_DECLARED_ENV_NAMES: frozenset[str] = frozenset(dict.keys(OPTIONAL_ENV_VARS))
+1/4 _whatsapp gateway/config_env.py -> nothing by that name. Last upstream commit touching the name: 3c3f85a0
+      - raw_set = _getenv("WHATSAPP_ENABLED", None)   # None = unset; "" / " " = SET (Prism 81ee3ffaa7bc)
+      - raw = raw_set or ""
+      - if wa_cfg is not None and raw_set is not None and not is_truthy_value(raw_set):
+0/1 _ENV_STEPS gateway/config_env.py -> nothing by that name. Last upstream commit touching the name: 3c3f85a0
+      - _warn_configured_platforms_without_token,
+4/4 _ctx_header hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+4/4 _ctx_attachments hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+11/13 _ctx_prior_attempts hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+      - lines.append(_ctx_cap_lines(run.summary, render_operator_command(
+      - get_current_board(), "show", task_id, "--json",
+1/2 _ctx_parent_results hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+      - runs = [r for r in _kar.runs_with_archive(conn, pid) if r.outcome in SUCCESS_RUN_OUTCOMES]
+0/1 _ctx_role_history hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+      - "  AND r.outcome IN " + _SUCCESS_RUN_OUTCOMES_SQL + " "
+2/3 _ctx_comments hermes_cli/kanban_db.py -> hermes_cli/kanban_db_context.py
+      - author_disp = format_comment_author(
+0/5 _rotate_worker_log hermes_cli/kanban_db_dispatch.py -> nothing by that name. Similar body: hermes_cli/kanban_worker_log.py::r
+      - if _kb.is_deletion_audit_path(log_path):
+      - if log_path.stat().st_size <= max_bytes:
+      - backup_count = _positive_int(
+      - backup_count,
+      - DEFAULT_LOG_BACKUP_COUNT,
+1/1 _propagate_module_import_root hermes_cli/kanban_db_dispatch.py -> nothing by that name. Last upstream commit touching the name: 54f60dfb
+1/1 _warn_memory_provider_unavailable agent/agent_init.py -> agent/agent_init_memory_provider.py
+1/1 _build_codex_gpt5_autoraise_notice agent/agent_init.py -> agent/agent_init_compression_notice.py
+1/2 _snapshot_primary_runtime agent/agent_init.py -> agent/primary_runtime_snapshot.py
+      - "model_slot": (getattr(agent, "_fallback_model_slot", None) if agent._fallback_activated
+1/1 ClientLifecycleMixin._apply_copilot_token agent/client_lifecycle.py -> nothing by that name. Last upstream commit touching the name: 2e30ce41
+0/0 ClientLifecycleMixin._try_refresh_copilot_client_credentials agent/client_lifecycle.py -> nothing by that name. Last upstream commit touching the name: 2e30ce41
+3/6 restore_cron_prompt_fields_if_degraded hermes_cli/backup.py -> hermes_cli/backup_cron_prompts.py
+      - def _restore_prompts(live_jobs: list) -> bool:
+      - restored_ids.clear()
+      - if not store_pair.publish_definitions(home, _restore_prompts):
+2/3 SessionMessagesMixin.append_delegation_delivery hermes_state_messages.py -> hermes_state_detached_results.py::SessionDetachedResultsMixin.append_d
+      - params = self._message_row_params(session_id, "user", msg, None, message_timestamp, keep_reasoning=True)
+4/5 SessionMessagesMixin.set_message_api_content hermes_state_messages.py -> hermes_state_api_content.py::SessionApiContentMixin.set_message_api_co
+      - display_metadata_patch: Optional[Dict[str, Any]] = None,
+20/40 _write_missed_oneshot_diagnostic cron/jobs.py -> nothing by that name. Similar body: cron/jobs_oneshot_diagnostics.py::
+      - def _write_missed_oneshot_diagnostic(
+      - job: Dict[str, Any],
+      - next_run: str,
+      - window_seconds: Optional[float] = None,
+      - because its persisted run time fell outside the catch-up window.
+      - The record is removed because the scheduler will never fire it (see the
+      - grace gate in ``_get_due_jobs_locked``); without a diagnostic the job
+      - would just vanish. The same text is queued for LOUD delivery to the job's
+      - deliver target (drained by the scheduler tick). Best-effort: a diagnostic
+      - failure never blocks the removal itself.
+      - window_seconds = ONESHOT_GRACE_SECONDS
+      - late_min = int(
+      - (now - _ensure_aware(datetime.fromisoformat(next_run))).total_seconds()
+      - late_txt = f"{late_min} min" if late_min >= 0 else "unknown"
+      - _missed_oneshot_notices.append({"job": dict(job), "text": text})
+      - job.get("name", job.get("id", "?")),
+      - job.get("id"),
+      - int(window_seconds),
+      - "Failed to write missed-oneshot diagnostic for job %r: %s",
+      - job.get("id"), e,
+11/22 _retire_expired_oneshot cron/jobs.py -> nothing by that name. Last upstream commit touching the name: ee394bd9
+      - still in flight elsewhere — skip but keep the record so its mark_job_run can land.
+      - Restart catch-up (fork, t_9bfdd7e3 / #1087): past the grace window but within
+      - ``cron.oneshot_catchup_s`` (default 6h), a never-dispatched one-shot FIRES LATE instead —
+      - its time fell inside a gateway restart, which is routine. The in-memory snapshot carries
+      - ``LATE_FIRE_KEY`` so the prompt gets a late-fire note."""
+      - d.outage = store_health.outage_covers(
+      - _current_cron_store().cron_dir, d.next_run_dt.timestamp(), ONESHOT_GRACE_SECONDS,
+      - ) or bool(isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
+      - if unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at"):
+      - d.scan.on_saved.append(lambda job=d.job, due=d.next_run: _write_missed_oneshot_diagnostic(
+      - job, due, window_seconds=catchup_s))
+4/7 _finish_interrupted_run cron/scheduler.py -> nothing by that name. Last upstream commit touching the name: a65200e3
+      - def _finish_interrupted_run(
+      - job: dict, execution_id: str, delivery_error: Optional[str], *, delivered: bool = False,
+      - fire or auto-delete the job); an unsent notice is recorded via update_job instead.
+0/1 _finish_completed_run cron/scheduler.py -> nothing by that name. Last upstream commit touching the name: ee2a1756
+      - normalized_deliver=_normalize_deliver_value(_delivery_lane_value(job, for_failure=d.for_failure)),
+20/20 resolve_context_compression_timeouts agent/conversation_compression.py -> agent/conversation_compression_deadline.py
+1/1 _compress_context_via_codex_app_server agent/conversation_compression.py -> agent/conversation_compression_codex.py
+1/1 _INTERNAL_NOTE_RE agent/memory_manager.py -> agent/memory_context.py
+4/4 build_memory_context_block agent/memory_manager.py -> agent/memory_context.py

@@ -32,7 +32,7 @@ CALLER_FILES = [
     "agent/turn_recovery.py",
     "agent/conversation_compression_manual.py",
     "gateway/run.py",
-    "gateway/run_turn.py",
+    "gateway/run_turn_hygiene.py",
     "gateway/slash_commands.py",
 ]
 

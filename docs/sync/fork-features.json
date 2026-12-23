@@ -673,7 +673,7 @@
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_session_key",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_source"
     ],
-    "call_site": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+    "call_site": "gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_runtime_footer_line",
     "call_site_tests": [
       "tests/gateway/test_footer_consumer_in_turn.py::test_rendered_footer_leads_with_provider_model",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_wiring_provider",
@@ -1523,8 +1523,8 @@
       "gateway/pairing.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "gateway/platforms/yuanbao.py",
-      "gateway/platforms/yuanbao_*.py"
+      "plugins/platforms/yuanbao/adapter.py",
+      "plugins/platforms/yuanbao/*.py"
     ],
     "why": "2026-10-26 23:54 Apollo gateway (pid 95445) PHASE=event_loop_blocked 10 s: Discord on_message -> _discord_message_admission -> _is_pairing_approved_user -> PairingStore().__init__ -> _migrate_split_pairing_dirs (resolve/exists/mkdir/glob/json) on the loop for every admitted message. Fixed by hermes-agent#2368 (merge 6212a72bc961, 2026-10-27): migration latched per (home, active) only after success, new shared_pairing_store() keyed on the freshly resolved pairing dir, Discord admission + component auth and Yuanbao DM pairing switched to it; fail-closed unchanged. Upstream has gateway/pairing.py without shared_pairing_store (0 hits): PR shape is the pairing.py latch + shared store and the two adapter call sites; repro = 20 admission checks -> 1 migration.",
     "lifecycle": "upstream-intended",
@@ -1923,6 +1923,118 @@
     "absorbed_date": null,
     "surfaces": [
       "tui"
+    ]
+  },
+  {
+    "feature": "chats keep the fork's in-process queue while upstream's session authority runs: gateway.chat_queue_in_process, on unless set to false",
+    "tests": [
+      "tests/gateway/test_chat_queue_in_process_switch.py"
+    ],
+    "paths": [
+      "gateway/run_busy.py",
+      "gateway/run_runtime.py",
+      "gateway/run_runtime_init.py",
+      "gateway/run_config_loaders.py",
+      "gateway/run_plugin_injection.py",
+      "gateway/wake.py",
+      "gateway/platforms/base.py"
+    ],
+    "why": "Upstream v0.23.0's shared runtime takes every busy message before the fork's handler, with no conflict and no config key. Queue verbs, /stop hold, steer placement, person-first order and the restart spool work on the in-process queue only (operator ruling, parity slice 2, lanes 09, 11 and 13).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "a dispatcher-spawned kanban worker runs its turn in its own process, with the placement, browser lease and capability modes of its spawn, and registers its own shell hooks",
+    "tests": [
+      "tests/hermes_cli/test_kanban_worker_real_spawn_env.py",
+      "tests/hermes_cli/test_agent_host_shell_hook_coverage.py"
+    ],
+    "paths": [
+      "hermes_cli/kanban_db_dispatch.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/main.py"
+    ],
+    "why": "Upstream v0.23.0 makes the classic CLI a viewer of the shared gateway and launches workers through a gateway client: the spawn environment and the worker's pre_tool_call policy hooks would be dropped (operator ruling, parity slice 2, lane 19).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "kanban",
+      "cli"
+    ]
+  },
+  {
+    "feature": "a background terminal command started for a bot DM carries completion_required",
+    "tests": [
+      "tests/tools/test_terminal_background_real_local.py"
+    ],
+    "paths": [
+      "tools/terminal_tool.py",
+      "tools/terminal_tool_background.py",
+      "tools/process_registry.py",
+      "tools/bot_mode_dm.py"
+    ],
+    "why": "terminal_tool passed completion_required to a function that did not take it, so bot DM delivery of a background command raised TypeError. Found and repaired in parity slice 2 (lane 08).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "tools",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "gh credential probes skip a gh binary that is fronted by the fleet gh-shim, which refuses `gh auth token`",
+    "tests": [
+      "tests/hermes_cli/test_gh_shim.py"
+    ],
+    "paths": [
+      "hermes_cli/gh_shim.py",
+      "hermes_cli/git_credentials.py",
+      "hermes_cli/github_api.py"
+    ],
+    "why": "The check lived in hermes_cli/copilot_auth.py, which upstream deleted with the Copilot provider in v0.23.0; it moved to gh_shim.py in parity slice 2 (lane 01).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "an ACP agent that stops with a refusal returns text that carries the refusal marker",
+    "tests": [
+      "tests/agent/test_acp_refusal_marker.py"
+    ],
+    "paths": [
+      "agent/acp_client.py"
+    ],
+    "why": "Upstream v0.23.0 replaced agent/copilot_acp_client.py with agent/acp_client.py; the fork change was carried to the new file by hand in parity slice 2 (lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
+    ]
+  },
+  {
+    "feature": "language servers are capped per host, not per session",
+    "tests": [
+      "tests/agent/lsp/test_host_cap.py"
+    ],
+    "paths": [
+      "agent/lsp/*.py"
+    ],
+    "why": "Had no registry row (parity slice 2, lane 01).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "agent"
     ]
   }
 ]

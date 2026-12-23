@@ -353,7 +353,7 @@ def env(tmp_path, monkeypatch):
                 "TERMINAL_ENV"):  # local backend: the agent-visible cache path is the host path
         monkeypatch.delenv(var, raising=False)
     # Transient-STT retry backoff (2 s, 5 s) collapsed to zero; the attempt count is unchanged.
-    monkeypatch.setattr("gateway.run_inbound._STT_RETRY_DELAYS_S", (0.0, 0.0), raising=False)
+    monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (0.0, 0.0))
     speech = _SpeechStub()
     monkeypatch.setattr("tools.transcription_tools.transcribe_audio", speech.transcribe)
     monkeypatch.setattr("tools.transcription_tools.transcribe_audio_local_fallback", speech.no_fallback)

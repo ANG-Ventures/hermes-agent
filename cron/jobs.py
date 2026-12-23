@@ -29,15 +29,21 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None
-from datetime import datetime, timedelta, timezone
+# ``datetime.timezone`` is deliberately NOT imported: the per-job ``timezone`` parameter
+# (compute_next_run/create_job) would shadow it, and everything here uses ``UTC`` instead.
+from datetime import datetime, timedelta, UTC
 from pathlib import Path
+from agent.deadline import poll_until
 from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
 from cron.env_settings import cron_env_setting
+from cron.jobs_invariants import _validate_job_mode_invariants, validate_schedule_knobs
+from cron.jobs_model_pin import _main_model_pin
+from cron import jobs_time
 from cron.script_findings import failure_key
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import store_health
+from cron import extra_fire, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -107,7 +113,7 @@ TICKER_INTERVAL_SECONDS = 60
 # mark_job_run / advance_next_run calls clobber each other.
 _jobs_file_lock = threading.RLock()
 _jobs_lock_state = threading.local()
-_fire_fence_locks: Dict[str, threading.RLock] = {}
+_fire_fence_locks: dict[str, threading.RLock] = {}
 _fire_fence_locks_guard = threading.Lock()
 _fire_fence_lock_state = threading.local()
 
@@ -168,11 +174,11 @@ def late_fire_note(late_seconds: Any) -> str:
 # catch-up window. The scan runs under _jobs_lock and must not deliver, so it
 # queues a snapshot here; the scheduler tick drains it and delivers a loud
 # MISSED notice to the job's own deliver target.
-_missed_oneshot_notices: List[Dict[str, Any]] = []
+_missed_oneshot_notices: list[dict[str, Any]] = []
 _missed_oneshot_notices_lock = threading.Lock()
 
 
-def drain_missed_oneshot_notices(lane: str = "all") -> List[Dict[str, Any]]:
+def drain_missed_oneshot_notices(lane: str = "all") -> list[dict[str, Any]]:
     """Pop the queued missed-one-shot notices (``{"job": ..., "text": ...}``) of ``lane``
     (cron/lanes.py; ``"all"`` = every notice). Other lanes' notices stay queued for their tick."""
     from cron.lanes import job_lane
@@ -254,7 +260,7 @@ def _current_cron_store() -> _CronStorePaths:
 
 
 @contextlib.contextmanager
-def use_cron_store(home: Union[str, Path]):
+def use_cron_store(home: str | Path):
     """Route cron storage to ``home`` without mutating process globals."""
     token = _cron_store_override.set(
         _CronStorePaths.for_dir(Path(home).expanduser().resolve() / "cron"))
@@ -380,17 +386,16 @@ def _acquire_flock(lock_fd, timeout: float) -> Optional[bool]:
     EVERY cron function forever, so poll LOCK_NB against a deadline; the caller picks the
     degraded mode."""
     if fcntl is not None:
-        deadline = time.monotonic() + timeout
-        while True:
+        def _try_flock() -> bool:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return True
-            except (OSError, IOError):
-                if time.monotonic() >= deadline:
-                    return False
-                time.sleep(0.1)
+            except OSError:
+                return False
+
+        return poll_until(_try_flock, timeout, 0.1)
     if msvcrt is not None:
-        getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_LOCK"), 1)
+        msvcrt.locking(lock_fd.fileno(), msvcrt.LK_LOCK, 1)
         return True
     return None
 
@@ -401,8 +406,8 @@ def _release_flock(lock_fd) -> None:
         if fcntl is not None:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
         elif msvcrt is not None:
-            getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
-    except (OSError, IOError):
+            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
         pass
     finally:
         lock_fd.close()
@@ -452,7 +457,7 @@ def _jobs_lock():
                     with contextlib.suppress(OSError):
                         lock_fd.close()
                     lock_fd = None
-            except (OSError, IOError) as e:
+            except OSError as e:
                 # A locking failure must never take down cron writes — in-process lock still held.
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only (reads only: writes in this "
@@ -542,7 +547,7 @@ def _fire_job_lock(job_id: str, *, timeout: Optional[float] = None):
             elif not result:
                 logger.error("Timed out waiting for fire fence %s; failing closed", lock_path)
             acquired = bool(result)
-        except (OSError, IOError) as exc:
+        except OSError as exc:
             logger.error("Cron fire fence unavailable for %s: %s", job_id, exc)
 
         held_locks[lock_key] = acquired
@@ -609,7 +614,7 @@ def _job_output_dir(job_id: str) -> Path:
     return _current_cron_store().output_dir / text
 
 
-def _normalize_skill_list(skill: Optional[str] = None, skills: Optional[Any] = None) -> List[str]:
+def _normalize_skill_list(skill: Optional[str] = None, skills: Optional[Any] = None) -> list[str]:
     """Normalize legacy/single-skill and multi-skill inputs into a unique ordered list."""
     if skills is None:
         raw_items = [skill] if skill else []
@@ -617,7 +622,7 @@ def _normalize_skill_list(skill: Optional[str] = None, skills: Optional[Any] = N
         raw_items = [skills]
     else:
         raw_items = list(skills)
-    normalized: List[str] = []
+    normalized: list[str] = []
     for item in raw_items:
         text = str(item or "").strip()
         if text and text not in normalized:
@@ -625,7 +630,7 @@ def _normalize_skill_list(skill: Optional[str] = None, skills: Optional[Any] = N
     return normalized
 
 
-def _apply_skill_fields(job: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_skill_fields(job: dict[str, Any]) -> dict[str, Any]:
     """Return a job dict with canonical `skills` and legacy `skill` fields aligned."""
     normalized = dict(job)
     skills = _normalize_skill_list(normalized.get("skill"), normalized.get("skills"))
@@ -651,12 +656,12 @@ def humanize_cron(expression: str) -> str:
     )
     weekdays = ("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
 
-    def join(items: List[str]) -> str:
+    def join(items: list[str]) -> str:
         if len(items) < 3:
             return " and ".join(items)
         return f"{', '.join(items[:-1])}, and {items[-1]}"
 
-    def numbers(field: str) -> List[int]:
+    def numbers(field: str) -> list[int]:
         return [int(value) for value in field.split(",")]
 
     def clock(hour_value: int, minute_value: int = 0) -> str:
@@ -736,13 +741,8 @@ EMPTY_PAYLOAD_ERROR = (
     "skill(s) are set. Provide a prompt, a script, or at least one skill."
 )
 
-NO_AGENT_WITHOUT_SCRIPT_ERROR = (
-    "no_agent=True requires a script — with no agent and no script "
-    "there is nothing for the job to run."
-)
 
-
-def job_payload_is_empty(job: Dict[str, Any]) -> bool:
+def job_payload_is_empty(job: dict[str, Any]) -> bool:
     """True when a job record has nothing runnable (blank prompt, no script, no skills) AND at
     least one payload field is explicitly present. ``no_agent`` already requires a script."""
     if _coerce_job_text(job.get("prompt")).strip() or _coerce_job_text(job.get("script")).strip():
@@ -752,7 +752,7 @@ def job_payload_is_empty(job: Dict[str, Any]) -> bool:
     return any(k in job for k in ("prompt", "script", "skill", "skills"))
 
 
-def _schedule_display_for_job(job: Dict[str, Any]) -> str:
+def _schedule_display_for_job(job: dict[str, Any]) -> str:
     display = _coerce_job_text(job.get("schedule_display")).strip()
     if display:
         return display
@@ -767,7 +767,7 @@ def _schedule_display_for_job(job: Dict[str, Any]) -> str:
     return "?"
 
 
-def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_job_record(job: dict[str, Any]) -> dict[str, Any]:
     """Read-safe job shape: legacy/hand-edited records may have nullable ``prompt``, ``name``,
     ``schedule_display``. Storage is untouched; consumers never crash on formatting."""
     normalized = _apply_skill_fields(job)
@@ -821,18 +821,18 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def _has_pause_marker(job: Dict[str, Any]) -> bool:
+def _has_pause_marker(job: dict[str, Any]) -> bool:
     """True when the record carries any operator-facing pause signal."""
     return _coerce_job_text(job.get("state")).strip() == "paused" or bool(job.get("paused_at"))
 
 
-def is_job_runnable(job: Dict[str, Any]) -> bool:
+def is_job_runnable(job: dict[str, Any]) -> bool:
     """True iff the scheduler may fire this job: ``enabled`` plus pause markers as a second gate so
     a contradictory half-paused record never fires even before self-heal runs."""
     return bool(job.get("enabled", True)) and not _has_pause_marker(job)
 
 
-def effective_job_state(job: Dict[str, Any]) -> str:
+def effective_job_state(job: dict[str, Any]) -> str:
     """Operator-facing state derived from ``enabled``: an enabled job must never display as paused
     (list looked frozen while jobs kept firing). Terminal states are preserved regardless."""
     stored = _coerce_job_text(job.get("state")).strip()
@@ -848,12 +848,12 @@ def effective_job_state(job: Dict[str, Any]) -> str:
     return stored or "scheduled"
 
 
-def is_terminal_job(job: Dict[str, Any]) -> bool:
+def is_terminal_job(job: dict[str, Any]) -> bool:
     """Return whether a job record is in a terminal scheduler state."""
     return job.get("state") in {"completed", "error"}
 
 
-def _is_recoverable_error_job(job: Dict[str, Any]) -> bool:
+def _is_recoverable_error_job(job: dict[str, Any]) -> bool:
     """True for a recurring job stuck in ``state=error`` (set ONLY when ``compute_next_run()`` fails
     for a cron/interval job: croniter missing, malformed schedule). Such a job still has future
     occurrences once the issue resolves, so treating it as terminal would block due-scan self-heal,
@@ -1066,7 +1066,7 @@ def _natural_every_to_cron(rest: str) -> Optional[str]:
 
 def _cron_schedule(
     expr: str, display: str, missing_croniter: str, invalid_label: str
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Validate a cron expression with croniter and build the stored schedule dict."""
     if not _ensure_croniter():
         raise ValueError(f"{missing_croniter} Install with: pip install croniter")
@@ -1077,11 +1077,11 @@ def _cron_schedule(
     return {"kind": "cron", "expr": expr, "display": display}
 
 
-def _interval_schedule(minutes: int) -> Dict[str, Any]:
+def _interval_schedule(minutes: int) -> dict[str, Any]:
     return {"kind": "interval", "minutes": minutes, "display": f"every {minutes}m"}
 
 
-def parse_schedule(schedule: str) -> Dict[str, Any]:
+def parse_schedule(schedule: str) -> dict[str, Any]:
     """Parse a schedule string into ``{"kind": "once"|"interval"|"cron", ...}`` with ``run_at`` /
     ``minutes`` / ``expr``. "30m" and "every 30m" are recurring intervals; "every monday 9am" and
     "0 9 * * *" are cron; an ISO timestamp is once."""
@@ -1112,7 +1112,7 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
     # ISO timestamp (contains T or looks like date)
     if 'T' in schedule or re.match(r'^\d{4}-\d{2}-\d{2}', schedule):
         try:
-            dt = datetime.fromisoformat(schedule.replace('Z', '+00:00'))
+            dt = datetime.fromisoformat(schedule)
             # Naive timestamps become aware in the CONFIGURED Hermes timezone (not server-local):
             # the due-check compares against hermes_time.now().
             # Make naive timestamps timezone-aware at parse time so the stored value doesn't depend on the
@@ -1141,7 +1141,7 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
                 f"Invalid duration '{duration_str}' after 'in '. Use e.g. 'in 30m', 'in 2h'.")
         now = _hermes_now()
         # Durations measure elapsed time, not wall-clock hours across a DST transition.
-        run_at = (now.astimezone(timezone.utc) + timedelta(minutes=minutes)).astimezone(now.tzinfo)
+        run_at = (now.astimezone(UTC) + timedelta(minutes=minutes)).astimezone(now.tzinfo)
         return {"kind": "once", "run_at": run_at.isoformat(), "display": f"once in {duration_str}"}
     with contextlib.suppress(ValueError):
         return _interval_schedule(parse_duration(schedule))
@@ -1156,11 +1156,15 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
     )
 
 
-def _ensure_aware(dt: datetime) -> datetime:
-    """Aware datetime in the configured Hermes timezone. Legacy naive values are read as
-    *system-local* wall time (what created them) then converted, preserving ordering across
-    timezone changes and avoiding false not-due results."""
-    target_tz = _hermes_now().tzinfo
+def _ensure_aware(dt: datetime, target_tz: Optional[Any] = None) -> datetime:
+    """Aware datetime in *target_tz*, defaulting to the configured Hermes timezone. Legacy naive
+    values are read as *system-local* wall time (what created them) then converted, preserving
+    ordering across timezone changes and avoiding false not-due results.
+
+    The due scan passes the JOB's pinned zone here: every downstream cron predicate compares wall
+    clocks, so normalizing a pinned job's instant into the profile zone makes a due occurrence
+    look still-in-the-future and the repair path re-anchors past it (job lost, never fired)."""
+    target_tz = target_tz or _hermes_now().tzinfo
     if dt.tzinfo is None:
         return dt.replace(tzinfo=datetime.now().astimezone().tzinfo).astimezone(target_tz)
     return dt.astimezone(target_tz)
@@ -1168,35 +1172,35 @@ def _ensure_aware(dt: datetime) -> datetime:
 
 def _elapsed_seconds(later: datetime, earlier: datetime) -> float:
     """Return elapsed seconds between aware instants, independent of wall time."""
-    return (later.astimezone(timezone.utc) - earlier.astimezone(timezone.utc)).total_seconds()
+    return (later.astimezone(UTC) - earlier.astimezone(UTC)).total_seconds()
 
 
 def _instant_after(left: datetime, right: datetime) -> bool:
     """Whether *left* is a later absolute instant than *right*."""
-    return left.astimezone(timezone.utc) > right.astimezone(timezone.utc)
+    return left.astimezone(UTC) > right.astimezone(UTC)
 
 
 def _instant_at_or_before(left: datetime, right: datetime) -> bool:
     """Whether *left* is at or before *right* as an absolute instant."""
-    return left.astimezone(timezone.utc) <= right.astimezone(timezone.utc)
+    return left.astimezone(UTC) <= right.astimezone(UTC)
 
 
 def _instant_before(left: datetime, right: datetime) -> bool:
     """Whether *left* is an earlier absolute instant than *right*."""
-    return left.astimezone(timezone.utc) < right.astimezone(timezone.utc)
+    return left.astimezone(UTC) < right.astimezone(UTC)
 
 
 def _seconds_after(dt: datetime, seconds: float) -> datetime:
     """*dt* plus real *seconds*, in *dt*'s zone. Aware ``+ timedelta`` is wall-clock arithmetic
     that drops ``fold``, so inside a fall-back hour it lands an hour off."""
-    return (dt.astimezone(timezone.utc) + timedelta(seconds=seconds)).astimezone(dt.tzinfo)
+    return (dt.astimezone(UTC) + timedelta(seconds=seconds)).astimezone(dt.tzinfo)
 
 
-def _parse_aware(value: Any) -> Optional[datetime]:
-    """``_ensure_aware(datetime.fromisoformat(value))``, or None when *value* is not a parseable ISO
-    string."""
+def _parse_aware(value: Any, zone: Optional[Any] = None) -> Optional[datetime]:
+    """``_ensure_aware(datetime.fromisoformat(value), zone)``, or None when *value* is not a
+    parseable ISO string."""
     try:
-        return _ensure_aware(datetime.fromisoformat(value))
+        return _ensure_aware(datetime.fromisoformat(value), zone)
     except Exception:
         return None
 
@@ -1217,14 +1221,16 @@ def _stored_wall_clock_is_future(stored: datetime, current: datetime) -> bool:
 
 
 def _recoverable_oneshot_run_at(
-    schedule: Dict[str, Any], now: datetime, *, last_run_at: Optional[str] = None,
+    schedule: dict[str, Any], now: datetime, *, last_run_at: Optional[str] = None,
+    zone: Optional[Any] = None,
 ) -> Optional[str]:
     """One-shot run time if still eligible: a small grace window covers jobs created just after
-    their minute; once run, a one-shot is never eligible again."""
+    their minute; once run, a one-shot is never eligible again. *zone* is the job's pinned zone
+    (an offset-less ``run_at`` is that zone's wall clock)."""
     if not isinstance(schedule, dict) or schedule.get("kind") != "once" or last_run_at:
         return None
     run_at = schedule.get("run_at")
-    run_at_dt = _parse_aware(run_at) if run_at else None
+    run_at_dt = jobs_time.oneshot_instant(run_at, zone) if run_at else None
     if run_at_dt is not None and _elapsed_seconds(now, run_at_dt) <= ONESHOT_GRACE_SECONDS:
         return run_at
     return None
@@ -1234,9 +1240,16 @@ _MIN_GRACE_SECONDS = 120
 _MAX_GRACE_SECONDS = 7200
 
 
-def _compute_grace_seconds(schedule: dict) -> int:
+def _compute_grace_seconds(schedule: dict, grace_minutes: Any = None) -> int:
     """How late a job can be and still catch up rather than fast-forward: half the period, clamped
-    to [120s, 2h], so daily jobs catch up but frequent jobs fast-forward quickly."""
+    to [120s, 2h], so daily jobs catch up but frequent jobs fast-forward quickly.
+
+    A per-job ``grace_minutes`` overrides that window (0 = never catch up), floored at the
+    120s tick tolerance: the ticker always fires a few seconds after the slot, so a 0s window
+    would classify every on-time run as missed."""
+    override = jobs_time.grace_seconds_override(grace_minutes)
+    if override is not None:
+        return max(override, _MIN_GRACE_SECONDS)
     period_seconds = _schedule_cadence_seconds(schedule)
     if not period_seconds:
         return _MIN_GRACE_SECONDS
@@ -1268,7 +1281,7 @@ _persisted_error_recoveries_recent: list = []
 
 
 def _job_is_stale_error_recurring(
-    job: Dict[str, Any], schedule: Dict[str, Any], now: datetime,
+    job: dict[str, Any], schedule: dict[str, Any], now: datetime,
 ) -> bool:
     """True when a recurring job (caller-checked) is wedged in a stale persisted error state:
     ``last_status == "error"``, not running in this process (never re-arm a live run underneath
@@ -1307,10 +1320,10 @@ def _job_is_stale_error_recurring(
 
 
 # Per-expr cache for _schedule_cadence_seconds' croniter measurements.
-_cron_cadence_cache: Dict[str, Optional[float]] = {}
+_cron_cadence_cache: dict[str, Optional[float]] = {}
 
 
-def _schedule_cadence_seconds(schedule: Dict[str, Any]) -> Optional[float]:
+def _schedule_cadence_seconds(schedule: dict[str, Any]) -> Optional[float]:
     """Approximate schedule period in seconds, or None (croniter missing / malformed expr). Cron
     results are cached per expr because this runs under ``_jobs_lock`` every tick; the gap can vary
     with base time for irregular exprs, acceptable for a staleness *threshold*."""
@@ -1344,7 +1357,7 @@ def _schedule_cadence_seconds(schedule: Dict[str, Any]) -> Optional[float]:
     return result
 
 
-def _append_telemetry_record(filename: str, entry: Dict[str, Any], recent: list) -> None:
+def _append_telemetry_record(filename: str, entry: dict[str, Any], recent: list) -> None:
     """Record ``entry`` in the bounded ``recent`` list and append to ``<cron_dir>/<filename>``
     (best effort — telemetry must never break a tick). Counters stay module-level ints per
     metric because tests reset them by name."""
@@ -1359,7 +1372,7 @@ def _append_telemetry_record(filename: str, entry: Dict[str, Any], recent: list)
         logger.debug("Could not append %s record: %s", filename, exc)
 
 
-def _record_persisted_error_recovery(job: Dict[str, Any], previous_next_run: str) -> None:
+def _record_persisted_error_recovery(job: dict[str, Any], previous_next_run: str) -> None:
     """Persist a countable, probe-visible signal for one stale-error re-arm."""
     global _persisted_error_recoveries
     entry = {
@@ -1373,7 +1386,7 @@ def _record_persisted_error_recovery(job: Dict[str, Any], previous_next_run: str
         "persisted_error_recoveries.jsonl", entry, _persisted_error_recoveries_recent)
 
 
-def get_persisted_error_recovery_stats() -> Dict[str, Any]:
+def get_persisted_error_recovery_stats() -> dict[str, Any]:
     """Probe-visible snapshot of persisted-error recoveries."""
     return {
         "persisted_error_recoveries": _persisted_error_recoveries,
@@ -1381,7 +1394,7 @@ def get_persisted_error_recovery_stats() -> Dict[str, Any]:
     }
 
 
-def _cron_next_run_matches_expr(schedule: Dict[str, Any], next_run_dt: datetime) -> bool:
+def _cron_next_run_matches_expr(schedule: dict[str, Any], next_run_dt: datetime) -> bool:
     """Whether ``next_run_dt`` is an occurrence of the schedule's current expr (detects a
     hand-edited ``schedule.expr`` whose stored ``next_run_at`` came from the old one).
     Best-effort: anything uncheckable (non-cron, no expr, no croniter, malformed) reports a
@@ -1415,7 +1428,7 @@ STALE_CRON_EXPR_EDIT = "expr_edit"
 
 
 def _classify_stale_cron_next_run(
-    schedule: Dict[str, Any], raw_next_run_dt: datetime, next_run_dt: datetime,
+    schedule: dict[str, Any], raw_next_run_dt: datetime, next_run_dt: datetime,
 ) -> str:
     """Explain WHY a stored ``next_run_at`` misses the current cron lattice; the causes need
     opposite actions. ``expr_edit``: a hand edit changed ``schedule.expr`` — re-anchor WITHOUT
@@ -1446,7 +1459,7 @@ _timezone_migration_catchups_recent: list = []
 
 
 def _record_timezone_migration_catchup(
-    job: Dict[str, Any], raw_next_run_dt: datetime, next_run_dt: datetime,
+    job: dict[str, Any], raw_next_run_dt: datetime, next_run_dt: datetime,
 ) -> None:
     """Persist a countable signal for one offset-migration catch-up fire."""
     global _timezone_migration_catchups
@@ -1463,7 +1476,7 @@ def _record_timezone_migration_catchup(
         "timezone_migration_catchups.jsonl", entry, _timezone_migration_catchups_recent)
 
 
-def get_timezone_migration_catchup_stats() -> Dict[str, Any]:
+def get_timezone_migration_catchup_stats() -> dict[str, Any]:
     """Probe-visible snapshot of offset-migration catch-up fires."""
     return {
         "timezone_migration_catchups": _timezone_migration_catchups,
@@ -1471,14 +1484,22 @@ def get_timezone_migration_catchup_stats() -> Dict[str, Any]:
     }
 
 
-def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None) -> Optional[str]:
-    """Compute the next run time for a schedule as an ISO string, or None if no more runs."""
+def compute_next_run(
+    schedule: dict[str, Any], last_run_at: Optional[str] = None, *, timezone: Any = None,
+) -> Optional[str]:
+    """Compute the next run time for a schedule as an ISO string, or None if no more runs.
+
+    *timezone* is the job's pinned IANA zone (a job record or a bare zone name); None inherits
+    the profile's configured zone. Every caller that advances a job's ``next_run_at`` must pass
+    it, or a pinned job is computed in the wrong zone and jumps a slot."""
     now = _hermes_now()
     if not isinstance(schedule, dict):
         return None
     kind = schedule.get("kind")
+    job_zone = jobs_time.zone_for_job(timezone)
     if kind == "once":
-        return _recoverable_oneshot_run_at(schedule, now, last_run_at=last_run_at)
+        return _recoverable_oneshot_run_at(
+            schedule, now, last_run_at=last_run_at, zone=job_zone)
     # Recurring kinds anchor on last_run_at so a restart doesn't re-anchor the schedule.
     base_time = (_parse_aware(last_run_at) if last_run_at else None) or now
     if kind == "interval":
@@ -1486,7 +1507,7 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
         if minutes is None:
             return None
         # Add in UTC so an interval keeps its duration when the profile's UTC offset changes.
-        next_run = base_time.astimezone(timezone.utc) + timedelta(minutes=minutes)
+        next_run = base_time.astimezone(UTC) + timedelta(minutes=minutes)
         return next_run.astimezone(base_time.tzinfo).isoformat()
     if kind == "cron":
         expr = schedule.get("expr")
@@ -1511,7 +1532,7 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
         # the wall-clock hour stays correct every calendar day, including DST
         # boundaries (morning-routine 09:00 America/Toronto).
         # Fall back to the base's own zone only when nothing is configured.
-        zone = get_timezone() or base_time.tzinfo
+        zone = job_zone or get_timezone() or base_time.tzinfo
         base_wall = base_time.astimezone(zone).replace(tzinfo=None)
         it = croniter(expr, base_wall)
         # Strictly-after guard for the DST fall-back hour (qwen-code#11723 class):
@@ -1555,7 +1576,7 @@ INTERVAL_FIRE_AT_KEY = "interval_fire_at"
 INTERVAL_FIRE_TICK_KEY = "interval_fire_tick"
 
 
-def _record_interval_fire(job: Dict[str, Any], now: datetime, *, tick: bool = False) -> None:
+def _record_interval_fire(job: dict[str, Any], now: datetime, *, tick: bool = False) -> None:
     """Stash when an interval fire started (see INTERVAL_FIRE_AT_KEY).
 
     Only recorded when the job is actually due (``next_run_at <= now``), so a
@@ -1581,7 +1602,7 @@ def _record_interval_fire(job: Dict[str, Any], now: datetime, *, tick: bool = Fa
 
 
 def _next_interval_slot(
-    schedule: Dict[str, Any], fire_at: Optional[str], now: datetime, tick: bool = False
+    schedule: dict[str, Any], fire_at: Optional[str], now: datetime, tick: bool = False
 ) -> Optional[str]:
     """First ``fire_at + k*interval`` (k >= 1) strictly after ``now``, less the half-tick slack
     for a ticker fire (``tick``). With the slack, a run that outlasts half a tick is re-armed up to
@@ -1606,8 +1627,8 @@ def _next_interval_slot(
     # Step in UTC (same rule as compute_next_run): aware-datetime + timedelta is
     # wall-clock arithmetic, so across a DST fall-back the local sum lands an hour
     # short of ``k * interval`` of real time.
-    anchor_utc = anchor.astimezone(timezone.utc)
-    now_utc = now.astimezone(timezone.utc)
+    anchor_utc = anchor.astimezone(UTC)
+    now_utc = now.astimezone(UTC)
     k = int((now_utc - anchor_utc) // period) + 1 if now_utc >= anchor_utc else 1
     # A ticker fire is armed half a tick early (t_ed8ce7a2). The ticker runs on a fixed cadence,
     # so tick k+N starts exactly N minutes after tick k, while ``fire_at`` was stamped a moment
@@ -1646,7 +1667,7 @@ def record_ticker_heartbeat(success: bool = False) -> None:
         _write_marker("ticker_last_success", str(time.time()), ".hb_")
 
 
-def _read_marker_fields(name: str) -> List[str]:
+def _read_marker_fields(name: str) -> list[str]:
     try:
         return (_current_cron_store().cron_dir / name).read_text(encoding="utf-8-sig").split()
     except Exception:
@@ -1719,7 +1740,7 @@ def get_ticker_last_error() -> Optional[str]:
 
 # --- Job CRUD Operations ---
 
-def _parse_jobs_file(jobs_file: Path) -> Tuple[Any, bool]:
+def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
     """Tolerant jobs.json parse -> ``(data, used_strict_fallback)``: utf-8-sig absorbs a BOM, strict
     failure retries with ``strict=False``. IO/fallback errors propagate (caller decides repair vs
     bail)."""
@@ -1731,7 +1752,7 @@ def _parse_jobs_file(jobs_file: Path) -> Tuple[Any, bool]:
         return json.loads(raw, strict=False), True
 
 
-def load_jobs() -> List[Dict[str, Any]]:
+def load_jobs() -> list[dict[str, Any]]:
     """Load all jobs from storage."""
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
@@ -1745,7 +1766,7 @@ def load_jobs() -> List[Dict[str, Any]]:
 
     try:
         data, _strict_retry = _parse_jobs_file(jobs_file)
-    except IOError as e:
+    except OSError as e:
         logger.error("IOError reading jobs.json: %s", e)
         raise RuntimeError(f"Failed to read cron database: {e}") from e
     except Exception as e:
@@ -1756,7 +1777,7 @@ def load_jobs() -> List[Dict[str, Any]]:
     # corruption. Repair details are logged only by the locked pass (an unlocked pass re-runs
     # under the lock below), so each warning is emitted once per repair.
     repair = "had invalid control characters" if _strict_retry else None
-    notes: List[str] = []
+    notes: list[str] = []
     unmergeable = False  # disk shape _peek_jobs_unlocked cannot read: only a replace save fixes it
     if isinstance(data, dict):
         jobs = data.get("jobs", [])
@@ -1766,15 +1787,12 @@ def load_jobs() -> List[Dict[str, Any]]:
             # shape; the repair below rewrites it with replace=True.
             skipped = [k for k, v in jobs.items() if not isinstance(v, dict)]
             if skipped:
-                notes.append("Skipping %d non-dict entr%s in id-keyed jobs map: %s" % (
-                    len(skipped), "y" if len(skipped) == 1 else "ies",
-                    ", ".join(map(repr, skipped))))
+                notes.append(f"Skipping {len(skipped):d} non-dict entr{('y' if len(skipped) == 1 else 'ies')} in id-keyed jobs map: {', '.join(map(repr, skipped))}")
             jobs = [{**v, "id": v.get("id") or k} for k, v in jobs.items() if isinstance(v, dict)]
             repair = "id-keyed jobs map flattened to list"
             unmergeable = True
         elif not isinstance(jobs, list):
-            notes.append("Replacing invalid jobs.json 'jobs' field (%s) with an empty list"
-                         % type(jobs).__name__)
+            notes.append(f"Replacing invalid jobs.json 'jobs' field ({type(jobs).__name__}) with an empty list")
             jobs = []
             repair = "invalid jobs field replaced with list"
             unmergeable = True
@@ -1789,9 +1807,7 @@ def load_jobs() -> List[Dict[str, Any]]:
         # Every reader and the due scan index records as dicts: one junk entry would crash the
         # whole tick and freeze every healthy sibling job, so skip it like the id-keyed map does.
         # Types only: the raw values are arbitrary file content and must not reach the logs.
-        notes.append("Skipping %d non-object entr%s in jobs.json (types: %s)" % (
-            len(junk), "y" if len(junk) == 1 else "ies",
-            ", ".join(sorted({type(j).__name__ for j in junk}))))
+        notes.append(f"Skipping {len(junk)} non-object entr{'y' if len(junk) == 1 else 'ies'} in jobs.json (types: {', '.join(sorted({type(j).__name__ for j in junk}))})")
         jobs = [j for j in jobs if isinstance(j, dict)]
         repair = repair or "non-object entries dropped"
     for job in jobs:
@@ -1900,10 +1916,10 @@ def load_jobs() -> List[Dict[str, Any]]:
 # load_jobs does not re-fold an unchanged pair on every read. jobs.json is part of the key (Prism
 # 6391b0c09102): a definition re-added for an orphan id changes the file, not the db, and must
 # trigger a re-fold that carries the row's runtime onto it.
-_KILL_SWITCH_ORPHANS_ONLY: Dict[str, Tuple[Optional[Tuple[int, int, int]], ...]] = {}
+_KILL_SWITCH_ORPHANS_ONLY: dict[str, tuple[Optional[tuple[int, int, int]], ...]] = {}
 
 
-def _db_identity(path: Path) -> Optional[Tuple[int, int, int]]:
+def _db_identity(path: Path) -> Optional[tuple[int, int, int]]:
     try:
         st = os.stat(path)
     except OSError:
@@ -1911,7 +1927,7 @@ def _db_identity(path: Path) -> Optional[Tuple[int, int, int]]:
     return (st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _kill_switch_pair_identity(path: Path) -> Tuple[Optional[Tuple[int, int, int]], ...]:
+def _kill_switch_pair_identity(path: Path) -> tuple[Optional[tuple[int, int, int]], ...]:
     # Prism ec644af502fe: a WAL commit changes the -wal file, not the main db's inode/size/mtime,
     # so the WAL identity is part of the key or a sibling's adopted rows would stay invisible.
     return (_db_identity(path), _db_identity(Path(str(path) + "-wal")),
@@ -1948,8 +1964,8 @@ def _note_kill_switch_orphans_only() -> None:
     _KILL_SWITCH_ORPHANS_ONLY[str(path)] = ident
 
 
-def _runtime_from_mirror(jobs: List[Dict[str, Any]],
-                         rows: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _runtime_from_mirror(jobs: list[dict[str, Any]],
+                         rows: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """Definitions-only mode (t_3c8fa4d6): every row-less, runtime-free job of *jobs* for which the
     untracked mirror holds runtime, as the record to adopt (its definition + that runtime). A
     missing or unreadable mirror adopts nothing, as a fresh store would."""
@@ -1970,10 +1986,10 @@ def _runtime_from_mirror(jobs: List[Dict[str, Any]],
 
 # ``(path, stamp) -> {job_id: runtime}`` of the last parsed jobs.runtime.json: a job that never
 # gets a row (no runtime at all) makes every load consult the mirror; parse it once per version.
-_MIRROR_RUNTIME_CACHE: Dict[str, Any] = {}
+_MIRROR_RUNTIME_CACHE: dict[str, Any] = {}
 
 
-def _mirror_runtime_by_id() -> Dict[str, Dict[str, Any]]:
+def _mirror_runtime_by_id() -> dict[str, dict[str, Any]]:
     path = _runtime_mirror_file()
     stamp = _mirror_stamp(path)
     if stamp is None:
@@ -1981,7 +1997,7 @@ def _mirror_runtime_by_id() -> Dict[str, Dict[str, Any]]:
     key = (str(path), stamp)
     if _MIRROR_RUNTIME_CACHE.get("key") == key:
         return _MIRROR_RUNTIME_CACHE["value"]
-    value: Dict[str, Dict[str, Any]] = {}
+    value: dict[str, dict[str, Any]] = {}
     try:
         data, _ = _parse_jobs_file(path)
         listed = data.get("jobs") if isinstance(data, dict) else None
@@ -2020,7 +2036,7 @@ def _fast_split() -> bool:
     return _rs.enabled() or (not _destructive_ok() and _split_store())
 
 
-def _normalize_repeat_completed(job: Dict[str, Any]) -> bool:
+def _normalize_repeat_completed(job: dict[str, Any]) -> bool:
     """Same rule load_jobs applies to the file's value, for a value merged from a runtime row:
     a non-negative int, else 0. Returns True when it changed the record."""
     rep = job.get("repeat")
@@ -2043,7 +2059,7 @@ def _runtime_write_allowed() -> bool:
         return False
 
 
-def _read_runtime_rows(file_gen: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+def _read_runtime_rows(file_gen: Optional[str] = None) -> dict[str, dict[str, Any]]:
     """All rows, after recovering an interrupted two-phase save (see ``_save_split_unlocked``):
     a pending generation the definitions file names is rolled forward, any other is dropped."""
     cron_dir = _current_cron_store().cron_dir
@@ -2081,7 +2097,7 @@ def _runtime_pending() -> bool:
         return bool(_rs.pending_gens(conn))
 
 
-_DEGRADED_FOLD_WARNED: Set[str] = set()
+_DEGRADED_FOLD_WARNED: set[str] = set()
 
 
 def _warn_degraded_fold_once() -> None:
@@ -2254,14 +2270,14 @@ def _runtime_txn(*, lands: bool = True):
         _secure_runtime_db()
 
 
-def _write_runtime_rows(rows: Dict[str, Dict[str, Any]], *, delete_ids: Collection[str] = (),
-                        current: Optional[Dict[str, Dict[str, Any]]] = None) -> int:
+def _write_runtime_rows(rows: dict[str, dict[str, Any]], *, delete_ids: Collection[str] = (),
+                        current: Optional[dict[str, dict[str, Any]]] = None) -> int:
     with _runtime_txn() as conn:
         return _rs.upsert_rows(conn, rows, delete_ids=delete_ids, current=current)
 
 
-def _adopt_file_runtime(adopt: List[Dict[str, Any]],
-                        rows: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+def _adopt_file_runtime(adopt: list[dict[str, Any]],
+                        rows: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Adopt the runtime fields of row-less jobs from jobs.json into rows (caller holds
     ``_jobs_lock``); returns the updated rows. This is the one-shot migration on first load after
     upgrade, and also covers a file the json kill switch wrote. jobs.json is NOT rewritten: it
@@ -2299,7 +2315,7 @@ def _recover_pending_now() -> None:
         _recover_pending_runtime(_file_runtime_gen())
 
 
-def _mirror_stamp(jobs_file: Path) -> Optional[Tuple[float, float, float]]:
+def _mirror_stamp(jobs_file: Path) -> Optional[tuple[float, float, float]]:
     """``(inode, size, mtime_ns)`` of jobs.json: an equal-length in-place rewrite keeps inode and
     size, only the mtime moves (Prism a131d31922ac)."""
     try:
@@ -2312,12 +2328,12 @@ def _mirror_stamp(jobs_file: Path) -> Optional[Tuple[float, float, float]]:
 _MIRROR_STAMP_KEYS = ("file_ino", "file_size", "file_mtime_ns")
 
 
-def _store_mirror_stamp(conn, stamp: Tuple[float, float, float]) -> None:
+def _store_mirror_stamp(conn, stamp: tuple[float, float, float]) -> None:
     conn.executemany("INSERT OR REPLACE INTO mirror_state(k, v) VALUES (?, ?)",
                      list(zip(_MIRROR_STAMP_KEYS, stamp)))
 
 
-def _known_mirror_stamp(conn) -> Optional[Tuple[Optional[float], ...]]:
+def _known_mirror_stamp(conn) -> Optional[tuple[Optional[float], ...]]:
     """The recorded identity, or None when none was recorded. A database from an earlier PR head
     recorded no mtime: that reads as a mismatch once, and the next flush records all three."""
     known = tuple(_rs._state(conn, k) for k in _MIRROR_STAMP_KEYS)
@@ -2430,7 +2446,7 @@ def _flush_runtime_mirror_locked(store) -> bool:
             data = None
         rows = _rs.read_all(store.cron_dir)
 
-        def to_mirror(payload: List[Any]) -> List[Any]:
+        def to_mirror(payload: list[Any]) -> list[Any]:
             # After the shrink-merge (a degraded-lock sibling's create is kept): every job
             # with a row shows exactly its row, never a runtime value merged from disk.
             return [_rs.overlay_row(j, rows[str(j.get("id"))])
@@ -2477,7 +2493,7 @@ def _flush_runtime_mirror_locked(store) -> bool:
     return wrote
 
 
-def _strip_runtime_list(payload: List[Any]) -> List[Any]:
+def _strip_runtime_list(payload: list[Any]) -> list[Any]:
     """Definitions-only view of a jobs list (overlay for a definitions-only jobs.json write; runs
     under ``_jobs_lock`` BEFORE the rename). Runtime that a job with NO row still carries here (the
     shrink-merge read it from a legacy merged file, or an old-code sibling wrote it) is adopted into
@@ -2543,8 +2559,8 @@ def _mirror_after_section() -> None:
         _jobs_lock_state.mirror_flushing = False
 
 
-def _write_definitions_file(defs: List[Dict[str, Any]], *,
-                            authoritative_rows: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+def _write_definitions_file(defs: list[dict[str, Any]], *,
+                            authoritative_rows: Optional[dict[str, dict[str, Any]]] = None) -> None:
     """Atomic temp+rename of *defs* as jobs.json. Used by the migration and the export only.
     Prism d925dce7cb01: the caller holds the lock, but a sibling whose lock acquisition timed out
     proceeds DEGRADED and can create a job after the caller read the file; the shrink-merge
@@ -2592,7 +2608,7 @@ class RuntimeExportNotWritten(CronLockDegraded):
     READ but not PUBLISH, since the definitions it read may already be stale. ``jobs`` is the
     merged payload it would have written; nothing is on disk."""
 
-    def __init__(self, jobs: List[Any]):
+    def __init__(self, jobs: list[Any]):
         self.jobs = jobs
         super().__init__(
             f"lock degraded: not written (no cross-process lock on {_jobs_lock_file()}); jobs.json "
@@ -2602,7 +2618,7 @@ class RuntimeExportNotWritten(CronLockDegraded):
 class RuntimeOrphansRefused(RuntimeRetireRefused):
     """``runtime-export --retire`` refused: rows with no definition in jobs.json would be lost."""
 
-    def __init__(self, ids: List[str]):
+    def __init__(self, ids: list[str]):
         self.ids = ids
         super().__init__(
             f"{len(ids)} runtime row(s) have no definition in jobs.json ({', '.join(ids)}); "
@@ -2610,7 +2626,7 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
             "--drop-orphans to discard them")
 
 
-def _retire_runtime_rows(conn, folded: Dict[str, str]) -> List[str]:
+def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
     """Compare-and-delete the rows folded into jobs.json (caller checked ``_destructive_ok()``,
     R1): ``folded`` maps each job id to the row text the export snapshot read. A row a
     degraded-lock sibling rewrote since is kept (its newer value is not in the file); returns
@@ -2618,7 +2634,7 @@ def _retire_runtime_rows(conn, folded: Dict[str, str]) -> List[str]:
     return _rs.delete_rows_if_unchanged(conn, folded)
 
 
-def export_runtime_to_json(jobs: Optional[List[Dict[str, Any]]] = None, *, retire: bool = True,
+def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retire: bool = True,
                            drop_orphans: bool = False, keep_orphans: bool = False) -> int:
     """Reverse of the migration (kill switch ``HERMES_CRON_RUNTIME_STATE=json`` and
     ``hermes cron runtime-export --to-json``): write every row back into its job in jobs.json.
@@ -2690,7 +2706,7 @@ def export_runtime_to_json(jobs: Optional[List[Dict[str, Any]]] = None, *, retir
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
         applied = 0
-        merged: List[Any] = []
+        merged: list[Any] = []
         for job in jobs:
             row = rows.get(str(job.get("id"))) if isinstance(job, dict) else None
             if row is not None:
@@ -2703,7 +2719,7 @@ def export_runtime_to_json(jobs: Optional[List[Dict[str, Any]]] = None, *, retir
             raise RuntimeExportNotWritten(merged)
         if applied or not kept:
             _write_definitions_file(merged, authoritative_rows=rows)
-        changed: List[str] = []
+        changed: list[str] = []
         if retire and _destructive_ok():  # compare-and-delete the folded rows only
             with _runtime_txn() as conn:
                 changed = _retire_runtime_rows(
@@ -2756,12 +2772,12 @@ def export_runtime_to_json(jobs: Optional[List[Dict[str, Any]]] = None, *, retir
 # Parsed definitions keyed by jobs.json stamp, for the single-job fast path: a runtime touch then
 # costs one stat() instead of a 1.4 MB parse + whole-store deepcopy. Never handed out: callers get
 # a deepcopy of ONE record.
-_defs_cache: Dict[str, Tuple[Tuple[Any, Optional[int]], Dict[str, Dict[str, Any]], bool]] = {}
+_defs_cache: dict[str, tuple[tuple[Any, Optional[int]], dict[str, dict[str, Any]], bool]] = {}
 _defs_cache_lock = threading.Lock()
 _defs_parse_lock = threading.Lock()
 
 
-def _cached_definition(job_id: Any) -> Tuple[bool, Optional[Dict[str, Any]], bool]:
+def _cached_definition(job_id: Any) -> tuple[bool, Optional[dict[str, Any]], bool]:
     """``(usable, definition_copy, file_has_runtime)``. ``usable`` is False when the fast path
     must not be used (file missing/unreadable/non-canonical, duplicate ids, pending generation):
     the caller then takes the full load_jobs() path, which repairs/recovers. A job whose
@@ -2791,7 +2807,7 @@ def _cached_definition(job_id: Any) -> Tuple[bool, Optional[Dict[str, Any]], boo
                 except Exception:
                     return False, None, False
                 jobs = data.get("jobs") if isinstance(data, dict) else None
-                by_id: Dict[str, Dict[str, Any]] = {}
+                by_id: dict[str, dict[str, Any]] = {}
                 # A pending two-phase generation needs the full load_jobs() recovery first.
                 usable = not strict_retry and isinstance(jobs, list) and not _runtime_pending()
                 for job in jobs if isinstance(jobs, list) else ():
@@ -2813,7 +2829,7 @@ def _cached_definition(job_id: Any) -> Tuple[bool, Optional[Dict[str, Any]], boo
     return True, copy.deepcopy(found[0]), found[1]
 
 
-def _read_one_row(job_id: Any) -> Optional[Dict[str, Any]]:
+def _read_one_row(job_id: Any) -> Optional[dict[str, Any]]:
     """The job's row, or ``None`` when it has none.
 
     A ``create=True`` read can be the FIRST opener of the database (Prism 2c3f3aae44ab): a root
@@ -2835,11 +2851,11 @@ class _SingleJobScope:
     ``after_save`` holds journal appends made inside *fn*: they run only once the deferred save has
     actually persisted (Prism 4d551ee5b115), never for a write that then refused or raised."""
 
-    def __init__(self, jobs: List[Dict[str, Any]]):
+    def __init__(self, jobs: list[dict[str, Any]]):
         self.jobs = jobs
         self.saved = False
         self.removed: Optional[Collection[str]] = None
-        self.after_save: List[Callable[[], None]] = []
+        self.after_save: list[Callable[[], None]] = []
 
 
 def _after_store_write(call: Callable[[], None]) -> None:
@@ -2853,7 +2869,7 @@ def _after_store_write(call: Callable[[], None]) -> None:
         call()
 
 
-def _folded_runtime_rows() -> Dict[str, Dict[str, Any]]:
+def _folded_runtime_rows() -> dict[str, dict[str, Any]]:
     """Runtime halves of every record in jobs.json on disk (the folded values after an export
     retired the database). Empty when the file is unreadable."""
     try:
@@ -2944,7 +2960,7 @@ def _flush_after_save(scope: _SingleJobScope) -> None:
         call()
 
 
-def _fast_job_view(job_id: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
+def _fast_job_view(job_id: Any) -> tuple[bool, Optional[dict[str, Any]]]:
     """``(usable, record)``: the cached definition + its committed row, with no ``_jobs_lock``
     needed (the definition cache has its own lock; the row is one SQLite read). ``usable`` is
     False when only the full ``load_jobs()`` path can answer (repair, pending generation, a
@@ -2972,7 +2988,7 @@ def _fast_job_view(job_id: Any) -> Tuple[bool, Optional[Dict[str, Any]]]:
     return True, definition
 
 
-def _locked_job_view(job_id: Any) -> Optional[Dict[str, Any]]:
+def _locked_job_view(job_id: Any) -> Optional[dict[str, Any]]:
     """One merged record (caller holds ``_jobs_lock``): the cached definition + its row in sqlite
     mode (same view the ``_with_job`` writers use), else a full ``load_jobs()`` scan."""
     if _fast_split():
@@ -3029,7 +3045,7 @@ def _guard_against_test_write_to_live_store(jobs_file: Path) -> None:
         return
 
 
-def _peek_jobs_unlocked() -> Optional[List[Dict[str, Any]]]:
+def _peek_jobs_unlocked() -> Optional[list[dict[str, Any]]]:
     """Repair-free read under ``_jobs_lock()``: ``[]`` if missing, ``None`` if corrupt (never
     shrink-merge against an unknown baseline). Never saves — that would recurse."""
     jobs_file = _current_cron_store().jobs_file
@@ -3045,7 +3061,7 @@ def _peek_jobs_unlocked() -> Optional[List[Dict[str, Any]]]:
     return data if isinstance(data, list) else None
 
 
-def _jobs_file_stamp(jobs_file: Path) -> Optional[Tuple[int, int, int]]:
+def _jobs_file_stamp(jobs_file: Path) -> Optional[tuple[int, int, int]]:
     """Shrink-merge fast-path stamp ``(mtime_ns, size, ino)``; ``None`` if unstatable. ``st_ino`` is
     included because every writer uses mkstemp+rename, so a same-size write in one mtime quantum
     can't false-match."""
@@ -3056,7 +3072,7 @@ def _jobs_file_stamp(jobs_file: Path) -> Optional[Tuple[int, int, int]]:
         return None
 
 
-def _record_load_stamp(stamp: Optional[Tuple[int, int, int]]) -> None:
+def _record_load_stamp(stamp: Optional[tuple[int, int, int]]) -> None:
     """Remember jobs.json's stamp for the enclosing _jobs_lock() section (no-op outside one) so the
     save path can skip the shrink-merge when disk provably hasn't changed. Capture it BEFORE
     reading: a mid-read sibling then mismatches (fail-safe); stamping after would certify an
@@ -3070,8 +3086,8 @@ def _record_load_stamp(stamp: Optional[Tuple[int, int, int]]) -> None:
 
 
 def _unmerged_disk_jobs(
-    jobs: List[Dict[str, Any]], removed_ids: Optional[Collection[str]]
-) -> List[Dict[str, Any]]:
+    jobs: list[dict[str, Any]], removed_ids: Optional[Collection[str]]
+) -> list[dict[str, Any]]:
     """On-disk jobs missing from *jobs* and not intentionally removed. Stamp match => nothing
     landed, return without parsing; unreadable store => raise RuntimeError (fail closed: writing
     over an unknown baseline would silently drop every job in it)."""
@@ -3084,7 +3100,7 @@ def _unmerged_disk_jobs(
             f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
     seen = {str(j["id"]) for j in jobs if isinstance(j, dict) and j.get("id")}
     seen |= {str(i) for i in (removed_ids or ()) if i}
-    recovered: List[Dict[str, Any]] = []
+    recovered: list[dict[str, Any]] = []
     for disk_job in disk_jobs:
         if not isinstance(disk_job, dict) or not disk_job.get("id"):
             continue
@@ -3095,7 +3111,7 @@ def _unmerged_disk_jobs(
     return recovered
 
 
-def _record_load_baseline(jobs: Optional[List[Dict[str, Any]]]) -> None:
+def _record_load_baseline(jobs: Optional[list[dict[str, Any]]]) -> None:
     """Snapshot what this critical section READ, keyed by job id.
 
     The stamp above answers "did disk move?"; this answers the follow-up
@@ -3120,14 +3136,14 @@ def _record_load_baseline(jobs: Optional[List[Dict[str, Any]]]) -> None:
     _jobs_lock_state.load_baseline = _baseline_of(jobs)
 
 
-def _baseline_of(jobs: List[Any]) -> Dict[str, Dict[str, Any]]:
+def _baseline_of(jobs: list[Any]) -> dict[str, dict[str, Any]]:
     """``{id: record}`` deep copies, or shallow ones inside ``_shallow_baseline``."""
     shallow = getattr(_jobs_lock_state, "shallow_baseline", False)
     return {str(j["id"]): (_shallow_record(j) if shallow else copy.deepcopy(j))
             for j in jobs if isinstance(j, dict) and j.get("id")}
 
 
-def _shallow_record(job: Dict[str, Any]) -> Dict[str, Any]:
+def _shallow_record(job: dict[str, Any]) -> dict[str, Any]:
     # ``repeat`` is the one nested value the save path writes IN PLACE (rs.apply_runtime /
     # _normalize_repeat_completed set ``completed`` on it); every other key is replaced, never edited.
     out = dict(job)
@@ -3151,10 +3167,10 @@ def _shallow_baseline():
 
 
 def _reconcile_job_fields(
-    payload_job: Dict[str, Any],
-    disk_job: Dict[str, Any],
-    baseline_job: Optional[Dict[str, Any]],
-) -> Dict[str, Any]:
+    payload_job: dict[str, Any],
+    disk_job: dict[str, Any],
+    baseline_job: Optional[dict[str, Any]],
+) -> dict[str, Any]:
     """Three-way merge ONE job record: baseline -> (ours, disk).
 
     Returns the record to persist. A field we did not change since the
@@ -3171,7 +3187,7 @@ def _reconcile_job_fields(
         return payload_job
 
     merged = dict(payload_job)
-    conflicts: List[str] = []
+    conflicts: list[str] = []
     for key in set(disk_job) | set(baseline_job):
         in_payload = key in payload_job
         base_val = baseline_job.get(key)
@@ -3207,8 +3223,8 @@ def _reconcile_job_fields(
 
 
 def _merge_unexpected_disk_jobs(
-    jobs: List[Dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
-) -> List[Dict[str, Any]]:
+    jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
+) -> list[dict[str, Any]]:
     """Return *jobs* reconciled against on-disk state (#80624).
 
     Two distinct losses are repaired here, both caused by a save being a
@@ -3250,7 +3266,7 @@ def _merge_unexpected_disk_jobs(
             f"Cron database corrupted; refusing to overwrite {_current_cron_store().jobs_file}")
 
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
-    disk_by_id: Dict[str, Dict[str, Any]] = {}
+    disk_by_id: dict[str, dict[str, Any]] = {}
     for disk_job in disk_jobs:
         if isinstance(disk_job, dict) and disk_job.get("id"):
             disk_by_id[str(disk_job["id"])] = disk_job
@@ -3258,9 +3274,9 @@ def _merge_unexpected_disk_jobs(
     intended_remove = {str(i) for i in (removed_ids or ()) if i}
 
     # Pass 1: by-id field reconciliation for jobs present on both sides.
-    reconciled: List[Dict[str, Any]] = []
-    reconciled_ids: List[str] = []
-    new_ids: Set[str] = set()
+    reconciled: list[dict[str, Any]] = []
+    reconciled_ids: list[str] = []
+    new_ids: set[str] = set()
     changed = False
     # t_0cae2938: an id this section LOADED that is gone from disk now, and whose last journal
     # event is `removed`, was removed through the API by a sibling after our load. Writing our
@@ -3270,7 +3286,7 @@ def _merge_unexpected_disk_jobs(
                 if isinstance(j, dict) and j.get("id") and str(j["id"]) not in disk_by_id
                 and baseline is not None and str(j["id"]) in baseline
                 and str(j["id"]) not in intended_remove]
-    sibling_removed: Set[str] = set()
+    sibling_removed: set[str] = set()
     if vanished:
         from cron.lifecycle_journal import last_removed
         sibling_removed = last_removed(vanished)
@@ -3306,7 +3322,7 @@ def _merge_unexpected_disk_jobs(
         )
 
     # Pass 2: resurrect ids that exist on disk but not in the payload.
-    recovered: List[Dict[str, Any]] = []
+    recovered: list[dict[str, Any]] = []
     for disk_id, disk_job in disk_by_id.items():
         if disk_id in new_ids or disk_id in intended_remove:
             continue
@@ -3333,10 +3349,10 @@ def _unlink_quiet(path: Optional[str]) -> None:
             os.unlink(path)
 
 
-def _stage_jobs_payload(jobs_file: Path, jobs: List[Dict[str, Any]],
+def _stage_jobs_payload(jobs_file: Path, jobs: list[dict[str, Any]],
                         runtime_gen: Optional[str] = None,
-                        overlay: Optional[Callable[[List[Any]], List[Any]]] = None,
-                        mirror_mark: Optional[Tuple[float, float]] = None,
+                        overlay: Optional[Callable[[list[Any]], list[Any]]] = None,
+                        mirror_mark: Optional[tuple[float, float]] = None,
                         definitions_only: bool = False) -> str:
     """Serialize the store payload to a fsynced temp file beside the resolved *jobs_file*; return
     its path.
@@ -3348,7 +3364,7 @@ def _stage_jobs_payload(jobs_file: Path, jobs: List[Dict[str, Any]],
     serialize to equal bytes."""
     if overlay is not None:
         jobs = overlay(jobs)
-    payload: Dict[str, Any] = {}
+    payload: dict[str, Any] = {}
     if mirror_mark is not None:
         payload[_rs.MIRROR_EPOCH_KEY], payload[_rs.MIRROR_SEQ_KEY] = mirror_mark
     payload["jobs"] = jobs
@@ -3372,10 +3388,10 @@ _SAVE_JOBS_MERGE_ATTEMPTS = 5
 
 
 def _save_jobs_unlocked(
-    jobs: List[Dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
+    jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, runtime_gen: Optional[str] = None,
-    overlay: Optional[Callable[[List[Any]], List[Any]]] = None,
-    mirror_mark: Optional[Tuple[float, float]] = None, mirror_only: bool = False,
+    overlay: Optional[Callable[[list[Any]], list[Any]]] = None,
+    mirror_mark: Optional[tuple[float, float]] = None, mirror_only: bool = False,
     definitions_only: bool = False,
 ) -> bool:
     """Save all jobs; caller must hold _jobs_lock(). ``removed_ids`` = intentional deletes;
@@ -3431,7 +3447,7 @@ def _save_jobs_unlocked(
 
 
 def _save_split_unlocked(
-    jobs: List[Dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
+    jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False,
 ) -> None:
     """sqlite-mode save (caller holds ``_jobs_lock``): runtime fields -> one row per CHANGED job;
@@ -3450,8 +3466,8 @@ def _save_split_unlocked(
     _recover_pending_now()
     baseline = getattr(_jobs_lock_state, "load_baseline", None)
     stamp = getattr(_jobs_lock_state, "load_stamp", None)
-    defs: List[Dict[str, Any]] = []
-    runtime_rows: Dict[str, Dict[str, Any]] = {}
+    defs: list[dict[str, Any]] = []
+    runtime_rows: dict[str, dict[str, Any]] = {}
     for job in jobs:
         if not isinstance(job, dict):
             defs.append(job)
@@ -3460,8 +3476,8 @@ def _save_split_unlocked(
         defs.append(definition)
         if job.get("id"):
             runtime_rows[str(job["id"])] = runtime
-    base_defs: Optional[Dict[str, Dict[str, Any]]] = None
-    base_runtime: Optional[Dict[str, Dict[str, Any]]] = None
+    base_defs: Optional[dict[str, dict[str, Any]]] = None
+    base_runtime: Optional[dict[str, dict[str, Any]]] = None
     if baseline is not None:
         base_defs, base_runtime = {}, {}
         for jid, record in baseline.items():
@@ -3478,10 +3494,10 @@ def _save_split_unlocked(
         changed = {jid: row for jid, row in runtime_rows.items()
                    if base_runtime is None or base_runtime.get(jid) != row}
 
-    def merged_changes(conn) -> Tuple[Dict[str, Dict[str, Any]], List[str], Dict[str, Any]]:
+    def merged_changes(conn) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, Any]]:
         disk_rows = _rs._rows_of(conn)
-        out: Dict[str, Dict[str, Any]] = {}
-        folded_rows: Optional[Dict[str, Dict[str, Any]]] = None
+        out: dict[str, dict[str, Any]] = {}
+        folded_rows: Optional[dict[str, dict[str, Any]]] = None
         for jid, row in changed.items():
             if not replace and base_runtime is not None and jid in base_runtime:
                 if jid in disk_rows:
@@ -3552,7 +3568,7 @@ def _save_split_two_phase(gen, defs, merged_changes, *, removed_ids, replace, ba
         epoch = _rs.mirror_epoch(conn)
     final_rows = {jid: r for jid, r in {**disk_rows, **rows}.items() if jid not in set(deletes)}
 
-    def to_mirror(payload: List[Any]) -> List[Any]:
+    def to_mirror(payload: list[Any]) -> list[Any]:
         # After the shrink-merge (which may have pulled a sibling's mirror runtime back in):
         # every job with a row shows exactly the row it will have once this save commits.
         return [_rs.overlay_row(j, final_rows[str(j.get("id"))])
@@ -3611,7 +3627,7 @@ _MIRROR_MARK_RE = re.compile(
     % (re.escape(_rs.MIRROR_EPOCH_KEY), re.escape(_rs.MIRROR_SEQ_KEY)))
 
 
-def _file_mirror_mark(jobs_file: Path) -> Optional[Tuple[float, float]]:
+def _file_mirror_mark(jobs_file: Path) -> Optional[tuple[float, float]]:
     """``(epoch, seq)`` a mirror write embedded at the top of jobs.json, or None (no mark, or a
     file not written by a mirror-aware save). Reads a short prefix, never the whole file."""
     try:
@@ -3629,7 +3645,7 @@ def _file_mirror_mark(jobs_file: Path) -> Optional[Tuple[float, float]]:
 
 
 def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None,
-                       newer_than: Optional[Tuple[float, float]] = None) -> Optional[Path]:
+                       newer_than: Optional[tuple[float, float]] = None) -> Optional[Path]:
     """The one rename over jobs.json for every save (two-phase definition save AND the coalesced
     mirror flush, Prism 093e1acfc350). In sqlite mode it first rolls forward a generation a sibling
     published since our recovery, because the rename erases the marker that commits it. Returns
@@ -3674,7 +3690,7 @@ def _runtime_mirror_file() -> Path:
     return _current_cron_store().cron_dir / _rs.RUNTIME_MIRROR_NAME
 
 
-def _publish_runtime_mirror(jobs: List[Any], mirror_mark: Optional[Tuple[float, float]]) -> bool:
+def _publish_runtime_mirror(jobs: list[Any], mirror_mark: Optional[tuple[float, float]]) -> bool:
     """Atomic tmp+rename of the merged view *jobs* to ``jobs.runtime.json`` (definitions-only mode,
     t_3c8fa4d6; caller holds ``_jobs_lock``). Same payload shape the merged jobs.json had (mark
     first, ``jobs``, ``updated_at``). Returns False, writing nothing, when the file already carries
@@ -3731,7 +3747,7 @@ def _roll_forward_published_sibling(own_gen: Optional[str]) -> None:
                            "jobs.json (%d row(s))", file_gen, n)
 
 
-def _journal_created(job: Dict[str, Any]) -> None:
+def _journal_created(job: dict[str, Any]) -> None:
     """Journal an intentional create. Never raises into the caller."""
     try:
         from cron.lifecycle_journal import record_created
@@ -3742,7 +3758,7 @@ def _journal_created(job: Dict[str, Any]) -> None:
         logger.debug("cron lifecycle journal (create) unavailable", exc_info=True)
 
 
-def _journal_toggled(before: Any, job: Dict[str, Any], reason: Optional[str] = None) -> None:
+def _journal_toggled(before: Any, job: dict[str, Any], reason: Optional[str] = None) -> None:
     """Journal a pause/resume when an API write flipped ``enabled`` (t_3436a10c). Call INSIDE the
     jobs lock, after the save landed (same causality rule as removals). Never raises."""
     after = bool(job.get("enabled", True))
@@ -3761,7 +3777,7 @@ def _journal_toggled(before: Any, job: Dict[str, Any], reason: Optional[str] = N
     _after_store_write(append)
 
 
-def _journal_repaused(before: Dict[str, Any], job: Dict[str, Any]) -> None:
+def _journal_repaused(before: dict[str, Any], job: dict[str, Any]) -> None:
     """Journal a re-pause (t_643f008f): an API write that rewrites ``paused_at``/``paused_reason`` on a row that
     was already paused and stays paused. ``enabled`` does not flip, so _journal_toggled writes nothing, and the
     rewritten pause keys in jobs.json then have no event to explain them. Journalled as another ``paused`` event
@@ -3778,7 +3794,7 @@ def _journal_repaused(before: Dict[str, Any], job: Dict[str, Any]) -> None:
 _EDIT_JOURNAL_SKIP = frozenset(_rs.RUNTIME_FIELDS) | {"enabled", "state", "paused_at", "paused_reason"}
 
 
-def _journal_updated(before: Dict[str, Any], after: Dict[str, Any]) -> None:
+def _journal_updated(before: dict[str, Any], after: dict[str, Any]) -> None:
     """Journal an API edit of a row's definition (t_71499bfa): one ``edits.jsonl`` record naming every
     changed key with its ``from``/``to``. Call INSIDE the jobs lock, after the save landed. Never raises."""
     try:
@@ -3830,7 +3846,7 @@ def _journal_removed(removed_ids: Optional[Collection[str]],
 
 
 def save_jobs(
-    jobs: List[Dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
+    jobs: list[dict[str, Any]], *, removed_ids: Optional[Collection[str]] = None,
     replace: bool = False, prune_runtime: bool = False,
 ):
     """Save all jobs to storage.
@@ -3871,7 +3887,7 @@ def save_jobs(
         _journal_removed(removed_ids)
 
 
-_JSON_MODE_DB_WARNED: Set[str] = set()
+_JSON_MODE_DB_WARNED: set[str] = set()
 
 
 def _warn_json_mode_with_runtime_db() -> None:
@@ -3892,7 +3908,7 @@ _MISSING = object()
 
 
 def _with_job(
-    job_id: Any, fn: Callable[[List[Dict[str, Any]], int, Dict[str, Any]], Any], missing: Any = None
+    job_id: Any, fn: Callable[[list[dict[str, Any]], int, dict[str, Any]], Any], missing: Any = None
 ) -> Any:
     """Run ``fn(jobs, i, job)`` on the first match under ``_jobs_lock()``; ``fn`` saves. *missing*
     if none."""
@@ -3908,12 +3924,12 @@ def _with_job(
     return missing
 
 
-def _complete_job_record(job: Dict[str, Any]) -> None:
+def _complete_job_record(job: dict[str, Any]) -> None:
     """Retire *job* in place as a terminal completion (record kept for `cronjob list`)."""
     job.update(enabled=False, state="completed", next_run_at=None)
 
 
-def _activate_job_record(job: Dict[str, Any]) -> None:
+def _activate_job_record(job: dict[str, Any]) -> None:
     """Clear pause markers in place so *job* is runnable again. A row that was not enabled is graded
     by the home write guard first (op "activate"): a row created paused is never graded, and
     rearm_oneshot / claim_job_for_fire(force=True) enable it without going through update_job."""
@@ -3943,26 +3959,6 @@ def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
     if not resolved.is_dir():
         raise ValueError(f"Cron workdir is not a directory: {resolved}")
     return str(resolved)
-
-
-def _main_model_pin() -> Tuple[Optional[str], Optional[str]]:
-    """``(provider, model)`` the main agent runs on right now (``model.default`` + the provider it
-    resolves to), for ``pinned=True`` jobs: the lock is a plain per-job pin, so the scheduler needs
-    no second precedence axis. ``(None, None)`` when nothing is configured (the job stays unpinned)."""
-    from hermes_cli.config_effective import load_user_config_effective
-
-    cfg_path = get_hermes_home() / "config.yaml"
-    cfg = load_user_config_effective(cfg_path) if cfg_path.exists() else {}
-    model_cfg = cfg.get("model") or {}
-    model = model_cfg.get("default") or model_cfg.get("model") if isinstance(model_cfg, dict) else model_cfg
-    model = _normalize_job_optional_text(model)
-    if not model:
-        return None, None
-    provider = None
-    with contextlib.suppress(Exception):
-        from hermes_cli.runtime_provider import resolve_runtime_provider
-        provider = _normalize_job_optional_text(resolve_runtime_provider(requested=None).get("provider"))
-    return (provider.lower() if provider else None), model
 
 
 def _resolve_stored_model_pair(
@@ -4005,7 +4001,7 @@ def _is_auto_model_sentinel(value: Any) -> bool:
 
 def _resolve_auto_model_sentinel(
     model: Any, provider: Any, no_agent: Any
-) -> Tuple[Any, Any, bool]:
+) -> tuple[Any, Any, bool]:
     """Store-level guarantee: the ``"auto"`` sentinel never reaches jobs.json.
 
     ONE owner for the class, called by both ``create_job`` and ``update_job``
@@ -4057,7 +4053,9 @@ def _revalidate_resolved_provider(before: Any, provider: Any, base_url: Any) -> 
         raise ValueError(err)
 
 
-def _normalize_job_optional_text(value: Any, *, strip_trailing_slash: bool = False) -> Optional[str]:
+def _normalize_job_optional_text(
+    value: Any, *, strip_trailing_slash: bool = False
+) -> Optional[str]:
     if not isinstance(value, str):
         return None
     return (value.strip().rstrip("/") if strip_trailing_slash else value.strip()) or None
@@ -4067,12 +4065,12 @@ def _normalize_base_url(value: Any) -> Optional[str]:
     return _normalize_job_optional_text(value, strip_trailing_slash=True)
 
 
-def _normalize_str_list(items: Any) -> Optional[List[str]]:
+def _normalize_str_list(items: Any) -> Optional[list[str]]:
     """Non-blank stripped items of *items*, or None when nothing remains."""
     return [str(j).strip() for j in items if str(j).strip()] or None
 
 
-def _normalize_enabled_toolsets(value: Any) -> Optional[List[str]]:
+def _normalize_enabled_toolsets(value: Any) -> Optional[list[str]]:
     """Per-job toolset allowlist. An explicitly-set EMPTY list means 'nothing allowed' and must
     persist as [] — normalizing it to None would read back as 'no restriction' (#82010). Absent
     or None stays None (the unrestricted default); a non-list raises before anything is stored."""
@@ -4083,7 +4081,7 @@ def _normalize_enabled_toolsets(value: Any) -> Optional[List[str]]:
     return [str(j).strip() for j in value if str(j).strip()]
 
 
-def _normalize_context_from(value: Any) -> Optional[List[str]]:
+def _normalize_context_from(value: Any) -> Optional[list[str]]:
     """Accept a job id or a list of ids; anything else is None."""
     if isinstance(value, str):
         value = [value]
@@ -4122,7 +4120,14 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
 
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
-_CREATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
+def _normalize_catch_up(value: Any) -> Optional[bool]:
+    """``catch_up``: True runs one catch-up for missed slots, False skips them, None = default."""
+    if value is None or isinstance(value, bool):
+        return value
+    raise ValueError("catch_up must be true, false, or null (use the default).")
+
+
+_CREATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "model": _normalize_job_optional_text,
     "provider": _normalize_job_optional_text,
     "base_url": _normalize_base_url,
@@ -4135,8 +4140,11 @@ _CREATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
     "interpreter": _normalize_job_optional_text,
+    "timezone": jobs_time.normalize_timezone,
+    "grace_minutes": jobs_time.normalize_grace_minutes,
+    "catch_up": _normalize_catch_up,
 }
-_UPDATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
+_UPDATE_FIELD_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     # [] is an explicit zero-tool allowlist and must survive the update path as [] too (#82010).
     "enabled_toolsets": _normalize_enabled_toolsets,
     "workdir": lambda v: None if v in {None, "", False} else _normalize_workdir(v),
@@ -4144,28 +4152,12 @@ _UPDATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
     "monitor_url": _normalize_job_optional_text,
     "interpreter": _normalize_job_optional_text,
     "reasoning_effort": _normalize_reasoning_effort,
+    # ``0`` is a real grace value (never catch up), so this normalizer must never use an
+    # ``in {None, "", False}`` test — ``0 == False`` would silently clear it.
+    "timezone": jobs_time.normalize_timezone,
+    "grace_minutes": jobs_time.normalize_grace_minutes,
+    "catch_up": _normalize_catch_up,
 }
-
-
-def _validate_job_mode_invariants(
-    monitor_script: Optional[str],
-    monitor_url: Optional[str],
-    no_agent: bool,
-    script: Optional[str],
-) -> None:
-    """Execution-mode invariants shared by create_job and update_job (no bypass via the update
-    door)."""
-    if monitor_script and monitor_url:
-        raise ValueError(
-            "monitor_script and monitor_url are mutually exclusive — a job "
-            "can only have one monitor source.")
-    if (monitor_script or monitor_url) and no_agent:
-        raise ValueError(
-            "monitor_script/monitor_url cannot be combined with no_agent=True — "
-            "the whole point of a monitor job is to suppress or wake the AGENT "
-            "based on source changes. Use a plain no_agent script job instead.")
-    if no_agent and not script:
-        raise ValueError(NO_AGENT_WITHOUT_SCRIPT_ERROR)
 
 
 # Optional home-owned write guard (t_0a8548cf). The fleet's cron lint (one sender per lane, #alerts is
@@ -4185,7 +4177,7 @@ def _cron_write_guard_path() -> Path:
     return _current_cron_store().cron_dir.parent / "scripts" / CRON_WRITE_GUARD_NAME
 
 
-def _run_cron_write_guard(job: Dict[str, Any], op: str) -> None:
+def _run_cron_write_guard(job: dict[str, Any], op: str) -> None:
     """Raise ValueError when the home's write guard refuses (or cannot grade) this candidate row."""
     guard = _cron_write_guard_path()
     if not (guard.is_file() and os.access(guard, os.X_OK)):
@@ -4219,11 +4211,12 @@ def _oneshot_past_grace_error(run_at: Any) -> ValueError:
 
 
 def _next_run_or_reject_past_oneshot(
-    parsed_schedule: Dict[str, Any], label: str, fallback_run_at: Any, what: str,
+    parsed_schedule: dict[str, Any], label: str, fallback_run_at: Any, what: str,
+    timezone: Any = None,
 ) -> Optional[str]:
     """``compute_next_run`` that raises (after a warning log) for a one-shot outside the grace
     window, so a ghost job with ``next_run_at=None`` can never be stored."""
-    next_run_at = compute_next_run(parsed_schedule)
+    next_run_at = compute_next_run(parsed_schedule, timezone=timezone)
     if parsed_schedule.get("kind") == "once" and next_run_at is None:
         run_at = parsed_schedule.get("run_at") or fallback_run_at
         logger.warning(
@@ -4242,7 +4235,7 @@ _A_LANE_RE = re.compile(r"claude-a[thsa]?[pl][xr][fs]?(?:-\d+)?")
 _A_LANE_DEFAULT_FALLBACK_PROVIDERS = ("claude-dtlr", "claude-btpr")
 
 
-def _apply_a_lane_default_fallback(job: Dict[str, Any]) -> None:
+def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     """Give a new A-lane-pinned job the ruling's chain (dtlr, then btpr, same model) plus
     ``allow_cross_provider_fallback`` so the scheduler's pin filter keeps it. A job that already
     carries a ``fallback`` or the opt-in is left alone. A rung whose lane list refuses the model
@@ -4281,16 +4274,16 @@ def create_job(
     name: Optional[str] = None,
     repeat: Optional[int] = None,
     deliver: Optional[str] = None,
-    origin: Optional[Dict[str, Any]] = None,
+    origin: Optional[dict[str, Any]] = None,
     skill: Optional[str] = None,
-    skills: Optional[List[str]] = None,
+    skills: Optional[list[str]] = None,
     model: Optional[str] = None,
     provider: Optional[str] = None,
     allow_flagship_reason: Optional[str] = None,
     base_url: Optional[str] = None,
     script: Optional[str] = None,
-    context_from: Optional[Union[str, List[str]]] = None,
-    enabled_toolsets: Optional[List[str]] = None,
+    context_from: Optional[str | list[str]] = None,
+    enabled_toolsets: Optional[list[str]] = None,
     workdir: Optional[str] = None,
     no_agent: bool = False,
     attach_to_session: Optional[bool] = None,
@@ -4298,12 +4291,15 @@ def create_job(
     monitor_url: Optional[str] = None,
     reasoning_effort: Optional[str] = None,
     failure_deliver: Optional[str] = None,
+    catch_up: Optional[bool] = None,
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: bool = False,
     interpreter: Optional[str] = None,
+    timezone: Optional[str] = None,
+    grace_minutes: Optional[int] = None,
     force_model_reason: Optional[str] = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
     deliver defaults to "origin" when ``origin`` is given, else "local"; repeat None = forever.
@@ -4313,7 +4309,9 @@ def create_job(
     source run FIRST each tick; unchanged output suppresses the agent run (mutually exclusive,
     incompatible with ``no_agent``). reasoning_effort: per-job pin; capability NOT validated.
     interpreter: absolute/``~`` Python for ``.py`` script/monitor_script, validated at run time
-    (a venv can be rebuilt or moved after creation)."""
+    (a venv can be rebuilt or moved after creation). timezone: IANA key pinning the schedule's
+    wall clock (None/'' = inherit the profile zone). grace_minutes: catch-up window override
+    (0 = never catch up)."""
     if not isinstance(paused, bool):
         raise ValueError("paused must be a boolean.")
     if paused_reason is not None and not isinstance(paused_reason, str):
@@ -4360,6 +4358,7 @@ def create_job(
     normalized_reasoning_effort = _normalize_reasoning_effort(reasoning_effort)
 
     _validate_job_mode_invariants(f["monitor_script"], f["monitor_url"], f["no_agent"], f["script"])
+    validate_schedule_knobs(parsed_schedule, f["timezone"], f["grace_minutes"])
     prompt_text = _coerce_job_text(prompt).strip()
     if not prompt_text and not f["script"] and not normalized_skills:
         raise ValueError(EMPTY_PAYLOAD_ERROR)
@@ -4376,7 +4375,8 @@ def create_job(
     name = name or label_source[:50].strip()
     if pinned and not f["model"]:
         f["provider"], f["model"] = _main_model_pin()
-    next_run_at = _next_run_or_reject_past_oneshot(parsed_schedule, name, schedule, "")
+    next_run_at = _next_run_or_reject_past_oneshot(
+        parsed_schedule, name, schedule, "", f["timezone"])
 
     job = {
         "id": job_id,
@@ -4422,6 +4422,8 @@ def create_job(
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
+        ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
+        ("catch_up", f["catch_up"]),
     ):
         if value is not None:
             job[key] = value
@@ -4450,7 +4452,7 @@ def create_job(
     return job
 
 
-def get_job(job_id: str) -> Optional[Dict[str, Any]]:
+def get_job(job_id: str) -> Optional[dict[str, Any]]:
     """Get a job by ID."""
     job = next((j for j in load_jobs() if j["id"] == job_id), None)
     return _normalize_job_record(job) if job is not None else None
@@ -4459,7 +4461,7 @@ def get_job(job_id: str) -> Optional[Dict[str, Any]]:
 class AmbiguousJobReference(LookupError):
     """Raised when a job name matches more than one job."""
 
-    def __init__(self, ref: str, matches: List[Dict[str, Any]]):
+    def __init__(self, ref: str, matches: list[dict[str, Any]]):
         self.ref = ref
         self.matches = matches
         ids = ", ".join(m["id"] for m in matches)
@@ -4468,7 +4470,7 @@ class AmbiguousJobReference(LookupError):
             f"Use the job ID instead.")
 
 
-def resolve_job_ref(ref: str) -> Optional[Dict[str, Any]]:
+def resolve_job_ref(ref: str) -> Optional[dict[str, Any]]:
     """Resolve an ID or name to a job record. Exact ID wins, then case-insensitive name; an
     ambiguous name raises AmbiguousJobReference rather than silently picking one."""
     if not ref:
@@ -4486,19 +4488,21 @@ def resolve_job_ref(ref: str) -> Optional[Dict[str, Any]]:
     return _normalize_job_record(name_matches[0])
 
 
-def list_jobs(include_disabled: bool = False) -> List[Dict[str, Any]]:
+def list_jobs(include_disabled: bool = False) -> list[dict[str, Any]]:
     """List all jobs, optionally including disabled ones."""
     jobs = [_normalize_job_record(j) for j in load_jobs()]
     if not include_disabled:
         jobs = [j for j in jobs if j.get("enabled", True)]
     try:
-        from cron.executions import latest_executions
+        from cron.executions import latest_executions, live_executions
 
-        latest = latest_executions([job.get("id", "") for job in jobs])
+        ids = [job.get("id", "") for job in jobs]
+        latest, live = latest_executions(ids), live_executions(ids)
     except Exception:
-        latest = {}
+        latest, live = {}, {}
     for job in jobs:
         job["latest_execution"] = latest.get(job.get("id", ""))
+        job["live_execution"] = live.get(job.get("id", ""))
     return jobs
 
 
@@ -4564,7 +4568,7 @@ def _pin_fallback_reasoning_effort(chain: Any, effort: str) -> Any:
     return out[0] if single else out
 
 
-def _reject_terminal_activation(job: Dict[str, Any], updated: Dict[str, Any], job_id: str) -> None:
+def _reject_terminal_activation(job: dict[str, Any], updated: dict[str, Any], job_id: str) -> None:
     """A genuinely terminal job cannot be reactivated through update_job (use cron resume)."""
     if (
         is_terminal_job(job)
@@ -4580,7 +4584,7 @@ def _reject_terminal_activation(job: Dict[str, Any], updated: Dict[str, Any], jo
             "through update_job; use cron resume --run-now or --at.")
 
 
-def _apply_pin_update(job: Dict[str, Any], updates: Dict[str, Any]) -> None:
+def _apply_pin_update(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """``pinned`` is not stored; it rewrites the per-job pin. ``True`` with no explicit model locks
     the main agent's current provider+model onto the job, ``False`` releases both so the job follows
     the main model again (an explicit ``model`` in the same update wins over either)."""
@@ -4596,7 +4600,7 @@ def _apply_pin_update(job: Dict[str, Any], updates: Dict[str, Any]) -> None:
         updates["provider"], updates["model"] = None, None
 
 
-def _normalize_job_updates(job: Dict[str, Any], updates: Dict[str, Any]) -> None:
+def _normalize_job_updates(job: dict[str, Any], updates: dict[str, Any]) -> None:
     """Normalize updates in place like create_job; invalid values raise BEFORE the merge. ``repeat``
     accepts the stored dict or a bare value (coerced, completed counter preserved)."""
     for key, norm in _UPDATE_FIELD_NORMALIZERS.items():
@@ -4625,7 +4629,7 @@ def _normalize_job_updates(job: Dict[str, Any], updates: Dict[str, Any]) -> None
 
 
 def _rederive_repeat_for_schedule_change(
-    job: Dict[str, Any], updates: Dict[str, Any]
+    job: dict[str, Any], updates: dict[str, Any]
 ) -> None:
     """Re-derive the ``repeat`` default when a schedule update flips the kind.
 
@@ -4656,7 +4660,7 @@ def _rederive_repeat_for_schedule_change(
     updates["repeat"] = repeat
 
 
-def _apply_schedule_update(updated: Dict[str, Any], updates: Dict[str, Any], job_id: str) -> None:
+def _apply_schedule_update(updated: dict[str, Any], updates: dict[str, Any], job_id: str) -> None:
     """Parse a string schedule, refresh ``schedule_display`` and (unless paused) ``next_run_at``."""
     updated_schedule = updated["schedule"]
     if isinstance(updated_schedule, str):
@@ -4666,11 +4670,12 @@ def _apply_schedule_update(updated: Dict[str, Any], updates: Dict[str, Any], job
         "schedule_display", updated_schedule.get("display", updated.get("schedule_display")))
     if updated.get("state") != "paused":
         updated["next_run_at"] = _next_run_or_reject_past_oneshot(
-            updated_schedule, updated.get("name", job_id), updated_schedule, "update ")
+            updated_schedule, updated.get("name", job_id), updated_schedule, "update ",
+            updated.get("timezone"))
         _stamp_next_run_expr(updated)
 
 
-def _stamp_next_run_expr(record: Dict[str, Any]) -> None:
+def _stamp_next_run_expr(record: dict[str, Any]) -> None:
     """Record the cron expr a next_run_at was just computed from, so the due scan's expr-change
     guard (_reanchor_changed_cron_expr) does not re-anchor past that fresh slot (Prism
     b423c60e6753). Only callers that compute the slot from the current schedule stamp; a
@@ -4680,7 +4685,7 @@ def _stamp_next_run_expr(record: Dict[str, Any]) -> None:
         record[NEXT_RUN_EXPR_KEY] = schedule["expr"]
 
 
-def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
+def _fill_missing_next_run(updated: dict[str, Any]) -> None:
     """An enabled, unpaused record must never persist without ``next_run_at`` (it would never fire).
     """
     if (
@@ -4689,7 +4694,7 @@ def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
         or updated.get("next_run_at")
     ):
         return
-    next_run = compute_next_run(updated["schedule"])
+    next_run = compute_next_run(updated["schedule"], timezone=updated.get("timezone"))
     if next_run is None and updated["schedule"].get("kind") == "once":
         run_at = updated["schedule"].get("run_at", "unknown")
         raise ValueError(
@@ -4699,7 +4704,7 @@ def _fill_missing_next_run(updated: Dict[str, Any]) -> None:
     _stamp_next_run_expr(updated)
 
 
-def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Update a job by ID, refreshing derived schedule fields when needed."""
     # ``id`` is a path component under OUTPUT_DIR — changing it would leak path-escape values.
     bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
@@ -4812,6 +4817,11 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                 _normalize_job_optional_text(updated.get("script")))
         if any(k in updates for k in _PAYLOAD_FIELDS) and job_payload_is_empty(updated):
             raise ValueError(EMPTY_PAYLOAD_ERROR)
+        if {"timezone", "grace_minutes"}.intersection(updates):
+            validate_schedule_knobs(
+                updated.get("schedule") or {}, updated.get("timezone"),
+                updated.get("grace_minutes"))
+            jobs_time.prune_inherited_knobs(updated)
         if "schedule" in updates:
             _apply_schedule_update(updated, updates, job_id)
             # next_run_at now follows the new schedule; a stale quota_hold_until would only shield
@@ -4819,7 +4829,15 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
             # parked. The next fire re-parks (with a fresh notice) if the window is still closed.
             from cron.quota_hold import clear_state as _clear_quota_hold
             _clear_quota_hold(updated)
-        if {"schedule", "next_run_at", "enabled", "state"}.intersection(updates):
+        elif "timezone" in updates and updated.get("state") != "paused":
+            # The instant on file was computed in the OLD zone; leaving it would make the new
+            # zone fire it at the wrong wall clock (or skip it). Only overwrite when the new
+            # zone can compute one (a past one-shot keeps its recorded instant).
+            recomputed = compute_next_run(
+                updated["schedule"], timezone=updated.get("timezone"))
+            if recomputed is not None:
+                updated["next_run_at"] = recomputed
+        if {"schedule", "next_run_at", "enabled", "state", "timezone"}.intersection(updates):
             # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
             # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
             updated.pop("pending_slot", None)
@@ -4839,7 +4857,7 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return _with_job(job_id, apply)
 
 
-def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Pause a job without deleting it. Accepts a job ID or name."""
     job = resolve_job_ref(job_id)
     if not job:
@@ -4864,7 +4882,7 @@ def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[Dict[str, A
     )
 
 
-def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
+def resume_job(job_id: str) -> Optional[dict[str, Any]]:
     """Resume a paused job. Accepts a job ID or name.
 
     A recurring job paused across one of its slots must not lose that slot silently: the stored
@@ -4890,7 +4908,7 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
             "tick fires it (late/catch-up) or logs the skip.",
             job.get("name", job["id"]), stored_next)
     else:
-        next_run_at = compute_next_run(job["schedule"])
+        next_run_at = compute_next_run(job["schedule"], timezone=job.get("timezone"))
     if next_run_at is None and job["schedule"].get("kind") == "once":
         run_at = job["schedule"].get("run_at", "unknown")
         raise ValueError(
@@ -4913,7 +4931,7 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
     return update_job(job["id"], updates)
 
 
-def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Schedule a job for the next tick (ID or name). ``extra_prompt`` is stamped as
     ``manual_run_prompt`` for that single fire only; ``mark_job_run`` clears it."""
     job = resolve_job_ref(job_id)
@@ -4932,8 +4950,9 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[Dic
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": manual_run_at,
-        # Run-now intent, so cron expression/TZ repair guards don't treat it as stale state.
-        "manual_run_at": manual_run_at,
+        # Run-now intent, so cron expression/TZ repair guards don't treat it as stale state; the
+        # overwritten slot comes back at claim time (an extra fire, cron/extra_fire.py).
+        "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
         "manual_run_prompt": (extra_prompt or None),
     })
 
@@ -4967,7 +4986,7 @@ RESTART_REQUEUE_STAGGER_S = 300
 DRAIN_FINISH_KEY = "drain_finish_s"
 
 
-def drain_finish_seconds(job: Optional[Dict[str, Any]]) -> Optional[int]:
+def drain_finish_seconds(job: Optional[dict[str, Any]]) -> Optional[int]:
     """The row's positive ``drain_finish_s`` as int seconds, else None (today's bounded drain)."""
     raw = (job or {}).get(DRAIN_FINISH_KEY)
     if raw is None or isinstance(raw, bool):
@@ -4979,7 +4998,7 @@ def drain_finish_seconds(job: Optional[Dict[str, Any]]) -> Optional[int]:
     return value if value > 0 else None
 
 
-def restart_refire_refusal(job: Optional[Dict[str, Any]], *, run_counted: bool = True) -> Optional[str]:
+def restart_refire_refusal(job: Optional[dict[str, Any]], *, run_counted: bool = True) -> Optional[str]:
     """Why a restart re-fire of ``job`` would not happen, or None when it would.
 
     The ONE predicate behind ``request_restart_requeue`` and the script runner's bounded skew drain
@@ -5042,10 +5061,10 @@ def request_restart_requeue(job_id: str, reason: str) -> bool:
 
 
 def _apply_restart_requeue(
-    job: Dict[str, Any],
-    raw_jobs: List[Dict[str, Any]],
+    job: dict[str, Any],
+    raw_jobs: list[dict[str, Any]],
     now: datetime,
-    fired_this_scan: Optional[List[Any]] = None,
+    fired_this_scan: Optional[list[Any]] = None,
 ) -> bool:
     """Turn a pending restart re-queue marker into a run-now fire.
 
@@ -5083,7 +5102,8 @@ def _apply_restart_requeue(
     # Never defer past the job's own next natural occurrence (t_f1302096): the stamp replaces
     # next_run_at, so slot 26 parked an every-1m job for 2h10m. The stagger only spreads jobs
     # whose period is longer than their slot delay.
-    natural = _parse_aware(compute_next_run(job.get("schedule") or {}, now.isoformat()) or "")
+    natural = _parse_aware(compute_next_run(
+        job.get("schedule") or {}, now.isoformat(), timezone=job.get("timezone")) or "")
     if natural is not None and natural > now:
         delay_s = min(delay_s, int((natural - now).total_seconds()))
     stamp = (now + timedelta(seconds=delay_s)).isoformat()
@@ -5114,7 +5134,7 @@ def _claim_is_live(claim: Any, now: datetime, ttl_seconds: float) -> bool:
     return not _claim_owner_is_dead(claim)
 
 
-def live_fire_claim_owner(job: Optional[Dict[str, Any]]) -> Optional[str]:
+def live_fire_claim_owner(job: Optional[dict[str, Any]]) -> Optional[str]:
     """Owner of the job's fire_claim when it is a live run (fresh and owner not provably dead)."""
     claim = job.get("fire_claim") if isinstance(job, dict) else None
     if not isinstance(claim, dict) or not _claim_is_live(claim, _hermes_now(), FIRE_CLAIM_TTL_SECONDS):
@@ -5127,7 +5147,7 @@ _REARM_RECURRING_ERROR = (
 )
 
 
-def rearm_oneshot(job_id: str, run_at: Any) -> Optional[Dict[str, Any]]:
+def rearm_oneshot(job_id: str, run_at: Any) -> Optional[dict[str, Any]]:
     """Re-arm a completed one-shot as an explicit new occurrence."""
     job_ref = resolve_job_ref(job_id)
     if not job_ref:
@@ -5137,7 +5157,7 @@ def rearm_oneshot(job_id: str, run_at: Any) -> Optional[Dict[str, Any]]:
     parsed_schedule = parse_schedule(str(run_at))
     if parsed_schedule.get("kind") != "once":
         raise ValueError(_REARM_RECURRING_ERROR)
-    next_run_at = compute_next_run(parsed_schedule)
+    next_run_at = compute_next_run(parsed_schedule, timezone=job_ref.get("timezone"))
     if next_run_at is None:
         raise _oneshot_past_grace_error(parsed_schedule.get("run_at") or run_at)
 
@@ -5182,6 +5202,8 @@ def remove_job(job_id: str) -> bool:
         marker = _self_removal_delivery.get()
         if marker is not None and marker.job_id == canonical_id:
             marker.removed = True
+        else:  # someone else removed it: its live run must stop, not burn tokens to a discard
+            cancel_job_run(canonical_id, reason="job removed while running")
         if job_output_dir.exists():
             shutil.rmtree(job_output_dir)
         try:
@@ -5194,6 +5216,13 @@ def remove_job(job_id: str) -> bool:
         with _fire_fence_locks_guard:
             _fire_fence_locks.pop(_fence_key, None)
         return True
+
+
+def cancel_job_run(job_id: str, reason: Optional[str] = None) -> dict[str, Any]:
+    """Stop the job's live run (if any); its schedule is untouched. See ``cron.cancellation``."""
+    from cron.cancellation import cancel_run
+
+    return cancel_run(job_id, reason=reason)
 
 
 def _set_alert_flag(job_id: str, field: str, value: bool) -> bool:
@@ -5255,7 +5284,7 @@ def is_deferred_exit(error: Optional[str]) -> bool:
 _SCRIPT_RC_RE = re.compile(r"^Script exited with code (\d+)\b")
 
 
-def is_declared_findings_exit(job: Dict[str, Any], error: Optional[str]) -> bool:
+def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool:
     """True when a no_agent run exited on a code its row declares in ``findings_rc`` (int or list):
     the job found something AND paged it itself (hermes-home scripts/lib/cron_signal_exits.py, written
     into the row by cron-dashboard-refresh). Not a failure for the streak or the failure lane
@@ -5270,12 +5299,13 @@ def is_declared_findings_exit(job: Dict[str, Any], error: Optional[str]) -> bool
 
 
 def _record_run_outcome(
-    job: Dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
+    job: dict[str, Any], success: bool, error: Optional[str], delivery_error: Optional[str],
     status: Optional[str], now: str,
 ) -> None:
     """Stamp one completed run onto *job*: status fields, failure streak, alert markers, claims."""
     job["last_run_at"] = now
     job.pop("manual_run_at", None)
+    job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
     job.pop("manual_run_prompt", None)
     delivery_failed = isinstance(delivery_error, str) and bool(delivery_error.strip())
@@ -5283,10 +5313,11 @@ def _record_run_outcome(
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
     deferred = not success and status is None and is_deferred_exit(error)
+    cancelled = status == "cancelled"  # an operator stop is not a failure
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
-    if success or not error or deferred:
+    if success or not error or deferred or cancelled:
         job["error_repeat_streak"] = 0
     elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
@@ -5294,7 +5325,7 @@ def _record_run_outcome(
         job["error_repeat_streak"] = 1
     job["last_status"] = status or ("deferred" if deferred else (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok")))
-    job["last_error"] = None if success else error
+    job["last_error"] = None if success or cancelled else error
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
@@ -5305,7 +5336,7 @@ def _record_run_outcome(
         job["failure_streak"] = 0
     elif not deferred and status is None and is_declared_findings_exit(job, error):
         job["failure_streak"] = 0  # a delivered finding is the monitor working, not failing (t_ad5e6f81)
-    elif not deferred:
+    elif not deferred and not cancelled:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
@@ -5323,7 +5354,7 @@ def _record_run_outcome(
         job["run_claim"] = None
 
 
-def _advance_after_run(job: Dict[str, Any], now: str, *, ladder_rung: bool = False) -> None:
+def _advance_after_run(job: dict[str, Any], now: str, *, ladder_rung: bool = False) -> None:
     """Bump ``repeat.completed`` and recompute ``next_run_at``; retire the record as a terminal
     completion when the repeat limit is reached or a one-shot has no further run.
 
@@ -5360,7 +5391,8 @@ def _advance_after_run(job: Dict[str, Any], now: str, *, ladder_rung: bool = Fal
     next_slot = None
     if kind == "interval":
         next_slot = _next_interval_slot(job["schedule"], fire_at, datetime.fromisoformat(now), tick)
-    job["next_run_at"] = next_slot or compute_next_run(job["schedule"], now)
+    job["next_run_at"] = next_slot or compute_next_run(
+        job["schedule"], now, timezone=job.get("timezone"))
     # Successor computed from the current expr: stamp it BEFORE plan_hold/plan_retry park it
     # (Prism 07d1cea44d0f), or the next scan re-anchors past a held slot.
     _stamp_next_run_expr(job)
@@ -5391,6 +5423,7 @@ def mark_job_run(
     status: Optional[str] = None,
     *,
     expected_fire_owner: Optional[str] = None,
+    execution_id: Optional[str] = None,
     lock_timeout: Optional[float] = None,
     model_unreachable: bool = False,
     ladder_rung: bool = False,
@@ -5399,7 +5432,8 @@ def mark_job_run(
     defer_to_live_fire_claim: bool = False,
 ) -> bool:
     """Mark a job as run: update last_run_at/last_status, bump completed, recompute next_run_at,
-    and retire the record as a terminal completion when the repeat limit is reached.
+    and retire the record as a terminal completion when the repeat limit is reached. A manual run
+    (an extra fire, ``cron/extra_fire.py``) bumps nothing and keeps the pending occurrence.
 
     ``delivery_error`` is separate from the agent error: agent succeeded but delivery failed records
     ``last_status = "delivery_failed"`` (never "ok") while ``failure_streak`` is left alone. An
@@ -5424,6 +5458,8 @@ def mark_job_run(
     the scheduler would kill it as "lost its durable fire claim ownership" (x-feed-brief 10-27).
     """
     def apply(jobs, _i, job):
+        if execution_id is not None and execution_id in job.get("canonical_completions", []):
+            return True
         if defer_to_live_fire_claim and live_fire_claim_owner(job):
             logger.warning(
                 "mark_job_run: job_id %s has a live fire claim (%s); not recording this "
@@ -5437,8 +5473,17 @@ def mark_job_run(
                     job_id)
                 return False
         now = _hermes_now().isoformat()
+        extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
+        held = extra_fire.held_markers(job) if extra else {}
         _record_run_outcome(job, success, error, delivery_error, status, now)
-        _advance_after_run(job, now, ladder_rung=ladder_rung)
+        job.update(held)  # a run-now queued mid-run is its own fire, not this one
+        if execution_id is not None:  # retire ids recovery can no longer replay; latest stays last
+            from cron.scheduler_authority import replayable_completions as live
+            job["canonical_completions"] = [*live(job_id, job.get("canonical_completions")), execution_id]
+        if extra:  # a manual run: repeat budget and pending occurrence untouched
+            extra_fire.settle(job, now)
+        else:
+            _advance_after_run(job, now, ladder_rung=ladder_rung)
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
@@ -5501,112 +5546,6 @@ def correct_counted_run_outcome(
     return _under_fire_fence(job_id, locked)
 
 
-def _write_oneshot_diagnostic(job: Dict[str, Any], text: str, what: str) -> bool:
-    """Best-effort operator-visible trace in the job's output dir; never breaks the caller."""
-    try:
-        save_job_output(job.get("id", ""), text)
-        return True
-    except Exception as e:
-        logger.debug("Failed to write %s diagnostic for job %r: %s", what, job.get("id"), e)
-        return False
-
-
-def _write_wedged_oneshot_diagnostic(job: Dict[str, Any]) -> None:
-    """Trace for a wedged one-shot removal: dispatch was claimed but mark_job_run never ran
-    (interrupted mid-run); removing it silently would leave no output, error, or record.
-
-    A finite one-shot whose dispatch was claimed (``repeat.completed`` >= ``repeat.times``) but which never
-    reached ``mark_job_run`` (``last_run_at`` is null) was interrupted mid-run — scheduler restart, gateway
-    kill, or a non-Exception escape (#73973). The recovery guards remove such jobs so they stop appearing
-    due, but a silent removal leaves the user with no output, no error, and no job record. Write a small
-    diagnostic file into the job's output directory so the removal is observable and debuggable.
-    """
-    if job.get("last_run_at") is not None:
-        return  # a prior run was recorded — normal completion race, not a wedge
-    repeat = job.get("repeat") or {}
-    claim = job.get("run_claim") or {}
-    written = _write_oneshot_diagnostic(
-        job,
-        "# Cron job removed without producing output\n\n"
-        f"- job id: {job.get('id')}\n"
-        f"- name: {job.get('name')}\n"
-        f"- dispatch claimed: {repeat.get('completed', '?')}/{repeat.get('times', '?')}\n"
-        f"- run claimed at: {claim.get('at', 'unknown')} by {claim.get('by', 'unknown')}\n"
-        f"- removed at: {_hermes_now().isoformat()}\n\n"
-        "This one-shot job's dispatch was claimed, but the run never "
-        "completed (`last_run_at` was never written) — the scheduler "
-        "process was most likely killed or restarted mid-execution. The "
-        "job has been removed to stop it re-firing; recreate it to run "
-        "again.\n",
-        "wedged-oneshot")
-    if written:
-        logger.warning(
-            "Job '%s': removed without a completed run — diagnostic written to "
-            "its output directory",
-            job.get("name", job.get("id", "?")))
-
-
-def _write_missed_oneshot_diagnostic(
-    job: Dict[str, Any],
-    next_run: str,
-    *,
-    window_seconds: Optional[float] = None,
-) -> None:
-    """Leave an operator-visible trace when a never-ran one-shot is retired
-    because its persisted run time fell outside the catch-up window.
-
-    The record is removed because the scheduler will never fire it (see the
-    grace gate in ``_get_due_jobs_locked``); without a diagnostic the job
-    would just vanish. The same text is queued for LOUD delivery to the job's
-    deliver target (drained by the scheduler tick). Best-effort: a diagnostic
-    failure never blocks the removal itself.
-    """
-    if window_seconds is None:
-        window_seconds = ONESHOT_GRACE_SECONDS
-    try:
-        now = _hermes_now()
-        try:
-            late_min = int(
-                (now - _ensure_aware(datetime.fromisoformat(next_run))).total_seconds()
-                // 60
-            )
-        except Exception:
-            late_min = -1
-        late_txt = f"{late_min} min" if late_min >= 0 else "unknown"
-        text = (
-            "# ⚠️ MISSED — scheduled job did NOT run (removed before firing, "
-            "run time outside grace window)\n\n"
-            f"- job id: {job.get('id')}\n"
-            f"- name: {job.get('name')}\n"
-            f"- scheduled run time: {next_run}\n"
-            f"- past due by: {late_txt}\n"
-            f"- catch-up window: {int(window_seconds)}s (cron.oneshot_catchup_s)\n"
-            f"- removed at: {now.isoformat()}\n\n"
-            "This one-shot NEVER RAN. Its run time is further in the past than "
-            "the restart catch-up window (scheduler down past the window, host "
-            "asleep, or jobs.json edited), so it was removed without running. "
-            "Whatever it was armed to do has NOT happened — recreate it (or "
-            "use the Run button) if it is still needed.\n"
-        )
-        save_job_output(job.get("id", ""), text)
-        with _missed_oneshot_notices_lock:
-            _missed_oneshot_notices.append({"job": dict(job), "text": text})
-        logger.error(
-            "Job '%s' (%s): one-shot MISSED — due %s, %s past due, beyond the "
-            "%ds catch-up window; removed WITHOUT running",
-            job.get("name", job.get("id", "?")),
-            job.get("id"),
-            next_run,
-            late_txt,
-            int(window_seconds),
-        )
-    except Exception as e:
-        logger.debug(
-            "Failed to write missed-oneshot diagnostic for job %r: %s",
-            job.get("id"), e,
-        )
-
-
 def claim_dispatch(job_id: str) -> bool:
     """Atomically claim a finite one-shot dispatch BEFORE execution: ``repeat.completed`` is bumped
     and persisted under the jobs lock so a tick dying mid-execution cannot lose the dispatch
@@ -5623,6 +5562,8 @@ def claim_dispatch(job_id: str) -> bool:
         times = repeat.get("times")
         # Recurring jobs use advance_next_run(); no/infinite repeat limit always dispatches.
         if job.get("schedule", {}).get("kind") != "once" or times is None or times <= 0:
+            return True
+        if extra_fire.is_extra(job):  # a manual run leaves the scheduled fire's budget alone
             return True
         completed = repeat.get("completed", 0)
         label = job.get("name", job.get("id", "?"))
@@ -5642,7 +5583,8 @@ def claim_dispatch(job_id: str) -> bool:
             jobs.pop(i)
             # See #73973.
             save_jobs(jobs, removed_ids={job_id})
-            _write_wedged_oneshot_diagnostic(job)
+            from cron.jobs_oneshot_diagnostics import write_wedged
+            write_wedged(job)
             logger.info(
                 "Job '%s': dispatch limit reached (%d/%d) — removing", label, completed, times)
             return False
@@ -5662,7 +5604,7 @@ def claim_dispatch(job_id: str) -> bool:
     return claimed
 
 
-def _refresh_claim(jobs: List[Dict[str, Any]], claim: Any, expected_owner: str) -> bool:
+def _refresh_claim(jobs: list[dict[str, Any]], claim: Any, expected_owner: str) -> bool:
     """Compare-and-refresh a claim's ``at`` stamp; False unless *expected_owner* still holds it."""
     if not isinstance(claim, dict) or claim.get("by") != expected_owner:
         return False
@@ -5781,9 +5723,11 @@ def advance_next_runs(job_ids) -> int:
                 job["id"] not in ids
                 or (is_terminal_job(job) and not _is_recoverable_error_job(job))
                 or job.get("schedule", {}).get("kind") not in {"cron", "interval"}
+                or extra_fire.queued(job)  # the claim restores its slot; advancing erases the intent
             ):
                 continue
-            new_next = compute_next_run(job["schedule"], now)
+            new_next = compute_next_run(
+                job["schedule"], now, timezone=job.get("timezone"))
             if new_next and new_next != job.get("next_run_at"):
                 _record_interval_fire(job, now_dt, tick=True)
                 job["next_run_at"] = new_next
@@ -5819,7 +5763,7 @@ def _machine_id() -> str:
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
     manual: bool = False, return_job: bool = False,
-) -> Union[bool, Dict[str, Any]]:
+) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
     fence + file lock: reject missing/terminal/paused jobs unless ``force`` (explicit manual
@@ -5872,7 +5816,8 @@ def claim_job_for_fire(
             completed, watermark = False, None  # recurring: a duplicate beats a silent skip
         if completed:
             if recurring:
-                nxt = compute_next_run(job["schedule"], now.isoformat())
+                nxt = compute_next_run(
+                    job["schedule"], now.isoformat(), timezone=job.get("timezone"))
                 if nxt:
                     job["next_run_at"] = nxt
                     _stamp_next_run_expr(job)
@@ -5882,7 +5827,8 @@ def claim_job_for_fire(
             # Rewound store: refuse this claim. A recurring job re-arms after the completed
             # occurrence (a slot genuinely missed after it stays past-due for the due scan's
             # catch-up); a one-shot that already completed at a later reschedule has no successor.
-            nxt = compute_next_run(job["schedule"], watermark) if recurring else None
+            nxt = compute_next_run(
+                job["schedule"], watermark, timezone=job.get("timezone")) if recurring else None
             if nxt:
                 job["next_run_at"] = nxt
                 _stamp_next_run_expr(job)
@@ -5896,8 +5842,11 @@ def claim_job_for_fire(
         job["fire_claim"] = {"at": now.isoformat(), "by": f"{_machine_id()}:{uuid.uuid4().hex}"}
         # Claimed: the occurrence is now owned by a run (its ledger row + fire claim carry it).
         job.pop("pending_slot", None)
-        if job.get("schedule", {}).get("kind") in {"cron", "interval"}:
-            nxt = compute_next_run(job["schedule"], now.isoformat())
+        if slot := extra_fire.pending_slot(job, now, manual_fire):
+            extra_fire.stamp_claim(job, slot)  # off-schedule: the pending occurrence stays
+        elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
+            nxt = compute_next_run(
+                job["schedule"], now.isoformat(), timezone=job.get("timezone"))
             if nxt:
                 _record_interval_fire(job, now)
                 job["next_run_at"] = nxt
@@ -5984,7 +5933,7 @@ def _reap_stale_fire_locks(
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
-            except (OSError, IOError):
+            except OSError:
                 continue
 
             # The pathname may have been replaced between stat() and flock().
@@ -5997,14 +5946,14 @@ def _reap_stale_fire_locks(
                 continue
             lock_path.unlink()
             removed += 1
-        except (OSError, IOError):
+        except OSError:
             continue
         finally:
             if lock_fd is not None:
                 try:
                     if acquired:
                         fcntl.flock(lock_fd, fcntl.LOCK_UN)
-                except (OSError, IOError):
+                except OSError:
                     pass
                 lock_fd.close()
 
@@ -6030,7 +5979,7 @@ def _completed_oneshot_retention_days() -> float:
 
 
 def _sweep_completed_oneshots(
-    raw_jobs: List[Dict[str, Any]], now: datetime, *, removed_ids: Optional[Set[str]] = None,
+    raw_jobs: list[dict[str, Any]], now: datetime, *, removed_ids: Optional[set[str]] = None,
 ) -> bool:
     """Prune completed one-shot records past retention (in place; True when anything was removed).
     Removed ids go into *removed_ids* so save_jobs's shrink-merge guard allows the delete. Age is
@@ -6068,7 +6017,7 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
-def get_due_jobs(lane: str = "all") -> List[Dict[str, Any]]:
+def get_due_jobs(lane: str = "all") -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
     burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
@@ -6090,17 +6039,17 @@ def get_due_jobs(lane: str = "all") -> List[Dict[str, Any]]:
 class _DueScan:
     """Mutable state threaded through one due scan: the raw store records plus what to persist."""
 
-    raw_jobs: List[Dict[str, Any]]
+    raw_jobs: list[dict[str, Any]]
     now: datetime
     needs_save: bool = False
-    removed: Set[str] = field(default_factory=set)
-    rewound: List[str] = field(default_factory=list)  # ids behind a completed occurrence this tick
-    paused: List[Dict[str, Any]] = field(default_factory=list)  # records this scan self-disabled (journalled)
+    removed: set[str] = field(default_factory=set)
+    rewound: list[str] = field(default_factory=list)  # ids behind a completed occurrence this tick
+    paused: list[dict[str, Any]] = field(default_factory=list)  # records this scan self-disabled (journalled)
     # Miss/catch-up metrics, emitted once the save that persists the scan's repairs lands: an
     # unwritable store re-finds the same miss every tick, so counting before the save over-counts.
-    on_saved: List[Callable[[], None]] = field(default_factory=list)
+    on_saved: list[Callable[[], None]] = field(default_factory=list)
 
-    def find(self, job_id: Any) -> Optional[Dict[str, Any]]:
+    def find(self, job_id: Any) -> Optional[dict[str, Any]]:
         return next((rj for rj in self.raw_jobs if rj["id"] == job_id), None)
 
     def persist(self, job_id: Any, **fields: Any) -> None:
@@ -6119,7 +6068,7 @@ class _DueScan:
             self.needs_save = True
 
 
-def _normalize_due_scan_records(raw_jobs: List[Dict[str, Any]]) -> bool:
+def _normalize_due_scan_records(raw_jobs: list[dict[str, Any]]) -> bool:
     """Repair malformed store records in place BEFORE the due scan keys off them: a missing ``id``
     (older writers used ``job_id``), non-dict ``schedule``, or non-ISO timestamp used to abort the
     whole scan before save_jobs(), freezing the scheduler in a fast-forward loop."""
@@ -6139,7 +6088,7 @@ def _normalize_due_scan_records(raw_jobs: List[Dict[str, Any]]) -> bool:
     return changed
 
 
-def _self_disable_half_paused(job: Dict[str, Any], scan: _DueScan) -> None:
+def _self_disable_half_paused(job: dict[str, Any], scan: _DueScan) -> None:
     """Self-heal enabled=true with pause markers: the operator believes the job is frozen while the
     scheduler would still fire it. Force enabled=false so listings are honest; logged loudly since
     pause_job sets both fields atomically, so this should be rare."""
@@ -6160,18 +6109,20 @@ def _self_disable_half_paused(job: Dict[str, Any], scan: _DueScan) -> None:
     scan.needs_save = True
 
 
-def _recover_missing_next_run(job: Dict[str, Any], scan: _DueScan) -> Optional[str]:
+def _recover_missing_next_run(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
     """Recompute and persist a missing ``next_run_at``; None when unrecoverable. One-shots use the
     grace window; recurring jobs get here after a direct jobs.json edit bypassed add_job() or a
     transient croniter ImportError left them in state 'error' (#127182) — re-armed ones go back
     to 'scheduled', otherwise they would be silently skipped forever."""
     schedule = job.get("schedule", {})
     kind = schedule.get("kind")
+    zone = jobs_time.zone_for_job(job)
     recovered_next = _recoverable_oneshot_run_at(
-        schedule, scan.now, last_run_at=job.get("last_run_at"))
+        schedule, scan.now, last_run_at=job.get("last_run_at"), zone=zone)
     recovery_kind = "one-shot" if recovered_next else None
     if not recovered_next and kind in {"cron", "interval"}:
-        recovered_next = compute_next_run(schedule, scan.now.isoformat())
+        recovered_next = compute_next_run(
+            schedule, scan.now.isoformat(), timezone=job.get("timezone"))
         if recovered_next:
             recovery_kind = kind
     if not recovered_next:
@@ -6179,7 +6130,7 @@ def _recover_missing_next_run(job: Dict[str, Any], scan: _DueScan) -> Optional[s
     logger.info(
         "Job '%s' had no next_run_at; recovering %s run at %s",
         job.get("name", job.get("id", "?")), recovery_kind, recovered_next)
-    fields: Dict[str, Any] = {"next_run_at": recovered_next}
+    fields: dict[str, Any] = {"next_run_at": recovered_next}
     if _is_recoverable_error_job(job):
         fields["state"] = "scheduled"
     job.update(fields)
@@ -6192,15 +6143,15 @@ class _DueJob:
     """One candidate under evaluation: its record, schedule and the stored next_run in raw/aware
     form."""
 
-    job: Dict[str, Any]
+    job: dict[str, Any]
     scan: _DueScan
     next_run: str  # stored ISO string, compared string-exact against manual_run_at
     raw_next_run_dt: datetime  # as stored (may carry a pre-migration offset)
-    next_run_dt: datetime  # normalized to the configured tz
+    next_run_dt: datetime  # normalized to the job's pinned tz, else the configured one
     outage: bool = False  # a one-shot past its grace only because the store was unwritable
 
     @property
-    def schedule(self) -> Dict[str, Any]:
+    def schedule(self) -> dict[str, Any]:
         return self.job.get("schedule", {})
 
     @property
@@ -6212,7 +6163,8 @@ class _DueJob:
         return self.job.get("name", self.job.get("id", "?"))
 
     def recompute_next(self) -> Optional[str]:
-        return compute_next_run(self.schedule, self.scan.now.isoformat())
+        return compute_next_run(
+            self.schedule, self.scan.now.isoformat(), timezone=self.job.get("timezone"))
 
 
 def _repair_timezone_shifted_cron(d: _DueJob) -> bool:
@@ -6367,81 +6319,70 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
     return True
 
 
-def _fast_forward_missed_recurring(d: _DueJob, grace: int) -> bool:
-    """Re-anchor accumulated misses; return whether catch-up was explicitly disabled.
-
-    The fast-forward is persisted immediately — NOT redundant with advance_next_run/mark_job_run:
-    it
-    protects the crash window before mark_job_run and covers the external fire_due path, which never
-    calls advance_next_run. mark_job_run re-anchors on completion, so the value is provisional.
-    """
-    if _elapsed_seconds(d.scan.now, d.next_run_dt) <= grace:
-        return False
-    new_next = d.recompute_next()
-    if not new_next:
-        return False
-    d.scan.persist(d.job["id"], next_run_at=new_next)
-    if (_instant_after(_ensure_aware(datetime.fromisoformat(new_next)), d.scan.now)
-            and not _cron_config_number("catch_up_missed", True, lambda value: value is not False)):
-        logger.info(
-            "Job '%s' missed its scheduled time (%s, grace=%ds). "
-            "Skipping missed occurrence because cron.catch_up_missed is false; next run: %s",
-            d.label, d.next_run, grace, new_next)
-        d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
-        return True
-    logger.info(
-        "Job '%s' missed its scheduled time (%s, grace=%ds). "
-        "Running now; next run provisionally set to: %s (re-anchored on completion)",
-        d.label, d.next_run, grace, new_next)
-    from cron.occurrences import record_catch_up_occurrence
-    d.scan.on_saved.append(record_catch_up_occurrence)
-    return False
-
-
 def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
     """One-shot grace gate; True when the job must not fire this tick.
 
-    A one-shot beyond the grace window must never fire (create/update/resume reject such schedules
-    and recovery never revives them; only the due scan used to dispatch them hours late). With no
-    claim stamped, retire it with a diagnostic (never silently delete). A claim may mean a run is
-    still in flight elsewhere — skip but keep the record so its mark_job_run can land.
+    The fork's form of ``cron.missed_runs.retire_expired_oneshot`` (same rules for a drain hold,
+    the job's own ``catch_up``, an outage of the store and a claimed run), with two differences:
 
-    Restart catch-up (fork, t_9bfdd7e3 / #1087): past the grace window but within
-    ``cron.oneshot_catchup_s`` (default 6h), a never-dispatched one-shot FIRES LATE instead —
-    its time fell inside a gateway restart, which is routine. The in-memory snapshot carries
-    ``LATE_FIRE_KEY`` so the prompt gets a late-fire note."""
+    Restart catch-up (t_9bfdd7e3 / #1087): past the grace window but within
+    ``cron.oneshot_catchup_s`` (default 6h), a never-dispatched one-shot FIRES LATE instead of being
+    retired; its time fell inside a gateway restart, which is routine. An explicit
+    ``catch_up: false`` on the job opts out. The in-memory snapshot carries ``LATE_FIRE_KEY`` so the
+    prompt gets a late-fire note.
+
+    The retirement's diagnostic waits for the save, like the metric: while the retirement cannot be
+    persisted the next scan finds the same miss again, and the diagnostic queues a loud notice."""
+    from cron.dispatch_hold import grace_starts_at
+    from cron.missed_runs import _book_missed, job_catches_up
+
     overdue_s = _elapsed_seconds(d.scan.now, d.next_run_dt)
     if overdue_s <= ONESHOT_GRACE_SECONDS:
         return False
+    cron_dir, due_at = _current_cron_store().cron_dir, d.next_run_dt.timestamp()
     claim = d.job.get("run_claim")
+    unclaimed = not (claim or d.job.get("fire_claim"))
     # Due during an outage of its store: it was skipped, not missed; fire it once on recovery. An
     # outage-covered claim that never reached its fire claim never started: it stays covered.
-    d.outage = store_health.outage_covers(
-        _current_cron_store().cron_dir, d.next_run_dt.timestamp(), ONESHOT_GRACE_SECONDS,
-    ) or bool(isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
+    d.outage = store_health.outage_covers(cron_dir, due_at, ONESHOT_GRACE_SECONDS) or bool(
+        isinstance(claim, dict) and claim.get("outage") and not d.job.get("fire_claim"))
     if d.outage:
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         return False
     catchup_s = _oneshot_catchup_seconds()
-    unclaimed = not (claim or d.job.get("fire_claim"))
-    if unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at"):
+    if (unclaimed and not manual_run and overdue_s <= catchup_s and not d.job.get("last_run_at")
+            and d.job.get("catch_up") is not False):
         d.job[LATE_FIRE_KEY] = int(overdue_s)
         logger.warning(
             "Job '%s': one-shot due %s is %.0f min past due (inside the %ds restart catch-up "
             "window) — firing late now",
             d.label, d.next_run, overdue_s / 60, int(catchup_s))
         return False
+    # Due while a gateway drain held dispatch: its grace counts from the end of the hold. A claimed
+    # one-shot already fired once, so it never gets the extension (that would re-dispatch it).
+    if unclaimed and d.scan.now.timestamp() - grace_starts_at(
+            cron_dir, due_at, ONESHOT_GRACE_SECONDS) <= ONESHOT_GRACE_SECONDS:
+        return False
+    if job_catches_up(d.job):
+        if unclaimed and not manual_run:
+            d.job[LATE_FIRE_KEY] = int(overdue_s)
+        logger.info("Job '%s' missed its one-shot time %s; firing it once now (catch_up on).",
+                    d.label, d.next_run)
+        return False
     if unclaimed:
-        # After the save, like the metric: while the retirement cannot be persisted the next scan
-        # finds the same miss again, and the diagnostic queues a loud notice each time.
-        d.scan.on_saved.append(lambda job=d.job, due=d.next_run: _write_missed_oneshot_diagnostic(
-            job, due, window_seconds=catchup_s))
+        from cron.jobs_oneshot_diagnostics import write_missed
+
+        d.scan.on_saved.append(lambda job=d.job, due=d.next_run: write_missed(
+            job, due, window_seconds=(
+                ONESHOT_GRACE_SECONDS if job.get("catch_up") is False else catchup_s)))
         d.scan.retire(d.job["id"])
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
+        d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
+            job, 1, first, "one-shot past its grace window; catch-up off", capped=False))
     return True
 
 
-def _oneshot_dispatch_limit_reached(job: Dict[str, Any], scan: _DueScan) -> bool:
+def _oneshot_dispatch_limit_reached(job: dict[str, Any], scan: _DueScan) -> bool:
     """One-shot dispatch-limit guard; True when the job must not fire this tick.
 
     A finite one-shot claimed via claim_dispatch() whose tick died before mark_job_run has
@@ -6479,11 +6420,12 @@ def _oneshot_dispatch_limit_reached(job: Dict[str, Any], scan: _DueScan) -> bool
             name, completed, times)
     scan.retire(job["id"])
     # The claimed run never completed here by definition — leave an operator-visible diagnostic.
-    _write_wedged_oneshot_diagnostic(job)
+    from cron.jobs_oneshot_diagnostics import write_wedged
+    write_wedged(job)
     return True
 
 
-def _restore_unclaimed_slot(job: Dict[str, Any], scan: _DueScan) -> Optional[str]:
+def _restore_unclaimed_slot(job: dict[str, Any], scan: _DueScan) -> Optional[str]:
     """Put an occurrence the dispatcher advanced past but never claimed back on the schedule
     (#107485); returns the restored ``next_run_at`` or None. Restored ONCE: the stamp is dropped
     here, so the slot then meets the ordinary late / fast-forward / ``cron.catch_up_missed``
@@ -6507,10 +6449,10 @@ def _restore_unclaimed_slot(job: Dict[str, Any], scan: _DueScan) -> Optional[str
 
 
 # Last-warned monotonic time per one-shot id for _warn_oneshot_ledger_unavailable.
-_ledger_unavailable_warned: Dict[str, float] = {}
+_ledger_unavailable_warned: dict[str, float] = {}
 
 
-def _warn_oneshot_ledger_unavailable(job: Dict[str, Any]) -> None:
+def _warn_oneshot_ledger_unavailable(job: dict[str, Any]) -> None:
     """One WARNING per one-shot per 10 min while the ledger cannot be read (t_9b3b6e4b)."""
     jid = str(job.get("id") or "")
     mono = time.monotonic()
@@ -6524,7 +6466,7 @@ def _warn_oneshot_ledger_unavailable(job: Dict[str, Any]) -> None:
         "retiring it this tick", job.get("name"), jid, job.get("next_run_at"))
 
 
-def _settle_completed_oneshot(job: Dict[str, Any], scan: _DueScan, completed_at: str) -> None:
+def _settle_completed_oneshot(job: dict[str, Any], scan: _DueScan, completed_at: str) -> None:
     """Persist terminal completion for a one-shot the ledger proves ran, so the record stops
     re-evaluating every tick and the retention sweep can prune it. Idempotent: a finite budget
     is set to ``times``, never incremented past it."""
@@ -6532,13 +6474,13 @@ def _settle_completed_oneshot(job: Dict[str, Any], scan: _DueScan, completed_at:
     times = repeat.get("times")
     if isinstance(times, int) and times > 0 and repeat.get("completed", 0) < times:
         repeat["completed"] = times
-    fields: Dict[str, Any] = {"repeat": repeat, "last_run_at": job.get("last_run_at") or completed_at}
+    fields: dict[str, Any] = {"repeat": repeat, "last_run_at": job.get("last_run_at") or completed_at}
     _complete_job_record(fields)
     job.update(fields)
     scan.persist(job["id"], **fields)
 
 
-def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float) -> bool:
+def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float) -> bool:
     """Decide whether one enabled, non-terminal job fires this tick, persisting any repairs.
     Ordering matters: recover missing next_run_at, repair timezone shifts, re-arm stale-error
     recurring jobs; then once due: re-anchor stale cron instants, fast-forward missed recurring
@@ -6556,8 +6498,12 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     next_run = _restore_unclaimed_slot(job, scan) or job.get("next_run_at") or _recover_missing_next_run(job, scan)
     if not next_run:
         return False
+    # A pinned job's stored instant must be normalized into ITS zone: the cron repair and
+    # stale-lattice predicates below compare wall clocks, so the profile zone would make a due
+    # occurrence look future-dated and re-anchor past it (the job then never fires).
+    zone = jobs_time.zone_for_job(job)
     raw_next_run_dt = datetime.fromisoformat(next_run)
-    d = _DueJob(job, scan, next_run, raw_next_run_dt, _ensure_aware(raw_next_run_dt))
+    d = _DueJob(job, scan, next_run, raw_next_run_dt, _ensure_aware(raw_next_run_dt, zone))
     kind = d.kind
     recurring = kind in {"cron", "interval"}
     # Intentionally string-exact on raw stored values: trigger_job stamps the SAME isoformat string
@@ -6591,17 +6537,20 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if watermark:
         # Resume AFTER the newest completed occurrence, not at now: a slot between it and now
         # was genuinely missed and still flows through the ordinary catch-up policy below.
-        resumed = compute_next_run(d.schedule, watermark)
+        resumed = compute_next_run(d.schedule, watermark, timezone=job.get("timezone"))
         if not resumed:
             return False
         scan.persist(job["id"], next_run_at=resumed)
         job["next_run_at"] = next_run = d.next_run = resumed
         d.raw_next_run_dt = datetime.fromisoformat(resumed)
-        d.next_run_dt = _ensure_aware(d.raw_next_run_dt)
+        d.next_run_dt = _ensure_aware(d.raw_next_run_dt, zone)
     # After the watermark resume: a re-anchor from now would skip the make-up slots it restores.
     if kind == "cron" and not manual_run and _reanchor_changed_cron_expr(d):
         return False
-    if kind == "cron" and not manual_run and _repair_timezone_shifted_cron(d):
+    # The offset-repair path exists to rescue jobs that FOLLOW the profile zone across a zone
+    # change. A pinned job's instant legitimately carries its own offset, so repair can only
+    # misfire on it — skip it entirely.
+    if kind == "cron" and not manual_run and zone is None and _repair_timezone_shifted_cron(d):
         return False
     if not manual_run:  # a staggered restart re-fire is pending: leave its stamp alone
         d.next_run_dt = _rearm_stale_error_recurring(d)
@@ -6613,8 +6562,10 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
 
     if not manual_run and kind == "cron" and _reanchor_stale_cron(d):
         return False
-    grace = _compute_grace_seconds(d.schedule)
-    if not manual_run and recurring and _fast_forward_missed_recurring(d, grace):
+    grace = _compute_grace_seconds(d.schedule, job.get("grace_minutes"))
+    from cron.missed_runs import fast_forward_missed_recurring
+
+    if not manual_run and recurring and fast_forward_missed_recurring(d, grace):
         return False
     if kind == "once":
         if _retire_expired_oneshot(d, manual_run) or _oneshot_dispatch_limit_reached(job, scan):
@@ -6659,7 +6610,7 @@ def _evaluate_due_job(job: Dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     return True
 
 
-def _outage_oneshot_waits_in_other_lane(raw_jobs: List[Dict[str, Any]], lane: str) -> bool:
+def _outage_oneshot_waits_in_other_lane(raw_jobs: list[dict[str, Any]], lane: str) -> bool:
     """Whether a one-shot this *lane*'s scan did not look at is still due from a store outage: the
     recovery window must stay open until its own lane has scanned it."""
     from cron.lanes import job_lane
@@ -6676,7 +6627,7 @@ def _outage_oneshot_waits_in_other_lane(raw_jobs: List[Dict[str, Any]], lane: st
     return False
 
 
-def _get_due_jobs_locked(lane: str = "all") -> List[Dict[str, Any]]:
+def _get_due_jobs_locked(lane: str = "all") -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.lanes import job_lane
 
@@ -6700,7 +6651,7 @@ def _get_due_jobs_locked(lane: str = "all") -> List[Dict[str, Any]]:
         jobs = [j for j in jobs if job_lane(j) == lane]
 
     due = []
-    requeue_fired: List[Any] = []
+    requeue_fired: list[Any] = []
     for job in jobs:
         # Per-job containment: one malformed record must never abort the whole scan. Normalization
         # above repairs known shapes; this catches FUTURE variants so healthy siblings still
@@ -6755,14 +6706,14 @@ def _get_due_jobs_locked(lane: str = "all") -> List[Dict[str, Any]]:
 
 
 # Last-warned monotonic time per one-shot id for _warn_overdue_oneshots_not_due.
-_overdue_oneshot_warned: Dict[str, float] = {}
+_overdue_oneshot_warned: dict[str, float] = {}
 _OVERDUE_ONESHOT_WARN_INTERVAL_SECONDS = 600.0
 
 
 def _warn_overdue_oneshots_not_due(
-    jobs: List[Dict[str, Any]],
-    due: List[Dict[str, Any]],
-    removed_ids: Set[str],
+    jobs: list[dict[str, Any]],
+    due: list[dict[str, Any]],
+    removed_ids: set[str],
     now: datetime,
 ) -> None:
     """Name the reason a past-due, never-run one-shot was left out of this scan.
@@ -6884,7 +6835,7 @@ def _canonical_skill_ref(raw: Any) -> str:
     return value.strip().lstrip("/")
 
 
-def referenced_skill_names() -> Set[str]:
+def referenced_skill_names() -> set[str]:
     """Skill names referenced by ANY cron job, deliberately including paused/disabled ones (resuming
     must still find them); the curator protects these from inactivity archival. Canonicalized as the
     scheduler does, so absolute paths are protected too. A corrupt store yields an empty set."""
@@ -6903,8 +6854,8 @@ def referenced_skill_names() -> Set[str]:
 
 
 def rewrite_skill_refs(
-    consolidated: Optional[Dict[str, str]] = None, pruned: Optional[List[str]] = None,
-) -> Dict[str, Any]:
+    consolidated: Optional[dict[str, str]] = None, pruned: Optional[list[str]] = None,
+) -> dict[str, Any]:
     """Rewrite cron job skill references after a curator consolidation pass (a job listing a
     consolidated/pruned skill would otherwise run without it). Consolidated names map to their
     umbrella target without duplication, pruned names are dropped, ordering is preserved, and the
@@ -6919,14 +6870,14 @@ def rewrite_skill_refs(
 
     with _jobs_lock():
         jobs = load_jobs()
-        rewrites: List[Dict[str, Any]] = []
+        rewrites: list[dict[str, Any]] = []
         for job in jobs:
             skills_before = _normalize_skill_list(job.get("skill"), job.get("skills"))
             if not skills_before:
                 continue
-            mapped: Dict[str, str] = {}
-            dropped: List[str] = []
-            new_skills: List[str] = []
+            mapped: dict[str, str] = {}
+            dropped: list[str] = []
+            new_skills: list[str] = []
             for name in skills_before:
                 if name in consolidated:
                     target = consolidated[name]

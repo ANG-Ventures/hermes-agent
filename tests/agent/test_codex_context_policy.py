@@ -229,7 +229,8 @@ def test_large_policy_no_272k_autoraise_or_banner_for_bare_eligible(large, model
 
 @pytest.mark.parametrize("model", ["gpt-5.6-sol", "gpt-5.4", "gpt-daybreak-blue-latest"])
 def test_advertised_policy_bare_eligible_keeps_272k_autoraise_and_banner(advertised, model):
-    from agent.agent_init import _build_codex_gpt5_autoraise_notice, _resolve_compression_threshold
+    from agent.agent_init import _resolve_compression_threshold
+    from agent.agent_init_compression_notice import _build_codex_gpt5_autoraise_notice
     from agent.auxiliary_client import _compression_threshold_for_model
 
     cthresh = _compression_threshold_for_model(model, "openai-codex")

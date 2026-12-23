@@ -234,6 +234,15 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
             ('+', 'last_turn_usage_unknown', 'last_turn_cache_write_tokens_unknown'),
         )),
         ('36 2026-10-16T08:30Z t_91b6a4c4', (('+', 'system_prompt_static_len', 'tool_names'),)),
+        # Upstream's 31-32, renumbered at the 2026-12-22 parity merge: fork stores already hold the
+        # fork columns above, so an upgrade appends these after them.
+        # Runtime-authority columns (unified gateway runtime, PR #106742).
+        ('37 2026-09-08T18:45Z 0695b12b4c', (
+            ('+', 'runtime_revision', 'id'),
+            ('+', 'runtime_generation', 'runtime_revision'),
+        )),
+        # GW-18 (package 10, #140968): write-side revision a transcript-derived cache keys on.
+        ('38 2026-10-18T10:11Z 1fc1999769', (('+', 'transcript_revision', 'system_prompt_static_len'),)),
         ),
     ),
     "messages": _TableHistory(

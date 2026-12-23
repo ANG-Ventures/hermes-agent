@@ -1,0 +1,31 @@
+{
+ "lane": "15",
+ "card": "t_cfc5a8a0",
+ "resolved": [
+  "tests/gateway/test_async_delegation_session_binding.py",
+  "tests/hermes_cli/test_finite_chat_delegation.py",
+  "tests/tools/test_delegate_child_cache_ttl.py",
+  "tools/checkpoint_manager.py",
+  "tools/delegate_tool_child_run.py",
+  "tools/delegate_tool_dispatch.py",
+  "tools/delegate_tool_registry.py",
+  "tools/delegation_live_log.py",
+  "tools/process_registry_checkpoint.py",
+  "tools/spill_safety.py",
+  "tools/process_registry_notifications.py",
+  "tools/delegate_tool_config.py",
+  "tools/process_registry.py",
+  "tools/delegate_tool.py",
+  "tools/async_delegation.py"
+ ],
+ "deleted": [],
+ "extra_edits": [],
+ "followups": [
+  "hermes_cli/config_defaults.py (lane 12) needs `delegation.gateway_mode: \"background\"` (line 1659 in the staged file) and `terminal.process_wait_auto_notify: False` (line 421). The code already behaves that way when the keys are unset; the table would show the wrong value.",
+  "cli-config.yaml.example line 538 shows `process_wait_auto_notify: true`; it should be false or commented out.",
+  "website/docs/user-guide/features/delegation.md (lane 16), website/docs/user-guide/configuration.md and website/docs/user-guide/features/tools.md describe upstream's defaults for these two keys.",
+  "tests/gateway/test_gateway_delegation_mode.py and tests/tools/test_process_wait_auto_notify.py (no lane) pin upstream's defaults. The cases that leave the key unset need `gateway_mode: auto` or `process_wait_auto_notify: true` set explicitly.",
+  "tests/tools/test_delegation_route_fields.py (no lane) captures children by patching `tools.delegate_tool._run_batch`, which the fork's path does not call. Capture at `_run_single_child` instead. The other new delegation backend tests should be checked for the same patch.",
+  "tools/terminal_tool.py (lane 08) must keep the fork's `release_delegate_shell_scope`; `delegate_tool.py` imports it when a child ends."
+ ]
+}

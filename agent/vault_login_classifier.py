@@ -23,6 +23,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+import itertools
 
 LOGIN_AUTOFILL_TOKENS = ("username", "email", "tel", "current-password")
 
@@ -75,7 +76,7 @@ class LoginControl:
     max_length: Optional[int] = None
 
     @classmethod
-    def from_dict(cls, raw: Dict[str, Any]) -> "LoginControl":
+    def from_dict(cls, raw: dict[str, Any]) -> LoginControl:
         form_index = raw.get("formIndex", raw.get("form_index"))
         max_length = raw.get("maxLength", raw.get("max_length"))
         return cls(
@@ -134,12 +135,12 @@ _RE_OTP = re.compile(
 )
 
 
-def classify_otp_controls(controls: List[LoginControl]) -> List[ClassifiedLoginControl]:
+def classify_otp_controls(controls: list[LoginControl]) -> list[ClassifiedLoginControl]:
     """The controls that take a second-factor code. ``autocomplete=one-time-code`` is authoritative;
     otherwise a text/tel/number input whose name/label says code/OTP/2FA/verification. Some sites split
     the code into one input per digit (``maxlength=1`` boxes): they are returned in DOM order and the
     fill spreads the code across them."""
-    out: List[ClassifiedLoginControl] = []
+    out: list[ClassifiedLoginControl] = []
     for c in controls:
         tokens = c.autocomplete.lower().split()
         if "one-time-code" in tokens:
@@ -153,9 +154,9 @@ def classify_otp_controls(controls: List[LoginControl]) -> List[ClassifiedLoginC
 
 
 def select_password_fill(
-    classified: List[ClassifiedLoginControl],
+    classified: list[ClassifiedLoginControl],
     password: str,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Select the single best current-password control to fill.
 
     The vault fill path is password-only: the identifier is agent-visible
@@ -167,9 +168,7 @@ def select_password_fill(
     passwords = [c for c in classified if c.token == "current-password"]
     if not passwords or not password:
         return []
-    best_password = sorted(
-        passwords, key=lambda c: (-c.score, c.control.index)
-    )[0]
+    best_password = min(passwords, key=lambda c: (-c.score, c.control.index))
     return [
         {
             "index": best_password.control.index,
@@ -195,8 +194,8 @@ def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLogin
     return None
 
 
-def select_checkout_fills(classified: List[ClassifiedLoginControl], secret: Dict[str, str],
-                          field_tokens: Dict[str, str]) -> List[Dict[str, Any]]:
+def select_checkout_fills(classified: list[ClassifiedLoginControl], secret: dict[str, str],
+                          field_tokens: dict[str, str]) -> list[dict[str, Any]]:
     """Map a payment/address secret payload onto the best control per autocomplete token.
 
     ``field_tokens`` is ``PAYMENT_FIELDS`` / ``ADDRESS_FIELDS`` (agent/vault_store.py). A combined
@@ -204,10 +203,10 @@ def select_checkout_fills(classified: List[ClassifiedLoginControl], secret: Dict
     month/year fills. Returns ``[{"index", "token", "value"}]``: one control per token, highest
     score then DOM order.
     """
-    values: Dict[str, str] = {tok: secret[f] for f, tok in field_tokens.items() if secret.get(f)}
+    values: dict[str, str] = {tok: secret[f] for f, tok in field_tokens.items() if secret.get(f)}
     if "cc-exp-month" in values and "cc-exp-year" in values:
         values["cc-exp"] = f"{values['cc-exp-month'].zfill(2)}/{values['cc-exp-year'][-2:]}"
-    fills: List[Dict[str, Any]] = []
+    fills: list[dict[str, Any]] = []
     for token, value in values.items():
         candidates = sorted((c for c in classified if c.token == token), key=lambda c: (-c.score, c.control.index))
         if candidates:
@@ -225,7 +224,7 @@ def select_checkout_fills(classified: List[ClassifiedLoginControl], secret: Dict
 INSPECTION_STAMP_ATTR = "data-hermes-vault-slot"
 
 
-def build_otp_fills(otp_controls: List[ClassifiedLoginControl], code: str) -> List[Dict[str, Any]]:
+def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> list[dict[str, Any]]:
     """One fill per box. Default: the single best-scoring code field takes the whole code.
 
     Per-digit entry only when the page unmistakably uses it: exactly len(code) OTP controls that are all
@@ -236,7 +235,7 @@ def build_otp_fills(otp_controls: List[ClassifiedLoginControl], code: str) -> Li
     boxes = sorted((c for c in otp_controls if c.control.max_length == 1), key=lambda c: c.control.index)
     if (len(boxes) == len(code)
             and len({b.control.form_index for b in boxes}) == 1
-            and all(b.control.index - a.control.index == 1 for a, b in zip(boxes, boxes[1:]))):
+            and all(b.control.index - a.control.index == 1 for a, b in itertools.pairwise(boxes))):
         return [{"index": b.control.index, "token": "one-time-code", "value": ch} for b, ch in zip(boxes, code)]
     return [{"index": best.control.index, "token": "one-time-code", "value": code}]
 
@@ -252,9 +251,11 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
   // left the origin in between.
   // A same-origin frame is walked only while it RENDERS: a display:none, visibility:hidden, opacity:0 or
   // under-10px frame is where an invisible credential sink would sit, so its inputs are never stamped.
+  // Up through shadow hosts too: a frame inside a shadow root is hidden when its host is.
+  const parentOf = (n) => n.parentElement || n.getRootNode().host || null;
   const frameShown = (frame) => {
     const v = frame.ownerDocument.defaultView;
-    for (let n = frame; n; n = n.parentElement) {
+    for (let n = frame; n; n = parentOf(n)) {
       const st = v.getComputedStyle(n);
       if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
     }
@@ -262,18 +263,27 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
     return r.width >= 10 && r.height >= 10;
   };
   const origin = window.location.origin;
+  // Shadow-piercing collect: many logins (Home Assistant, custom-element SPAs) render their
+  // form inside a shadow root, where document.querySelectorAll never sees it. Walk every
+  // element (shadow hosts can be anything, not just inputs) and recurse into open shadow roots.
+  // Forms are collected in the same walk: document.forms misses a <form> inside a shadow root, which
+  // would leave its controls ungrouped (formIndex null) and merge split OTP boxes across forms.
+  const elements = [];
+  const forms = [];
   const docs = [document];
-  for (let i = 0; i < docs.length; i++) {
-    for (const frame of Array.from(docs[i].querySelectorAll("iframe, frame"))) {
-      let child = null;
-      try { if (origin !== "null" && frame.contentWindow.location.origin === origin) child = frame.contentDocument; } catch (e) { child = null; }
-      if (!child || !frameShown(frame)) continue;
-      frame.setAttribute("data-hermes-vault-frame", nonce);
-      docs.push(child);
+  const walk = (root) => {
+    for (const e of root.querySelectorAll("*")) {
+      if (e.tagName === "INPUT" || e.tagName === "SELECT") elements.push(e);
+      else if (e.tagName === "FORM") forms.push(e);
+      else if (e.tagName === "IFRAME" || e.tagName === "FRAME") {
+        let child = null;
+        try { if (origin !== "null" && e.contentWindow.location.origin === origin) child = e.contentDocument; } catch (err) { child = null; }
+        if (child && frameShown(e)) { e.setAttribute("data-hermes-vault-frame", nonce); docs.push(child); }
+      }
+      if (e.shadowRoot) walk(e.shadowRoot);
     }
-  }
-  const elements = docs.flatMap((d) => Array.from(d.querySelectorAll("input, select")));
-  const forms = docs.flatMap((d) => Array.from(d.forms));
+  };
+  for (let i = 0; i < docs.length; i++) walk(docs[i]);
   elements.forEach((element, index) => element.setAttribute("data-hermes-vault-slot", nonce + ":" + index));
   const out = elements.flatMap((element, index) => {
     if (element.disabled || element.readOnly) return [];
@@ -283,7 +293,7 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
     const labels = element.labels ? Array.from(element.labels, (l) => l.textContent || "") : [];
     const ariaText = (element.getAttribute("aria-labelledby") || "")
       .split(/\\s+/).filter(Boolean)
-      .map((id) => { const n = element.ownerDocument.getElementById(id); return n ? (n.textContent || "") : ""; })
+      .map((id) => { const r = element.getRootNode(); const n = (r.getElementById ? r.getElementById(id) : null) || element.ownerDocument.getElementById(id); return n ? (n.textContent || "") : ""; })
       .join(" ");
     const resolvedFormIndex = element.form ? forms.indexOf(element.form) : -1;
     return [{
@@ -306,7 +316,7 @@ _LOGIN_CONTROL_INSPECTION_JS_TEMPLATE = """(() => {
 })()"""
 
 
-def build_fill_js(fills: List[Dict[str, Any]], expected_origin: str, nonce: str = "") -> str:
+def build_fill_js(fills: list[dict[str, Any]], expected_origin: str, nonce: str = "") -> str:
     """Build a JS expression that fills the selected controls and reports only a count. The
     returned expression never echoes the values back.
 
@@ -339,20 +349,37 @@ _FILL_JS_TEMPLATE = """(() => {
   // A same-origin frame is walked only while it RENDERS: a display:none, visibility:hidden, opacity:0 or
   // under-10px frame is where an invisible credential sink would sit, so its inputs are never stamped.
   // A walked frame that has since been hidden refuses the fill like one that navigated.
+  // Up through shadow hosts too: a frame inside a shadow root is hidden when its host is.
+  const parentOf = (n) => n.parentElement || n.getRootNode().host || null;
   const frameShown = (frame) => {
     const v = frame.ownerDocument.defaultView;
-    for (let n = frame; n; n = n.parentElement) {
+    for (let n = frame; n; n = parentOf(n)) {
       const st = v.getComputedStyle(n);
       if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
     }
     const r = frame.getBoundingClientRect();
     return r.width >= 10 && r.height >= 10;
   };
+  // Stamped controls and frames may live inside a shadow root (see the inspection script's walk): a
+  // document's roots are the document and every open shadow root in it.
+  const rootsOf = (doc) => {
+    const out = [];
+    (function walk(root) {
+      out.push(root);
+      for (const e of root.querySelectorAll("*")) if (e.shadowRoot) walk(e.shadowRoot);
+    })(doc);
+    return out;
+  };
   const docs = [document];
   const touched = [document];
+  const roots = [];         // every root of every same-origin document (stamps are stripped from all of them)
+  const shownRoots = [];    // roots of the documents that render: the only ones a control is filled in
   let frameMoved = null;
   for (let i = 0; i < touched.length; i++) {
-    for (const frame of Array.from(touched[i].querySelectorAll("iframe, frame"))) {
+    const here = rootsOf(touched[i]);
+    roots.push(...here);
+    if (docs.includes(touched[i])) shownRoots.push(...here);
+    for (const frame of here.flatMap((r) => Array.from(r.querySelectorAll("iframe, frame")))) {
       let child = null;
       let found = null;
       try { found = frame.contentWindow.location.origin; if (found === expectedOrigin) child = frame.contentDocument; } catch (e) { found = "cross-origin frame"; }
@@ -362,7 +389,8 @@ _FILL_JS_TEMPLATE = """(() => {
       else if (walked) frameMoved = frameMoved || (child ? "frame:hidden" : "frame:" + (found || "unknown"));
     }
   }
-  const strip = () => touched.forEach((d) => {
+  const find = (selector) => shownRoots.flatMap((r) => Array.from(r.querySelectorAll(selector)));
+  const strip = () => roots.forEach((d) => {
     d.querySelectorAll("[data-hermes-vault-slot]").forEach((n) => n.removeAttribute("data-hermes-vault-slot"));
     d.querySelectorAll("[data-hermes-vault-frame]").forEach((n) => n.removeAttribute("data-hermes-vault-frame"));
   });
@@ -373,8 +401,7 @@ _FILL_JS_TEMPLATE = """(() => {
   let filled = 0;
   const norm = (t) => String(t || "").trim().toLowerCase();
   for (const f of fills) {
-    let el = null;
-    for (const d of docs) { el = d.querySelector('[data-hermes-vault-slot="' + nonce + ':' + f.index + '"]'); if (el) break; }
+    const el = find('[data-hermes-vault-slot="' + nonce + ':' + f.index + '"]')[0];
     if (!el || (f.token === "current-password" && el.type !== "password")) continue;
     const view = el.ownerDocument.defaultView;
     if (!view) continue;
@@ -386,7 +413,7 @@ _FILL_JS_TEMPLATE = """(() => {
       if (el.tagName === "SELECT") {
         const want = norm(f.value);
         const opt = Array.from(el.options).find((o) => [o.value, o.textContent].some((t) => norm(t) === want || norm(t) === want.replace(/^0/, "")));
-        if (opt) { el.value = opt.value; el.dispatchEvent(new view.Event("change", { bubbles: true })); filled += 1; }
+        if (opt) { el.value = opt.value; el.dispatchEvent(new view.Event("change", { bubbles: true, composed: true })); filled += 1; }
         continue;
       }
       el.focus();
@@ -394,8 +421,9 @@ _FILL_JS_TEMPLATE = """(() => {
       const setter = Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value");
       // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
       if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
-      el.dispatchEvent(new view.InputEvent("input", { bubbles: true, inputType: "insertText" }));
-      el.dispatchEvent(new view.Event("change", { bubbles: true }));
+      // composed: a component listening on its shadow host must see the value change too.
+      el.dispatchEvent(new view.InputEvent("input", { bubbles: true, composed: true, inputType: "insertText" }));
+      el.dispatchEvent(new view.Event("change", { bubbles: true, composed: true }));
       if (el.value.length > 0) filled += 1;
     } catch (e) { /* skip */ }
   }

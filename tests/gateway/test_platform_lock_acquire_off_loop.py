@@ -45,7 +45,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gateway import status
+from gateway import status, status_scoped_locks
 from gateway.platforms.base import BasePlatformAdapter
 
 
@@ -427,7 +427,7 @@ async def test_cancelling_the_acquire_does_not_leak_the_scoped_lock(monkeypatch)
         held.discard((scope, identity))
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
-    monkeypatch.setattr(status, "release_scoped_lock", _fake_release)
+    monkeypatch.setattr(status_scoped_locks, "release_scoped_lock", _fake_release)
 
     adapter = _adapter()
     task = asyncio.ensure_future(
@@ -503,7 +503,7 @@ async def test_a_failing_worker_still_surfaces_as_cancellation(monkeypatch):
         raise RuntimeError("takeover marker write failed")
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
-    monkeypatch.setattr(status, "release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(status_scoped_locks, "release_scoped_lock", lambda scope, identity: None)
 
     adapter = _adapter()
     task = asyncio.ensure_future(adapter._acquire_platform_lock_async("s", "i", "d"))
@@ -557,7 +557,7 @@ async def test_the_orphan_drain_does_not_delete_a_retry_connects_live_lock(
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     adapter = _adapter()
@@ -616,7 +616,7 @@ async def test_a_second_cancel_during_the_drain_still_does_not_orphan_the_lock(
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     adapter = _adapter()
@@ -676,7 +676,7 @@ async def test_the_drain_does_not_release_while_a_sibling_acquisition_is_live(
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     adapter = _adapter()
@@ -820,7 +820,7 @@ async def test_the_drain_releases_even_when_an_unrelated_connect_churned_the_pai
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     adapter = _adapter()
@@ -900,7 +900,7 @@ async def test_teardown_after_a_cancelled_acquire_does_not_release_twice(
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     adapter = _adapter()
@@ -985,7 +985,7 @@ def _held_registry(monkeypatch, held: "set[tuple[str, str]]"):
             held.discard((scope, identity))
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _acquire)
-    monkeypatch.setattr(status, "release_scoped_lock", _release)
+    monkeypatch.setattr(status_scoped_locks, "release_scoped_lock", _release)
     return _acquire, _release
 
 
@@ -1029,7 +1029,7 @@ def test_a_concurrent_acquire_cannot_wipe_a_live_holders_record(monkeypatch):
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _acquire)
     monkeypatch.setattr(
-        status, "release_scoped_lock", lambda s, i: held.discard((s, i))
+        status_scoped_locks, "release_scoped_lock", lambda s, i: held.discard((s, i))
     )
 
     parked_adapter = _adapter()

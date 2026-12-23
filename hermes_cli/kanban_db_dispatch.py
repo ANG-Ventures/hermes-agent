@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Iterable
+from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import Union
@@ -33,10 +34,8 @@ if TYPE_CHECKING:
 # After this many consecutive non-success attempts on a task/profile the
 # dispatcher parks the task in ``blocked`` with a reason — prevents retry storms.
 from hermes_cli.kanban_dispatch_defaults import DEFAULT_FAILURE_LIMIT
-
-# Worker log files larger than this at spawn time are rotated.
-DEFAULT_LOG_ROTATE_BYTES = 2 * 1024 * 1024   # 2 MiB
-DEFAULT_LOG_BACKUP_COUNT = 1
+from hermes_cli.kanban_worker_log import rotate_worker_log as _rotate_worker_log
+from hermes_cli.kanban_worker_log import worker_log_rotation_config
 
 # Keep a little wall-clock budget for the worker to observe a terminal timeout
 # and make a terminal board call (kanban_block/kanban_complete/kanban_request_review)
@@ -546,7 +545,7 @@ class DispatchResult:
     printing a bare ``Spawned: 0`` (t_f78d1938)."""
 
 
-def describe_suppression(results: Iterable[Optional["DispatchResult"]]) -> str:
+def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
     ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
@@ -584,12 +583,12 @@ def describe_suppression(results: Iterable[Optional["DispatchResult"]]) -> str:
 # leaves in its own log (``KANBAN_WORKER_EXIT_TRAILER``).
 _RECENT_WORKER_EXIT_TTL_SECONDS = 600
 _RECENT_WORKER_EXITS_MAX = 4096
-_recent_worker_exits: "dict[int, tuple]" = {}  # pid -> (code, wall, boot evidence)
+_recent_worker_exits: dict[int, tuple] = {}  # pid -> (code, wall, boot evidence)
 
 # Windows has no ``waitpid(-1)``: a child's exit code is only recoverable
 # through a live handle, so ``_default_spawn`` parks each worker's ``Popen``
 # here (Windows only) and ``reap_worker_zombies`` polls it. Entry: ``pid -> Popen``.
-_live_worker_procs: "dict[int, subprocess.Popen]" = {}
+_live_worker_procs: dict[int, subprocess.Popen] = {}
 
 
 def _wait_status_from_returncode(returncode: int) -> int:
@@ -606,7 +605,7 @@ def _record_worker_exit(pid: int, raw_status: int) -> None:
     _kb._record_worker_returncode(pid, code)
 
 
-def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
+def _classify_worker_exit(pid: int) -> tuple[str, Optional[int]]:
     """Classify a recently-reaped worker by pid.
 
     Returns ``(kind, code)`` where ``kind`` is one of:
@@ -656,7 +655,7 @@ def _classify_worker_exit(pid: int) -> "tuple[str, Optional[int]]":
     return ("nonzero_exit", code)
 
 
-def _exit_code_kind(code: int) -> "tuple[str, int]":
+def _exit_code_kind(code: int) -> tuple[str, int]:
     """``(kind, code)`` for a worker's exit code, however it was observed."""
     if code == 0:
         return ("clean_exit", 0)
@@ -709,7 +708,7 @@ SYSTEM_INTERRUPT_EXIT_CODE = 130
 _SYSTEM_INTERRUPT_FREE_LIMIT = 3
 
 
-def _worker_log_system_interrupt(task_id: str, board: Optional[str] = None) -> "Optional[tuple[str, str]]":
+def _worker_log_system_interrupt(task_id: str, board: Optional[str] = None) -> Optional[tuple[str, str]]:
     """``(turn_exit_reason, issuer)`` when the current run's LAST exit trailer is ``rc=130``
     and the non-blank line directly before it names a system-issued stop; else None."""
     try:
@@ -742,7 +741,7 @@ def _system_interrupted_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
-def reap_worker_zombies() -> "list[int]":
+def reap_worker_zombies() -> list[int]:
     """Poll only our retained children, not other subsystems' subprocesses.
 
     Popen can report zero if an external reaper wins; the run-scoped receipt
@@ -1298,6 +1297,9 @@ def _terminate_reclaimed_worker(
         info["needs_attention"] = True
         return info
     except OSError:
+        # Already gone = successful termination (Windows reports an absent pid as a bare OSError, not
+        # ProcessLookupError). Leaving terminated=False would make the reclaim defer forever.
+        info["terminated"] = not _worker_alive(pid, started_at)
         return info
 
     for _ in range(10):
@@ -1835,15 +1837,18 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
     # Phase 1: signal every overdue worker before any network call.
     terminated: list[tuple] = []
     for row in rows:
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         lock = row["claim_lock"] or ""
         if not lock.startswith(host_prefix):
             continue
         # Runtime is per attempt: ``tasks.started_at`` records the FIRST start,
         # so retries must be measured from the active task_runs row.
-        elapsed = now - int(row["active_started_at"])
+        elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never kill
         limit = int(row["max_runtime_seconds"])
         if elapsed < limit:
             continue
@@ -1901,6 +1906,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
                 handback = None
         with _kb.write_txn(conn):
+            # Again under the write lock, after the kill wait: an interpreter that bound
+            # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
+                continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1990,15 +1999,18 @@ def detect_stale_running(
         "WHERE t.status = 'running'"
     ).fetchall()
 
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
     for row in rows:
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         if row["active_started_at"] is None:
             continue
-        elapsed = now - int(row["active_started_at"])
+        elapsed = now - (_kb._to_epoch(row["active_started_at"]) or now)  # unreadable clock: never reclaim
         if elapsed < stale_timeout_seconds:
             continue
 
-        last_hb = row["last_heartbeat_at"]
-        hb_age = (now - int(last_hb)) if last_hb is not None else None
+        last_hb = _kb._to_epoch(row["last_heartbeat_at"])
+        hb_age = (now - last_hb) if last_hb is not None else None
         if hb_age is not None and hb_age < _STALE_HEARTBEAT_GAP_SECONDS:
             continue
 
@@ -2026,6 +2038,9 @@ def detect_stale_running(
         with _kb.write_txn(conn):
             if _kb._dead_claim_release_voided(conn, tid, termination):
                 continue    # late worker evidence: the next tick re-judges it (t_bf2c4ade)
+            # Again under the write lock, after the termination wait (see enforce_max_runtime).
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=bool(termination.get("termination_attempted"))):
+                continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -2097,7 +2112,10 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
         "WHERE status = 'running' "
         "  AND (claim_lock IS NULL OR claim_expires IS NULL)"
     ).fetchall()
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
     for row in rows:
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         tid = row["id"]
         pid = row["worker_pid"]
         if pid and _kb._recorded_worker_alive(conn, tid, pid):
@@ -2132,6 +2150,8 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
                     )
             continue
         with _kbc.write_txn(conn):
+            if owner_reclaim_blocked(conn, tid):
+                continue
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
@@ -2145,7 +2165,7 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
             payload = {
                 "reason": "orphaned_running",
                 "claim_lock": row["claim_lock"],
-                "claim_expires": _kb._opt_int(row["claim_expires"]),
+                "claim_expires": _kb._to_epoch(row["claim_expires"]),
                 "worker_pid": int(pid) if pid else None,
                 "now": now,
             }
@@ -2218,6 +2238,9 @@ def _protocol_violation_streak(conn: sqlite3.Connection, task_id: str) -> int:
     existed.
     """
     return _kb._protocol_violation_history(conn, task_id)[0]
+
+
+WORKER_OUTPUT_SEP = " Worker's last output: "  # dead-worker error text: our words, then the worker's
 _PROTOCOL_VIOLATION_ERROR = (
     # Worker subprocess returned 0 but its task is still ``running`` in the DB — it exited without calling
     # ``kanban_complete`` / ``kanban_block`` / ``kanban_request_review``. Overwhelmingly the work itself succeeded and only the
@@ -2305,7 +2328,8 @@ class _DeadWorker:
 
 
 def _classify_dead_worker(
-    pid: int, claimer: Optional[str], *, task_id: Optional[str] = None, board: Optional[str] = None,
+    pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
+    board: Optional[str] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
@@ -2313,11 +2337,11 @@ def _classify_dead_worker(
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
     """
-    dead = _classify_dead_worker_exit(pid, claimer, task_id=task_id, board=board)
+    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
-            dead.error_text += f" Worker's last output: {worker_output!r}"
+            dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
     return dead
 
@@ -2325,20 +2349,24 @@ def _classify_dead_worker(
 def _classify_dead_worker_exit(
     pid: int,
     claimer: Optional[str],
+    exit_code=None,
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
-    The reap registry only knows children of THIS process; a per-tick dispatcher
-    reads the exit trailer the worker left in its log instead, so the same death
-    gets the same booking (protocol violation / rate-limit requeue / crash) as
-    under the gateway-embedded dispatcher. A worker that never reached its exit
-    epilogue (killed, OOM) leaves no trailer and stays a plain crash.
+    ``exit_code`` is the authority's exact-run result for a managed worker (a child of the
+    profile owner, never of this dispatcher, so it cannot be reaped here). Otherwise the reap
+    registry only knows children of THIS process; a per-tick dispatcher reads the exit trailer
+    the worker left in its log instead, so the same death gets the same booking (protocol
+    violation / rate-limit requeue / crash) as under the gateway-embedded dispatcher. A worker
+    that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash.
     """
     kind, code = _classify_worker_exit(pid)
-    if kind == "unknown" and task_id:
+    if exit_code is not None:
+        kind, code = _exit_code_kind(int(exit_code))
+    elif kind == "unknown" and task_id:
         logged = _worker_log_exit_code(task_id, board=board)
         if logged is not None:
             kind, code = _exit_code_kind(logged)
@@ -2413,20 +2441,28 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
+        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
                 continue
             # Launch-window grace so a freshly-spawned worker isn't reclaimed
             # before its PID is visible on /proc.
-            started_at = _kb._row_get(row, "started_at")
+            started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
             if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
                 continue
             if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
                 continue
+            # An ambiguous receipt holds the card while the attempt may still run; once nothing
+            # can be executing it (a dead bound interpreter, or a run that never bound one): crash.
+            if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
+                continue
 
             pid = int(row["worker_pid"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], task_id=row["id"], board=board)
+            # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
+            exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -2618,6 +2654,11 @@ def detect_crashed_workers(
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_kb._claimer_id().split(':', 1)[0]}:"
+        # Evidence of an owner-run attempt (upstream ``kanban.run``). A worker this dispatcher
+        # launched itself writes none of these events, so every read below is empty for it.
+        from hermes_cli.kanban_owner_recovery import (
+            _latest_run_event, managed_run_exit_code, owner_attempt_note, owner_reclaim_blocked,
+        )
         for row in rows:
             # Only check liveness for claims owned by this host.
             lock = row["claim_lock"] or ""
@@ -2649,8 +2690,14 @@ def detect_crashed_workers(
                     pid, row["id"], conn.execute("SELECT worker_started_at FROM tasks WHERE id = ?",
                                                  (row["id"],)).fetchone()[0], _process_fingerprint(pid))
                 continue
+            # An ambiguous owner receipt holds the card while the attempt may still run.
+            if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
+                continue
             kind, code = _kb._classify_run_exit(conn, row["id"], row["current_run_id"], pid)
-            if kind == "unknown":
+            managed_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
+            if managed_code is not None:
+                kind, code = _exit_code_kind(int(managed_code))
+            elif kind == "unknown":
                 # Neither the run receipt nor the reap registry (children of THIS
                 # process only) saw the exit: a per-tick ``hermes kanban dispatch``
                 # process reads the trailer the worker wrote to its own log, so the
@@ -2948,6 +2995,22 @@ def detect_crashed_workers(
                 if stderr_tail:
                     event_payload["stderr_tail"] = stderr_tail
 
+            # How the owner says its attempt ended (``apply_attempt_note``): a lost managed
+            # worker that exited 0 never finished its turn, so it is a crash, not a violation.
+            lost = _latest_run_event(conn, row["id"], "worker_lost")
+            note = owner_attempt_note(conn, row["id"], lost)
+            if note and not cohort_death:
+                event_payload["attempt_note"] = note
+                if lost:
+                    event_payload["worker_lost"] = lost
+                    if protocol_violation:
+                        protocol_violation = False
+                        event_payload.pop("protocol_violation", None)
+                        event_payload["exit_kind"] = kind
+                        event_kind = "crashed"
+                        error_text = f"pid {pid} exited cleanly after its managed worker was lost."
+                error_text += f" [{note}]"
+
             # Upstream #88603 / #46593: a clean exit or a crash carries the
             # worker's own last output so the board and the retry worker see
             # WHY instead of a bare label; a rate-limited / infra requeue and a
@@ -2955,7 +3018,7 @@ def detect_crashed_workers(
             if not rate_limited_exit and not cohort_death:
                 worker_output = _worker_final_output(row["id"], board=board)
                 if worker_output:
-                    error_text += f" Worker's last output: {worker_output!r}"
+                    error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
                     event_payload["worker_output"] = worker_output
 
             retry_status = _kb._retry_status_for_run(conn, row["id"])
@@ -3299,7 +3362,7 @@ def _record_task_failure(
     error: str,
     *,
     outcome: str,
-    failure_limit: int = None,
+    failure_limit: int | None = None,
     force_trip: bool = False,
     release_claim: bool = False,
     end_run: bool = False,
@@ -3578,6 +3641,7 @@ def _set_worker_pid(
     pid: int,
     *,
     run_id: Optional[int] = None,
+    claim_lock: Optional[str] = None,
     pool: Optional[str] = None,
     placement: Optional[dict] = None,
 ) -> bool:
@@ -3597,7 +3661,8 @@ def _set_worker_pid(
     -- that would overwrite a successor's pid -- and ``False`` is returned so
     the caller terminates the orphan. The ``spawned`` event is still recorded
     against the launching run so liveness checks can see the process.
-    Measured on t_09180e10: the spawn landed 5 s after a reclaim.
+    Measured on t_09180e10: the spawn landed 5 s after a reclaim. ``claim_lock``
+    (upstream) narrows the same fence to the claim that launched the process.
 
     The payload also records the process's clock-step-immune start token
     (``start_token``, see :func:`_pid_start_token`), read BEFORE the write
@@ -3654,8 +3719,8 @@ def _set_worker_pid(
         if run_id is not None:
             held = conn.execute(
                 "SELECT 1 FROM tasks WHERE id = ? AND status = 'running' "
-                "AND current_run_id = ?",
-                (task_id, int(run_id)),
+                "AND current_run_id = ? AND (? IS NULL OR claim_lock = ?)",
+                (task_id, int(run_id), claim_lock, claim_lock),
             ).fetchone()
             if held is None:
                 _kb._append_event(
@@ -3981,11 +4046,7 @@ def check_respawn_guard(
         (task_id,),
     ).fetchone()
     latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    failed_at: Optional[int] = (
-        int(latest_run["ended_at"])
-        if latest_run is not None and latest_run["ended_at"] is not None
-        else None
-    )
+    failed_at: Optional[int] = _kb._to_epoch(latest_run["ended_at"]) if latest_run is not None else None
     # An infrastructure spawn refusal (#114720) shares the cooldown: the host
     # condition is not the card's, so it retries forever, spaced, and never
     # reaches the breaker.
@@ -4086,24 +4147,12 @@ def check_respawn_guard(
     #    reclaim) is a deliberate "run it again" — honor it instead of
     #    deferring. Without this, a manual done→ready just sits there,
     #    silently held by the guard, until the window elapses.
-    cutoff = now - _RESPAWN_GUARD_SUCCESS_WINDOW
-    recent_completed = conn.execute(
-        "SELECT ended_at FROM task_runs "
-        "WHERE task_id = ? AND outcome IN " + _kb._SUCCESS_RUN_OUTCOMES_SQL + " AND ended_at >= ? "
-        "ORDER BY ended_at DESC LIMIT 1",
-        (task_id, cutoff),
-    ).fetchone()
-    if recent_completed:
-        completed_at = int(recent_completed["ended_at"] or 0)
-        requeued_after = conn.execute(
-            "SELECT 1 FROM task_events "
-            "WHERE task_id = ? AND created_at >= ? "
-            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed') "
-            "LIMIT 1",
-            (task_id, completed_at),
-        ).fetchone()
-        if not requeued_after:
-            return "recent_success"
+    success = max((t for t, _ in _rows_since(
+        conn, "task_runs", task_id, now - _RESPAWN_GUARD_SUCCESS_WINDOW,
+        "AND outcome IN " + _kb._SUCCESS_RUN_OUTCOMES_SQL)), default=None)
+    if success is not None and not any(_rows_since(
+            conn, "task_events", task_id, success, "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed')")):
+        return "recent_success"
 
     # 4. Recent GitHub PR comments. Guard while ANY referenced PR is open,
     #    unparseable, unqueryable, or beyond this tick's query budget. The
@@ -4112,17 +4161,14 @@ def check_respawn_guard(
     #    comment means the open PR is the fix-round target, not duplicate
     #    work. Worker dependency_wait followed by promotion grants the same
     #    one-shot continuation. Both are consumed by the next spawn.
-    pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
     assignee_row = conn.execute(
         "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     assignee = str(assignee_row["assignee"] or "") if assignee_row else ""
-    for c in conn.execute(
-        "SELECT body, created_at, author FROM task_comments WHERE task_id = ? AND created_at >= ?",
-        (task_id, pr_cutoff),
-    ).fetchall():
+    for commented_at, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
+                                       cols=", body, author", unreadable=now):  # duplicate-PR risk: fail closed
         body = _kb._lossy_text(c["body"]) or ""
         found = [match.group(0) for match in _RESPAWN_GUARD_PR_URL_RE.finditer(body)]
         if found:
@@ -4134,7 +4180,7 @@ def check_respawn_guard(
             # on it. Counting them held every merge-pass send-back behind
             # active_pr and paged #alerts (t_da538470).
             if c["author"] in {assignee, "kanban"} - {""}:
-                newest_pr_comment_at = max(newest_pr_comment_at, int(c["created_at"] or 0))
+                newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
     if pr_urls:
         if _kb._unused_operator_intent_after_pr(conn, task_id):
             return None
@@ -4144,13 +4190,10 @@ def check_respawn_guard(
         # that must now work on THAT PR — a closer or the implementer finishing
         # it, not a duplicate implementation (#111910).
         # Strictly after: a same-second tie stays guarded (fail closed).
-        handoff_events = conn.execute(
-            "SELECT kind, payload FROM task_events "
-            "WHERE task_id = ? AND created_at > ? "
-            "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')",
-            (task_id, newest_pr_comment_at),
-        ).fetchall()
-        if any(_is_handoff_event(e["kind"], e["payload"]) for e in handoff_events):
+        if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
+                conn, "task_events", task_id, newest_pr_comment_at,
+                "AND kind IN ('assigned', 'changes_requested', 'sendback', 'review_reopened')",
+                cols=", kind, payload", strict=True)):
             return None
         resolver = pr_state_resolver or _kb._PrStateResolver()
         for url in dict.fromkeys(pr_urls):
@@ -4197,6 +4240,24 @@ def check_respawn_guard(
             return "active_pr"
 
     return None
+
+
+_GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
+
+
+def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
+                cols: str = "", strict: bool = False, unreadable: Optional[int] = None) -> Iterator[tuple[int, Any]]:
+    """``(epoch, row)`` for ``task_id``'s ``table`` rows timed at/after ``since`` (after, if ``strict``).
+    SQLite sorts TEXT above every INTEGER, so the indexed range also returns every text stamp (written
+    outside the mutators, #97455); those are decided on their parsed epoch. An unreadable time is
+    dropped (never guards or lifts) unless the caller substitutes ``unreadable``."""
+    col = _GUARD_TIME_COLS[table]
+    sql = f"SELECT {col}{cols} FROM {table} WHERE task_id = ? {where} AND {col} {'>' if strict else '>='} ?"
+    for row in conn.execute(sql, (task_id, since)):
+        t = _kb._to_epoch(row[0])
+        t = unreadable if t is None else t
+        if t is not None and (t > since if strict else t >= since):
+            yield t, row
 
 
 def _is_handoff_event(kind: str, payload: Optional[str]) -> bool:
@@ -4557,7 +4618,7 @@ def _dispatch_once_steps(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Union[int, Mapping[str, Any], None] = None,
+    max_in_progress_per_profile: int | Mapping[str, Any] | None = None,
     spawn_paused: Optional[str] = None,
     spawn_limit: Optional[int] = None,
     reconcile_orphans: bool = True,
@@ -4746,7 +4807,7 @@ class PreviewUnavailable(RuntimeError):
     runs the mutating sweeps, which is exactly what a preview must never do. No tick ran."""
 
 
-def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> "DispatchResult":
+def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwargs) -> DispatchResult:
     """A dry-run tick that can never exclude a live one (t_31b96b29).
 
     Measured 2026-12-15 17:30:06: the gateway's default-board tick was skipped while a CLI
@@ -4791,7 +4852,7 @@ def _dispatch_preview(conn: sqlite3.Connection, *, board: Optional[str], **kwarg
     return result
 
 
-def _note_tick_lock(result: "DispatchResult", window, *, board: Optional[str], entry: str) -> None:
+def _note_tick_lock(result: DispatchResult, window, *, board: Optional[str], entry: str) -> None:
     """Record and log how long this tick held the board lock, per phase (t_f60f502f)."""
     result.lock_held_s = round(window.held_s(), 3)
     result.tick_phases_s = {k: round(v, 3) for k, v in sorted(window.phases.items())}
@@ -5396,7 +5457,7 @@ def _wait_key(payload: dict) -> tuple:
     return (code, payload.get("route"), payload.get("host"), _pr.keyed_detail(code, detail))
 
 
-def _wait_history(conn, tids: list, since_ts: int) -> "tuple[dict, dict]":
+def _wait_history(conn, tids: list, since_ts: int) -> tuple[dict, dict]:
     """One batched read per tick for the held cards: ``({tid: [(id,
     created_at, payload)] newest first}, {tid: last episode-end event id})``.
     The history holds each card's latest placement_wait plus every one inside
@@ -5837,7 +5898,7 @@ _WT_STRUCTURAL = frozenset({"concrete_target_path", "not_a_repo", "origin_not_gi
                             "origin_not_ours", "operator_pin", "own_tree_repo_mismatch"})
 
 
-def _wt_pin_hosts(row, board) -> "Optional[tuple]":
+def _wt_pin_hosts(row, board) -> Optional[tuple]:
     """The operator pin row's hosts for a worktree card's repo, or None (no pin, or no repo to read one from)."""
     if (row["workspace_kind"] or "scratch") != "worktree":
         return None
@@ -5916,7 +5977,7 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None,
                carry_budget=None,
                studio_on: Optional[bool] = None,
                studio_out: Optional[dict] = None,
-               advisory_out: Optional[dict] = None) -> "tuple[str, Optional[str]]":
+               advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
     """:func:`_route_row_base`, then t_9965b8d5: a ``local`` route stands only with a named Studio-only
     capability or structural fact (``studio_out[id]`` records it for the placement event); else it WAITS,
     ``studio_capability_only:<rule> (...)``. ``studio_on`` None = read the knob here (tests, one-off callers)."""
@@ -6087,7 +6148,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
                     pause_cache: Optional[dict] = None,
                     carry_budget=None, *, studio_on: bool = False,
                     wt_hold_out: Optional[dict] = None,
-                    advisory_out: Optional[dict] = None) -> "tuple[str, Optional[str]]":
+                    advisory_out: Optional[dict] = None) -> tuple[str, Optional[str]]:
     """One route per ready row (KWLB PRD 5.2.6/5.3): ``("pin", host)``,
     ``("portable", None)``, ``("local", rule)`` or ``("wait", reason)``.
     ``rules_out[id]`` gets the ``portable()`` rule (``pin``/``policy`` when
@@ -7197,7 +7258,7 @@ def admit_once(
     admit_floor=None,
     max_spawn: Optional[int] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Union[int, Mapping[str, Any], None] = None,
+    max_in_progress_per_profile: int | Mapping[str, Any] | None = None,
     failure_limit: int = DEFAULT_FAILURE_LIMIT,
     lock_wait_s: float = 30.0,
 ) -> DispatchResult:
@@ -7245,7 +7306,7 @@ def _dispatch_once_locked(
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
-    max_in_progress_per_profile: Union[int, Mapping[str, Any], None] = None,
+    max_in_progress_per_profile: int | Mapping[str, Any] | None = None,
     spawn_paused: Optional[str] = None,
     spawn_limit: Optional[int] = None,
     reconcile_orphans: bool = True,
@@ -9982,73 +10043,6 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     return parsed if parsed >= minimum else default
 
 
-def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, int]:
-    """Return ``(rotate_bytes, backup_count)`` for worker log rotation.
-    Defaults: rotate at 2 MiB, keep one backup (``.log.1``); both overridable
-    from ``config.yaml``.
-    """
-    if kanban_cfg is None:
-        try:
-            from hermes_cli.config import load_config
-
-            kanban_cfg = (load_config().get("kanban") or {})
-        except Exception:
-            kanban_cfg = {}
-    kanban_cfg = kanban_cfg or {}
-    max_bytes = _positive_int(kanban_cfg.get("worker_log_rotate_bytes"), DEFAULT_LOG_ROTATE_BYTES, minimum=1)
-    backup_count = _positive_int(kanban_cfg.get("worker_log_backup_count"), DEFAULT_LOG_BACKUP_COUNT, minimum=0)
-    return max_bytes, backup_count
-
-
-def _rotated_log_path(log_path: Path, generation: int) -> Path:
-    return log_path.with_suffix(log_path.suffix + f".{generation}")
-
-
-def _rotate_worker_log(
-    log_path: Path,
-    max_bytes: int,
-    backup_count: int = DEFAULT_LOG_BACKUP_COUNT,
-) -> None:
-    """Rotate ``<log>`` when it exceeds ``max_bytes``: ``<log>`` → ``<log>.1``,
-    older generations shift up to ``backup_count``.
-    """
-    try:
-        if not log_path.exists() or log_path.stat().st_size <= max_bytes:
-            return
-        # Same invariant as gc_worker_logs: the deletion audit is never
-        # removed by routine log maintenance. Today this function is only
-        # ever called on `<logs>/<task_id>.log` (kanban_db.py:14287), so
-        # this is unreachable -- but with backup_count=0 it does a bare
-        # unlink(), so if a future caller ever points it at the audit the
-        # record dies silently. Guarding the function is cheaper than
-        # trusting every future call site (card t_63fb42f9, round 7).
-        if _kb.is_deletion_audit_path(log_path):
-            return
-        if log_path.stat().st_size <= max_bytes:
-            return
-        backup_count = _positive_int(
-            backup_count,
-            DEFAULT_LOG_BACKUP_COUNT,
-            minimum=0,
-        )
-        if backup_count == 0:
-            log_path.unlink()
-            return
-        oldest = _rotated_log_path(log_path, backup_count)
-        with contextlib.suppress(OSError):
-            if oldest.exists():
-                oldest.unlink()
-        for generation in range(backup_count - 1, 0, -1):
-            src = _rotated_log_path(log_path, generation)
-            if not src.exists():
-                continue
-            with contextlib.suppress(OSError):
-                src.rename(_rotated_log_path(log_path, generation + 1))
-        log_path.rename(_rotated_log_path(log_path, 1))
-    except OSError:
-        pass
-
-
 def _module_hermes_argv() -> list[str]:
     """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
     console-script target — there is no top-level ``hermes`` package).
@@ -10276,7 +10270,6 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 _retagged_workspace_roots: set[str] = set()
 
-
 def _retag_legacy_worker_sessions(workspaces_root_path: str) -> None:
     """Reclaim pre-tag worker rows in state.db so they leave the session lists.
 
@@ -10347,8 +10340,7 @@ def _open_worker_log(task: Task, board: Optional[str]):
     log_dir = _kb.worker_logs_dir(board=board)
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / f"{task.id}.log"
-    rotate_bytes, backup_count = worker_log_rotation_config()
-    _rotate_worker_log(log_path, rotate_bytes, backup_count)
+    _rotate_worker_log(log_path, *worker_log_rotation_config())
     return open(log_path, "ab")
 
 
@@ -11017,14 +11009,14 @@ def _default_spawn(
     # the same remedy as the taskpolicy prefix. A bare Popen still raises
     # FileNotFoundError -> the RuntimeError below.
     try:
-        proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
+        proc = subprocess.Popen(
             spawn_cmd,
             cwd=_kb._kwh.worker_spawn_cwd(workspace),
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=subprocess.STDOUT,
             env=env,
-            start_new_session=True,
+            start_new_session=True,  # detached-spawn: ok — restart-safe kanban worker, must survive the dispatcher
             creationflags=subprocess.CREATE_NO_WINDOW if _kb._IS_WINDOWS else 0,
         )
     except FileNotFoundError:
@@ -11172,7 +11164,7 @@ def run_daemon(
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
-from hermes_cli import kanban_db_connect as _kbc  # noqa: E402
-from hermes_cli import kanban_db_workspace as _kbw  # noqa: E402
-from hermes_cli import kanban_delegations_board as _kdb  # noqa: E402
+from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_db_connect as _kbc
+from hermes_cli import kanban_db_workspace as _kbw
+from hermes_cli import kanban_delegations_board as _kdb

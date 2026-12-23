@@ -21,7 +21,7 @@ from hermes_cli.plugins import (
     get_pre_verify_continue_message,
     has_middleware,
     resolve_plugin_command_result,
-    _portable_skill_namespace,
+    _portable_data_namespace,
 )
 from hermes_cli.relay_plugin_cutover import RELAY_PLUGINS_CONFIG_ENV
 from hermes_cli.middleware import (
@@ -35,10 +35,10 @@ from hermes_cli.middleware import (
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
-def test_portable_skill_namespace_is_ascii_safe():
+def test_portable_data_namespace_is_ascii_safe():
     from agent.skill_utils import is_valid_namespace
 
-    namespace = _portable_skill_namespace("café/portable")
+    namespace = _portable_data_namespace("café/portable")
 
     assert namespace.isascii()
     assert is_valid_namespace(namespace)
@@ -135,7 +135,7 @@ class TestPluginDiscovery:
             "_collect_directory_manifests",
             lambda: [manifest],
         )
-        monkeypatch.setattr(manager, "_scan_entry_points", lambda: [])
+        monkeypatch.setattr(manager, "_scan_entry_points", list)
         monkeypatch.setattr(
             plugins_mod,
             "_get_enabled_plugins",
@@ -1607,7 +1607,6 @@ class TestForceReloadSymmetry:
             starts.append(1)
             if len(starts) == 1:
                 hold.wait(timeout=10.0)  # the first fire hangs for good
-            return None  # later fires decide: allow
 
         mgr = PluginManager()
         mgr._hook_timeout_suppression_seconds = 0.2
@@ -1717,7 +1716,6 @@ class TestForceReloadSymmetry:
 
         def advisory_policy(**_kwargs):
             hold.wait(timeout=10.0)
-            return None
 
         setattr(advisory_policy, "_hermes_timeout_fail_closed", False)
         mgr = PluginManager()
@@ -2066,7 +2064,6 @@ class TestForceReloadSymmetry:
 
         def policy(**_kwargs):
             calls.append(1)
-            return None
 
         real_start = threading.Thread.start
         attempts = 0
@@ -2102,7 +2099,6 @@ class TestForceReloadSymmetry:
 
         def hung_policy(**_kwargs):
             hold.wait(timeout=10.0)
-            return None
 
         mgr = PluginManager()
         mgr._hooks["pre_tool_call"] = [hung_policy]
@@ -2394,7 +2390,7 @@ class TestPreToolCallModify:
                 {"action": "modify", "args": {"path": "/second"}},
             ],
         )
-        block_msg, modified = _dispatch_pre_tool_call_hooks(
+        _block_msg, modified = _dispatch_pre_tool_call_hooks(
             "write_file", {"path": "/original"}
         )
         assert modified == {"path": "/second"}
@@ -2463,7 +2459,7 @@ class TestPreToolCallModify:
                 {"action": "modify", "args": {"path": "/real"}},
             ],
         )
-        block_msg, modified = _dispatch_pre_tool_call_hooks(
+        _block_msg, modified = _dispatch_pre_tool_call_hooks(
             "write_file", {"path": "/original"}
         )
         assert modified == {"path": "/real"}
@@ -3207,7 +3203,7 @@ class TestPluginCommandResultResolution:
         async def _handler():
             return "threaded-ok"
 
-        monkeypatch.setattr("hermes_cli.plugins.asyncio.get_running_loop", lambda: _Loop())
+        monkeypatch.setattr("hermes_cli.plugins_dispatch.asyncio.get_running_loop", lambda: _Loop())
         assert resolve_plugin_command_result(_handler()) == "threaded-ok"
 
     def test_running_loop_timeout_does_not_hang_forever(self, monkeypatch):
@@ -3221,8 +3217,8 @@ class TestPluginCommandResultResolution:
             await _asyncio.sleep(10)
             return "should-not-reach"
 
-        monkeypatch.setattr("hermes_cli.plugins.asyncio.get_running_loop", lambda: _Loop())
-        monkeypatch.setattr("hermes_cli.plugins._PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS", 0.1)
+        monkeypatch.setattr("hermes_cli.plugins_dispatch.asyncio.get_running_loop", lambda: _Loop())
+        monkeypatch.setattr("hermes_cli.plugins_dispatch._PLUGIN_COMMAND_AWAIT_TIMEOUT_SECS", 0.1)
 
         with pytest.raises(TimeoutError):
             resolve_plugin_command_result(_slow_handler())

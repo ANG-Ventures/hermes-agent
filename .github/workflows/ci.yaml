@@ -83,6 +83,10 @@ on:
         default: ''
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       release:
         description: 'Stable-release candidate run: force every applicability lane and make the aggregate gate strict (skipped required lanes fail).'
         required: false
@@ -156,6 +160,8 @@ jobs:
   vault-page-target:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
     uses: ./.github/workflows/vault-page-target.yml
+    with:
+      commit: ${{ inputs.commit }}
     permissions:
       contents: read
 
@@ -210,7 +216,7 @@ jobs:
       # candidate, i.e. unmerged PRs. tests/ci/test_trusted_gate_ref.py.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
       - name: Detect affected areas
         id: classify
         uses: ./.github/actions/detect-changes
@@ -285,13 +291,18 @@ jobs:
   # Lane-gated sub-workflows. Each runs in parallel after detect finishes.
   # Skipped workflows (if condition is false) don't spin up runners.
   #
+  # Fork: upstream also calls catalog-tests, remote-backends, blob-size-check and
+  # prompt-surface-diff here. They are workflow_dispatch-only on the fork and gate
+  # nothing (parity slice 2, ruling R5); classify_changes.py keeps the Python suite
+  # on for catalog-only diffs because of that.
+  #
   # The E2E suites (e2e, e2e-upgrade, both Desktop suites, and the two
   # Windows journeys in tests-os) take most of the larger-runner minutes.
   # On a pull request each runs only when the diff touches that suite or the
   # code it guards, or the PR carries the `run-e2e` label
   # (scripts/ci/classify_changes.py::_E2E_LANES). Every push to main runs
   # all of them, so a regression the path lists miss turns main red after
-  # the merge.
+  # the merge. (Upstream runs them only on a release or a dispatch.)
   # ─────────────────────────────────────────────────────────────────────
   tests:
     name: Python tests
@@ -301,6 +312,7 @@ jobs:
     if: needs.detect.outputs.python == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
     uses: ./.github/workflows/tests.yml
     with:
+      commit: ${{ inputs.commit }}
       # 2026-09-09: 12 -> 16. On the fork's hosted 4-vCPU runners every exit-143
       # "runner received a shutdown signal" death this week (9 jobs, 09-08..09-09)
       # hit a slice that had already run 412-784 s; the passing distribution is
@@ -348,6 +360,7 @@ jobs:
     if: needs.detect.outputs.hosted_os == 'true' && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true')
     uses: ./.github/workflows/tests-os.yml
     with:
+      commit: ${{ inputs.commit }}
       # The Windows lane spawns the real desktop-update hand-off script
       # (tests/test_desktop_update_windows_*.py) only when that surface
       # changed; unit-level platforms("windows") tests run whenever os_tests is on.
@@ -369,6 +382,7 @@ jobs:
     if: needs.detect.outputs.python == 'true' || needs.detect.outputs.frontend == 'true'
     uses: ./.github/workflows/lint.yml
     with:
+      commit: ${{ inputs.commit }}
       event_name: ${{ needs.detect.outputs.event_name }}
       python: ${{ needs.detect.outputs.python == 'true' }}
 
@@ -378,6 +392,7 @@ jobs:
     if: needs.detect.outputs.frontend == 'true'
     uses: ./.github/workflows/js-tests.yml
     with:
+      commit: ${{ inputs.commit }}
       # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
       # Off: the UI test shards skip and the apps/desktop check units are left out.
       desktop: ${{ needs.detect.outputs.desktop == 'true' }}
@@ -389,6 +404,8 @@ jobs:
     # changes used to run the TypeScript matrix and nothing that compiles them.
     if: needs.detect.outputs.rust == 'true'
     uses: ./.github/workflows/rust-tests.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   bootstrap-installer:
     name: Bootstrap installer
@@ -399,6 +416,7 @@ jobs:
     if: needs.detect.outputs.bootstrap == 'true'
     uses: ./.github/workflows/bootstrap-installer.yml
     with:
+      commit: ${{ inputs.commit }}
       hosted_os: ${{ needs.detect.outputs.hosted_os == 'true' }}
 
   e2e-desktop:
@@ -436,6 +454,8 @@ jobs:
     #   if: ${{ needs.detect.outputs.python_prod == 'true' || needs.detect.outputs.frontend == 'true' }}
     if: false
     uses: ./.github/workflows/e2e-desktop.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   e2e-desktop-core:
     name: Desktop core E2E
@@ -445,6 +465,8 @@ jobs:
     # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
     if: needs.detect.outputs.desktop == 'true' && needs.detect.outputs.e2e_desktop_core == 'true'
     uses: ./.github/workflows/e2e-desktop-core.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   e2e-desktop-update:
     name: Desktop update E2E
@@ -459,24 +481,32 @@ jobs:
     # desktop-ci: skipped on the fork by default (Ace 2026-10-03); flip CI_DESKTOP_JOBS=on to run; revisit at the next parity sync or when the desktop app is in use
     if: needs.detect.outputs.desktop == 'true' && needs.detect.outputs.e2e_desktop_update == 'true'
     uses: ./.github/workflows/e2e-desktop-update.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   docs-site:
     name: Docs Site
     needs: detect
     if: needs.detect.outputs.site == 'true'
     uses: ./.github/workflows/docs-site-checks.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   history-check:
     name: Deny unrelated histories
     needs: detect
     if: needs.detect.outputs.event_name == 'pull_request'
     uses: ./.github/workflows/history-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   contributor-check:
     name: Check contributors
     needs: detect
     if: needs.detect.outputs.python == 'true'
     uses: ./.github/workflows/contributor-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   uv-lockfile:
     name: Check uv.lock
@@ -488,48 +518,66 @@ jobs:
     # `.github/` change still forces it on via the classifier's fail-open.
     if: needs.detect.outputs.uv_lock == 'true'
     uses: ./.github/workflows/uv-lockfile-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   infographic-check:
     name: Check no committed infographics
     needs: detect
     uses: ./.github/workflows/infographic-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   profile-artifact-check:
     name: Profile artifact check
     needs: detect
     uses: ./.github/workflows/profile-artifact-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   icons-freshness-check:
     name: Icon assets freshness
     needs: detect
     uses: ./.github/workflows/icons-freshness-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   case-collision-check:
     name: Check no case-colliding filenames
     needs: detect
     uses: ./.github/workflows/case-collision-check.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   lazy-deps-guard:
     name: No production imports of the tools.lazy_deps stub
     needs: detect
     uses: ./.github/workflows/lazy-deps-guard.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   router-core-lints:
     name: Router Core lints (spawn-site, p0 label, queue loops)
     needs: detect
     uses: ./.github/workflows/router-core-lints.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   lockfile-diff:
     name: package-lock.json diff
     needs: detect
     if: needs.detect.outputs.event_name == 'pull_request' && needs.detect.outputs.npm_lock == 'true'
     uses: ./.github/workflows/lockfile-diff.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   docker-lint:
     name: Lint Docker scripts
     needs: detect
     if: needs.detect.outputs.docker_meta == 'true'
     uses: ./.github/workflows/docker-lint.yml
+    with:
+      commit: ${{ inputs.commit }}
 
   supply-chain:
     name: Supply-chain scan
@@ -537,6 +585,7 @@ jobs:
     if: needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.scan == 'true' || needs.detect.outputs.deps == 'true')
     uses: ./.github/workflows/supply-chain-audit.yml
     with:
+      commit: ${{ inputs.commit }}
       event_name: ${{ needs.detect.outputs.event_name }}
       scan: ${{ needs.detect.outputs.scan == 'true' }}
       deps: ${{ needs.detect.outputs.deps == 'true' }}
@@ -547,6 +596,7 @@ jobs:
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always() && needs.detect.outputs.event_name == 'pull_request' && (needs.detect.outputs.ci_review == 'true' || needs.detect.outputs.mcp_catalog == 'true' || needs.supply-chain.outputs.critical_findings == 'true')) }}
     uses: ./.github/workflows/review-labels.yml
     with:
+      commit: ${{ inputs.commit }}
       ci_review: ${{ needs.detect.outputs.ci_review == 'true' }}
       ci_review_files: ${{ needs.detect.outputs.ci_review_files }}
       mcp_catalog: ${{ needs.detect.outputs.mcp_catalog == 'true' }}
@@ -620,7 +670,7 @@ jobs:
       # run it here. needs-json comes from the expression context, not the tree.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.event.merge_group.base_ref || github.event.pull_request.base.sha || inputs.commit || github.sha }}
       - name: Evaluate job results
         id: evaluate
         # Shared with the stable orchestrator (scripts/ci/required_results.py
@@ -647,6 +697,9 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   ci-timings:
     name: CI timing report
+    permissions:
+      contents: read
+      actions: read # download completed jobs' cache transfer logs
     needs: [all-checks-pass]
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (always()) }}
     # GitHub API/cache/artifacts only; reserve pool slots for tests.
@@ -655,6 +708,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - name: Restore baseline cache (PR only)
         if: github.event_name == 'pull_request'
@@ -683,8 +738,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: ci-timings-html
         with:
-          name: ci-timings-report
           path: ci-timings-report.html
+          archive: false
           retention-days: 2
 
       - name: Build linked review status

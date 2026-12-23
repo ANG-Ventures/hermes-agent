@@ -594,7 +594,7 @@ def test_body_derived_description_of_escaping_skill_not_exposed(home, tmp_path):
     assert "privatefixturenote" not in json.dumps(payload)
     assert _names(ss.skill_search("privatefixturenote")) == []
     # The listing keeps its existing display behaviour.
-    assert any(s["description"].startswith("privatefixturenote") for s in st._find_all_skills())
+    assert any(s["description"].startswith("privatefixturenote") for s in st.find_all_skills())
 
 
 def test_swap_to_outside_symlink_between_listing_and_read_is_refused(home, tmp_path, monkeypatch):
@@ -943,8 +943,8 @@ def test_redirect_direct_view_of_old_name_unchanged(home, redirect_corpus):
     _set_config(home, search=True)
     viewed = json.loads(registry.dispatch("skill_view", {"name": "gateway-fd-leak-remediation"}))
     assert viewed["success"] is True and "Gateway fd leak remediation moved." in viewed["content"]
-    assert {s["name"] for s in st._find_all_skills()} >= _FD_STUBS | _CLOSEOUT_STUBS  # listing unchanged
-    assert all(not k.startswith("_") for s in st._find_all_skills() for k in s)
+    assert {s["name"] for s in st.find_all_skills()} >= _FD_STUBS | _CLOSEOUT_STUBS  # listing unchanged
+    assert all(not k.startswith("_") for s in st.find_all_skills() for k in s)
 
 
 def test_redirect_mapping_refreshes_with_scoped_index(home, redirect_corpus, monkeypatch):
@@ -1044,14 +1044,11 @@ def test_redirect_target_deleted_below_signature_serves_stub(home, monkeypatch):
     assert ss.build_skill_hints(q)[1] == ["current-procedure"]
     md = root / "ops" / "current-procedure" / "SKILL.md"
     saved = md.read_text()
-    index = ss._get_index()
-    md.unlink()
-    assert ss._get_index() is index  # same warm index: nothing rebuilt, no TTL lapse
+    md.unlink()  # upstream's tree signature (v0.23.0) sees this, so the index may rebuild here
     assert _names(ss.skill_search("kumquat", limit=3)) == ["old-procedure"]
     assert "current-procedure" not in ss.skill_search("kumquat", limit=3)
     assert ss.build_skill_hints(q) == ("", [])  # no automatic stale hint
     md.write_text(saved)
-    assert ss._get_index() is index
     assert _names(ss.skill_search("kumquat", limit=3)) == ["current-procedure"]
     assert ss.build_skill_hints(q)[1] == ["current-procedure"]
 

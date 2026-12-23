@@ -17,8 +17,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from gateway import run_notifications
 from gateway.config import Platform
 from gateway.run import GatewayRunner
+from tests.module_clock import install_module_clock
 from tools.process_registry import ProcessRegistry, ProcessSession
 
 
@@ -191,7 +193,7 @@ def test_json_outbox_drop_requires_proven_terminal_target(tmp_path, monkeypatch,
     _seed_json_outbox([event], tmp_path)
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
     # Merged vocabulary: a proven-terminal target is None (dropped with a durable receipt); a
     # consumer with no route for the event is False (retryable, outbox stays pending).
     assert asyncio.run(runner._deliver_completion_notification("finished", event)) is (None if gone_parent else False)
@@ -462,7 +464,7 @@ def test_terminal_receipt_failure_is_retryable_without_losing_sqlite_claim(tmp_p
     _seed_json_outbox([event], tmp_path)
     _persist_pending_completion(event)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
 
     def unavailable(*args, **kwargs):
         raise OSError("JSON store unavailable")
@@ -487,7 +489,7 @@ def test_json_receipts_run_off_the_gateway_event_loop(mode, tmp_path, monkeypatc
     _seed_json_outbox(events, tmp_path)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
     if mode == "terminal":
-        monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+        monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
     original = ad.acknowledge_outbox_event
     receipt_threads = []
 
@@ -537,12 +539,16 @@ def _completion_event(*, started_at, session_id="proc_reused"):
     }
 
 
-def _stop_after_sleeps(monkeypatch, runner, count):
+def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
+    """``minutes_apart``: each watcher tick is a minute later, so a refused retry's backoff is due."""
     sleep_calls = 0
+    clock = install_module_clock(monkeypatch, run_notifications) if minutes_apart else None
 
     async def _bounded_sleep(_delay):
         nonlocal sleep_calls
         sleep_calls += 1
+        if clock is not None:
+            clock.now += 60
         if sleep_calls >= count:
             runner._running = False
 
@@ -623,7 +629,7 @@ def test_failed_async_injection_is_retried_and_only_success_is_acked(
         handle_message=AdmittingHandler(side_effect=[RuntimeError("temporary"), None])
     )
     runner = _runner(adapter)
-    _stop_after_sleeps(monkeypatch, runner, count=3)
+    _stop_after_sleeps(monkeypatch, runner, count=3, minutes_apart=True)
 
     from tools import async_delegation
 
@@ -639,6 +645,30 @@ def test_failed_async_injection_is_retried_and_only_success_is_acked(
 
     assert adapter.handle_message.await_count == 2
     assert acknowledgements == ["deleg_duplicate"]
+
+
+def test_an_undeliverable_async_completion_is_parked_by_elapsed_time(monkeypatch, isolated_registry, caplog):
+    """Parked after about 30 minutes (operator ruling, parity slice 2). The retries back off up to a minute
+    apart, so a count (900) would hold it for about 15 hours."""
+    isolated = queue.Queue()
+    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    isolated.put(_async_event())
+    runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
+    offered = []
+
+    async def _refuse(group):
+        offered.append(run_notifications.time.monotonic())
+        return False
+
+    monkeypatch.setattr(runner, "_deliver_async_delegation_group", _refuse)
+    _stop_after_sleeps(monkeypatch, runner, count=45, minutes_apart=True)
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(runner._async_delegation_watcher(interval=0))
+
+    assert isolated.empty()
+    assert 1800 <= offered[-1] - offered[0] <= 1800 + 180  # one backoff step late at most
+    assert "parking until next boot" in caplog.text
 
 
 def _persist_pending_completion(event):
@@ -1356,7 +1386,7 @@ def test_failed_coalesced_async_batch_releases_claims_and_retries(
         handle_message=AdmittingHandler(side_effect=[RuntimeError("temporary"), None])
     )
     runner = _runner(adapter)
-    _stop_after_sleeps(monkeypatch, runner, count=3)
+    _stop_after_sleeps(monkeypatch, runner, count=3, minutes_apart=True)
 
     asyncio.run(runner._async_delegation_watcher(interval=0))
 
@@ -1492,6 +1522,14 @@ def test_watch_drain_retries_transport_failure(monkeypatch, isolated_registry):
     evt = dict(_completion_event(started_at=1), type="watch_match", pattern="READY", output="READY")
     isolated_registry.completion_queue.put(evt)
     _stop_after_sleeps(monkeypatch, runner, count=3)
+    # The refused event backs off (#140899): each watcher tick is a minute later, so the retry is due.
+    clock = install_module_clock(monkeypatch, run_notifications)
+    bounded_sleep = asyncio.sleep
+
+    async def minute_later(delay):
+        clock.now += 60
+        await bounded_sleep(delay)
+    monkeypatch.setattr(asyncio, "sleep", minute_later)
     asyncio.run(runner._async_delegation_watcher(interval=0))
     assert adapter.handle_message.await_count == 2
     assert isolated_registry.completion_queue.empty()

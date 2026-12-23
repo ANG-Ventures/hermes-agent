@@ -1,6 +1,11 @@
 name: Vault page targeting
 on:
   workflow_call:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,6 +15,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # 10.4.2
       - run: uv sync --group dev --python 3.14
       - run: uv pip install playwright==1.62.0

@@ -439,8 +439,8 @@ def check_session_model_requirements() -> bool:
 SESSION_MODEL_SCHEMA = {
     "name": "session_model",
     "description": (
-        "Read or change the model, reasoning effort and speed tier of THIS chat session, when the "
-        "user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', "
+        "Read or change this chat session's model, reasoning effort and speed tier. Change it only when "
+        "the user asks for it ('switch to neon, high effort', 'go back to opus', 'medium reasoning', "
         "'priority speed', 'ultra fast'). 'set' takes effect after your current reply, through the "
         "same path as the user's /model, /reasoning and /fast, for this session only; your current "
         "turn keeps its model. Report the resolved provider/model/effort/speed from the result, or "

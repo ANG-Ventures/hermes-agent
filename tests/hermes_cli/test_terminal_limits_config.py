@@ -24,7 +24,6 @@ def test_keys_are_bridged_to_their_env_vars():
     from hermes_cli.config import TERMINAL_CONFIG_ENV_MAP
 
     assert TERMINAL_CONFIG_ENV_MAP["max_foreground_timeout"] == "TERMINAL_MAX_FOREGROUND_TIMEOUT"
-    assert TERMINAL_CONFIG_ENV_MAP["disk_warning_gb"] == "TERMINAL_DISK_WARNING_GB"
 
 
 def test_keys_have_defaults_matching_the_historical_env_defaults():
@@ -33,7 +32,6 @@ def test_keys_have_defaults_matching_the_historical_env_defaults():
 
     terminal = DEFAULT_CONFIG["terminal"]
     assert terminal["max_foreground_timeout"] == 600
-    assert terminal["disk_warning_gb"] == 500.0
 
 
 def test_config_key_resolves_through_the_public_helper():
@@ -42,10 +40,6 @@ def test_config_key_resolves_through_the_public_helper():
     assert (
         terminal_config_env_var_for_key("terminal.max_foreground_timeout")
         == "TERMINAL_MAX_FOREGROUND_TIMEOUT"
-    )
-    assert (
-        terminal_config_env_var_for_key("terminal.disk_warning_gb")
-        == "TERMINAL_DISK_WARNING_GB"
     )
 
 
@@ -64,9 +58,6 @@ def test_enforcement_reads_env_AFTER_import_not_the_frozen_constant(monkeypatch)
     monkeypatch.setenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", "3600")
     assert tt._foreground_max_timeout() == 3600
 
-    monkeypatch.setenv("TERMINAL_DISK_WARNING_GB", "42.5")
-    assert tt._disk_warning_gb() == 42.5
-
 
 def test_falls_back_to_the_import_time_value_when_env_absent(monkeypatch):
     import tools.terminal_tool as tt
@@ -74,18 +65,12 @@ def test_falls_back_to_the_import_time_value_when_env_absent(monkeypatch):
     monkeypatch.delenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", raising=False)
     assert tt._foreground_max_timeout() == tt.FOREGROUND_MAX_TIMEOUT
 
-    monkeypatch.delenv("TERMINAL_DISK_WARNING_GB", raising=False)
-    assert tt._disk_warning_gb() == tt.DISK_USAGE_WARNING_THRESHOLD_GB
-
 
 def test_garbage_env_value_falls_back_and_does_not_raise(monkeypatch):
     import tools.terminal_tool as tt
 
     monkeypatch.setenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", "not-a-number")
     assert tt._foreground_max_timeout() == tt.FOREGROUND_MAX_TIMEOUT
-
-    monkeypatch.setenv("TERMINAL_DISK_WARNING_GB", "")
-    assert tt._disk_warning_gb() == tt.DISK_USAGE_WARNING_THRESHOLD_GB
 
 
 def test_enforcement_site_does_not_reference_the_frozen_constant():

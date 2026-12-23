@@ -31,13 +31,14 @@ def _log_tick_yield_once(reason: str) -> None:
     _last_yield_log = {"reason": reason, "at": now}
 
 
-def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None, lane="all",
-         report=None, scan_report=None):
+def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None,
+         headless: bool = False, lane="all", report=None, scan_report=None):
     """``lane`` (cron/lanes.py): ``"all"`` (default, both lanes), ``"agent"`` or ``"script"``.
     ``report``: optional callable that receives exactly one ``cron.lanes.TickOutcome`` per call
     that returns. ``scan_report``: optional callable that receives the lane this tick holds the
     locks for, once the locks are taken (``"agent"`` for an ``"all"`` tick whose
-    ``.tick-script.lock`` was busy). The int return is unchanged."""
+    ``.tick-script.lock`` was busy). The int return is unchanged. ``headless``: see
+    ``_tick_admitted``."""
     from hermes_cli.backend_retirement import retirement
     from cron.lanes import LANES, TickOutcome, record_lock_wait
 
@@ -58,8 +59,8 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
                 _report(TickOutcome.REFUSED_RETIREMENT)
                 return 0
             return _tick_admitted(
-                verbose, adapters, loop, sync, can_dispatch=can_dispatch, lane=lane,
-                report=_report, scan_report=scan_report)
+                verbose, adapters, loop, sync, can_dispatch=can_dispatch, headless=headless,
+                lane=lane, report=_report, scan_report=scan_report)
     finally:
         record_lock_wait(f"tick:{lane}", time.monotonic() - started)
 
@@ -135,12 +136,31 @@ def _advance_or_drop_recurring(_sched, due_jobs: list) -> list:
         return [j for j in due_jobs if not is_recurring(j)]
 
 
+def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
+    """Admission reconcile, legacy upgrade drain and dead-owner reap, run under the tick lock
+    before due jobs are read."""
+    from cron.scheduler_authority import reconcile_pending
+    if headless:
+        reconcile_pending(allow_connect=False)
+    else:
+        reconcile_pending()
+    # Upgrade drain for the retired CLI lane's records: never let it stop due jobs below.
+    try:
+        from cron.bot_chat_legacy import drain_legacy_pending
+        drain_legacy_pending()
+    except Exception as _legacy_exc:
+        _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
+    _sched._maybe_reap_dead_owners()
+
+
 def _tick_admitted(
     verbose: bool = True, adapters=None, loop=None, sync: bool = True, *, can_dispatch=None,
-    lane: str = "all", report=lambda _outcome: None, scan_report=None):
+    headless: bool = False, lane: str = "all", report=lambda _outcome: None, scan_report=None):
     """Check and run all due jobs. File-locked so only one tick runs at a time (gateway ticker vs
     standalone daemon / manual tick). ``can_dispatch``: optional gate; false leaves due jobs for the
-    next allowed tick. Returns the number of jobs executed (0 if another tick holds the lock)."""
+    next allowed tick. ``headless``: the tick runs outside any gateway (system crontab, ``hermes
+    cron tick``) and must refuse agent jobs rather than spawn one. Returns the number of jobs
+    executed (0 if another tick holds the lock)."""
     from cron import scheduler as _sched
     from cron.lanes import TickOutcome
 
@@ -197,15 +217,10 @@ def _tick_admitted(
                 report(TickOutcome.ADMISSION_HOLD)
                 return 0
 
-        # Bot-chat drain and dead-owner reap were serialized by the one .tick.lock before lanes;
-        # they run only on ticks that hold it (agent, all), never on the script lane.
+        # Admission reconcile, legacy drain and dead-owner reap are serialized by .tick.lock; they
+        # run only on ticks that hold it (agent, all), never on the script lane.
         if "agent" in held:
-            from cron.bot_chat_delivery import drain, drain_in_background
-            if sync:
-                drain()
-            else:
-                drain_in_background()
-            _sched._maybe_reap_dead_owners()
+            _pre_dispatch_housekeeping(_sched, headless)
         # Periodic worktree GC (6h, threaded) — the only sweep gateway-only boxes get.
         if agent_chores:
             try:
@@ -224,6 +239,9 @@ def _tick_admitted(
         if sync and notice_fut is not None:
             concurrent.futures.wait([notice_fut])
         _sched._sweep_stale_inflight_for_tick(due_jobs)
+        if headless:
+            from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
+            due_jobs = refuse_agent_jobs_without_gateway(due_jobs)
 
         if not due_jobs:
             # Idle tick: skip config load + pool setup, but still reap crashed jobs' MCP orphans.

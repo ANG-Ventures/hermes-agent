@@ -52,11 +52,11 @@ FULL = PREFIX + TAIL
 # the platform accepts and then drops.  The consumer advances its bookkeeping
 # from the ACK, so it has no way to know.
 
-ALWAYS = lambda rendered: True                                   # noqa: E731
-NEVER = lambda rendered: False                                   # noqa: E731
-DIES_AFTER_2 = lambda rendered: rendered < 2                     # noqa: E731
-LIES_AFTER_2 = lambda rendered: True if rendered < 2 else "lie"  # noqa: E731
-LIES_ALWAYS = lambda rendered: "lie"                             # noqa: E731
+ALWAYS = lambda rendered: True
+NEVER = lambda rendered: False
+DIES_AFTER_2 = lambda rendered: rendered < 2
+LIES_AFTER_2 = lambda rendered: True if rendered < 2 else "lie"
+LIES_ALWAYS = lambda rendered: "lie"
 
 EDIT_BEHAVIOURS = {
     "edit_always": ALWAYS,
@@ -148,7 +148,7 @@ class WireAdapter(BasePlatformAdapter):
         if len(shown) < 2:
             return False
         parts = [
-            text[: -len(CURSOR)] if text.endswith(CURSOR) else text
+            text.removesuffix(CURSOR)
             for text in shown[:-1]
         ] + [shown[-1]]
         return " ".join(" ".join(parts).split()) == " ".join(final_text.split())
@@ -199,7 +199,7 @@ async def _drive(adapter, *, interrupt: bool):
             # returned a half-driven consumer whose flags then failed the
             # contract assertion for reasons unrelated to suppression.
             await asyncio.wait_for(task, timeout=30.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             task.cancel()
             pytest.fail("GatewayStreamConsumer.run() did not finish within 30s "
                         "after finish() - hang, not a suppression verdict")

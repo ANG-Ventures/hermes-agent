@@ -1,0 +1,20 @@
+{
+  "description": "Background review only. Store ONE durable fact about the user or their stable environment in long-term memory (mem0), verbatim. Durable = a preference, a standing decision or correction, an account/device/service pointer (never the secret), topology, a long-lived plan or constraint, still true next week. Never save work-narration, status, PR/commit numbers, speculation, one-off requests or transient events. One fact per call, as a standalone declarative sentence. A fact already stored is skipped and the stored text is returned; if your fact CHANGES or CORRECTS a stored one, call again with `supersedes` set to the stored text so the update names what it replaces.",
+  "name": "mem0_remember",
+  "parameters": {
+    "properties": {
+      "fact": {
+        "description": "The single durable fact, as a standalone declarative sentence.",
+        "type": "string"
+      },
+      "supersedes": {
+        "description": "Optional: the stored fact this one corrects or replaces (its text as returned).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "fact"
+    ],
+    "type": "object"
+  }
+}

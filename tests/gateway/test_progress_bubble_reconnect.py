@@ -69,7 +69,7 @@ def _long_call_agent(elapsed):
 
 
 def _turn(monkeypatch, registry, agent):
-    import gateway.run_turn_runner as rtr
+    import gateway.run_turn_progress as rtr
     from gateway.run_turn_runner import TurnRunner
 
     clock = _Clock()

@@ -163,7 +163,7 @@ class _Clock:
 
 
 def _bubble(monkeypatch, agent, threshold=300):
-    import gateway.run_turn_runner as rtr
+    import gateway.run_turn_progress as rtr
     from gateway.run_turn_runner import TurnRunner
 
     clock = _Clock()
@@ -271,7 +271,7 @@ async def test_cancel_during_idle_sleep_still_retires_the_notice(monkeypatch):
     CancelledError clause, so the drain never ran and the notice outlived the turn."""
     import asyncio as real_asyncio
 
-    import gateway.run_turn_runner as rtr
+    import gateway.run_turn_progress as rtr
 
     agent = _parent("terminal", 400, now=time.time())
     tr, st, adapter, clock = _bubble(monkeypatch, agent)

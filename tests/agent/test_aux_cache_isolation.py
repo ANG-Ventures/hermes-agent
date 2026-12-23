@@ -53,12 +53,12 @@ class TestRuntimeMainIsolation:
 
     def test_a_set_runtime_main(self):
         aux.set_runtime_main(provider="nous", model="anthropic/claude-opus-4.6")
-        assert aux._RUNTIME_MAIN_PROVIDER == "nous"
-        assert aux._RUNTIME_MAIN_MODEL == "anthropic/claude-opus-4.6"
+        assert aux._runtime_main_value("provider") == "nous"
+        assert aux._runtime_main_value("model") == "anthropic/claude-opus-4.6"
 
     def test_b_runtime_main_is_clear_for_next_test(self):
-        assert aux._RUNTIME_MAIN_PROVIDER == ""
-        assert aux._RUNTIME_MAIN_MODEL == ""
+        assert aux._runtime_main_value("provider") == ""
+        assert aux._runtime_main_value("model") == ""
 
 
 class TestClientCacheIsolation:

@@ -198,7 +198,7 @@ class TestWeCom:
 class TestYuanbao:
     @pytest.mark.asyncio
     async def test_send_dm_keeps_the_end(self):
-        from gateway.platforms.yuanbao import YuanbaoAdapter
+        from plugins.platforms.yuanbao.adapter import YuanbaoAdapter
 
         adapter = YuanbaoAdapter.__new__(YuanbaoAdapter)
         adapter._access_policy = SimpleNamespace(is_dm_allowed=lambda _uid: True)

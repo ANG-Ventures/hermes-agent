@@ -136,7 +136,7 @@ def test_failed_batch_rolls_back_an_unmounted_skill(tmp_path):
 def test_skill_view_reads_unmounted_skill_read_only(tmp_path, monkeypatch):
     import tools.skills_tool as st
     with _fleet(tmp_path) as (_root, local, shared):
-        monkeypatch.setattr(st, "_skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
+        monkeypatch.setattr(st, "skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
         r = json.loads(st.skill_view("audio-cleanup-separation"))
         assert r["success"] is True and r["library"] is True, r
         assert "Step 1: do the thing." in r["content"]
@@ -154,7 +154,7 @@ def test_skill_index_is_byte_identical(tmp_path, monkeypatch):
     import tools.skills_tool as st
     from agent import prompt_builder
     with _fleet(tmp_path) as (_root, local, shared):
-        monkeypatch.setattr(st, "_skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
+        monkeypatch.setattr(st, "skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
         monkeypatch.setattr(prompt_builder, "get_skill_search_roots", lambda *_a, **_k: _roots(local, shared / "devops"))
 
         def index():
@@ -217,7 +217,7 @@ def test_symlinked_package_out_of_the_library_is_not_a_hit(tmp_path):
 def test_skill_view_library_fallback_with_empty_loadout(tmp_path, monkeypatch):
     import tools.skills_tool as st
     with _fleet(tmp_path) as (_root, local, _shared):
-        monkeypatch.setattr(st, "_skill_search_dirs", lambda: ([], local))
+        monkeypatch.setattr(st, "skill_search_dirs", lambda: ([], local))
         r = json.loads(st.skill_view("audio-cleanup-separation"))
         assert r["success"] is True and r["library"] is True, r
         miss = json.loads(st.skill_view("no-such-skill"))
@@ -232,7 +232,7 @@ def test_root_profile_skill_view_of_aux_skill_by_bare_name(tmp_path, monkeypatch
     import tools.skills_tool as st
     with _fleet(tmp_path, root_profile=True) as (root, local, shared):
         assert local == root / "skills"
-        monkeypatch.setattr(st, "_skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
+        monkeypatch.setattr(st, "skill_search_dirs", lambda: (_roots(local, shared / "devops"), local))
         r = json.loads(st.skill_view("audio-cleanup-separation"))
         assert r["success"] is True and r["library"] is True, r
         assert Path(r["skill_dir"]) == shared / "media-aux" / "audio-cleanup-separation"

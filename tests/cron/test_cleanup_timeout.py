@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import Future
+from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from cron.scheduler import _teardown_cron_agent, run_job
@@ -33,6 +35,17 @@ HANG_GUARD_SECONDS = 5.0
 SCHEDULING_GUARD_SECONDS = 10.0
 
 
+@contextmanager
+def _owner_execution(db, job, execution_id=None):
+    from gateway import session_cron
+    owner = SimpleNamespace(db=db)
+    token = session_cron._execution.set((owner, "cleanup-session", job["id"], execution_id))
+    try:
+        yield
+    finally:
+        session_cron._execution.reset(token)
+
+
 class HangingSessionDB:
     def __init__(self, release: threading.Event):
         self.release = release
@@ -43,7 +56,7 @@ class HangingSessionDB:
         try:
             self.entered.set()
             self.release.wait(timeout=HANG_GUARD_SECONDS)
-            return None
+            return
         finally:
             self.returned.set()
 
@@ -71,10 +84,12 @@ class HangingAgent:
 def test_run_job_bounds_sessiondb_finalization(tmp_path):
     release = threading.Event()
     fake_db = HangingSessionDB(release)
+    fake_db.db_path = tmp_path / "state.db"
     job = {"id": "cleanup-sessiondb-hang", "name": "test", "prompt": "hello"}
 
     try:
-        with patch("cron.scheduler._hermes_home", tmp_path), \
+        with _owner_execution(fake_db, job), \
+             patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
@@ -148,6 +163,9 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
     # Each fire needs its own witness: reusing the first entered Event could
     # hide a second tick that skips run_job entirely.
     fake_dbs = [HangingSessionDB(release), HangingSessionDB(release)]
+    for db in fake_dbs:
+        db.db_path = tmp_path / "state.db"
+    fake_db = fake_dbs[0]  # rebound per fire below; ``admitted`` and ``acquire`` read the current one
     job = {
         "id": "cleanup-guard-hang",
         "name": "cleanup-guard-hang",
@@ -157,6 +175,12 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
         "next_run_at": "2020-01-01T00:00:00",
         "deliver": "local",
     }
+    from cron import jobs
+
+    def admitted(fired, **kwargs):
+        with _owner_execution(fake_db, fired, kwargs.get("execution_id")):
+            return run_job(fired, **kwargs)
+
     sched._parallel_pools.clear()
     sched._parallel_pool_max_workers.clear()
     sched._running_job_ids.clear()
@@ -164,11 +188,14 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
     # The due-job fixture is not persisted. Pair it with a successful fire
     # claim or tick returns 1 for a lost claim without ever constructing an agent.
     try:
-        with patch("cron.scheduler._hermes_home", tmp_path), \
+        with jobs.use_cron_store(tmp_path), \
+             patch("cron.scheduler_authority.run_canonical_job", side_effect=admitted), \
+             patch("cron.scheduler_authority.reconcile_pending"), \
+             patch("cron.scheduler._hermes_home", tmp_path), \
              patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
              patch("hermes_cli.env_loader.load_hermes_dotenv"), \
              patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-             patch("hermes_state_registry.acquire", side_effect=fake_dbs), \
+             patch("hermes_state_registry.acquire", side_effect=lambda *_a, **_k: fake_db), \
              patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=_RUNTIME), \
              patch("run_agent.AIAgent") as mock_agent_cls, \
              patch("cron.scheduler._cron_cleanup_timeout_seconds", return_value=0.02), \
@@ -185,6 +212,7 @@ def test_dispatch_guard_releases_after_sessiondb_finalization_hang(tmp_path):
             for fire, fake_db in enumerate(fake_dbs, start=1):
                 assert sched.tick(verbose=False) == 1
                 assert mock_agent_cls.call_count == fire
+                assert mock_agent.run_conversation.call_count == fire
                 assert fake_db.entered.wait(timeout=SCHEDULING_GUARD_SECONDS)
                 assert not release.is_set()
                 assert not fake_db.returned.is_set(), (
