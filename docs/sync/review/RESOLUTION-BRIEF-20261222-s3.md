@@ -227,6 +227,8 @@ Your clone still has conflict markers in every other lane's files, so nothing im
 
 I ran this script in a fresh clone with every file on upstream's side and imported 3,570 modules one by one: 32 failed. Most of those are fork names that another lane still has to restore. I ran no test file, so the test side is unproven.
 
+If `uv` is not on your PATH, look for a copy under `~/.hermes-worker/tools/uv-*/uv` (gpu-box has 0.12.3 there, and it ran the command above). Do not install uv into the host's own bin folder.
+
 Copy your resolved files out BEFORE you run the scaffold, and commit only from that copy. A red test can mean "another lane's file is on upstream's side here". Check which file the failing name belongs to. If it is not yours, record the test in your ledger as `BLOCKED-BY lane NN` and go on. `tests/conftest.py` is upstream's in the scaffold too.
 
 ## Per-file checks before you push
