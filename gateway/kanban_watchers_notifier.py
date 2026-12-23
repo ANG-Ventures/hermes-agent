@@ -253,20 +253,39 @@ def _served_wake_profile_for(runner: Any, sub_profile: Optional[str]) -> Optiona
     return sub_profile
 
 
-@contextlib.asynccontextmanager
-async def _served_profile_scope(runner: Any, platform: Any, sub: dict, sub_profile: Optional[str]):
+def _served_profile_scope(runner: Any, platform: Any, sub: dict, sub_profile: Optional[str]):
     """Enter the subscription owner's runtime scope under multiplex (yields the served profile
     name), else a no-op (yields ``None``). Shared by ``_KanbanNotification`` and the fork's
     ``_kanban_notifier_watcher`` loop body so pings, artifact uploads, the wake text and the
-    in-process api_server wake all read the SUBSCRIBER profile's config."""
+    in-process api_server wake all read the SUBSCRIBER profile's config.
+
+    The profile is resolved by this call, not on entry: ``ProfileRouteRejected`` for a profile the
+    multiplexer no longer serves reaches the caller before any ping or wake (#154610)."""
     served_profile = _served_wake_profile_for(runner, sub_profile)
     if not served_profile:
-        yield None
-        return
+        return contextlib.nullcontext()
     from gateway.run import _async_profile_runtime_scope
     from gateway.session import SessionSource
     source = SessionSource(platform=platform, chat_id=sub["chat_id"], profile=served_profile)
-    async with _async_profile_runtime_scope(runner._resolve_profile_home_for_source(source)):
+    return _entered_as(served_profile, _async_profile_runtime_scope(runner._resolve_profile_home_for_source(source)))
+
+
+def _refused_subscriber(runner: Any, platform: Any, sub: dict, sub_profile: Optional[str]) -> Optional[str]:
+    """``"parked"`` / ``"deleted"`` when the multiplexer does not serve the subscription's profile, else
+    ``None``. A parked profile may be served again, so the caller rewinds without spending the failure
+    budget; a deleted one counts (#154610)."""
+    from gateway.profile_routing import ProfileRouteRejected
+    try:
+        _served_profile_scope(runner, platform, sub, sub_profile)
+    except ProfileRouteRejected:
+        from hermes_cli.profiles import profile_exists
+        return "parked" if profile_exists(sub_profile) else "deleted"
+    return None
+
+
+@contextlib.asynccontextmanager
+async def _entered_as(served_profile: str, scope: Any):
+    async with scope:
         yield served_profile
 
 

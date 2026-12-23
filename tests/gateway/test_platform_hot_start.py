@@ -147,6 +147,7 @@ def test_an_edit_while_the_gateway_boots_is_applied_once_it_runs(tmp_path, befor
     try:
         held, _peer = gate.accept()  # MCP discovery is running: boot has read its config
         (root / ".env").write_text(after.format(port=port), encoding="utf-8")
+        gate.close()  # the reconnect attempt is refused at once instead of holding boot for connect_timeout
         held.close()
         booting.join(timeout=120)
         assert "started" in mux, tail(mux)

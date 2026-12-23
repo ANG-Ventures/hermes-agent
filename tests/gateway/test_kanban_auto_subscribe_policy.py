@@ -1,6 +1,7 @@
 """Slash-created tasks respect wake opt-outs and existing delivery policies."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,16 @@ def _source():
     return SessionSource(platform=Platform.TELEGRAM, chat_id="chat1", chat_type="dm", user_id="u1")
 
 
+def _runner():
+    """A bare runner whose chat has an open session: the fork refuses a chat create it cannot home."""
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = None
+    runner.session_store = SimpleNamespace(entry_for=lambda key: SimpleNamespace(session_id="sess-chat1"))
+    return runner
+
+
 def _write_config(home: Path, enabled: bool | None) -> None:
     from hermes_cli.config import atomic_config_write
 
@@ -33,7 +44,7 @@ def _write_config(home: Path, enabled: bool | None) -> None:
 async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, monkeypatch):
     from agent import secret_scope
     from gateway.platforms.event import MessageEvent
-    from gateway.run import GatewayRunner, _profile_runtime_scope
+    from gateway.run import _profile_runtime_scope
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -45,16 +56,16 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
         _write_config(home, setting)
         homes[name] = home
 
-    runner = GatewayRunner.__new__(GatewayRunner)
+    runner = _runner()
     source = _source()
     # A -> B -> A proves the worker-thread config read follows the current
     # profile, even though the process environment stays pinned to A.
     secret_scope.set_multiplex_active(True)
     for index, name in enumerate(("disabled", "enabled", "disabled", "default")):
         with _profile_runtime_scope(homes[name]):
-            event = MessageEvent(text=f'/kanban create "task-{index}" --assignee alice', source=source)
+            event = MessageEvent(text=f'/kanban --board default create "task-{index}" --assignee alice', source=source)
             reply = await runner._handle_kanban_command(event)
-            with kbc.connect() as conn:
+            with kbc.connect(board="default") as conn:
                 task = next(task for task in kb.list_tasks(conn) if task.title == f"task-{index}")
                 subs = kbn.list_notify_subs(conn, task.id)
             enabled = name != "disabled"
@@ -63,9 +74,9 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
             if not enabled:
                 # The automatic opt-out must still allow an explicit passive
                 # subscription, without turning it into an agent wake.
-                event.text = f"/kanban notify-subscribe {task.id} --platform telegram --chat-id chat1"
+                event.text = f"/kanban --board default notify-subscribe {task.id} --platform telegram --chat-id chat1"
                 await runner._handle_kanban_command(event)
-                with kbc.connect() as conn:
+                with kbc.connect(board="default") as conn:
                     subs = kbn.list_notify_subs(conn, task.id)
                 assert len(subs) == 1
                 assert subs[0]["delivery_mode"] == "notify"
@@ -74,7 +85,7 @@ async def test_slash_create_respects_profile_auto_subscribe_policy(tmp_path, mon
 @pytest.mark.asyncio
 async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monkeypatch):
     from gateway.platforms.event import MessageEvent
-    from gateway.run import GatewayRunner, _profile_runtime_scope
+    from gateway.run import _profile_runtime_scope
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -83,12 +94,12 @@ async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monk
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
 
-    runner = GatewayRunner.__new__(GatewayRunner)
+    runner = _runner()
     source = _source()
-    command = '/kanban create "idem" --assignee alice --idempotency-key K1'
+    command = '/kanban --board default create "idem" --assignee alice --idempotency-key K1'
     with _profile_runtime_scope(home):
         await runner._handle_kanban_command(MessageEvent(text=command, source=source))
-        with kbc.connect() as conn:
+        with kbc.connect(board="default") as conn:
             task = next(task for task in kb.list_tasks(conn) if task.title == "idem")
             assert kbn.list_notify_subs(conn, task.id)[0]["delivery_mode"] == "notify+wake"
             kbn.add_notify_sub(
@@ -102,7 +113,7 @@ async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monk
         # Repeating the same create returns the existing task. The automatic
         # subscription check must not replace an explicitly passive policy.
         await runner._handle_kanban_command(MessageEvent(text=command, source=source))
-        with kbc.connect() as conn:
+        with kbc.connect(board="default") as conn:
             assert len([task for task in kb.list_tasks(conn) if task.title == "idem"]) == 1
             subs = kbn.list_notify_subs(conn, task.id)
             assert len(subs) == 1
@@ -113,7 +124,7 @@ async def test_idempotent_create_preserves_explicit_delivery_mode(tmp_path, monk
 @pytest.mark.parametrize("phase", ["command", "subscription"])
 async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkeypatch, phase):
     from gateway.platforms.event import MessageEvent
-    from gateway.run import GatewayRunner, _profile_runtime_scope
+    from gateway.run import _profile_runtime_scope
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kbn
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -121,7 +132,7 @@ async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkey
     _write_config(home, True)
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
-    runner = GatewayRunner.__new__(GatewayRunner)
+    runner = _runner()
     source = _source()
     auto_subscribe = runner._kanban_auto_subscribe
 
@@ -138,10 +149,10 @@ async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkey
             else:
                 backend.setattr(runner, "_kanban_auto_subscribe", unavailable_during_subscription)
             reply = await runner._handle_kanban_command(
-                MessageEvent(text='/kanban create "survives" --assignee alice', source=source)
+                MessageEvent(text='/kanban --board default create "survives" --assignee alice', source=source)
             )
 
-        with kbc.connect() as conn:
+        with kbc.connect(board="default") as conn:
             tasks = [task for task in kb.list_tasks(conn) if task.title == "survives"]
             assert bool(tasks) is (phase == "subscription")
             if tasks:
@@ -149,5 +160,5 @@ async def test_unavailable_config_backend_does_not_stop_gateway(tmp_path, monkey
         assert ("Created" in reply) is (phase == "subscription")
         assert "subscribed" not in reply.lower()
         # Restoring the backend leaves the same owner able to serve the next command.
-        follow_up = await runner._handle_kanban_command(MessageEvent(text="/kanban list", source=source))
+        follow_up = await runner._handle_kanban_command(MessageEvent(text="/kanban --board default list", source=source))
         assert ("survives" in follow_up) is (phase == "subscription")

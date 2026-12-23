@@ -58,7 +58,7 @@ def test_the_reply_a_tick_queued_behind_does_not_complete_it(home):
     async def manager(*_a, **_k):
         mgr = LoopManager("sid-q")
         real = mgr.complete_tick
-        mgr.complete_tick = lambda text: (completed.append(text), real(text))[1]
+        mgr.complete_tick = lambda text, **kw: (completed.append(text), real(text, **kw))[1]
         return mgr
 
     runner._post_turn_manager = manager

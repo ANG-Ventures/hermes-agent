@@ -95,18 +95,20 @@ def mux(tmp_path, peer):
     (boot / 'config.yaml').write_text(json.dumps(config))
     env = hermes_child_env(('PATH', 'LANG', 'TZ'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(root), PYTHONPATH=str(ROOT),
-               PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url,
-               HERMES_ALLOW_SHADOW_CWD='1')  # fork boot guard: this rig runs the checkout from its own root
+               PYTHONUNBUFFERED='1', OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url)
     return {'root': root, 'boot': boot, 'env': env, 'config': config, 'log': tmp_path / 'gateway.log'}
 
 
 def start_daemon(mux, timeout=90, *, extra_args=()):
     """Boot the multiplexer the way ``hermes gateway run`` does; the canonical gateway command-line
     matcher (``gateway.status.looks_like_gateway_command_line``) is what the CLI's liveness probes
-    apply to the recorded PID, so the fixture must spawn a recognisable launcher."""
+    apply to the recorded PID, so the fixture must spawn a recognisable launcher.
+
+    HERMES_ALLOW_SHADOW_CWD: the fork's boot guard refuses a gateway started from a checkout's own root,
+    which is what every rig here does."""
     log = mux['log'].open('a+', encoding='utf-8', errors='replace')
     proc = subprocess.Popen([sys.executable, '-m', 'hermes_cli.main', 'gateway', 'run', '--quiet', *extra_args], cwd=ROOT,
-                            env=mux['env'], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+                            env={'HERMES_ALLOW_SHADOW_CWD': '1', **mux['env']}, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     desc = {}
     deadline = time.monotonic() + timeout
     while proc.poll() is None and time.monotonic() < deadline:
@@ -241,7 +243,7 @@ def test_named_profile_ensure_during_multiplexer_downtime_starts_the_multiplexer
     assert recorded_served(root) == ['default', 'boot']
     try:
         ensured = subprocess.run([sys.executable, '-m', 'hermes_cli.main', '-p', 'boot', 'gateway', 'ensure',
-                                  '--json', '--timeout', '90'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120, check=False)
+                                  '--json', '--timeout', '90'], cwd=ROOT, env=dict(env, HERMES_ALLOW_SHADOW_CWD='1'), capture_output=True, text=True, timeout=120, check=False)
         payload = json.loads(ensured.stdout.strip().splitlines()[-1])
         assert payload['state'] == 'ready', (payload, ensured.stderr)
         # The answering owner is the multiplexer at the root, serving boot as a secondary.

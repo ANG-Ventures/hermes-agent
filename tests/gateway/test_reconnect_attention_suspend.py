@@ -112,7 +112,7 @@ async def test_secondary_loop_does_not_count_a_suspend_in_its_backoff(monkeypatc
     monkeypatch.setattr(runner, "_secondary_reconnect_attempt", failing_attempt)
     monkeypatch.setattr(runner, "_safe_adapter_disconnect", noop)
     monkeypatch.setattr(runner, "_routed_profile_home", lambda name: None)
-    monkeypatch.setattr(gateway_run, "_reconnect_backoff", lambda attempts: 30)
+    monkeypatch.setattr(gateway_run, "_reconnect_backoff", lambda attempts, _platform=None: 30)
     real_sleep = asyncio.sleep
 
     async def fake_sleep(n):

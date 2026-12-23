@@ -15,6 +15,7 @@ Real ``BasePlatformAdapter`` session task + post-delivery callback + /stop path,
 import asyncio
 import threading
 import time
+from types import SimpleNamespace
 
 import hermes_yaml as yaml
 import pytest
@@ -49,9 +50,14 @@ async def _drained(h, timeout=5.0):
 
 
 class _GatedDB:
-    """state.db stand-in: ``update_session_model`` blocks until ``release`` is set."""
+    """The runner's storage handle with one gate: the session row's model write
+    (``aio.sessions.update_model``) blocks until ``release`` is set. Everything else is the real store."""
 
-    def __init__(self):
+    def __init__(self, store):
+        self._store = store
+        # Looked up per call: a case replaces ``update_session_model`` to gate one model only.
+        self.aio = SimpleNamespace(sessions=SimpleNamespace(
+            update_model=lambda *args, **kw: self.update_session_model(*args, **kw)))
         self.release = asyncio.Event()
         self.entered = asyncio.Event()
         self.models = []
@@ -60,6 +66,9 @@ class _GatedDB:
         self.entered.set()
         await self.release.wait()
         self.models.append(model)
+
+    def __getattr__(self, name):
+        return getattr(self._store.persistence, name)
 
 
 class _Harness:
@@ -79,10 +88,11 @@ class _Harness:
 
         monkeypatch.setattr("hermes_cli.model_switch.switch_model", _switch)
         self.adapter = adapter = _Adapter()
-        runner = _make_store_runner(adapter, tmp_path / "sessions", monkeypatch)
+        runner = _make_store_runner(adapter, tmp_path / "sessions")
         runner.adapters = {Platform.TELEGRAM: adapter}
         runner._delivery_adapter_for = lambda _source: adapter
-        runner._session_db = self.db = _GatedDB()
+        self.db = _GatedDB(runner.session_store)
+        monkeypatch.setattr(type(runner), "persistence", self.db)
         self.runner = runner
         self.turns = []
 
@@ -353,7 +363,8 @@ async def test_cached_agent_billing_write_runs_after_confirmation(tmp_path, monk
         entered.set()
         assert release.wait(10), "billing write never released"
 
-    resident._session_db = Mock(update_session_billing_route=billing)
+    resident._session_db = Mock()
+    resident.persistence = SimpleNamespace(usage=SimpleNamespace(set_billing_route=billing))
     h.runner._agent_cache_lock = threading.Lock()
     h.runner._agent_cache = {h.key(): (resident, time.monotonic())}
     try:
@@ -369,29 +380,26 @@ async def test_cached_agent_billing_write_runs_after_confirmation(tmp_path, monk
 @pytest.mark.asyncio
 @pytest.mark.parametrize("blocked_phase", ["sqlite", "fallback"])
 async def test_cached_agent_real_sqlite_has_no_write_before_confirmation(tmp_path, monkeypatch, blocked_phase):
-    from hermes_state import SessionDB, AsyncSessionDB
     from tests.agent.test_switch_model_pool_reload import _make_agent, _make_pool
     from run_agent import AIAgent
+    from tests.fixtures.storage_holder import raw_holder
     from types import MethodType
 
-    # Capture the real constructor BEFORE the legacy harness disables SQLite.
-    real_db = SessionDB
     h = _Harness(tmp_path, monkeypatch)
-    monkeypatch.setattr("hermes_state.SessionDB", real_db)
-    db = real_db(db_path=tmp_path / "state.db")
-    h.runner.session_store._db = db
-    h.runner._session_db = AsyncSessionDB(db)
+    db = h.runner.session_store.persistence
+    monkeypatch.setattr(type(h.runner), "persistence", db)  # no gate on the row write here
+    holder = raw_holder(db)
     entry = h.runner.session_store.get_or_create_session(_source())
     resident = _make_agent("openrouter", "old-model", _make_pool("openrouter"))
     resident.switch_model = MethodType(AIAgent.switch_model, resident)
     resident.session_id = entry.session_id
-    resident._session_db = db
+    resident._session_db = resident.persistence = db
     resident._provider_fallback_active = True
     h.runner._agent_cache_lock = threading.Lock()
     h.runner._agent_cache = {h.key(): (resident, time.monotonic())}
     entered, release = threading.Event(), threading.Event()
     writes = []
-    execute = db._execute_write
+    execute = holder._execute_write
 
     def gated_write(*args, **kwargs):
         writes.append(bool(h.sent_with(_switched("model-A"))))
@@ -408,7 +416,7 @@ async def test_cached_agent_real_sqlite_has_no_write_before_confirmation(tmp_pat
         assert h.sent_with(_switched("model-A")), "sticky closure preceded confirmation"
         return 1
 
-    monkeypatch.setattr(db, "_execute_write", gated_write)
+    monkeypatch.setattr(holder, "_execute_write", gated_write)
     monkeypatch.setattr("agent.fallback_wiring.close_episodes_for_user_route", close_fallback)
     started = time.monotonic()
     try:
@@ -418,12 +426,11 @@ async def test_cached_agent_real_sqlite_has_no_write_before_confirmation(tmp_pat
         assert resident.model == "model-A"
         assert h.runner._resolve_session_agent_runtime(source=_source())[0] == "model-A"
         await _wait_for(entered.is_set, "post-delivery durable phase", 3)
-        assert all(writes), "SessionDB._execute_write ran before the confirmation"
+        assert all(writes), "a state.db write ran before the confirmation"
         print(f"real_sqlite phase={blocked_phase} reply_s={reply_s:.3f}")
     finally:
         release.set()
         await _drained(h, 10)
-        db.close()
     assert writes, "real SQLite mutation seam was not exercised"
     assert not h.sent_with(FOLLOWUP)
 
@@ -451,11 +458,7 @@ async def test_thirty_second_blocked_write_reply_timing(tmp_path, monkeypatch):
 @pytest.mark.parametrize("phase", ["legacy", "config"])
 async def test_stop_settles_started_worker_before_reset(tmp_path, monkeypatch, phase):
     """Cancellation cannot abandon a started executor mutation, even past adapter's 5s guard."""
-    from hermes_state import SessionDB as RealDB
     h = _Harness(tmp_path, monkeypatch)
-    monkeypatch.setattr("hermes_state.SessionDB", RealDB)
-    db = RealDB(db_path=tmp_path / "cancel.db")
-    h.runner.session_store._db = db
     h.db.release.set()
     entered, release = threading.Event(), threading.Event()
     store = h.runner.session_store
@@ -506,7 +509,6 @@ async def test_stop_settles_started_worker_before_reset(tmp_path, monkeypatch, p
             if task is not None and not task.done():
                 await asyncio.wait_for(task, 10)
         await _drained(h, 10)
-        db.close()
 
 
 @pytest.mark.asyncio

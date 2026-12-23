@@ -23,6 +23,7 @@ from gateway import restart_launch
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_shutdown import GatewayShutdownMixin
 from hermes_cli._launchers import live_restart_runtime
+from tests.waiting import async_wait_until
 from tests.gateway.restart_test_helpers import (
     RestartTestAdapter,
     make_restart_runner,
@@ -235,7 +236,10 @@ async def test_a_detached_restart_that_cannot_spawn_keeps_serving():
     runner._launch_detached_restart_command = AsyncMock(return_value=False)
 
     assert runner.request_restart(detached=True, via_service=False) is True
-    await asyncio.wait_for(runner._restart_task, timeout=5.0)
+    # The restart task ends with the reason; its done callback puts the gateway back in service.
+    with pytest.raises(RuntimeError, match="detached restart helper could not be started"):
+        await asyncio.wait_for(runner._restart_task, timeout=5.0)
+    await async_wait_until(lambda: not runner._draining, timeout=5, what="admission to reopen")
 
     runner.stop.assert_not_awaited()
     runner._launch_detached_restart_command.assert_awaited_once()

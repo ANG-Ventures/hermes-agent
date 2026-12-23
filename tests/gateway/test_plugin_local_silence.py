@@ -345,11 +345,13 @@ async def test_late_steer_seals_only_the_visible_first_reply(first, tmp_path, mo
             assert ''.join(text or '' for kind, text, _ in events if kind == 'message.delta') == (
                 PROSE + second if human else second)
             interims = [e for e in events if e[0] == 'message.interim']
-            if first in (SILENT, 'transformed'):
+            # Fork: a one-line note beside NO_REPLY on a machinery turn is silence too.
+            if first in (SILENT, PROSE + '\nNO_REPLY', 'transformed'):
                 assert not interims
             elif human:
                 assert interims == [('message.interim', '', True)]
             else:
+                assert first == PROSE
                 assert interims == [events[0]] == [('message.interim', PROSE, False)]
         finally:
             runner._clear_plugin_message_injector()

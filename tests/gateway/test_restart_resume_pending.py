@@ -31,6 +31,7 @@ import os
 import time
 from contextlib import suppress
 from datetime import datetime, UTC
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -362,8 +363,11 @@ class TestResumePendingSystemNote:
             if case == 'mismatched':
                 ctx.history[0]['message_uid'] = 'different-user'
             turn = TurnRunner(runner, ctx)
+            # The evidence record belongs to the unattended note: a chat gets the fork's own note, whose
+            # in-flight line (gateway/auto_resume.py) names the calls in its own words.
+            turn._resume_note_interactive = lambda: False
             cached = case in ('cached', 'cached_dangling')
-            agent = None
+            agent = SimpleNamespace()  # a fresh agent: nothing cached on it
             if cached:
                 live = reopened.load_transcript(sid, repair_alternation=False)
                 if case == 'cached':
@@ -639,6 +643,28 @@ async def test_startup_auto_resume_skips_unauthorized_owner():
     # No slot was claimed and nothing was persisted for the skipped session.
     assert pending_entry.session_key not in runner._running_agents
     runner._persist_active_agents.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_reason_boot_does_not_know_is_named_in_the_log_and_left_pending(caplog):
+    """Fork: a marker whose reason is outside the boot list is never dropped in silence: no turn runs, the
+    session stays pending for its next message, and the log names the session and the reason."""
+    runner, adapter = make_restart_runner()
+    now = datetime.now()
+    entry = SessionEntry(
+        session_key="agent:main:telegram:dm:odd", session_id="sid", created_at=now, updated_at=now,
+        origin=make_restart_source(chat_id="odd"), platform=Platform.TELEGRAM, chat_type="dm",
+        resume_pending=True, resume_reason="reason_from_a_newer_release", last_resume_marked_at=now)
+    runner.session_store._entries = {entry.session_key: entry}
+    adapter.handle_message = AsyncMock()
+
+    assert runner._schedule_resume_pending_sessions() == 0
+    await asyncio.sleep(0)
+
+    adapter.handle_message.assert_not_called()
+    assert entry.resume_pending is True
+    warned = [r.getMessage() for r in caplog.records if "Auto-resume skipped session" in r.getMessage()]
+    assert len(warned) == 1 and entry.session_key in warned[0] and "reason_from_a_newer_release" in warned[0]
 
 
 @pytest.mark.asyncio

@@ -44,8 +44,10 @@ from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
 )
 from gateway.kanban_watchers_notifier import (
+    diagnostic_event,
     _adapter_for_subscription,
     _safe_review_reason,
+    _refused_subscriber,
     _served_profile_scope,
     _wake_scope_id,
 )
@@ -257,19 +259,29 @@ class _SessionOriginReader:
 
         self._lock = threading.Lock()
         self._dbs: dict[str, Any] = {}
+        # The file each handle was opened on: the handle itself no longer carries its identity.
+        self._identities: dict[str, Any] = {}
         # Prism c1643c48add2: set by close(). A ``_collect`` worker that is still running when the
         # watcher's ``finally`` closes the reader must not park a fresh registry reference here
         # where nothing would release it; after close, get_session() takes and returns one per call.
         self._closed = False
 
+    @staticmethod
+    def _file_identity(key: str) -> Optional[tuple]:
+        """``(st_dev, st_ino)`` of the file at *key*; None when it is missing or the filesystem has no inodes."""
+        try:
+            st = os.stat(key)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino) if st.st_ino else None
+
     def _handle(self, key: str):
         """``(db, owned)``: the cached handle (``owned`` False), or, after ``close()``, a fresh
         reference the caller must release (``owned`` True)."""
-        from persistence.sqlite._state.common import stat_db_file_identity
-
+        identity = self._file_identity(key)
         with self._lock:
-            db = self._dbs.get(key)
-        if db is not None and getattr(db, "_db_file_identity", None) == stat_db_file_identity(Path(key)):
+            db, opened_on = self._dbs.get(key), self._identities.get(key)
+        if db is not None and opened_on == identity:
             return db, False
         if db is not None:
             self._drop(key, db)
@@ -278,6 +290,8 @@ class _SessionOriginReader:
         db = acquire(Path(key))
         with self._lock:
             other = None if self._closed else self._dbs.setdefault(key, db)
+            if other is db:
+                self._identities[key] = identity
         if other is None:  # closed: the caller owns this reference and releases it itself
             return db, True
         if other is not db:
@@ -2729,6 +2743,33 @@ class GatewayKanbanWatchersMixin:
                             board_slug,
                         )
                         continue
+                    # Per-subscription failure-counter key. Hoisted out of the
+                    # event loop: the wake self-post path (in the loop's
+                    # ``else`` clause) needs it even when every event in the
+                    # claim was skipped before reaching the send site.
+                    sub_key = (
+                        sub["task_id"], sub["platform"],
+                        sub["chat_id"], sub.get("thread_id") or "",
+                    )
+                    _refused = await asyncio.to_thread(
+                        _refused_subscriber, self, plat, sub, sub_profile or None)
+                    if _refused:
+                        # Never ping or wake an unserved profile (#154610): parked keeps its
+                        # subscription, deleted drops it after MAX_SEND_FAILURES refusals.
+                        if _refused == "deleted":
+                            sub_fail_counts[sub_key] = sub_fail_counts.get(sub_key, 0) + 1
+                        if _refused == "deleted" and sub_fail_counts[sub_key] >= MAX_SEND_FAILURES:
+                            logger.warning(
+                                "kanban notifier: dropping subscription %s on %s: profile %r is deleted",
+                                sub["task_id"], platform_str, sub_profile,
+                            )
+                            await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
+                            sub_fail_counts.pop(sub_key, None)
+                        else:
+                            await _to_thread_process_service(
+                                self._kanban_rewind, sub, d["cursor"], d.get("old_cursor", 0), board_slug,
+                            )
+                        continue
                     if (
                         lifecycle_channel is not None
                         and _route_mode == _hr.ROUTE_HOME
@@ -2752,14 +2793,6 @@ class GatewayKanbanWatchersMixin:
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
-                    # Per-subscription failure-counter key. Hoisted out of the
-                    # event loop: the wake self-post path (in the loop's
-                    # ``else`` clause) needs it even when every event in the
-                    # claim was skipped before reaching the send site.
-                    sub_key = (
-                        sub["task_id"], sub["platform"],
-                        sub["chat_id"], sub.get("thread_id") or "",
-                    )
                     mode = sub.get("delivery_mode") or "notify"
                     # Contention gate (t_74bf5296): under measured host load
                     # or a capped waker lane, THIS event's wake is sent as a
@@ -3750,6 +3783,11 @@ class GatewayKanbanWatchersMixin:
                                     max((ev.created_at for ev in d["events"]), default=None),
                                     _synth,
                                 )]},
+                                # The receipt an idle classic CLI needs to open the turn (LOCAL only).
+                                display_text=_synth.partition("\n")[0],
+                                notification_category="diagnostic" if plat == _Platform.LOCAL and all(
+                                    diagnostic_event(ev) for ev in d["events"] if ev.kind in _wake_kinds
+                                ) else "result",
                             )
                             _mark_red_carried()
                             logger.info(

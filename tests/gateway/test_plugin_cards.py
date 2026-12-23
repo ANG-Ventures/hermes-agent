@@ -19,6 +19,9 @@ from persistence_assembly import close_stores_under
 from tests.fixtures.storage_read import transcript_rows
 from agent.subagents import background as delegation
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 _CARD = {'id': 'share-1', 'text': 'Share "deploy-checklist" with your team?',
          'directive': {'name': 'wisdom-share', 'attrs': {'skill': 'deploy-checklist', 'mode': 'ask'}}}
 

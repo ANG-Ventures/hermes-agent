@@ -62,7 +62,7 @@ def _held_over_cap_bubble(bot, content_resets=1):
         source=SimpleNamespace(chat_id="-1001"), _progress_metadata={}, _progress_reply_to=None,
         _cleanup_progress=False, _run_still_current=lambda: True, progress_grouping="edit",
         agent_holder=[SimpleNamespace(is_interrupted=False)], progress_queue=queue.Queue(),
-        last_progress_msg=[None], repeat_count=[0])
+        last_progress_msg=[None], repeat_count=[0], wake_progress_header=None)
     st = loop._progress_edit_state(adapter)
     st.progress_msg_id, st.flood_pending, st.flood_until = "7", True, time.monotonic() + 60
     for i in range(160):  # ~9.4k chars: well past one Telegram message

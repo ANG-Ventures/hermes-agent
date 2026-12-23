@@ -62,7 +62,7 @@ from tests.gateway._loop_atomic_write_reachability import (
 SCAN_ROOTS = (
     "gateway",
     "plugins/platforms",
-    "utils.py",
+    "utils",
     "hermes_cli",
     "agent",
     "tools",
@@ -111,20 +111,25 @@ REACHABLE_BASELINE = frozenset({
     # _auto_detect_local_model, present on fork/main too). Measured against
     # fork/main c14e059f8f2: 17 sites before, 18 after; none newly reachable.
     # Parity slice 2 (v0.23.0): four rows follow their coroutine out of run_turn.py; two are gone.
-    "gateway/platforms/api_server.py _handle_toolsets -> urlopen",
     "gateway/run_inbound.py _inbound_model_context_length -> requests.get",
     "gateway/run_startup.py _start_log_startup_environment -> open_credentialed_url",
     "gateway/run_startup.py _start_recover_previous_run -> urlopen",
     "gateway/run_turn_prepare.py _hmwa_check_persisted_route -> requests.get",
-    "gateway/run_turn_hygiene.py _hmwa_hygiene_settings -> requests.get",
-    "gateway/run_turn_hygiene.py _hmwa_run_session_hygiene -> requests.get",
     "gateway/run_background.py _run_background_task_inner -> requests.get",
-    "gateway/slash_commands.py _handle_merge_command -> requests.get",
-    "gateway/slash_commands.py _handle_status_command -> requests.get",
     "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",
-    "gateway/slash_commands_session.py _run_manual_compression -> requests.get",
     "gateway/slash_commands_status.py _handle_status_command -> requests.get",
+    # Parity slice 3 (t_7e1b7b4c): upstream's coroutines. Three are rows above under a new sink or name:
+    "gateway/platforms/api_server.py _handle_toolsets -> open_credentialed_url",
+    "gateway/slash_commands.py _handle_merge_command -> urlopen",
+    "gateway/slash_commands_session.py _run_manual_compression_outcome -> requests.get",
+    # Not blocking: the websockets client's own async create_connection, matched by name.
+    "gateway/relay/ws_transport.py create_connection -> create_connection",
+    # The local-endpoint model probe, only for a config.yaml with a local base_url and no model name.
+    "gateway/run_turn_progress.py publish -> requests.get",
+    "gateway/session_messaging_picks.py _pick_model -> requests.get",
+    "gateway/session_messaging_picks.py apply_chat_pick -> requests.get",
+    "gateway/slash_commands.py _handle_footer_command -> requests.get",
 })
 
 # Coroutines this change took off the network path. They must stay off it.
@@ -490,15 +495,16 @@ def test_offload_helpers_really_hop_to_an_executor():
     for name in helpers:
         assert name in defs, f"offload helper {name} is not an async def in gateway/run.py"
         awaited = {
-            c.value.func.attr
+            getattr(c.value.func, "attr", None) or getattr(c.value.func, "id", None)
             for c in ast.walk(defs[name])
-            if isinstance(c, ast.Await)
-            and isinstance(c.value, ast.Call)
-            and isinstance(c.value.func, ast.Attribute)
+            if isinstance(c, ast.Await) and isinstance(c.value, ast.Call)
         }
-        assert awaited & (_OFFLOAD_ATTRS - {name}), (
+        assert awaited & ((_OFFLOAD_ATTRS | {"run_pool_io"}) - {name}), (
             f"{name} no longer awaits an executor hop; remove it from _OFFLOAD_ATTRS"
         )
+    pool_io = ast.parse((_repo_root() / "gateway" / "turn_setup_io.py").read_text(encoding="utf-8"))
+    hop = next(n for n in pool_io.body if isinstance(n, ast.FunctionDef) and n.name == "run_pool_io")
+    assert "run_in_executor(" in ast.unparse(hop)
 
 
 def test_arm_bare_noqa_is_not_an_exemption(tmp_path):

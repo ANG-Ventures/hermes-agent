@@ -18,6 +18,9 @@ from datetime import datetime, timedelta
 
 import pytest
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 MESSAGE_ID = '1730000000.000100'
 
 

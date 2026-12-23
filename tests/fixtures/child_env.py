@@ -37,7 +37,10 @@ def hermes_child_env(keep: Iterable[str] | Callable[[str], bool], **overrides: s
     scrub cannot drop them; ``overrides`` come last so a test of the installer
     itself can turn installs back on.
     """
-    wanted = keep if callable(keep) else frozenset(keep).__contains__
+    # The allowlist shape also keeps the harness's glibc arena limit: the child inherits the harness's
+    # address-space cap, and without the limit a gateway on a host with many cores runs out of it at
+    # about 80 threads ("can't start new thread").
+    wanted = keep if callable(keep) else frozenset((*keep, "MALLOC_ARENA_MAX")).__contains__
     # A snapshot, not ``os.environ.items()``: pool threads call this while the main thread's
     # hermetic fixture sets and deletes variables.
     env = {name: value for name, value in environ_snapshot().items() if wanted(name)}

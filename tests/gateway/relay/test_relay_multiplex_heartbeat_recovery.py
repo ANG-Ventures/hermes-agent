@@ -10,6 +10,9 @@ from tests.gateway.relay.test_relay_native_recovery_and_passthrough import (
 )
 from tests.waiting import async_wait_until
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 
 def _replace_connector(authority) -> None:
     payload = _rows(authority)[0]['payload']

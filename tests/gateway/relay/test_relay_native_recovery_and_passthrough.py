@@ -21,6 +21,9 @@ from gateway.run import GatewayRunner
 from gateway.session_results import execution_result
 from tests.waiting import async_wait_until
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 websockets = pytest.importorskip('websockets')
 
 

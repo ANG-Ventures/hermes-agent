@@ -15,6 +15,9 @@ from tests.gateway.relay.test_relay_native_recovery_and_passthrough import (
 )
 from tests.waiting import async_wait_until
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 
 @pytest.mark.asyncio
 async def test_replayed_component_commits_and_runs_once(tmp_path, monkeypatch, caplog):

@@ -13,6 +13,9 @@ import pytest
 from tests.gateway.test_plugin_injected_turn import PROMPT, WAITS, _gateway_session, _start_background_work
 from tests.waiting import async_wait_until
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 pytest_plugins = ("tests.gateway.test_plugin_injected_turn",)  # the ``probe`` fixture
 
 FAST = 5.0
