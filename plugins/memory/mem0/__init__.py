@@ -1643,7 +1643,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._host = hindsight_backend.target(self._config, self._user_id)
                 try:
                     from .readdress import held_for_mem0
-                    rows, entries = held_for_mem0(self._config)
+                    rows, entries = held_for_mem0()
                     if rows or entries:
                         logger.error("mem0: %d queued saves and %d window-journal entries are still addressed to mem0 "
                                      "and will NEVER be stored from this backend: run "

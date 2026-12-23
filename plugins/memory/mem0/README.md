@@ -108,8 +108,12 @@ once per machine, after its last profile is flipped and before `window.py close`
 
 It refuses (exit 2) while that profile is on `backend: mem0`, contacts no store, and a second run changes nothing. A turn
 goes to the bank of the profile that queued it. It stays held (exit 1, reason printed) while that profile is on mem0,
-when the profile pins no `user_id` (the row does not say whose turn it was), or while it is being sent. A row whose
-earlier send to mem0 timed out may have landed there and been imported; Hindsight then holds that text twice.
+when the profile pins no `user_id` (the row does not say whose turn it was), or while it is being sent. The profiles of
+one machine must share one `hindsight_host`, and must have pinned the same `user_id` when the turn was queued.
+
+The moved rows are sent once the drain pause is over, by the next session (with capture on, also the next turn) of a
+profile with that bank: on an idle machine, send one message. A row whose earlier send to mem0 timed out may have landed
+there and been imported; Hindsight then holds that text twice.
 
 On `backend: hindsight` (`hindsight_backend.py`):
 

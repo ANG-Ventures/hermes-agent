@@ -159,3 +159,29 @@ def test_a_crash_before_the_journal_is_removed_moves_nothing_twice(held, make, m
     window.journal_path().write_bytes(lines)
     assert readdress.main([]) == 0
     assert _rows() == rows and len(rows) == 3 and readdress._journal_lines() == []
+
+
+def test_a_save_with_a_unicode_line_separator_is_one_entry(held, make):  # noqa: F811
+    make("hindsight", pin_user_id=True)
+    window._append_journal(window.journal_path(), {
+        "user_id": "ace", "agent_id": "apollo", "text": "first\u2028second", "ts": "2026-12-25T10:00:00Z"})
+    assert readdress.main([]) == 0
+    assert "first\u2028second" in [json.loads(r[4]).get("text") for r in _rows()]
+
+
+def test_a_save_hindsight_once_rejected_is_queued_again(held, make):  # noqa: F811
+    make("hindsight", pin_user_id=True)
+    journal = window.journal_path().read_bytes()
+    assert readdress.main([]) == 0
+    _sql("UPDATE capture_queue SET status='dead', attempts=5")
+    window.journal_path().write_bytes(journal)
+    assert readdress.main([]) == 0
+    assert sorted(r[2] for r in _rows()) == ["dead", "pending", "pending"]  # the turn was not in the journal
+
+
+def test_rows_for_another_mem0_host_are_not_overlooked(held, make):  # noqa: F811
+    _, hs, _ = held
+    _sql("UPDATE capture_queue SET target='https://other-mem0.test' WHERE kind='turn'")
+    make("hindsight", pin_user_id=True)
+    assert readdress.main([]) == 0
+    assert {r[3] for r in _rows()} == {f"{hs.url}#ace"}

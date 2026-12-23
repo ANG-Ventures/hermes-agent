@@ -3,9 +3,10 @@
     cd <hermes-agent checkout> && HERMES_HOME=<profile home> \\
         venv/bin/python -m plugins.memory.mem0.readdress [--dry-run]
 
-Held = capture_queue.db rows addressed to this profile's mem0 host, and the maintenance window's journal.
-Both files belong to the machine, not to one profile: run it once per machine, after its last profile is
-on ``backend: hindsight``. It contacts no store; the normal drain worker sends the rows.
+Held = capture_queue.db rows addressed to a mem0 host, and the maintenance window's journal. Both files
+belong to the machine, not to one profile: run it once per machine, after its last profile is on
+``backend: hindsight`` (all with the same ``hindsight_host``). It contacts no store; the normal drain
+worker sends the rows.
 
 A turn goes to the bank of the profile that queued it, a save to the bank of the user it was made for.
 Exit 0 = nothing is left for mem0, 1 = something is still held (the reasons are printed), 2 = refused.
@@ -30,13 +31,8 @@ from .capture_queue import _SCHEMA, KIND_CONCLUDE, CaptureQueue, conclude_idem_k
 from .hindsight_backend import target as hindsight_target
 
 _OPEN = "status IN ('pending','inflight')"
-
-
-def _for_mem0(config: Dict[str, Any]) -> Tuple[str, tuple]:
-    """SQL for the open rows addressed to this profile's mem0 host. Without a ``host`` key (it may be
-    dropped after the flip): to any mem0 host, which unlike a Hindsight target has no ``#bank``."""
-    host = str(config.get("host") or "").strip().rstrip("/")
-    return (f"{_OPEN} AND target=?", (host,)) if host else (f"{_OPEN} AND target<>'' AND instr(target,'#')=0", ())
+# Any mem0 host: unlike a Hindsight target it has no "#bank". ('' = any store: every worker takes those.)
+_FOR_MEM0 = f"{_OPEN} AND target<>'' AND instr(target,'#')=0"
 
 
 def _journal_files() -> List[Path]:
@@ -46,7 +42,7 @@ def _journal_files() -> List[Path]:
 
 def _journal_lines() -> List[str]:
     return [ln for f in _journal_files() if f.exists()
-            for ln in f.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+            for ln in f.read_text(encoding="utf-8-sig").split("\n") if ln.strip()]  # not splitlines(): U+2028
 
 
 def _read_only() -> sqlite3.Connection:
@@ -60,17 +56,16 @@ def _read_only() -> sqlite3.Connection:
     return conn
 
 
-def _counts(conn: sqlite3.Connection, config: Dict[str, Any], journal: int) -> Dict[str, int]:
-    where, args = _for_mem0(config)
-    one = lambda sql, a=(): conn.execute(f"SELECT COUNT(*) FROM capture_queue WHERE {sql}", a).fetchone()[0]
-    return {"mem0_queue": one(where, args), "mem0_journal": journal,
+def _counts(conn: sqlite3.Connection, journal: int) -> Dict[str, int]:
+    one = lambda sql: conn.execute(f"SELECT COUNT(*) FROM capture_queue WHERE {sql}").fetchone()[0]
+    return {"mem0_queue": one(_FOR_MEM0), "mem0_journal": journal,
             "hindsight_queue": one(f"{_OPEN} AND instr(target,'#')>0")}
 
 
-def held_for_mem0(config: Dict[str, Any]) -> Tuple[int, int]:
+def held_for_mem0() -> Tuple[int, int]:
     """(queue rows, journal entries) still addressed to mem0. Reads only."""
     with contextlib.closing(_read_only()) as conn:
-        counts = _counts(conn, config, len(_journal_lines()))
+        counts = _counts(conn, len(_journal_lines()))
     return counts["mem0_queue"], counts["mem0_journal"]
 
 
@@ -109,7 +104,7 @@ def _save_target(config: Dict[str, Any], entry: Dict[str, Any]) -> str:
     return hindsight_target(config, user)
 
 
-def readdress(*, dry_run: bool = False, now: Optional[float] = None) -> int:
+def readdress(*, dry_run: bool = False) -> int:
     from hermes_constants import get_hermes_home
     own_home = os.path.realpath(get_hermes_home())
     config = _home_config(own_home)
@@ -119,7 +114,7 @@ def readdress(*, dry_run: bool = False, now: Optional[float] = None) -> int:
               + (f" ({problem})" if problem else ""))
         if not dry_run:
             return 2
-    now = time.time() if now is None else now
+    now = time.time()
     configs = {own_home: config}
     groups: collections.Counter = collections.Counter()
     held: collections.Counter = collections.Counter()
@@ -135,11 +130,11 @@ def readdress(*, dry_run: bool = False, now: Optional[float] = None) -> int:
     with contextlib.nullcontext() if dry_run else window._journal_lock():
         with contextlib.closing(_read_only() if dry_run else CaptureQueue(default_queue_path())._connect()) as conn:
             if not dry_run:
+                conn.execute("PRAGMA synchronous=FULL")  # the journal is removed on the strength of this commit
                 conn.execute("BEGIN IMMEDIATE")
             lines = _journal_lines()
-            before = _counts(conn, config, len(lines))
-            where, args = _for_mem0(config)
-            for row in conn.execute(f"SELECT * FROM capture_queue WHERE {where}", args).fetchall():
+            before = _counts(conn, len(lines))
+            for row in conn.execute(f"SELECT * FROM capture_queue WHERE {_FOR_MEM0}").fetchall():
                 try:
                     if row["status"] == "inflight" and (row["leased_until"] or 0) >= now:
                         raise ValueError("being sent to mem0 right now: run this again in 2 minutes")
@@ -191,13 +186,16 @@ def readdress(*, dry_run: bool = False, now: Optional[float] = None) -> int:
             for old_key, key, kind, target, payload, created_at in moves:
                 if old_key:
                     conn.execute("DELETE FROM capture_queue WHERE idem_key=?", (old_key,))
-                # A key that exists is the same save for the same bank, queued or landed: one row is enough.
+                # A key that exists is the same save for the same bank, queued or landed: one row is enough
+                # (a dead one never landed: queue it again).
                 # Attempts start over: they were spent on mem0.
                 already += 1 - conn.execute(
-                    "INSERT OR IGNORE INTO capture_queue (idem_key,payload,status,next_attempt_at,kind,target,"
-                    "created_at,updated_at) VALUES (?,?,'pending',?,?,?,?,?)",
+                    "INSERT INTO capture_queue (idem_key,payload,status,next_attempt_at,kind,target,"
+                    "created_at,updated_at) VALUES (?,?,'pending',?,?,?,?,?) ON CONFLICT(idem_key) DO UPDATE SET "
+                    "status='pending', attempts=0, payload=excluded.payload, next_attempt_at=excluded.next_attempt_at, "
+                    "last_error=NULL, updated_at=excluded.updated_at WHERE capture_queue.status='dead'",
                     (key, json.dumps(payload), now, kind, target, created_at, now)).rowcount
-            after = _counts(conn, config, len(stay))
+            after = _counts(conn, len(stay))
             conn.execute("COMMIT")
         # Only after the commit. A crash in between leaves entries whose rows exist: the next run skips them.
         leftover, journal = _journal_files()
