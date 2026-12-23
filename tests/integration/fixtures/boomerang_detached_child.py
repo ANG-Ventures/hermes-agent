@@ -24,7 +24,12 @@ import agent.turn_interrupt_exit as interrupt_exit
 from tools.delegate_detached import _child_main
 
 sleep = interrupt_exit.interruptible_backoff_sleep
-short_sleep = lambda agent, wait, *a, **kw: sleep(agent, min(wait, 0.001), *a, **kw)
+
+
+def short_sleep(agent, wait, *a, **kw):
+    return sleep(agent, min(wait, 0.001), *a, **kw)
+
+
 with (patch("hermes_cli.plugins.discover_plugins", lambda *a, **kw: None),
       patch.object(metadata, "get_model_context_length", lambda *a, **kw: 256000),
       patch.object(metadata, "_resolve_custom_endpoint_context_length", lambda *a, **kw: 256000),
