@@ -17,7 +17,7 @@ def test_concrete_gateway_sinks_hide_all_freeform_muted_turn_output():
         # send through a stale snapshot, t_b2e9bb23) rather than via ``holder._status_live``, so the
         # context carries a live adapter + current-run predicate.
         ctx = TurnContext(source=SessionSource(platform=Platform.TELEGRAM, chat_id="offline"),
-            user_config={}, mute_notification_reply=muted, _status_adapter=object(),
+            user_config={}, mute_notification_reply=muted, _status_adapter_pinned=object(),
             _run_still_current=lambda: True)
         holder = NS(_ctx=ctx, _status_live=lambda: True,
             _schedule=lambda coro, *args: scheduled.append(coro),

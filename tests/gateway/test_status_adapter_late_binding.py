@@ -195,22 +195,33 @@ def test_side_channel_closures_late_bind_the_adapter():
     )
 
 
-def test_extracted_status_callback_late_binds_the_adapter():
-    """The TurnRunner extraction must not reopen the stale snapshot path."""
+def test_status_callback_sends_through_the_adapter_a_reconnect_installed():
+    """``ctx._status_adapter`` re-asks the runner at every read, so the status callback, which reads it
+    directly, never sends a failover announcement through a replaced adapter."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from gateway.config import Platform
     from gateway.run import TurnRunner
+    from gateway.session import SessionSource
+    from gateway.turn_context import TurnContext
 
-    tree = ast.parse(textwrap.dedent(inspect.getsource(TurnRunner._status_callback_sync)))
-    attrs = {
-        node.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Attribute)
-    }
-
-    assert "_current_status_adapter" in attrs
-    assert "_status_adapter" not in attrs, (
-        "TurnRunner._status_callback_sync bypasses the per-send adapter resolver "
-        "and can send failover announcements through a replaced adapter"
-    )
+    registered = {"adapter": "stale"}
+    ctx = TurnContext(source=SessionSource(platform=Platform.TELEGRAM, chat_id="42"), user_config={},
+                      _run_still_current=lambda: True)
+    ctx.bind_status_adapter(lambda: registered["adapter"])
+    holder = SimpleNamespace(_ctx=ctx, _runner=SimpleNamespace(), _schedule=lambda coro, *args: None)
+    holder._status_adapter_now = lambda: TurnRunner._status_adapter_now(holder)
+    used = []
+    with patch("gateway.run._prepare_gateway_status_message", lambda *args: "prepared"), \
+         patch("gateway.run._send_or_update_status_coro", lambda adapter, *args, **kw: used.append(adapter)), \
+         patch("gateway.run.safe_schedule_threadsafe", lambda coro, *args, **kw: None):
+        TurnRunner._status_callback_sync(holder, "lifecycle", "before")
+        registered["adapter"] = "live"      # the reconnect
+        TurnRunner._status_callback_sync(holder, "lifecycle", "after")
+        registered["adapter"] = None        # the gap: the pinned adapter's own send() waits
+        TurnRunner._status_callback_sync(holder, "lifecycle", "gap")
+    assert used == ["stale", "live", "stale"]
 
 
 @pytest.mark.asyncio
