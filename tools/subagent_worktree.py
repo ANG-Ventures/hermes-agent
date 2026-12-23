@@ -249,6 +249,9 @@ def _archive_finished_worktree(info: dict[str, str], payload: dict[str, Any]) ->
 
 def build_worktree_context_note(info: dict[str, str]) -> str:
     """Context block telling the child to work inside its isolated worktree."""
+    from hermes_cli.worktree_sweep import sweep_settings
+    fate = ("archived (restorable) and removed when you finish." if sweep_settings()["archive_dirty"]
+            else "kept for the parent to review.")
     return (
         "\n\n[WORKTREE ISOLATION] You are working in an isolated git worktree "
         f"at: {info.get('path')}\n"
@@ -257,5 +260,5 @@ def build_worktree_context_note(info: dict[str, str]) -> str:
         "terminal already starts there). Do NOT cd to the main repository checkout. Commit your "
         "changes to your branch when done; the parent agent will review and merge your branch. If "
         "you make no commits and leave the tree clean, the worktree is discarded automatically; "
-        "otherwise it is archived (restorable) and removed when you finish."
+        f"otherwise it is {fate}"
     )
