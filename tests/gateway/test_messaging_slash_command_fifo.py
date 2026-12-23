@@ -12,6 +12,8 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 def _owner(monkeypatch, mode=None):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -233,6 +235,7 @@ async def test_queued_turn_keeps_the_relay_callback(monkeypatch, command):
     from gateway import session_ingress_context as ctx
     from gateway.config import Platform
     from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.run import GatewayRunner
     from gateway.run_busy import GatewayBusySessionMixin
     from gateway.session import SessionSource
 
@@ -240,6 +243,7 @@ async def test_queued_turn_keeps_the_relay_callback(monkeypatch, command):
 
     class Runner(GatewayBusySessionMixin):
         session_authority = SimpleNamespace(route_epoch=lambda route: 0)
+        _BUSY_QUEUE_MAX_PENDING = GatewayRunner._BUSY_QUEUE_MAX_PENDING
 
         def _peek_session_state(self, key):
             return None

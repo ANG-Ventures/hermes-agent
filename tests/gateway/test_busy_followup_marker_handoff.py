@@ -13,6 +13,8 @@ import pytest
 
 from tests.gateway.test_shared_busy_receive_loop import Adapter, _statuses, _wait_for
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 @pytest.mark.asyncio
 async def test_busy_followup_keeps_its_marker_until_the_reply_is_ledgered(monkeypatch):

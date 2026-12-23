@@ -4884,6 +4884,8 @@ export interface SessionStats {
   provider: string
   fallback_model?: string | null
   plan_gauge?: PlanGauge | null
+  unknown_usage?: string[] | null
+  service_tier?: string | null
 }
 export interface RollbackSessionDiffParams {
   session_id: string
@@ -5898,6 +5900,8 @@ export interface SessionUsagePayload {
   provider?: string | null
   fallback_model?: string | null
   plan_gauge?: PlanGauge | null
+  unknown_usage?: string[] | null
+  service_tier?: string | null
 }
 /** ``prompt_turn._invoke_agent`` ``_on_session_title`` hook. */
 export interface SessionTitlePayload {

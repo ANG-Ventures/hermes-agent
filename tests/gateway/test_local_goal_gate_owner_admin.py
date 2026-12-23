@@ -79,6 +79,9 @@ async def test_messaging_goal_gate_add_stays_admin_only():
         session_id = 's1'
         added = []
 
+        def reload(self):
+            pass
+
         def add_gate(self, command):
             self.added.append(command)
             raise AssertionError('gate added for a non-admin messaging sender')

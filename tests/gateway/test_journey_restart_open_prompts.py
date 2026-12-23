@@ -90,7 +90,9 @@ def test_restart_fences_open_prompts_and_never_reruns_work(tmp_path, restart):
         'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'prompt-model', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}, 'terminal': {'cwd': str(home)},
-        'approvals': {'mode': 'manual', 'timeout': 120}, 'agent': {'clarify_timeout': 120},
+        'approvals': {'mode': 'manual', 'timeout': 120}, 
+        # Upstream's default: the restart interrupts the open turn. The fork's default waits 180 s for it.
+        'agent': {'clarify_timeout': 120, 'restart_drain_timeout': 0},
         'platform_toolsets': {'cli': ['terminal', 'clarify']}}))
     env = child_env() | {k: os.environ[k] for k in ('TIRITH_ENABLED',) if k in os.environ}
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
