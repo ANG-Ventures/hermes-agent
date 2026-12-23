@@ -311,7 +311,7 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
 
 
 # Bounds of the "gitignored files match too" probe behind a search that found something.
-_IGNORED_NOTE_TIMEOUT_S = 5
+_IGNORED_NOTE_TIMEOUT_S = 2
 _IGNORED_NOTE_MAX_FILES = 5000
 
 
