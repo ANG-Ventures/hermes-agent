@@ -1,0 +1,448 @@
+"""Linear's GraphQL as recorded in-process fakes: shared by the ``test_kanban_linear_*`` suites and
+``scripts/linear_rehearse.py``. A fake's ``post`` takes the place of ``linear_client.http_post``: no network.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import time
+import uuid
+from collections import deque
+from datetime import datetime, timedelta
+
+TEAM, OTHER_TEAM, ORG, ME, PERSON = "team-kan", "team-elsewhere", "org-synthetic", "user-app", "user-person"
+NS = "sandbox-linear-w1"
+STATES = ("Backlog", "Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+
+
+class FakeLinear:
+    """Linear's GraphQL as a recorded fake: every request is kept as ``(operationName, variables)``; each reply is a
+    literal in Linear's shape. ``lose``: ops whose reply is dropped AFTER the write applied. ``hide``: issue id -> how
+    many ``Issue`` reads still answer not found. ``stale``: issue id -> how many reads still return the old row."""
+
+    def __init__(self) -> None:
+        self.issues: dict = {}
+        self.comments: dict = {}
+        self.requests: list = []
+        self.http: list = []   # one operationName per HTTP request (a batch's aliases are each in ``requests``)
+        self.fail_alias: dict = {}   # op name -> error text: the next alias of that op in a batch fails (B1)
+        self.abort_after_error = False   # a failed alias stops the rest of its batch (serial mutation execution)
+        self.atomic = False   # a failed alias undoes the whole batch (live Linear, 2026-12-17: none of 3 landed)
+        self.lose: set = set()
+        self.hide: dict = {}
+        self.stale: dict = {}
+        self._old: dict = {}
+        self._tick = 0
+        self.org = ORG
+        self.comment_page = 100
+        self.issue_queries = []
+
+    def _now(self) -> str:
+        self._tick += 1
+        return f"{datetime(2026, 12, 16, 10) + timedelta(seconds=self._tick):%Y-%m-%dT%H:%M:%S}.000Z"
+
+    def post(self, url, body, headers, timeout):
+        req = json.loads(body)
+        op, v = req["operationName"], req["variables"]
+        self.http.append(op)
+        if op == "WriteBatch":
+            return self._write_batch(req["query"], v)
+        self.requests.append((op, v))
+        data, errors = getattr(self, f"_{op}")(v)
+        if op == "Issues":
+            self.issue_queries.append(req["query"])
+        if op in ("ReadBatch", "Comment") and "id body user { id }" not in req["query"]:
+            for c in (data.get("comments") or {}).get("nodes", []) + ([data["comment"]] if data.get("comment") else []):
+                c.pop("user", None)
+        if op in ("Issues", "ReadBatch", "Issue", "Comment"):
+            # Only return attachment pagination evidence when that selection really went on the wire.
+            connection = data.get("issues") or {}
+            nodes = connection.get("nodes", [])
+            nodes = [*nodes, data.get("issue"), (data.get("comment") or {}).get("issue")]
+            for node in nodes:
+                if node and "attachments" in node and not re.search(
+                        r"attachments\([^)]*\)\s*\{\s*nodes\s*\{(?:[^{}]|\{[^{}]*\})*\}\s*pageInfo\s*\{\s*hasNextPage", req["query"]):
+                    node["attachments"].pop("pageInfo", None)
+        if op in self.lose:
+            self.lose.discard(op)
+            raise TimeoutError("synthetic lost reply")
+        return 200, {}, json.dumps({"data": data, **({"errors": [{"message": errors}]} if errors else {})}).encode()
+
+    def _write_batch(self, query: str, v: dict):
+        """B1: one aliased mutation request. Each alias runs as its own op (recorded in ``requests`` under that op's
+        name) in document order; an error names its alias in ``path``. ``abort_after_error``: the rest is not run and
+        ``data`` is null (a non-null mutation field failing, as a GraphQL server executes mutations serially)."""
+        data, errors, lost = {}, [], False
+        before = json.loads(json.dumps([self.issues, self.comments])) if self.atomic else None
+        for alias, field, args in re.findall(r"(m\d+): (\w+)\(([^)]*)\)", query):
+            sub = field[0].upper() + field[1:]
+            sv = {k: v[ref] for k, ref in re.findall(r"(\w+): \$(\w+)", args)}
+            self.requests.append((sub, sv))
+            if sub in self.fail_alias:
+                got, err = None, self.fail_alias.pop(sub)
+            else:
+                try:
+                    got, err = getattr(self, f"_{sub}")(sv)
+                    got = got[field]
+                except KeyError:   # an issue an earlier alias failed to create
+                    got, err = None, "Entity not found: Issue"
+            lost = lost or sub in self.lose
+            self.lose.discard(sub)
+            data[alias] = got
+            if err:
+                errors.append({"message": err, "path": [alias]})
+                if self.abort_after_error:
+                    data = None
+                    break
+        if errors and before is not None:
+            self.issues, self.comments = before
+            data = None
+        if lost or "WriteBatch" in self.lose:
+            self.lose.discard("WriteBatch")
+            raise TimeoutError("synthetic lost reply")
+        return 200, {}, json.dumps({"data": data, **({"errors": errors} if errors else {})}).encode()
+
+    def _ReadBatch(self, v):
+        """B1: issues and comments by id; an id that does not exist is simply absent."""
+        issues = []
+        for iid in v["issues"] or []:
+            got, _ = self._Issue({"id": iid})
+            if got["issue"] is not None:
+                issues.append(got["issue"])
+        comments = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]},
+                     "issue": {"id": c["issue"], "team": {"id": self.issues[c["issue"]]["team"]}}}
+                    for cid in v["comments"] or [] for c in [self.comments.get(cid)] if c]
+        return {"issues": {"nodes": issues[:v["ni"]]}, "comments": {"nodes": comments[:v["nc"]]}}, None
+
+    def sent_text(self) -> str:
+        return json.dumps(self.requests)
+
+    def ops(self) -> list:
+        return [op for op, _ in self.requests]
+
+    # --- replies ----------------------------------------------------------------------------------------------
+    def _comments_of(self, iid: str):
+        return [c for c in self.comments.values() if c["issue"] == iid]
+
+    def _comment_page(self, iid: str, after) -> dict:
+        rows = [{"id": c["id"], "body": c["body"], "user": {"id": c["user"]}} for c in self._comments_of(iid)]
+        start = int(after or 0)
+        return {"nodes": rows[start:start + self.comment_page], "pageInfo": {
+            "hasNextPage": start + self.comment_page < len(rows), "endCursor": str(start + self.comment_page)}}
+
+    def _node(self, i: dict) -> dict:
+        state = next((s for s in STATES if f"state-{s.lower()}" == i.get("state")), None)
+        kind = {"Done": "completed", "Archived": "canceled", "Triage": "triage", "Running": "started",
+                "Backlog": "backlog"}
+        attachments = list(i["attachments"].values())
+        return {"id": i["id"], "title": i["title"], "description": i["description"], "priority": i["priority"],
+                "updatedAt": i["updatedAt"], "team": {"id": i["team"]}, "creator": {"id": i["creator"]},
+                "state": {"name": state, "type": kind.get(state, "unstarted")} if state else None,
+                "attachments": {"nodes": attachments, "pageInfo": {"hasNextPage": False}},
+                "history": {"nodes": [{"createdAt": at, "actor": {"id": who}} for at, who in i["history"]]},
+                "comments": self._comment_page(i["id"], None)}
+
+    def _Viewer(self, v):
+        return {"viewer": {"id": ME, "organization": {"id": self.org}}}, None
+
+    def _Team(self, v):
+        return {"team": {"id": TEAM, "states": {"nodes": [{"id": f"state-{s.lower()}", "name": s}
+                                                          for s in STATES]}}}, None
+
+    def _IssueNativeObservation(self, v):
+        result, error = self._Issue(v)
+        node = result["issue"]
+        if node is not None:
+            node["archivedAt"] = None
+            node["state"]["id"] = self.issues[v["id"]]["state"]
+            node["inverseRelations"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
+        return result, error
+
+    def _Issue(self, v):
+        iid = v["id"]
+        if self.hide.get(iid):
+            self.hide[iid] -= 1
+            return {"issue": None}, "Entity not found: Issue"
+        if iid not in self.issues:
+            return {"issue": None}, "Entity not found: Issue"
+        if self.stale.get(iid):
+            self.stale[iid] -= 1
+            return {"issue": self._old[iid]}, None
+        return {"issue": self._node(self.issues[iid])}, None
+
+    def _Comment(self, v):
+        c = self.comments.get(v["id"])
+        if c is None:
+            return {"comment": None}, "Entity not found: Comment"
+        return {"comment": {"id": c["id"], "body": c["body"], "user": {"id": c["user"]},
+                            "issue": self._node(self.issues[c["issue"]])}}, None
+
+    def _Comments(self, v):
+        i = self.issues[v["id"]]
+        return {"issue": {"id": i["id"], "team": {"id": i["team"]},
+                          "comments": self._comment_page(v["id"], v["after"])}}, None
+
+    def _Issues(self, v):
+        rows = sorted((i for i in self.issues.values() if i["team"] == v["team"] and i["updatedAt"] >= v["since"]),
+                      key=lambda i: i["updatedAt"])
+        start = int(v["after"] or 0)
+        page = rows[start:start + v["first"]]
+        more = start + v["first"] < len(rows)
+        team = {"team": self._Team({"id": v["teamId"]})[0]["team"]} if "teamId" in v else {}   # B2: ISSUES_WITH_TEAM
+        return {**team, "issues": {"nodes": [self._node(i) for i in page],
+                                   "pageInfo": {"hasNextPage": more, "endCursor": str(start + len(page))}}}, None
+
+    def _touch(self, iid: str, who: str = ME) -> None:
+        self._old[iid] = self._node(self.issues[iid])
+        at = self._now()
+        self.issues[iid]["updatedAt"] = at
+        self.issues[iid]["history"].append((at, who))
+
+    def _IssueCreate(self, v):
+        inp = v["input"]
+        if inp["id"] in self.issues:
+            return {"issueCreate": None}, "conflict on insert of Issue"
+        self.issues[inp["id"]] = {"id": inp["id"], "title": inp["title"], "description": inp["description"],
+                                  "priority": inp["priority"], "state": inp["stateId"], "team": inp["teamId"],
+                                  "creator": ME, "attachments": {}, "history": [], "updatedAt": ""}
+        self._touch(inp["id"])
+        return {"issueCreate": {"success": True, "issue": self._stored(inp["id"])}}, None
+
+    def _IssueUpdate(self, v):
+        self.issues[v["id"]].update({k if k != "stateId" else "state": x for k, x in v["input"].items()})
+        self._touch(v["id"])
+        return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
+
+    def _stored(self, iid: str) -> dict:
+        """The issue a mutation answers with (``issue { id description }``): what Linear stored."""
+        return {"id": iid, "description": self.issues[iid]["description"]}
+
+    def _CommentCreate(self, v):
+        inp = v["input"]
+        if inp["id"] in self.comments:
+            return {"commentCreate": None}, "Entity already exists"
+        self.comments[inp["id"]] = {"id": inp["id"], "body": inp["body"], "issue": inp["issueId"], "user": ME}
+        return {"commentCreate": {"success": True, "comment": {"id": inp["id"], "body": inp["body"]}}}, None
+
+    def _AttachmentCreate(self, v):
+        inp = v["input"]
+        att = self.issues[inp["issueId"]]["attachments"]
+        att[inp["url"]] = {"id": att.get(inp["url"], {}).get("id") or str(uuid.uuid4()), "url": inp["url"],
+                           "metadata": json.loads(json.dumps(inp["metadata"])), "creator": {"id": ME}}
+        self._touch(inp["issueId"])
+        return {"attachmentCreate": {"success": True}}, None
+
+    # --- a person in Linear -----------------------------------------------------------------------------------
+    def person_edit(self, iid: str, **fields) -> None:
+        self.issues[iid].update(fields)
+        self._touch(iid, PERSON)
+
+    def person_comment(self, iid: str, cid: str, body: str) -> None:
+        self.comments[cid] = {"id": cid, "body": body, "issue": iid, "user": PERSON}
+        self.issues[iid]["updatedAt"] = self._now()  # a comment moves updatedAt but writes no issue history
+
+
+class RecoveryLinear(FakeLinear):
+    attachment_page = 50
+
+    def post(self, url, body, headers, timeout):
+        request = json.loads(body)
+        if request["operationName"] in {"RecoveryIssues", "RecoveryAttachments"}:
+            assert "nodes { id url metadata creator { id } }" in request["query"]
+        if request["operationName"] == "RecoveryIssues":
+            assert "includeArchived: true" in request["query"]
+        return super().post(url, body, headers, timeout)
+
+    def _node(self, issue):
+        node = super()._node(issue)
+        if issue["creator"] is None:
+            node["creator"] = None
+        return node
+
+    def _AttachmentCreate(self, variables):
+        result = super()._AttachmentCreate(variables)
+        inp = variables["input"]
+        self.issues[inp["issueId"]]["attachments"][inp["url"]]["creator"] = {"id": ME}
+        return result
+
+    def _RecoveryIssues(self, variables):
+        result, err = self._Issues({**variables, "since": ""})
+        for node in result["issues"]["nodes"]:
+            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
+        return result, err
+
+    def _RecoveryAttachments(self, variables):
+        issue = self.issues[variables["id"]]
+        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
+            list(issue["attachments"].values()), int(variables["after"]))}}, None
+
+    def _attachment_page(self, nodes, start):
+        end = start + self.attachment_page
+        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
+
+
+_LINK = re.compile(r"\[(https?://[^\]\s]+)\]\(<\1>\)|(https?://[^\s<>()\[\]]+)")
+_ITEM = re.compile(r"^\s*[-*+] ")
+
+
+def _escape(seg: str) -> str:
+    seg = re.sub(r"(?<!\\)([\[\]])", r"\\\1", seg)
+    return re.sub(r"(?<=[A-Za-z0-9])_(?=\w)", r"\\_", seg)
+
+
+def _line(line: str) -> str:
+    out, at = [], 0
+    for m in _LINK.finditer(line):
+        out.append(_escape(line[at:m.start()]))
+        url = m.group(1) or m.group(2)
+        out.append(f"[{url}](<{url}>)")
+        at = m.end()
+    out.append(_escape(line[at:]))
+    return re.sub(r"^(\s*)~", r"\1\\~", "".join(out))
+
+
+def linear_markdown(text):
+    """What Linear's Markdown store does to real text (the five shapes measured on house-voice). Idempotent."""
+    if text is None:
+        return None
+    lines, out, in_item = text.split("\n"), [], False
+    for i, raw in enumerate(lines):
+        line = _line(raw)
+        if _ITEM.match(line):
+            in_item = True
+        elif in_item and line[:1].isspace() and line.strip():
+            line = "  " + line.lstrip()                      # a list continuation line, re-indented
+        elif not line.strip() or not line[:1].isspace():
+            in_item = False
+        out.append(line)
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if line.strip() and nxt.strip() and not _ITEM.match(nxt) and (
+                line.lstrip().startswith("#") or line.rstrip().endswith(":")):
+            out.append("")                                    # a blank line after a heading / under a line
+    return "\n".join(out)
+
+
+class RewritingLinear(FakeLinear):
+    """Linear storing Markdown: every description written (by us or by a person) is stored rewritten, and each
+    mutation answers with the stored object. ``comments_too``: comment bodies are rewritten the same way.
+    ``after_write``: called after a WriteBatch applied (a person acting between our send and our read-back)."""
+
+    def __init__(self, comments_too: bool = False) -> None:
+        super().__init__()
+        self.comments_too = comments_too
+        self.after_write = None
+        self.fail_read = 0   # the next N ReadBatch requests raise (a read-back lost)
+
+    def _IssueCreate(self, v):
+        v = {**v, "input": {**v["input"], "description": linear_markdown(v["input"]["description"])}}
+        return super()._IssueCreate(v)
+
+    def _IssueUpdate(self, v):
+        if "description" in v["input"]:
+            v = {**v, "input": {**v["input"], "description": linear_markdown(v["input"]["description"])}}
+        return super()._IssueUpdate(v)
+
+    def _CommentCreate(self, v):
+        if self.comments_too:
+            v = {**v, "input": {**v["input"], "body": linear_markdown(v["input"]["body"])}}
+        return super()._CommentCreate(v)
+
+    def _AttachmentCreate(self, v):
+        """Measured 2026-12-18: Linear also rewrites every attachment metadata value under a key named ``body``,
+        at any depth, and no other key."""
+        def walk(o):
+            if isinstance(o, dict):
+                return {k: linear_markdown(x) if k == "body" and isinstance(x, str) else walk(x) for k, x in o.items()}
+            return [walk(x) for x in o] if isinstance(o, list) else o
+        return super()._AttachmentCreate({**v, "input": {**v["input"], "metadata": walk(v["input"]["metadata"])}})
+
+    def _ReadBatch(self, v):
+        if self.fail_read:
+            self.fail_read -= 1
+            raise TimeoutError("synthetic lost read")
+        return super()._ReadBatch(v)
+
+    def _write_batch(self, query, v):
+        reply = super()._write_batch(query, v)
+        if self.after_write is not None:
+            hook, self.after_write = self.after_write, None
+            hook()
+        return reply
+
+    def person_edit(self, iid: str, **fields) -> None:
+        if "description" in fields:
+            fields["description"] = linear_markdown(fields["description"])
+        super().person_edit(iid, **fields)
+
+
+class MeteredLinear(RecoveryLinear, RewritingLinear):
+    """The fake a whole-board rehearsal runs against: Markdown rewriting (:class:`RewritingLinear`) and recovery reads
+    (:class:`RecoveryLinear`), plus the limits we know of, enforced on every request. ``request_cap``: the largest
+    request body measured to be accepted on the synthetic KAN team (not a limit Linear names). ``hourly``: the request
+    quota ``kanban_mirror_sender`` paces against; one past it is answered RATELIMITED. A failed alias undoes its whole
+    batch, as measured live. Not modelled: complexity points, reply time, read lag. Request variables are not kept: at
+    16,000 comments they are gigabytes."""
+
+    request_cap, hourly = 261_457, 5000
+
+    class _NotKept(list):
+        def append(self, item) -> None:
+            pass
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests, self.issue_queries = self._NotKept(), self._NotKept()
+        self.sizes: list = []       # body bytes of every request, in order (as ``http`` keeps the operation names)
+        self.over_cap = self.limited = 0
+        self.seconds = 0.0          # spent in here: a caller's wall time minus this is the client's own
+        self._sent_at: deque = deque()
+        self._by_issue: dict = {}   # issue id -> its comments
+
+    def post(self, url, body, headers, timeout):
+        start = time.perf_counter()
+        try:
+            self.sizes.append(len(body))
+            while self._sent_at and self._sent_at[0] <= start - 3600:
+                self._sent_at.popleft()
+            if len(self._sent_at) >= self.hourly:
+                self.limited += 1
+                return 400, {}, json.dumps({"errors": [{"message": "Rate limit exceeded",
+                                                       "extensions": {"code": "RATELIMITED"}}]}).encode()
+            self._sent_at.append(start)
+            if len(body) > self.request_cap:
+                self.over_cap += 1
+                return 413, {}, b"{}"
+            return super().post(url, body, headers, timeout)
+        finally:
+            self.seconds += time.perf_counter() - start
+
+    def _write_batch(self, query, v):
+        inputs = [x for x in v.values() if isinstance(x, dict)]
+        touched = {x.get("issueId") or x.get("id") for x in inputs} | {x for x in v.values() if isinstance(x, str)}
+        issues = {i: copy.deepcopy(self.issues.get(i)) for i in touched}
+        created = [x["id"] for x in inputs if "issueId" in x and "id" in x and x["id"] not in self.comments]
+        status, headers, raw = super()._write_batch(query, v)
+        errors = json.loads(raw).get("errors")
+        if errors:
+            for iid, before in issues.items():
+                self.issues.pop(iid, None)
+                if before is not None:
+                    self.issues[iid] = before
+            for cid in created:
+                gone = self.comments.pop(cid, None)
+                if gone is not None:
+                    self._by_issue[gone["issue"]].remove(gone)
+            raw = json.dumps({"data": None, "errors": errors}).encode()
+        return status, headers, raw
+
+    def _CommentCreate(self, v):
+        new = v["input"]["id"] not in self.comments
+        reply = super()._CommentCreate(v)
+        if new:
+            comment = self.comments[v["input"]["id"]]
+            self._by_issue.setdefault(comment["issue"], []).append(comment)
+        return reply
+
+    def _comments_of(self, iid):
+        return self._by_issue.get(iid, [])
