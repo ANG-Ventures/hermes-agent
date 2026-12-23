@@ -208,6 +208,8 @@ def plan(workspace: Path) -> Plan:
         dirt = _repo_dirt(repo, key, workspace, repo_set, files)
         if dirt is not None:
             out.diffs[key] = dirt
+    # `stranded` above trusts the clone's own tracking refs; this asks GitHub, about every ref (t_75cd16e1).
+    ks.prove_local(workspace, "dirt", repos)
     out.files = sorted(set(files))
     h = hashlib.sha256()
     for rel in out.files:

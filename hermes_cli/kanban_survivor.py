@@ -21,6 +21,7 @@ import shutil
 import signal
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -4059,7 +4060,12 @@ exec(_STRANDED_SRC)
 # that points elsewhere (status then never looks at this tree); a ref to a blob or tree (N: rev-list skips it) that no
 # remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
 # /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
-# caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
+# caller passes its board's root as an argument: a workspace can be nested, so the path alone does not say where that is.
+# Local callers run this same text on the Studio (t_75cd16e1, :func:`prove_local`); it then deletes nothing. A mode word
+# before the roots says what the caller has already saved, for the repositories (X) named on stdin: `clean` nothing,
+# `dirt` every changed, untracked and ignored file (kanban_reclaim), `saved` HEAD and the files a patch holds, so not
+# the ignored ones (`preserve`). Every other question is asked in full, of every repository in the tree. Loose files
+# are the caller's business there, and so is a live process: a worker completes its card from inside its own tree.
 _REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
@@ -4070,19 +4076,24 @@ F=("*.pyc", ".coverage")
 p=Path(sys.argv[1])
 if not p.is_absolute() or str(p.resolve())!=str(p) or p.is_symlink(): sys.exit(12)
 if not p.exists(): sys.exit(0)
+A=sys.argv[2:];S=A.pop(0)if A and A[0]in('check','clean','dirt','saved')else''
+X=set(sys.stdin.read().split('\0'))if S in('dirt','saved')else()
 def git(repo,*args,i=None):
  r=subprocess.run(['git','-C',str(repo),*args],capture_output=True,timeout=12,input=(i or '').encode())
  if r.returncode:raise E('git proof failed')
  return r.stdout.decode('utf-8','surrogateescape')
 '''+_STRANDED_SRC+r'''def durable(d):
+ T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
+ N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
+ if S=='saved'and str(d)in X:
+  T-=set(git(d,'rev-parse','-q','--verify','HEAD').split())if T else T
+  if not T|N:return 1
  e=lambda x:(d/git(d,'rev-parse','--git-path',x).strip()).exists()
  for k,t in('alternates',e('objects/info/alternates')),('grafts',e('info/grafts')),('shallow',e('shallow')),('partial_clone',re.search(r'partialclone=.|\.promisor=(true|yes|on|1)$',git(d,'config','-l').lower(),re.M)):
   if t:raise E('unsupported:'+k)
  n=git(d,'remote').split();w=''
  for r in n:
   if not git(d,'ls-remote','--get-url',r).startswith(G):raise E('unsupported:remote_not_github')
- T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
- N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
  for r in n:
   try:
    a=[l.split('\t')for l in git(d,'ls-remote',r).splitlines()]
@@ -4115,35 +4126,38 @@ def h(d):
  seen.add(root)
  return False
 def prove(d):
- g=d/'.git'
+ g=d/'.git';s=S if str(d)in X else''
  if g.is_symlink() or g.exists():
   if g.is_symlink() or g.is_file():raise E('registered worktree or redirected .git requires git worktree remove')
   if not os.path.samefile(git(d,'rev-parse','--show-toplevel')[:-1],d):raise E('unsupported:core_worktree')
   if any((x/y).exists()for x in(g,*g.glob('worktrees/*'))for y in('rebase-merge','rebase-apply','MERGE_AUTOSTASH')):raise E('a rebase, am or autostash merge is in progress')
-  st=[r for r in git(d,'status','--porcelain=v1','-z','--untracked-files=all','--ignored','--ignore-submodules=none').split('\0') if r]
+  st=[r for r in git(d,'status','--porcelain=v1','-z','--untracked-files=all','--ignored','--ignore-submodules=none').split('\0') if r and s!='dirt'and(not s or r[:2]=='!!')]
   if st and not all(r[:2] in('??','!!') and res(r[3:]) and not h(d/r[3:]) for r in st):raise E('dirty, ignored or untracked work')
   if any(r[:1]=='S' or r[:1].islower() for r in git(d,'ls-files','-v','-z').split('\0') if len(r)>2):raise E('skip-worktree or assume-unchanged files')
   if git(d,'stash','list'):raise E('stashes')
   if git(d,'for-each-ref','refs/replace'):raise E('unsupported:replace_refs')
-  w=stranded(git,d)
+  w=s!='saved'and stranded(git,d)
   if w:raise E(w)
   if (g/'modules').is_dir() and os.listdir(g/'modules') or re.search('^160000 ',git(d,'ls-files','-s'),re.M):raise E('unsupported:submodules')
   for x in g.glob('worktrees/*/gitdir'):
    try:os.lstat(x.parent/x.read_text().strip())
    except(FileNotFoundError,NotADirectoryError):continue
    raise E('a linked worktree still uses this checkout')
-  git(d,'rev-parse','--verify','HEAD')
+  if not s:git(d,'rev-parse','--verify','HEAD')
   if not durable(d):raise E('HEAD has no independently durable ref, or a branch, tag or stash has none')
-  return
+  if not X:return
+ elif X and all((d/x).exists()for x in('HEAD','objects','refs')):raise E('bare repository')
  for f in d.iterdir():
-  if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
-  prove(f)
+  if f.is_symlink() or not f.is_dir():
+   if X:continue
+   raise E('unpreserved scratch files')
+  if f!=g:prove(f)
 def unq(l):
  if l[:1]!=b'"':return l
  try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
  except Exception:return l.strip(b'"')
 def lent(p):
- for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
+ for w in{p.parent.parent,*(Path(x).parent for x in A),Path('/srv/ci/scratch')}:
   for s in('*/','*/*/','*/*/*/'):
    A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
    for g in w.glob(s+'.git'):
@@ -4170,16 +4184,37 @@ def busy(p):
  if any((x+'/').startswith(str(p)+'/') for x in c):raise E('a live process works in this tree')
 try:
  prove(p)
- if sys.argv[2:]==['check']:
+ if S=='check':
   print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
   sys.exit(0)
  lent(p)
+ if S:sys.exit(0)
  busy(p)
  shutil.rmtree(p)
  print('removed')
 except Exception as e:
  print(str(e),file=sys.stderr); sys.exit(13)
 '''
+
+
+def prove_local(workspace, mode, repos=()):
+    """Run ``_REMOTE_PROOF`` on this host against ``workspace``; raise with its reason unless every question passes."""
+    from hermes_cli import kanban_db_workspace as kbw
+    from hermes_cli.config import read_host_root_config
+    held = "survivor_unavailable: workspace held: "
+    kanban = read_host_root_config().get("kanban")
+    root = kanban.get("workspaces_root") if isinstance(kanban, dict) else None
+    roots = sorted({str(r) for r, _board, _spelled in kbw._managed_scratch_roots(root if isinstance(root, str) else None)})
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", "-c", _REMOTE_PROOF, str(workspace), mode, *roots],
+            input="\0".join(map(str, repos)), capture_output=True, text=True, encoding="utf-8",
+            errors="surrogateescape", timeout=60, env=_git_env(), cwd=_ext.neutral_cwd())
+    except subprocess.TimeoutExpired as exc:
+        raise SurvivorUnavailable(held + "the proof did not finish in 60 s") from exc
+    if proc.returncode:
+        why = proc.stderr.strip().encode("utf-8", "replace").decode()[:200]
+        raise SurvivorUnavailable(held + (why or f"proof rc={proc.returncode}"))
 
 
 def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False, remote_host=None,
@@ -4260,11 +4295,18 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
                 for repo in repos
             ):
                 raise SurvivorUnavailable("survivor_unavailable: no task connection or durable ref")
+            if worktree_root is None:
+                prove_local(workspace, "clean")
         else:
             if _attachment_dir(conn, task_id).resolve().is_relative_to(workspace):  # noqa: root-equality -- equality refuses deletion too
                 raise SurvivorUnavailable("survivor_unavailable: recovery storage inside deletion target")
             preserve(conn, task_id, cleanup=True, workspace=workspace)
             push_unpushed_survivor(conn, task_id, workspace)
+            if worktree_root is None:
+                # The capture answers for HEAD and the working tree only. A side branch, tag or stash it
+                # never looked at keeps the tree, with the reason on the card (t_75cd16e1). A linked worktree
+                # is git's to remove: its refs live in the repository that stays.
+                prove_local(workspace, "saved", _repos(workspace))
             # Prism 1ad439690afa: the capture + push took time after the proof's status read. Re-read
             # every repository ONCE more, uncached, right before the bytes go, and compare it to what
             # the capture saw: a NEW or CHANGED entry is work that landed after the proof (the captured
