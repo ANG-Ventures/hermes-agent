@@ -5300,7 +5300,8 @@ def _routing_participant_index(
     """
     index: dict[_RoutingLane, set[_RoutingEvidence]] = {}
     try:
-        from hermes_state import SessionDB
+        # The storage interface: ``hermes_state.SessionDB`` no longer reads the routing index.
+        from persistence_assembly import open_persistence, profile_scope
         from gateway.routing_identity import (
             effective_routing_lane,
             routing_key_carries_identity,
@@ -5308,13 +5309,10 @@ def _routing_participant_index(
     except Exception:
         return None
     try:
-        db = SessionDB()
+        store = open_persistence(profile_scope())
     except Exception:
         return None
     try:
-        loader = getattr(db, "load_gateway_routing_entries", None)
-        if not callable(loader):
-            return None
         scopes = {""}
         try:
             from hermes_constants import get_hermes_home
@@ -5325,7 +5323,7 @@ def _routing_participant_index(
         seen: dict[str, str] = {}
         for scope in scopes:
             try:
-                entries = loader(scope=scope)
+                entries = store.routing.load_routing_entries(routing_scope=scope)
             except Exception:
                 return None
             if isinstance(entries, dict):
@@ -5379,7 +5377,7 @@ def _routing_participant_index(
             ))
     finally:
         try:
-            db.close()
+            store.close()
         except Exception:
             pass
     return index

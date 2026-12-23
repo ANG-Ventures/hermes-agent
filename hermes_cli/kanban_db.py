@@ -4274,15 +4274,11 @@ def _caller_session_lineage(session_id: str) -> tuple[str, ...]:
     compaction. Consulted only on the mismatch path, never on the hot path.
     """
     try:
-        from hermes_state import SessionDB
+        # The storage interface: ``hermes_state.SessionDB`` no longer answers lineage.
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        try:
-            lineage = db.get_compression_lineage(session_id)
-        finally:
-            close = getattr(db, "close", None)
-            if callable(close):
-                close()
+        with open_persistence(profile_scope()) as store:
+            lineage = store.lineage.lineage(session_id)
         return tuple(str(x) for x in (lineage or ()) if x)
     except Exception:
         return ()

@@ -247,14 +247,13 @@ def test_real_routing_index_repairs_alt_key_and_scope_on_a_named_legacy_row(
     """Regression: the durable routing entry carries all three fields, and its
     key ends in user_id_alt. A legacy row already has user_id, so the old repair
     skipped it entirely and could never reconstruct the creator's key."""
-    import hermes_state
+    from persistence_assembly import open_persistence, profile_scope
 
     alt_id = "uuid-aaaa-bbbb"
     scope_id = "signal-account-1"
     creator_key = f"agent:main:signal:group:{CHAT}:{alt_id}"
-    state_path = tmp_path / "routing-state.db"
-    real_db = hermes_state.SessionDB(db_path=state_path)
-    real_db.save_gateway_routing_entry(
+    real_db = open_persistence(profile_scope())
+    real_db.routing.upsert_routing_entry(
         creator_key,
         json.dumps({
             "origin": {
@@ -269,7 +268,7 @@ def test_real_routing_index_repairs_alt_key_and_scope_on_a_named_legacy_row(
     )
     # Same chat, different human, in a sibling per-user thread. Its valid
     # participant suffix must not make the group lane ambiguous.
-    real_db.save_gateway_routing_entry(
+    real_db.routing.upsert_routing_entry(
         f"agent:main:signal:thread:{CHAT}:42:uuid-thread-user",
         json.dumps({
             "origin": {
@@ -285,7 +284,7 @@ def test_real_routing_index_repairs_alt_key_and_scope_on_a_named_legacy_row(
     # A shared group key can coincidentally end in the participant bytes when
     # chat and participant namespaces overlap. Full-tail validation must reject
     # it; a bare endswith(participant) check would poison this group lane.
-    real_db.save_gateway_routing_entry(
+    real_db.routing.upsert_routing_entry(
         f"agent:main:signal:group:{CHAT}",
         json.dumps({
             "origin": {
@@ -299,7 +298,7 @@ def test_real_routing_index_repairs_alt_key_and_scope_on_a_named_legacy_row(
     prospective_key = (
         f"agent:main:signal:thread:{CHAT}:99:uuid-prospective-user"
     )
-    real_db.save_gateway_routing_entry(
+    real_db.routing.upsert_routing_entry(
         prospective_key,
         json.dumps({
             "origin": {
@@ -313,10 +312,6 @@ def test_real_routing_index_repairs_alt_key_and_scope_on_a_named_legacy_row(
         }),
     )
     real_db.close()
-    real_session_db = hermes_state.SessionDB
-    monkeypatch.setattr(
-        hermes_state, "SessionDB", lambda: real_session_db(db_path=state_path),
-    )
     assert kc._routing_participant_index() == {
         ("signal", CHAT, "group", ""): {
             (USER, alt_id, scope_id, creator_key, ""),
@@ -372,14 +367,13 @@ def test_real_routing_index_repairs_slack_dm_scope_from_the_dm_key_shape(
 ):
     """A Slack DM key omits the participant suffix, but its exact scoped DM tail
     is durable evidence for the workspace needed to reconstruct that key."""
-    import hermes_state
+    from persistence_assembly import open_persistence, profile_scope
 
     workspace = "T_WORKSPACE"
     dm_chat = "D1"
     creator_key = f"agent:main:slack:dm:{workspace}:{dm_chat}"
-    state_path = tmp_path / "slack-routing-state.db"
-    real_db = hermes_state.SessionDB(db_path=state_path)
-    real_db.save_gateway_routing_entry(
+    real_db = open_persistence(profile_scope())
+    real_db.routing.upsert_routing_entry(
         creator_key,
         json.dumps({
             "origin": {
@@ -392,10 +386,6 @@ def test_real_routing_index_repairs_slack_dm_scope_from_the_dm_key_shape(
         }),
     )
     real_db.close()
-    real_session_db = hermes_state.SessionDB
-    monkeypatch.setattr(
-        hermes_state, "SessionDB", lambda: real_session_db(db_path=state_path),
-    )
 
     conn = kb.connect()
     try:

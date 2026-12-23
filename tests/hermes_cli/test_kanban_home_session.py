@@ -125,6 +125,24 @@ def test_compaction_lineage_keeps_ownership(kanban_home, monkeypatch):
             assert kb.unblock_task(conn, tid)
 
 
+def test_caller_lineage_reads_the_compression_chain_from_the_store(tmp_path, monkeypatch):
+    """The real read behind the test above: it went through a ``hermes_state.SessionDB`` method that the
+    storage split removed, and its catch-all turned that into "no lineage" for every session."""
+    from hermes_state import SessionDB
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    db = SessionDB(db_path=home / "state.db")
+    try:
+        db.create_session(HOME, "discord")
+        db.end_session(HOME, "compression")
+        db.create_session(OTHER, "discord", parent_session_id=HOME)
+    finally:
+        db.close()
+    assert set(kb._caller_session_lineage(OTHER)) == {HOME, OTHER}
+
+
 def test_unstamped_legacy_card_is_allowed(kanban_home):
     # A PRE-EXISTING NULL row (created before birth-stamping); create_task
     # itself can no longer produce one.
