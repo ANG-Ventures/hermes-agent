@@ -30,6 +30,14 @@ def test_outside_the_suite_the_opt_out_still_holds(monkeypatch):
     assert env["HOME"] == "/nonexistent"
 
 
+def test_an_allowlisted_child_keeps_the_arena_limit_and_a_scrub_can_drop_it(monkeypatch):
+    monkeypatch.setenv("MALLOC_ARENA_MAX", "2")
+    assert hermes_child_env(("PATH",))["MALLOC_ARENA_MAX"] == "2"
+    assert "MALLOC_ARENA_MAX" not in hermes_child_env(lambda k: k == "PATH")
+    monkeypatch.delenv("MALLOC_ARENA_MAX")
+    assert "MALLOC_ARENA_MAX" not in hermes_child_env(("PATH",))
+
+
 def test_prebuilt_tui_env_resolves_node_with_lazy_installs_off(tmp_path):
     node = shutil.which("node")
     if not node:
