@@ -2167,6 +2167,10 @@ DEFAULT_CONFIG = {
         "consumers": {"gateway": "", "serve": ""},
     },
 
+    # Studio agent pause (hermes_cli/studio_agent_pause.py): ids or exact names of recurring agent cron jobs that still
+    # run while the pause is on.
+    "studio_agent_pause": {"exempt_cron_jobs": []},
+
     "cron": {
         "catch_up_missed": True,  # False skips recurring misses beyond the local grace window.
         # Let cron-spawned agents use the cronjob toolset (the "cron-librarian" pattern). Off by

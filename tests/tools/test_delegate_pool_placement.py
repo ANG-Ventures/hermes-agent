@@ -289,7 +289,7 @@ def test_run_single_child_without_placement_is_unchanged(fleet_home, pool):
 def test_schema_advertises_the_field():
     import tools.delegate_tool as dt
     prop = dt.DELEGATE_TASK_SCHEMA["parameters"]["properties"]["tasks"]["items"]["properties"]["placement"]
-    assert prop["enum"] == ["pool"] and "pool_placement" in prop["description"]
+    assert prop["enum"] == ["pool", "studio"] and "pool_placement" in prop["description"]
 
 
 def test_config_default_is_off():

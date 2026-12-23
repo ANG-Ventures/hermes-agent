@@ -1369,14 +1369,7 @@ class GatewaySlashCommandsMixin(
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.runtime_footer import format_runtime_footer, resolve_footer_config
         config_path, platform_key = self._display_config_target(event)
-        arg = ""
-        try:
-            text = (getattr(event, "message", None) or "").strip()
-            if text.startswith("/"):
-                parts = text.split(None, 1)
-                arg = parts[1].strip().lower() if len(parts) > 1 else ""
-        except Exception:
-            arg = ""
+        arg = event.get_command_args().strip().lower()
         try:
             user_config: dict = _load_gateway_config()
         except Exception as e:
@@ -1385,7 +1378,8 @@ class GatewaySlashCommandsMixin(
 
         def _state(enabled: bool) -> str:
             return t("gateway.footer.state_on") if enabled else t("gateway.footer.state_off")
-        if arg in {"status", "?"}:
+        # on/off when already in that state answers like status: saving would rewrite the file for nothing.
+        if arg in {"status", "?"} or _FOOTER_STATE_BY_ARG.get(arg) == effective["enabled"]:
             return t("gateway.footer.status", state=_state(effective["enabled"]),
                      fields=", ".join(effective.get("fields") or []), platform=platform_key)
         if arg and arg not in _FOOTER_STATE_BY_ARG:

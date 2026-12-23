@@ -1,0 +1,574 @@
+[
+  {
+    "id": "A02",
+    "feature": "Served secrets (op-cached-read, vault) masked by exact value in tool results, replies and gateway logs",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_served_secret_mask.py::test_a_value_cached_at_gateway_start_stays_masked_after_its_record_is_gone",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "path": "gateway/run.py::start_gateway._start_vault_mask",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert 'TESTONLYvaultPw0001' not in 'DB_PASS rea...YvaultPw0001'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_served_secret_mask.py::test_a_value_cached_at_gateway_start_stays_masked_after_its_record_is_gone"
+        ],
+        "note": "Red with the whole tests/fork_canaries directory in one process, as the deploy gate runs it: call removed '1 failed, 389 passed' (only this test), call present '390 passed'. The fixture disables logging, because a log handler left by an earlier test loads the mask too."
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A04",
+    "feature": "Route-change note: the model is told once, byte-stable, when its served route changes; undelivered notices retried from an outbox",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_route_note_member_quote.py::test_a_members_route_note_reaches_the_next_member_as_a_quote",
+        "existing": false
+      },
+      {
+        "id": "tests/gateway/test_hosted_room_discussion.py::test_member_control_frames_are_relabelled_before_the_next_prompt",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "gateway/hosted_room_discussion.py::<module>",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert '[OUT-OF-BAN...ion history]' not in '[Discussion...ed verbatim.'",
+        "failed": [
+          "tests/gateway/test_hosted_room_discussion.py::test_member_control_frames_are_relabelled_before_the_next_prompt"
+        ]
+      },
+      {
+        "path": "gateway/hosted_room_discussion.py::<module>",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert '[Route note:' not in '[Discussion...ed verbatim.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_route_note_member_quote.py::test_a_members_route_note_reaches_the_next_member_as_a_quote"
+        ]
+      },
+      {
+        "path": "gateway/hosted_room_discussion.py::<module>",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert '[Route note:' not in '[Discussion...ed verbatim.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_route_note_member_quote.py::test_a_members_route_note_reaches_the_next_member_as_a_quote"
+        ],
+        "detail": "opener list without the route note"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A05",
+    "feature": "Sticky fallback: a session that fell back stays on the warm fallback until the return gate opens",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_codex_native_compaction_lets_the_session_return_to_its_primary",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_pinned_route_without_capacity_is_not_called_when_a_rung_refuses_the_context",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_rate_limited_pinned_route_is_not_called_when_a_rung_refuses_the_context",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_typed_model_switch_closes_the_fallback_after_the_reply",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_an_in_place_compaction_lets_the_session_return_to_its_primary",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_reports_a_live_fallback_that_has_no_stored_episode",
+        "existing": false
+      },
+      {
+        "id": "tests/run_agent/test_same_pool_fallback.py::test_b_context_rejection_on_a_fallback_rung_does_not_end_the_turn",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "gateway/slash_commands.py::_clear_fallback_for_user_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert 'Fallback cleared; next turn runs on `openrouter/old-model`.' in 'Model session override cleared; using configured route `openrouter/old-model`.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_typed_model_switch_closes_the_fallback_after_the_reply",
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so"
+        ],
+        "detail": "fallback_sticky_store"
+      },
+      {
+        "path": "gateway/slash_commands.py::_clear_fallback_for_user_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert 'Fallback cleared; next turn runs on' in 'Model session override cleared; using configured route `openrouter/old-model`.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_reports_a_live_fallback_that_has_no_stored_episode"
+        ],
+        "detail": "fallback_wiring.live_fallback_active"
+      },
+      {
+        "path": "gateway/slash_commands.py::_clear_fallback_for_user_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert 'Fallback cleared; next turn runs on `openrouter/old-model`.' in 'Model session override cleared; using configured route `openrouter/old-model`.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so"
+        ],
+        "detail": "fallback_wiring.close_episodes_for_user_route"
+      },
+      {
+        "path": "gateway/slash_commands.py::_clear_fallback_for_user_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert 'Fallback cleared; next turn runs on `openrouter/old-model`.' in 'Model session override cleared; using configured route `openrouter/old-model`.'",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_typed_model_switch_closes_the_fallback_after_the_reply",
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_closes_the_fallback_of_the_whole_lineage_and_says_so",
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_model_reset_reports_a_live_fallback_that_has_no_stored_episode"
+        ],
+        "detail": "whole body"
+      },
+      {
+        "path": "agent/turn_overflow.py::_return_to_pinned_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: [('claude-alr', 'claude-fable-5-2')]",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_rate_limited_pinned_route_is_not_called_when_a_rung_refuses_the_context"
+        ],
+        "detail": "restore_allowed"
+      },
+      {
+        "path": "agent/turn_overflow.py::_return_to_pinned_route",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: [('claude-alr', 'claude-fable-5-2')]",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_pinned_route_without_capacity_is_not_called_when_a_rung_refuses_the_context"
+        ],
+        "detail": "_primary_capacity_hold"
+      },
+      {
+        "path": "agent/turn_overflow.py::_return_to_pinned_route",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: [('claude-alr', 'claude-fable-5-2'), ('claude-alr', 'claude-fable-5-2'), ('claude-dtlr', 'claude-fable-5-2'), ('claude-btpr', 'claude-fable-5-2')]",
+        "failed": [
+          "tests/run_agent/test_same_pool_fallback.py::test_b_context_rejection_on_a_fallback_rung_does_not_end_the_turn"
+        ],
+        "detail": "whole body"
+      },
+      {
+        "path": "agent/conversation_compression.py::compress_context",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert (False, None) == (True, 'compaction')",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_an_in_place_compaction_lets_the_session_return_to_its_primary"
+        ]
+      },
+      {
+        "path": "agent/codex_runtime.py::_record_codex_app_server_compaction",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert (False, None) == (True, 'compaction')",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_sticky_fallback.py::test_a_codex_native_compaction_lets_the_session_return_to_its_primary"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A10",
+    "feature": "Out-of-band hermes_confab_notice response extension rendered and never replayed",
+    "nodeids": [
+      {
+        "id": "tests/agent/test_confab_notice_e2e.py::TestConfabNoticeEndToEnd::test_db_reloaded_tool_event_is_not_sent_in_iteration_summary",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_consume_content_window",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_displace_preserved_summary",
+        "existing": true
+      },
+      {
+        "id": "tests/hermes_cli/test_resume_display.py::TestDisplayResumedHistory::test_tool_notice_is_not_misattributed_to_scaffold",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "agent/chat_completion_helpers.py",
+        "red": true,
+        "existing": true,
+        "failure": "assert 2 == 1",
+        "failed": [
+          "tests/agent/test_confab_notice_e2e.py::TestConfabNoticeEndToEnd::test_db_reloaded_tool_event_is_not_sent_in_iteration_summary"
+        ],
+        "detail": "f1ba8e40c"
+      },
+      {
+        "path": "gateway/platforms/api_server.py",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert {'role': 'system', 'content': '', 'display_kind': 'confab_notice', 'display_metadata': {'confab_notice': {'version': 1, 'kind': 'tool_call_as_text', 'request_id': 'window-test', 'scope': 'visible', ...}}} in [{'role':",
+        "failed": [
+          "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_consume_content_window",
+          "tests/gateway/test_confab_notice_truncation.py::test_tool_event_does_not_displace_preserved_summary"
+        ],
+        "detail": "f1ba8e40c"
+      },
+      {
+        "path": "hermes_cli/cli_agent_setup_mixin.py::_collect_resume_entries",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert 'Tool call not executed' in ''",
+        "failed": [
+          "tests/hermes_cli/test_resume_display.py::TestDisplayResumedHistory::test_tool_notice_is_not_misattributed_to_scaffold"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A12",
+    "feature": "Compaction announcements carry typed before/after stats; manual /compress shows the breakdown and a progress ack",
+    "nodeids": [
+      {
+        "id": "tests/gateway/test_compress_command.py::test_compress_command_renders_granular_breakdown_on_real_compression",
+        "existing": true
+      },
+      {
+        "id": "tests/gateway/test_session_hygiene.py::test_hygiene_msgcount_announces_limit_not_count",
+        "existing": true
+      },
+      {
+        "id": "tests/run_agent/test_discord_note_summary_cross_turn_prefix.py::test_compaction_summary_row_replays_unstamped",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "gateway/slash_commands.py::_handle_compress_command_inner",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert 'Messages:' in '🗜️ Compressed: 7 → 3 stored messages (manual — you ran /compress)\\nChat: 4 → 3 messages (~43 → ~50 tokens; older chat...e.\\nNote: fewer messages can still raise this estimate when compression rewrites ",
+        "failed": [
+          "tests/gateway/test_compress_command.py::test_compress_command_renders_granular_breakdown_on_real_compression"
+        ]
+      },
+      {
+        "path": "gateway/run.py::GatewayRunner._announce_hygiene_compaction",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert '410 → 33' in '🗜️ Context compacted (message-count safety limit: 400 messages): 410→33 messages · ~6K→~406 tokens · engine: lcm\\n↩ nothing lost — raw turns preserved in lcm.db · recover with lcm_grep / lcm_expand'",
+        "failed": [
+          "tests/gateway/test_session_hygiene.py::test_hygiene_msgcount_announces_limit_not_count"
+        ]
+      },
+      {
+        "path": "gateway/run.py::_build_gateway_agent_history",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert [{'segment': ...e': 153, ...}] == []",
+        "failed": [
+          "tests/run_agent/test_discord_note_summary_cross_turn_prefix.py::test_compaction_summary_row_replays_unstamped"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A14",
+    "feature": "Compaction trigger: per-model thresholds re-resolved on model switch, measured token-skew calibration, anti-thrash counter",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_a_new_session_compacts_at_the_threshold_configured_for_its_model",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_two_compactions_that_free_nothing_stop_the_automatic_retries",
+        "existing": false
+      },
+      {
+        "id": "tests/agent/test_compaction_threshold_reresolve.py::test_update_model_reresolves_per_model_threshold",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "agent/agent_init.py::_compression_threshold",
+        "red": true,
+        "existing": false,
+        "failure": "assert 800000 == 600000.0 ± 6.0e+03",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_a_new_session_compacts_at_the_threshold_configured_for_its_model"
+        ]
+      },
+      {
+        "path": "agent/auxiliary_client.py::resolve_compression_threshold",
+        "red": true,
+        "existing": true,
+        "failure": "assert 0.75 == 0.9",
+        "failed": [
+          "tests/agent/test_compaction_threshold_reresolve.py::test_update_model_reresolves_per_model_threshold"
+        ]
+      },
+      {
+        "path": "agent/conversation_compression.py::compress_context",
+        "red": true,
+        "existing": false,
+        "failure": "assert [False, False, False] == [False, False, True]",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_compaction_trigger.py::test_two_compactions_that_free_nothing_stop_the_automatic_retries"
+        ],
+        "note": "The canary runs without a SessionDB. With one, record_compaction_effectiveness does not save its strike (product bug, card t_c9f161c6), so this canary does not cover the count with a session store."
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A16",
+    "feature": "Codex window policy (codex_context_policy) and the one-time 272K price-tier notice",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_codex_tier_notice.py::test_the_first_prompt_above_the_tier_is_announced_once",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "path": "agent/turn_usage.py::record_response_usage",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: the person was not told that turns now cost the above-272K price",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_codex_tier_notice.py::test_the_first_prompt_above_the_tier_is_announced_once"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A17",
+    "feature": "Model slot names (sol, opus, ...) resolved to a real id per turn",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_model_slots.py::test_the_next_turn_is_sent_to_the_slots_new_model",
+        "existing": false
+      }
+    ],
+    "consumers": [
+      {
+        "path": "agent/turn_context.py::build_turn_context",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert ['gpt-6.2-sol', 'gpt-6.2-sol'] == ['gpt-6.2-sol', 'gpt-6.3-sol']",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_model_slots.py::test_the_next_turn_is_sent_to_the_slots_new_model"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A18",
+    "feature": "One model registry resolver for every writer that persists a model id; built-in id identity",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_cron_preflight_checks_the_credential_for_the_id_the_job_runs_on",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_create_says_which_slot_it_stored",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_edit_says_which_slot_it_stored",
+        "existing": false
+      },
+      {
+        "id": "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_retired_id_rewritten_and_logged_with_caller",
+        "existing": true
+      },
+      {
+        "id": "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_oneshot_path_sends_the_successor",
+        "existing": true
+      },
+      {
+        "id": "tests/hermes_cli/test_slot_canonical_writers.py::test_batch_set_model_keeps_stdout_one_record_per_card",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "cron/scheduler_preflight.py::_preflight_check_provider_key",
+        "red": true,
+        "existing": false,
+        "failure": "assert \"provider credential missing: no credential serves sonnet [profile 'default', HERMES_HOME /wtmp/4c9d/pytest-of-ace/pyt...API key in .env (or `hermes setup`) for that home, or pin a working provider via `hermes cron edit j1 --provider",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_cron_preflight_checks_the_credential_for_the_id_the_job_runs_on"
+        ]
+      },
+      {
+        "path": "hermes_cli/main.py::_rewrite_retired_cli_model",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert 'claude-opus-4-8' == 'claude-opus-5-5'",
+        "failed": [
+          "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_oneshot_path_sends_the_successor",
+          "tests/hermes_cli/test_cli_retired_model_rewrite.py::test_retired_id_rewritten_and_logged_with_caller"
+        ]
+      },
+      {
+        "path": "hermes_cli/kanban.py::_cmd_create",
+        "red": true,
+        "existing": false,
+        "failure": "no 'Model stored as slot sonnet' line; output: AssertionError: Created t_5a32c4bc (ready, assignee=peer)",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_create_says_which_slot_it_stored"
+        ]
+      },
+      {
+        "path": "hermes_cli/kanban.py::_cmd_edit",
+        "red": true,
+        "existing": false,
+        "failure": "no 'Model stored as slot sonnet' line; output: AssertionError: Set model override on t_9846362a: claude-sonnet-5-5",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_model_registry_writers.py::test_kanban_edit_says_which_slot_it_stored"
+        ]
+      },
+      {
+        "path": "hermes_cli/kanban.py::_cmd_set_model",
+        "red": true,
+        "existing": true,
+        "failure": "no 'Model stored as slot sonnet' line; stderr: AssertionError: note: no session identity — home-session guard skipped",
+        "failed": [
+          "tests/hermes_cli/test_slot_canonical_writers.py::test_batch_set_model_keeps_stdout_one_record_per_card"
+        ]
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "A19",
+    "feature": "Worker/cron flagship policy: Fable and Mythos restrictions at create and dispatch",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_json_marks_the_flagship_route",
+        "existing": false
+      },
+      {
+        "id": "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_text_marks_the_flagship_route",
+        "existing": false
+      },
+      {
+        "id": "tests/hermes_cli/test_kanban_sub_pin_optin.py::test_cli_set_model_pin_accepted_with_flag_refused_without",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "hermes_cli/kanban_output.py::_pin_badge",
+        "red": false,
+        "existing": false,
+        "failure": "stays green: nothing calls it",
+        "failed": []
+      },
+      {
+        "path": "hermes_cli/kanban_ops.py::_cmd_dispatch",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert {'t_8a4fdd81'...': 'standard'} == {'t_8a4fdd81'...': 'standard'}",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_json_marks_the_flagship_route"
+        ]
+      },
+      {
+        "path": "hermes_cli/kanban_ops.py::_cmd_dispatch",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert ('kind=firepower' in ' - t_4e3a4063 -> daedalus-opus @ - route=claude-bpr/claude-fable-5-2 kind=standard')",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_flagship_policy.py::test_dispatch_text_marks_the_flagship_route"
+        ],
+        "detail": "text line"
+      },
+      {
+        "path": "hermes_cli/kanban.py::_pin_badge",
+        "red": true,
+        "existing": true,
+        "failure": "assert '[PIN claude-bpx-24: test]' in \"Task t_ec66e01b: scratch\\n status: ready\\n assignee: daedalus-opus\\n priority: 100\\n level: boomerang wa...'len': 50, 'status': 'ready', 'comment_id': 1}\\n [2026-12-22 13:31] reasoning_effort_set {'rea",
+        "failed": [
+          "tests/hermes_cli/test_kanban_sub_pin_optin.py::test_cli_set_model_pin_accepted_with_flag_refused_without"
+        ],
+        "detail": "the copy that is called"
+      }
+    ],
+    "not_covered": [
+      {
+        "consumer": "hermes_cli/kanban_output.py::_pin_badge",
+        "reason": "dead code: hermes_cli/kanban.py defines and calls its own _pin_badge and _fmt_task_line and imports neither from kanban_output, so removing this one changes nothing a caller sees. The live copy is listed under consumers and is guarded."
+      }
+    ]
+  },
+  {
+    "id": "A21",
+    "feature": "Persistent reasoning session mode (never an effort level)",
+    "nodeids": [
+      {
+        "id": "tests/fork_canaries/test_fork_canary_persistent_reasoning.py::test_a_child_gets_the_parents_effort_but_never_its_persistent_mode",
+        "existing": false
+      },
+      {
+        "id": "tests/agent/test_persistent_reasoning.py::test_fork_and_background_review_drop_persistent",
+        "existing": true
+      }
+    ],
+    "consumers": [
+      {
+        "path": "agent/background_review.py::_same_model_parity_kwargs",
+        "red": true,
+        "existing": true,
+        "failure": "AssertionError: assert {'enabled': True, 'persistent': True} is None",
+        "failed": [
+          "tests/agent/test_persistent_reasoning.py::test_fork_and_background_review_drop_persistent"
+        ]
+      },
+      {
+        "path": "tools/delegate_tool_config.py::_resolve_child_runtime",
+        "red": true,
+        "existing": false,
+        "failure": "AssertionError: assert {'enabled': True, 'persistent': True} == None",
+        "failed": [
+          "tests/fork_canaries/test_fork_canary_persistent_reasoning.py::test_a_child_gets_the_parents_effort_but_never_its_persistent_mode"
+        ]
+      }
+    ],
+    "not_covered": []
+  }
+]

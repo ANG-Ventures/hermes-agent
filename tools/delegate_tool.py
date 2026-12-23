@@ -2718,7 +2718,8 @@ def _run_single_child(
 
         _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
             child_task_id, getattr(child, "_delegate_placement", None),
-            cancelled=lambda: getattr(child, "_interrupt_requested", False) is True)
+            cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
+            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report))
         child._placement_label = _pool_outcome.label
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
@@ -4109,11 +4110,26 @@ def _build_children(
     return children, None
 
 
+def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) -> None:
+    """A child held by the Studio agent pause is alive (no stale monitor may end it) and says why; ``report`` also
+    puts the line on the parent's progress feed."""
+    with _quiet("placement wait: activity not touched"):
+        child._touch_activity(text, progress=False)
+    if report and progress_cb:
+        _safe_progress(progress_cb, "subagent.text", preview=text + "\n")
+
+
 def _attach_placement(child: Any, task: Any) -> None:
     """Carry the task's ``placement`` (delegation.pool_placement) onto the built child for _run_single_child."""
     if isinstance(task, dict) and task.get("placement") is not None:
         with _quiet("Could not attach placement to child"):
             child._delegate_placement = task.get("placement")
+
+
+def _studio_paused() -> bool:
+    """The Studio agent pause is on: a unit gets no process of its own here, its children wait in this one."""
+    from hermes_cli import studio_agent_pause
+    return studio_agent_pause.state() is not None
 
 
 def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
@@ -5240,7 +5256,7 @@ def _delegate_task_impl(
         # processes, so a detached worker would land in a fresh "default" sandbox without the session's files.
         # A signing grant is bound to these in-process children's sessions (t_4548202f): it stays in-process too.
         if _kanban is None and _durable_spec is not None and _get_detached_background() and not _has_fork_child \
-                and not sign_grants and not _terminal_session_isolated():
+                and not sign_grants and not _terminal_session_isolated() and not _studio_paused():
             from tools.delegate_detached import spawn_mode
 
             if spawn_mode() != "degraded":
@@ -5616,8 +5632,11 @@ DELEGATE_TASK_SCHEMA = {
                             "macOS tools) and must not edit your checkout (its edits stay on that host unless it "
                             "pushes). Honoured only when delegation.pool_placement is opt_in; otherwise, or when no "
                             "host can be leased within 45 s, the child runs here, its goal says so and the operator is paged. "
+                            "'studio' = this child needs this host (the live state above) and must never go to the pool. "
+                            "While the operator has paused new agents here, every child waits for a pool host and a "
+                            "'studio' child waits for the resume. "
                             "The dispatch result's `placement` list says where each task runs.",
-                            enum=["pool"],
+                            enum=["pool", "studio"],
                         ),
                         "sign_grant": _p(
                             "object",

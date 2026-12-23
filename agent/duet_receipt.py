@@ -10,6 +10,9 @@ not tokens. The turn's spend rides the 200 (plain and streamed) as response head
                      ``id`` is ``chatcmpl-<x-duet-message>``
   x-duet-repeat: 1   a cached replay of a turn the shim already answered (same identity, same spend)
 
+An answer the shim streams while Duet writes it (native transport) sends its head before its message and spend are known:
+the head has only the seat and channel, and the closing chunk carries the same names in ``duet_receipt`` (from_chunk).
+
 Every call on that provider is read here, under any model id (duet, opus-t, fable-t, namespaced or not). Its
 token counts are never priced. A receipt that is
 missing, malformed, zero, negative, a replay, or not bound to the response body is refused with a reason:
@@ -29,9 +32,10 @@ HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT)
 # One Duet turn spends about $1 of seat credit (shim done rows: $1.11-$1.17). A receipt above this is
 # not a turn's spend, and huge values (1e1000000) overflow the turn sum and SQLite REAL.
 MAX_SPENT_USD = Decimal("1000")
-# duet-box.py CHAN_RE / MSG_RE; the seat is a lane seat name (sub-vps-14, local)
+# duet-box.py CHAN_RE / MSG_RE; the seat is a lane seat name (sub-vps-14, local). On the native transport the message
+# is the shim's own id for the step (duet_bridge cmid_for): a UUID, or 32 hex digits (t_21b1116c)
 _CHAN_RE = re.compile(r"chan_[A-Za-z0-9]+")
-_MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+")
+_MSG_RE = re.compile(r"cmsg_[A-Za-z0-9]+|[0-9a-f]{8}(-?)[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{4}\1[0-9a-f]{12}")
 _SEAT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -63,6 +67,17 @@ def snapshot(http_response: Any) -> dict[str, str]:
         if value is not None:
             out[name] = str(value)
     return out
+
+
+def from_chunk(chunk: Any, head: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+    """The receipt on a streamed answer's closing chunk, or None. Read only when the response's head named no message,
+    so an answer has one receipt; one of another seat or channel than the head's is not this answer's."""
+    late = getattr(chunk, "duet_receipt", None)
+    if not isinstance(late, dict) or not head or head.get(MESSAGE):
+        return None
+    if any(late.get(name) != head.get(name) for name in (SEAT, CHANNEL)):
+        return None
+    return {name: str(late[name]) for name in HEADER_NAMES if late.get(name) is not None}
 
 
 def stamp(message: Any, headers: dict[str, str]) -> Any:

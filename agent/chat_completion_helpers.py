@@ -73,6 +73,14 @@ from agent.fork_ext.relay_headers import (
     note_main_turn_cache_split,
     note_main_turn_served_by,
     note_relay_streaming,
+    ELR_ROUTE_ID_RE,
+    OPAQUE_SERVED_BY_RE,
+    RECEIPT_CREDIT,
+    RECEIPT_OPAQUE,
+    RECEIPT_SEAT,
+    ROUTE_ID_RE,
+    credit_seat_ok,
+    receipt_relay_class,
     route_id_of,
     stamp_call_id,
     stamp_correlation_headers,
@@ -194,6 +202,77 @@ def _snapshot_pool_headers(response: Any) -> dict[str, str]:
     return snapshot
 
 
+def _is_openai_sdk_client(client: Any) -> bool:
+    """True for the real OpenAI SDK chat client (whose raw response carries the
+    HTTP headers); False for the MoA facade and test stand-ins."""
+    completions = getattr(getattr(client, "chat", None), "completions", None)
+    return completions is not None and type(completions).__module__.startswith("openai.")
+
+
+def _receipt_relay_lane(agent: Any, client: Any) -> bool:
+    """t_10506713: a real OpenAI SDK call whose dialed route the registry names as a fleet
+    relay or pinned face (``receipt_relay_class``, the check that trusts its receipt).
+    Any error -> False: the call keeps main's plain ``.create(...)`` path."""
+    try:
+        if not _is_openai_sdk_client(client):
+            return False
+        route = _serving_route(agent)
+        return bool(receipt_relay_class(
+            str(route.get("provider") or "").strip().lower(), route.get("base_url")))
+    except Exception:
+        return False
+
+
+def _single_receipt(headers: dict[str, str], name: str) -> tuple[bool, Optional[str]]:
+    """``(present, value)`` of one receipt header. A repeated header (httpx joins the
+    values with ``,``) naming two DIFFERENT values is a conflicting receipt: present,
+    value None -- it names no single seat/attempt, so it records NULL, never one side."""
+    raw = headers.get(name) if isinstance(headers, dict) else None
+    if raw is None or str(raw).strip() == "":
+        return False, None
+    raw = str(raw)
+    if "," not in raw:
+        return True, raw
+    values = {v.strip() for v in raw.split(",")}
+    if len(values) != 1:
+        logger.warning("conflicting %s values; recording NULL", name)
+        return True, None
+    return True, values.pop()
+
+
+def _receipt_route_id(
+    headers: dict[str, str], receipt_class: str, api_kwargs: Any = None, agent: Any = None,
+) -> Optional[str]:
+    """The relay's attempt id (``x-pool-route-id``) on a trusted fleet relay.
+
+    Absent receipt (or an untrusted origin's header): the harness id this attempt
+    carried, else None. A present receipt that is conflicting or invalid records
+    NULL -- never the harness id, which would pass as the relay's wire id.
+    """
+    present, value = _single_receipt(headers, "x-pool-route-id") if receipt_class else (False, None)
+    if not present:
+        return route_id_of(api_kwargs)
+    if value is not None and (receipt_class == RECEIPT_SEAT or (
+            ELR_ROUTE_ID_RE if receipt_class == RECEIPT_CREDIT else ROUTE_ID_RE).fullmatch(value)):
+        return value   # claude-pool ids verbatim as before; an opaque relay's must be S7; a credit relay's bare hex32
+    if value != "none":   # "none" is the relay's own no-id token, not a defect
+        if agent is not None:
+            _note_api_call_recording_failure(agent)
+        logger.warning("invalid x-pool-route-id receipt; recording NULL route_id")
+    return None
+
+
+def _served_by_receipt(headers: dict[str, str], receipt_class: str) -> Optional[str]:
+    """The raw ``x-pool-served-by`` of an opaque-receipt fleet relay (its own credential
+    token, or ``none`` = no attempt served), kept apart from ``sub_key``; else None."""
+    if receipt_class != RECEIPT_OPAQUE:
+        return None
+    _present, value = _single_receipt(headers, "x-pool-served-by")
+    if value is not None and (value == "none" or OPAQUE_SERVED_BY_RE.fullmatch(value)):
+        return value
+    return None
+
+
 def _stamp_pool_headers(message: Any, headers: dict[str, str]) -> Any:
     """Keep one call's identity carrier beside that call's native usage."""
     if message is not None:
@@ -298,16 +377,19 @@ def _api_call_identity(
     DISPATCHED on; defaults to the serving route, never a bare live read, so a
     provider switch while the call is in flight cannot re-attribute it to the
     new provider's subscription (FleetReview 73d9dc1df836)."""
+    route = _serving_route(agent, dispatch)
     if provider is None:
-        provider = _serving_route(agent, dispatch)["provider"]
+        provider = route["provider"]
     return _route_identity(
         str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
+        base_url=route.get("base_url"),
     )
 
 
 def _route_identity(
     provider: str, headers: dict[str, str], agent: Any = None,
     *, codex_from_agent: bool = True, dispatch: Optional[dict] = None,
+    base_url: Optional[str] = None,
 ) -> tuple[Optional[str], str]:
     """``(sub_key, attribution)`` for one call on ``provider``.
 
@@ -315,16 +397,33 @@ def _route_identity(
     ``codex_from_agent=False`` for a physical call that did not run on the
     agent's own credential pool (an advisor), whose codex account is unknown.
     """
-    served_by = headers.get("x-pool-served-by")
-    if served_by:
-        if _POOL_SUB_KEY_RE.fullmatch(served_by):
+    # t_10506713: a receipt only from a fleet relay the registry names (receipt_relay_class);
+    # the same header from any other origin is not this lane's seat and is ignored.
+    receipt_class = receipt_relay_class(provider, base_url)
+    present, served_by = _single_receipt(headers, "x-pool-served-by") if receipt_class else (False, None)
+    if present:
+        # t_9cf2cc83: a credit relay's seat only in its own role's grammar on its own lane.
+        if receipt_class == RECEIPT_CREDIT:
+            if credit_seat_ok(provider, served_by):
+                return served_by, "wire"
+            if agent is not None:
+                _note_api_call_recording_failure(agent)
+            logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
+            return None, "wire"
+        if receipt_class == RECEIPT_SEAT and served_by and _POOL_SUB_KEY_RE.fullmatch(served_by):
             return served_by, "wire"
         # t_dc360cbd: the credit relay names its key ``credit:<persona>``; record it verbatim on that lane only.
-        if provider == "claude-elr" and fork_lane_seat_ok(provider, served_by):
+        if receipt_class == RECEIPT_SEAT and provider == "claude-elr" and fork_lane_seat_ok(provider, served_by):
             return served_by, "wire"
+        # An opaque relay token is no sub key: NULL here, the raw value rides served_by_receipt.
+        if receipt_class == RECEIPT_OPAQUE and served_by and (
+                served_by == "none" or OPAQUE_SERVED_BY_RE.fullmatch(served_by)):
+            return None, "wire"
         if agent is not None:
             _note_api_call_recording_failure(agent)
         logger.warning("invalid x-pool-served-by value; recording NULL identity")
+        if receipt_class == RECEIPT_OPAQUE:
+            return None, "wire"
     if _PINNED_CLAUDE_PROVIDER_RE.fullmatch(provider):
         return provider, "pinned"
     if provider in _PINNED_PROVIDER_KEYS:
@@ -467,6 +566,7 @@ def _emit_api_call_record(
         model = route["model"]
         pool_headers = dict(headers or {})
         sub_key, attribution = _api_call_identity(agent, pool_headers, provider, dispatch)
+        receipt_class = receipt_relay_class(provider, route.get("base_url"))
         seq = _next_api_call_seq(agent, turn_id)
         # Prefix-stability guard inputs (card t_c07124ab): the session the
         # request belongs to, and the one-shot marker the compressor leaves
@@ -511,7 +611,8 @@ def _emit_api_call_record(
             http_status=http_status,
             relay_synthetic="x-pool-unreachable" in pool_headers,
             # Relay-minted on pooled lanes; harness-minted on pinned lanes.
-            route_id=pool_headers.get("x-pool-route-id") or route_id_of(api_kwargs),
+            route_id=_receipt_route_id(pool_headers, receipt_class, api_kwargs, agent),
+            served_by_receipt=_served_by_receipt(pool_headers, receipt_class),
             cache_ttl_requested=_requested_cache_ttl(api_kwargs),
             call_id=call_id_of(api_kwargs),
             api_kwargs=api_kwargs if isinstance(api_kwargs, dict) else None,
@@ -537,6 +638,7 @@ def _emit_aux_api_call_record(
     api_mode: str,
     route_id: Optional[str] = None,
     pool_headers: Optional[dict[str, str]] = None,
+    base_url: Optional[str] = None,
 ) -> None:
     """Ledger one auxiliary-model call under the turn that made it.
 
@@ -554,7 +656,7 @@ def _emit_aux_api_call_record(
             return
         sub_key, _ = _route_identity(
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
-            codex_from_agent=False,
+            codex_from_agent=False, base_url=base_url,
         )
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
@@ -659,6 +761,9 @@ def _record_successful_api_call(
     note_main_turn_served_by(agent, provider, headers)
     note_main_turn_cache_split(agent, getattr(response, "usage", None))
     note_fork_first_response(agent, headers, getattr(response, "usage", None))
+    if not isinstance(headers, dict):
+        # t_9cf2cc83: a Codex Responses result's receipt, consumed by the ledger row only.
+        headers = getattr(response, "_codex_receipt_headers", None)
     seq = _emit_api_call_record(
         agent,
         usage=getattr(response, "usage", None),
@@ -719,7 +824,8 @@ def _emit_composite_api_call_records(
                 "sub_key": sub_key,
                 "attribution": attribution,
                 "http_status": call.get("http_status", 200),
-                "route_id": headers.get("x-pool-route-id"),
+                "route_id": _receipt_route_id(
+                    headers, receipt_relay_class(provider.strip().lower()), None, agent),
             })
         from plugins.blackbox import record_composite_calls
 
@@ -736,7 +842,7 @@ def _emit_composite_api_call_records(
 
 def _record_failed_api_call(
     agent: Any, error: BaseException, api_kwargs: Optional[dict] = None,
-    dispatch: Optional[dict] = None,
+    dispatch: Optional[dict] = None, attempt_headers: Optional[dict] = None,
 ) -> None:
     response = getattr(error, "response", None)
     status = getattr(error, "status_code", None)
@@ -744,10 +850,18 @@ def _record_failed_api_call(
         status = getattr(response, "status_code", None)
     from tools.delegate_tool_fork import mark_fork_seed_refused
     mark_fork_seed_refused(agent, error)   # t_311416a3: route=refused before the record's cold-first-call check
+    # t_9cf2cc83: a stream that broke AFTER the relay committed its head raises a transport error with
+    # no response; that attempt's receipt is the head the stream opened with (``attempt_headers``).
+    headers = _snapshot_pool_headers(response)
+    if response is None and not attempt_headers:
+        # t_9cf2cc83: the Codex Responses runtime tags its cut/interrupted attempt's head here.
+        attempt_headers = getattr(error, "_attempt_pool_headers", None)
+    if response is None and isinstance(attempt_headers, dict) and attempt_headers:
+        headers = dict(attempt_headers)
     _emit_api_call_record(
         agent,
         usage=None,
-        headers=_snapshot_pool_headers(response),
+        headers=headers,
         http_status=int(status) if isinstance(status, int) else None,
         api_kwargs=api_kwargs,
         dispatch=dispatch,
@@ -1571,12 +1685,20 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client):
     # request transform. No-op unless this really is the OpenAI SDK, so the
     # MoA facade above and the suite's stand-in clients are unaffected.
     api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
-    if str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS:
+    if (str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS
+            or _receipt_relay_lane(agent, request_client)):
         # _create_request_openai_client is the sole make_client supplied here;
         # it returns the OpenAI SDK client (or a test Mock, which never routes a
         # real pooled call). The SDK guarantees with_raw_response + parse().
+        # t_10506713: beyond the pooled lanes, ONLY a lane whose dialed origin the
+        # registry names as a fleet relay / pinned face (receipt_relay_class, the
+        # same check that trusts the receipt) takes this path. with_raw_response
+        # adds ``X-Stainless-Raw-Response: true`` to the request, so every other
+        # lane keeps main's plain ``.create(...)`` and its exact wire bytes.
         raw_response = request_client.chat.completions.with_raw_response.create(**api_kwargs)
-        response = raw_response.parse()
+        parse = getattr(raw_response, "parse", None)
+        # A patched SDK ``create`` (test stand-in) already returns the parsed body.
+        response = parse() if callable(parse) else raw_response
         return _stamp_pool_headers(response, _snapshot_pool_headers(raw_response))
     if duet_receipt.is_duet_provider(getattr(agent, "provider", "")):
         # t_2fd76742: the shim's dollar receipt is in the response headers the parsed body drops.
@@ -5595,6 +5717,10 @@ class _StreamingCall(StreamingWaitMonitor):
             if upstream_provider is None and isinstance(getattr(chunk, "provider", None), str) and chunk.provider:
                 upstream_provider = chunk.provider  # OpenRouter stamps who served
                 _diag["serving_provider"] = upstream_provider.strip()[:64]  # attribute a mid-stream drop (#90216)
+            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers)
+            if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
+                self._attempt_duet_headers = _late_receipt
+                response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
             if not chunk.choices:
                 usage, finish_reason = self._choiceless_chunk(chunk, finish_reason)
                 usage_obj = usage or usage_obj
@@ -6103,7 +6229,8 @@ class _StreamingCall(StreamingWaitMonitor):
             return False
         # The transport made a real attempt: append its zero-token blackbox row before
         # retry/failover classification (interrupt-forced closes above are excluded).
-        _record_failed_api_call(self.agent, e, self.api_kwargs, self._dispatch)
+        _record_failed_api_call(self.agent, e, self.api_kwargs, self._dispatch,
+                                attempt_headers=getattr(self, "_attempt_pool_headers", None))
         self.result["failure_recorded"] = True
         _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
         # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader,

@@ -35,6 +35,7 @@ class _NonStreamRequest:
                 last_progress_ts=None,
                 retry_started_ts=None,
                 phase_aware=self.wd.idle_requires_progress,
+                pool_headers={},   # t_9cf2cc83: the open attempt's relay receipt (codex_runtime)
             )
             if self.codex_token is not None
             else None
@@ -287,6 +288,18 @@ class _NonStreamRequest:
         raise InterruptedError("Agent interrupted during API call")
 
     def run(self):
+        try:
+            return self._run()
+        except BaseException as exc:
+            # t_9cf2cc83: an interrupt / watchdog kill raised HERE has no response; the attempt's
+            # receipt is the head its Responses stream opened with.
+            state = self.codex_watchdog_state
+            if state is not None:
+                from agent.codex_runtime import _tag_codex_attempt_receipt
+                _tag_codex_attempt_receipt(exc, getattr(state, "pool_headers", None) or {})
+            raise
+
+    def _run(self):
         agent, wd = self.agent, self.wd
         if wd.codex:
             # Reset before the worker starts so a marker left over from a previous

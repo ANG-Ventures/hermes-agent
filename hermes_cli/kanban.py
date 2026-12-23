@@ -5737,13 +5737,13 @@ def _linear_recover(board: str, *, post=None, token_source=None) -> int:
         def bind():
             return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
 
-        result, comments, removals, unscoped, completeness, excluded = recovery.rebuild(
+        result, comments, removals, unscoped, completeness, excluded, withheld = recovery.rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)
     except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
             kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
         return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
     print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} excluded={excluded} withheld={withheld} "
           f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
     return 0
 
@@ -5956,7 +5956,8 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         else:
             print(f"checkpoint: bootstrapped generation={got['generation']} cards={got['cards']} "
                   f"comments={got['comments']} links={got['links']} receipts={got['receipts']} "
-                  f"excluded={got['excluded']} unscoped_issues={got['unscoped']}; projected records only")
+                  f"excluded={got['excluded']} withheld={got['withheld']} unscoped_issues={got['unscoped']}; "
+                  "projected records only")
         return 0, tr
     if getattr(args, "attribution_upgrade", False):
         return _linear_attribution_upgrade(conn, board, enr, capture, tr, checkpoint_on), tr

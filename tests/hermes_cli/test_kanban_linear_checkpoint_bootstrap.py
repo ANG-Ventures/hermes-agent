@@ -307,7 +307,7 @@ def test_pre_stamp_enrollment_requires_independent_exact_comparison(tmp_path, mo
 
 
 @pytest.mark.parametrize('reverse', [False, True])
-def test_unsent_crossing_blocks_bootstrap(tmp_path, monkeypatch, reverse):
+def test_unsent_crossing_is_certified_as_withheld(tmp_path, monkeypatch, reverse):
     fake, _, b, x, _ = pilot(tmp_path, monkeypatch)
     parent, child = (b, x) if reverse else (x, b)
     with contextlib.closing(kb.connect()) as conn:
@@ -315,8 +315,10 @@ def test_unsent_crossing_blocks_bootstrap(tmp_path, monkeypatch, reverse):
         assert conn.execute('SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?', (parent, child)).fetchone()
     before = len(fake.requests)
     step = cli('linear-sync', '--checkpoint-bootstrap')
-    assert step['exit'] == 3, step
-    assert _mutations(fake, before) == [] and _proofs() == 0
+    assert step['exit'] == 0 and 'excluded=1 withheld=1 ' in step['stdout'], step
+    assert _mutations(fake, before) == [] and cp.read(_witness())['withheld']['kinds'] == {'derived-from': 1}
+    cold(tmp_path, monkeypatch)
+    assert 'excluded=1 withheld=1 ' in matched()['stdout']
 
 
 def test_bootstrap_never_flushes_pending_writes(tmp_path, monkeypatch):

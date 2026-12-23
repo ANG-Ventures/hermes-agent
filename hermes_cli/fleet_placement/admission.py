@@ -7,7 +7,8 @@ item A). Pure: no I/O except the two small history helpers at the bottom. No slo
 admit(sample, need, leases) -> Verdict
   sample   one host row of the pushed utilization vector (scripts/host-pressure.py / `fleet-host busy --json`):
            at, os, ncpu, cpu_busy (0..1, /proc/stat or host_statistics delta; never load1), mem_available_gb,
-           psi_cpu_some10, psi_mem_some10, psi_io_some10 (Linux; None on darwin), optional procs/maxproc,
+           psi_cpu_some10, psi_mem_some10, psi_io_some10 (Linux; None on darwin), optional psi_mem_some60 (a memory
+           stall closes the host until this clears too), procs/maxproc,
            gpu_free_mib, slo_breach (a latency-SLO guard, e.g. the ACE-AI voice hub: True = saturated).
   need     Estimate for THIS job class on THIS host: cpus, ram_gb, gpu_mib (from work_estimate.estimate(), the ONE
            estimator every consumer uses (t_9e395789); never a constant).
@@ -292,6 +293,14 @@ def _mem_free(sample: Mapping, limits: "Limits", held_gb: float, need_gb: float)
     return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - swap - held_gb - need_gb, None
 
 
+def _slow_memory_line(sample: Mapping, limits: "Limits", free: Mapping[str, float]) -> dict:
+    """t_d6f4796f: enter on avg10, leave on avg60, same line (the doctrine's load1 / load5 rule). avg10 forgets a stall
+    within one 30 s sample: ACE-MEDIA took 16 starts 31-61 s after a 74 % avg60. No reading, no line."""
+    if "psi_mem_some10" not in free or not _num(sample.get("psi_mem_some60")):
+        return {}
+    return {"psi_mem_some60": limits.psi_mem_max - float(sample["psi_mem_some60"])}
+
+
 # ── the fleet-work cap (t_31911eb0; Ace 2026-11-17 Discord 1572247507579314196 / 1572243651352854568) ─────────────
 # ONE allocator-level cap per host on the CPU and RAM fleet work may use, apart from contention: a quiet host whose
 # fleet work sits at its cap is refused `fleet_cap:<axis>`; a busy host under its cap is refused by contention. Counted:
@@ -513,6 +522,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
             missing(axis)
             continue
         free[axis] = lim - float(sample[axis])
+    free.update(_slow_memory_line(sample, limits, free))
     if _num(sample.get("procs")) and _num(sample.get("maxproc")) and sample["maxproc"] > 0:
         free["procs"] = limits.procs_frac_max - float(sample["procs"]) / float(sample["maxproc"])
     if need.gpu_mib > 0:
@@ -544,7 +554,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
 
     if sample.get("slo_breach") is True:
         return Verdict(False, "slo", "saturated:slo (latency guard breached)", free)
-    order = ("slice_mem_gb", "mem_gb", "psi_mem_some10", "psi_io_some10", "procs", "gpu_mib", "cpu")
+    order = ("slice_mem_gb", "mem_gb", "psi_mem_some10", "psi_mem_some60", "psi_io_some10", "procs", "gpu_mib", "cpu")
     for axis in order:
         if axis not in free or free[axis] >= 0:
             continue
@@ -857,13 +867,15 @@ def read_slice_memory(name: str = "kanbanw.slice", *, cgroup_root="/sys/fs/cgrou
 # ── the estimate-vs-actual ledger (the estimator itself is scripts/lib/work_estimate.py, t_9e395789) ──────────────
 def record_actual(path, *, job_class: str, host: str, cpus: float, ram_gb: float, gpu_mib: float = 0.0,
                   at: float, job_id: Optional[str] = None, estimated: Optional[Estimate] = None,
-                  cpu_s: Optional[float] = None, wall_s: Optional[float] = None) -> dict:
+                  cpu_s: Optional[float] = None, wall_s: Optional[float] = None,
+                  ram_peak_gb: Optional[float] = None) -> dict:
     """Append one measured peak to the history ledger (jsonl). ``estimated`` is kept on the row so the FWA status page
     can show estimate-vs-actual per class (a bad estimate is visible, not silent). ``cpu_s`` / ``wall_s`` (optional:
-    the run's cpu-seconds and wall seconds) feed work_estimate's cpu_s / wall_s; absent = not measured, never 0."""
+    the run's cpu-seconds and wall seconds) feed work_estimate's cpu_s / wall_s; absent = not measured, never 0.
+    ``ram_peak_gb`` (optional): the raw peak with reclaimable cache, beside ram_gb which leaves it out; no reader."""
     row = {"schema": SCHEMA, "class": job_class, "host": host, "cpus": round(float(cpus), 3),
            "ram_gb": round(float(ram_gb), 3), "gpu_mib": round(float(gpu_mib), 1), "at": float(at), "job_id": job_id}
-    for k, v in (("cpu_s", cpu_s), ("wall_s", wall_s)):
+    for k, v in (("cpu_s", cpu_s), ("wall_s", wall_s), ("ram_peak_gb", ram_peak_gb)):
         if v is not None:
             row[k] = round(float(v), 3)
     if estimated is not None:

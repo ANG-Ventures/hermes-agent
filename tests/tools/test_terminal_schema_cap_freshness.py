@@ -24,6 +24,12 @@ import re
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_executor_deadline(monkeypatch):
+    """The config-cap tests measure that cap alone; the deadline tests below switch the deadline on."""
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "0")
+
+
 def _cap_in(description: str) -> int:
     m = re.search(r"foreground max: (\d+)", description)
     assert m, f"cap not found in description: {description[:120]}"
@@ -145,3 +151,52 @@ def test_description_builder_is_the_single_source_of_truth():
         "of the cap text will drift"
     )
     assert "foreground max: {FOREGROUND_MAX_TIMEOUT}" not in schema_region
+
+
+# ---------------------------------------------------------------------------
+# The executor deadline clamps enforcement (#940), so it must clamp the text too: for ten days the schema
+# offered 600 s in a chat session while every call above 415 s was refused.
+# ---------------------------------------------------------------------------
+def test_advertised_cap_is_clamped_to_the_executor_deadline(monkeypatch):
+    import tools.terminal_tool as tt
+
+    monkeypatch.setenv("TERMINAL_MAX_FOREGROUND_TIMEOUT", "3600")
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "420")
+    enforced, _ = tt._effective_foreground_max_timeout()
+    text = tt._timeout_param_description()
+    assert enforced == 415
+    assert _cap_in(text) == enforced
+    assert "600" not in text and "3600" not in text
+
+
+def test_tool_definitions_carry_the_enforced_cap_before_any_tool_ran(monkeypatch):
+    """The import-time literal cannot know the deadline; get_definitions() renders it."""
+    import tools.terminal_tool as tt
+    from tools.registry import registry
+
+    monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", "420")
+    monkeypatch.setattr(registry.get_entry("terminal"), "check_fn", None)
+    (definition,) = registry.get_definitions({"terminal"}, quiet=True)
+    props = definition["function"]["parameters"]["properties"]
+    assert _cap_in(props["timeout"]["description"]) == tt._effective_foreground_max_timeout()[0] == 415
+    assert set(props) == set(tt.TERMINAL_SCHEMA["parameters"]["properties"])
+
+
+def test_a_changed_deadline_is_not_served_from_the_definitions_cache(monkeypatch):
+    """The deadline can change by env alone, so the config signature in the cache key does not see it."""
+    import model_tools
+    from tools.registry import registry
+
+    monkeypatch.setattr(registry.get_entry("terminal"), "check_fn", None)
+
+    def advertised(deadline):
+        monkeypatch.setenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", deadline)
+        tools = model_tools.get_tool_definitions(["terminal"], quiet_mode=True, skip_tool_search_assembly=True)
+        (terminal,) = [t["function"] for t in tools if t["function"]["name"] == "terminal"]
+        return _cap_in(terminal["parameters"]["properties"]["timeout"]["description"])
+
+    model_tools._clear_tool_defs_cache()
+    try:
+        assert [advertised("420"), advertised("120"), advertised("420")] == [415, 115, 415]
+    finally:
+        model_tools._clear_tool_defs_cache()

@@ -15,8 +15,10 @@ import pytest
 import hermes_yaml as yaml
 
 import gateway.run as gateway_run
-from gateway.config import GatewayConfig
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner, _profile_runtime_scope
+from gateway.session import SessionSource
 from tools import write_approval as wa
 
 
@@ -129,3 +131,69 @@ async def test_memory_and_skills_review_commands_use_routed_profile_from_dispatc
     assert not (default_home / "memories").exists()
     assert not (default_home / "skills").exists()
     assert (default_home / "config.yaml").read_bytes() == default_before
+
+
+# /footer: real MessageEvent (the stub above cannot show a handler reading a field the event does not
+# have). The comment and key order make any rewrite of the file visible in its bytes.
+_FOOTER_CONFIG = "# hand-written\nmodel: vendor/some-model\ndisplay:\n  runtime_footer: {{enabled: {enabled}}}\nagent: {{}}\n"
+
+
+async def _footer(home, text: str, *, enabled: bool) -> tuple[str, bool, bool]:
+    """Send *text* with the footer *enabled*; ``(reply, config bytes changed, enabled on disk)``."""
+    config = home / "config.yaml"
+    config.write_text(_FOOTER_CONFIG.format(enabled=str(enabled).lower()))
+    before = config.read_bytes()
+    source = SessionSource(platform=Platform.TELEGRAM, user_id="u1", chat_id="c1", chat_type="dm")
+    event = MessageEvent(text=text, source=source, message_id="m1")
+    handled, reply = await _Runner()._hm_dispatch_canonical_command(event, source, "k", "footer")
+    assert handled
+    after = config.read_bytes()
+    return reply, after != before, yaml.safe_load(after)["display"]["runtime_footer"]["enabled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_bare_toggles_and_saves(homes, enabled):
+    reply, changed, on_disk = await _footer(homes[0], "/footer", enabled=enabled)
+    assert f"**{'OFF' if enabled else 'ON'}**" in reply and "saved globally" in reply
+    assert changed and on_disk is not enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_status_writes_nothing(homes, enabled):
+    reply, changed, _ = await _footer(homes[0], "/footer status", enabled=enabled)
+    assert not changed
+    assert f"**{'ON' if enabled else 'OFF'}**" in reply and "Fields:" in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_question_mark_writes_nothing(homes, enabled):
+    reply, changed, _ = await _footer(homes[0], "/footer ?", enabled=enabled)
+    assert not changed
+    assert f"**{'ON' if enabled else 'OFF'}**" in reply and "Fields:" in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_on_writes_only_when_off(homes, enabled):
+    reply, changed, on_disk = await _footer(homes[0], "/footer on", enabled=enabled)
+    assert "**ON**" in reply and ("saved globally" in reply) is not enabled
+    assert changed is not enabled and on_disk is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_off_writes_only_when_on(homes, enabled):
+    reply, changed, on_disk = await _footer(homes[0], "/footer off", enabled=enabled)
+    assert "**OFF**" in reply and ("saved globally" in reply) is enabled
+    assert changed is enabled and on_disk is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_footer_unknown_argument_answers_usage_and_writes_nothing(homes, enabled):
+    reply, changed, _ = await _footer(homes[0], "/footer banana", enabled=enabled)
+    assert not changed
+    assert "Usage:" in reply

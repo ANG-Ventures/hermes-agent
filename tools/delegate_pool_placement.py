@@ -16,6 +16,9 @@ terminal backend on a fleet pool host, the same way a spilled kanban worker's do
   refused ask is retried with jittered backoff until the child's ``ASK_BUDGET_S`` is spent (t_8c9f70c0).
 - Every failure then fails OPEN to local with a loud line in the child's goal (its transcript), a counter and one
   #alerts episode per outage (``episode_pager``). Placement never refuses a child.
+- Studio agent pause (t_e48a3549, ``hermes_cli/studio_agent_pause.py``): while it is on, a child whose commands would
+  run on this host never falls back. It asks for a pool lease with no time budget, whatever ``placement`` it asked
+  for; ``placement: "studio"`` (it needs this host) waits for the resume instead.
 - Nothing from the operator's home is copied (``TERMINAL_SSH_SYNC_FILES=false``): commands run as the pool
   worker account with that host's own credentials.
 """
@@ -41,6 +44,8 @@ from typing import Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 logger = logging.getLogger(__name__)
 
 PLACEMENT_POOL = "pool"
+#: The child needs this host: it never goes to the pool, and waits while the Studio agent pause is on.
+PLACEMENT_STUDIO = "studio"
 MODE_OFF, MODE_OPT_IN = "off", "opt_in"
 ENV_KEY_PREFIX = "delegate-pool:"
 NOTE_PREFIX = "[pool placement]"
@@ -63,6 +68,9 @@ PAGER_PRODUCER, PAGER_KEY = "delegate-pool-placement", "studio-fallback"
 _PAGER_TIMEOUT_S = 120
 #: RESOLVED waits until placements have worked for this long, so a flapping allocator is one episode.
 _PAGER_CLEAR_HOLD_S = 3600
+#: Studio agent pause: the least time between two asks of one waiting child, and between two lines to its parent.
+PAUSE_POLL_S = 5.0
+PAUSE_REPORT_S = 180.0
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
 _env_key_var: ContextVar[Optional[str]] = ContextVar("hermes_delegate_pool_env_key", default=None)
@@ -170,7 +178,11 @@ def _unplaced_host() -> str:
 
 def dispatch_label(placement) -> str:
     """What delegate_task's dispatch result says about one task, before its child has started."""
-    if not isinstance(placement, str) or not placement:
+    if _pause_applies():
+        if placement == PLACEMENT_STUDIO:
+            return "studio (waiting: Studio paused; starts on resume)"
+        return "pool (Studio paused: the child waits for a pool host)"
+    if not isinstance(placement, str) or not placement or placement == PLACEMENT_STUDIO:
         return Outcome(_unplaced_host(), False).label
     if placement != PLACEMENT_POOL:
         return Outcome(_unplaced_host(), True, "invalid_value").label
@@ -331,14 +343,60 @@ def _run_pager(argv: List[str]) -> None:
         logger.warning("delegate pool placement: pager %s failed: %s", argv[2], exc)
 
 
+def _pause_applies() -> bool:
+    """The Studio agent pause is on and an unplaced child would run its commands on this host."""
+    from hermes_cli import studio_agent_pause as sap
+    return sap.state() is not None and _unplaced_host() == socket.gethostname()
+
+
+def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bool],
+                       on_wait: Callable[[str, bool], None],
+                       ) -> Optional[Tuple[Optional[PoolLease], Optional[str], Outcome]]:
+    """Hold one child while the Studio agent pause is on: its lease once a pool host takes it, or None when the pause
+    is off (the child then starts the ordinary way). ``on_wait(text, report)`` runs on every pass, with ``report``
+    True once per ``PAUSE_REPORT_S``."""
+    if not _pause_applies():
+        return None
+    from hermes_cli import studio_agent_pause as sap
+    requested, next_report = placement == PLACEMENT_POOL, 0.0
+    with sap.waiting("delegate", child_task_id):
+        while sap.state() is not None:
+            if cancelled():
+                return None, f"{NOTE_PREFIX} cancelled while the Studio was paused.", Outcome(
+                    _unplaced_host(), requested, "cancelled")
+            if placement == PLACEMENT_STUDIO:
+                why = "waiting: Studio paused, this child runs only there"
+            else:
+                got = _try_place(child_task_id, cancelled)
+                if not isinstance(got, Refusal):
+                    return got
+                full = got.code in _DEFERRED or got.code in ("lane_busy", "no_capacity")
+                why = "waiting: Studio paused, pool full" if full else f"waiting: Studio paused, no pool host ({got.code})"
+                logger.info("delegate pool placement: child %s %s: %s", child_task_id, why, got.detail)
+            report = time.monotonic() >= next_report
+            if report:
+                next_report = time.monotonic() + PAUSE_REPORT_S
+            try:
+                on_wait(why, report)
+            except Exception as exc:
+                logger.debug("delegate pool placement: wait of child %s not reported: %s", child_task_id, exc)
+            time.sleep(PAUSE_POLL_S)
+    return None
+
+
 def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambda: False,
+            on_wait: Callable[[str, bool], None] = lambda _text, _report: None,
             ) -> Tuple[Optional[PoolLease], Optional[str], Outcome]:
     """Lease a pool host for one child: ``(lease, note, outcome)``.
 
     ``lease`` is None when the child runs unplaced; ``note`` is the transcript line, None when the task did not ask.
-    Waits at most ``ASK_BUDGET_S`` for the lease (plus the bounded probe), less once ``cancelled()``. Never raises.
+    Waits at most ``ASK_BUDGET_S`` for the lease (plus the bounded probe), less once ``cancelled()``; with no time
+    budget while the Studio agent pause is on. Never raises.
     """
-    if not isinstance(placement, str) or not placement:
+    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait)
+    if paused is not None:
+        lease, note, outcome = paused
+    elif not isinstance(placement, str) or not placement or placement == PLACEMENT_STUDIO:
         lease, note, outcome = None, None, Outcome(_unplaced_host(), False)
     else:
         with _tallied():
@@ -368,21 +426,31 @@ def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
         return None, note, Outcome(host, True, reason)
 
     if placement != PLACEMENT_POOL:
-        return _fallback("invalid_value", f"unknown placement value {placement!r} (only \"pool\")")
+        return _fallback("invalid_value", f"unknown placement value {placement!r} (\"pool\" or \"studio\")")
+    got = _try_place(child_task_id, cancelled)
+    if isinstance(got, Refusal):
+        return _fallback(got.code, got.detail)
+    with _lane_lock:
+        _tally.placed += 1
+    return got
+
+
+def _try_place(child_task_id: str, cancelled: Callable[[], bool]):
+    """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises."""
     if mode() != MODE_OPT_IN:
-        return _fallback("knob_off", "delegation.pool_placement is off")
+        return Refusal("knob_off", "delegation.pool_placement is off")
     try:
         hosts = _pool_hosts()
     except Exception as exc:
-        return _fallback("no_pool", f"pool unreadable ({type(exc).__name__}: {exc})")
+        return Refusal("no_pool", f"pool unreadable ({type(exc).__name__}: {exc})")
     if not hosts:
-        return _fallback("no_pool", "no active pool host")
+        return Refusal("no_pool", "no active pool host")
     try:
         host, got = _admit(child_task_id, hosts, cancelled)
     except Exception as exc:
-        return _fallback("allocator_error", f"allocator error ({type(exc).__name__}: {exc})")
+        return Refusal("allocator_error", f"allocator error ({type(exc).__name__}: {exc})")
     if host is None:
-        return _fallback(got.code, got.detail)
+        return got
     rid = got
     from hermes_cli import kanban_headroom as kh
     slug = _lease_slug(child_task_id)
@@ -394,13 +462,11 @@ def _place(child_task_id: str, placement: str, cancelled: Callable[[], bool],
         values["TERMINAL_SSH_CONTROL_SCOPE"] = f"dlg-{slug}"
     except Exception as exc:
         kh.release_alloc(rid)
-        return _fallback("probe_failed", f"probe of {host.name} failed ({type(exc).__name__}: {exc})")
+        return Refusal("probe_failed", f"probe of {host.name} failed ({type(exc).__name__}: {exc})")
     lease = PoolLease(host=host.name, reservation_id=rid, env_key=f"{ENV_KEY_PREFIX}{slug}",
                       workspace=workspace, values=values, pool_host=host)
     threading.Thread(target=_renew_loop, args=(lease,), daemon=True, name=f"delegate-pool-renew-{slug}").start()
     _count("placed")
-    with _lane_lock:
-        _tally.placed += 1
     logger.info("delegate pool placement: child %s placed on %s (%s), reservation %s",
                 child_task_id, host.name, host.target, rid)
     note = (f"{NOTE_PREFIX} Your terminal, file and execute_code tools run on fleet pool host {host.name} as "
