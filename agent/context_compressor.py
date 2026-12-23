@@ -5626,6 +5626,10 @@ Write only the summary body. Do not include any preamble or prefix."""
             drop_stale_api_content(carrier)
             # The carrier absorbed a durable user turn: record its uid (merge witness).
             record_absorbed_message(carrier, inflight)
+            # And its platform id: a rotated session holds only this row, and restart redelivery asks that
+            # session whether the message was taken (has_platform_message_id); without it the turn runs twice.
+            if inflight.get("platform_message_id") and not carrier.get("platform_message_id"):
+                carrier["platform_message_id"] = inflight["platform_message_id"]
             return compressed
 
         compressed.append(replay)
