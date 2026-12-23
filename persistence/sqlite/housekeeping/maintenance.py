@@ -463,10 +463,13 @@ class SQLiteSessionMaintenance(SessionPortability):
                         )
                         if not retired:
                             return []
+                        orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
+                            conn, list(retired))
                         for chunk in _id_chunks(retired):
                             cph = _placeholders(chunk)
                             conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({cph})", chunk)
                             conn.execute(f"DELETE FROM sessions WHERE id IN ({cph})", chunk)
+                        _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
                         return retired
                     removed_ids.extend(holder._execute_write(_do_batch))
             except sqlite3.OperationalError as exc:
@@ -518,10 +521,13 @@ class SQLiteSessionMaintenance(SessionPortability):
                         retired = retire_prunable(conn, ids, media_root=media_root)
                         if not retired:
                             return []
+                        orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
+                            conn, list(retired))
                         for chunk in _id_chunks(retired):
                             cph = _placeholders(chunk)
                             conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({cph})", chunk)
                             conn.execute(f"DELETE FROM sessions WHERE id IN ({cph})", chunk)
+                        _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
                         return retired
                     removed_ids.extend(holder._execute_write(_do_batch))
             except sqlite3.OperationalError as exc:

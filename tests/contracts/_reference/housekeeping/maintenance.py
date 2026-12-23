@@ -482,9 +482,11 @@ class InMemoryMaintenance:
         table = self._rows()
         if session_id not in table:
             return False
-        for sid in self._backend.sessions._lineage_ids(table, session_id):
-            if sid in table and not table[sid]["archived"]:
+        ids = [sid for sid in self._backend.sessions._lineage_ids(table, session_id) if sid in table]
+        for sid in ids:
+            if not table[sid]["archived"]:
                 table[sid].update(archived=True, auto_archived=True)
+        self._backend.sessions._stamp_archive_end(self._backend.scope, ids, archived=True)
         return True
 
     # ── logical export ────────────────────────────────────────────────────

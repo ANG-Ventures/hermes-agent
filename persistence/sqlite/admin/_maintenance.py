@@ -24,7 +24,7 @@ from .._backend import translated
 from .._holder import StoreHolder
 from .._schema import (
     _FTS_TRASH_PREFIX, _db_has_legacy_inline_fts, _db_needs_fts_storage_upgrade, _delete_meta, _drop_fts_triggers,
-    _ensure_fts_schema, _execute_ddl_script_transactional, _fts_external_index_empty_with_messages, _fts_trash_tables, _has_fts_trash,
+    _ensure_fts_schema, _ensure_trigram_fts_schema, _execute_ddl_script_transactional, _fts_external_index_empty_with_messages, _fts_trash_tables, _has_fts_trash,
     _meta_row, _present_fts_tables,
 )
 from .._schema_ddl import (
@@ -474,7 +474,7 @@ class _FtsStorageOptimizer:
                 raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
             cursor = conn.cursor()
             base_ok = _ensure_fts_schema(holder, cursor, "messages_fts", FTS_SQL)
-            trigram_ok = _ensure_fts_schema(holder, cursor, "messages_fts_trigram", FTS_TRIGRAM_SQL)
+            trigram_ok = _ensure_trigram_fts_schema(holder, cursor, FTS_TRIGRAM_SQL)  # honours session_store.trigram_fts
             holder._trigram_available = bool(trigram_ok)
             if not base_ok:
                 raise sqlite3.OperationalError(failure_message)

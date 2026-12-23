@@ -11,6 +11,8 @@ The six extra edits outside the manifest's list (nobody owned them): `cron/store
 | `sqlite_util.open_db` (8 WAL lock retries) | `sqlite_support.open_db`, default 8 kept |
 | `SessionMaintenanceMixin.end_orphaned_cron_sessions` | new verb on `persistence/housekeeping/maintenance.py`, the SQLite backend and the reference backend, with a contract test |
 | `prune_sessions` (recency recompute for orphaned children) | `persistence/sqlite/housekeeping/maintenance.py` |
+| `prune_empty_ghost_sessions`, `prune_stale_open_empty_sessions` (recency recompute, asked for by lane 44) | same file |
+| `optimize-storage` keeps the trigram index off when `session_store.trigram_fts` is false (asked for by lane 08) | `persistence/sqlite/admin/_maintenance.py` |
 | `vacuum` (write-lock ledger entry, watchdog started outside the lock) | `persistence/sqlite/admin/_maintenance.py` |
 | `_page_pragmas` (tests the connection it was handed) | same file |
 | `sever_crossed_parents`, `delete_moved_session` (recency recompute) | `persistence/sqlite/admin/profile_repair.py` |
@@ -42,6 +44,10 @@ No conflict markers. Every Python file compiles. ruff F821, F811 and E9 pass. Th
 Fork tests absent from `test_backup.py`, `test_state_db_guard.py`, `test_state_db_repair_non_destructive.py`, `test_state_db_repair_live_writer_guard.py` and `test_write_lock_patience.py` were in the merge base and upstream deleted them. No test the fork added was dropped.
 Fork tests under `tests/hermes_state/` moved to `tests/persistence_sqlite/core/`; the staged merge already drops the old paths, this branch does not.
 
+## Second commit
+
+The branch has two commits. Lanes 08 and 44 had asked for three edits in files this lane holds, and I read those comments after the first push. The rules forbid a force-push, so they are a second commit. The tip is the version to take. None of the three has been run.
+
 ## Tests
 
 Run in a mixed tree (my files, other lanes' WIP branches, upstream's side elsewhere), before the operator's ruling of 01:20. It is not the assembled tree.
@@ -71,6 +77,8 @@ FOLLOWUP: gateway/run.py line 2384 needs `hermes_state_lockowners.describe_write
 FOLLOWUP: gateway/kanban_watchers.py (lane 12) line 267 imports stat_db_file_identity from hermes_state_common, which now holds two constants. New home: persistence/sqlite/_state/common.py.
 FOLLOWUP: hermes_cli/goals/manager.py (lane 39) line 1083 imports _sql_session_last_active from hermes_state_common. New home: persistence/sqlite/conversation/_store/sql_common.py.
 FOLLOWUP: hermes_state.py (lane 08) must keep `end_orphaned_cron_sessions` on the stand-in, delegating to store.maintenance (lane 08's WIP has it), because cron/executions.py calls it on SessionDB.
+FOLLOWUP: persistence/sqlite/_schema.py (lane 08) must land with this lane: persistence/sqlite/admin/_maintenance.py imports its _ensure_trigram_fts_schema.
+FOLLOWUP: tests/contracts/_reference/conversation/sessions_titles_config.py (lane 44) must land with this lane: the reference auto_archive_lineage calls its _stamp_archive_end.
 FOLLOWUP: persistence/sqlite/_last_active.py (lane 08) must land with this lane: persistence/sqlite/housekeeping/maintenance.py and persistence/sqlite/admin/profile_repair.py import its recompute helpers.
 FOLLOWUP: tests/conftest.py (lane 02) fixture _holder_scan_ignores_unrelated_host_processes looks up sys.modules['hermes_state_holders']; needs 'persistence.sqlite._state.holders'. Until then test_state_db_repair_live_writer_guard.py::test_holder_scan_suspects_only_this_tests_processes[detach] is red.
 FOLLOWUP: hermes_cli/profile_distribution.py (lane 11) line 657 (lane 11's WIP) copies cron/jobs.json with shutil.copyfile; tests/cron/test_store_pair_lint.py refuses that outside cron/store_pair.py.
