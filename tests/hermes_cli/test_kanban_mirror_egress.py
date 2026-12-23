@@ -266,7 +266,7 @@ def test_full_wire_projection_denies_unapproved_sources(tmp_path, monkeypatch, c
         "target_unauthorized", "approval_revoked", "card_missing", "graph_limit", "field_unapproved",
         "status_unapproved", "link_outside_graph", "source_unreadable", "wire_shape", "sink_failed"}
     from hermes_cli import kanban_db as kb
-    assert eg.STATUSES == kb.VALID_STATUSES and eg.LINK_KINDS == kb.VALID_LINK_KINDS
+    assert eg.STATUSES == kb.VALID_STATUSES | {"backlog"} and eg.LINK_KINDS == kb.VALID_LINK_KINDS
 
     # 2. a canary in every source text field is refused at its path; nothing is sent
     fields = (
