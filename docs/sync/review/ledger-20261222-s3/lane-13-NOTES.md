@@ -1,4 +1,4 @@
-# Lane 13 (approval), t_e194a722: work in progress, host went down
+# Lane 13 (approval), t_e194a722: work in progress, PARKED by the operator (run 2, msa2-1, 2026-12-23)
 
 NOT final. The commit is not buildable alone. Prepass tip 8bab25f6073c, conflict fingerprint cfc9b604 matched.
 Final branch must be parity/s3/lane-13: ONE commit on 3307790714c3 with lane-13.md and lane-13.json (neither is written yet).
@@ -13,15 +13,26 @@ Final branch must be parity/s3/lane-13: ONE commit on 3307790714c3 with lane-13.
 - agent/redact.py: fork keyword `keep_phones` became upstream's `keep_phone_numbers`. The JSON guard sits in redact_sensitive_text, not redact_credential_shapes (git had merged it there with an undefined `raw`). ENV exemptions are shared with redact_code_output.
 - Extra edits nobody owns: agent/persistent_reasoning.py (`_SECRET_SCOPE` is gone; the old import failed closed and counted every profile as routed), tools/web_pdf_local.py, and the test files in this commit.
 
+## Run 2 (msa2-1): what changed since run 1
+- The run 1 files were lost with ci-box. They were rebuilt by replaying run 1's edit commands from its transcript, on a fresh staged merge (fingerprint cfc9b604 matched).
+- Cut-off PEM keys: DONE. The fork cut pass (`_PRIVATE_KEY_CUT_RE`) runs before upstream's partial pass. A body line is 16+ base64 characters that are not all hex, or a short line with mixed case inside (`Zm9vYm`); one padded trailer is allowed. `note`, `done`, `0` after a header or key stay visible (upstream's rule).
+  Residual risk: a cut last line of plain lower-case letters or digits stays visible (at most 15 characters). The fork masked it before; upstream's tests forbid that.
+- tests/tools/test_skill_manage_exec_refusal.py and tests/tools/test_skill_manager_neardup.py are NOT in this lane any more: lane 22's wip has the same repoint plus its own change. If lane 22's final manifest lacks them, repoint tools.write_approval to approval.write_approval there.
+
 ## Left
-1. agent/redact.py, cut-off PEM keys (`_PEM_CUT_BODY`, `_redact_private_key_blocks`): UNFINISHED, 7 tests red.
-   Now: full block, then upstream's partial pass, then the fork cut pass. Red: 3 in tests/agent/test_redact_truncated_secrets.py (a short unpadded last body line stays visible, because the partial pass already consumed the BEGIN line) and 4 in tests/secret_sources/test_applied_secret_redaction.py (`BEGIN` + `note` must stay visible, the fork cut pass masks it).
-   The earlier order (fork regex first, then partial) passed all of test_redact_truncated_secrets.py and failed 5 in test_applied_secret_redaction.py.
-   Idea, not tried: run the fork cut pass BEFORE the partial pass, but only when the body has at least one line of 16+ base64 chars that is not all hex, or an escaped newline / Proc-Type header.
-   tests/agent/test_redact.py passed 313 before this last edit; the re-run after it was cut off by a timeout.
-2. tests/agent/test_redact_structured.py: 2 cases expect redact_sensitive_text to corrupt JSON; the fork guard keeps it valid, so the premise looks stale. Not edited yet.
-3. Finish the test run. Per-file results so far are below; they predate the PEM edit. Files not listed did not run. To run: the test files naming the lane's modules (tests/approval/* first, then the rest).
-4. Write lane-13.md and lane-13.json, paste the pre-push checks, push the final branch.
+1. tests/agent/test_redact_structured.py (upstream-only file, no lane owns it): test_secret_is_removed_when_whole_document_redaction_corrupts_json, 2 cases, expects redact_sensitive_text to corrupt JSON. The fork's JSON guard (`_json_structural_guard`) keeps it valid, so the premise is stale. Edit the test (assert the output parses and the raw secret is gone), and list it in extra_edits.
+2. The test run over the merged tree: NOT DONE in run 2, only the four files below. Plan: this lane's own test files first, then every test file naming the lane's modules, one at a time.
+3. Write lane-13.md and lane-13.json, delete this NOTES file from the final commit, paste the pre-push checks, push parity/s3/lane-13 as ONE commit on 3307790714c3.
+
+## How to resume
+Helper scripts are attached to the card as lane13-tools.tar.gz. Stage the merge as the brief says, copy this branch's files in, delete the two tools/ files, run scaffold.sh 13, fetch the wip branches to refs/remotes/w/NN, then overlay.py 19 21 22 26. With those four overlaid, plus the fork's provider_routing_agent_kwargs appended to gateway/run_config_loaders.py as a stand-in (lane 32), gateway.run, run_agent, cli, cron.scheduler, tui_gateway.server and kanban_db all import. Overlaying every wip branch does not import.
+
+## Tests run in run 2 (after the PEM edit)
+- tests/secret_sources/test_applied_secret_redaction.py: 13 passed
+- tests/agent/test_redact_truncated_secrets.py: 13 passed
+- tests/agent/test_redact.py: 313 passed
+- tests/agent/test_redact_structured.py: 2 failed, 36 passed (item 1)
+Run 1's per-file results predate the PEM edit and their logs are gone; treat those files as not run.
 
 ## Follow-ups for other lanes
 - FOLLOWUP: agent/memory_manager.py (lane 22): call redact_for_egress with keep_phone_numbers=True, not keep_phones=True (TypeError otherwise); keep upstream's urls argument.
@@ -35,5 +46,3 @@ Final branch must be parity/s3/lane-13: ONE commit on 3307790714c3 with lane-13.
 - lane 45: mask_cards_for_tool missing from agent/tool_dispatch_helpers.py. lane 21: kanban_db `_home_session_guarded`, `_worker_processes` (test_kanban_redaction.py: 12 setup errors, so its merged tests are unproven).
 - Seen, not traced to a lane: `_SUMMARY_REFUSALS`, `provider_routing_agent_kwargs`, `_job_script_kwargs`, `_memory_prefetch`, VaultItemMeta `category`, test_cron_jobs_error_redaction (2), test_redact_served_replies_logs (13), test_browser_vault_plugin_isolation (10 errors), test_code_execution_output_redaction (2, KeyError 'output').
 - For test_guard_judges_target.py and test_lifecycle_guard_heredoc_data.py the scaffold's cron/lifecycle_guard.py was the FORK's file with imports repointed, a stand-in for lane 19's result.
-
-## Test results (exit code, file, summary)

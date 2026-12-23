@@ -779,20 +779,24 @@ def _redact_telegram_token(match: re.Match) -> str:
 # A BEGIN header with no END after it (tool output truncated mid-block) is still
 # a key: redact the header and its key body, i.e. the contiguous lines after it
 # that look like key material (optional Proc-Type/DEK-Info/blank lines, then
-# lines of base64 chars only, any length; a cut last line may end at a JSON
-# string's closing quote). It stops at the first other line, and a header with
-# no such line after it (source, regex, docs, grep hits) is left alone. An
-# escaped newline (backslash-n inside a JSON string) counts as a line break.
-# With an END line the behaviour is unchanged (t_7c575aa0).
+# base64 lines; a cut last line may end at a JSON string's closing quote). It
+# stops at the first other line, and a header with no such line after it
+# (source, regex, docs, grep hits) is left alone. An escaped newline
+# (backslash-n inside a JSON string) counts as a line break. With an END line
+# the behaviour is unchanged (t_7c575aa0).
 _PEM_NL = r"(?:\r?\n|(?:\\r)?\\n)"
+_PEM_LINE_END = rf"[ \t]*(?={_PEM_NL}|\Z|\")"
+# One body line. An all-hex line is a digest in docs (the rule of agent.redact_partial_keys). A short line
+# counts only when its case is mixed inside (``Zm9vYm``): ``done``, ``0`` or ``note`` after a key is output.
+_PEM_CUT_LINE = (
+    rf"{_PEM_NL}[ \t]*(?:(?![0-9A-Fa-f]+{_PEM_LINE_END})[A-Za-z0-9+/=]{{16,}}"
+    rf"|(?=[A-Za-z0-9+/]{{0,14}}[a-z0-9][A-Z])[A-Za-z0-9+/]{{1,15}}={{0,2}}){_PEM_LINE_END}"
+)
 _PEM_CUT_BODY = (
     rf"(?:{_PEM_NL}(?:(?:Proc-Type|DEK-Info):[^\r\n\\]*|[ \t]*)(?={_PEM_NL}|\Z))*"
-    # An all-hex line is a digest in docs, not key material (the rule of agent.redact_partial_keys).
-    rf"(?!{_PEM_NL}[ \t]*[0-9A-Fa-f]+[ \t]*(?:{_PEM_NL}|\Z))"
-    rf"(?:{_PEM_NL}[ \t]*[A-Za-z0-9+/=]+[ \t]*(?={_PEM_NL}|\Z|\"))+"
+    rf"(?:{_PEM_CUT_LINE})+(?:{_PEM_NL}[ \t]*[A-Za-z0-9+/]{{0,15}}={{1,2}}{_PEM_LINE_END})?"
 )
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----")
-# Runs after the full-block and lone-armor passes, on what they left: headers, escaped newlines, short lines.
 _PRIVATE_KEY_CUT_RE = re.compile(rf"-----BEGIN[A-Z ]*PRIVATE KEY-----{_PEM_CUT_BODY}")
 # A base64-encoded PEM private key: kubeconfig's ``client-key-data`` and the ``*_b64``
 # fields around it (``kubectl config view --raw``, cloud-init, CI secrets). The name is
@@ -1238,8 +1242,8 @@ def _redact_private_key_blocks(text: str) -> str:
     if "-----BEGIN" in text and "-----END" in text:  # no END, no match: skip the quadratic scan
         text = _PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", text)
     if "PRIVATE KEY-----" in text:
-        text = _redact_partial_private_keys(text)
         text = _PRIVATE_KEY_CUT_RE.sub("[REDACTED PRIVATE KEY]", text)  # fork: t_7c575aa0
+        text = _redact_partial_private_keys(text)
     if "LS0tLS1CRUdJTi" in text:
         text = _B64_PEM_RE.sub(
             lambda m: "[REDACTED PRIVATE KEY]" if _is_b64_pem_key(m.group(0)) else m.group(0),

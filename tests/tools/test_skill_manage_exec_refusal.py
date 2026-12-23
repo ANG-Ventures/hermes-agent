@@ -48,7 +48,7 @@ def _root(tmp_path, with_tier=True):
          patch.object(smt, "SKILLS_DIR", local), \
          patch.object(smt, "_author_to_shared_setting", return_value=None), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[local, shared / "general"]), \
-         patch("approval.write_approval.write_approval_enabled", return_value=False):
+         patch("tools.write_approval.write_approval_enabled", return_value=False):
         yield root, local, shared
 
 
