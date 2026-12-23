@@ -134,7 +134,7 @@ def test_placed_worker_sandbox_browser_failure_reports_rail(monkeypatch):
     _worker(monkeypatch)
     _placed(monkeypatch, "ace-media")
     from tools import browser_tool_session as bts
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
 
     def refused():
         raise RuntimeError("Bot Desktop needs Xvnc inside the terminal backend's sandbox")
@@ -145,7 +145,7 @@ def test_placed_worker_sandbox_browser_failure_reports_rail(monkeypatch):
 def test_unplaced_sandbox_failure_keeps_generic_error(monkeypatch):
     _worker(monkeypatch)
     from tools import browser_tool_session as bts
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
 
     def refused():
         raise RuntimeError("no screen")
@@ -198,7 +198,7 @@ EXPECTED_SCREEN = (
 def _computer_use(monkeypatch, *, backend_error=None, screen_up=None, backend_exc=None):
     """handle_computer_use with the lease/screen start stubbed and the backend either failing or working."""
     import contextlib
-    from tools.bot_desktop import lease, runtime as bd
+    from bots.desktop import lease, runtime as bd
     from tools.computer_use import tool as cu
     monkeypatch.setattr(lease, "assert_agent_may_act", lambda: SimpleNamespace(epoch=0))
     monkeypatch.setattr(lease, "get", lambda: SimpleNamespace(epoch=0))
@@ -221,7 +221,7 @@ def _computer_use(monkeypatch, *, backend_error=None, screen_up=None, backend_ex
             return op
 
     @contextlib.contextmanager
-    def backend_for_call(session_id=""):
+    def backend_for_call(session_id="", device_task=None):
         if backend_exc is not None:
             raise backend_exc
         if backend_error:
@@ -274,7 +274,7 @@ def test_background_cleanup_failure_never_queues_a_rail(monkeypatch):
     _worker(monkeypatch)
     _placed(monkeypatch, "ace-media")
     from tools import browser_tool_session as bts
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
 
     def refused():
         raise RuntimeError("Bot Desktop needs Xvnc inside the terminal backend's sandbox")
@@ -295,7 +295,7 @@ def test_vault_tool_direct_browser_command_queues_rail(monkeypatch):
     _worker(monkeypatch)
     _placed(monkeypatch, "ace-media")
     from tools import browser_tool_session as bts
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
 
     def refused():
         raise RuntimeError("Bot Desktop needs Xvnc inside the terminal backend's sandbox")
@@ -307,7 +307,7 @@ def test_vault_tool_direct_browser_command_queues_rail(monkeypatch):
 def test_active_browser_tool_call_with_sandbox_failure_queues_rail(monkeypatch):
     _worker(monkeypatch)
     _placed(monkeypatch, "ace-media")
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
 
     def refused():
         raise RuntimeError("Bot Desktop needs Xvnc inside the terminal backend's sandbox")
@@ -321,7 +321,7 @@ def test_adapter_that_drops_the_error_still_queues_rail(monkeypatch):
     # browser_console swallows per-command failures; the rail must still park the card.
     _worker(monkeypatch)
     _placed(monkeypatch, "ace-media")
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
     from tools.registry import registry
     import model_tools  # noqa: F401
 
@@ -499,7 +499,7 @@ def test_computer_use_placed_private_daemon_refusal_is_the_screen_rail(monkeypat
 def _bypassed_mode(monkeypatch, tmp_path, configured, *, placed):
     """_cua_permission_mode under approvals.mode: off (the daedalus profile) through the real placement
     resolution, with computer_use.permission_mode = ``configured``."""
-    from tools import approval_context
+    from approval import context as approval_context
     from tools.computer_use import cua_backend, tool as cu
     manifest = tmp_path / "manifest.json"
     manifest.write_text('{"version": 2}', encoding="utf-8")

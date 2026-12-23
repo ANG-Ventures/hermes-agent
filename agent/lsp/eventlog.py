@@ -28,10 +28,11 @@ _announced_unavailable: set = set()   # keys: (server_id, binary_path_or_name)
 _announced_no_root: set = set()       # keys: (server_id, file_path)
 _announced_skipped: set = set()       # keys: (server_id, workspace_root)
 _announced_excluded: set = set()      # keys: (server_id, workspace_root)
+_announced_probe_failed: set = set()  # keys: (server_id,)
 _announced_untrusted: set = set()     # keys: (server_id, workspace_root)
 _announced_host_cap: set = set()      # keys: (server_id,)
 _ALL_BUCKETS = (_announced_active, _announced_unavailable, _announced_no_root, _announced_skipped, _announced_excluded,
-                _announced_untrusted, _announced_host_cap)
+                _announced_untrusted, _announced_probe_failed, _announced_host_cap)
 
 
 def _short_path(file_path: str) -> str:
@@ -106,6 +107,16 @@ def log_server_unavailable(server_id: str, binary_or_pkg: str) -> None:
         f"server unavailable: {binary_or_pkg} not found "
         "(install via `hermes lsp install <id>` or set lsp.servers.<id>.command)",
         f"server still unavailable: {binary_or_pkg}",
+    )
+
+
+def log_probe_failed(server_id: str, exc: BaseException) -> None:
+    """Looking for the server's command raised.  WARNING once per server, DEBUG thereafter."""
+    _emit_once(
+        _announced_probe_failed, (server_id,), server_id, logging.WARNING,
+        f"could not look for the server command ({type(exc).__name__}: {exc}); "
+        "no LSP check from this server while the lookup fails",
+        "server command lookup still failing",
     )
 
 
@@ -205,6 +216,7 @@ __all__ = [
     "log_disabled",
     "log_host_cap_reached",
     "log_no_project_root",
+    "log_probe_failed",
     "log_reaped",
     "log_root_excluded",
     "log_server_error",
