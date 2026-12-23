@@ -55,6 +55,17 @@ def test_audio_is_priced_by_duration_not_base64(clips):
     assert estimate < 200 < payload // 4
 
 
+def test_an_mp3_part_is_priced_by_its_probed_length_both_ways():
+    """An MP3 header holds no length: the recorded one prices the clip, not the flat 1500 for an unknown one."""
+    def cost(seconds):
+        part = mi._audio_part(b"\xff\xf3" + bytes([int(seconds or 0) % 251]) * 40_000, "mp3", seconds)
+        return estimate_messages_tokens_rough([{"role": "user", "content": [part]}])
+
+    assert cost(3.0) < 200
+    assert cost(1200.0) > 10_000
+    assert 1500 <= cost(None) < 1700
+
+
 @needs_ffmpeg
 def test_audio_file_with_cover_art_is_audio_not_video(tmp_path, monkeypatch):
     monkeypatch.setattr(mi, "_resolve_ffmpeg_tool", shutil.which)
