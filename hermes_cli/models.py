@@ -2204,7 +2204,9 @@ def _openai_catalog(normalized: str, force_refresh: bool) -> Optional[list[str]]
     discovered = [m for m in curated if m.lower() in live_lower]
     # Astra is intentionally absent from offline/static catalogs: the official API's
     # account-scoped /models response is the only source that may advertise it.
-    discovered.extend(m for m in live if is_astra_model(m))
+    # An Astra the curated list already names (gpt-6.2-astra) is not listed twice.
+    listed = {m.lower() for m in discovered}
+    discovered.extend(m for m in live if is_astra_model(m) and m.lower() not in listed)
     return discovered or curated or live
 
 
