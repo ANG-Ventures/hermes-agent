@@ -373,7 +373,7 @@ def _split_media_from_content(content: Any) -> tuple[Any, int]:
     if isinstance(content, dict) and content.get("_multimodal"):
         inner, inner_tokens = _split_media_from_content(content.get("content"))
         if inner_tokens:
-            return {**content, "content": inner}, inner_tokens
+            return {**content, "content": inner}, inner_tokens  # sidecar-exempt: tool-result envelope, not a message
     return content, media_tokens
 
 
@@ -384,9 +384,16 @@ def count_message_tokens(msg: Dict[str, Any]) -> int:
     cost rather than by the character length of their base64 payload -- see
     ``media_part_token_cost``. Counting the payload as text overestimated a real
     screenshot by 145x and caused spurious compaction.
+
+    A non-empty string ``api_content`` sidecar is what the host sends in place of
+    ``content`` (``agent.turn_context.substitute_api_content``), so it is what counts.
     """
     total = 4  # role + overhead
-    content, media_tokens = _split_media_from_content(msg.get("content"))
+    sidecar = msg.get("api_content")
+    sent = sidecar if (
+        isinstance(sidecar, str) and sidecar and msg.get("role") in ("user", "assistant", "tool")
+    ) else msg.get("content")
+    content, media_tokens = _split_media_from_content(sent)
     total += media_tokens
     normalized = normalize_content_value(content) or ""
     total += count_tokens(normalized)
@@ -402,6 +409,11 @@ def count_message_tokens(msg: Dict[str, Any]) -> int:
             total += count_tokens(fn.get("arguments", ""))
         total += 3  # per-call overhead
     return total
+
+
+def count_stored_message_tokens(msg: Dict[str, Any]) -> int:
+    """``count_message_tokens`` of the STORED content, for rows LCM keeps or summarizes itself."""
+    return count_message_tokens({**msg, "api_content": None})
 
 
 def count_messages_tokens_builtin(messages: List[Dict[str, Any]]) -> int:

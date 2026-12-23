@@ -490,7 +490,7 @@ def _neutralize_native_item(item: Any, marker: str, matches: Any = None) -> Any:
         if isinstance(part, dict) and matches(part.get("text")) else part
         for part in item["content"]
     ]
-    return dict(item, content=parts)
+    return dict(item, content=parts)  # sidecar-exempt: native Responses item, not a message
 
 
 def neutralize_failed_turn_notice_rows(history: list) -> list:

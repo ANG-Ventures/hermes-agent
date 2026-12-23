@@ -4730,7 +4730,7 @@ def _iteration_summary_api_messages(agent, messages: list) -> list:
     # bit-identical to the main loop's (a diverging early row defeats prefix caching).
     for api_msg in api_messages:
         if isinstance(api_msg.get("content"), str):
-            api_msg["content"] = api_msg["content"].strip()
+            api_msg["content"] = api_msg["content"].strip()  # sidecar-exempt: wire copy, the sidecar was substituted before
     from agent.conversation_loop import _canonicalize_api_tool_calls, _clone_message_for_send, _tool_args_sort_keys
     _canonicalize_api_tool_calls(api_messages, _tool_args_sort_keys(agent))
     # Third closing pass of the main path: lone surrogates -> U+FFFD (else the SDK's utf-8

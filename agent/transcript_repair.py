@@ -295,7 +295,7 @@ def sync_flushed_message_markers(batch_msgs: List[Dict[str, Any]], batch_rows: L
                 if canonical.get(key) is not None and written.get(key) is None:
                     written[key] = canonical[key]
         elif isinstance(canonical, dict) and canonical.get(_CONTENT_ONLY):
-            written["content"] = canonical["content"]
+            written["content"] = canonical["content"]  # sidecar-exempt: assistant rows only (_CONTENT_ONLY)
         elif isinstance(canonical, dict):
             for key in _SYNC_FIELDS:
                 if key in canonical and canonical[key] is not None:

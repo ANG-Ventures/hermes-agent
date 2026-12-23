@@ -198,8 +198,9 @@ def _resolve_storage_dir(env) -> str:
     return f"{temp_dir.rstrip('/') or '/'}/hermes-results" if temp_dir else STORAGE_DIR
 
 
-def _safe_result_filename(tool_use_id: str) -> str:
-    """Return a single safe filename for a tool result id."""
+def _safe_result_filename(tool_use_id: str, content: str) -> str:
+    """Return a single safe filename for one tool result. The content digest keeps a reused call id
+    from overwriting the file an earlier result's reference still points at."""
     raw_id = str(tool_use_id or "tool_result")
     safe_stem = _UNSAFE_RESULT_FILENAME_CHARS.sub("_", raw_id).strip("._-")
     changed = safe_stem != raw_id
@@ -208,7 +209,8 @@ def _safe_result_filename(tool_use_id: str) -> str:
         digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:12]
         safe_stem = safe_stem[:_MAX_RESULT_FILENAME_STEM].rstrip("._-") or "tool_result"
         safe_stem = f"{safe_stem}_{digest}"
-    return f"{safe_stem}.txt"
+    content_digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{safe_stem}_{content_digest}.txt"
 
 
 def generate_preview(content: str, max_chars: int = DEFAULT_PREVIEW_SIZE_CHARS) -> tuple[str, bool]:
@@ -343,7 +345,7 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
     # The size decision above stays on the raw inline result (that is what cost context); the file
     # and the preview carry the pageable text inside an MCP envelope (#90426).
     persisted_content = _pageable_text(content)
-    filename = _safe_result_filename(tool_use_id)
+    filename = _safe_result_filename(tool_use_id, persisted_content)
     preview, has_more = generate_preview(persisted_content, max_chars=config.preview_size)
 
     def _persisted(path: str, host_suffix: str = "") -> str:
@@ -402,7 +404,7 @@ def enforce_turn_budget(tool_messages: list[dict], env=None,
             env=env, config=config, threshold=0)
         if replacement != content:
             total_size += len(replacement) - size
-            tool_messages[idx]["content"] = replacement
+            tool_messages[idx]["content"] = replacement  # sidecar-exempt: the running batch has no sidecar yet; the flush stamps it
             logger.info("Budget enforcement: persisted tool result %s (%d chars)",
                         tool_use_id, size)
     return tool_messages

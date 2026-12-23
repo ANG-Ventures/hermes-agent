@@ -46,6 +46,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
   - `_lcm_summary` marker key: DO NOT REMOVE. It looks write-only inside this plugin but the HOST
     reads it at agent/compaction_stats.py (_LCM_SUMMARY_TAG) with a COMPACTION_STATS_TAG_MISSING
     tripwire.
+  - `api_content` sidecar handling (t_f8274214, 2026-12-22): the host sends a row's `api_content` in
+    place of `content`, so engine.py and bypass.py drop or redact it wherever they rewrite `content`,
+    and tokens.py counts it (`count_stored_message_tokens` for rows LCM stores or summarizes).
+    Tests: tests/context_engine/test_lcm_api_content_sidecar.py, tests/agent/test_tool_row_sidecar_hygiene.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).
     Upstream main a13e709c25 sets no temp_store anywhere. Without it every ingest INSERT's statement
     journal (msg_fts_insert trigger inside the batch transaction) spills past 64 KiB to an etilqs_*

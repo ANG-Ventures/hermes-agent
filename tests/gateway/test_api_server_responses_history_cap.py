@@ -56,3 +56,19 @@ def test_cap_trims_only_tool_rows_and_leaves_agent_transcript_intact():
     assert history[5]["content"] == "done " + BIG
     assert result["messages"][4]["content"] == BIG
     assert [m["role"] for m in history] == ["user", "assistant", "user", "assistant", "tool", "assistant"]
+
+
+def test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar():
+    """Replay sends a tool row's ``api_content`` in place of ``content`` (t_f8274214)."""
+    from agent.turn_context import substitute_api_content
+    from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
+
+    rows = [{"role": "tool", "tool_call_id": "c", "content": content, "api_content": sidecar}
+            for content, sidecar in ((BIG, "S" * 20_000), (BIG, "stale reference"), ("short", "S" * 20_000))]
+    small = {"role": "tool", "tool_call_id": "c", "content": "short", "api_content": "sent live"}
+    *capped, untouched = _cap_history_tool_outputs([*rows, small], 1000)
+    for row in capped:
+        assert len(json.dumps(row)) < 1200
+        substitute_api_content(row)
+    assert [row["content"][:5] for row in capped] == ["xxxxx", "xxxxx", "short"]
+    assert untouched is small and rows[0]["api_content"] == "S" * 20_000

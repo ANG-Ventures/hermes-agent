@@ -751,6 +751,7 @@ def _salvage_reduce_todo_snapshot(out: List[Dict[str, Any]]) -> None:
         notice_idx = content.find(_PRUNED_SKILL_RELOAD_NOTICE_HEADER) if isinstance(content, str) else -1
         if notice_idx >= 0:
             msg["content"] = content[notice_idx:]
+            drop_stale_api_content(msg)
         else:
             del out[i]
         return
@@ -789,6 +790,7 @@ def salvage_grown_transcript(
             and _looks_like_compaction_summary(msg, content)
         ):
             msg["content"] = elide(content, _SALVAGE_SUMMARY_MAX_CHARS) + "\n\n" + _SUMMARY_END_MARKER
+            drop_stale_api_content(msg)
     _prune_stale_reasoning_replay(out)
     if estimate_messages_tokens_rough(out) >= budget:
         _salvage_reduce_todo_snapshot(out)
@@ -5025,6 +5027,7 @@ Write only the summary body. Do not include any preamble or prefix."""
 
         def _unwrapped(new_content: Any) -> Dict[str, Any]:
             unwrapped = {**message, "content": new_content}
+            drop_stale_api_content(unwrapped)
             unwrapped.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
             return unwrapped
 

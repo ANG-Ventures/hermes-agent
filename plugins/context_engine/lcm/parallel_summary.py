@@ -20,7 +20,7 @@ import threading
 from typing import Any, Callable, Dict, List, Sequence, Tuple
 
 from .message_analysis import _tool_call_id
-from .tokens import count_message_tokens
+from .tokens import count_stored_message_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ def safe_boundaries(messages: Sequence[Dict[str, Any]]) -> List[bool]:
 def split_pair_safe(
     messages: Sequence[Dict[str, Any]],
     chunk_tokens: int,
-    count: Callable[[Dict[str, Any]], int] = count_message_tokens,
+    count: Callable[[Dict[str, Any]], int] = count_stored_message_tokens,
 ) -> List[List[Dict[str, Any]]]:
     """Split ``messages`` into ordered chunks of about ``chunk_tokens`` each.
 

@@ -12,6 +12,8 @@ import importlib
 import logging
 from typing import Any, Dict, List, Optional
 
+from agent.turn_context import drop_stale_api_content
+
 from .message_analysis import _assistant_tool_call_ids
 from .message_content import normalize_content_value
 from .session_patterns import build_session_match_keys, matches_session_pattern
@@ -359,6 +361,7 @@ class BypassMixin:
                 next_msg = dict(msg)
                 content = next_msg.get("content")
                 next_msg["content"] = self._truncate_bypass_content_value(content, char_budget, suffix="…")
+                drop_stale_api_content(next_msg)
                 next_messages.append(next_msg)
             truncated = self._sanitize_active_context_messages(next_messages)
             token_count = count_messages_tokens(truncated)
@@ -383,6 +386,7 @@ class BypassMixin:
                 next_msg = dict(msg)
                 content = next_msg.get("content")
                 next_msg["content"] = self._truncate_bypass_content_value(content, char_budget)
+                drop_stale_api_content(next_msg)
                 shrunk.append(next_msg)
             compacted = self._sanitize_active_context_messages(shrunk)
             char_budget = max(0, char_budget // 2)

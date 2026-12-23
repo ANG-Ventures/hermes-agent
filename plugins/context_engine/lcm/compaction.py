@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import count_messages_tokens, count_stored_message_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -528,7 +528,7 @@ class CompactionMixin:
         selected: list[Dict[str, Any]] = []
         used = 0
         for msg in candidate_raw:
-            msg_tokens = count_message_tokens(msg)
+            msg_tokens = count_stored_message_tokens(msg)  # the summarizer reads the stored content
             if used + msg_tokens > working_leaf_chunk_tokens and selected:
                 break
             selected.append(msg)
