@@ -98,6 +98,7 @@ NATIVE_RELATIONS_FIRST = 50
 _NATIVE_OBSERVATION = ("query IssueNativeObservation($id: String!) { issue(id: $id) { id archivedAt team { id }"
                        f" state {{ id name }} inverseRelations(first: {NATIVE_RELATIONS_FIRST}) {{ nodes {{ id type"
                        " issue { id team { id } state { type } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
+CARD_STATUSES = eg.STATUSES   # what a card record may carry: recovery and the stage reader read back what is sent
 NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {

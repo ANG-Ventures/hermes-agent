@@ -19,7 +19,6 @@ from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_stage as stage
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli.kanban_linear_out import removed_kind
-from hermes_cli.kanban_mirror_egress import STATUSES
 
 
 ATTRIBUTION_PROVENANCE = "attribution"
@@ -220,7 +219,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
         if checkpoint:
             details[iid]["checkpoint_stored_description"] = node["description"]
         if checkpoint or "status" in card or "priority" in card:
-            _checked(type(card.get("status")) is str and card["status"] in STATUSES
+            _checked(type(card.get("status")) is str and card["status"] in lt.CARD_STATUSES
                      and type(card.get("priority")) is int,
                      f"issue {iid}: record status or priority unreadable")
             details[iid]["record_status"], details[iid]["record_priority"] = card["status"], card["priority"]
