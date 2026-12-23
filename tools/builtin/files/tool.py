@@ -1018,7 +1018,9 @@ def _sibling_refusal(task_id: str, resolved: str | None, current_version: file_s
               if resolved else None)
     if not reason:
         return None
-    return tool_error(_sibling_write_refusal(reason), sibling_write_blocked=True, resolved_path=resolved)
+    # stale_write_blocked too: upstream's key for every refused stale write, a sibling's included.
+    return tool_error(_sibling_write_refusal(reason), sibling_write_blocked=True,
+                      stale_write_blocked=True, resolved_path=resolved)
 
 
 def write_file_tool(path: str, content: str, task_id: str = "default",
