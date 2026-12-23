@@ -32,15 +32,14 @@ def test_a_card_reassigned_after_the_gates_is_not_claimed(home, claim, status):
         assert claim(conn, tid, expect_assignee="b") is not None
 
 
-def test_a_second_connect_does_not_initialize_the_board_again(home, monkeypatch):
-    """The recorded file identity carries the schema cookie, so it is taken after the fork's last DDL."""
-    with kbc.connect_closing():
-        pass
-    path = str(kb.kanban_db_path().resolve())
-    with kbc.connect_closing() as conn:
-        assert kbc._INITIALIZED_FILES[path] == kbc._file_identity(kb.kanban_db_path(), conn)
-    monkeypatch.setattr(kbc, "_migrate_add_optional_columns", lambda conn: pytest.fail("initialized again"))
-    with kbc.connect_closing() as conn:
+def test_the_first_connect_records_the_file_as_it_left_it(tmp_path, monkeypatch):
+    """The identity carries the schema cookie, so it is taken after the fork's last DDL; taken earlier, the next
+    connect reads its own board as a replaced file, warns and initializes again."""
+    path = tmp_path / "fresh.db"
+    with kbc.connect_closing(path) as conn:
+        assert kbc._INITIALIZED_FILES[str(path.resolve())] == kbc._file_identity(path, conn)
+    monkeypatch.setattr(kbc, "_open_initialized_with_retry", lambda *a: pytest.fail("initialized again"))
+    with kbc.connect_closing(path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
 
