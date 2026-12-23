@@ -6,6 +6,8 @@ import sqlite3
 import time
 import psutil
 
+from hermes_cli.sqlite_safe_read import connect_tracked
+
 
 def _owner_receipt(conn, task_id):
     """The parsed ``owner_admitted`` receipt of the task's CURRENT run, or None.
@@ -34,7 +36,7 @@ def _admission_row(receipt):
     if not receipt:
         return None
     try:
-        with closing(sqlite3.connect(Path(receipt['db']).as_uri() + '?mode=ro', uri=True)) as owner:
+        with closing(connect_tracked(Path(receipt['db']).as_uri() + '?mode=ro', tracking_path=receipt['db'], uri=True)) as owner:
             row = owner.execute('SELECT status,outcome FROM session_admissions WHERE target_session_id=? AND request_id=?',
                                 (receipt['session_id'], receipt['request_id'])).fetchone()
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):

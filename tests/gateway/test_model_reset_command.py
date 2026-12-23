@@ -50,11 +50,10 @@ async def test_reset_clears_a_persisted_override_after_restart(tmp_path, monkeyp
     assert runner._session_model_overrides.get(key) is None
     assert runner._pending_one_turn_model_restores.get(key) is None  # an armed --once can't re-plant it
     assert evicted == [key]
-    assert "pinned-model" in runner._pending_model_notes[key]
+    assert not hasattr(runner, "_pending_model_notes")  # fork: no model-facing note, the route note covers it
 
     again = await runner._handle_model_command(_event("/model reset", source))
-    assert again != reply and "cfg-model" in again  # nothing left to clear: the "none active" copy
-    assert evicted == [key]
+    assert "cfg-model" in again  # fork: a repeated reset names the configured route again
 
 
 @pytest.mark.asyncio

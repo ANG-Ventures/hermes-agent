@@ -23,6 +23,7 @@ def _build(monkeypatch, *, parent_session: str, child_session: str, parent_depth
         def __init__(self, **_kwargs):
             self.valid_tool_names = {"terminal"}
             self.session_id = child_session
+            self._session_db = None
 
     monkeypatch.setattr(run_agent, "AIAgent", FakeAgent)
     monkeypatch.setattr(delegate_tool, "_load_config", lambda: {})

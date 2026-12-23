@@ -86,12 +86,15 @@ def test_a_deep_home_gets_a_daemon_socket_the_kernel_accepts(harness_env, tmp_pa
 
 
 @pytest.mark.platforms("linux")
-def test_a_socket_that_already_binds_keeps_its_path_and_a_long_name_is_judged_by_its_own_length(harness_env):
-    """The default name under an ordinary home binds today: its daemon (and live socket) stay put.
-    A 64-character session under the same home overflows, so that call moves."""
+def test_a_socket_that_already_binds_keeps_its_path_and_the_scoped_name_is_judged_by_its_own_length(harness_env):
+    """Under a home where the socket binds, its daemon (and live socket) stay put. Fork divergence: the
+    daemon name is a fixed-length scope hash (``_scoped_daemon_name``), so a 64-character session is no longer
+    than the default one, and a 21-character home already overflows and moves."""
+    for session in ("", "n" * 64):
+        seen, claimed = harness_env("/home/alex", session=session)
+        assert seen["runtime"] == "" and claimed == []
+        assert len(_bound_socket(seen)) < 108
     seen, claimed = harness_env("/home/alexander.smith")
-    assert seen["runtime"] == "" and claimed == []
-    seen, claimed = harness_env("/home/alexander.smith", session="n" * 64)
     assert seen["runtime"] and _kernel_accepts(_bound_socket(seen)), _bound_socket(seen)
 
 

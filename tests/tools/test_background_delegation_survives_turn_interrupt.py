@@ -172,11 +172,17 @@ def _bind_tui_session(session_key="parent-sess"):
 
 @pytest.mark.parametrize("provider,base_url", [
     ("openrouter", "https://parent.invalid/v1"),
-    ("copilot-acp", "acp://copilot"), ("moa", "moa://local"),
+    ("fake-acp", "acp://fake"), ("moa", "moa://local"),
 ])
 def test_background_child_survives_mid_turn_interrupt_and_delivers(monkeypatch, provider, base_url):
     """New inbound message mid-turn → child keeps running → normal completion."""
     import run_agent
+
+    # No external-process provider is bundled any more (Copilot left core: ruling R3); a plugin registers one.
+    import providers
+    acp = providers.base.ProviderProfile(name="fake-acp", auth_type="external_process", base_url="acp://fake")
+    real_profile = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: acp if name == "fake-acp" else real_profile(name))
 
     started = threading.Event()
     release = threading.Event()

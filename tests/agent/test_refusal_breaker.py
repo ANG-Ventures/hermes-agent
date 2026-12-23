@@ -329,6 +329,7 @@ def test_gateway_frame_carries_breaker_code_and_notice(monkeypatch):
     st = SimpleNamespace(
         result=v.result, agent=agent, terminal_callback=None, receipt_committed=True,
         receipt_attempted=False, marker_key="", error_retained=False, error_detail="", prompt_text="c",
+        history=[], compression_count=None,
     )
     payload, _, status = srv._complete_turn_payload(session, st, None, 80)
     assert status == "error"

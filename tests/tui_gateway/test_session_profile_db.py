@@ -358,6 +358,48 @@ def test_truncation_without_a_profile_uses_the_shared_handle(server, launch_db, 
 
 
 # ---------------------------------------------------------------------------
+# session.undo / session.redo (fork half-turn core)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("seed_launch", [False, True])
+def test_session_undo_and_redo_use_the_profile_store(server, launch_db, profile_db, seed_launch):
+    """The fork's half-turn undo/redo reads and writes the session's own store.
+
+    With the launch store it answered "nothing to undo", or rewound a launch session of the same id."""
+    import hermes_undo
+
+    profile_home, pdb = profile_db
+    history = _seed(pdb)
+    if seed_launch:
+        _seed(launch_db)
+    full = _texts(history)
+    session = _register(server, history, profile_home=profile_home)
+    hermes_undo.clear_state()
+    before = hermes_undo._session_db
+    try:
+        undo = _rpc(server, "session.undo", {"session_id": SESSION_ID})
+
+        assert not undo.get("error"), undo.get("error")
+        assert undo["result"]["removed"] == 1
+        assert _texts(pdb.get_messages_as_conversation(SESSION_KEY)) == full[:-1]
+        assert _texts(session["history"]) == full[:-1]
+
+        redo = _rpc(server, "session.redo", {"session_id": SESSION_ID})
+
+        assert not redo.get("error"), redo.get("error")
+        assert redo["result"]["reactivated_count"] == 1
+        assert _texts(pdb.get_messages_as_conversation(SESSION_KEY)) == full
+        assert _texts(session["history"]) == full
+        if seed_launch:
+            assert not (launch_db.get_session(SESSION_KEY) or {}).get("rewind_count")
+        # The dedicated profile handle is closed on return: nobody may inherit it.
+        assert hermes_undo._session_db is before
+    finally:
+        hermes_undo.clear_state()
+
+
+# ---------------------------------------------------------------------------
 # /history and /context — slash.exec
 # ---------------------------------------------------------------------------
 

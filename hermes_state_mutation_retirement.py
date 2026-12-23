@@ -338,21 +338,24 @@ def route_fence_key(namespace, session_id):
 # earlier release's, written for either) still fences every route. So does a marker or fence that is
 # not valid JSON (no writer stores one): ``json_extract`` raises ``malformed JSON`` on it even behind
 # ``json_valid(...) AND``, so each JSON read sits in a ``CASE WHEN json_valid(...)`` branch.
+# The entry is read the same way: a corrupt one names no session, so it is never fenced and one bad
+# row never fails a whole routing save (fork: tests/hermes_state/test_archive_retires_routing.py).
 # Bound by name (``route_retired_params``): :entry is the route's JSON, :ns its key's
 # ``route_namespace``, :now the save's time.
-ROUTE_RETIRED_SQL = """(
+_ENTRY_SESSION_SQL = "json_extract(CASE WHEN json_valid(:entry) THEN :entry END, '$.session_id')"
+ROUTE_RETIRED_SQL = f"""(
     EXISTS (SELECT 1 FROM state_meta m
-             WHERE m.key = :retired_prefix || json_extract(:entry, '$.session_id')
+             WHERE m.key = :retired_prefix || {_ENTRY_SESSION_SQL}
                AND (:ns = 'main' OR NOT CASE WHEN json_valid(m.value)
                                              THEN json_extract(m.value, '$.own') IS NOT NULL ELSE 0 END))
     OR EXISTS (SELECT 1 FROM state_meta f
-                WHERE f.key = :fence_prefix || :ns || ':' || json_extract(:entry, '$.session_id')
+                WHERE f.key = :fence_prefix || :ns || ':' || {_ENTRY_SESSION_SQL}
                   AND NOT CASE WHEN json_valid(f.value)
                                THEN coalesce(json_extract(f.value, '$.expires')
                                              AND json_extract(f.value, '$.retired_at') < :now - :horizon, 0)
                                ELSE 0 END
                   AND (:ns != 'main' OR NOT EXISTS (
-                          SELECT 1 FROM sessions s WHERE s.id = json_extract(:entry, '$.session_id')))))"""
+                          SELECT 1 FROM sessions s WHERE s.id = {_ENTRY_SESSION_SQL}))))"""
 
 
 def route_retired_params(session_key, entry_json, now):

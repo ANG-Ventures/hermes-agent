@@ -177,7 +177,7 @@ async def _drive_chain(monkeypatch, tmp_path, delivery, *, steer_on="h3", sent=N
     for name, value in (("_voice_mode", {}), ("_prefill_messages", []), ("_ephemeral_system_prompt", ""),
                         ("_reasoning_config", None), ("_provider_routing", {}), ("_fallback_model", None),
                         ("_session_db", None), ("_running_agents", {}), ("_session_run_generation", {}),
-                        ("_draining", False)):
+                        ("_draining", False), ("chat_queue_in_process", True)):
         setattr(runner, name, value)
     runner.hooks = SimpleNamespace(loaded_hooks=False)
     runner.config = SimpleNamespace(thread_sessions_per_user=False, group_sessions_per_user=True,

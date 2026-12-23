@@ -15,7 +15,7 @@ pytest.importorskip("fastapi")
 
 
 def test_a_status_poll_waiting_on_the_gateway_does_not_block_a_skills_request(monkeypatch):
-    from hermes_cli import webapp_launcher
+    from hermes_cli import webapp_access, webapp_launcher
     from tests.hermes_cli.native_gateway_client import native_desktop_client
 
     client = native_desktop_client(monkeypatch)
@@ -27,6 +27,8 @@ def test_a_status_poll_waiting_on_the_gateway_does_not_block_a_skills_request(mo
         raise webapp_launcher.GatewayUnreachable("no gateway")
 
     monkeypatch.setattr(webapp_launcher, "_control", _slow_gateway)
+    # Its UDP route probe names a private address, which the fork's connect guard refuses.
+    monkeypatch.setattr(webapp_access, "lan_address", lambda: None)
     results: dict[str, int] = {}
 
     def _get(name, path):

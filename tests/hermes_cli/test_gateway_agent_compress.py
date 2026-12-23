@@ -45,7 +45,7 @@ def test_manual_compress_is_the_gateway_compress_mutation(make_agent):
     assert mutate["expected_generation"] == 7
     assert result.status == "compressed"
     assert result.after_messages == [{"role": "user", "content": "summary"}, {"role": "assistant", "content": "ok"}]
-    assert result.summary["headline"] == "Compressed: 6 → 2 messages"
+    assert result.summary["headline"] == "Compressed: 6 → 2 messages (manual — you ran /compress)"
     assert agent.context_compressor.compression_count == 1
 
 

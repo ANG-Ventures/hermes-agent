@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 def _probe(tmp_path, mode):
     root = Path(__file__).resolve().parents[2]
@@ -20,5 +22,6 @@ def test_terminal_completion_commits_while_ordinary_daemon_model_is_held(tmp_pat
     _probe(tmp_path, 'terminal')
 
 
+@pytest.mark.slow_test(150, reason='waits out one real one-minute heartbeat after a gateway boot')
 def test_heartbeat_timer_commits_while_ordinary_daemon_model_is_held(tmp_path):
     _probe(tmp_path, 'heartbeat')

@@ -18,7 +18,7 @@ def test_turn_calls_initialized_local_not_agent_attr():
     the fork's local var did.
     """
     src = inspect.getsource(cl._LoopState)
-    assert "_turn_calls: List[Dict[str, Any]] = field(default_factory=list)" in src, (
+    assert "_turn_calls: list[dict[str, Any]] = field(default_factory=list)" in src, (
         "per-turn accumulator not initialized on _LoopState"
     )
     assert "agent._turn_calls" not in inspect.getsource(cl), (

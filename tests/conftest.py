@@ -1116,7 +1116,7 @@ def _block_upstream_catalogs(request):
 def _install_upstream_catalog_block(monkeypatch, socket):
     """Install the patches on ``monkeypatch`` (the guard's own), then yield once for the test."""
     def _refusal(host):
-        return f"network disabled in tests: {host} (mark the test allow_network to opt out)"
+        return f"test fence: network disabled in tests: {host} (mark the test allow_network to opt out)"
 
     real_getaddrinfo = socket.getaddrinfo
 

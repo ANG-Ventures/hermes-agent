@@ -159,6 +159,10 @@ def _parity_agents():
     # Nothing measured yet: no context, cache, latency or throughput figures, never zeros.
     yield pytest.param(SimpleNamespace(model='fake-model', session_api_calls=0, context_compressor=None,
                                        get_rate_limit_state=lambda: None), id='fresh')
+    # Fork: a call the provider did not measure makes the ratio unknown, never 0%; the served tier rides along.
+    unmeasured = _agent()
+    unmeasured.session_cache_read_tokens_unknown, unmeasured._served_service_tier = True, 'priority'
+    yield pytest.param(unmeasured, id='unmeasured-cache')
 
 
 @pytest.mark.parametrize('agent', list(_parity_agents()))
