@@ -26,27 +26,27 @@ from typing import Any, Callable, NamedTuple, Optional
 # Several of these look unused here but are resolved BARE by split-module bodies rebound onto this
 # namespace (method_ctx.bind_module) — deleting one breaks a handler at call time, not import time.
 from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
+from approval.slash_confirm import Choice, mcp_reload_opt_out
 from hermes_constants import (
     get_hermes_home, get_hermes_home_override, get_process_hermes_home, profile_name_for_home,
     reset_hermes_home_override, set_hermes_home_override)
-from hermes_cli import config_backend as _config_backend
-from hermes_cli.config_backend import Changes, ConfigBackendUnavailable, config_exists, supports_file_tooling
+from hermes_cli.config_backend import ConfigBackendUnavailable, config_exists
 from hermes_cli.env_loader import load_hermes_dotenv
 # The slash-worker client (slash_worker_client.py) runs on these globals; tests patch them here.
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 from tui_gateway.pet_sheet import _clone_pet_payload, _pet_row_frame_counts, _pet_sheet_revision, _pet_state_rows
 from utils import is_truthy_value
-from hermes_state_ids import new_session_id
-from tools.environments.local import hermes_subprocess_env
+from session_rules.session_ids import new_session_id
+from terminal_backends.local import hermes_subprocess_env
 from agent.fast_mode import STATIC_TIERS
 from agent.replay_cleanup import canonicalize_replay_history
-from agent.reasoning_effort import clamp_effort, route_supported_efforts
+from agent.reasoning_effort import session_effort_wire
 from agent.voice_turn_route import session_runtime_view
 from agent.compaction_display import project_compaction_message_for_display
-from agent.skill_commands import describe_skill_invocation
+from session_rules.turns import describe_skill_invocation, stamp_message_uid
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.prompt_builder import STEER_DISPLAY_KIND  # fleet _history_to_messages override
-from tui_gateway import git_probe, stream_segments
+from tui_gateway import git_probe, stream_segments, user_device_sidecar  # user_device_sidecar: for the method modules
 from tui_gateway.checkpoints import (_load_checkpoints_enabled, _resolve_checkpoint_hash,
                                      resolve_checkpoints_enabled as _resolve_checkpoints_enabled)
 from tui_gateway._env import env_float, env_int
@@ -57,12 +57,13 @@ from tui_gateway.user_messages import (
     AGENT_BUILD_ABANDONED, AGENT_MISSING_FOR_TURN, AGENT_STILL_STARTING, agent_init_failed_message, busy_message,
     resume_failed_message, turn_error_text)
 from tui_gateway.transport import (FanoutTransport, StdioTransport, Transport, bind_transport,
-                                   current_transport, reset_transport)
+                                   current_transport, reset_transport, write_stamped)
+from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
 
 _hermes_home = _HERMES_HOME_AT_IMPORT = get_hermes_home()
-load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(__file__).parent.parent / ".env")
+load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(project_root_str()) / ".env")
 
 
 # ── Panic logger: crashes otherwise leave no forensics (stdout is the JSON-RPC pipe, stderr doesn't
@@ -184,8 +185,11 @@ _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
 # interrupts); voice.*/wake.* = SYNCHRONOUS faster-whisper install (300s); session.workspace.move =
 # git subprocess probes on an arbitrary (maybe slow) mount; session.save = a full stored-session read + JSON
 # render (up to sessions.max_export_messages rows, ~0.8s at the default cap); onboarding.start = session
-# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer.
+# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer (classic);
+# sessionless onboarding.state/set_run retire legacy setup metadata and read/write the installation's
+# guide progress.
 _LONG_HANDLERS = frozenset({
+    "approval.pending", "approval.received", "approval.save_rule",
     "session.foreign.list", "session.foreign.preview", "session.foreign.import",
     "billing.state", "subscription.state", "subscription.preview", "subscription.change",
     "subscription.resume", "subscription.upgrade", "usage.bars", "session.usage", "billing.step_up",
@@ -199,8 +203,9 @@ _LONG_HANDLERS = frozenset({
     "projects.record_repos", "projects.for_cwd", "projects.tree", "projects.project_sessions",
     "setup.runtime_check", "setup.status", "free_tier.provision", "voice.toggle", "voice.record", "voice.tts", "wake.start",
     "wake.status", "session.active_list", "session.branch", "session.compress", "session.list",
-    "session.resume", "session.save", "session.workspace.move", "shell.exec", "skills.manage", "slash.exec",
-    "onboarding.start", "onboarding.state", "subagent.roster",
+    "session.resume", "session.save", "session.undo", "session.workspace.move", "shell.exec", "skills.manage", "slash.exec",
+    "subagent.list", "subagent.tail", "subagent.interrupt",
+    "onboarding.start", "onboarding.state", "onboarding.set_run", "subagent.roster",
     "command.dispatch",  # /goal draft invokes the auxiliary model; never block the RPC reader
     "shared_metrics.set",  # consent reconcile waits on the metrics store's write lock
 })
@@ -235,7 +240,7 @@ class _DropTransport:
 
 # Module-level stdio transport — fallback sink when no transport is bound via contextvar or session.
 # Stream resolved through a lambda so test monkey-patches of `_real_stdout` still land.
-_stdio_transport = StdioTransport(lambda: _real_stdout, _stdout_lock)
+_stdio_transport: Any = StdioTransport(lambda: _real_stdout, _stdout_lock)
 
 # Detached websocket sessions use a drop sink instead of stdio: Desktop embeds the gateway in-process
 # and captures stdout into logs, so stale frames must not fall through while a session awaits resume/reap.
@@ -264,7 +269,7 @@ def _shutdown_sessions() -> None:
     # offer to resume the in-flight turns.
     _write_desktop_resume_markers_for_shutdown("tui_shutdown")
     # Durable-first: flush transcripts (bounded budget) BEFORE the slow teardown so a supervisor SIGKILL can't lose them.
-    for step in (_flush_sessions_before_exit, _release_gateway_wake_owner, _stop_turns_before_exit):
+    for step in (_release_fd_listener_owner, _flush_sessions_before_exit, _release_gateway_wake_owner, _stop_turns_before_exit):  # ty: ignore[unresolved-reference]  # rebound from methods_voice_listener
         with contextlib.suppress(Exception):
             step()
     with _sessions_lock:
@@ -312,19 +317,14 @@ def _launch_home() -> Path:
     return Path(home)
 
 
-def _launch_state_db_path() -> Path:
-    """Launch profile's ``state.db`` (see :func:`_launch_home`)."""
-    return _launch_home() / "state.db"
-
-
 def _get_db():
     global _db, _db_error
     if _db is None:
-        from hermes_state_registry import acquire
+        from persistence_assembly import open_persistence, profile_scope
         try:
             # Launch home, never the context-local override (#102526); resolved at first
-            # use, not import time (#112692). See _launch_state_db_path.
-            _db, _db_error = acquire(_launch_state_db_path()), None
+            # use, not import time (#112692). See _launch_home.
+            _db, _db_error = open_persistence(profile_scope(home=_launch_home()), eager=True), None
             # AC-10 (RC-5): TTL-sweep the desktop auto-resume markers/breakers once on
             # first DB open (the same boot maintenance window the recency backfill uses),
             # so markers that reach the stale path or are never resumed, and aged-out
@@ -332,7 +332,7 @@ def _get_db():
             # flag and best-effort — a sweep failure must never break db availability.
             if _desktop_auto_resume_enabled():
                 try:
-                    _db.sweep_desktop_auto_resume_state()
+                    _db.fork.sweep_desktop_auto_resume_state()
                 except Exception as exc:  # maintenance is best-effort
                     logger.debug("desktop auto-resume boot sweep skipped: %s", exc)
         except Exception as exc:
@@ -355,7 +355,7 @@ def _transfer_db_to_agent(agent, db) -> bool:
         # down the process-wide database every other session shares. Refuse it explicitly even if a caller
         # invokes the transfer incorrectly; the caller's own `owns_db` gate is the first line of defense.
         if db is _get_db():
-            logger.warning("Refused transfer of the shared launch SessionDB to a session "
+            logger.warning("Refused transfer of the shared launch store to a session "
                            "agent — the caller's owns_db gate should have prevented this.")
             return False
         agent._owns_session_db = True
@@ -367,31 +367,18 @@ def _open_profile_session_db(profile_home):
     """Open a DEDICATED handle on ``profile_home``'s ``state.db`` — FAIL CLOSED: a silent fallback to the
     launch ``state.db`` would bleed rows into the wrong profile's store exactly when the profile store is
     briefly unopenable (locked, mid-restore); callers let the error abort the build (→ ``agent_error``)."""
-    from hermes_state_registry import acquire
-    db_path = Path(profile_home) / "state.db"
+    from persistence_assembly import open_persistence, profile_scope, store_location
+    scope = profile_scope(home=Path(profile_home))
     try:
-        return acquire(db_path)
+        return open_persistence(scope, eager=True)
     except Exception as exc:
-        raise RuntimeError(f"profile session store unavailable: {db_path}: {exc}") from exc
-
-
-def _bootstrap_served_profile_store(db_path: Path) -> None:
-    """A served profile whose first RPC is a read (Bot Chat registry lookup on a fresh bot) has no
-    ``state.db`` yet. Browsing never creates a store, but THIS process is the profile's session
-    owner (``_open_profile_session_db`` acquires the writer for every agent build), so it seeds the
-    store it is about to own instead of answering ``storage_unavailable`` until a turn happens."""
-    try:
-        if db_path.stat().st_size > 0:
-            return
-    except FileNotFoundError:
-        pass
-    from hermes_state_registry import acquire, release_or_close
-    release_or_close(acquire(db_path))
+        raise RuntimeError(
+            f"profile session store unavailable: {store_location(scope) or scope.profile_dir}: {exc}") from exc
 
 
 @contextlib.contextmanager
 def _profile_db(params: dict | None = None, *, writer: bool = False):
-    """Yield the SessionDB for ``params['profile']`` (None when unavailable); closes dedicated
+    """Yield the store for ``params['profile']`` (None when unavailable); closes dedicated
     profile handles, leaves the launch-profile shared handle open.
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
@@ -405,12 +392,17 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
     else:
         try:
             if writer:
-                from hermes_state_registry import acquire
-                db = acquire(Path(profile_home) / "state.db")
+                from persistence_assembly import open_persistence, profile_scope
+                db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
             else:
                 from hermes_cli.web_server_sessions import _open_session_db_at_path
-                _bootstrap_served_profile_store(Path(profile_home) / "state.db")
-                db = _open_session_db_at_path(Path(profile_home) / "state.db", read_only=True)
+                from persistence_assembly import profile_scope, store_location
+                scope = profile_scope(home=Path(profile_home))
+                if (db_path := store_location(scope)) is None:
+                    raise RuntimeError("Browsing a profile's sessions needs a file-backed session store; "
+                                       "this profile's store has no file.")
+                _bootstrap_served_profile_store(scope.profile_dir)
+                db = _open_session_db_at_path(db_path, read_only=True)
             owns = True
         except Exception as exc:
             logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
@@ -451,7 +443,7 @@ def _response_profile_name(profile: str | None = None) -> str:
 
 
 def _db_unavailable_error(rid, *, code: int):
-    from hermes_state_user_copy import describe_storage_failure, storage_failure_details
+    from storage_user_copy import describe_storage_failure, storage_failure_details
     failure = describe_storage_failure(_db_error)
     return _err(
         rid, code,
@@ -586,7 +578,7 @@ def write_json(obj: dict) -> bool:
     Every event frame gets a per-session monotonic ``seq`` + replay-ring entry so ``session.events.since`` can resume."""
     from tui_gateway.event_replay import _stamp_event
     from tui_gateway.hosted_room_member_activity import project_room_member_activity
-    _stamp_event(obj)
+    line = _stamp_event(obj)
     params = obj.get("params")
     if obj.get("method") == "event" or (isinstance(obj.get("id"), str) and "method" in obj):
         # Event notifications AND server→client requests carry ``params.session_id``; both route to the
@@ -595,13 +587,14 @@ def write_json(obj: dict) -> bool:
         project_room_member_activity(obj, _sessions)
         sid = ((params or {}).get("session_id")) if isinstance(params, dict) else ""
         if sid and (t := (_sessions.get(sid) or {}).get("transport")) is not None:
-            return t.write(obj)
+            return write_stamped(t, obj, line)
     if (transport := current_transport()) is not None:
-        return transport.write(obj)
+        return write_stamped(transport, obj, line)
     # In `hermes serve`, stdio is a server log sink (systemd persists it in journald), not the
     # authenticated client transport. Keep the original frame intact for WS clients while making
-    # this last-resort log path safe.
-    return _stdio_transport.write(_headless_server_log_frame(obj))
+    # this last-resort log path safe: a rewritten frame drops the line encoded from the original.
+    frame = _headless_server_log_frame(obj)
+    return write_stamped(_stdio_transport, frame, line if frame is obj else None)
 
 
 def _event_frame(event: str, sid: str, payload: dict | None = None) -> dict:
@@ -632,7 +625,7 @@ _live_transports_lock = threading.Lock()
 # `hermes serve` / dashboard processes speak JSON-RPC over WS only: their stdout is captured into
 # desktop.log, so a peer-less global broadcast (the change watcher keeps ticking after the last WS client
 # leaves) must be dropped there, not printed.
-_stdio_is_rpc_channel = False
+_stdio_is_rpc_channel: bool = False
 
 
 def register_live_transport(transport: Transport | None) -> None:
@@ -657,9 +650,10 @@ def _broadcast_global_event(event: str, payload: dict | None = None, *, skip=fro
         targets = [transport for transport in _live_transports if transport not in skip]
     if not targets and not skip:
         if _stdio_is_rpc_channel:
-            return _emit(event, "", payload)
+            _emit(event, "", payload)
+            return
         logger.debug("global-event broadcast dropped (no connected client) type=%s", event)
-        return None
+        return
     frame = _event_frame(event, "", payload)
     for transport in targets:
         try:
@@ -679,7 +673,10 @@ def _approval_request_payload(data: dict | None) -> dict:
                 choices.append("always")
         payload["choices"] = choices + ["deny"]
     from gateway.run import _redact_approval_command  # description too: consent prompts carry MCP/vault text
-    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description") if k in payload})
+    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description", "path", "host", "label", "risk", "why") if k in payload})
+    if "effect" in payload:
+        from tools.connectors.effects import redact_effect
+        payload["effect"] = redact_effect(payload["effect"])
     return payload
 
 
@@ -695,7 +692,7 @@ def _open_requests(sid: str) -> list[dict]:
     if (session := _sessions.get(sid)) is not None:
         with session.get("history_lock", threading.Lock()):
             mirrored = session.get("_compute_host_open_request")
-            return [dict(mirrored)] if isinstance(mirrored, dict) else []
+            return [dict(mirrored)] if isinstance(mirrored, dict) and mirrored.get("replayable", True) else []
     return []
 
 
@@ -713,7 +710,7 @@ def _pending_connection_request_payload(sid: str) -> dict | None:
 def _pending_approval_request_payload(session_key: str) -> dict | None:
     """Read the oldest unresolved approval in a session, if there is one."""
     try:
-        from tools.approval import get_pending_gateway_approval
+        from approval.gate import get_pending_gateway_approval
         approval = get_pending_gateway_approval(session_key)
     except Exception:
         logger.debug("failed to read pending approval for %s", session_key, exc_info=True)
@@ -726,11 +723,11 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
     would otherwise echo verbatim to the TUI (third egress alongside chat platforms and the SSE/API stream).
     See #48456, #50767.
 
-    The wait is owned by ``tools.approval``'s queue (its own timeout, ``/approve all``, coalescing), so the request
+    The wait is owned by ``approval.gate``'s queue (its own timeout, ``/approve all``, coalescing), so the request
     is queue-backed: the response resolves the queue entry, and the entry's own resolution (any surface, timeout,
     interrupt) withdraws the request with ``request.cancel``."""
     from tui_gateway import server_requests
-    from tools import approval as _approval
+    from approval import gate as _approval
     payload = _approval_request_payload(data)
     request_id = str(payload.get("request_id") or "")
     session_key = str((_sessions.get(sid) or {}).get("session_key") or "")
@@ -761,21 +758,15 @@ def _status_update(sid: str, kind: str, text: str | None = None):
     if not (body := (text if text is not None else kind).strip()):
         return
     out_kind = kind if text is not None else "status"
-    # Auto-compaction arrives as a generic "lifecycle" status; re-tag so drivers can show a
-    # summarizing indicator — otherwise idle/preflight compaction looks like a hung turn.
-    # See #97239.
     if out_kind == "lifecycle":
         from agent.confab_notice import CONFAB_NOTICE_TEXT, TOOL_CALL_NOTICE_TEXT, confab_notice_status
-        from agent.conversation_compression import is_compaction_progress_status
-        if is_compaction_progress_status(body):
-            out_kind = "compacting"
-        elif CONFAB_NOTICE_TEXT in body or any(
+        if CONFAB_NOTICE_TEXT in body or any(
             confab_notice_status(notice_kind) in body
             for notice_kind in TOOL_CALL_NOTICE_TEXT
         ):
-            # Same reason: the confab notice also arrives as a generic "lifecycle" status, and
-            # the desktop status handler renders nothing for lifecycle text — so the live half of
-            # the triage contract would be silently invisible there. Re-tag it to its own kind.
+            # The confab notice arrives as a generic "lifecycle" status, and the desktop status
+            # handler renders nothing for lifecycle text — so the live half of the triage contract
+            # would be silently invisible there. Re-tag it to its own kind.
             out_kind = "confab_notice"
     _emit("status.update", sid, {"kind": out_kind, "text": body})
 
@@ -995,11 +986,11 @@ def _enable_gateway_prompts() -> None:
 # ── Blocking prompt factory ──────────────────────────────────────────
 
 
-def _ask(method: str, sid: str, params: dict, timeout: float | None = 300) -> str:
-    """Server→client request whose answer is one string under ``value`` (sudo, secret, vault prompts, GUI reads,
-    MCP setup). Empty string when the renderer skipped, timed out, or was cancelled."""
+def _ask(method: str, sid: str, params: dict, timeout: float | None = 300, transport: Any = None) -> str:
+    """Server→client request whose answer is one string under ``value`` (sudo, secret, vault prompts, GUI reads, MCP
+    setup); ``transport`` pins it to one socket. Empty string when the renderer skipped, timed out, or was cancelled."""
     from tui_gateway import server_requests
-    result = server_requests.send(method, sid, params, timeout=timeout)
+    result = server_requests.send(method, sid, params, timeout=timeout, transport=transport)
     value = (result or {}).get("value", "")
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
@@ -1009,7 +1000,7 @@ def _clarify_timeout_seconds() -> float | None:
     """Clarify wait for the TUI/desktop bridge from the canonical config (gateway/CLI parity); 300s
     historical default if config can't be read; ``<= 0`` = unlimited → None (never auto-skip)."""
     with contextlib.suppress(Exception):
-        from tools.clarify_gateway import get_clarify_timeout
+        from approval.clarify_gateway import get_clarify_timeout
         timeout = get_clarify_timeout()
         return timeout if timeout > 0 else None
     return 300
@@ -1107,7 +1098,8 @@ def _preview_action_request(sid: str, payload: dict) -> str:
             session = {}
         state = session.get("preview_action_bridge")
         now = time.monotonic()
-        if state == "unanswered" and now < session.get("preview_action_bridge_retry_at", 0):
+        retry_at = session.get("preview_action_bridge_retry_at", 0)
+        if state == "unanswered" and isinstance(retry_at, (int, float)) and now < retry_at:
             return _PREVIEW_ACTION_BRIDGE_UNAVAILABLE
         if state == "unanswered":
             with _preview_action_reprobe_lock:
@@ -1156,24 +1148,27 @@ def _live_session_agent_db(session: dict | None):
 def _persist_live_session_system_prompt(session: dict | None) -> None:
     """Refresh the stored system prompt after a live runtime identity change."""
     live = _live_session_agent_db(session)
-    if live is None or not hasattr(live[0], "_build_system_prompt") or not hasattr(live[2], "update_system_prompt"):
+    if live is None or not hasattr(live[0], "_build_system_prompt"):
         return
     agent, session_key, db = live
-    # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
-    # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
-    # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
-    # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
-    session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
-    try:
-        with _session_profile_runtime_scope(session):
-            prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
-        from agent.system_prompt import static_prefix_kwargs
-        db.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt,
-                                **static_prefix_kwargs(agent, prompt))
-    except Exception:
-        logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
-    finally:
-        _clear_session_context(session_tokens)
+    with _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
+        # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
+        # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
+        # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
+        session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
+        try:
+            with _session_profile_runtime_scope(session):
+                prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
+            from agent.system_prompt import static_prefix_kwargs
+            persistence.sessions.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt,
+                                                      **static_prefix_kwargs(agent, prompt))
+        except Exception:
+            logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
+        finally:
+            _clear_session_context(session_tokens)
 
 
 # Stable leading text of the model-switch marker (builder + dedup); only the newest marker is meaningful.
@@ -1203,7 +1198,9 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
 
     See #65891.
     """
-    session_key = str((session or {}).get("session_key") or "").strip()
+    if session is None:
+        return
+    session_key = str(session.get("session_key") or "").strip()
     if not session_key:
         return
     provider_part = f" via provider {provider}" if provider else ""
@@ -1223,20 +1220,20 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         db = getattr(agent, "_session_db", None) if agent is not None else None
         if db is None:
             _ensure_session_db_row(session)
-        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db:
-            if db is not None:
+        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db, \
+                _persistence_for(db) as persistence:
+            if persistence is not None:
                 from agent.context_compressor import _DB_PERSISTED_MARKER
+                from persistence.conversation.messages import NewMessage
                 # Same stale-key hazard as the submit row: this durable pivot must land in the session the
                 # live agent writes to, or a model switch between turns on a rotated session files the notice
                 # under a parent the conversation no longer reads from (#123545).
                 target = _submit_row_target_key(session)
                 # The in-memory strip above keeps one marker; the durable rows need the same invariant or N
                 # switches leave N active rows that all replay on resume (#65891 kept it in memory only).
-                db.deactivate_messages_by_display_kind(target, "model_switch")
-                from agent.message_metadata import stamp_message_uid
-                entry["_row_id"] = db.append_message(
-                    session_id=target, role="user", content=marker, display_kind="model_switch",
-                    message_uid=stamp_message_uid(entry))
+                persistence.messages.deactivate_messages_by_display_kind(target, "model_switch")
+                entry["_row_id"] = persistence.messages.append(target, NewMessage(
+                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry)))
                 entry[_DB_PERSISTED_MARKER] = True
     except Exception:
         # warning, not debug: filing the pivot in the LIVE session (#123545) means this write can now hit
@@ -1247,13 +1244,12 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
 
 
 def _write_config_changes(sets: dict, unsets: tuple = ()) -> None:
-    """Explicit keyed edits through a config backend without a file (remote): ONE write that sets
-    and unsets exactly these dotted keys and refuses a locked one (ConfigLockedError) instead of
-    the bulk save's silent omission, so a setter never reports a refused value as saved. Nothing is
-    applied when it raises. The file backend keeps its raw round-trip (callers branch on
-    ``supports_file_tooling()``)."""
+    """Explicit keyed edits through :class:`ConfigStore`: ONE atomic write that sets and unsets
+    exactly these dotted keys and refuses a managed/locked one before anything changes."""
+    from hermes_cli.config_store import ConfigStore
+
     try:
-        _config_backend.get_config_backend().write_changes(_active_config_path().parent, Changes(set=dict(sets), unset=tuple(unsets)))
+        ConfigStore.for_path(_active_config_path()).patch_keys(set_keys=sets, unset_keys=unsets)
     finally:
         _drop_cfg_cache()
 
@@ -1263,22 +1259,10 @@ def _write_config_key(key_path: str, value):
 
 
 def _write_config_keys(updates: dict) -> None:
-    """Set related dotted keys together: ONE backend write without a config file (remote), so a
-    refused key changes none of them; one raw round-trip save with the file backend."""
-    if not supports_file_tooling():
-        _write_config_changes(updates)
-        return
-    # Write-back round-trip: raw read is mandatory — saving the overlaid/expanded view would persist it.
-    cfg = _load_cfg_raw()
-    for key_path, value in updates.items():
-        current = cfg
-        *parents, leaf = key_path.split(".")
-        for key in parents:
-            if not isinstance(current.get(key), dict):
-                current[key] = {}
-            current = current[key]
-        current[leaf] = value
-    _save_cfg(cfg)
+    """Set related dotted keys in ONE atomic write: a refused key changes none."""
+    from .methods_config_set import _refuse_managed_keys
+    _refuse_managed_keys(*updates)  # raises ManagedKeyError (4030) before touching disk/backend
+    _write_config_changes(updates)
 
 
 _STATUSBAR_MODES = frozenset({"off", "top", "bottom"})
@@ -1295,21 +1279,17 @@ _BOOL_WORDS = {
 
 
 def _restart_slash_worker(sid: str, session: dict):
-    # Close the slash-worker subprocess as part of finalize itself, not just in the callers.
-    # Defense-in-depth: every session-end path goes through _finalize_session (it's the single
-    # ``_finalized``-guarded chokepoint), so folding worker cleanup in here means a future code path that
-    # calls _finalize_session directly — without the surrounding _teardown_session / _shutdown_sessions
-    # worker.close() — can't reintroduce the #38095 leak. Idempotent: _SlashWorker.close() is
-    # poll()-guarded, so the explicit close() still in those callers is harmless.
-    worker = session.get("slash_worker")
+    # Respawn on the agent's current route (model, provider, base_url) after a switch or compression.
+    worker, agent = session.get("slash_worker"), session.get("agent")
     if worker is None:
         return  # never spawned one; spawning here would fork the per-worker MCP fleet for nothing
     with contextlib.suppress(Exception):
         worker.close()
     try:
-        new_worker = _SlashWorker(session["session_key"], getattr(session.get("agent"), "model", _resolve_model()),
+        new_worker = _SlashWorker(session["session_key"], getattr(agent, "model", _resolve_model()),
                                   profile_home=session.get("profile_home"),
-                                  provider=getattr(session.get("agent"), "provider", None) or None)
+                                  provider=getattr(agent, "provider", None) or None,
+                                  base_url=getattr(agent, "base_url", None) or None)
     except Exception:
         session["slash_worker"] = None
         return
@@ -1368,13 +1348,12 @@ def _get_usage(agent) -> dict:
             for _key, _val in (("avg_latency_s", _total_lat / _n), ("avg_tps", _avg_vel)):
                 if _val is not None and _val == _val and 0 < _val < 1e6:  # guard NaN/negative/absurd provider timings
                     usage[_key] = round(float(_val), 1)
-    # Window plans only: the desktop status bar's allowance (the canonical feed carries the same one).
-    from gateway.session_usage import plan_gauge
-    if (gauge := plan_gauge(agent)) is not None:
-        usage["plan_gauge"] = gauge
+    # The window plan's allowance and the prompt cache's live/cold end, as the canonical feed carries them.
+    from gateway.session_usage import status_bar_extras
+    usage.update(status_bar_extras(agent))
     # Live count of background/async subagents (CLI status bar ⛓ parity, same async_delegation registry).
     with contextlib.suppress(Exception):
-        from tools.async_delegation import active_count as _async_active_count
+        from agent.subagents.background import active_count as _async_active_count
         usage["active_subagents"] = _async_active_count()
     # Dev-only live credits-spent readout, gated on HERMES_DEV_CREDITS so the payload stays clean otherwise.
     if is_truthy_value(os.environ.get("HERMES_DEV_CREDITS")):
@@ -1522,7 +1501,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
     # yolo ORs the same three sources check_all_command_guards() does (approvals.mode=off, the process
     # --yolo env, the per-session flag): the session flag alone would show "off" while config auto-approves.
     try:
-        from tools.approval import _YOLO_MODE_FROZEN, is_session_yolo_enabled
+        from approval.gate import _YOLO_MODE_FROZEN, is_session_yolo_enabled
         session_yolo = bool(is_session_yolo_enabled(session_key)) if session_key else False
         approval_mode = _load_approval_mode()
         yolo = bool(_YOLO_MODE_FROZEN) or session_yolo or approval_mode == "off"
@@ -1540,10 +1519,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
     # The level the route's entry clamp actually sends (== reasoning_effort when verbatim), so the
     # Desktop can say "ultra sends max on this route" like `/reasoning` does instead of presenting a
     # Hermes-internal step (#61634) as a wire level the route does not have.
-    reasoning_effort_wire = ""
-    if reasoning_effort and reasoning_effort != "none":
-        reasoning_effort_wire = str(clamp_effort(reasoning_effort, route_supported_efforts(
-            pending_provider or provider, model, getattr(agent, "api_mode", None))) or "")
+    reasoning_effort_wire = session_effort_wire(
+        reasoning_effort, pending_provider or provider, model, getattr(agent, "api_mode", None), getattr(agent, "base_url", None))
     info: dict = {
         "model": model,
         "provider": pending_provider or provider,
@@ -1574,7 +1551,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
     live_agent = agent is not None and not sess.get("_compute_host_active")
     if live_agent:
         with contextlib.suppress(Exception):
-            from model_tools import get_toolset_for_tool
+            from tools.schemas import get_toolset_for_tool
             info["tools"] = {}
             for t in getattr(agent, "tools", []) or []:
                 name = t["function"]["name"]
@@ -1584,7 +1561,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
             info["skills"] = get_available_skills()
     info["mcp_servers"] = []
     with contextlib.suppress(Exception):
-        from tools.mcp_tool_discovery import get_mcp_status
+        from tools.mcp.manager import get_mcp_status
         info["mcp_servers"] = get_mcp_status()
     with contextlib.suppress(Exception):
         info["system_prompt"] = (
@@ -1629,8 +1606,8 @@ def broadcast_session_info() -> None:
 def _schedule_mcp_late_refresh(sid: str, agent) -> None:
     """Refresh a session's tool snapshot when MCP discovery lands late (``_make_agent`` waits only a bounded
     ``mcp_discovery_timeout``, so a slow server's tools would be missing all session): a daemon joins discovery,
-    rebuilds like ``/reload-mcp`` and re-emits ``session.info``. Only pre-first-turn (nothing cached to
-    invalidate); afterwards late tools need an explicit, consent-gated ``/reload-mcp``."""
+    rebuilds like ``/reload mcp`` and re-emits ``session.info``. Only pre-first-turn (nothing cached to
+    invalidate); afterwards late tools need an explicit, consent-gated ``/reload mcp``."""
     try:
         from tui_gateway.entry import mcp_discovery_in_flight, join_mcp_discovery
     except Exception:
@@ -1648,7 +1625,7 @@ def _schedule_mcp_late_refresh(sid: str, agent) -> None:
             if int(getattr(agent, "_user_turn_count", 0) or 0) > 0 or int(getattr(agent, "_api_call_count", 0) or 0) > 0:
                 return  # conversation started: a rebuild would invalidate the cached prompt prefix
             try:
-                from tools.mcp_tool_agent import refresh_agent_mcp_tools
+                from agent.tool_snapshot import refresh_agent_mcp_tools
                 added = refresh_agent_mcp_tools(agent, quiet_mode=True)
             except Exception as exc:
                 logger.warning("Late MCP refresh: tool snapshot rebuild failed for %s: %s", sid, exc)
@@ -1683,31 +1660,28 @@ def _hydrate_session_cwd(sid: str, key: str, session_db, profile_home: str | Non
             logger.warning("profile session store unavailable for %s — skipping cwd hydration instead of "
                            "touching the launch state.db", profile_home, exc_info=True)
     try:
-        if db is not None:
-            row = db.get_session(key) if hasattr(db, "get_session") else None
-            if row and _resumable_stored_cwd(row.get("cwd"), profile_home):
+        with _persistence_for(db) as persistence:
+            row = persistence.sessions.get(key) if persistence is not None else None
+            if row and _resumable_stored_cwd(row.cwd, profile_home):
                 # An ssh or sandbox session's stored cwd is its workspace: explicit, so the remote terminal uses it
                 # instead of the backend default (an unpicked launch dir is never persisted for them). Host backends
                 # keep main's semantics (resolved outside the sessions lock: I/O).
                 remote = not _host_cwd_is_terminal_cwd(profile_home)
                 with _sessions_lock:
                     if sid in _sessions:
-                        _sessions[sid]["cwd"] = row["cwd"]
+                        _sessions[sid]["cwd"] = row.cwd
                         if remote:
                             _sessions[sid]["explicit_cwd"] = True
                 # Lazy desktop rows already carry their explicitly chosen cwd, so they never reach the fresh-cwd
                 # branch below. Claim a generation before probing to keep an older probe from overwriting a later
                 # workspace move; complete rows do not need another probe on every resume.
-                if (not row.get("git_branch") or not row.get("git_repo_root")) and hasattr(
-                    db, "update_session_cwd"
-                ):
+                if not row.git_branch or not row.git_repo_root:
                     try:
-                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row["cwd"], db=db)
+                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row.cwd, db=db)
                     except Exception:
                         logger.debug("failed to enrich resumed session git metadata", exc_info=True)
-            elif (not (row and row.get("cwd")) or _is_other_profiles_cwd(row["cwd"], profile_home)) and hasattr(
-                db, "update_session_cwd"
-            ) and not _is_remote_launch_cwd(_sessions.get(sid)):
+            elif persistence is not None and (not (row and row.cwd) or _is_other_profiles_cwd(row.cwd, profile_home)) \
+                    and not _is_remote_launch_cwd(_sessions.get(sid)):
                 # A stored cwd that was set aside (Hermes's own host tree) stays as stored: only an empty row is filled,
                 # or a named profile's row holding another profile's dir (#87584), repaired to this session's own.
                 try:
@@ -1875,7 +1849,7 @@ def _pet_is_cancelled(token: str) -> bool:
         return token in _pet_cancelled
 
 
-# ── Spawn-tree snapshots: the TUI owns subagent state (/agents overlay; registry in tools/delegate_tool), posts
+# ── Spawn-tree snapshots: the TUI owns subagent state (/agents overlay; registry in agent/subagents/registry.py), posts
 # the final tree on turn-complete and /replay fetches by session_id + filename. Layout: spawn-trees/<sid>/<ts>.json
 
 
@@ -1959,33 +1933,11 @@ def _start_usage_ticker(sid: str, agent, interval: float = 1.0) -> tuple[threadi
 # ── Methods: tools & system ──────────────────────────────────────────
 
 
-def _session_processes(session: dict) -> list:
-    """Background processes owned by this session (registry session_key match)."""
-    # Drain completion notifications that arrived during this turn. The background poller handles
-    # between-turn delivery; this is the safety net for events that arrived mid-turn. Ownership filter
-    # (#42674, #35652): a turn finishing in session B must not consume an event that belongs to session A.
-    # The registry requeues every addressed event this session cannot positively claim; the poller then
-    # delivers it to a live owner or drops an orphan.
-    from tools.process_registry import process_registry
-    key = str(session.get("session_key") or "")
-    owned = []
-    for entry in process_registry.list_sessions():
-        proc = process_registry.get(entry["session_id"])
-        if proc is not None and str(getattr(proc, "session_key", "") or "") == key:
-            entry["output_tail"] = (proc.output_buffer or "")[-4000:]  # the 200-char list preview is too thin for the viewer
-            owned.append(entry)
-    return owned
-
-
 # Serialize reload.mcp (runs on the pool): overlapping shutdown+discover pairs would leave the registry half-built.
 _mcp_reload_lock = threading.Lock()
-# Bumped per SUCCESSFUL reload; a follower skips only if it advanced while it waited (a leader that threw
-# leaves it unchanged → the follower reloads itself).
 _mcp_reload_gen = 0
-# The mcp_rev the last successful reload actually LOADED (re-hashed after discovery); a follower coalesces
-# only when its requested rev matches, otherwise the config changed under the leader.
 _mcp_reload_loaded_rev = ""
-# Bounded convergence for a config edit racing a slow reload: the leader re-hashes until the hash is stable.
+_mcp_reload_loaded_scope: str | None = None
 _MCP_RELOAD_MAX_PASSES = 3
 
 
@@ -1995,19 +1947,21 @@ def _compute_mcp_rev() -> str:
     with contextlib.suppress(Exception):
         cfg = _load_cfg()
         rev_src = json.dumps({k: cfg.get(k) for k in ("mcp", "mcp_servers", "tools")}, sort_keys=True, default=str)
-        return hashlib.sha1(rev_src.encode()).hexdigest()[:12]
+        return hashlib.sha1(rev_src.encode(), usedforsecurity=False).hexdigest()[:12]
     return ""
 
 
-def _finish_reload(rid, params: dict, *, coalesced: bool) -> dict:
-    """Shared tail for both reload paths: honor ``always`` (persist the confirm opt-out) and return the ok payload."""
-    if bool(params.get("always", False)):
-        try:
-            from cli import save_config_value
-            save_config_value("approvals.mcp_reload_confirm", False)
-        except Exception as _exc:
-            logger.warning("Failed to persist mcp_reload_confirm=false: %s", _exc)
-    return _ok(rid, {"status": "reloaded", "loaded_rev": _mcp_reload_loaded_rev, **({"coalesced": True} if coalesced else {})})
+def _finish_reload(rid, consent: Choice | None, *, coalesced: bool) -> dict:
+    """Shared tail for both reload paths (inside the caller's profile scope): honor ``always`` (persist the
+    confirm opt-out) and return the ok payload with what did not connect. Discovery logs a failed connect
+    instead of raising, so the summary is the only place a reload that reached no server says so."""
+    from tools.mcp.manager import mcp_reload_notes, mcp_reload_outcome  # health: allow PLC0415 -- keep mcp lazy on startup
+    ready, failed = mcp_reload_outcome()
+    opted_out, line = mcp_reload_opt_out(consent)  # a saved opt-out is the client's own opted_out line
+    message = "\n".join(mcp_reload_notes(bool(ready), failed, "" if opted_out else line))
+    return _ok(rid, {"status": "reloaded", "loaded_rev": _mcp_reload_loaded_rev, **({"coalesced": True} if coalesced else {}),
+                     **({"message": message} if message else {}), **({"unavailable": failed} if failed else {}),
+                     **({"opted_out": True} if opted_out else {})})
 
 
 # Commands that queue onto _pending_input in the CLI; the slash worker has no reader for that queue, so
@@ -2017,7 +1971,7 @@ _PENDING_INPUT_COMMANDS: frozenset[str] = frozenset({
     "init", "compress", "compact",
 })
 
-_WORKER_BLOCKED_COMMANDS: frozenset[str] = frozenset({"snapshot", "snap"})
+_WORKER_BLOCKED_COMMANDS: frozenset[str] = frozenset({"backup"})
 
 
 # argv shapes that must not run headless in the gateway process → user hint.
@@ -2373,7 +2327,7 @@ def _write_desktop_resume_markers_for_shutdown(end_reason: str = "tui_shutdown")
             with _session_db(session) as db:
                 if db is None:
                     continue
-                db.upsert_desktop_resume_marker(
+                db.fork.upsert_desktop_resume_marker(
                     key,
                     reason=reason,
                     prompt=prompt,
@@ -2414,7 +2368,7 @@ def _maybe_trigger_desktop_auto_resume_after_resume(
     if not cfg.get("enabled") or db is None or not session_key:
         return payload
     try:
-        marker = db.get_desktop_resume_marker(session_key)
+        marker = db.fork.get_desktop_resume_marker(session_key)
     except Exception:
         logger.debug("desktop auto-resume marker lookup failed", exc_info=True)
         return payload
@@ -2431,7 +2385,7 @@ def _maybe_trigger_desktop_auto_resume_after_resume(
         return payload
     if reason in DESKTOP_AUTO_RESUME_EXCLUDED_REASONS or reason not in DESKTOP_REASON_PRIORITIES:
         with contextlib.suppress(Exception):
-            db.clear_desktop_resume_marker(
+            db.fork.clear_desktop_resume_marker(
                 session_key, marker_created_at=marker.get("created_at")
             )
         payload["desktop_auto_resume"] = _desktop_marker_status(marker, status="excluded")
@@ -2440,7 +2394,7 @@ def _maybe_trigger_desktop_auto_resume_after_resume(
         payload["desktop_auto_resume"] = _desktop_marker_status(marker, status="session_busy")
         return payload
     try:
-        claim = db.claim_desktop_auto_resume(
+        claim = db.fork.claim_desktop_auto_resume(
             session_key,
             marker_created_at=marker.get("created_at"),
             now=now,
@@ -2672,23 +2626,16 @@ def _log_turn_error(session_ref: Any, message: str, *, source: str) -> None:
 def _session_live_pinned(session: dict, key: str) -> bool:
     if "pinned" in session:
         return bool(session.get("pinned"))
-    db = _get_db()
-    if db is not None:
-        try:
-            row = db.get_session(key)
-            if row is not None:
-                pinned = bool(row.get("pinned"))
-                session["pinned"] = pinned
-                return pinned
-        except Exception:
-            pass
+    with contextlib.suppress(Exception), _persistence_for(_get_db()) as persistence:
+        if persistence is not None and (row := persistence.sessions.get(key)) is not None:
+            session["pinned"] = bool(row.pinned)
+            return session["pinned"]
     return False
 
 
 def _reload_session_history_from_db(session: dict) -> list[dict]:
-    db = _get_db()
-    if db is None:
-        raise RuntimeError("session database unavailable")
+    from persistence.conversation.messages import ConversationRequest
+
     # repair_alternation: this reload feeds LIVE REPLAY — session["history"] is
     # the working conversation for subsequent turns, and a rewind that lands on
     # a durable user;user pair would otherwise re-fire the pre-request repair on
@@ -2697,9 +2644,11 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
     # stamped ``_row_id`` (upstream 79b7d969d3 rejects unstamped ordinal
     # rewinds) — a reload that drops the stamps would make every message in
     # the refreshed history untargetable for the next /undo.
-    active = db.get_messages_as_conversation(
-        session["session_key"], repair_alternation=True, include_row_ids=True
-    )
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            raise RuntimeError("session database unavailable")
+        active = [m.as_openai_message() for m in persistence.messages.read_conversation(
+            session["session_key"], ConversationRequest(repair_alternation=True, include_row_ids=True))]
     with session["history_lock"]:
         session["history"] = list(active)
         session["history_version"] = int(session.get("history_version", 0)) + 1
@@ -2731,17 +2680,59 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
     return active
 
 
-def _undo_session_core(rid, session: dict, n: int) -> dict:
-    db = _get_db()
-    if db is None:
-        return _db_unavailable_error(rid, code=5008)
-    try:
-        import hermes_undo
+# ``hermes_undo`` runs on one module-global store, and session.undo runs on the RPC pool: one session's
+# undo must not run on the store another session's undo just installed.
+_undo_core_lock = threading.Lock()
 
-        hermes_undo._session_db = db
-        result = hermes_undo.undo(session["session_key"], n)
+
+def _run_undo_core(session: dict, verb: str, n: int) -> dict | None:
+    """Run ``hermes_undo.<verb>`` on the store that owns this session's row; None when it is unavailable."""
+    import hermes_undo
+    from persistence_assembly import store_location
+    from hermes_state import SessionDB
+
+    with _session_db(session) as db, _persistence_for(db) as persistence:
+        if persistence is None:
+            return None
+        # The undo core speaks the ``SessionDB`` verbs; this is a second handle on the same shared store.
+        with _undo_core_lock, contextlib.closing(SessionDB(store_location(persistence.scope))) as store:
+            previous, hermes_undo._session_db = hermes_undo._session_db, store
+            try:
+                return getattr(hermes_undo, verb)(session["session_key"], n)
+            finally:
+                hermes_undo._session_db = previous
+
+
+def _undo_hint_after(session: dict, rewound_ids: list[int], params: dict | None) -> dict:
+    """``session.undo``'s ``undo_hint`` field (files the undone span changed); ``{}`` for none or /retry."""
+    from persistence.conversation.messages import TranscriptRead, TranscriptView
+    from tui_gateway.checkpoints import undo_hint_fields
+
+    first = min(rewound_ids)
+    with contextlib.suppress(Exception):  # advisory: it must never fail the undo it follows
+        with _session_db(session) as db, _persistence_for(db) as persistence:
+            rows = () if persistence is None else persistence.messages.read_transcript(
+                session["session_key"], TranscriptRead(view=TranscriptView.ALL, after_id=first - 1, limit=1))
+        target = {"timestamp": rows[0].timestamp} if rows else {}
+        return undo_hint_fields(session, (session.get("history") or [], target, len(rewound_ids)), params or {})
+    return {}
+
+
+def _undo_session_core(rid, session: dict, n: int, params: dict | None = None) -> dict:
+    with session["history_lock"]:
+        busy = _err(rid, 4009, busy_message("undo", bool(session.get("_manual_compress_active"))))
+        if error := _undo_target_error(rid, session, busy):
+            return error
+        try:  # another surface may own the chat now: its transcript is not ours to cut
+            _require_transcript_owner(session)
+        except SessionNotOwned as exc:
+            return _session_not_owned_err(rid, exc)
+    try:
+        result = _run_undo_core(session, "undo", n)
     except Exception as e:
         return _err(rid, 5008, f"undo: {e}")
+    if result is None:
+        return _db_unavailable_error(rid, code=5008)
     rewound_ids = list(result.get("rewound_ids") or [])
     if not rewound_ids:
         return _err(rid, 4018, "nothing to undo")
@@ -2755,21 +2746,23 @@ def _undo_session_core(rid, session: dict, n: int) -> dict:
             "rewound_ids": rewound_ids,
             "removed": len(rewound_ids),
             "prefill_text": result.get("prefill_text"),
+            **_undo_hint_after(session, rewound_ids, params),
         },
     )
 
 
 def _redo_session_core(rid, session: dict, n: int) -> dict:
-    db = _get_db()
-    if db is None:
-        return _db_unavailable_error(rid, code=5008)
+    with session["history_lock"]:
+        try:  # as for undo: the redo writes the transcript
+            _require_transcript_owner(session)
+        except SessionNotOwned as exc:
+            return _session_not_owned_err(rid, exc)
     try:
-        import hermes_undo
-
-        hermes_undo._session_db = db
-        result = hermes_undo.redo(session["session_key"], n)
+        result = _run_undo_core(session, "redo", n)
     except Exception as e:
         return _err(rid, 5008, f"redo: {e}")
+    if result is None:
+        return _db_unavailable_error(rid, code=5008)
     reactivated = int(result.get("reactivated_count") or 0)
     if reactivated <= 0:
         return _ok(
@@ -2850,13 +2843,13 @@ def _with_turn_system_context(base: str | None, context: str) -> str | None:
 
 # ── Split @method handler modules (see method_ctx.py): imported last so every global the handlers close
 # over exists; register() rebinds them onto this namespace.
-from hermes_state import _BARE_BILLING_PROVIDERS
+from persistence.gateway.routing import BARE_BILLING_PROVIDERS as _BARE_BILLING_PROVIDERS
 
 from . import (
     session_registry as _session_registry, agent_factory as _agent_factory,
-    slash_worker_client as _slash_worker_client, methods_voice as _methods_voice, methods_browser as _methods_browser, methods_slash as _methods_slash,
+    slash_worker_client as _slash_worker_client, methods_voice as _methods_voice, methods_voice_listener as _methods_voice_listener, methods_browser as _methods_browser, methods_slash as _methods_slash,
     methods_complete_helpers as _methods_complete_helpers, session_auto_continue as _session_auto_continue,
-    plugin_inject as _plugin_inject,
+    plugin_inject as _plugin_inject, store_handles as _store_handles,
     rpc_dispatch as _rpc_dispatch,
     agent_callbacks as _agent_callbacks, session_history as _session_history,
     prompt_attachments as _prompt_attachments, session_notifications as _session_notifications,
@@ -2870,26 +2863,29 @@ from . import (
     methods_config_set as _methods_config_set, methods_images as _methods_images,
     methods_profiles as _methods_profiles, methods_prompt as _methods_prompt, methods_session as _methods_session,
     methods_tools as _methods_tools, methods_tools_plugin_servers as _methods_tools_plugin_servers,
+    methods_tools_processes as _methods_tools_processes,
     methods_projects as _methods_projects, methods_session_foreign as _methods_session_foreign,
     methods_session_control as _methods_session_control, methods_subagents as _methods_subagents,
     methods_vault as _methods_vault, methods_free_tier as _methods_free_tier,
     methods_connectors as _methods_connectors, methods_connectors_account as _methods_connectors_account,
     methods_display as _methods_display, methods_display_watch as _methods_display_watch,
     methods_onboarding as _methods_onboarding, methods_i18n as _methods_i18n, methods_machine as _methods_machine,
-    methods_shared_metrics as _methods_shared_metrics, methods_plugin_catalog as _methods_plugin_catalog)
+    methods_shared_metrics as _methods_shared_metrics, methods_plugin_catalog as _methods_plugin_catalog,
+    methods_provider_auth as _methods_provider_auth)
 
 for _m in (
-    _session_registry, _agent_factory, _slash_worker_client,
+    _session_registry, _agent_factory, _slash_worker_client, _store_handles,
     _session_transports, _session_reaper, _session_lifecycle, _session_workdir, _compute_host_bridge, _model_switch,
     _session_compression, _change_watcher, _tool_progress, _session_notifications,
     _prompt_attachments, _session_history, _agent_callbacks, _session_auto_continue, _plugin_inject, _rpc_dispatch,
-    _methods_complete_helpers, _methods_slash, _methods_voice, _methods_browser,
+    _methods_complete_helpers, _methods_slash, _methods_voice, _methods_voice_listener, _methods_browser,
     _methods_session, _methods_prompt, _methods_config,
-    _methods_config_set, _methods_complete, _methods_tools, _methods_tools_plugin_servers, _methods_profiles, _methods_images,
+    _methods_config_set, _methods_complete, _methods_tools, _methods_tools_plugin_servers, _methods_tools_processes,
+    _methods_profiles, _methods_images,
     _methods_bot_relay, _prompt_turn, _billing_view, _methods_projects, _methods_session_foreign,
     _methods_session_control, _methods_subagents, _methods_vault, _methods_free_tier, _methods_connectors,
     _methods_connectors_account, _methods_display, _methods_display_watch, _methods_onboarding,
-    _methods_i18n, _methods_machine, _methods_shared_metrics, _methods_plugin_catalog):
+    _methods_i18n, _methods_machine, _methods_shared_metrics, _methods_plugin_catalog, _methods_provider_auth):
     _m.register(sys.modules[__name__])
 del _m
 
@@ -2901,7 +2897,7 @@ del _m
 
 def _reset_session_agent(sid: str, session: dict) -> dict:
     updates = dict(
-        attached_images=[], queued_prompt=None,
+        attached_images=[], attached_media=[], queued_prompt=None,
         _queued_prompt_generation=int(session.get("_queued_prompt_generation", 0)) + 1,
         edit_snapshots={}, image_counter=0, running=False, show_reasoning=_load_show_reasoning(),
         tool_progress_mode=_load_tool_progress_mode(), tool_started_at={})
@@ -2963,6 +2959,8 @@ def _compute_host_turn_frame(
         history = list(session.get("history", []))
         history_version = int(session.get("history_version", 0))
         attached_images = list(image_paths if image_paths is not None else session.get("attached_images", []))
+        # Staged audio/video ride the same frame (a queued prompt's image_paths already carries its clips).
+        attached_media = [] if image_paths is not None else list(session.get("attached_media") or [])
     return {
         "type": "turn.start", "sid": sid, "request_id": rid,
         "session_key": session.get("session_key") or sid, "text": text,
@@ -2985,6 +2983,7 @@ def _compute_host_turn_frame(
         "reasoning_config_override": session.get("create_reasoning_override"),
         "service_tier_override": session.get("create_service_tier_override"),
         "source": _session_source(session), "attached_images": attached_images,
+        "attached_media": attached_media,
         # prompt.submit ``system_context`` lives on the PARENT session; the child's _run_prompt_submit
         # reads it from its own session record, so it must ride the frame or isolated turns drop it.
         "system_context": session.get("turn_system_context") or "",
@@ -3027,11 +3026,13 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
 def _submit_prompt_to_compute_host(
     rid: str, sid: str, session: dict, text: Any, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None, display_kind: str | None = None,
-    display_metadata: dict | None = None) -> dict:
+    display_metadata: dict | None = None, goal_reply=None) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(rid, sid, session, text, image_paths=image_paths,
                                      queued_prompt_generation=queued_prompt_generation,
                                      display_kind=display_kind, display_metadata=display_metadata)
+    if goal_reply is not None:
+        frame["goal_reply"] = goal_reply
     # Caller JSON-RPC ids may repeat across sockets and turns. Use an opaque
     # dispatch lifetime token, installed before a fast child can send activity.
     turn_id = frame["turn_id"] = frame["request_id"] = uuid.uuid4().hex
@@ -3066,7 +3067,10 @@ def _submit_prompt_to_compute_host(
     with session["history_lock"]:
         session["_compute_host_active"] = True
         if image_paths is None:
-            session["attached_images"] = []
+            # Only what this frame carried: a paste staged while it dispatched waits for the next turn.
+            for key in ("attached_images", "attached_media"):
+                sent = set(frame.get(key) or ())
+                session[key] = [p for p in session.get(key) or () if p not in sent]
     return _ok(rid, {"status": "streaming", "turn_isolation": True})
 
 
@@ -3102,12 +3106,15 @@ def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
 
 
 def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[str] | None = None,
-                    turn_author: dict | None = None, system_context: str = "") -> dict | None:
+                    turn_author: dict | None = None,
+                    display_metadata: dict | None = None, automatic: bool = False,
+                    goal_resume: str | None = None, system_context: str = "") -> dict | None:
     """Queue a message for the next turn. Text-only arrivals share a slot and merge losslessly (like the
-    consecutive-user merge in ``repair_message_sequence``); image-bearing and authored ones stay separate
-    envelopes so attachment chronology and the sender survive. ``transport`` is pinned so the drained turn
-    streams to its sender. Returns the envelope dict the text landed in (the merged head on a merge)
-    so the caller can attach durable state to it; None when the text was dropped as a duplicate."""
+    consecutive-user merge in ``repair_message_sequence``); image-bearing, authored and quote-reply ones stay
+    separate envelopes so attachment chronology, the sender and the reply target survive. ``transport`` is
+    pinned so the drained turn streams to its sender. Returns the envelope dict the text landed in (the
+    merged head on a merge) so the caller can attach durable state to it; None when the text was dropped as
+    a duplicate."""
     image_paths = list(image_paths or [])
     # Scrub live-turn self-duplicates first so the text merge below can't glue "{original}\n\n{later}" and re-fire the
     # original after a correction settles.
@@ -3115,13 +3122,21 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
     _drop_queued_duplicates_of_inflight_user(session)
     text_only = not image_paths and isinstance(text, str)
     # A text-only self-copy of the live prompt would restart it on drain; an authored copy is another sender's message.
-    if text_only and not turn_author and text.strip() == _ac_inflight_original(session) != "":
+    if (text_only and not turn_author and not goal_resume and not _has_reply_target(display_metadata)
+            and text.strip() == _ac_inflight_original(session) != ""):
         return None
     queued = {"text": text, "transport": transport, **({"image_paths": image_paths} if image_paths else {}),
+              **({"_automatic": True} if automatic else {}),
+              **({"goal_resume": goal_resume} if goal_resume else {}),
               **({"turn_author": turn_author} if turn_author else {}),
-              **({"system_context": system_context} if system_context else {})}
+              **({"system_context": system_context} if system_context else {}),
+              **({"_queued_display_metadata": dict(display_metadata)} if display_metadata else {})}
     existing = session.get("queued_prompt")
-    if (existing and text_only and not turn_author and isinstance(existing.get("text"), str)
+    if (existing and text_only and not turn_author and not display_metadata
+            and not goal_resume and not existing.get("goal_resume")
+            and bool(existing.get("_automatic")) == automatic
+            and not existing.get("_queued_display_metadata")
+            and isinstance(existing.get("text"), str)
             and not existing.get("image_paths") and not existing.get("turn_author")
             and (existing.get("system_context") or "") == (system_context or "")
             and not session.get("queued_prompts")):
@@ -3136,8 +3151,9 @@ def _enqueue_prompt(session: dict, text: Any, transport: Any, image_paths: list[
 
 
 def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
-    """Fire a queued next-turn prompt if one is waiting and the session is idle. True when dispatched: the caller
-    skips lower-priority follow-ups this cycle (the user's message wins)."""
+    """Fire every queued next-turn prompt as ONE turn if any is waiting and the session is idle (FIFO, split only
+    at a sender change). True when dispatched: the caller skips lower-priority follow-ups this cycle (the user's
+    message wins)."""
     # Shared-checkout admission (fork C6, #1035): while the gate refuses, hold the dequeue and leave
     # the prompt queued. True: the queued user message still wins this cycle over lower-priority follow-ups.
     _gate = _checkout_gate_ref
@@ -3147,59 +3163,81 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             logger.info("keeping queued prompt for %s: %s", sid, _refusal.reason)
             return True
     with _session_turn_admission(session) as admitted:
-        if not admitted or session.get("_closing") or not (queued := session.get("queued_prompt")) or session.get("running"):
+        if not admitted or session.get("_closing") or not session.get("queued_prompt") or session.get("running"):
             return False
-        # Install the context captured with THIS prompt (empty clears the previous turn's) while the
-        # claim holds, so no later submit can race it (compute-host turn isolation).
-        session["turn_system_context"] = queued.get("system_context") or ""
         queue_generation = int(session.get("_queued_prompt_generation", 0))
-        _ac_set_queue(session, session.get("queued_prompts") or [])
+        batch = _ac_claim_batch(session)
+        # Install the context captured with THIS batch (one per batch; empty clears the previous turn's) while
+        # the claim holds, so no later submit can race it (compute-host turn isolation).
+        session["turn_system_context"] = batch[0].get("system_context") or ""
         session["running"] = True
-        queued_transport = queued.get("transport")
-        # The queuer's transport is pinned so the drained turn reaches the client that sent it — but
+        session["_notif_turn_claim"] = claim = object()  # the exception release below frees only this claim
+        # Each queuer's transport is pinned so the drained turn reaches every client that sent part of it — but
         # ATTACHED, not rebound: a mid-turn prompt from a second client used to silence the first for the
         # whole drained turn. A peer that disconnected while its prompt sat in the queue is skipped: the
         # prompt still runs, only the dead pin is dropped.
-        if queued_transport is not None and not _transport_is_dead(queued_transport):
-            _attach_session_transport(session, queued_transport)
+        for envelope in batch:
+            queued_transport = envelope.get("transport")
+            if queued_transport is not None and not _transport_is_dead(queued_transport):
+                _attach_session_transport(session, queued_transport)
     use_compute_host = _session_uses_compute_host(session)
     with session["history_lock"]:
         if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
             # Generation bump cancelled the claim (Stop, compress re-anchor, …): don't dispatch, but restore the
-            # envelope (claimed head first, then whatever advanced into the slot) so a legitimate follow-up isn't dropped.
+            # claimed batch ahead of whatever advanced into the slot so a legitimate follow-up isn't dropped.
             # See #84417.
             advanced = session.get("queued_prompt")
-            _ac_set_queue(session, [queued, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])])
+            _ac_set_queue(session, [*batch, *([advanced] if advanced else []), *(session.get("queued_prompts") or [])])
             session["running"] = False
             return True
+    batch, texts = _ac_resolve_batch(session, batch)
+    if not batch:
+        _notif_release_claim(session, claim)  # ty: ignore[unresolved-reference]  # server globals
+        return _drain_queued_prompt(rid, sid, session)  # a different sender may still be queued
+    text = _ac_batch_text(texts)
+    # Results that arrived while the user waited ride the same turn, labelled as the messaging gateway labels a
+    # mixed batch. Not into a bot sender's turn (``turn_author``) nor a compute host (its registry is remote).
+    notes, settle_notes = (None, None) if use_compute_host or batch[0].get("turn_author") else _notif_take_for_turn(
+        sid, session)
+    if notes is not None:
+        user = f"[User message]\n{text}" if isinstance(text, str) else _ac_batch_text(["[User message]", text])
+        text = _ac_batch_text([user, f"[Internal notification, not user input]\n{notes}"])
+    kinds = {e.get("_queued_display_kind") for e in batch}
+    display_kind = kinds.pop() if len(kinds) == 1 else None
     kwargs: dict = {"queued_prompt_generation": queue_generation}
-    if queued.get("image_paths"):
-        kwargs["image_paths"] = queued["image_paths"]
+    # Mixed batches keep every item in the model input, but only user text can answer a paused goal.
+    kwargs["goal_reply"] = tuple(part for e in batch for part in e.get("_goal_replies", ()))
+    if image_paths := [p for e in batch for p in (e.get("image_paths") or [])]:
+        kwargs["image_paths"] = image_paths
+    from session_rules.voice_transcripts import merged_batch_display_metadata
+    if metadata := merged_batch_display_metadata([e.get("_queued_display_metadata") for e in batch]):
+        kwargs["display_metadata"] = metadata
     # Re-place the accept-time rows (if any) at the transcript END before the turn's rows follow
-    # them, and slot the dispatching envelope's fresh row for adoption. EVERY queued envelope is
+    # them, and slot the dispatching batch's fresh row for adoption. EVERY still-queued envelope is
     # re-placed in acceptance order: a later-accepted prompt's row must never sit behind while an
     # earlier one heals past it, or a crash between drains would permanently render the later
     # prompt before the earlier one. Under history_lock so a concurrent submit can't interleave
     # its own row write between the re-append and the deactivation.
     with session["history_lock"]:
-        dispatch_row = _replace_queued_user_row_for_turn(session, queued, is_dispatching=True)
+        dispatch_row = _replace_batch_user_rows(session, batch, text, display_kind,
+                                                kwargs.get("display_metadata"))
         still_queued = (([session["queued_prompt"]] if session.get("queued_prompt") else [])
                         + list(session.get("queued_prompts") or []))
         for envelope in still_queued:
             _replace_queued_user_row_for_turn(session, envelope)
-        # The single adoption slot must hold the DISPATCHING envelope's row (the loop above leaves
+        # The single adoption slot must hold the DISPATCHING batch's row (the loop above leaves
         # the last processed one there) or the turn would adopt the wrong prompt's row.
         if dispatch_row is not None:
             session["_submit_user_row"] = dispatch_row
         else:
             session.pop("_submit_user_row", None)
     # The compute-host frame has no author field, so only the inline runner receives it.
-    author_kwargs = {"turn_author": queued["turn_author"]} if queued.get("turn_author") else {}
-    dispatch_failed = False
+    author_kwargs = {"turn_author": batch[0]["turn_author"]} if batch[0].get("turn_author") else {}
+    dispatch_failed = accepted = False
     try:
         if not use_compute_host:
-            _run_prompt_submit(rid, sid, session, queued["text"], **kwargs, **author_kwargs)
-        elif (resp := _submit_prompt_to_compute_host(rid, sid, session, queued["text"], **kwargs)).get("error"):
+            accepted = _run_prompt_submit(rid, sid, session, text, **kwargs, **author_kwargs)
+        elif (resp := _submit_prompt_to_compute_host(rid, sid, session, text, **kwargs)).get("error"):
             with session["history_lock"]:
                 session["running"] = False
                 _clear_inflight_turn(session)
@@ -3207,8 +3245,10 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
             dispatch_failed = True
     except Exception as exc:
         _notif_log_failure("queued prompt dispatch failed", exc)
-        _notif_release_turn(session)
+        _notif_release_claim(session, claim)
         dispatch_failed = True
+    if settle_notes is not None:
+        settle_notes(bool(accepted))  # a refused or failed turn hands the results back to the poller
     if dispatch_failed:
         with session["history_lock"]:
             drain_next = bool(session.get("queued_prompt")) and not session.get("_turn_cancel_requested")
@@ -3219,12 +3259,19 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
 
 def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any, queued: bool = False,
                         turn_author: dict | None = None, display_kind: str | None = None,
+                        display_metadata: dict | None = None, goal_resume: str | None = None,
                         system_context: str = "") -> dict | None:
     """Apply ``display.busy_input_mode`` to a mid-turn prompt instead of rejecting it (rejection made clients busy-retry
     and drop sends): ``interrupt`` (default) → redirect, falling back to hard interrupt + queue; ``queue`` → queue only;
     ``steer`` → inject after the current atomic action. ``queued=True`` (client queue drain) forces queue mode: a "run
     after" message must NEVER become a live correction."""
-    mode = "queue" if queued else _load_busy_input_mode()
+    from agent.reply_quote import REPLY_METADATA_KEY
+    submitted_at = time.time()  # ty: ignore[unresolved-reference]  # server globals
+    mode = "queue" if queued or goal_resume else _load_busy_input_mode()
+    # A quote reply cannot ride a correction: the steer/redirect path carries no display metadata,
+    # so queue it as the next turn instead of silently dropping its reply target.
+    if mode in ("steer", "interrupt") and (display_metadata or {}).get(REPLY_METADATA_KEY):
+        mode = "queue"
     agent = session.get("agent")
     # Compression in flight demotes steer/interrupt to queue: a correction delivered
     # mid-compression aborts the compression instead of waiting for it (#61042). The
@@ -3236,9 +3283,15 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
             return None  # turn ended since prompt.submit's busy check; caller retries on the idle session
         # Typed while the turn ran, in any busy mode: the running turn no longer counts as unattended.
         session["_turn_user_input"] = True
-        image_paths = list(session.get("attached_images", []))
-        if image_paths:
-            session["attached_images"] = []  # claim now so a later paste isn't consumed when the turn yields
+        # Claim images AND staged audio/video together so a later paste isn't consumed when the turn yields
+        # and a clip never stays pending for the next, unrelated prompt.
+        claimed_images = list(session.get("attached_images") or [])
+        claimed_media = list(session.get("attached_media") or [])
+        image_paths = claimed_images + claimed_media
+        if claimed_images:
+            session["attached_images"] = []
+        if claimed_media:
+            session["attached_media"] = []
     plain_text = _coerce_message_text(text).strip() if not image_paths and _is_text_only_busy_payload(text) else ""
     # Text-only corrections steer/redirect in place when supported; media payloads and older agents fall through to
     # the proven interrupt + queue path.
@@ -3254,14 +3307,20 @@ def _handle_busy_submit(rid, sid: str, session: dict, text: Any, transport: Any,
     # interrupt can wait behind the op it cancels.
     with session["history_lock"]:
         if not session.get("running"):
-            if image_paths:
-                session["attached_images"] = image_paths + list(session.get("attached_images", []))
+            if claimed_images:
+                session["attached_images"] = claimed_images + list(session.get("attached_images") or [])
+            if claimed_media:
+                session["attached_media"] = claimed_media + list(session.get("attached_media") or [])
             return None
         envelope = _enqueue_prompt(session, text, transport, image_paths=image_paths, turn_author=turn_author,
-                                   system_context=system_context)
+                                   display_metadata=display_metadata, automatic=bool(display_kind),
+                                   goal_resume=goal_resume, system_context=system_context)
         # Durable AT ACCEPT (not when the turn runs): a cold resume sees the queued message and a
         # backend restart cannot lose it. Lives on the envelope, never the shared session slot.
         if envelope is not None:
+            if not (turn_author or display_kind):
+                # One merged text slot can straddle a question. Keep its original submissions.
+                envelope.setdefault("_goal_replies", []).append((submitted_at, text))
             _persist_queued_user_row(session, envelope, display_kind)
         session["last_active"] = time.time()
     # Attachments need their own model invocation: queue without cancelling so the user gets both results in order.
@@ -3287,6 +3346,9 @@ def _mirror_slash_side_effects(sid: str, session: dict, command: str) -> str:
     # Any registry alias (/compact, /m, /s, ...) mirrors as its command; the compute-host control
     # still forwards the raw command text (t_92c49fb6: /m <model> skipped the live switch).
     name = _resolve_name(name.lower())
+    from hermes_cli.codex_runtime_switch import runtime_flag_args
+    if name == "model" and runtime_flag_args(arg) is not None:
+        return ""  # `/model --runtime`: a config write the worker made, nothing live to mirror
     if name in _MUTATES_WHILE_RUNNING:
         if _session_uses_compute_host(session):
             return _compute_host_slash(sid, session, name, command)[1]
@@ -3301,6 +3363,8 @@ def _mirror_slash_side_effects(sid: str, session: dict, command: str) -> str:
             return mirror(sid, session, agent, arg) or ""
     except CompressionBusy as e:  # a turn (or another /compress) won the race after the running check above
         return str(e)
+    except SessionNotOwned:
+        raise  # another surface owns the chat: the RPC answers 4090, not a sync warning
     except Exception as e:
         if name == "compress" and agent:
             from agent.conversation_compression import finalize_context_engine_compression_notification
@@ -3319,11 +3383,12 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
     try:
         title = str(getattr(agent, "_session_title_hint", "") or "").strip()
         if not title:
-            db, key = getattr(agent, "_session_db", None), session.get("session_key") or ""
-            title = str((db.get_session_title(key) if (db and key) else None) or "").strip()
+            key = session.get("session_key") or ""
+            with _persistence_for(getattr(agent, "_session_db", None)) as persistence:
+                title = str(persistence.sessions.get_title(key) or "").strip() if persistence is not None and key else ""
         if title != "Bot Chat":
             return
-        from tools.bot_mode_probe import capability_fingerprint
+        from bots.roster_probe import capability_fingerprint
         current = capability_fingerprint(session.get("profile_home") or None)
         if current == "unavailable":
             return
@@ -3334,7 +3399,12 @@ def _sync_bot_capabilities(sid: str, session: dict) -> None:
     except Exception:
         return
     try:
-        tokens = _set_session_context(sid, cwd=_session_cwd(session))
+        from gateway.session_context import get_session_env
+        # Turn preparation already owns this scope when the session key is bound. clear_session_vars()
+        # is deliberately non-nestable, so opening and clearing another scope would erase the outer
+        # routing context from the remainder of the first post-capability-change turn.
+        tokens = [] if get_session_env("HERMES_SESSION_KEY", "") == session["session_key"] else (
+            _set_session_context(session["session_key"], cwd=_session_cwd(session), ui_session_id=sid))
         try:
             new_agent = _rebuild_session_agent(sid, session, session_id=session["session_key"],
                                                platform_override=_session_source(session))
@@ -3379,7 +3449,7 @@ def handle_request(req: dict) -> dict | None:
 
 def _compress_session_history(
     session: dict, focus_topic: str | None = None, approx_tokens: int | None = None,
-    before_messages: list | None = None, history_version: int | None = None,
+    before_messages: list | None = None, history_version: int | None = None, trigger: str | None = None,
 ) -> tuple[int, dict]:
     """Single choke point for all manual-compress routes. ``focus_topic`` is the RAW argument string after
     ``/compress``; the shared core (``agent.conversation_compression_manual``) parses boundary forms
@@ -3395,14 +3465,14 @@ def _compress_session_history(
     try:
         return _compress_session_history_core(
             session, focus_topic=focus_topic, approx_tokens=approx_tokens,
-            before_messages=before_messages, history_version=history_version)
+            before_messages=before_messages, history_version=history_version, trigger=trigger)
     finally:
         lock.release()
 
 
 def _compress_session_history_core(
     session: dict, focus_topic: str | None = None, approx_tokens: int | None = None,
-    before_messages: list | None = None, history_version: int | None = None,
+    before_messages: list | None = None, history_version: int | None = None, trigger: str | None = None,
 ) -> tuple[int, dict]:
     from agent.conversation_compression import finalize_context_engine_compression_notification
     from agent.conversation_compression_manual import (
@@ -3428,7 +3498,7 @@ def _compress_session_history_core(
 
     try:
         result = compress_now(agent, before_messages, request, task_id=session.get("session_key") or "default",
-                              snapshot_is_current=snapshot_is_current)
+                              snapshot_is_current=snapshot_is_current, trigger=trigger)
     finally:
         _clear_session_context(tokens)
     if result.status == "preview":
@@ -3457,7 +3527,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
-    from agent.message_metadata import withheld_prompt_text
+    from session_rules.turns import withheld_prompt_text
+    from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
     messages = []
     tool_call_args = {}
@@ -3487,7 +3558,9 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         # turn's commentary too: its tool rows still render, labelled from the calls read above).
         if m.get("display_kind") == "hidden":
             continue
-        content_text = _user_image_display_text(m.get("content")) if role == "user" else None
+        content_text = (_user_media_display_text(m.get("content")) if role == "user" else None)
+        if content_text is None and role == "user":
+            content_text = _user_image_display_text(m.get("content"))
         if content_text is None:
             content_text = _coerce_message_text(m.get("content"), image_urls=image_urls)
         if _is_display_hidden_marker(role, content_text):
@@ -3498,8 +3571,8 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             content_text = withheld_prompt_text(m) or content_text
         if role == "user" and m.get("display_kind") == STEER_DISPLAY_KIND:
             # Mid-turn /steer: show the user's own words, not the model-facing marker wrapper.
-            from agent.conversation_compression import _extract_steer_text_from_message
-            content_text = _extract_steer_text_from_message(m) or content_text
+            from session_rules.turns import steer_display_text
+            content_text = steer_display_text(m) or content_text
         if role == "tool":
             tc_name, tc_args = tool_call_args.get(m.get("tool_call_id") or "", (None, None))
             name = tc_name or m.get("tool_name") or "tool"
@@ -3507,13 +3580,16 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
             # `context` is an 80-char preview; ship args so a full-call renderer isn't truncated.
             labels = _bridged_tool_labels(name, args)
             messages.append({"role": "tool", "name": name, "context": _tool_ctx(name, args),
-                             # Edit cards need the original result; other tool outputs
-                             # remain omitted from this compact display projection.
-                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage"} else {}),
+                             # Edit cards and settled clarify cards need the original result; other
+                             # tool outputs remain omitted from this compact display projection.
+                             **({"content": m.get("content")} if name in {"write_file", "patch", "skill_manage", "clarify"} else {}),
                              **{key: m[key] for key in ("id", "tool_call_id", "timestamp", "display_metadata")
                                 if m.get(key) is not None},
                              **({"args": args} if args else {}), **({"labels": labels} if labels else {})})
             continue
+        # Verified native images already projected as refs; bound every remaining inline payload
+        # (including captions, withheld prompts and /steer text) before emitting the display row.
+        content_text = bounded_display_text(content_text)
         # Assistant detail sidecars can carry the only visible reply or reasoning after resume/reload.
         has_assistant_detail = role == "assistant" and any(m.get(key) for key in _HISTORY_ASSISTANT_DETAIL_KEYS)
         if not content_text.strip() and not has_assistant_detail:
@@ -3542,7 +3618,7 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         if display_kind:
             msg["display_kind"] = display_kind
         if m.get("display_metadata"):
-            msg["display_metadata"] = m["display_metadata"]
+            msg["display_metadata"] = bounded_display_metadata(m["display_metadata"])
         messages.append(msg)
     return project_history_commentary(messages, home=profile_home)
 
@@ -3552,7 +3628,7 @@ def _run_prompt_submit(
     display_metadata: dict | None = None, image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     terminal_callback: Callable[[dict[str, Any]], None] | None = None,
-    turn_author: dict | None = None, report_ownership_refusal: bool = True) -> bool:
+    turn_author: dict | None = None, report_ownership_refusal: bool = True, goal_reply: Any = None) -> bool:
     # Shared-checkout admission (fork C6, #1035): a maintenance update holding the gate defers the turn
     # instead of starting it; the client is told to resend. Checked FIRST, before the ownership/liveness
     # admission below claims the session lease, opens an inflight turn or touches the agent: a frozen
@@ -3619,7 +3695,7 @@ def _run_prompt_submit(
             notification_category=(display_metadata or {}).get("notification_category"))
         goal_followup = None
         try:
-            prepared = _prepare_turn_input(sid, session, st, text, images)
+            prepared = _prepare_turn_input(sid, session, st, text, images, display_metadata)
             if prepared is None:
                 if st.terminal_callback is not None and not st.receipt_attempted:
                     st.receipt_attempted = True
@@ -3627,7 +3703,7 @@ def _run_prompt_submit(
                         "status": "failed", "text": "", "error": "Context injection refused."})
                     st.receipt_committed = True
                 return
-            prompt, run_message, cols, streamer = prepared
+            prompt, run_message, persist_run_message, cols, streamer = prepared
             # prompt.submit ``system_context`` (compute-host turn isolation, fork a032f45379): swap the
             # per-turn ephemeral prompt in for THIS run only and restore it afterwards.
             _base_ephemeral = getattr(st.agent, "ephemeral_system_prompt", None)
@@ -3637,7 +3713,7 @@ def _run_prompt_submit(
             try:
                 _invoke_agent(
                     sid, session, st, prompt, run_message, streamer, images, display_kind,
-                    display_metadata, turn_author, text)
+                    display_metadata, turn_author, text, persist_run_message=persist_run_message)
             finally:
                 if _turn_ctx:
                     st.agent.ephemeral_system_prompt = _base_ephemeral
@@ -3658,7 +3734,9 @@ def _run_prompt_submit(
                 from tui_gateway.free_tier_task_done import note_task_done
                 note_task_done(session, st.result, st.agent, display_kind)
             _emit("message.complete", sid, payload)
-            goal_followup = _goal_followup_after_turn(sid, session, st.result, status, raw)
+            goal_followup = _goal_followup_after_turn(
+                sid, session, st.result, status, raw,
+                user_message=goal_reply)
             if status == "complete":
                 _after_complete_turn(sid, session, st, raw)
             # Goal judge + loop tick evaluation mutate persisted state AFTER message.complete: publish the
@@ -3719,14 +3797,14 @@ def _run_prompt_submit(
             _run_post_turn_followups(rid, sid, session, *followup)
     # The handle is resolved BEFORE _sessions_lock: a profile session opens its own SessionDB through the
     # state registry, and _sessions_lock gates every create/close/prompt on this backend.
-    with _routing_provenance_db(session) as routing_db, _sessions_lock:
+    with _routing_provenance_db(session) as routing_db, _persistence_for(routing_db) as routing, _sessions_lock:
         registered = _sessions.get(sid)
         can_start = not session.get("_closing") and (registered is None or registered is session)
         if can_start:
             # Only a registered session is proof the conversation is routed here; an unregistered one may
             # still run its turn, but its stamp stays (#106459).
             if registered is session:
-                _reopen_routed_session_row(routing_db, sid, session)
+                _reopen_routed_session_row(routing, sid, session)
             can_start = _start_session_work(run, name=f"prompt-turn-{sid}", session=session) is not None
     if not can_start:
         with session["history_lock"]:
