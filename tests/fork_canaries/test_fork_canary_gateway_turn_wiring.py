@@ -23,7 +23,8 @@ async def test_a_running_turn_is_known_to_the_reaper_by_its_task(monkeypatch, tm
     model_call, seen = boot.runner._run_agent, []
 
     async def _during_the_turn(message, **kwargs):
-        seen.extend(not task.done() for task in boot.runner._running_agent_tasks.values())
+        tasks = boot.runner._running_agent_tasks  # looked up by the key the reaper uses
+        seen.extend(key in tasks and not tasks[key].done() for key in boot.runner._running_agents)
         return await model_call(message, **kwargs)
 
     boot.runner._run_agent = _during_the_turn

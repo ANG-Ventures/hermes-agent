@@ -4089,7 +4089,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Broken on main, so no test can be registered yet: tools/terminal_tool.py passes completion_required to tools/terminal_tool_background.py::spawn_background_process, which has no such parameter, so the bot DM delivery in tools/bot_mode_dm.py raises TypeError (read by t_3fb9a858 and t_db9527c4, 2026-12-22). The fix is on branch parity/s2/lane-08. ACTION: land it with a test and register that."
+    "coverage_gap": "Broken on main, so no test can be registered yet: tools/terminal_tool.py passes completion_required to tools/terminal_tool_background.py::spawn_background_process, which has no such parameter, so a bot DM delivery in tools/bot_mode_dm.py that starts a runner is not sent: terminal_tool catches the TypeError and message_agent returns \"Delivery to X failed to start\" (run on main by the outside read of t_db9527c4, 2026-12-22). The fix is on branch parity/s2/lane-08. ACTION: land it with a test and register that."
   },
   {
     "feature": "Voice notes: transient STT retried, terminal failure visible, a note cut by /stop is carried",
@@ -4768,12 +4768,31 @@
       "tests/hermes_cli/test_kanban_load_gate_serving.py",
       "tests/hermes_cli/test_kanban_load_gate_utilization.py",
       "tests/hermes_cli/test_kanban_priority_door.py",
-      "tests/hermes_cli/test_kanban_proc_bounds.py",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_guard_reads_the_real_load_not_the_conftest_pin",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_saturated_host_skips_the_drill",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_unsaturated_host_runs_the_drill",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_resolve_worker_nproc_limit",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_nproc_limit_floors_above_current_uid_tasks",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_uid_task_count_counts_this_process",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_worker_max_procs_per_run",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_defaults_are_in_config_defaults",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_nproc_preexec_lowers_the_child_limit",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_drill_runaway_worker_tree_is_killed_reaped_and_blocked",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_cap_off_and_dry_run_never_signal",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_failed_block_is_not_reported_as_capped",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_census_ignores_members_older_than_the_worker",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_cmdline_profile_cards",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_dispatch_tick_runs_the_cap",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_chrome_snapshot_rejects_recycled_identities",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_saved_chrome_tree_teardown_preserves_process_identity",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_escapee_reap_tolerates_linux_birth_rounding",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_profile_match_kills_the_process_not_a_foreign_group",
+      "tests/hermes_cli/test_kanban_proc_bounds.py::test_census_skips_helpers_of_an_earlier_runs_browser",
       "tests/hermes_cli/test_kanban_resources.py",
       "tests/hermes_cli/test_kanban_worker_cpu_priority.py",
       "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_resource_verb_records_lists_and_holds_the_closeout",
       "tests/fork_canaries/test_fork_canary_kanban_admission.py::test_edit_asap_marks_the_card_for_an_operator_only",
-      "tests/hermes_cli/test_kanban_memory_guard_fwa.py::test_fleet_admission_with_the_load_gate_off_keeps_the_memory_guards"
+      "tests/hermes_cli/test_kanban_memory_guard_fwa.py"
     ],
     "paths": [
       "gateway/kanban_watchers.py",
@@ -4795,7 +4814,7 @@
       "hermes_cli/kanban_proc_bounds.py",
       "hermes_cli/kanban_resources.py"
     ],
-    "why": "2026-09-25: the load gate re-admitted the whole backlog on each quiet sample because load1 lags a spawn burst by 60-90 s. Audit t_11272f83, id K03.",
+    "why": "2026-09-25: the load gate re-admitted the whole backlog on each quiet sample because load1 lags a spawn burst by 60-90 s. Audit t_11272f83, id K03. tests/hermes_cli/test_kanban_proc_bounds.py is registered test by test, without its two load-dependent drills (fork bomb, worker Chrome): a new test in that file must be added here by hand.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
