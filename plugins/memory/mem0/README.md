@@ -318,7 +318,7 @@ re-opens it for another 2 minutes. Only a success closes it.
 Off by default: with `prefetch_on_current_turn` absent or false the block answers the previous
 message (the old lookup). With `prefetch_on_current_turn: true` in a profile's mem0.json, the mem0
 block on a turn comes from a search on that turn's own message. The search starts when
-the turn starts (`on_turn_start`) and the turn waits for it, with Gate B, at most
+the turn starts (`on_turn_start`) and the turn waits for it at most
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result

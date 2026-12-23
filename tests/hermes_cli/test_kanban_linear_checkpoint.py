@@ -517,6 +517,79 @@ def test_refused_write_logs_the_cause_sqlite_hides(tmp_path, monkeypatch, caplog
     assert 'refused a board write: CheckpointError: checkpoint owner or board file does not match' in caplog.text
 
 
+def _reboot(path):
+    """The witness as a reboot leaves it: the same board file, whose volume had another st_dev when it was written."""
+    now = cp.read(path)
+    cp._store(path, {**now, 'file': [now['file'][0] - 5, now['file'][1]]})
+    return now['file']
+
+
+@pytest.mark.parametrize('state', ['clean', 'pending'])
+def test_witness_survives_a_new_st_dev_and_is_upgraded_in_place(tmp_path, monkeypatch, state):
+    # 2026-12-23: a reboot renumbered the volume and every guarded write on the board was refused.
+    _, task, *_ = setup(tmp_path, monkeypatch)
+    path = cp._path(kb.kanban_db_path().resolve())
+    if state == 'pending':
+        cp._mark_pending(path, cp.read(path))
+    file = _reboot(path)
+    before = cp.read(path)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.add_comment(conn, task, 'synthetic', 'synthetic comment two')
+    after = cp.read(path)
+    assert after == {**before, 'file': file, 'state': 'pending', 'digest': None, 'serial': after['serial']}
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    # A sync with nothing to send upgrades a clean witness and keeps its certificate.
+    clean = cp.read(path)
+    _reboot(path)
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    assert cp.read(path) == {**clean, 'serial': cp.read(path)['serial']}
+    # Unenrol, reboot, enrol again.
+    _reboot(path)
+    assert cli('linear-unenrol')['exit'] == 0
+    assert cp.read(path)['state'] == 'retired' and cp.read(path)['file'] == file
+    _reboot(path)
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    matched()
+
+
+@pytest.mark.parametrize('rebooted', [False, True])
+def test_copied_board_file_is_refused_and_the_cli_says_why(tmp_path, monkeypatch, rebooted):
+    _, task, *_ = setup(tmp_path, monkeypatch)
+    db = kb.kanban_db_path().resolve()
+    copy = db.with_name('copy.db')
+    with contextlib.closing(sqlite3.connect(db)) as src, contextlib.closing(sqlite3.connect(copy)) as dst:
+        src.backup(dst)
+    os.replace(copy, db)   # same content, incarnation and generation; only the inode differs
+    if rebooted:
+        _reboot(cp._path(db))
+    before = cp._path(db).read_bytes()
+    step = cli('comment', task, 'refused comment')
+    assert step['exit'] == 1 and 'board file does not match (missing, moved, or restored)' in step['stderr'], step
+    with contextlib.closing(kb.connect(readonly=True)) as conn:
+        assert not conn.execute("SELECT 1 FROM task_comments WHERE body='refused comment'").fetchone()
+    assert cp._path(db).read_bytes() == before
+    step = cli('linear-sync')
+    assert step['exit'] == 3 and 'board file does not match' in step['stderr'], step
+
+
+def test_older_copy_with_an_equal_inode_number_is_refused_by_generation(tmp_path, monkeypatch):
+    # Another volume can hold a copy under the same inode number; without st_dev the generation is what refuses it.
+    _, task, *_ = setup(tmp_path, monkeypatch)
+    db = kb.kanban_db_path().resolve()
+    old = db.with_name('old.db')
+    with contextlib.closing(sqlite3.connect(db)) as src, contextlib.closing(sqlite3.connect(old)) as dst:
+        src.backup(dst)
+    with contextlib.closing(kb.connect()) as conn:
+        kb.add_comment(conn, task, 'synthetic', 'synthetic comment two')
+    assert 'checkpoint: confirmed' in cli('linear-sync')['stdout']
+    os.replace(old, db)
+    path = cp._path(db)
+    cp._changed(path, cp.read(path), 'pending', file=[db.stat().st_dev - 5, db.stat().st_ino])
+    step = cli('linear-sync')
+    assert step['exit'] == 3 and 'local generation went backwards' in step['stderr'], step
+    refused('checkpoint is pending')
+
+
 def test_pending_witness_write_overhead_separate_from_publication(tmp_path):
     # Measured, not tuned: the durable directory fsync on every covered write stays (Prism 4a9285e83a7e).
     db = tmp_path / 'board.db'

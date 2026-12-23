@@ -384,3 +384,27 @@ class TestRegistryBatchPassThrough:
         ))
         assert seen["questions"][0]["question"] == "Go?"
         assert result["responses"][0]["user_response"] == "yes"
+
+
+class TestAskWithoutWaiting:
+    """wait=false: validated, handed to the surface, never waits."""
+
+    @staticmethod
+    def _ask(question, ask_callback=lambda asks: True, **kw):
+        return json.loads(clarify_tool([question], wait=False, ask_callback=ask_callback, **kw))
+
+    def test_agent_must_say_whether_an_answer_is_irreversible(self):
+        result = self._ask({"question": "Pay?", "choices": ["Yes", "No"]})
+        assert "irreversible" in result["error"]
+
+    def test_unusable_questions_are_rejected_instead_of_cut(self):
+        base = {"question": "Q?", "choices": ["a", "b"], "irreversible": False}
+        for bad in ({"choices": ["a"]}, {"choices": list("abcde")}, {"choices": None}, {"multi_select": True},
+                    {"question": "x" * 281}, {"choices": ["a", "x" * 76]}):
+            assert "error" in self._ask({**base, **bad}), bad
+
+    def test_surface_without_lasting_questions_waits_as_before(self):
+        question = {"question": "Q?", "choices": ["a", "b"], "irreversible": False}
+        result = self._ask(question, ask_callback=None,
+                           callback=lambda qs: {"answers": {"q0": "b"}, "outcome": "submitted"})
+        assert result["responses"][0]["user_response"] == "b"

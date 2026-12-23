@@ -1696,6 +1696,17 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
     return kls.cli_show(staged, reader)
 
 
+def _cmd_cost(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_cost
+
+    found = kb.read_card_runs(args.task_id)
+    if found is None:
+        return _err(f"no such task: {args.task_id}")
+    report = kanban_cost.card_cost(args.task_id, *found)
+    print(kanban_cost.render(args.task_id, report))
+    return 0
+
+
 def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if stage_reader is not None:  # offline Linear stage (t_97c5d175): returns before any board open
         from hermes_cli import kanban_linear_show as kls
@@ -4881,6 +4892,7 @@ def _send_review_stale_alert(entries) -> None:
         subprocess.run(
             [sys.executable, str(script), "--send", body, "--channel", "discord"],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER="kanban-review-lane"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -6037,7 +6049,11 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
-    for card in sorted(cards):
+    refused = lo.unrecoverable_cards(conn)   # by scope, not by what is pending: an older run may have sent one
+    for card in refused:
+        held += 1
+        print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
+    for card in sorted(cards.difference(refused)):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6054,7 +6070,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
-    if checkpoint_on and not held:
+    if checkpoint_on and (refused or not held):   # publish refuses for ``refused`` and drops an older clean witness
         try:
             generation = checkpoint.publish(conn, board, enr, capture, tr)
             print(f"checkpoint: confirmed generation={generation}; projected records only")
@@ -6235,7 +6251,7 @@ def _cmd_linear_release_secret(args: argparse.Namespace) -> int:
 
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "budget": _cmd_budget, "swarm": _cmd_swarm,
-    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate,
+    "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show, "locate": _cmd_locate, "cost": _cmd_cost,
     "assign": _cmd_assign, "set-model": _cmd_set_model, "priority": _cmd_priority,
     "lane-model": _cmd_lane_model, "pins": _cmd_pins,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,

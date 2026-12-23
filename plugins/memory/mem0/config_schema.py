@@ -94,7 +94,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
 # Sub-blocks: key -> accepted types. Unknown sub-keys are warnings.
 BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "retrieval_kill": {"rerank": _BOOL + _STR},
-    "prefetch_relevance_floor": {"enabled": _BOOL + _STR, "min_content_tokens": _NUM, "min_cosine": _NUM},
+    "prefetch_relevance_floor": {"enabled": _BOOL + _STR, "min_content_tokens": _NUM},
     "prefetch_rerank_gate": {"enabled": _BOOL + _STR, "min_rerank": _NUM, "min_rerank_specific": _NUM,
                              "specific_min_content_tokens": _NUM},
     "prefetch_rerank_gap": {"enabled": _BOOL + _STR, "max_gap": _NUM},

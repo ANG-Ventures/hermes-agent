@@ -1942,6 +1942,8 @@ class LinearTransport:
         LinearError from the write or read-back: the outcome is unknown (re-run)."""
         if not self.attribution:   # the board's comment_attribution approval for this destination, whatever the caller
             raise TransportRefused("attribution_not_approved")
+        if not lo.recoverable_task_id(card):
+            raise TransportRefused(lo.CARD_ID)
         if not lo.included(self.conn, card):
             raise TransportRefused(f"card_excluded:{card}")
         card_rid = self._sent("card", key=card)
@@ -2363,6 +2365,12 @@ class DryRunTransport(LinearTransport):
         self.counts = {"card": 0, "comment": 0, "link": 0}
         super().__init__(*args, **kwargs)
         self._collect = []   # never sent: the copy is the whole effect of a dry run
+
+    def prefetch(self, revs: list, attempt: int = 0) -> None:
+        """One provider read per batch. The read-back asks Linear nothing: no write left, so the batch's own pre-read
+        still stands, and what the batch would have written answers from the copy first (t_28ad7ee6)."""
+        if self._pre is None:
+            super().prefetch(revs, attempt)
 
     def _send_card(self, rev: lo.Revision) -> None:
         super()._send_card(rev)

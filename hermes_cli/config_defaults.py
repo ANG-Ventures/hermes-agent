@@ -1903,6 +1903,11 @@ DEFAULT_CONFIG = {
             "max_attempts": 3,  # lifetime re-dispatch cap for one message, whatever its outcome
         },
         "reactions": True,  # add 👀/✅/❌ reactions to messages during processing
+        # Buttons under a clarify(wait=false) question; False = the owner types the answer.
+        "ask_buttons": True,
+        # The only user id whose tap counts. Empty = the person the turn answers, which leaves
+        # turns started by cron or another bot without buttons.
+        "ask_owner_id": "",
         # Gateway transport health probe: inspects the WebSocket's ready/open/heartbeat state (never
         # REST) as proof events still arrive. Any value 0 disables it.
         # Native slash-menu scope for THIS bot: "all" (default) | "none" | list of

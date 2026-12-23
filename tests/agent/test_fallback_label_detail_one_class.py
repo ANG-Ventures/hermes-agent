@@ -21,6 +21,7 @@ import pytest
 from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from tests.agent.test_fallback_events_ledger import _home, _rows  # noqa: F401
+from tests.agent.test_fallback_policy import wired  # noqa: F401
 from tests.agent.test_fallback_relay_quota_banner import _failover
 
 PIN_QUOTA_SEAT = "pinned sub unavailable: quota_seat; a pinned request is never re-routed"
@@ -175,6 +176,83 @@ def test_pin_quota_episode_returns_after_cooldown(cls):
     assert d.allowed and d.branch == fp.PIN_COOLDOWN_BRANCH, d
     assert "retrying primary" in fp.format_recovery_rider(
         {"return_branch": fp.PIN_COOLDOWN_BRANCH, "trigger_class": cls})
+
+
+def test_lane_pin_capacity_episode_returns_after_cooldown(tmp_path):
+    """t_50251747: fallback_events 78148 ff. claude-dtlx-0 answered 503 ``pinned sub unavailable:
+    capacity`` (pool_pressure, cooldown <= 5 min) and the session stayed on claude-dtlr for
+    11394 s, refused at every turn start with ``/eligibility unreachable or stale``."""
+    from agent.fallback_sticky_store import StickyKey, StickyStore
+
+    now = 1_800_000_000.0
+    store = StickyStore(str(tmp_path / "sticky.db"))
+    key = StickyKey("root", "claude-dtlx-0", "claude-opus-5-5")
+    armed = fp.arm_sticky(store, key, cls="pool_pressure", now=now,
+                          failing=("claude-dtlx-0", "claude-opus-5-5"),
+                          fallback=("claude-dtlr", "claude-opus-5-5"))
+    fp.note_fallback_success(store, key, now + 30, "s1")
+
+    held = fp.decide_rebuild(store, key, armed.until_epoch - 1, live_session_id="s1")
+    assert held.action == "resume", held
+    back = fp.decide_rebuild(store, key, armed.until_epoch + 1, live_session_id="s1")
+    assert (back.action, back.decision.branch) == ("return", fp.PIN_COOLDOWN_BRANCH), back
+    rider = fp.format_recovery_rider({"return_branch": fp.PIN_COOLDOWN_BRANCH,
+                                      "trigger_class": "pool_pressure"})
+    assert "capacity cooldown passed" in rider and "quota" not in rider
+
+
+@pytest.mark.parametrize("own_url,returns", [
+    ("http://127.0.0.1:18810/anthropic", True),    # the apr relay, with the pin header
+    ("http://10.0.0.9:18801/anthropic", False),    # its own box: a direct pin's warm-seat rule stands
+])
+def test_box_pin_name_returns_after_capacity_cooldown_only_when_the_relay_serves_it(
+        monkeypatch, own_url, returns):
+    """``claude-apx-0`` reads as a direct pin by name, but refused by the relay (``fable_reserved``)
+    with no earlier primary success and a warm fallback it had no way back."""
+    from agent.fork_ext import relay_headers as rh
+
+    urls = {"claude-apr": "http://127.0.0.1:18810/anthropic", "claude-apx-0": own_url}
+    monkeypatch.setattr(rh, "_provider_base_url", urls.get)
+    rh.reset_affinity_relay_origins()
+    now = 1_800_000_000.0
+    try:
+        held, after = (fp.restore_allowed(
+            _pin_state("pool_pressure", now, until_epoch=until), now, probe=True,
+            primary_provider="claude-apx-0", direct_pin_benched=lambda: False)
+            for until in (now + 60, now - 1))
+    finally:
+        rh.reset_affinity_relay_origins()
+    assert not held.allowed
+    assert (after.allowed, after.branch) == ((True, fp.PIN_COOLDOWN_BRANCH) if returns else (False, None)), after
+
+
+@pytest.mark.usefixtures("no_endpoint_probes")
+def test_lane_pin_repeated_capacity_refusal_keeps_the_sticky_cooldown(wired, monkeypatch):
+    """The live agent, refused again and again with the identical 503: the same-error backoff
+    (20 min, doubling to 4 h) must not outlast the pin's capacity cooldown of at most 5 min."""
+    import time
+
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_policy import _activate, _restore, _wired_agent
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    real_time, real_mono, skew = time.time, time.monotonic, [0.0]
+    monkeypatch.setattr(time, "time", lambda: real_time() + skew[0])
+    monkeypatch.setattr(time, "monotonic", lambda: real_mono() + skew[0])
+    a = _wired_agent(provider="claude-dtlx-0", model="claude-opus-5-5")
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    body = {"error": "pinned sub unavailable: capacity; a pinned request is never re-routed"}
+    for _ in range(3):
+        fbe.stash_api_error(a, _Err(body, 503, {}), 503, {})
+        assert _activate(a, reason=FailoverReason.overloaded) is True
+        assert a.provider == "claude-dtlr"
+        assert _restore(a) is False  # inside the cooldown
+        skew[0] += 5 * 60 + 1
+        assert _restore(a) is True
+        assert a.provider == "claude-dtlx-0"
+    failovers = [r for r in _rows(wired[0]) if r["kind"] == "failover"]
+    assert [r["trigger_class"] for r in failovers] == ["pool_pressure"] * 3
+    assert len({r["err_hash"] for r in failovers}) == 1
 
 
 # ── Prism round 2 on #697 (dfe854f8a1f9) ─────────────────────────────────────

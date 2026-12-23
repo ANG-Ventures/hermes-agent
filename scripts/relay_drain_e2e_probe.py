@@ -51,6 +51,7 @@ import argparse
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -58,6 +59,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -98,7 +100,13 @@ def log(msg: str) -> None:
     print(f"[probe {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def http(method: str, url: str, body: dict | None = None, timeout: float = 5.0):
+def http(
+    method: str,
+    url: str,
+    body: dict | None = None,
+    timeout: float = 5.0,
+    admin_token: str = "",
+):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(
         url,
@@ -107,6 +115,7 @@ def http(method: str, url: str, body: dict | None = None, timeout: float = 5.0):
         headers={
             "X-Pool-Admin": "relay-drain-e2e-probe",
             "Content-Type": "application/json",
+            **({"X-Pool-Admin-Token": admin_token} if admin_token else {}),
         },
     )
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -184,6 +193,12 @@ class ScratchRelay:
             if not k.startswith(("KANBAN", "HERMES", "HERMES"))
         }
         self.env[HOME_ENV] = str(self.home)
+        # The relay refuses an admin call without its file token (claude-pool pool_admin_auth).
+        # This relay gets its own random one, so the pool's real token is never read or sent.
+        self.admin_token = secrets.token_hex(32)
+        token_file = workdir / "pool-admin-token"
+        write_private(token_file, self.admin_token + "\n")
+        self.env["POOL_ADMIN_TOKEN_FILE"] = str(token_file)
 
     @property
     def base(self) -> str:
@@ -267,7 +282,17 @@ class ScratchRelay:
             raise SystemExit(
                 f"{action}: the scratch relay is not running; refusing to admin the port"
             )
-        r = http("POST", self.base + f"/admin/pool/{action}", body)
+        try:
+            r = http(
+                "POST",
+                self.base + f"/admin/pool/{action}",
+                body,
+                admin_token=self.admin_token,
+            )
+        except urllib.error.HTTPError as e:
+            # The relay's own reason, not a traceback: the weekly page carries this text.
+            why = e.read(500).decode("utf-8", "replace").strip()
+            raise SystemExit(f"{action}: the scratch relay answered {e.code}: {why}")
         log(
             f"{action} -> draining={r.get('draining_for_deploy')} inflight={r.get('inflight')}"
         )
