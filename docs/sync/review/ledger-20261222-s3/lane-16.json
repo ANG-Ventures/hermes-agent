@@ -1,0 +1,63 @@
+{
+ "lane": "16",
+ "card": "t_88e86c34",
+ "resolved": [
+  "agent/lsp/eventlog.py",
+  "agent/lsp/manager.py",
+  "agent/verify/runner.py",
+  "plugins/video_gen/fal/__init__.py",
+  "speech/transcription/cloud.py",
+  "tests/agent/lsp/test_client_e2e.py",
+  "tests/agent/lsp/test_workspace.py",
+  "tests/agent/test_image_routing.py",
+  "tests/agent/test_save_url_image.py",
+  "tests/computer_use/live_cua_0_9_smoke.py",
+  "tests/computer_use/test_live_smoke_window_elements.py",
+  "tests/speech/test_voice_mode.py",
+  "tests/tools/test_computer_use.py",
+  "tests/tools/test_computer_use_window_elements.py",
+  "tools/computer_use/cua_backend_capture.py",
+  "tools/computer_use/cua_backend_daemon.py",
+  "tools/computer_use/tool.py",
+  "tools/tts_tool.py",
+  "tools/video_generation_tool.py",
+  "tools/vision_tools.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/agent/lsp/test_crash_backoff.py",
+  "tests/agent/lsp/test_host_cap.py",
+  "tests/gateway/test_voice_stt_provider_envelopes.py",
+  "tests/plugins/video_gen/test_fal_param_coercion.py",
+  "tests/speech/test_transcription_tools.py",
+  "tests/tools/test_rail_preflight.py",
+  "tests/tools/test_vision_path_alias_args.py"
+ ],
+ "followups": [
+  {
+   "file": "hermes_cli/config_defaults.py",
+   "where": "DEFAULT_CONFIG[\"lsp\"]",
+   "change": "lane 03: keep the fork key max_servers_per_host (its WIP has it). Without it the cap still defaults to 3 in agent/lsp/manager.py, but tests/agent/lsp/test_host_cap.py::test_config_default_cap_reaches_the_service is red (KeyError)."
+  },
+  {
+   "file": "providers/base.py",
+   "where": "ProviderProfile",
+   "change": "lane 20: keep the fork field native_images_over_aux_vision (its WIP has it). Without it tests/agent/test_image_routing.py::TestDecideImageInputMode::test_profile_native_images_over_aux_vision_lifts_the_aux_rule is red (TypeError)."
+  },
+  {
+   "file": "gateway/run_inbound_transcription.py",
+   "where": "_STT_RETRY_DELAYS_S, _STT_CLIPS and the retry loop; gateway/run_inbound.py re-imports _STT_CLIPS",
+   "change": "lane 04: keep them (its WIP has them). They read the `transient` flag that speech/transcription/cloud.py now returns for Mistral. Test: tests/gateway/test_voice_stt_provider_envelopes.py, 4 gateway cases red until then."
+  },
+  {
+   "file": "gateway/platforms/base.py",
+   "where": "the auto-TTS reply path (`tts_reply_<hex>`, upstream line 217, fork lines 549 to 551)",
+   "change": "lane 42: build the path with tools.tts_tool.voice_temp_dir() instead of os.path.join(tempfile.gettempdir(), \"hermes_voice\"). The fixed folder belongs to whichever user made it first, and every other user on the host then gets EACCES. hermes_cli/voice.py and hermes_cli/cli_voice_mixin.py already call voice_temp_dir."
+  },
+  {
+   "file": "tests/tools/test_rail_preflight.py",
+   "where": "backend_for_call stub in _computer_use",
+   "change": "assembler: lanes 16 and 17 both list this file as an extra edit. TAKE LANE 16'S COPY. It is lane 17's copy (compared with parity/s3/lane-17) plus one parameter, `device_task=None`, which upstream's _backend_for_call now receives."
+  }
+ ]
+}

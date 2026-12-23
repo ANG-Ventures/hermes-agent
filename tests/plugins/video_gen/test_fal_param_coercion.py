@@ -12,7 +12,7 @@ class TestCoercionSurfaced:
 
         def submit(endpoint, payload):
             captured["payload"] = payload
-            return Mock(request_id="r", get=lambda: {"video": {"url": "https://fake/out.mp4"}})
+            return Mock(request_id="r", iter_events=lambda **_kw: (), get=lambda: {"video": {"url": "https://fake/out.mp4"}})
 
         monkeypatch.setattr(fal_plugin, "_fal_video_available", lambda: True)
         monkeypatch.setattr(fal_plugin, "_load_fal_client", lambda: object())
