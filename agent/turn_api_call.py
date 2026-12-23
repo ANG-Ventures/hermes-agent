@@ -271,6 +271,8 @@ def perform_api_call(
                     agent, response, messages=[], api_call_count=api_call_count,
                     api_duration=time.monotonic() - _call_start,
                     compression_attempts=0, max_compression_attempts=0, accepted=False,
+                    # Fork: the rejected call stays in the turn rollup, priced at its dispatch route.
+                    turn_calls=_turn_calls, call_route=_call_route, turn_id=turn_id,
                 )
             except Exception:
                 logger.debug("Redirected response usage accounting failed", exc_info=True)
