@@ -91,9 +91,7 @@ def test_all_valid_levels_accepted(kanban_home):
     from hermes_constants import VALID_REASONING_EFFORTS
 
     with kb.connect() as conn:
-        with pytest.raises(ValueError, match="reasoning_effort"):  # a session mode, not a level a card carries
-            kb.create_task(conn, title="t-persistent", assignee="worker", reasoning_effort="persistent")
-        for level in ("none", *(e for e in VALID_REASONING_EFFORTS if e != "persistent")):
+        for level in ("none", *VALID_REASONING_EFFORTS):
             tid = kb.create_task(
                 conn, title=f"t-{level}", assignee="worker",
                 reasoning_effort=level,

@@ -282,9 +282,7 @@ def test_r5_unenrol_refuses_undrained_then_behaves_as_never_enrolled(tmp_path, a
         assert after[new] == before[table] and table not in after         # nothing deleted: archived as is
     for table in (t for t in kept if t in before):
         assert after[table] == before[table]                               # kept live, unchanged
-    # kanban_initialization is the receipt of the last schema pass: it carries the schema version, and since
-    # upstream's file-identity check a connect after DDL runs that pass again
-    mine = ("<schema>", "kanban_capture", "kanban_linear_out", "kanban_initialization")
+    mine = ("<schema>", "kanban_capture", "kanban_linear_out")
     assert {k: v for k, v in after.items() if not k.startswith(mine)} == \
         {k: v for k, v in before.items() if not k.startswith(mine)}
     conn.close()

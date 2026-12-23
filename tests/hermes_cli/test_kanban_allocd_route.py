@@ -919,10 +919,9 @@ def _fake_ssh(script_out, *, check_rc=0, rc=0):
 
 @pytest.fixture
 def sock(tmp_path, monkeypatch):
-    from terminal_backends import ssh as ssh_backend
+    import tempfile
     from terminal_backends.ssh import control_socket_path
-    # the shared control dir prefers $XDG_RUNTIME_DIR, which a host's other tests also use
-    monkeypatch.setattr(ssh_backend, "_open_control_dir", lambda: (tmp_path / "hermes-ssh", False))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     s = control_socket_path("kanbanw", "ace-media", 22, "run7")
     s.parent.mkdir(parents=True, exist_ok=True)
     s.touch()
@@ -1012,8 +1011,8 @@ def test_gpu_fragment_never_reports_a_failed_query_as_zero(tmp_path, smi, want):
 
 
 def test_measure_with_no_socket_never_runs_ssh(tmp_path, monkeypatch):
-    from terminal_backends import ssh as ssh_backend
-    monkeypatch.setattr(ssh_backend, "_open_control_dir", lambda: (tmp_path / "hermes-ssh", False))
+    import tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     run, calls = _fake_ssh("live session-1.scope 1 1 0 0\nrun 1 259\n")
     with pytest.raises(RuntimeError, match="no live ssh master"):
         kh.measure_run_footprint(FP, runner=run)

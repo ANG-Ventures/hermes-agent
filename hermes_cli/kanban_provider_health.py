@@ -438,10 +438,10 @@ def effective_provider(task) -> str | None:
         return provider
     from hermes_cli.config import load_config
     from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.profiles import resolve_profile_env
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
     try:
-        from hermes_cli.profiles import resolve_profile_env  # unimportable = unknown provider, not a dead tick
         home = resolve_profile_env(task.assignee)
         token = set_hermes_home_override(home)
         try:
@@ -502,13 +502,9 @@ def _worker_model(task):
     pin = getattr(task, "model_override", None)
     if not pin:
         return None
-    from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.model_policy import assignee_pinned_model
 
-    try:
-        return assignee_pinned_model(getattr(task, "assignee", None), pin) or pin
-    except ConfigBackendUnavailable:  # a SystemExit: it would end the tick; the flagship gate defers the card
-        return pin
+    return assignee_pinned_model(getattr(task, "assignee", None), pin) or pin
 
 
 def _pinned_sub_capped(provider, sub: str, relay_url, cache: dict, box_health: bool,
@@ -614,7 +610,6 @@ def available_profile_fallback(
             skipped.append({"provider": provider, "model": model, "reason": reason})
 
     from hermes_cli.config import load_config
-    from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.fallback_config import get_fallback_chain
     from hermes_cli.profiles import resolve_profile_env
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
@@ -625,7 +620,7 @@ def available_profile_fallback(
             chain = get_fallback_chain(load_config())
         finally:
             reset_hermes_home_override(token)
-    except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
+    except Exception:
         return None
     from types import SimpleNamespace
     for rung in chain:
