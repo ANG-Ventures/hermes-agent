@@ -1942,6 +1942,8 @@ class LinearTransport:
         LinearError from the write or read-back: the outcome is unknown (re-run)."""
         if not self.attribution:   # the board's comment_attribution approval for this destination, whatever the caller
             raise TransportRefused("attribution_not_approved")
+        if not lo.recoverable_task_id(card):
+            raise TransportRefused(lo.CARD_ID)
         if not lo.included(self.conn, card):
             raise TransportRefused(f"card_excluded:{card}")
         card_rid = self._sent("card", key=card)

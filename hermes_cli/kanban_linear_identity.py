@@ -19,8 +19,9 @@ binding, or ANY task id shared by two issues (native vs native, native vs migrat
 first claimant of a shared id is not authoritative, so the outcome does not depend on batch order.
 
 Limits: a legacy id must be ``t_`` + 8 lowercase hex (the shape every current minter produces); an older id of
-another shape is refused, not accommodated. The plan cannot see ids used outside the batch (another board, the
-local DB): checking a planned id against a board is the staging step's job.
+another shape is refused, not accommodated. :func:`recoverable_task_id` is that rule, and the outbound side asks it
+before anything of a card is sent (``kanban_linear_out.CARD_ID``). The plan cannot see ids used outside the batch
+(another board, the local DB): checking a planned id against a board is the staging step's job.
 """
 from __future__ import annotations
 
@@ -76,6 +77,11 @@ class IdentityPlan:
         return {e.issue_id: e.task_id for e in self.entries}
 
 
+def recoverable_task_id(task_id: Any) -> bool:
+    """THE card id rule: only such an id can be bound to a migrated issue, so only such a card may be sent."""
+    return isinstance(task_id, str) and kb._FIXED_TASK_ID_RE.fullmatch(task_id) is not None
+
+
 def _check_enrollment(enrollment: Any) -> None:
     if not isinstance(enrollment, li.Enrollment):
         raise IdentityPlanError("linear identity: enrollment must be an Enrollment")
@@ -117,7 +123,7 @@ def plan_identities(enrollment: li.Enrollment, issues: Iterable[ScopedIssue],
         if not isinstance(item, MigrationBinding):
             raise IdentityPlanError("linear identity: every binding must be a MigrationBinding")
         issue_id = _check_scoped(enrollment, item, "binding")
-        if not isinstance(item.task_id, str) or not kb._FIXED_TASK_ID_RE.fullmatch(item.task_id):
+        if not recoverable_task_id(item.task_id):
             raise IdentityPlanError("linear identity: binding task id is not t_ + 8 lowercase hex; batch refused")
         if issue_id in legacy_of:
             raise IdentityPlanError(f"linear identity: duplicate binding for {issue_id}; batch refused")

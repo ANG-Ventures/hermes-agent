@@ -681,7 +681,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
 
 def _ready(conn, board, settings, enrollment):
     """Inside the board sync lock and a write transaction: (capture, witness path, witness)."""
-    from hermes_cli import kanban_db_capture as cap
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
@@ -692,6 +692,10 @@ def _ready(conn, board, settings, enrollment):
     _check_owner(obj, now.enrollment_id, expected_scope, opened)
     _require(now.revision >= obj["generation"] and obj["state"] != "retired",
              "checkpoint enrollment retired or local generation went backwards")
+    refused = lo.unrecoverable_cards(conn)
+    if refused:   # t_7cf15b0c: a rebuild would refuse this board, also when an older run certified it clean
+        _mark_pending(path, obj)
+        raise CheckpointError("; ".join(f"card {card}: {lo.CARD_ID}" for card in refused))
     _require(not now.paused and not unconfirmed(conn, draining=True)
              and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
              "local changes, pause or conflicts remain")
