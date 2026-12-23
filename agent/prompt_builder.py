@@ -24,11 +24,12 @@ from hermes_constants import (
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from hermes_cli import kanban_review_schema as _review_schema
+from agent.delegation_context import KANBAN_DECOMPOSES_ENV
 from agent.skill_utils import (
     EXCLUDED_SKILL_DIRS, ORG_ACTIVE_MARKER, ORG_MIRROR_DIR_NAME, ORG_PROVENANCE_FILE, SKILL_SUPPORT_DIRS,
     extract_skill_conditions, extract_skill_description, get_all_skills_dirs, get_disabled_skill_names,
     iter_skill_index_files, parse_frontmatter, read_active_org_id, skill_matches_apps, skill_matches_environment,
-    skill_matches_platform, skill_matches_platform_list, _CONDITION_KEYS, _hermes_metadata,
+    skill_matches_platform, skill_matches_platform_list, _CONDITION_KEYS, _hermes_metadata, _skills_cfg_get,
 )
 from tools.threat_patterns import scan_for_threats as _scan_for_threats
 # Stale-module bridge: this module binds ``utils.file_signature`` at import time and is reached
@@ -39,7 +40,7 @@ from hermes_cli.stale_modules import drop_stale_root_modules
 
 drop_stale_root_modules()
 
-from utils import atomic_json_write, file_signature  # noqa: E402
+from utils import atomic_json_write, file_signature, is_truthy_value  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -275,6 +276,29 @@ SKILLS_GUIDANCE = (
     "remaining `[SKILL_PRUNED]` markers for that same skill; they are historical artifacts of earlier compactions."
 )
 
+#: t_cf95bcf6 (Ace 2026-12-23): the ONE comment rule. Part of the worker brief below and of the ``kanban_comment``
+#: tool description; tests/tools/test_kanban_comment_rule.py holds both to it.
+KANBAN_COMMENT_RULE = "A comment states only what the next agent needs; no ACK."
+
+# Only a card that decomposes can use this block, so the dispatcher stamps every worker with
+# KANBAN_DECOMPOSES_ENV and kanban_guidance() drops it for the rest (t_1993506d).
+KANBAN_ORCHESTRATOR_GUIDANCE = (
+    "## Orchestrator mode\n\n"
+    "If your task is itself a decomposition task (e.g. a planner profile given a high-level goal), use `kanban_create` "
+    "to fan out into child tasks — one per specialist, each with an explicit `assignee` and `parents=[...]` to express "
+    "dependencies. Then `kanban_complete` your own task with a summary of the decomposition. Do NOT execute the work "
+    "yourself; your job is routing, not implementation.\n"
+    "\n"
+    "**Decision ownership.** Design decisions belong to you, the orchestrator, not to workers — settle naming schemes, "
+    "schemas, file formats, and API shapes before fanning out. Never let two subtree cards decide the same question: "
+    "if two tasks would each pick one, decide it yourself and write the decision into BOTH card bodies. Every child "
+    "card body must carry the decisions it depends on, because workers cannot see sibling context.\n"
+    "\n"
+    "**Created cards.** List ids in `kanban_complete(created_cards=[...])` ONLY when captured from a successful "
+    "`kanban_create` return — never invent or paste ids; the kernel rejects the completion on any phantom id.\n"
+    "\n"
+)
+
 KANBAN_GUIDANCE = (
     "# Kanban task execution protocol\n"
     "You have been assigned ONE task from the shared board at `~/.hermes/kanban.db`. Your task id is in "
@@ -325,22 +349,10 @@ KANBAN_GUIDANCE = (
     "7. **Flag collision hotspots; don't pile on.** If your change keeps colliding with sibling branches in one file, "
     "or a file your diff touches shows up in other cards' recent comments, do not silently add more to it: leave a "
     "`kanban_comment` starting with `hotspot: <path> — <one-line reason>` on your card and repeat the flag in your "
-    "completion metadata, so the orchestrator can decompose that file before more work lands on it.\n"
+    "completion metadata, so the orchestrator can decompose that file before more work lands on it. "
+    f"{KANBAN_COMMENT_RULE}\n"
     "\n"
-    "## Orchestrator mode\n\n"
-    "If your task is itself a decomposition task (e.g. a planner profile given a high-level goal), use `kanban_create` "
-    "to fan out into child tasks — one per specialist, each with an explicit `assignee` and `parents=[...]` to express "
-    "dependencies. Then `kanban_complete` your own task with a summary of the decomposition. Do NOT execute the work "
-    "yourself; your job is routing, not implementation.\n"
-    "\n"
-    "**Decision ownership.** Design decisions belong to you, the orchestrator, not to workers — settle naming schemes, "
-    "schemas, file formats, and API shapes before fanning out. Never let two subtree cards decide the same question: "
-    "if two tasks would each pick one, decide it yourself and write the decision into BOTH card bodies. Every child "
-    "card body must carry the decisions it depends on, because workers cannot see sibling context.\n"
-    "\n"
-    "**Created cards.** List ids in `kanban_complete(created_cards=[...])` ONLY when captured from a successful "
-    "`kanban_create` return — never invent or paste ids; the kernel rejects the completion on any phantom id.\n"
-    "\n"
+    + KANBAN_ORCHESTRATOR_GUIDANCE +
     "## Reference details that change outcomes\n\n"
     "- **Workspace.** `cd $HERMES_KANBAN_WORKSPACE` first. For a `worktree` kind with no `.git`, `git worktree add "
     "<path> ${HERMES_KANBAN_BRANCH:-wt/$HERMES_KANBAN_TASK}` from the main repo, then cd there. For a project-linked "
@@ -371,6 +383,15 @@ KANBAN_GUIDANCE = (
     "- Do not call `delegate_task` as a board substitute. `delegate_task` is for short reasoning subtasks inside your "
     "own run; board tasks are for cross-agent handoffs that outlive one API loop."
 )
+
+
+def kanban_guidance() -> str:
+    """KANBAN_GUIDANCE for this worker: without the orchestrator block when the dispatcher stamped the card as not
+    decomposing ("0"). No stamp (an older dispatcher, or ``kanban.orchestrator_guidance_gate: false``) = full text."""
+    if os.environ.get(KANBAN_DECOMPOSES_ENV) == "0":
+        return KANBAN_GUIDANCE.replace(KANBAN_ORCHESTRATOR_GUIDANCE, "", 1)
+    return KANBAN_GUIDANCE
+
 
 TOOL_USE_ENFORCEMENT_GUIDANCE = (
     "# Tool-use enforcement\n"
@@ -1259,8 +1280,8 @@ def drain_truncation_warnings() -> list:
 _SKILLS_PROMPT_CACHE_MAX = 32
 _SKILLS_PROMPT_CACHE: OrderedDict[tuple, str] = OrderedDict()
 _SKILLS_PROMPT_CACHE_LOCK = threading.Lock()
-# v2 added org provenance fields (org_id/org_author); older snapshots are rebuilt.
-_SKILLS_SNAPSHOT_VERSION = 3
+# v2 added org provenance fields (org_id/org_author), v4 redirect_to; older snapshots are rebuilt.
+_SKILLS_SNAPSHOT_VERSION = 4
 
 
 def _skills_prompt_snapshot_path() -> Path:
@@ -1345,6 +1366,7 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
         "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
         "requires_apps": _requires_apps_list(frontmatter),
+        "redirect_to": str(_hermes_metadata(frontmatter).get("redirect_to") or ""),
     }
     if org_id:
         entry["org_id"] = org_id
@@ -1405,10 +1427,11 @@ except OSError:  # no source file to stat (frozen build): memory cache only
 
 def _skill_index_frontmatter(frontmatter: dict) -> dict:
     """The frontmatter keys the skills index reads (_build_snapshot_entry, the platform/environment/apps gates and
-    extract_skill_conditions); the rest is never needed after the parse, so it is neither kept nor persisted."""
+    extract_skill_conditions, the redirect_to of a folded stub); the rest is never needed after the parse, so it is
+    neither kept nor persisted."""
     out = {k: frontmatter[k] for k in ("name", "platforms", "environments", "requires_apps") if k in frontmatter}
     hermes = _hermes_metadata(frontmatter)
-    conditions = {k: hermes[k] for k in _CONDITION_KEYS if k in hermes}
+    conditions = {k: hermes[k] for k in (*_CONDITION_KEYS, "redirect_to") if k in hermes}
     if conditions:
         out["metadata"] = {"hermes": conditions}
     return out
@@ -1640,7 +1663,7 @@ def _collect_extra_skills(
             is_compatible, frontmatter, desc = _parse_skill_file(skill_file)
             entry = _build_snapshot_entry(skill_file, root, frontmatter, desc) if is_compatible else None
             fm_name = entry["frontmatter_name"] if entry else ""
-            if not entry or fm_name in claimed or hides(fm_name, entry["skill_name"], extract_skill_conditions(frontmatter)):
+            if not entry or fm_name in claimed or hides(entry):
                 continue
             claimed.add(fm_name)
             skills_by_category.setdefault(entry["category"], []).append((fm_name, f"{desc_prefix}{entry['description']}".strip()))
@@ -1773,13 +1796,15 @@ def _build_skills_system_prompt_inner(
     # The resolved platform is part of the key: per-platform disabled-skill lists need distinct cache entries.
     _platform_hint = _current_session_platform_hint()
     disabled = get_disabled_skill_names(_platform_hint or None)
+    # Folded stubs ("Folded into X") stay loadable by name and searchable; a row for one tells the model nothing.
+    hide_redirects = is_truthy_value(_skills_cfg_get("index_hide_redirects"), default=True)
     project_dirs = project_dirs or []
     cache_key = (
         str(skills_dir), tuple(str(d) for d in external_dirs), tuple(str(d) for d in project_dirs),
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
-        tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(),
+        tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(), hide_redirects,
     )
     snapshot = _load_skills_snapshot(skills_dir)
     app_gated = snapshot is not None and any(
@@ -1791,10 +1816,12 @@ def _build_skills_system_prompt_inner(
             _SKILLS_PROMPT_CACHE.move_to_end(cache_key)
             return cached
 
-    def hides(frontmatter_name: str, skill_name: str, conditions: dict) -> bool:
+    def hides(entry: dict) -> bool:
         """Per-build visibility rule shared by every skill source (snapshot, scan, project, external)."""
-        return (frontmatter_name in disabled or skill_name in disabled
-                or not _skill_should_show(conditions, available_tools, available_toolsets, _platform_hint or None))
+        return (_entry_name(entry) in disabled or entry.get("skill_name") in disabled
+                or (hide_redirects and bool(entry.get("redirect_to")))
+                or not _skill_should_show(entry.get("conditions") or {}, available_tools, available_toolsets,
+                                          _platform_hint or None))
 
     skills_by_category: dict[str, list[tuple[str, str]]] = {}
     category_descriptions: dict[str, str] = {}
@@ -1812,7 +1839,7 @@ def _build_skills_system_prompt_inner(
             candidates.append((_build_snapshot_entry(skill_file, skills_dir, frontmatter, desc), is_compatible))
     visible_entries: list[dict] = [
         entry for entry, is_compatible in candidates
-        if is_compatible and not hides(_entry_name(entry), entry.get("skill_name") or "", entry.get("conditions") or {})
+        if is_compatible and not hides(entry)
     ]
 
     # Project-local skills (highest precedence) shadow same-named profile-local skills; tagged [project].

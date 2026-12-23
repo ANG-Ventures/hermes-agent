@@ -327,6 +327,20 @@ def test_notes_tokens_are_left_out_of_replies_but_the_whole_note_is_masked(fleet
     assert out == f"The account recovery steps. Code {MASK}. Note: {MASK}"
 
 
+def test_unknown_class_prose_leaves_stored_replies_alone_but_its_code_is_masked(fleet, db):
+    """t_c1db3ed9: a prose field nobody classed (class ``unknown``) was word-tokenised, so a stored reply lost
+    ordinary words ("Two <mask>, both checked just now."). The row the store writes keeps its words; a code
+    inside the same value, and a one-token ``unknown`` value, are still masked."""
+    _serve(fleet, "Old login revoked, new one printed and rotated; holds the answers. Code k7Qp2xRa here.", cls="unknown")
+    _serve(fleet, "zzTOKENzz0123456789", cls="unknown")
+    plain = "Two answers, both checked just now: printed, rotated and revoked."
+    db.append_message(SID, "assistant", content=plain, api_content=plain)
+    db.append_message(SID, "assistant", content="use k7Qp2xRa or zzTOKENzz0123456789")
+    assert _stored(db) == [plain, f"use {MASK} or {MASK}"]
+    for word in ("answers", "answers.", "printed", "rotated", "rotated;", "revoked", "revoked,"):
+        assert word not in secret_served.served_values()
+
+
 @pytest.mark.parametrize("value, masked", [(None, True), (True, True), (False, False), ("off", False)])
 def test_switch_turns_off_stored_replies_and_logs(fleet, db, monkeypatch, value, masked):
     _switch(monkeypatch, value)

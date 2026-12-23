@@ -830,6 +830,9 @@ ROW_MECHANICAL_WAKE = "mechanical_wake"
 ROW_REVIEW_HUMAN = "own_repo_review_human"
 #: Its stop file, read every tick: present = that handoff is ``none`` again (today's plain wake).
 REVIEW_HANDOFF_STOP_FILE = "boomerang-wake-review-handoff.disabled"
+#: t_e5ac47cf, read every tick: present = a card that says ``operator-read: required`` gets the first-read child
+#: again; absent = its hand-off to a human reviewer wakes the home session at once.
+OPERATOR_READ_STOP_FILE = "boomerang-wake-operator-read.disabled"
 #: Outcomes of a handoff child that answered its review episode (the deadman's child is then skipped).
 #: request_changes: a handoff child's send-back. Not comment_why_waits (t_ff6f4be4 round 2): a park-return child's
 #: receipt is claimed on the review_requested event, which hermes-home's deadman does not count, so its page
@@ -854,6 +857,12 @@ def review_handoff_stop_file_path() -> Path:
     from hermes_constants import get_hermes_home
 
     return get_hermes_home() / "state" / REVIEW_HANDOFF_STOP_FILE
+
+
+def operator_read_stop_file_path() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return get_hermes_home() / "state" / OPERATOR_READ_STOP_FILE
 
 
 def park_return_stop_file_path() -> Path:
@@ -890,6 +899,14 @@ def human_reviewer(payload: Optional[dict], task: Any) -> bool:
     if not kb.is_human_reviewer(reviewer):
         return False
     return not review_handoff_stop_file_path().exists()
+
+
+def operator_read(task: Any) -> bool:
+    """t_e5ac47cf: the card body says ``operator-read: required`` (the landing rule's own pattern). False while
+    the row's stop file is present."""
+    from hermes_cli.kanban_operator_read import REQUIRED_RE
+
+    return bool(REQUIRED_RE.search(_field(task, "body") or "")) and not operator_read_stop_file_path().exists()
 
 
 def review_episode_answered(state: "BoomerangWakeState", board: Optional[str], task_id: str,
@@ -1122,6 +1139,7 @@ def collect_candidates(kb: Any, conn: Any, board: str, task: Any, events: list, 
             payload = review_payload(kb, conn, task_id, _field(task, "result"), ev.payload, ev.run_id,
                                      pr_health, memo)
             payload["human_reviewer"] = human_reviewer(ev.payload, task)
+            payload["operator_read"] = operator_read(task)
             payload["park_return"] = park_return(ev.payload, task)
         disp = classify_event(ev.kind, payload, task, retries)
         if disp.verdict == "auto":
@@ -2270,8 +2288,24 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "attempts": 0, "created_at": _time.time()}
 
 
+ONE_COMMENT_STOP_FILE = "boomerang-one-comment.disabled"
+
+
+def _verdict_on_card(comments: list, summary: str, tag: str) -> bool:
+    """t_cf95bcf6: the executor's own ``[boomerang-wake] <action>:`` comment of this delegation already says
+    ``summary``, so the ``boomerang:`` breadcrumb would repeat it (12-16..12-23: 6,079 of 13,133 comments by this
+    author were such repeats). Kill switch: ``<HERMES_HOME>/state/boomerang-one-comment.disabled``."""
+    from hermes_constants import get_hermes_home
+
+    if (get_hermes_home() / "state" / ONE_COMMENT_STOP_FILE).exists():
+        return False
+    return any(c.author == AUTHOR and c.body.startswith(f"{MARKER} ") and summary in c.body
+               and tag[:-1] in c.body for c in comments)
+
+
 def _breadcrumb(entry: dict, result: dict) -> None:
-    """The card's ``boomerang:`` comment, once per delegation. Best-effort: a failure logs and never
+    """The card's ``boomerang:`` comment, once per delegation and only when no executor comment of that delegation
+    carries the same summary. Best-effort: a failure logs and never
     raises past the handback (ruling t_e98f651e-handback-first-then-everything, Prism 9def48086ed1)."""
     from hermes_cli import kanban_db as kb
 
@@ -2281,8 +2315,10 @@ def _breadcrumb(entry: dict, result: dict) -> None:
     try:
         conn = kb.connect(board=entry.get("board"))
         try:
-            if not any(c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
-                       for c in kb.list_comments(conn, entry["task_id"])):
+            comments = kb.list_comments(conn, entry["task_id"])
+            if not _verdict_on_card(comments, summary, tag) and not any(
+                    c.author == AUTHOR and c.body.startswith("boomerang: ") and c.body.endswith(tag)
+                    for c in comments):
                 with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
                     kb.add_comment(conn, entry["task_id"], AUTHOR, f"boomerang: {row} {summary} {tag}")
         finally:
@@ -4303,7 +4339,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
             if i.get("kind") == "review_requested":
                 # the owner-wake queues a review handback only when its fleet PR is red/dirty
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task))
+                               human_reviewer=human_reviewer(i.get("payload"), task),
+                               operator_read=operator_read(task))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)

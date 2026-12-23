@@ -1018,3 +1018,23 @@ async def test_skill_catalog_scan_runs_off_the_event_loop(monkeypatch):
     adapter._skill_entries = []
     assert await _scan_leaves_loop_free(adapter.refresh_skill_group)
     await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_connect_registers_the_answer_button_listener(monkeypatch):
+    """Answer buttons (``ask_buttons.py``) have no live View: this listener is all that finds a tap
+    after a restart, and nothing else fails when a merge drops it."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr("gateway.status.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(discord_platform.Intents, "default", lambda: SimpleNamespace())
+    monkeypatch.setattr(discord_platform.commands, "Bot", FakeBot)
+    monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
+    handle = AsyncMock()
+    monkeypatch.setattr(discord_platform.ask_buttons, "handle_interaction", handle)
+
+    assert await adapter.connect() is True
+    tap = object()
+    await adapter._client._events["on_interaction"](tap)
+    handle.assert_awaited_once_with(adapter, tap)
+    await adapter.disconnect()

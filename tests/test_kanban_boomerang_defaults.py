@@ -274,7 +274,8 @@ def test_run_entry_deadman_passive_delivery(tmp_path, monkeypatch, stale):
     assert sent == []  # t_8ab5557d: no chat line beside a delivered turn
     assert len(turns) == (0 if stale else 1)
     with kb.connect_closing() as conn:
-        assert any(c.body.startswith("boomerang: review_deadman ") for c in kb.list_comments(conn, tid))
+        lead = "boomerang: review_deadman " if stale else f"{bw.MARKER} surfaced: "   # t_cf95bcf6: one, not both
+        assert [c.body.startswith(lead) for c in kb.list_comments(conn, tid) if c.author == bw.AUTHOR] == [True]
 
 
 # --- round 4 (ruling t_e98f651e-handback-first-then-everything): pending row first, breadcrumb

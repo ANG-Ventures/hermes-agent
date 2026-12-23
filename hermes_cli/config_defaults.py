@@ -1767,6 +1767,9 @@ DEFAULT_CONFIG = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
+        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
+        # still load by name and skill_search still finds them. false = list them.
+        "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
         # Pre-execute !`cmd` snippets in SKILL.md, inlining stdout (dates, git state...). Off:
@@ -1900,6 +1903,11 @@ DEFAULT_CONFIG = {
             "max_attempts": 3,  # lifetime re-dispatch cap for one message, whatever its outcome
         },
         "reactions": True,  # add 👀/✅/❌ reactions to messages during processing
+        # Buttons under a clarify(wait=false) question; False = the owner types the answer.
+        "ask_buttons": True,
+        # The only user id whose tap counts. Empty = the person the turn answers, which leaves
+        # turns started by cron or another bot without buttons.
+        "ask_owner_id": "",
         # Gateway transport health probe: inspects the WebSocket's ready/open/heartbeat state (never
         # REST) as proof events still arrive. Any value 0 disables it.
         # Native slash-menu scope for THIS bot: "all" (default) | "none" | list of
@@ -2429,6 +2437,10 @@ DEFAULT_CONFIG = {
         # Profile for the root/orchestration task after Triage decomposition; "" = default profile.
         # Does not control the decomposer LLM path (see auxiliary.kanban_decomposer).
         "orchestrator_profile": "",
+        # The "Orchestrator mode" block of the worker prompt goes only to a card that decomposes: assigned to
+        # orchestrator_profile, loading skill kanban-orchestrator, or saying decompose / decomposition in its
+        # title or body. Read from the root config at spawn. false = every worker gets the block.
+        "orchestrator_guidance_gate": True,
         # Assignee when the orchestrator can't match one to an installed profile; "" = default
         # profile. A task never ends up with assignee=None.
         "default_assignee": "",

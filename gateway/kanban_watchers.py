@@ -2017,8 +2017,10 @@ class GatewayKanbanWatchersMixin:
             source, identity = self._build_wake_source(
                 plat, adapter, sub, profile=profile or None,
             )
+            from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
             text, wake_metadata = obligation_wake(text)
+            wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
             # text's own bracket tag), optional ``wake_kind`` from the vocabulary (default
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).

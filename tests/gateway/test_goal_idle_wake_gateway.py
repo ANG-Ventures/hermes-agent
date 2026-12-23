@@ -714,3 +714,39 @@ async def test_idle_wake_undo_holds_the_write_lock_across_read_compare_write(rig
     assert probes and all("locked" in p or "busy" in p for p in probes), probes
     assert undone is True
     assert (state.idle_wakes, state.last_idle_wake_at, state.status) == (0, 0.0, "active")
+
+
+@pytest.mark.asyncio
+async def test_a_due_report_wakes_a_parked_goal_and_its_turn_is_not_judged(rig, monkeypatch):
+    """t_10c90cbc: judging a report could pause the goal on its "needs the owner" line, ending the reports."""
+    runner, adapter, received, key = rig
+    judged = []
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **kw: judged.append(a) or ("blocked", "asks", False, None, False))
+    mgr = goals.GoalManager("goal-sess")
+    mgr.set("ship the feature")
+    mgr.set_report_minutes(60)
+    mgr.wait_for_seconds(7200, reason="workers")
+    await runner._goal_idle_wake_scan()
+    assert received == []
+    mgr.state.last_report_at = mgr.state.created_at = time.time() - 3601
+    mgr._save()
+    await runner._goal_idle_wake_scan()
+    await _drain(adapter)
+    await runner._goal_idle_wake_scan()                      # asked once, not on every poll
+    await _drain(adapter)
+    assert [e.text.startswith(goals.GOAL_REPORT_PREFIX) for e in received] == [True]
+    assert goals.load_goal("goal-sess").waiting_until > time.time()
+
+    async def _manager(*_a, **_kw):
+        return goals.GoalManager("goal-sess")
+
+    goals.GoalManager("goal-sess").stop_waiting()
+    runner._post_turn_manager = _manager
+    entry = runner.session_store.list_sessions()[0]
+    await runner._post_turn_goal_continuation(
+        session_entry=entry, source=None, final_response="Needs Ace: pick A or B", event=received[0])
+    assert judged == [] and goals.load_goal("goal-sess").status == "active"
+    received[0]._goal_chain_not_self = True                  # a worker result drained into it is judged
+    await runner._post_turn_goal_continuation(
+        session_entry=entry, source=None, final_response="Needs Ace: pick A or B", event=received[0])
+    assert len(judged) == 1

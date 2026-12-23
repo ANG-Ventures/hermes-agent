@@ -132,7 +132,7 @@ def test_both_wakes_are_delivered_through_run_entry(tmp_path, monkeypatch, wake)
     assert len(turns) == 1
     with kb.connect_closing() as conn:
         mine = [c.body for c in kb.list_comments(conn, tid) if c.body.endswith(f"(delegation {did})")]
-    assert f"boomerang: review_deadman attended read owed on PR 11316 (delegation {did})" in mine
+    assert mine == [f"[boomerang-wake] surfaced: attended read owed on PR 11316 (delegation {did})"]
     assert not any("operator already acted" in b for b in mine)
 
 

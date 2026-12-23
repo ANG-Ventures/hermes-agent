@@ -6047,7 +6047,11 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     cards = {c for touched in klr.unconfirmed(conn).values() for c in touched}
     cards |= {r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")}
     todo = []
-    for card in sorted(cards):
+    refused = lo.unrecoverable_cards(conn)   # by scope, not by what is pending: an older run may have sent one
+    for card in refused:
+        held += 1
+        print(f"{lo.PENDING} {card}: card {card}: {lo.CARD_ID}")
+    for card in sorted(cards.difference(refused)):
         hold = lo.conflict_hold(conn, card)
         if hold:   # the local decision: nothing is sent for a held card
             held += 1
@@ -6066,8 +6070,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if tr.secret_texts:   # t_a8b33652: this run's decisions; a refused card counts its first refused text
         states = list(tr.secret_texts.values())
         print(f"secret texts: released={states.count('released')} refused={states.count('refused')}")
-    # With withheld_texts on, publish itself decides whether what is unsent is only refused texts.
-    if checkpoint_on and held == (unsent if enr.get(checkpoint.TEXTS) else 0):
+    # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
+    # what is unsent is only refused texts.
+    if checkpoint_on and (refused or held == (unsent if enr.get(checkpoint.TEXTS) else 0)):
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr)
             print(f"checkpoint: confirmed generation={witness['generation']}"
