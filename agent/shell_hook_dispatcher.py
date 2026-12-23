@@ -69,7 +69,8 @@ import shlex  # noqa: F401
 import subprocess  # noqa: F401
 from importlib.machinery import SourceFileLoader
 
-_AGENT_PID = os.getppid()
+# The agent is the parent, except when agent/shell_hook_spawner.py started us and names it.
+_AGENT_PID = next((int(a[12:]) for a in sys.argv[1:] if a.startswith("--agent-pid=")), 0) or os.getppid()
 _SKIPPED = object()
 _NOOP_OUT = base64.b64encode(b"{}").decode("ascii")
 _CHUNK = 65536
