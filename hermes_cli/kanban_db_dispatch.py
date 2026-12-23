@@ -7002,7 +7002,7 @@ def _i0_counts(reason) -> bool:
     return not (code in _I0_EXEMPT or code.startswith("requires:"))
 
 
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap"})
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load"})
 
 
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
@@ -8661,6 +8661,8 @@ def _dispatch_once_locked(
     # board (spec v0.3 I-0 per-board key, Momus pass 3 R1); capability-``only``
     # rows are excluded (they never take a local slot, §3.4).
     _portable_room: set = set()
+    from hermes_cli import studio_agent_pause as _sap
+    _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
@@ -8720,6 +8722,11 @@ def _dispatch_once_locked(
                 result.placement_waits[row["id"]] = _forced
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
+        # The agent start line (t_5cacdb6f): the worker's loop runs on this host whatever host it is placed on, so
+        # this holds every route. `kanban admit` is an operator's own start and is never held.
+        if wait is None and force_host is None:
+            _start_held = _start_held or _sap.load_hold()
+            wait = _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -9069,6 +9076,12 @@ def _dispatch_once_locked(
                 _per_profile_running[row_assignee] = (
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
+            continue
+        _start_held = _sap.load_hold(book=True)      # counts this start: a burst stops inside one tick
+        if _start_held is not None and force_host is None:
+            if placed_host is not None:
+                spillover.release(placed_host, _rid)
+            result.placement_waits[row["id"]] = _start_held
             continue
         try:
             claimed = _kb.gated_claim(conn, row["id"], _kb.claim_task, ttl_seconds=ttl_seconds)
@@ -9663,6 +9676,12 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
+        _start_held = _start_held or _sap.load_hold(book=not dry_run)
+        if _start_held is not None:
+            if _review_origin_host is not None:
+                spillover.release(_review_origin_host, _review_rid)
+            result.placement_waits[row['id']] = _review_deny_waits[row['id']] = _start_held
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             charge_pool(row["id"])
@@ -9917,8 +9936,8 @@ def _dispatch_once_locked(
             _record_placement_waits(conn, _types.SimpleNamespace(placement_waits=_review_deny_waits,
                                                                  placement_affinity={}, spawned=[]),
                                     {}, dry_run)
-        from hermes_cli import studio_agent_pause as _sap
-        _sap.sync_waiting("kanban", [t for t, why in result.placement_waits.items() if _sap.is_wait(why) or (
+        _sap.sync_waiting("kanban", [t for t, why in result.placement_waits.items()
+                                     if _sap.is_wait(why) or _sap.is_load_wait(why) or (
             _sap.is_wait(spawn_paused) and _pr.take_refusal_code(why) == _pr.LOCAL_FULL)], key=str(board or "default"))
         if result.placement_waits:
             try:

@@ -384,6 +384,30 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
     return None
 
 
+def _wait_for_start(child_task_id: str, cancelled: Callable[[], bool], on_wait: Callable[[str, bool], None]) -> bool:
+    """Hold one child while the agent start line holds (t_5cacdb6f): its loop runs in this process, so a pool host is no
+    way around it. False = the child was cancelled while it waited. ``on_wait`` as in :func:`_wait_while_paused`."""
+    from hermes_cli import studio_agent_pause as sap
+    why = sap.load_hold(book=True)
+    if why is None:
+        return True
+    next_report = 0.0
+    with sap.waiting("delegate", child_task_id):
+        while why is not None:
+            if cancelled():
+                return False
+            report = time.monotonic() >= next_report
+            if report:
+                next_report = time.monotonic() + PAUSE_REPORT_S
+            try:
+                on_wait(f"waiting: {why}", report)
+            except Exception as exc:
+                logger.debug("delegate start line: wait of child %s not reported: %s", child_task_id, exc)
+            time.sleep(PAUSE_POLL_S)
+            why = sap.load_hold(book=True)
+    return True
+
+
 def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambda: False,
             on_wait: Callable[[str, bool], None] = lambda _text, _report: None,
             ) -> Tuple[Optional[PoolLease], Optional[str], Outcome]:
@@ -391,10 +415,14 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
 
     ``lease`` is None when the child runs unplaced; ``note`` is the transcript line, None when the task did not ask.
     Waits at most ``ASK_BUDGET_S`` for the lease (plus the bounded probe), less once ``cancelled()``; with no time
-    budget while the Studio agent pause is on. Never raises.
+    budget while the Studio agent pause is on or the agent start line holds. Never raises.
     """
-    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait)
-    if paused is not None:
+    started = _wait_for_start(child_task_id, cancelled, on_wait)
+    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait) if started else None
+    if not started:
+        lease, note = None, f"{NOTE_PREFIX} cancelled while new starts waited on this host."
+        outcome = Outcome(_unplaced_host(), placement == PLACEMENT_POOL, "cancelled")
+    elif paused is not None:
         lease, note, outcome = paused
     elif not isinstance(placement, str) or not placement or placement == PLACEMENT_STUDIO:
         lease, note, outcome = None, None, Outcome(_unplaced_host(), False)

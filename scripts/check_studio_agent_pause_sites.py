@@ -37,7 +37,7 @@ AGENT_WORDS = frozenset({"chat", "delegation-unit", "cron.scheduler", "tools.del
 ARGV_HELPERS = frozenset({"_resolve_hermes_argv"})
 SUBPROCESS_FUNCS = frozenset({"run", "call", "check_call", "check_output"})
 SPAWN_FUNCS = frozenset({"Popen", "create_subprocess_exec", "create_subprocess_shell", "posix_spawn"})
-READERS = frozenset({"state", "wait_reason"})
+READERS = frozenset({"state", "wait_reason", "start_wait", "load_hold"})
 
 Key = Tuple[str, str, str]   # (kind, repo-relative file, enclosing function)
 
@@ -52,10 +52,11 @@ class Exempt(NamedTuple):
     count: int = 1
 
 
-_CHILD = (("tools/delegate_pool_placement.py", "_pause_applies"),)
+_CHILD = (("tools/delegate_pool_placement.py", "_pause_applies"), ("tools/delegate_pool_placement.py", "_wait_for_start"))
 _UNIT = (("tools/async_delegation_kanban.py", "ineligible_reason"), ("hermes_cli/kanban_pause_hold.py",
-                                                                     "local_destination_wait"))
-_DETACHED = (("tools/delegate_tool.py", "_studio_paused"),)
+                                                                     "local_destination_wait"),
+         ("tools/async_delegation.py", "_wait_for_start"))
+_DETACHED = (("tools/delegate_tool.py", "_studio_paused"), ("tools/async_delegation.py", "_wait_for_start"))
 _CHAT = "a conversation turn somebody is waiting for"
 _TYPED = "a command somebody typed; a detached job that runs it is held by hermes-home detached-run.py"
 _NO_AGENT = "starts no agent"
@@ -70,6 +71,7 @@ SITES: Dict[Key, Union[Gated, Exempt]] = {
     ("proc", "hermes_cli/kanban_db_dispatch.py", "_default_spawn"): Gated((
         ("hermes_cli/kanban_pause_hold.py", "local_destination_wait"),
         ("hermes_cli/kanban_db_dispatch.py", "_book_local_start"),
+        ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked"),
         ("hermes_cli/kanban_load_gate.py", "_admit_utilization"))),
     # review forks
     ("agent", "agent/background_review.py", "build_cache_parity_fork"): Gated((
@@ -189,8 +191,8 @@ def check(root: Path, sites: Dict[Key, Union[Gated, Exempt]]) -> List[str]:
     gates = {g for row in sites.values() if isinstance(row, Gated) for g in row.by}
     for file, func in sorted(gates):
         if not asks_the_switch(root, file, func):
-            out.append(f"{file}:{func}: named as a gate in SITES but does not call studio_agent_pause.state() or "
-                       "wait_reason().")
+            out.append(f"{file}:{func}: named as a gate in SITES but does not call studio_agent_pause ("
+                       "state, wait_reason, start_wait or load_hold).")
     return out
 
 

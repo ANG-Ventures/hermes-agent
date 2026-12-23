@@ -1498,6 +1498,8 @@ def _dispatch_admitted(
         kanban_spawned = False
         try:
             launch = None
+            if (kanban is not None or detached is not None) and record.get("attempt_id"):
+                _wait_for_start(delegation_id)
             if kanban is not None and record.get("attempt_id"):
                 launch = _launch_kanban_unit(delegation_id, record, kanban)
                 kanban_spawned = launch == LAUNCH_KANBAN
@@ -1654,6 +1656,35 @@ _TRANSIENT_LAUNCH_ERRORS = ("TimeoutError", "OperationalError")
 
 #: ``_launch_kanban_unit`` outcomes: the card runs the unit / a detached child must / a gateway thread does.
 LAUNCH_KANBAN, LAUNCH_DETACHED, LAUNCH_IN_PROCESS = "kanban", "detached", "in_process"
+
+
+#: Seconds between two asks of a unit that waits for the agent start line.
+_START_POLL_S = 5.0
+
+
+def _wait_for_start(delegation_id: str) -> None:
+    """Hold a unit's runner process while the agent start line holds this host (t_5cacdb6f). Its children count
+    themselves when they start, so the runner only asks. Returns at once for a unit that was cancelled: the launch below
+    reads that itself. A unit that waits is queued, not stalled (``_started``)."""
+    from hermes_cli import studio_agent_pause as _sap
+
+    why = _sap.load_hold()
+    if why is None:
+        return
+
+    def _set(**fields) -> bool:
+        with _records_lock:
+            rec = _records.get(delegation_id)
+            if rec is None or rec.get("status") != "running":
+                return False
+            rec.update(fields)
+            return True
+
+    logger.info("async_delegation_waits delegation_id=%s reason=%s", delegation_id, why)
+    with _sap.waiting("delegate", delegation_id):
+        while _set(_started=False) and _sap.load_hold() is not None:
+            time.sleep(_START_POLL_S)
+    _set(_started=True, _progress_ts=time.time())
 
 
 def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict[str, Any]) -> str:
