@@ -1,0 +1,42 @@
+{
+  "lane": "36",
+  "card": "t_facccf29",
+  "resolved": [
+    "agent/model_metadata.py",
+    "agent/anthropic_adapter.py",
+    "agent/usage_pricing.py",
+    "agent/reasoning_effort.py",
+    "hermes_cli/model_switch_providers.py",
+    "hermes_cli/model_switch.py",
+    "tests/agent/test_model_metadata_local_ctx.py",
+    "tests/agent/test_usage_pricing.py",
+    "agent/models_dev.py",
+    "agent/reasoning_timeouts.py",
+    "tests/agent/test_invalid_context_length_warning.py",
+    "tests/agent/test_model_metadata.py",
+    "tests/agent/test_models_dev.py",
+    "tests/agent/test_openai_ultrafast.py",
+    "tests/agent/test_reasoning_disable_recovery.py",
+    "tests/hermes_cli/test_model_alias_credentials.py",
+    "tests/hermes_cli/test_model_validation.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "tests/agent/test_parity_s3_model_meta_seams.py",
+    "tests/agent/test_codex_context_policy.py",
+    "tests/agent/test_gpt61_sol_900k.py",
+    "tests/agent/test_gpt62_support.py",
+    "tests/agent/test_token_memo_exact_key.py",
+    "tests/agent/test_codex_catalog_extended_context.py",
+    "tests/agent/test_model_identity_installed.py",
+    "tests/agent/test_model_registry_codex_lane_window.py",
+    "tests/agent/test_model_registry_meta_view.py"
+  ],
+  "followups": [
+    "hermes_cli/codex_models.py (lane 29) needs the fork's policy filter: no `-900k` entries offered under `large`.",
+    "agent/auxiliary_client.py (lane 18) needs `codex_uses_large_window` in `_is_codex_gpt54_or_gpt55`.",
+    "agent/transports/codex.py (lane 18) needs a slot name resolved before the persistent-reasoning `context` check.",
+    "agent/chat_completion_helpers.py (lane 14) needs the fork's 3.5 chars-per-token divisor (test_context_estimator_multimodal).",
+    "tests/hermes_cli/test_gpt6_tiers_registration.py (lane 20) asserts upstream's 900K and dated gpt-6 snapshots; the fork's values are 872K and exact ids."
+  ]
+}
