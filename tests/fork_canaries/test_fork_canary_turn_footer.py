@@ -28,6 +28,11 @@ def _boot(monkeypatch, home, **agent_result):
         "last_prompt_tokens": RAW_PRE_COMPACTION, **agent_result})
 
 
+def _message_count(footer):
+    match = re.search(r"(?<!\d)(\d+)/400msgs", footer)
+    return int(match[1]) if match else None
+
+
 @pytest.mark.asyncio
 async def test_reply_ends_with_the_post_compaction_figure_and_message_count(monkeypatch, tmp_path):
     boot = _boot(monkeypatch, tmp_path, context_tokens_display=95_100, context_tokens_estimated=True)
@@ -35,13 +40,12 @@ async def test_reply_ends_with_the_post_compaction_figure_and_message_count(monk
     body, _, footer = boot.replies[-1].rpartition("\n\n")
     assert "answer to" in body and "canary-model" in footer, f"the reply lost its footer: {boot.replies}"
     assert "~95.1k/1M" in footer, f"not the post-compaction context figure: {footer!r}"
-    assert "0/400msgs" in footer, f"the message count is missing: {footer!r}"
+    assert _message_count(footer) == 0, f"the message count is missing: {footer!r}"
 
     # The count is taken before the turn's own rows are written, so the second reply counts the first exchange.
     await boot.deliver("again", message_id="2")
     footer = boot.replies[-1].rpartition("\n\n")[2]
-    count = re.search(r"\b(\d+)/400msgs", footer)
-    assert count and int(count[1]) >= 2, f"the message count does not follow the conversation: {footer!r}"
+    assert (_message_count(footer) or 0) >= 2, f"the message count does not follow the conversation: {footer!r}"
 
 
 @pytest.mark.asyncio

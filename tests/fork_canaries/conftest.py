@@ -27,8 +27,17 @@ def _completion_queue():
     return registry.process_registry.completion_queue if registry is not None else None
 
 
+def _drop_log_queue():
+    """Stop hermes's log listener: its thread would format a later test's records into this test's home."""
+    hermes_logging = sys.modules.get("hermes_logging")
+    if hermes_logging is not None:
+        hermes_logging._reset_queued_handlers()
+        hermes_logging._logging_initialized = False
+
+
 @pytest.fixture(autouse=True)
 def _restore_process_state():
+    _drop_log_queue()  # importing hermes_cli.main sets one up: without this only the first test would have it
     env = {k: v for k, v in os.environ.items() if k not in _PYTEST_KEYS}
     tables = [(table, dict(table)) for table in _tables()]
     queue = _completion_queue()
@@ -52,13 +61,10 @@ def _restore_process_state():
             q.queue.clear()
             q.queue.extend(queued if q is queue else [])
 
-    hermes_logging = sys.modules.get("hermes_logging")
-    if hermes_logging is not None:  # its listener thread would format later tests' records into this test's home
-        hermes_logging._reset_queued_handlers()
-        hermes_logging._logging_initialized = False
+    _drop_log_queue()
     for handler in [h for h in root.handlers if h not in handlers]:
         root.removeHandler(handler)
-    for handler in [h for h in handlers if h not in root.handlers and not getattr(h, "_hermes_queue", False)]:
+    for handler in [h for h in handlers if h not in root.handlers]:
         root.addHandler(handler)
     root.setLevel(level)
     logging.disable(disabled)
@@ -79,3 +85,11 @@ def _no_host_tmux(monkeypatch):
             super().__init__(args, *rest, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", Popen)
+
+
+@pytest.fixture(autouse=True)
+def _no_inherited_git_repository(monkeypatch):
+    """Run from a git hook, GIT_DIR and GIT_INDEX_FILE name the caller's repository, and ``git -C <temp repo> add``
+    would write to that index."""
+    for key in [k for k in os.environ if k.startswith("GIT_")]:
+        monkeypatch.delenv(key)

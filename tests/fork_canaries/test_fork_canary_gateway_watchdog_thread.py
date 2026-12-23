@@ -22,7 +22,7 @@ from tests.fork_canaries._gateway_turn_rig import GatewayBoot
 
 
 class _HungAgent:
-    """Silent far past the limit until interrupted; ``GIVE_UP_S`` only bounds the red case."""
+    """Silent far past the limit once the event loop is blocked, until interrupted; ``GIVE_UP_S`` only bounds the red case."""
 
     GIVE_UP_S = 3.0  # below the 5 s asyncio poll, so that poll can never be what cuts the turn
     built: list = []
@@ -30,12 +30,12 @@ class _HungAgent:
     def __init__(self, *_args, **kwargs):
         self.model, self.provider = kwargs.get("model"), kwargs.get("provider")
         self.session_id, self.tools = kwargs.get("session_id"), []
-        self.running, self.cut = threading.Event(), threading.Event()
+        self.running, self.loop_blocked, self.cut = threading.Event(), threading.Event(), threading.Event()
         self.reasons = []
         type(self).built.append(self)
 
     def get_activity_summary(self):
-        return {"seconds_since_activity": 10_000.0 if self.running.is_set() else 0.0,
+        return {"seconds_since_activity": 10_000.0 if self.loop_blocked.is_set() else 0.0,
                 "api_call_count": 1, "max_iterations": 9, "last_activity_desc": "waiting for model"}
 
     def hard_interrupt(self, message=None, tool_reason=None):
@@ -69,6 +69,7 @@ async def test_a_hung_turn_is_cut_while_the_event_loop_is_blocked(monkeypatch, t
         while not (_HungAgent.built and _HungAgent.built[0].running.is_set()):
             await asyncio.sleep(0.005)
         # Blocks the event loop on purpose, until the agent is cut or gives up.
+        _HungAgent.built[0].loop_blocked.set()
         starved.append(_HungAgent.built[0].cut.wait(_HungAgent.GIVE_UP_S))
 
     def start_worker(*args, **kwargs):

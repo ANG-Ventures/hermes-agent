@@ -40,9 +40,9 @@ def test_a_script_child_gets_the_environment_from_before_the_overlay(cron_env, _
         "import json, os\nprint(json.dumps([os.environ['PATH'], os.environ.get('GIT_AUTHOR_NAME')]))\n",
         encoding="utf-8")
     os.environ.pop("GIT_AUTHOR_NAME", None)
-    own = str(cron_env / "operator-tools")  # a directory no system default PATH has
-    os.environ["PATH"] = os.pathsep.join([own, os.environ["PATH"]])
-    before = os.environ["PATH"].split(os.pathsep)
+    # A fixed PATH: the host's own may hold managed Python directories, which script children lose on purpose.
+    before = [str(cron_env / "operator-tools"), "/usr/bin", "/bin"]
+    os.environ["PATH"] = os.pathsep.join(before)
 
     _apply_process_env_files()  # what the gateway does at start
     assert os.environ["GIT_AUTHOR_NAME"] == "gateway-bot", "the overlay never applied; the canary proves nothing"

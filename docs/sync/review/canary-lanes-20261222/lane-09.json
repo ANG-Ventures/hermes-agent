@@ -44,7 +44,7 @@
           "tests/fork_canaries/test_fork_canary_cron_dispatch_gate_wiring.py::test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed[checkout-hold]",
           "tests/fork_canaries/test_fork_canary_cron_dispatch_gate_wiring.py::test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed[drain]"
         ],
-        "failure": "AssertionError: a scheduled job ran during a checkout-hold: the ticker got no dispatch gate"
+        "failure": "AssertionError: a scheduled job was started during a checkout-hold: the ticker got no dispatch gate"
       }
     ],
     "not_covered": [],
@@ -279,7 +279,7 @@
           "tests/gateway/test_stale_prompt_tokens_readers.py::test_status_after_compaction_shows_post_compaction_estimate",
           "tests/gateway/test_stale_prompt_tokens_readers.py::test_status_after_compaction_without_estimate_never_falls_back_to_stored"
         ],
-        "failure": "AssertionError: assert '**Context:** ~95,100 / 1,000,000 (~10%)' in '📊 **Hermes Gateway Status**\\n\\n**Session ID:** `sess-1`\\n**Created:** 2026-12-22 16:50\\n**Last Activity:** 2026-12-22...:** 0 _(not your current context size; use `/context`)_\\n**Agent Runnin"
+        "failure": "AssertionError: assert '**Context:** ~95,100 / 1,000,000 (~10%)' in '📊 **Hermes Gateway Status**\\n\\n**Session ID:** `sess-1`\\n**Created:** 2026-12-22 17:12\\n**Last Activity:** 2026-12-22...:** 0 _(not your current context size; use `/context`)_\\n**Agent Runnin"
       }
     ],
     "not_covered": [],
@@ -393,7 +393,7 @@
         "red_by": [
           "tests/fork_canaries/test_fork_canary_kanban_workspace_mount.py::test_no_worker_starts_in_a_workspace_that_is_gone[review]"
         ],
-        "failure": "FileNotFoundError: [Errno 2] No such file or directory: '<tmp>/test_no_worker_starts_in_a_wor3/volume/workspaces/default/t_032132d4'",
+        "failure": "FileNotFoundError: [Errno 2] No such file or directory: '<tmp>/test_no_worker_starts_in_a_wor3/volume/workspaces/default/t_8e90fb2e'",
         "before": "green with the lane tests as landed (2 passed)"
       }
     ],
@@ -714,7 +714,7 @@
     "nodeids": [],
     "consumers": [],
     "not_covered": [],
-    "note": "tests/fork_canaries/conftest.py::_restore_process_state restores os.environ, the kanban worker tables, the delegation completion queue and the logging set-up. Measured with a test that dirties all four directly and four that look: 4 failed without the conftest, 5 passed with it. Directory runs, one process each: 540 passed, 0 skipped in each of four orders on ACE-MEDIA: forward 98 s, reversed 97 s, shuffled with seed 1 and with seed 20261222 102 s each."
+    "note": "tests/fork_canaries/conftest.py::_restore_process_state restores os.environ, the kanban worker tables, the delegation completion queue and the logging set-up. Measured with a test that dirties all four directly and four that look: 4 failed without the conftest, 5 passed with it. Directory runs, one process each: 540 passed, 0 skipped in each of four orders on ACE-MEDIA, 97 to 99 s each: forward, reversed, shuffled with seed 1 and with seed 20261222."
   },
   {
     "id": "R2-C3",

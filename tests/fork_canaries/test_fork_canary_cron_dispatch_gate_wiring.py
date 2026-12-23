@@ -23,35 +23,34 @@ from tests.fork_canaries.test_fork_canary_checkout_admission_hold import held_ga
 
 
 @pytest.fixture
-def due_job(monkeypatch, tmp_path):
-    """``arm()`` stores a script job that is due now; ``ran`` is the file it writes."""
+def due_job(held_gateway, monkeypatch, tmp_path):  # noqa: F811
+    """A stored script job that is due now, and the file it writes when it runs."""
+    from cron import jobs, scheduler
+    from hermes_time import now
+
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(gateway_run, "_start_gateway_housekeeping", lambda *_a, **_k: None)
+    # A real tick also prunes stale worktrees of the checkout it runs from: never the one running the tests.
+    monkeypatch.setattr(scheduler, "_maybe_run_worktree_maintenance", lambda: None)
     ran = tmp_path / "job-ran"
-
-    def arm():
-        from cron import jobs
-        from hermes_time import now
-
-        (tmp_path / "scripts").mkdir(exist_ok=True)
-        (tmp_path / "scripts" / "canary.py").write_text(
-            f"open({str(ran)!r}, 'w', encoding='utf-8').close()\n", encoding="utf-8")
-        job = jobs.create_job(prompt="", schedule="every 5m", script="canary.py", no_agent=True, deliver="local")
-        jobs.update_job(job["id"], {"next_run_at": (now() - timedelta(seconds=5)).isoformat()})
-        assert [j["id"] for j in jobs.get_due_jobs()] == [job["id"]], "the job is not due; the canary proves nothing"
-
-    return arm, ran
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "canary.py").write_text(
+        f"open({str(ran)!r}, 'w', encoding='utf-8').close()\n", encoding="utf-8")
+    job = jobs.create_job(prompt="", schedule="every 5m", script="canary.py", no_agent=True, deliver="local")
+    jobs.update_job(job["id"], {"next_run_at": (now() - timedelta(seconds=5)).isoformat()})
+    (due,) = jobs.get_due_jobs()
+    assert due["id"] == job["id"], "the job is not due; the canary proves nothing"
+    return due, ran
 
 
-def _one_ticker_cycle(runner, until, timeout=10.0):
+def _one_ticker_cycle(runner, until):
     """Start cron the way the gateway does, wait for ``until()``, stop it."""
     async def start():
         return gateway_run._start_gateway_start_cron_and_housekeeping(runner)
 
     stop, _provider, ticker, housekeeping = asyncio.run(start())
     try:
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + 10
         while not until() and time.monotonic() < deadline:
             time.sleep(0.02)
         return until()
@@ -67,8 +66,7 @@ def test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed(held_gateway
     from cron import jobs
 
     boot, operator = held_gateway
-    arm, ran = due_job
-    arm()
+    due, ran = due_job
     cycles = threading.Event()
     real_heartbeat = jobs.record_ticker_heartbeat
 
@@ -84,8 +82,10 @@ def test_the_gateways_ticker_starts_no_job_while_dispatch_is_closed(held_gateway
         operator("hold", "--owner", "canary", "--expect", "gateway:canary")
 
     assert _one_ticker_cycle(boot.runner, cycles.is_set), "the ticker never finished a cycle"
-    time.sleep(0.3)  # a wrongly dispatched job runs on a pool thread
-    assert not ran.exists(), f"a scheduled job ran during a {why}: the ticker got no dispatch gate"
+    # A tick moves next_run_at before it hands the job to a pool thread, so this does not depend on the job's speed.
+    (stored,) = jobs.load_jobs()
+    assert stored["next_run_at"] == due["next_run_at"] and not ran.exists(), \
+        f"a scheduled job was started during a {why}: the ticker got no dispatch gate"
 
     if why == "drain":
         boot.runner._external_drain_active = False
