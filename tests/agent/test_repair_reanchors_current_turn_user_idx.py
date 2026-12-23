@@ -111,7 +111,7 @@ def _corpus_turn(data: st.DataObject):
                   display_kind=st.just("model_switch")),
         st.builds(user, st.just(snapshot), _todo_snapshot_synthetic=st.just(True)),
         st.builds(user, st.just(lsp)),
-        st.builds(steer_user_row, st.just("use the staging cluster")),
+        st.builds(steer_user_row, st.just("use the staging cluster"), agent=st.none()),  # the fork requires agent
     )
     asks = [human, notice, f"{human}\n\n{TODO_INJECTION_HEADER}\nquoted old list\n{TODO_INJECTION_FOOTER}", "earlier ask"]
     history = []
