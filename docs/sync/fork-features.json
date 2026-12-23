@@ -2201,7 +2201,7 @@
       "cli",
       "tui"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): gateway/platforms/api_server.py, hermes_cli/cli_agent_setup_mixin.py::_collect_resume_entries. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/cli_agent_setup_mixin.py::_collect_resume_entries. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
   },
   {
     "feature": "Durable handoff for a turn cut by a provider failure, and /resume-handoff",
@@ -2230,7 +2230,8 @@
     "surfaces": [
       "gateway",
       "cli"
-    ]
+    ],
+    "coverage_gap": "No test checks that the cut turn's handoff text reaches the next turn: with agent/turn_context.py::_merge_turn_handoff_context returning its input unchanged, no registered test turned red (t_11272f83, 2026-12-22), and no shipped test was found that catches it. Deleting the consume_handoff_context call itself does turn test_turn_handoff_wiring.py red (it reads the source for the call). ACTION: end-to-end canary, a turn cut by a provider failure whose handoff text reaches the next request."
   },
   {
     "feature": "Compaction announcements carry typed before/after stats; manual /compress shows the breakdown and a progress ack",
@@ -2326,7 +2327,7 @@
       "gateway",
       "cli"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/agent_init.py::_compression_threshold, agent/auxiliary_client.py::resolve_compression_threshold, agent/conversation_compression.py::compress_context. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/agent_init.py::_compression_threshold, agent/conversation_compression.py::compress_context. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
   },
   {
     "feature": "Codex OAuth pool ownership: single-use refresh transactions, no cross-account adoption",
@@ -2576,7 +2577,7 @@
       "gateway",
       "tui"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): agent/background_review.py::_same_model_parity_kwargs, tools/delegate_tool_config.py::_resolve_child_runtime. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at this place turned no registered test red (t_11272f83, 2026-12-22): tools/delegate_tool_config.py::_resolve_child_runtime. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
   },
   {
     "feature": "Preserved thinking on relays: per-provider flag and contiguous thinking window",
@@ -4065,7 +4066,8 @@
     "tests": [
       "tests/gateway/test_unavailable_skill_index.py",
       "tests/gateway/test_sessions_json_write_off_loop.py",
-      "tests/gateway/test_no_sync_fs_walk_on_loop.py"
+      "tests/gateway/test_no_sync_fs_walk_on_loop.py",
+      "tests/gateway/test_weixin_state_write_off_loop.py"
     ],
     "paths": [
       "gateway/platforms/weixin.py",
@@ -4364,7 +4366,8 @@
     "absorbed_date": null,
     "surfaces": [
       "discord"
-    ]
+    ],
+    "coverage_gap": "Nothing checks that the backfill is started: with the adapter_self._backfill_missed_messages() task in the on_ready handler of plugins/platforms/discord/adapter.py replaced by a no-op, no registered test turned red (t_11272f83, 2026-12-22). ACTION: end-to-end canary, on_ready starts the backfill and a message sent during the restart is answered."
   },
   {
     "feature": "Discord text: backticked URLs clickable, tail-preserving split caps",
@@ -4697,7 +4700,10 @@
       "tests/hermes_cli/test_kanban_pause_hold_fwa.py",
       "tests/hermes_cli/test_kanban_pause_hold_soft.py",
       "tests/hermes_cli/test_kanban_pause_hold_stale.py",
-      "tests/tui_gateway/test_kanban_dispatch_pause_web.py"
+      "tests/tui_gateway/test_kanban_dispatch_pause_web.py",
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_drained_pin_wait_posts_one_logs_line_after_15_min",
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_drained_pin_latch_survives_a_tick_the_card_is_missing_from",
+      "tests/hermes_cli/test_kanban_worker_pool.py::test_unknown_pin_blocks_the_card_naming_the_accepted_spellings"
     ],
     "paths": [
       "gateway/kanban_watchers_common.py",
@@ -4729,7 +4735,46 @@
       "tests/hermes_cli/test_kanban_superseded_open.py",
       "tests/hermes_cli/test_kanban_survivor.py",
       "tests/hermes_cli/test_kanban_superseded_content.py",
-      "tests/hermes_cli/test_kanban_carry_background.py",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_tick_starts_the_carry_and_returns_while_it_copies",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_one_shot_tick_carries_inline",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_interrupted_copy_is_resumable_named_and_resumed",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_dispatcher_restart_mid_carry_cleans_the_other_host",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_no_room_refuses_before_copying_naming_host_and_both_numbers",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_checkout_whose_git_dir_does_not_travel_is_refused_and_keeps_the_capped_rule",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_checkout_rooted_at_the_workspace_whose_git_dir_does_not_travel_is_refused",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_the_carry_lock_is_held_from_the_start_until_the_finalize",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_sync_carry_whose_claim_is_skipped_does_not_strand_its_lock",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_kept_sync_carry_is_refreshed_in_a_process_that_never_started_a_background_one",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_finished_copy_that_waited_is_refreshed_before_the_claim",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_stale_staging_is_left_alone_while_its_host_lock_is_held",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_finalize_into_a_nonempty_workspace_never_writes_through_a_symlink",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_kill_switch_restores_the_capped_in_tick_carry",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_caps_knob_parsing",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_linked_worktree_of_a_repo_outside_the_workspace_is_rebuilt_with_its_state",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_nested_checkout_with_a_detached_head_is_rebuilt_detached",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_checkout_with_most_tracked_files_absent_is_rebuilt_with_them_absent",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_clone_borrowing_objects_through_alternates_is_rebuilt_self_contained",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_checkout_with_no_usable_origin_rides_a_full_bundle",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_one_shot_tick_never_copies_past_the_old_caps_under_the_tick_lock",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_one_shot_copy_steps_are_bounded_by_the_old_timeout",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_finished_copy_is_claimed_even_when_ticks_are_further_apart_than_fresh_s",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_finalize_into_a_nonempty_workspace_copies_a_file_of_equal_size_and_mtime",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_default_path_a_carried_card_reruns_on_the_carry_host_and_is_never_carried_again",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_default_path_a_shared_workspace_is_never_carried",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_default_path_a_failed_finalize_is_a_spawn_failure_never_an_empty_dir_run",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_workspace_admission_refuses_starts_no_carry",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_staging_dir_left_by_an_earlier_carry_is_removed_when_admission_refuses",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_failed_staging_remove_records_nothing_and_is_retried",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_staging_copy_is_kept_when_the_source_workspace_is_gone",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_the_carry_gate_admits_the_path_it_copies",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_refresh_whose_submit_raises_is_not_handed_over_as_done",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_finalize_replaces_a_symlinked_workspace_path_never_writes_through_it",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_modified_file_with_the_size_and_mtime_of_head_arrives_modified",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_local_origin_the_host_cannot_clone_falls_back_to_the_full_bundle",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_the_mirror_warm_fetch_survives_a_branch_checked_out_by_another_workspace",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_full_bundle_records_what_the_host_lacked",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_refreshed_rebuild_drops_an_ignored_file_deleted_on_the_studio",
+      "tests/hermes_cli/test_kanban_carry_background.py::test_a_rebuilt_checkout_that_tracks_a_submodule_is_refused",
       "tests/hermes_cli/test_kanban_external_survivor.py",
       "tests/hermes_cli/test_kanban_external_survivor_tripwire.py",
       "tests/hermes_cli/test_kanban_routed_pr_survivor_gate.py",
@@ -4783,7 +4828,7 @@
     "surfaces": [
       "kanban"
     ],
-    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_complete, hermes_cli/kanban_ops.py::_cmd_reclaim_workspaces, hermes_cli/kanban_parser.py::_base_check_setup, hermes_cli/kanban_parser.py::_clone_setup, hermes_cli/kanban_db_workspace.py::_cleanup_worktree_workspace. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83."
+    "coverage_gap": "Removing the feature at these places turned no registered test red (t_11272f83, 2026-12-22): hermes_cli/kanban.py::_cmd_complete, hermes_cli/kanban_ops.py::_cmd_reclaim_workspaces, hermes_cli/kanban_parser.py::_base_check_setup, hermes_cli/kanban_parser.py::_clone_setup, hermes_cli/kanban_db_workspace.py::_cleanup_worktree_workspace. ACTION: end-to-end canary, see fork-feature-audit.md on card t_11272f83. Left out by name: tests/hermes_cli/test_kanban_carry_background.py::test_over_the_old_caps_is_carried (timing test, not a canary: it goes red on a loaded host) and test_three_gib_120k_entries_is_carried_and_the_tick_returns_fast in the same file (opt-in, skips unless CARRY_BIG_FIXTURE=1)."
   },
   {
     "feature": "Kanban PR handoff gates: open PR is review, freshness, one card per PR, head drift, draft hold, after-merge edges",
@@ -5059,7 +5104,29 @@
       "tests/hermes_cli/test_kanban_linear_active_first.py",
       "tests/hermes_cli/test_kanban_linear_append.py",
       "tests/hermes_cli/test_kanban_linear_b2.py",
-      "tests/hermes_cli/test_kanban_linear_checkpoint.py",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_missing_secure_io_does_not_open_or_create_witness",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_rebuild_refuses_without_secure_lock",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_actual_cli_detects_omission_and_coherent_alterations",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_pending_local_change_dry_run_resume_and_old_view",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_wrong_scope_and_legacy_no_checkpoint",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_interrupted_activation",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_checkpoint_person_refresh",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_checkpoint_retained_rotation",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_checkpoint_dry_optout",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_default_off_keeps_raw_writes",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_process_death_before_or_after_commit_keeps_checkpoint_pending",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_rebuild_rechecks_after_provider_inventory",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_two_publishers_cannot_publish_while_writer_has_pending_change",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_unenrol_and_reenrol_rotate_incarnation_and_refuse_old_db",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_opt_out_requires_a_retired_witness",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_db_file_alias_uses_canonical_witness_and_lock",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_reenrol_carries_only_proven_typed_removals",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_reenrol_relinked_removal_is_not_carried_as_tombstone",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_reenrol_legacy_comment_entry_gives_no_checkpoint_receipt",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_pending_witness_write_overhead_separate_from_publication",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_w7_stored_form_binds_source_and_human_drift",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_terminal_after_confirmation_is_not_silently_filtered_on_rotation",
+      "tests/hermes_cli/test_kanban_linear_checkpoint.py::test_unseen_remote_edit_negative_control",
       "tests/hermes_cli/test_kanban_linear_comment_index.py::test_roundtrip_2154_same_identities",
       "tests/hermes_cli/test_kanban_linear_comment_index.py::test_empty_and_dense",
       "tests/hermes_cli/test_kanban_linear_comment_index.py::test_decode_refusals",
@@ -5138,7 +5205,8 @@
     "absorbed_date": null,
     "surfaces": [
       "kanban"
-    ]
+    ],
+    "coverage_gap": "Left out by name: tests/hermes_cli/test_kanban_linear_checkpoint.py::test_checkpoint_projection_overhead_336_cards_12239_comments (timing test, not a canary: it goes red on a loaded host). The other tests of that file are registered by name."
   },
   {
     "feature": "Kanban card ownership: board selection, home index and moves, closeout, continuation, obligations, live comments",
@@ -6015,7 +6083,8 @@
       "tests/tui_gateway/test_desktop_auto_resume.py",
       "tests/hermes_state/test_session_list_denorm_acceptance.py",
       "tests/test_hermes_state_core.py",
-      "tests/test_hermes_state_maintenance.py::TestCompressionChainProjection"
+      "tests/test_hermes_state_maintenance.py::TestCompressionChainProjection",
+      "tests/hermes_state/test_archive_retires_routing.py"
     ],
     "paths": [
       "gateway/run_turn_runner.py",
