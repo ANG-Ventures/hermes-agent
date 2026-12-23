@@ -260,7 +260,7 @@ def test_hermes_config_blocked_through_the_home_spelling(tmp_path, monkeypatch):
 
 def test_script_with_an_option_after_the_pkill_pattern_is_not_written(shared):
     script = shared.with_name("stop.sh")
-    result = json.loads(write_file_tool(str(script), "#!/bin/bash\npkill -f worker -U bob\n", task_id="agentA"))
+    result = json.loads(write_file_tool(str(script), "#!/usr/bin/env bash\npkill -f worker -U bob\n", task_id="agentA"))
     assert "pkill" in result.get("error", ""), result
     assert not script.exists()
 

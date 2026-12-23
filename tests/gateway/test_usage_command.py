@@ -342,7 +342,7 @@ class TestUsageLastTurnSnapshot:
         runner = _make_runner(SK)
         runner.session_store.persistence = _handle(session=SimpleNamespace(
             billing_provider=None, billing_base_url=None))
-        runner.session_store.persistence.aio.usage.get_last_turn_usage = AsyncMock(return_value={
+        runner.session_store.persistence.aio.fork.get_last_turn_usage = AsyncMock(return_value={
             "input_tokens": 120_000,
             "output_tokens": 8_000,
             "cache_read_tokens": 110_000,
@@ -380,7 +380,7 @@ class TestUsageLastTurnSnapshot:
         runner = _make_runner(SK)
         runner.session_store.persistence = _handle(session=SimpleNamespace(
             billing_provider=None, billing_base_url=None))
-        runner.session_store.persistence.aio.usage.get_last_turn_usage = AsyncMock(return_value=None)
+        runner.session_store.persistence.aio.fork.get_last_turn_usage = AsyncMock(return_value=None)
         session_entry = MagicMock()
         session_entry.session_id = "sess-nosnap"
         runner.session_store.get_or_create_session.return_value = session_entry
@@ -725,3 +725,19 @@ async def test_private_account_usage_withholds_on_a_non_boolean_value(monkeypatc
     runner, event, fetched, _ = _private_usage_runner(
         monkeypatch, tmp_path, "group", config_text='privacy:\n  private_account_usage: "false"\n')
     assert "direct message" in await runner._handle_usage_command(event()) and fetched == []
+
+
+@pytest.mark.asyncio
+async def test_the_store_answers_the_last_turn_read_the_usage_command_makes(tmp_path):
+    """The tests above mock this read, so a move of the verb would only empty the card (its error is swallowed)."""
+    import inspect
+
+    from gateway.slash_commands import GatewaySlashCommandsMixin
+    from persistence_assembly import open_persistence, profile_scope
+
+    assert "store.aio.fork.get_last_turn_usage(" in inspect.getsource(GatewaySlashCommandsMixin._handle_usage_command)
+    store = open_persistence(profile_scope(home=tmp_path))
+    try:
+        assert await store.aio.fork.get_last_turn_usage("no-such-session") is None
+    finally:
+        store.close()

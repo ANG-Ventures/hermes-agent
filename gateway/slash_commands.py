@@ -3373,7 +3373,7 @@ class GatewaySlashCommandsMixin(
         store = getattr(self, "persistence", None)
         if store is not None:
             try:
-                thin_snap = await store.aio.usage.get_last_turn_usage(session_entry.session_id)
+                thin_snap = await store.aio.fork.get_last_turn_usage(session_entry.session_id)
             except Exception:
                 thin_snap = None
         try:
