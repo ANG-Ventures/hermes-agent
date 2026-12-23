@@ -20,6 +20,7 @@ copy/move/rename/open-for-write of either half outside this module and the store
                              db with an empty one: the restored file's runtime is adopted on the
                              next load, never mixed with the live rows.
   restore_members(...)       same, from archive members (``hermes import``).
+  remove(home)               both halves of ``home``'s live store deleted, one lock section.
   publish_definitions(...)   a definition-only edit of the live jobs (read+edit+save, one lock).
   scrub(staged_root)         export/import rule for a STAGED tree: fold every cron db into its
                              jobs.json, then drop every ``runtime_state.db*`` (binary,
@@ -419,12 +420,16 @@ def _publish_jobs(cj, jobs_file: Path, raw: bytes) -> None:
     cj._record_load_stamp(None)
 
 
-def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path) -> List[str]:
+def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
+                    prepare: Optional[Callable[[Path], None]] = None) -> List[str]:
     """``hermes import``: restore a pair given as archive members. *members* maps ``jobs.json`` /
     ``runtime_state.db`` to a callable returning a readable binary stream. Sidecars are never
-    passed (an archived -wal describes another image). Staged privately, then ``restore``."""
+    passed (an archived -wal describes another image). Staged privately, then ``restore``.
+    *prepare*, when given, edits the staged store first (its argument is the staged HOME, the pair
+    is under ``cron/``): ``hermes import --routines-paused`` pauses the jobs there."""
     with tempfile.TemporaryDirectory(prefix="hermes-cron-import-") as tmp:
-        staged = Path(tmp)
+        staged = Path(tmp) / CRON_DIR
+        staged.mkdir(mode=0o700)
         for name in (JOBS_NAME, DB_NAME):
             opener = members.get(name)
             if opener is None:
@@ -432,7 +437,19 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path) -> 
             fd = os.open(str(staged / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with opener() as src, os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
+        if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
+            prepare(Path(tmp))
         return restore(staged, home)
+
+
+def remove(home: Path) -> None:
+    """Remove *home*'s store, BOTH halves, under its lock (``hermes import --keep-host`` of an archive
+    that carries no cron store). A stray copy beside the db is kept."""
+    live = Path(home) / CRON_DIR
+    with lock(home):
+        with contextlib.suppress(FileNotFoundError):
+            (live / JOBS_NAME).unlink()
+        _unlink_created_db(live / DB_NAME)
 
 
 # --- exports ------------------------------------------------------------------------------
