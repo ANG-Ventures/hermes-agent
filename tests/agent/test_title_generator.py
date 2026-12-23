@@ -22,7 +22,7 @@ from persistence.conversation.sessions import MAX_TITLE_LENGTH, TitleSource
 from tests.fakes.fake_llm_provider import Error, Raw, Text
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import storage_handle
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 class TestGenerateTitle:
@@ -1017,15 +1017,15 @@ class TestDerivedOnlyPlatforms:
     @staticmethod
     def _run(tmp_path, platform, listed, expect_call=False):
         cfg = {"auxiliary": {"title_generation": {"derived_only_platforms": listed}}}
-        db = SessionDB(tmp_path / "state.db")
-        db.create_session(session_id="sess-1", source=platform or "cli")
+        db = storage_handle(tmp_path)
+        seed_session(db, "sess-1", platform or "cli")
         with patch("hermes_cli.config.load_config", return_value=cfg), \
              patch("hermes_cli.config.load_config_readonly", return_value=cfg), \
              patch("agent.title_generator.auto_title_session") as mock_auto:
             import threading
             called = threading.Event()
             mock_auto.side_effect = lambda *a, **k: called.set()
-            maybe_auto_title(db, "sess-1", "fix the flaky auth test in login", [], platform=platform)
+            maybe_auto_title(MagicMock(), "sess-1", "fix the flaky auth test in login", [], platform=platform, persistence=db)
             called.wait(timeout=5 if expect_call else 0.2)  # event wait, not a fixed nap
         return db, mock_auto
 
@@ -1033,8 +1033,8 @@ class TestDerivedOnlyPlatforms:
     def test_listed_platform_keeps_derived_title_and_skips_model(self, tmp_path, platform):
         db, mock_auto = self._run(tmp_path, platform, ["api_server", "kanban"])
         mock_auto.assert_not_called()
-        assert db.get_session_title("sess-1") == "fix the flaky auth test in login"
-        assert db.get_session_title_source("sess-1") == "derived"
+        assert db.sessions.get_title("sess-1") == "fix the flaky auth test in login"
+        assert db.sessions.get_title_source("sess-1") is TitleSource.DERIVED
 
     @pytest.mark.parametrize("platform,listed", [
         ("cli", ["api_server", "kanban"]), ("discord", "api_server"), (None, ["api_server"]),
