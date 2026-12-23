@@ -34,7 +34,7 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = SessionDB(db_path=tmp_path / "state.db")
     session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    session_store._db = db
+    session_store.test_db = db  # the same state.db the store opens; rows are seeded and read through it
     hermes_undo._session_db = db
     hermes_undo.clear_state()
     yield session_store
@@ -79,13 +79,13 @@ def test_undo_refuses_while_turn_draining(store):
     """AC7: a not-done drain task makes /undo refuse WITHOUT rewinding."""
     src = _source("draining")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
     runner._draining_turns = {build_session_key(src): _FakeTask(done=False)}
 
-    before = store._db.get_messages(entry.session_id, include_inactive=False)
+    before = store.test_db.get_messages(entry.session_id, include_inactive=False)
     msg = asyncio.run(runner._handle_undo_command(_event("/undo", src)))
-    after = store._db.get_messages(entry.session_id, include_inactive=False)
+    after = store.test_db.get_messages(entry.session_id, include_inactive=False)
 
     # Refusal message, and the transcript was NOT rewound (same active rows).
     assert "still finishing" in msg or "can't run yet" in msg
@@ -96,7 +96,7 @@ def test_undo_refuses_while_turn_draining(store):
 def test_redo_refuses_while_turn_draining(store):
     src = _source("draining-redo")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
     runner._draining_turns = {build_session_key(src): _FakeTask(done=False)}
 
@@ -109,7 +109,7 @@ def test_undo_proceeds_and_prunes_when_drain_done(store):
     """A done drain task is pruned on access and /undo proceeds normally."""
     src = _source("drain-done")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
     key = build_session_key(src)
     runner._draining_turns = {key: _FakeTask(done=True)}
@@ -126,7 +126,7 @@ def test_undo_proceeds_when_no_drain_registered(store):
     """Baseline: no drain marker → /undo behaves exactly as before."""
     src = _source("no-drain")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
     # no _draining_turns attribute at all → fail-safe path
 
@@ -138,7 +138,7 @@ def test_drain_guard_fails_open_on_error(store):
     """AC7 fail-open: a task whose done() raises must NOT wedge /undo."""
     src = _source("drain-raise")
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
     runner = _runner(store)
 
     class _BoomTask:
@@ -163,7 +163,7 @@ def test_stop_registers_only_a_not_done_drain(store):
     src = _source("cap")
     key = build_session_key(src)
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
 
     # --- case A: mid-flight task (a real /stop) → registers a drain ---
     from unittest.mock import MagicMock
@@ -219,7 +219,7 @@ def test_stop_sets_persist_superseded_on_live_agent(store):
     src = _source("supersede")
     key = build_session_key(src)
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
 
     live_agent = MagicMock()
     runner = _runner(store)
@@ -254,7 +254,7 @@ def test_reaper_direct_invalidate_leaves_persist_superseded_unset(store):
     src = _source("reaper")
     key = build_session_key(src)
     entry = store.get_or_create_session(src)
-    _seed(store._db, entry.session_id)
+    _seed(store.test_db, entry.session_id)
 
     live_agent = MagicMock()
     live_agent._persist_superseded = False

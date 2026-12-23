@@ -11,6 +11,7 @@ import json
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
+from tests.fixtures.storage_seed import seed_session
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
 
@@ -57,15 +58,14 @@ def _entry(
 
 def _seed_routes(store: SessionStore, entries: list[SessionEntry]) -> None:
     store.sessions_dir.mkdir(parents=True, exist_ok=True)
-    assert store._db is not None
     payloads = {}
     for entry in entries:
         payload = entry.to_dict()
         payloads[entry.session_key] = payload
-        store._db.save_gateway_routing_entry(
+        store.persistence.routing.upsert_routing_entry(
             entry.session_key,
             json.dumps(payload),
-            scope=store._routing_scope(),
+            routing_scope=store._routing_scope(),
         )
     (store.sessions_dir / "sessions.json").write_text(
         json.dumps(payloads, indent=2),
@@ -81,17 +81,15 @@ def test_phase0_old_never_persisted_route_heals_before_real_message(tmp_path, mo
     source = _source()
 
     seed = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert seed._db is not None
     key = seed._generate_session_key(source)
     stale_id = "never-persisted-stub"
     _seed_routes(
         seed,
         [_entry(key, stale_id, age=timedelta(days=2))],
     )
-    seed._db.close()
+    seed.close_all_db_handles()
 
     store = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert store._db is not None
     entry = store.get_or_create_session(source)
     store.append_to_transcript(
         entry.session_id,
@@ -100,9 +98,9 @@ def test_phase0_old_never_persisted_route_heals_before_real_message(tmp_path, mo
 
     observed = {
         "returned_never_persisted_id": entry.session_id == stale_id,
-        "session_row_exists": store._db.get_session(entry.session_id) is not None,
+        "session_row_exists": store.persistence.sessions.get(entry.session_id) is not None,
         "persisted_user_messages": len(
-            store._db.get_messages_as_conversation(entry.session_id)
+            store.load_transcript(entry.session_id)
         ),
         "pending_transcript_messages": len(
             store._dirty_transcripts.get(entry.session_id, [])
@@ -114,7 +112,7 @@ def test_phase0_old_never_persisted_route_heals_before_real_message(tmp_path, mo
         "persisted_user_messages": 1,
         "pending_transcript_messages": 0,
     }
-    store._db.close()
+    store.close_all_db_handles()
 
 
 def test_startup_reaps_only_old_inert_missing_rows_and_roundtrips_both_stores(
@@ -126,7 +124,6 @@ def test_startup_reaps_only_old_inert_missing_rows_and_roundtrips_both_stores(
     sessions_dir = home / "sessions"
 
     seed = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert seed._db is not None
     entries = [
         _entry("old-stub", "sid-old-stub", age=timedelta(days=2)),
         _entry("recent-stub", "sid-recent-stub", age=timedelta(minutes=1)),
@@ -150,12 +147,11 @@ def test_startup_reaps_only_old_inert_missing_rows_and_roundtrips_both_stores(
         ),
         _entry("live", "sid-live", age=timedelta(days=30)),
     ]
-    seed._db.create_session("sid-live", source="telegram")
+    seed_session(seed.persistence, "sid-live", "telegram")
     _seed_routes(seed, entries)
-    seed._db.close()
+    seed.close_all_db_handles()
 
     startup = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert startup._db is not None
     expected_keys = {
         "recent-stub",
         "legacy-with-message",
@@ -165,29 +161,28 @@ def test_startup_reaps_only_old_inert_missing_rows_and_roundtrips_both_stores(
     }
     assert {entry.session_key for entry in startup.snapshot_entries()} == expected_keys
     assert set(
-        startup._db.load_gateway_routing_entries(scope=startup._routing_scope())
+        startup.persistence.routing.load_routing_entries(routing_scope=startup._routing_scope())
     ) == expected_keys
     assert (
         set(json.loads((sessions_dir / "sessions.json").read_text(encoding="utf-8")))
         - {"_README"}
     ) == expected_keys
-    startup._db.close()
+    startup.close_all_db_handles()
 
     # This gateway starts after cleanup, so it never holds old-stub in memory.
     # A subsequent full-index persist must not resurrect the deleted route in
     # either the authoritative SQLite table or the legacy JSON mirror.
     fresh = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert fresh._db is not None
     assert {entry.session_key for entry in fresh.snapshot_entries()} == expected_keys
     fresh.persist()
     assert set(
-        fresh._db.load_gateway_routing_entries(scope=fresh._routing_scope())
+        fresh.persistence.routing.load_routing_entries(routing_scope=fresh._routing_scope())
     ) == expected_keys
     assert (
         set(json.loads((sessions_dir / "sessions.json").read_text(encoding="utf-8")))
         - {"_README"}
     ) == expected_keys
-    fresh._db.close()
+    fresh.close_all_db_handles()
 
 
 def test_runtime_reaps_inert_missing_row_after_grace_without_restart(
@@ -200,15 +195,13 @@ def test_runtime_reaps_inert_missing_row_after_grace_without_restart(
     source = _source()
 
     seed = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert seed._db is not None
     key = seed._generate_session_key(source)
     stale_id = "stub-that-ages-in-process"
     route = _entry(key, stale_id, age=timedelta(minutes=1))
     _seed_routes(seed, [route])
-    seed._db.close()
+    seed.close_all_db_handles()
 
     store = SessionStore(sessions_dir=sessions_dir, config=_config())
-    assert store._db is not None
     # Load without routing a message: get_or_create_session intentionally bumps
     # updated_at, which is itself activity evidence and must protect the route.
     assert store.peek_session_id(key) == stale_id
@@ -220,8 +213,8 @@ def test_runtime_reaps_inert_missing_row_after_grace_without_restart(
         healed = store.get_or_create_session(source)
 
     assert healed.session_id != stale_id
-    assert store._db.get_session(healed.session_id) is not None
-    persisted = store._db.load_gateway_routing_entries(scope=store._routing_scope())
+    assert store.persistence.sessions.get(healed.session_id) is not None
+    persisted = store.persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
     assert set(persisted) == {key}
     assert json.loads(persisted[key])["session_id"] == healed.session_id
-    store._db.close()
+    store.close_all_db_handles()

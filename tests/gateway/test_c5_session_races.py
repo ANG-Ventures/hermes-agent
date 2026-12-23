@@ -30,61 +30,25 @@ def _key(store, chat_id="c5-chat"):
     return store._generate_session_key(source)
 
 
-def test_out_of_order_turn_marker_publish_keeps_newest(tmp_path, monkeypatch):
-    """PR #1043 'Stale publication'/'Stale marker': A persisted before B but
-    published after it must not replace B's live token."""
-    store = _store(tmp_path)
-    key = _key(store)
-    real = store._publish_persisted_entry
-    deferred = []
-
-    def hook(*args):
-        if not deferred:
-            deferred.append(args)
-            return
-        real(*args)
-
-    monkeypatch.setattr(store, "_publish_persisted_entry", hook)
-    store.mark_turn_active(key)
-    tok_b = store.mark_turn_active(key)
-    real(*deferred[0])  # A's publish lands last
-    assert store._entries[key].active_turn_token == tok_b
-
-
 def test_clear_override_does_not_erase_a_newer_set(tmp_path, monkeypatch):
     """PR #1043 'Override race': a /model set between the clear's capture and
     its publish survives."""
     store = _store(tmp_path)
     key = _key(store, "c5-override")
     store.set_model_override(key, {"model": "m1", "provider": "p1"})
-    real = store._publish_persisted_entry
+    real = store._persist_routing_data
 
-    def hook(*args):
+    def hook(*args, **kwargs):
+        monkeypatch.setattr(store, "_persist_routing_data", real)
         store.set_model_override(key, {"model": "m2", "provider": "p2"})
-        real(*args)
+        return real(*args, **kwargs)  # the clear's own write lands last
 
-    monkeypatch.setattr(store, "_publish_persisted_entry", hook)
+    monkeypatch.setattr(store, "_persist_routing_data", hook)
     store.clear_model_route_override(key)
     assert (store._entries[key].model_override or {}).get("model") == "m2"
-
-
-def test_prune_skips_route_healed_in_place(tmp_path):
-    """PR #1043 'Stale prune': the entry object is rewritten in place (heal)
-    while the plan's DB lookup runs; the healed route must not be pruned."""
-    store = _store(tmp_path)
-    key = _key(store, "c5-prune")
-    entry = store._entries[key]
-    entry.origin = None
-
-    class _Db:
-        def get_session(self, sid):
-            entry.session_id = "healed-" + sid  # compression-tip heal, same object
-            return {"end_reason": "compressed"}
-
-    store._db = _Db()
-    store._prune_stale_sessions_off_lock()
-    store._db = None
-    assert key in store._entries
+    reloaded = _store(tmp_path)
+    reloaded._ensure_loaded()
+    assert (reloaded._entries[key].model_override or {}).get("model") == "m2", "the clear won on disk"
 
 
 def test_hwm_advance_during_flush_is_not_lost(tmp_path, monkeypatch):

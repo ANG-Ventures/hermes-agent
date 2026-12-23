@@ -18,7 +18,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.routing_identity import SessionKeyConflict, assert_unique_routing_entries
 from gateway.session import SessionEntry, SessionSource, SessionStore, build_session_key
-from hermes_state import SessionDB
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 ROOM = "!Nx7room:angventures.io"
 NICK, DREW = "@nickabarca:angventures.io", "@ajbartle88:angventures.io"
@@ -38,7 +39,8 @@ def _src(chat_type, user=NICK):
 
 def _store(tmp_path, config=None, backend="sqlite"):
     store = SessionStore(tmp_path, config or _config())
-    store._db = SessionDB(tmp_path / "state.db") if backend == "sqlite" else None
+    if backend != "sqlite":
+        store._db = None
     return store
 
 
@@ -46,17 +48,15 @@ def _seed(tmp_path, entries, backend="sqlite", config=None):
     """Pre-existing routes from an older release, written straight to disk (not via the guard)."""
     data = {e.session_key: e.to_dict() for e in entries}
     (tmp_path / "sessions.json").write_text(json.dumps(data))
-    db = SessionDB(tmp_path / "state.db") if backend == "sqlite" else None
-    if db:
+    store = _store(tmp_path, config, backend)
+    if backend == "sqlite":
         now = datetime.now().timestamp()
-        db._execute_write(lambda conn: conn.executemany(
+        raw_holder(store.persistence)._execute_write(lambda conn: conn.executemany(
             "INSERT INTO gateway_routing(scope, session_key, entry_json, updated_at) VALUES (?, ?, ?, ?)",
             [(str(tmp_path.resolve()), k, json.dumps(v), now) for k, v in data.items()],
         ))
         for e in entries:
-            db.create_session(e.session_id, source="matrix")
-    store = SessionStore(tmp_path, config or _config())
-    store._db = db
+            seed_session(store.persistence, e.session_id, "matrix")
     return store
 
 
@@ -125,7 +125,6 @@ def test_dm_that_gains_a_member_continues_the_same_session(tmp_path, backend):
 
     # Durable: a fresh load sees exactly the folded route.
     reloaded = SessionStore(tmp_path, _config())
-    reloaded._db = store._db
     assert {e.session_key: e.session_id for e in reloaded.snapshot_entries()} == {GROUP_KEY: first.session_id}
 
 
