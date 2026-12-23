@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 from hermes_state import SessionDB
@@ -32,13 +34,16 @@ def test_rewind_can_target_assistant_when_role_requirement_disabled(db):
     assert [m["id"] for m in db.get_messages("s1")] == [user]
 
 
-def test_rewound_ids_include_only_rows_flipped_from_active_to_inactive(db):
+def test_rewound_ids_include_only_rows_flipped_from_active_to_inactive(db, tmp_path):
     db.create_session("s1", source="cli")
     db.append_message("s1", "user", "u1")
     target = db.append_message("s1", "assistant", "a1")
     inactive_hole = db.append_message("s1", "user", "u2")
     active_tail = db.append_message("s1", "assistant", "a2")
-    db._conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (inactive_hole,))
+    raw = sqlite3.connect(tmp_path / "state.db")
+    with raw:
+        raw.execute("UPDATE messages SET active = 0 WHERE id = ?", (inactive_hole,))
+    raw.close()
 
     result = db.rewind_to_message("s1", target, require_user_role=False)
 

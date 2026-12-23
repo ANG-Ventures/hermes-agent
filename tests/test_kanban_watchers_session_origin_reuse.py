@@ -11,8 +11,9 @@ import pytest
 
 import gateway.kanban_watchers as kw
 import hermes_state
-import hermes_state_registry
-from hermes_state import SessionDB
+from persistence.sqlite import _registry
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 ORIGINS = {
@@ -24,19 +25,14 @@ ORIGINS = {
 
 @pytest.fixture
 def seeded_state_db():
-    db = SessionDB()
-    try:
+    with open_persistence(profile_scope(), eager=True) as store:
         for sid, origin in ORIGINS.items():
-            db.create_session(sid, "telegram")
-            db.record_gateway_session_peer(
-                sid, source="telegram", session_key=f"key-{sid}", chat_id=origin["chat_id"],
-                origin_json=json.dumps(origin))
-        db.create_session("sess-no-origin", "cli")
-    finally:
-        db.close()
+            seed_session(store, sid, "telegram", session_key=f"key-{sid}", chat_id=origin["chat_id"],
+                         origin_json=json.dumps(origin))
+        seed_session(store, "sess-no-origin", "cli")
     # Relative to whatever an earlier test in this worker left in the process-wide registry
     # (other paths); every assertion below is a delta from this baseline.
-    yield hermes_state_registry.stats()
+    yield _registry.stats()
 
 
 def _ids(n=100):
@@ -53,13 +49,13 @@ def test_warmed_reader_constructs_no_sessiondb_and_matches_per_call(seeded_state
     try:
         kw._session_origin("sess-0")  # warm-up: the one open
         inits = {"n": 0}
-        real_init = SessionDB.__init__
+        real_init = hermes_state._SessionDB.__init__
 
         def counting_init(self, *a, **k):
             inits["n"] += 1
             return real_init(self, *a, **k)
 
-        monkeypatch.setattr(hermes_state.SessionDB, "__init__", counting_init)
+        monkeypatch.setattr(hermes_state._SessionDB, "__init__", counting_init)
         got = [kw._session_origin(sid) for sid in _ids()]
         assert inits["n"] == 0
         assert got == expected
@@ -67,11 +63,11 @@ def test_warmed_reader_constructs_no_sessiondb_and_matches_per_call(seeded_state
         kw._ORIGIN_READER.reset(token)
         reader.close()
     # Every reference the reader took is returned.
-    assert hermes_state_registry.stats()["live_generations"] == seeded_state_db["live_generations"]
+    assert _registry.stats()["live_generations"] == seeded_state_db["live_generations"]
 
 
 def test_reader_shares_the_registry_handle_the_gateway_store_holds(seeded_state_db):
-    held = hermes_state_registry.acquire()  # stands in for the runner's session store
+    held = open_persistence(profile_scope(), eager=True)  # stands in for the runner's session store
     reader = kw._SessionOriginReader()
     try:
         token = kw._ORIGIN_READER.set(reader)
@@ -79,12 +75,12 @@ def test_reader_shares_the_registry_handle_the_gateway_store_holds(seeded_state_
             assert kw._session_origin("sess-3") == ORIGINS["sess-3"]
         finally:
             kw._ORIGIN_READER.reset(token)
-        assert list(reader._dbs.values()) == [held]
-        assert hermes_state_registry.stats()["total_refcounts"] == seeded_state_db["total_refcounts"] + 2
+        # Two handles, one open store file: the reader opened nothing of its own.
+        assert _registry.stats()["live_generations"] == seeded_state_db["live_generations"] + 1
     finally:
         reader.close()
-        hermes_state_registry.release(held)
-    assert hermes_state_registry.stats()["live_generations"] == seeded_state_db["live_generations"]
+        held.close()
+    assert _registry.stats()["live_generations"] == seeded_state_db["live_generations"]
 
 
 def test_notifier_watcher_sets_reader_for_collect_and_closes_it(seeded_state_db, monkeypatch):
@@ -101,7 +97,7 @@ def test_notifier_watcher_sets_reader_for_collect_and_closes_it(seeded_state_db,
     assert seen["origin"] == ORIGINS["sess-1"]
     assert seen["reader"]._dbs == {}
     assert kw._ORIGIN_READER.get() is None
-    assert hermes_state_registry.stats()["live_generations"] == seeded_state_db["live_generations"]
+    assert _registry.stats()["live_generations"] == seeded_state_db["live_generations"]
 
 
 def test_lookup_racing_close_releases_its_handle(seeded_state_db):
@@ -110,13 +106,13 @@ def test_lookup_racing_close_releases_its_handle(seeded_state_db):
     ``get_session`` still answers, but every reference it takes is released before it returns."""
     reader = kw._SessionOriginReader()
     reader.close()
-    before = hermes_state_registry.stats()
+    before = _registry.stats()
     token = kw._ORIGIN_READER.set(reader)
     try:
         assert kw._session_origin("sess-3") == ORIGINS["sess-3"]
     finally:
         kw._ORIGIN_READER.reset(token)
     assert reader._dbs == {}, "a closed reader caches nothing"
-    after = hermes_state_registry.stats()
+    after = _registry.stats()
     assert after["total_refcounts"] == before["total_refcounts"]
     assert after["live_generations"] == before["live_generations"]
