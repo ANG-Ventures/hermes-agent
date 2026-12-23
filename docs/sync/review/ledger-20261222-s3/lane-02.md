@@ -1,7 +1,7 @@
 # Lane 02 (build-tests), card t_96faeb3c
 
 28 files / 42 hunks resolved, 2 extra edits. Conflict fingerprint matched the brief (cfc9b604f4d8...). Base 3307790714c3, theirs 8868ca718caa.
-The commit is not buildable alone.
+The commit is not buildable alone. A second commit on the branch only corrects this ledger and the manifest's follow-up list (no force-push allowed).
 
 ## Files
 
@@ -51,7 +51,7 @@ None of these tests was checked by reverting the fork behaviour.
 
 - Reasoning efforts max and ultra in batch_runner: tests/test_batch_runner_checkpoint.py.
 - Served secrets masked in logs: tests/agent/test_redact_served_replies_logs.py.
-- `hermes_yaml.compose` for in-place config edits: tests/hermes_cli/test_config_set_preserves_comments.py.
+- NO-GUARD: `hermes_yaml.compose` for in-place config edits. tests/hermes_cli/test_config_set_preserves_comments.py covers it only once hermes_cli/config.py calls it again, see the lane 03 follow-up.
 - `UV_LINK_MODE` passed through: tests/pm/test_index_bridging.py.
 - browser-harness lease commit: tests/tools/test_browser_use_lease_contract.py.
 - Discord rate-limit headers in the stand-in: tests/plugins/platforms/test_discord_standalone_rate_limit.py names `_bucket_headers`.
@@ -68,6 +68,7 @@ None of these tests was checked by reverting the fork behaviour.
 - FOLLOWUP: `gateway/session_persistence.py`, _settle_loaded_routes, line 760. lane 34 (seen in its wip branch ec327fa3f83e, may be fixed in the final one): it calls `self._seed_chat_model_pins(entries)`, but gateway/session.py only defines `_seed_chat_model_pins_locked(self)`. The gateway dies at boot. Add the method or call the existing one.
 - FOLLOWUP: `uv.lock`, whole file. assembler: regenerate with `uv lock` (uv 0.13.5) after pyproject.toml is in. It resolves: browser-harness goes to the fork's 0.1.13 commit, mem0ai 2.0.10 and its dependencies are added, pyyaml 6.0.4 becomes 6.0.3.
 - FOLLOWUP: `tests/_fixtures/provider_registry_isolation.py`, whole file. assembler: take lane 20's version. Lane 02's wip branch had an equivalent edit; it is not in this branch.
+- FOLLOWUP: `hermes_cli/config.py`, line 3076 in lane 03's branch, the in-place scalar edit. lane 03: it builds its own `YAML(typ="safe", pure=True).compose(text)` with the comment "hermes_yaml has no composer". hermes_yaml.py does have one: lane 02 kept the fork's `compose`, which also sets YAML 1.1. Call `hermes_yaml.compose(text)` as the fork does; otherwise `compose` has no caller.
 
 ## Decisions
 

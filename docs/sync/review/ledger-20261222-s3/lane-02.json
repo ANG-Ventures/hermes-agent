@@ -54,6 +54,11 @@
    "file": "tests/_fixtures/provider_registry_isolation.py",
    "where": "whole file",
    "change": "assembler: take lane 20's version. Lane 02's wip branch had an equivalent edit; it is not in this branch."
+  },
+  {
+   "file": "hermes_cli/config.py",
+   "where": "line 3076 in lane 03's branch, the in-place scalar edit",
+   "change": "lane 03: it builds its own `YAML(typ=\"safe\", pure=True).compose(text)` with the comment \"hermes_yaml has no composer\". hermes_yaml.py does have one: lane 02 kept the fork's `compose`, which also sets YAML 1.1. Call `hermes_yaml.compose(text)` as the fork does; otherwise `compose` has no caller."
   }
  ]
 }
