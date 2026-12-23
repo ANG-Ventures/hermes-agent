@@ -320,6 +320,25 @@ def test_pool_host_keeps_a_file_that_lands_after_the_check(db, tmp_path, monkeyp
     assert (ws / "a" / "late").exists() and "removal failed" in _held(db)
 
 
+def test_pool_host_removal_stays_inside_the_tree_when_a_parent_becomes_a_link(db, tmp_path, monkeypatch):
+    ws, other = tmp_path / "ws", tmp_path / "other"
+    (ws / "a" / "b").mkdir(parents=True)
+    (other / "b").mkdir(parents=True)
+    anchor = "    if not held:\n"
+    assert ks._REMOTE_REMOVE.count(anchor) == 1
+    monkeypatch.setattr(ks, "_REMOTE_REMOVE", ks._REMOTE_REMOVE.replace(anchor, anchor + f'''\
+        real = os.rmdir
+        def rmdir(*a, **k):
+            os.rmdir = real
+            os.rename(p + '/a', p + '/moved')
+            os.symlink({str(other)!r}, p + '/a')
+            real(*a, **k)
+        os.rmdir = rmdir
+'''))
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (other / "b").is_dir() and "removal failed" in _held(db)
+
+
 @pytest.mark.parametrize("old,new", [("os.listdir('/proc')", "['self']"), ("'/proc/self'", "'/nonexistent'")])
 def test_pool_host_without_a_process_answer_keeps_the_tree(db, tmp_path, monkeypatch, old, new):
     ws = tmp_path / "ws"

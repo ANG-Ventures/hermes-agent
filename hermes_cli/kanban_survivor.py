@@ -4180,8 +4180,10 @@ try:
         held = 'unpreserved scratch files'
     held = held or busy(p)
     if not held:
-        for d, _dirs, _files in os.walk(p, topdown=False):
-            os.rmdir(d)
+        for _d, dirs, _files, fd in os.fwalk(p, topdown=False):  # by handle: a parent swapped for a link leads nowhere
+            for x in dirs:
+                os.rmdir(x, dir_fd=fd)
+        os.rmdir(p)
 except Exception as exc:
     held = f'removal failed: {exc}'
 if held:
