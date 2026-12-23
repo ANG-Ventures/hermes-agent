@@ -28,7 +28,6 @@ BOARD_MARKERS = ("kanban.db", "kanban_db_path", "_board_db_path", "list_boards",
 KNOWN_UNTRACKED: dict[tuple[str, str], int] = {
     ("gateway/kanban_wake_defer.py", "_session_source"): 1,  # o: profile state.db
     ("gateway/kanban_watchers_home.py", "session_home_target"): 1,  # o: state.db
-    ("hermes_cli/backup.py", "_query_ro_sqlite"): 1,  # B: backup verify reads every listed DB
     ("hermes_cli/kanban_archive_read.py", "_connect_ro"): 1,  # o: archive db
     ("hermes_cli/kanban_archive_read.py", "archived_rows"): 1,  # o: archive db
     ("hermes_cli/kanban_budget.py", "_board_task_ids"): 1,  # B
