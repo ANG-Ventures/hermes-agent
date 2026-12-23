@@ -15,6 +15,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from hermes_cli.sqlite_safe_read import connect_tracked
 from hermes_constants import get_default_hermes_root
 
 HEADER = "Dollars are list price (notional) and exclude operator chat time."
@@ -23,7 +24,7 @@ _TOKENS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
 
 
 def _open_ledger(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    conn = connect_tracked(f"{path.resolve().as_uri()}?mode=ro", tracking_path=path, uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -151,6 +152,7 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
                 for r in db.execute(
                     "SELECT turn_id FROM turns WHERE ts_start >= ? AND chat_id = ?", (since, card)):
                     turns.setdefault(r["turn_id"], None)
+                _add_delegated(db, since, sessions.get(profile, {}), turns)
                 for turn_id, run in turns.items():
                     if turn_id not in seen:
                         seen.add(turn_id)
@@ -158,6 +160,22 @@ def card_cost(card: str, history: list, spawned: set[int], root: Path | None = N
         except sqlite3.Error as exc:
             unreadable.append(f"{path}: {exc}")
     return {"runs": runs, "outside": outside, "unreadable": unreadable}
+
+
+def _add_delegated(db: sqlite3.Connection, since: float, sessions: dict, turns: dict) -> None:
+    """Add ``delegate_task`` children: their rows name only the parent session, in ``parent_turn_id``."""
+    parents = {turn_id.split(":", 1)[0]: run for turn_id, run in turns.items()} | sessions
+    children = db.execute(
+        "SELECT turn_id, parent_turn_id FROM turns WHERE ts_start >= ? AND parent_turn_id != ''", (since,)).fetchall()
+    grew = True
+    while grew:  # a grandchild names the child's session
+        grew = False
+        for row in children:
+            parent = str(row["parent_turn_id"]).split(":", 1)[0]
+            if row["turn_id"] not in turns and parent in parents:
+                turns[row["turn_id"]] = parents[parent]
+                parents.setdefault(row["turn_id"].split(":", 1)[0], parents[parent])
+                grew = True
 
 
 def _add_turn(db: sqlite3.Connection, turn_id: str, run: dict | None, runs: list[dict], outside: dict) -> None:
@@ -168,7 +186,8 @@ def _add_turn(db: sqlite3.Connection, turn_id: str, run: dict | None, runs: list
     parents = {c["parent_call_id"] for c in calls if c.get("parent_call_id") is not None}
     calls = [c for c in calls if c["seq"] not in parents]
     if run is None:
-        ts = (row or {}).get("ts_start") or 0
+        # a killed worker's turn has no row: its first call dates it
+        ts = (row or {}).get("ts_start") or min((c["ts"] for c in calls if c.get("ts")), default=0)
         held = [r for r in reversed(runs) if r["window"][0] <= ts <= r["window"][1]]
         # a run already started at ``ts`` beats the next one's leading slack
         run = next((r for r in held if r["start"] <= ts), held[0] if held else None)

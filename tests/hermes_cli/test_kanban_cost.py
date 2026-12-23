@@ -43,11 +43,12 @@ def world(tmp_path):
             state.execute("INSERT INTO messages VALUES (1,?,'user',?)", (sid, first))
             state.commit()
 
-        def turn(self, turn_id, ts, chat_id, model=SONNET, cost=None, status=None):
+        def turn(self, turn_id, ts, chat_id, model=SONNET, cost=None, status=None, parent=None):
             turns.execute(
                 "INSERT INTO turns (turn_id, ts_start, chat_id, model, provider, input_tokens, output_tokens,"
-                " cache_read, cache_write, cost_usd, cost_status) VALUES (?,?,?,?,'anthropic',1000,100,0,0,?,?)",
-                (turn_id, ts, chat_id, model, cost, status))
+                " cache_read, cache_write, cost_usd, cost_status, parent_turn_id)"
+                " VALUES (?,?,?,?,'anthropic',1000,100,0,0,?,?,?)",
+                (turn_id, ts, chat_id, model, cost, status, parent))
             turns.commit()
 
         def call(self, turn_id, seq, ts, model=SONNET, inp=1000, out=100, **extra):
@@ -133,6 +134,25 @@ def test_retry_keeps_its_recorded_session_and_boundary_turns_stay_in_their_run(w
 
     one = _usd(SONNET, 1000, 100)
     assert [r["cost"]["usd"] for r in world.cost()["runs"]] == pytest.approx([one, one])
+
+
+def test_delegated_children_and_grandchildren_count_toward_the_parents_run(world):
+    world.run(1, 1000)
+    world.turn("s1:a:1", 1001, CARD)
+    world.call("s1:a:1", 1, 1001)
+    for turn_id, parent in (("c1:a:1", "s1"), ("g1:a:1", "c1"), ("zz:a:1", "other")):
+        world.turn(turn_id, 1002, "", parent=parent)
+        world.call(turn_id, 1, 1002)
+    assert world.cost()["runs"][0]["cost"]["usd"] == pytest.approx(3 * _usd(SONNET, 1000, 100))
+
+
+def test_shared_session_call_with_no_turn_row_is_dated_by_the_call(world):
+    world.run(1, 1000, metadata={"worker_session_id": "s1"})
+    world.run(2, 1105, metadata={"worker_session_id": "s1"})
+    world.call("s1:a:1", 1, 1106)
+    report = world.cost()
+    assert report["runs"][1]["cost"]["usd"] == pytest.approx(_usd(SONNET, 1000, 100))
+    assert not report["outside"]["records"]
 
 
 def test_stored_partial_cost_marks_the_total_a_lower_bound(world):
