@@ -2347,8 +2347,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # did not queue itself makes the chain not the loop's own (t_1e82dd00).
         if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
                                          or getattr(pending_event, "_absorbed_person_input", False)):
-            # A deeper drained event is newer: its start time wins.
-            merged = {"goal_event_started_at": _followup_started_at, **merged, "goal_chain_not_self": True}
+            merged = {**merged, "goal_chain_not_self": True}
+        # When the chain's newest real event began (a goal turn or check-in is none): a deeper one is newer and wins.
+        if isinstance(merged, dict) and (not self._is_goal_continuation_event(pending_event)
+                                         or getattr(pending_event, "_absorbed_person_input", False)):
+            merged = {"goal_event_started_at": _followup_started_at, **merged}
         # ...and whether a person's input was among the drained turns: a wake drained behind the
         # loop's own continuation is judged as a wake, not as the person the chain never had.
         if isinstance(merged, dict) and (pending_event is None or queue_mgmt.is_person_item(self, pending_event)):

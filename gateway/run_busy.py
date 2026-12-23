@@ -1073,8 +1073,8 @@ class GatewayBusySessionMixin:
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
         if getattr(event_or_text, "_goal_round", None):
             return True
-        from hermes_cli.goals import is_goal_synthetic_text
-        return is_goal_synthetic_text(getattr(event_or_text, "text", event_or_text))
+        from hermes_cli.goals import is_goal_synthetic_event
+        return is_goal_synthetic_event(event_or_text)
 
     def _clear_goal_pending_continuations(self, session_key: str, adapter: Any) -> int:
         """Remove queued synthetic /goal continuations for one session; real /queue items are kept."""

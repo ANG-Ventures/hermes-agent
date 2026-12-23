@@ -148,6 +148,15 @@ def is_goal_synthetic_text(text: Any) -> bool:
     return t.startswith(("[Continuing toward your standing goal]\nGoal:", GOAL_GATE_FAILED_PREFIX, GOAL_CHECKIN_PREFIX))
 
 
+def is_goal_synthetic_event(event_or_text: Any) -> bool:
+    """``is_goal_synthetic_text`` for a gateway event. The gateway enqueues every gate retry as internal, so
+    a person's message that pastes its header is not one (it would be dropped from the queue as stale)."""
+    text = getattr(event_or_text, "text", event_or_text)
+    if str(text or "").startswith(GOAL_GATE_FAILED_PREFIX) and not getattr(event_or_text, "internal", False):
+        return False
+    return is_goal_synthetic_text(text)
+
+
 # With a completion contract: the block tells the agent what "done" means, how to prove it, what
 # not to break, scope, and when to stop — so it targets the verification surface.
 CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = (
@@ -3106,6 +3115,7 @@ __all__ = [
     "gather_background_processes",
     "goal_judge_available",
     "goal_kick_prompt",
+    "is_goal_synthetic_event",
     "is_goal_synthetic_text",
     "judge_goal",
     "kanban_handoff_rejection",

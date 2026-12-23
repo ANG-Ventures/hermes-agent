@@ -506,10 +506,10 @@ class GatewayGoalsMixin:
         # without which aux credential resolution fails under multiplexing.
         from hermes_cli.goals import (
             DEFAULT_CHECKIN_MINUTES, DEFAULT_MAX_IDLE_CHECKINS, DEFAULT_NO_PROGRESS_TURNS,
-            DEFAULT_MAX_INCOMPLETE_TURNS, is_goal_synthetic_text,
+            DEFAULT_MAX_INCOMPLETE_TURNS, is_goal_synthetic_event,
         )
         # A turn the goal loop did not start (user message, worker/process result) re-arms idle check-ins.
-        _real_event = event is not None and not is_goal_synthetic_text(getattr(event, "text", ""))
+        _real_event = event is not None and not is_goal_synthetic_event(event)
         # api_calls > 1 means the model called at least one tool (each tool round is another API call).
         _api_calls = getattr(event, "_goal_turn_api_calls", None) if event is not None else None
         _made_tools = None if _api_calls is None else int(_api_calls) > 1
@@ -546,12 +546,16 @@ class GatewayGoalsMixin:
                 and getattr(event, "_goal_chain_not_self", False)):
             _goal_turn, _real_event = False, True
             _user_spoke = _user_spoke or bool(getattr(event, "_goal_chain_person", False))
+        # A real event drained behind an idle report or check-in, or a person's message merged into one,
+        # re-arms reports and check-ins like any other; how that wake's own turn is judged stays as above.
+        _rearm = _real_event or bool(getattr(event, "_goal_chain_real_event", False)
+                                     or getattr(event, "_absorbed_person_input", False))
 
         def judge():  # a goal replaced while the judge ran keeps its row: no stale save or continuation
             with mgr.unless_replaced():
                 result = mgr.evaluate_after_turn(
                     final_response or "", **({"baseline": goal_pin[0]} if goal_pin else {}),
-                    user_initiated=bool(user_message), user_message=user_message, real_event=_real_event,
+                    user_initiated=bool(user_message), user_message=user_message, real_event=_rearm,
                     made_tool_calls=_made_tools, no_progress_turns=_no_progress,
                     turn_effect=_effect, user_spoke=_user_spoke or _goal_turn,
                     nudge_on_read_only_turns=_nudge_read_only, checkin_minutes=_checkin, max_checkins=_max_checkins,
