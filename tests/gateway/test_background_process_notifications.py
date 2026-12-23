@@ -593,6 +593,8 @@ def test_parse_session_key_main_shape_unchanged():
     ("dm", "!room:example.org:8448", "$event"),
     ("dm", "!room:example.org", "$event:example.org"),
     ("group", "!room:example.org", None),
+    ("group", "!room:example.org", "$event"),
+    ("group", "!room:example.org", "$event:example.org"),
 ])
 def test_parse_session_key_keeps_whole_matrix_room_id(chat_type, room, thread):
     """A Matrix id holds colons of its own: the room id is not cut at the first one, and its

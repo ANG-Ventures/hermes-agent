@@ -21,6 +21,7 @@ import pytest
 from agent import fallback_events as fbe
 from agent import fallback_policy as fp
 from tests.agent.test_fallback_events_ledger import _home, _rows  # noqa: F401
+from tests.agent.test_fallback_policy import wired  # noqa: F401
 from tests.agent.test_fallback_relay_quota_banner import _failover
 
 PIN_QUOTA_SEAT = "pinned sub unavailable: quota_seat; a pinned request is never re-routed"
@@ -198,6 +199,35 @@ def test_lane_pin_capacity_episode_returns_after_cooldown(tmp_path):
     rider = fp.format_recovery_rider({"return_branch": fp.PIN_COOLDOWN_BRANCH,
                                       "trigger_class": "pool_pressure"})
     assert "capacity cooldown passed" in rider and "quota" not in rider
+
+
+@pytest.mark.usefixtures("no_endpoint_probes")
+def test_lane_pin_repeated_capacity_refusal_keeps_the_sticky_cooldown(wired, monkeypatch):
+    """The live agent, refused again and again with the identical 503: the same-error backoff
+    (20 min, doubling to 4 h) must not outlast the pin's capacity cooldown of at most 5 min."""
+    import time
+
+    from agent.error_classifier import FailoverReason
+    from tests.agent.test_fallback_policy import _activate, _restore, _wired_agent
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    real_time, real_mono, skew = time.time, time.monotonic, [0.0]
+    monkeypatch.setattr(time, "time", lambda: real_time() + skew[0])
+    monkeypatch.setattr(time, "monotonic", lambda: real_mono() + skew[0])
+    a = _wired_agent(provider="claude-dtlx-0", model="claude-opus-5-5")
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    body = {"error": "pinned sub unavailable: capacity; a pinned request is never re-routed"}
+    for _ in range(3):
+        fbe.stash_api_error(a, _Err(body, 503, {}), 503, {})
+        assert _activate(a, reason=FailoverReason.overloaded) is True
+        assert a.provider == "claude-dtlr"
+        assert _restore(a) is False  # inside the cooldown
+        skew[0] += 5 * 60 + 1
+        assert _restore(a) is True
+        assert a.provider == "claude-dtlx-0"
+    failovers = [r for r in _rows(wired[0]) if r["kind"] == "failover"]
+    assert [r["trigger_class"] for r in failovers] == ["pool_pressure"] * 3
+    assert len({r["err_hash"] for r in failovers}) == 1
 
 
 # ── Prism round 2 on #697 (dfe854f8a1f9) ─────────────────────────────────────
