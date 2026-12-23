@@ -227,9 +227,9 @@ def test_admission_follows_the_sender_through_rebuilds_and_merges():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command", ["/queue /approve", "/steer /approve"])
-async def test_a_follow_up_rebuilt_from_a_discord_interaction_does_not_approve(gateway, monkeypatch, command):
-    """A busy session turns ``/queue`` / a fallback ``/steer`` into a rebuilt follow-up event. The relay
-    intake drops these from an unadmitted sender; past it, the runner's answer check still refuses."""
+async def test_a_command_queued_from_a_discord_interaction_does_not_approve(gateway, monkeypatch, command):
+    """The relay intake drops these from an unadmitted sender. Past it, the fork's queue never takes a
+    command, so ``/queue /approve`` and ``/steer /approve`` make no follow-up that could answer."""
     from tests.waiting import async_wait_until
 
     runner, transport, adapter = gateway
@@ -241,9 +241,10 @@ async def test_a_follow_up_rebuilt_from_a_discord_interaction_does_not_approve(g
 
     await transport._handle_frame(json.dumps(_frame(3, "mallory", {"custom_id": command})))
 
-    # The queued acknowledgement, then the rebuilt /approve's own answer.
-    await async_wait_until(lambda: adapter.send.await_count >= replies + 2 or entry.event.is_set(), timeout=15)
-    assert entry.result is None
+    await async_wait_until(lambda: adapter.send.await_count > replies or entry.event.is_set(), timeout=15)
+    assert entry.result is None and not entry.event.is_set()
+    assert "Not queued: /approve is a command" in str(adapter.send.await_args)
+    assert runner._queue_depth(key, adapter=adapter) == 0
 
 
 def _spy_dispatch(adapter, monkeypatch):
