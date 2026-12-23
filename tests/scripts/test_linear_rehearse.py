@@ -35,6 +35,7 @@ CONFIG = """kanban:
         team_id: team-one
         workspace_id: space-one
         recovery_checkpoint: true
+        withheld_texts: true
         enrollment_profile: compact
         send: deferred
         real_text: {approved_ref: "12345678901234567"}
@@ -140,6 +141,26 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
     assert "cold_no_checkpoint" not in main and main["claims_refused"] == {"linear_parent_pending": 1, "linear_pending": 3}
     assert ("EFFECT of 5 refused text(s): the rest of the board synced; waiting behind a refused card: comment=1, link=1. The "
             "checkpoint is clean; a cold rebuild from it gets back 4 of 4 cards, 2 of them as a stub") in done.stdout
+
+
+@pytest.mark.parametrize("rewritten", [True, False])
+def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewritten):
+    parent, child = _clean_board("side-board", comments=2)
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
+        kb.add_comment(conn, child, "lane-a", MARK + "x" * 20_000)     # over the comment cap
+        if not rewritten:
+            kb.edit_task(conn, parent, body=f"{MARK} with nothing Linear rewrites")
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert done.returncode == 1 and board["checkpoint"] == "pending" and board["cold"]["exit"] == 3, done.stdout
+    assert board["sent"] == {"card": 2, "comment": 2, "link": 1} and board["checks"]["readback exact"]
+    cold, shows = board["cold_no_checkpoint"], board["shows"]
+    if rewritten:   # no checkpoint to say that the rewritten description is ours: the rebuild refuses the board
+        assert cold["staged"] == 0 and "source text missing or differs" in cold["refusal"], done.stdout
+        assert shows["absent"] == sorted([parent, child])
+    else:           # both readers agree, and both show the card without the text Linear never got
+        assert cold["staged"] == 2 and shows["absent"] == shows["cli_worker_differ"] == [], done.stdout
+        assert shows["source_differ"] == [child]
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

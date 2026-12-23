@@ -2,7 +2,7 @@
 
 A refused text never reaches Linear. The checkpoint certifies it by name (card, field, code, hash) instead of staying
 pending, and a cold rebuild gives everything else back and reports each name. What the checkpoint does not name is
-still a refused rebuild. Real ``linear-sync``, ``--rebuild`` and ``show`` against the recorded GraphQL fake; made-up
+still a refused rebuild. Only a board with ``withheld_texts: true`` does this; the last tests are about that key. Real ``linear-sync``, ``--rebuild`` and ``show`` against the recorded GraphQL fake; made-up
 texts and secrets only.
 """
 from __future__ import annotations
@@ -34,10 +34,23 @@ LEGACY_KEYS = {"version", "scope", "incarnation", "file", "generation", "state",
 
 
 @pytest.fixture
-def fake(board):  # noqa: F811
+def unswitched(board):  # noqa: F811
     cfg = kb.kanban_home() / "config.yaml"
     cfg.write_text(cfg.read_text() + "        recovery_checkpoint: true\n        send: deferred\n")
     return board
+
+
+def _switch(value=None):
+    """``withheld_texts: <value>`` in the board's entry; None: no such key."""
+    cfg = kb.kanban_home() / "config.yaml"
+    lines = [line for line in cfg.read_text().splitlines() if "withheld_texts" not in line]
+    cfg.write_text("\n".join(lines + ([f"        withheld_texts: {value}"] if value is not None else [])) + "\n")
+
+
+@pytest.fixture
+def fake(unswitched):
+    _switch("true")
+    return unswitched
 
 
 def _path():
@@ -365,3 +378,92 @@ def test_the_witness_rejects_a_malformed_field(tmp_path):
     path.write_text(json.dumps({**base, "scope": ["d" * 5000, "w", "t", "n"]}))
     with pytest.raises(cp.CheckpointError, match="size bound"):
         cp.read(path)
+
+
+@pytest.fixture
+def written(monkeypatch):
+    """The keys of every witness written during the test."""
+    seen, store = [], cp._store
+    monkeypatch.setattr(cp, "_store", lambda path, obj: (seen.append(set(obj)), store(path, obj))[1])
+    return seen
+
+
+@pytest.mark.parametrize("value", [None, "false"])
+def test_without_the_switch_a_refused_text_keeps_the_checkpoint_pending_in_the_old_format(
+        unswitched, written, tmp_path, monkeypatch, value):
+    _switch(value)
+    _card("sent first", "plain")
+    assert _sync()["exit"] == 0 and set(json.loads(_path().read_bytes())) == LEGACY_KEYS
+    ids = _board()
+    for _ in range(2):
+        step = _sync(clean=False)
+        assert step["exit"] == 3 and "checkpoint" not in step["stdout"] and "withheld_texts" not in step["stdout"], step
+    boot = cli("linear-sync", "--checkpoint-bootstrap")
+    assert boot["exit"] == 3 and "bootstrap refused: local changes, pause or conflicts remain" in boot["stdout"], boot
+    assert set(json.loads(_path().read_bytes())) == LEGACY_KEYS and _witness()["state"] == "pending"
+    with _cold(tmp_path, monkeypatch):
+        refused("checkpoint is pending")
+    # Clean again only when nothing is refused any more.
+    assert _release(ids["good"], f"comment:{ids['keyed']}")["exit"] == 0
+    _edit(ids["titled"], title="short enough")
+    _edit(ids["bodied"], body="short enough")
+    _sync(clean=False)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_comments SET body = 'short enough' WHERE id = ?", (ids["big"],))
+    assert _sync()["exit"] == 0
+    assert len(written) > 4 and all(keys == LEGACY_KEYS for keys in written)
+    with _cold(tmp_path, monkeypatch, "blank2"):
+        assert " withheld_texts=0 " in matched()["stdout"]
+
+
+@pytest.mark.parametrize("field", ["body", "comment", "author"])
+def test_without_the_switch_a_sent_text_that_would_be_refused_today_still_stops_the_checkpoint(
+        unswitched, written, field):
+    if field == "author":
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + f'        comment_attribution: {{approved_ref: "{APPROVED}", team_id: {TEAM}, '
+                                         f"namespace: {NS}}}\n")
+    texts = {"body": "plain", "comment": "fine", "author": "lane-a", field: f"it is {OPAQUE}" if field != "author" else OPAQUE}
+    card, other = _card("good", texts["body"]), _card("other", "plain")
+    comment = _comment(card, texts["comment"], author=texts["author"])
+    assert _sync()["exit"] == 0
+    _vault(OPAQUE)
+    _comment(other, "a later note")
+    step = _sync(clean=False)
+    why = {"body": f"card {card}: unsupported projection (egress:secret_pattern:body)",
+           "comment": f"comment {comment}: unsupported projection (egress:secret_pattern:comment)",
+           "author": f"comment {comment}: unsupported attribution"}[field]
+    assert step["exit"] == 0 and f"checkpoint: unavailable: {why}" in step["stdout"], step
+    assert all(keys == LEGACY_KEYS for keys in written)
+    _switch("true")
+    assert _sync()["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+
+
+def test_switched_off_again_the_next_sync_drops_the_names(fake, tmp_path, monkeypatch):
+    _board()
+    _sync()
+    held = _witness()["withheld_texts"]
+    with _cold(tmp_path, monkeypatch):                                          # reading the names needs no switch
+        _switch()
+        assert " withheld_texts=4 " in matched()["stdout"]
+    _switch()
+    _sync(clean=False)
+    assert set(json.loads(_path().read_bytes())) == LEGACY_KEYS
+    with _cold(tmp_path, monkeypatch, "blank2"):
+        refused("checkpoint is pending")
+    _switch("true")
+    _sync()
+    assert _witness()["withheld_texts"] == held
+
+
+@pytest.mark.parametrize("value", ['"true"', "1", "null", "{texts: true}"])
+@pytest.mark.parametrize("enrolled", [False, True])
+def test_any_other_value_of_the_switch_is_refused_by_name(unswitched, value, enrolled):
+    card = _card("good", "plain")
+    if enrolled:
+        _sync()
+    _switch(value)
+    want = "refused: kanban.linear.boards.default.withheld_texts must be a boolean"
+    for step in (cli("linear-sync"), cli("linear-sync", "--rebuild"), *([cli("claim", card)] if enrolled else [])):
+        assert step["exit"] and want in step["stdout"] + step["stderr"], step
+    assert enrolled or not _path().exists()

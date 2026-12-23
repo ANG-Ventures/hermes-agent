@@ -91,6 +91,9 @@ def withheld_count(obj):
 # per card whose own title or body is refused, the comment ids and link parents that wait behind it. A cold rebuild
 # ignores whatever Linear holds under one of these names and reports the name instead. Absent: none, and the witness
 # reads and digests as before. Only a clean witness carries it, and only such a witness may pass the 4096-byte bound.
+# Code from before the field refuses the witness and every write to its board, so it is written only where the board
+# owner's ``kanban.linear.boards.<slug>`` has this same key ``true``. Without it a refused text keeps the checkpoint
+# pending. Reading the field needs no switch.
 TEXTS = "withheld_texts"
 MAX_BYTES, TEXTS_MAX_BYTES = 4096, 262_144
 _FIELD = re.compile(r"title|body|(?:comment|author|created_at):[1-9][0-9]{0,18}")
@@ -382,6 +385,8 @@ def prepare(conn, board, settings, enrollment):
                          "checkpoint enrollment retired or local generation went backwards")
                 _require(obj["state"] != "clean" or now.revision == obj["generation"],
                          "clean checkpoint and local generation disagree")
+                if TEXTS in obj and not settings.get(TEXTS):
+                    _mark_pending(path, obj)   # switched off again: the next sync drops the field
                 return True
             if obj is not None and obj["state"] == "retired":
                 _require(obj["scope"] == expected_scope and obj["incarnation"] != now.enrollment_id
@@ -658,10 +663,10 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     ``attributed``: bootstrap only, the comment keys whose provider index entry carries attribution: their
     unproven record is projected with the local author and created_at (the comparison then decides).
     ``withheld``: a dict that receives the :func:`_withheld` field of the same snapshot.
-    ``refused``: the :func:`_refused_texts` field of the same snapshot; what it names has no row here.
-
-    A row is compared with the receipt of what Linear holds, so its text is not judged again: a text that was sent and
-    would be refused today is still in Linear, and nothing is sent on this answer.
+    ``refused``: the :func:`_refused_texts` field of the same snapshot; what it names has no row here. A row is compared
+    with the receipt of what Linear holds, so its text is not judged again: a text that was sent and would be refused
+    today is still in Linear, and nothing is sent on this answer. None (the board has no :data:`TEXTS` switch): every
+    text is judged again, and one that would be refused today refuses the checkpoint.
     """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
     from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
@@ -677,6 +682,11 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     named = Withheld(refused)
     cards = set()
     comments = set()
+
+    def projected(kind, key, field, text, large=False):
+        if refused is not None:
+            return lt.wire_text(field, text)
+        return lt._project(field, text, tr.real_text, large=large, released=tr._released(kind, key))
 
     def exact(record, kind, key):
         if unproven is not None and evidence.get((kind, key)) != (confirmed.get((kind, key)), projection_proof(record)):
@@ -701,8 +711,12 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             continue
         rid = sent.get(("card", tid))
         _require(rid, f"card {tid}: missing confirmed issue identity")
-        title, body = tr._wire(tid, title, body)
-        body = lt.wire_text("body", body)
+        try:
+            title, body = tr._wire(tid, title, body)
+            title = projected("card", tid, "title", title, tr.large)
+            body = projected("card", tid, "body", body, tr.large)
+        except lt.TransportRefused as exc:
+            raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
         iid = lt.linear_id(rid)
         yield exact(["card", tid, iid, title, body, _stored_form(conn, iid, body)], "card", tid)
         # Informational status/priority as the record names them; bound by the digest only, never an execution state.
@@ -725,6 +739,10 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
             comments.add(key)
             continue
         _require(rid, f"comment {key}: missing confirmed identity")
+        try:
+            body = projected("comment", key, "comment", body)
+        except lt.TransportRefused as exc:
+            raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
         plain = lt.comment_record(tid, cid, lt.linear_id(rid), body)
         record = plain
@@ -735,7 +753,8 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
                                                       projection_proof(lt.comment_record(
                                                           tid, cid, lt.linear_id(rid), body, tuple(stored))))):
             try:
-                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution_shape(*stored))
+                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution_shape(*stored)
+                                           if refused is not None else lt.attribution(*stored, tr._released("comment", key)))
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)
@@ -791,8 +810,10 @@ UNSETTLED = "local changes, pause or conflicts remain"
 
 
 def _ready(conn, board, settings, enrollment, tr):
-    """Inside the board sync lock and a write transaction: (capture, witness path, witness, refused texts)."""
+    """Inside the board sync lock and a write transaction: (capture, witness path, witness, refused texts). The last is
+    None without the :data:`TEXTS` switch: then every local change must be confirmed."""
     from hermes_cli import kanban_db_capture as cap
+    from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     now = cap._verify(conn, enrollment.namespace, enrollment.enrollment_id)
     _guard_intact(conn)
@@ -802,9 +823,10 @@ def _ready(conn, board, settings, enrollment, tr):
     _check_owner(obj, now.enrollment_id, expected_scope, opened)
     _require(now.revision >= obj["generation"] and obj["state"] != "retired",
              "checkpoint enrollment retired or local generation went backwards")
-    _require(not now.paused and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(),
-             UNSETTLED)
-    return now, path, obj, _refused_texts(conn, tr)
+    named = settings.get(TEXTS)
+    _require(not now.paused and (named or not unconfirmed(conn, draining=True))
+             and not conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone(), UNSETTLED)
+    return now, path, obj, _refused_texts(conn, tr) if named else None
 
 
 def _certify(path, conn, tr, obj, excluded, refused):
