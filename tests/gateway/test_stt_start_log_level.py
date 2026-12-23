@@ -1,6 +1,7 @@
 """The voice-transcription start marker is an INFO line: a hung STT call (slow local-model init on
 the gateway host) otherwise leaves INFO logs ending at ``Cached user voice`` with no trace that
-transcription ever started."""
+transcription ever started. The line never carries the clip's path: INFO logs hold metadata only (fork,
+``test_voice_stt_transient_retry.py``)."""
 
 import logging
 from pathlib import Path
@@ -33,5 +34,7 @@ async def test_transcription_start_is_logged_at_info_before_stt_runs(tmp_path, c
         result, transcripts = await runner._enrich_message_with_transcription("", [str(clip)])
 
     assert transcripts == ["hola"]
-    assert seen_before_stt == [[f"Transcribing user voice: {clip}"]]
+    started = seen_before_stt[0]
+    assert len(started) == 1 and started[0].startswith("Transcribing user voice")
+    assert clip.name not in started[0]
     assert '"hola"' in result
