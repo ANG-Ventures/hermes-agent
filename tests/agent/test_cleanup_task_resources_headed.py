@@ -1,7 +1,7 @@
-"""Per-turn browser cleanup skips headed sessions by ``browser.headed`` (config) alone.
+"""Per-turn browser cleanup skips headed sessions: ``browser.headed``, else ``AGENT_BROWSER_HEADED``.
 
-The idle reaper owns a headed browser the user may be watching; the retired ``AGENT_BROWSER_HEADED``
-env var no longer keeps a headless session alive past the turn.
+The idle reaper owns a headed browser the user may be watching. Upstream retired the env var; the fork
+keeps its built-in browser tools, which still launch headed on it (parity slice 2, ruling R1).
 """
 
 from types import SimpleNamespace
@@ -36,6 +36,11 @@ def test_headed_config_keeps_the_browser_for_the_reaper(run):
     assert run("browser:\n  headed: true\n") == []
 
 
-def test_headless_session_closes_even_with_the_retired_env_var(run, monkeypatch):
-    monkeypatch.setenv("AGENT_BROWSER_HEADED", "1")
+def test_headless_session_closes(run, monkeypatch):
+    monkeypatch.delenv("AGENT_BROWSER_HEADED", raising=False)
     assert run("browser:\n  headed: false\n") == ["task-1"]
+
+
+def test_headed_env_var_keeps_the_browser_for_the_reaper(run, monkeypatch):
+    monkeypatch.setenv("AGENT_BROWSER_HEADED", "1")
+    assert run("browser:\n  headed: false\n") == []
