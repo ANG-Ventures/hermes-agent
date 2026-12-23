@@ -4775,7 +4775,7 @@ export interface PromptResolveUnknownParams {
   admission_id: string
   execution_generation: number
 }
-/** ``operation`` + ``payload`` are validated by ``hermes_state_mutations.validate_action``; ``expected_generation`` is required for delete/rewind/restore/reset/branch/model/compress/reasoning/workspace. ``reasoning`` (``{effort}``) and ``workspace`` (``{cwd}``, refused ``session_busy`` mid-turn) rewrite the session's frozen policy: session-scope ``/reasoning`` and Desktop's Move to project. ``edit_policy`` (``{policy}``: ask / workspace_session / session) is an ACP session's edit approval (main's ACP modes). ``rewind`` (``{target_message_id}``) cuts at a user turn, or with ``half_turn`` also at an assistant row; ``restore`` (``{message_ids}``: that receipt's ``rewound_ids``) puts the rows back. */
+/** ``operation`` + ``payload`` are validated by ``hermes_state_mutations.validate_action``; ``expected_generation`` is required for delete/rewind/restore/reset/branch/model/compress/reasoning/workspace. ``reasoning`` (``{effort}``) and ``workspace`` (``{cwd}``, refused ``session_busy`` mid-turn) rewrite the session's frozen policy: session-scope ``/reasoning`` and Desktop's Move to project. ``edit_policy`` (``{policy}``: ask / workspace_session / session) is an ACP session's edit approval (main's ACP modes). ``rewind`` (``{target_message_id}``) cuts at a user turn, or with ``half_turn`` also at an assistant row; ``{half_turns: N}`` instead lets the owner pick the cut (``/undo N``); ``restore`` (``{message_ids}``: that receipt's ``rewound_ids``) puts the rows back. */
 export interface SessionMutateParams {
   session_id: string
   request_id: string

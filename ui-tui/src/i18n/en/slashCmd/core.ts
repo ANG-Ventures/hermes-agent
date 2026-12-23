@@ -164,7 +164,13 @@ export const slashCmdCoreEn = {
     undo: {
       nothing: 'nothing to undo',
       undidOne: (count: string) => `undid ${count} message`,
-      undidOther: (count: string) => `undid ${count} messages`
+      undidOther: (count: string) => `undid ${count} messages`,
+      usage: 'usage: /undo [N]'
+    },
+    redo: {
+      nothing: 'nothing to redo',
+      redid: (operations: string, count: string) => `redid ${operations} undo operation(s) (${count} messages restored)`,
+      usage: 'usage: /redo [N]'
     },
     retry: {
       nothing: 'nothing to retry'
@@ -175,7 +181,7 @@ export const slashCmdCoreEn = {
       done: (turn: string, count: string) => `rewound to prompt ${turn} (${count} messages removed)`,
       forked: (turn: string) => `forked from before prompt ${turn} — edit the prompt and press Enter to send`
     },
-    // A refused /undo or /retry: main's busy text (tui_gateway/user_messages.py::busy_message).
+    // A refused /undo, /redo or /retry: main's busy text (tui_gateway/user_messages.py::busy_message).
     busy: {
       replying: (command: string) =>
         `session busy — Hermes is still replying. Stop the current reply first (Stop button, or Ctrl+C in a terminal), then run /${command}.`,

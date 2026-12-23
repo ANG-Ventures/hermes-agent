@@ -60,6 +60,7 @@ function harness(rewindRefusal?: Error) {
         revision: 8,
         execution_generation: 4,
         rewound_count: 2,
+        rewound_ids: [13, 14],
         target_message: { role: 'user', content: 'second question' }
       }
     }
@@ -195,18 +196,48 @@ it('/title renames and /undo, /retry rewind through session.mutate with the snap
 
   expect(rewinds).toHaveLength(2)
 
-  for (const [, params] of rewinds) {
-    expect(params).toMatchObject({
-      expected_revision: 7,
-      expected_generation: 3,
-      payload: { target_message_id: 13 }
-    })
+  // Fork: /undo counts half-turns and the owner picks the cut; /retry names the newest user turn.
+  for (const [index, payload] of [{ half_turns: 1 }, { target_message_id: 13 }].entries()) {
+    expect(rewinds[index]![1]).toMatchObject({ expected_revision: 7, expected_generation: 3, payload })
   }
 
   expect(sys).toHaveBeenCalledWith('undid 2 messages')
   // Main's /retry resubmits the rewound turn's own text.
   expect(send).toHaveBeenCalledWith('second question')
   expect(request.mock.calls.some(([method]) => LEGACY.includes(method))).toBe(false)
+})
+
+it('/undo N sends the count, /redo restores one operation at a time, newest first, until the owner refuses', async () => {
+  const { request, slash, sys } = harness()
+  const receipts = [{ rewound_ids: [14] }, { rewound_ids: [12, 13] }, { restored_count: 2 }, { restored_count: 0 }]
+  const answer = request.getMockImplementation()!
+
+  request.mockImplementation(async (method, params) =>
+    method === 'session.mutate' ? { execution_generation: 4, ...receipts.shift() } : answer(method, params)
+  )
+
+  for (const command of ['/undo', '/undo 2', '/redo 5', '/redo', '/undo x', '/redo 0']) {
+    slash(command)
+    await flush()
+    await flush()
+  }
+
+  const sent = request.mock.calls.filter(([method]) => method === 'session.mutate').map(([, params]) => params)
+
+  expect(sent.map(({ operation, payload }) => [operation, payload])).toEqual([
+    ['rewind', { half_turns: 1 }],
+    ['rewind', { half_turns: 2 }],
+    ['restore', { message_ids: [12, 13] }],
+    ['restore', { message_ids: [14] }]
+  ])
+  expect(sys.mock.calls.map(([line]) => line)).toEqual([
+    'undid 1 message',
+    'undid 2 messages',
+    'redid 1 undo operation(s) (2 messages restored)',
+    'nothing to redo',
+    'usage: /undo [N]',
+    'usage: /redo [N]'
+  ])
 })
 
 it('/undo and /retry while a turn runs print main\'s stop-first text, not the bare reason code', async () => {
