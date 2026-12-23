@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from persistence import DelegationId, SessionId
-from persistence.authority.coordination import DeliveryState, OwnerStamp
+from persistence.authority.coordination import DELEGATION_MAX_DELIVERY_ATTEMPTS, DeliveryState, OwnerStamp
 from tests.contracts.authority.test_bindings_api_contract import api_binding
 from tests.contracts.authority.test_bindings_contract import begin, make_binding
 
@@ -62,17 +62,17 @@ def test_delivery_claim_reclaims_after_legacy_timeout(backend, scope_a, monkeypa
     assert saved.delivery_state is DeliveryState.DELIVERED
 
 
-def test_delivery_release_stops_at_legacy_attempt_limit(backend, scope_a):
+def test_delivery_release_stops_at_the_attempt_limit(backend, scope_a):
     coord = backend.open(scope_a).coordination
     delegation_id = DelegationId("cap")
     _completed(coord, delegation_id, 1767225600.0)
-    for attempt in range(1, 9):
+    for attempt in range(1, DELEGATION_MAX_DELIVERY_ATTEMPTS + 1):
         assert coord.claim_delivery(delegation_id=delegation_id, claim_id=f"c{attempt}") is True
         assert not coord.release_delivery(delegation_id=delegation_id, claim_id="wrong")
         assert coord.release_delivery(delegation_id=delegation_id, claim_id=f"c{attempt}")
         saved = coord.get_delegation(delegation_id=delegation_id)
         assert saved.delivery_attempts == attempt
-        assert saved.delivery_state is (DeliveryState.DROPPED if attempt == 8 else DeliveryState.PENDING)
+        assert saved.delivery_state is (DeliveryState.DROPPED if attempt == DELEGATION_MAX_DELIVERY_ATTEMPTS else DeliveryState.PENDING)
     assert coord.claim_delivery(delegation_id=delegation_id, claim_id="late") is False
 
 
