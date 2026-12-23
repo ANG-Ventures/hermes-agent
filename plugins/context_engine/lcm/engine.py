@@ -150,7 +150,13 @@ from .sqlite_util import (
 )
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
-from .tokens import count_message_tokens, count_messages_tokens, count_stored_message_tokens, count_tokens
+from .tokens import (
+    count_message_tokens,
+    count_messages_tokens,
+    count_stored_message_tokens,
+    count_stored_messages_tokens,
+    count_tokens,
+)
 from . import tools as lcm_tools
 
 logger = logging.getLogger(__name__)
@@ -2214,7 +2220,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         per_part_cap = max(1000, reduce_cap // n)
         payloads = []
         for part in chunks:
-            part_tokens = count_messages_tokens(part)
+            part_tokens = count_stored_messages_tokens(part)
             budget = min(self._leaf_summary_token_budget(part_tokens), per_part_cap)
             payloads.append((self._serialize_messages(part), part_tokens, budget))
 
@@ -2299,7 +2305,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
         while attempt_chunk and attempt_number < max_attempts:
             attempt_number += 1
-            source_tokens = count_messages_tokens(attempt_chunk)
+            source_tokens = count_stored_messages_tokens(attempt_chunk)
 
             try:
                 timeout_seconds = self._config.summary_timeout_ms / 1000
@@ -2580,7 +2586,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             pressure_messages = pressure_messages[:leading_anchor_count] + pressure_remaining_messages
             leaf_compacted_this_turn = True
             leaf_passes += 1
-            estimated_active_tokens = max(0, estimated_active_tokens - source_tokens + summary_tokens)
+            sent_tokens = count_messages_tokens(compacted_chunk)  # what leaves the request, not what was summarized
+            estimated_active_tokens = max(0, estimated_active_tokens - sent_tokens + summary_tokens)
 
             if not self._config.dynamic_leaf_chunk_enabled:
                 break

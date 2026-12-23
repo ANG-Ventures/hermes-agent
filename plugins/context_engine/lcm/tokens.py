@@ -416,6 +416,11 @@ def count_stored_message_tokens(msg: Dict[str, Any]) -> int:
     return count_message_tokens({**msg, "api_content": None})
 
 
+def count_stored_messages_tokens(messages: List[Dict[str, Any]]) -> int:
+    """``count_messages_tokens`` of the STORED content: the size of the text a summarizer reads."""
+    return count_messages_tokens([{**m, "api_content": None} for m in messages])
+
+
 def count_messages_tokens_builtin(messages: List[Dict[str, Any]]) -> int:
     """LCM's own estimate, bypassing any registered host counter.
 

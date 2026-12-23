@@ -9,13 +9,13 @@
     "consumers": [
       {
         "consumer": "gateway/platforms/api_server_openai_routes.py::_cap_history_tool_outputs",
-        "removed": "drop_stale_api_content(msg)",
+        "removed": "api_content from the capped keys",
         "red": true,
         "red_by": [
-          "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar",
-          "tests/gateway/test_api_server_responses_history_cap.py::test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar"
+          "tests/gateway/test_api_server_responses_history_cap.py::test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar",
+          "tests/gateway/test_api_server_responses_history_cap.py::test_cap_keeps_the_path_of_a_spilled_output"
         ],
-        "failure": "AssertionError: content rewritten but the api_content sidecar kept: replay would send the OLD text"
+        "failure": "AssertionError: the replayed row is not cut to the cap"
       }
     ],
     "not_covered": ["User and assistant rows under a role check: the scan reads only rewrites that can touch a tool row."]

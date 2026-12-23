@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
-from .tokens import count_messages_tokens, count_stored_message_tokens, count_tokens
+from .tokens import count_messages_tokens, count_stored_message_tokens, count_stored_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -956,7 +956,7 @@ class CompactionMixin:
             source_lookup_chunk = selected_raw_chunk[: last_consumed_raw_pos + 1]
             selected_raw_len = len(source_lookup_chunk)
             remaining_messages = working_messages[leading_anchor_count + selected_raw_len:]
-            source_tokens = count_messages_tokens(source_lookup_chunk)
+            sent_tokens = count_messages_tokens(source_lookup_chunk)  # what leaves the request, not what was summarized
 
             source_lineage_chunk = [
                 message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
@@ -973,7 +973,7 @@ class CompactionMixin:
                 depth=0,
                 summary=summary_text,
                 token_count=summary_tokens,
-                source_token_count=source_tokens,
+                source_token_count=count_stored_messages_tokens(source_lookup_chunk),
                 source_ids=source_store_ids,
                 source_type="messages",
                 created_at=time.time(),
@@ -992,7 +992,7 @@ class CompactionMixin:
             pressure_messages = pressure_messages[:leading_anchor_count] + pressure_remaining_messages
             leaf_compacted_this_turn = True
             leaf_passes += 1
-            estimated_active_tokens = max(0, estimated_active_tokens - source_tokens + summary_tokens)
+            estimated_active_tokens = max(0, estimated_active_tokens - sent_tokens + summary_tokens)
 
             if threshold_full_sweep_active:
                 leading_anchor_count = self._leading_anchor_count(working_messages)

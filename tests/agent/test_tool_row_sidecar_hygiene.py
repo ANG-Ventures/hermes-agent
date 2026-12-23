@@ -106,7 +106,7 @@ def stale_sidecar_rewrites(source: str) -> list[tuple[int, str]]:
                     any(_handles_sidecar(s, name) for s in block)
                     or isinstance(above, ast.If) and block is above.body and _role_test(above.test, ast.Eq, ast.And)
                     or any(isinstance(s, ast.If) and isinstance(s.body[-1], (ast.Continue, ast.Return, ast.Raise))
-                           and _role_test(s.test, ast.NotEq, ast.Or) for s in block[:block.index(child)] if block))
+                           and _role_test(s.test, ast.NotEq, ast.Or) for s in (block[:block.index(child)] if block else [])))
                 child = above
             bound = [n for n in ast.walk(child) if isinstance(n, (ast.Assign, ast.AnnAssign))
                      and name in [ast.unparse(t) for t in (n.targets if isinstance(n, ast.Assign) else [n.target])]]
@@ -149,6 +149,20 @@ def cap(messages):
 ])
 def test_the_scan_goes_red_on_a_planted_rewrite(body, red):
     assert bool(stale_sidecar_rewrites(PLANTED.format(body=body))) is red
+
+
+def test_a_rewrite_in_an_except_or_match_arm_is_reported():
+    assert stale_sidecar_rewrites('''
+def f(msg, role):
+    msg["role"]
+    try:
+        g()
+    except ValueError:
+        msg["content"] = "x"
+    match role:
+        case "tool":
+            msg["content"] = "y"
+''') == [(7, "msg"), (10, "msg")]
 
 
 def test_a_drop_in_another_branch_does_not_count():

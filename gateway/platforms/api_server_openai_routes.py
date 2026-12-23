@@ -17,7 +17,6 @@ from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.route_note_ingest import relabel_client_history
-from agent.turn_context import drop_stale_api_content
 
 try:
     from aiohttp import web
@@ -128,14 +127,12 @@ def _cap_history_tool_outputs(history: List[Dict[str, Any]], max_chars: int) -> 
         if not isinstance(msg, dict):
             out.append(msg)
             continue
-        content = msg.get("content")
-        if msg.get("role") == "tool" and any(
-                isinstance(text, str) and len(text) > max_chars for text in (content, msg.get("api_content"))):
-            msg = dict(msg)
-            if isinstance(content, str) and len(content) > max_chars:
-                msg["content"] = _cap_text(content, max_chars)
-            # The sidecar replaces ``content`` on replay: kept, it undoes the cap or is oversized itself.
-            drop_stale_api_content(msg)
+        if msg.get("role") == "tool":
+            # Replay sends ``api_content`` in place of ``content``, so it gets the same cut. Never drop it:
+            # for a spilled output it is the only text that names the file.
+            long = {key: _cap_text(msg[key], max_chars) for key in ("content", "api_content")
+                    if isinstance(msg.get(key), str) and len(msg[key]) > max_chars}
+            msg = {**msg, **long} if long else msg
         tool_calls = msg.get("tool_calls")
         if msg.get("role") == "assistant" and isinstance(tool_calls, list):
             capped_calls = []

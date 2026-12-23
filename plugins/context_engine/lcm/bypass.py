@@ -12,8 +12,6 @@ import importlib
 import logging
 from typing import Any, Dict, List, Optional
 
-from agent.turn_context import drop_stale_api_content
-
 from .message_analysis import _assistant_tool_call_ids
 from .message_content import normalize_content_value
 from .session_patterns import build_session_match_keys, matches_session_pattern
@@ -299,6 +297,15 @@ class BypassMixin:
             return normalized[:char_budget] + (suffix if char_budget > 0 else "")
         return content
 
+    def _truncate_bypass_row(self, msg: Dict[str, Any], char_budget: int, *, suffix: str = "") -> Dict[str, Any]:
+        """Copy of ``msg`` with its text cut to ``char_budget``. The ``api_content`` sidecar is what the host
+        sends, so it is cut the same way, not dropped: it can hold the only path to a spilled output."""
+        row = dict(msg)
+        for key in ("content", "api_content"):
+            if key in row:
+                row[key] = self._truncate_bypass_content_value(row[key], char_budget, suffix=suffix)
+        return row
+
     def _trim_bypass_compacted_to_cap(
         self,
         messages: List[Dict[str, Any]],
@@ -358,11 +365,7 @@ class BypassMixin:
         for _ in range(12):
             next_messages: list[Dict[str, Any]] = []
             for msg in compacted:
-                next_msg = dict(msg)
-                content = next_msg.get("content")
-                next_msg["content"] = self._truncate_bypass_content_value(content, char_budget, suffix="…")
-                drop_stale_api_content(next_msg)
-                next_messages.append(next_msg)
+                next_messages.append(self._truncate_bypass_row(msg, char_budget, suffix="…"))
             truncated = self._sanitize_active_context_messages(next_messages)
             token_count = count_messages_tokens(truncated)
             if token_count <= target_tokens:
@@ -383,11 +386,7 @@ class BypassMixin:
             previous_budget = char_budget
             shrunk: list[Dict[str, Any]] = []
             for msg in compacted:
-                next_msg = dict(msg)
-                content = next_msg.get("content")
-                next_msg["content"] = self._truncate_bypass_content_value(content, char_budget)
-                drop_stale_api_content(next_msg)
-                shrunk.append(next_msg)
+                shrunk.append(self._truncate_bypass_row(msg, char_budget))
             compacted = self._sanitize_active_context_messages(shrunk)
             char_budget = max(0, char_budget // 2)
 

@@ -77,9 +77,40 @@ def test_an_externalized_raw_payload_sends_its_placeholder(tmp_path):
 def test_bypass_truncation_reaches_the_wire(tmp_path):
     engine = _engine(tmp_path)
     big = "word " * 3000
-    capped = engine._trim_bypass_compacted_to_cap([CALL, _tool(big, "STALE " + big)], 120)
-    assert capped and not any("STALE" in text for text in _sent(capped))
-    assert sum(len(text) for text in _sent(capped)) < 1000
+    capped = engine._trim_bypass_compacted_to_cap([CALL, _tool(big, "sent live " + big)], 120)
+    assert capped and sum(len(text) for text in _sent(capped)) < 1000
+
+
+def test_bypass_truncation_keeps_a_sidecar_that_fits(tmp_path):
+    """The spill reference is what was sent; cutting ``content`` must not lose its path."""
+    engine = _engine(tmp_path)
+    big = "word " * 3000
+    for content in (big, "short"):  # two rows: with more, whole tool groups go before anything is cut
+        rows = [{**CALL, "content": big}, _tool(content, "saved to: /spill/c1.txt")]
+        capped = engine._trim_bypass_compacted_to_cap(rows, 200)
+        assert len(capped[0]["content"]) < 1000
+        assert _sent(capped)[1] == "saved to: /spill/c1.txt"
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+def test_a_leaf_summary_is_sized_by_the_text_it_reads(tmp_path, monkeypatch, parallel):
+    """The summarizer reads ``content``: a short sidecar must not shrink its budget, nor a long one grow it."""
+    engine = _engine(tmp_path, parallel_chunks_enabled=parallel, parallel_chunk_tokens=8000)
+    seen = []
+
+    def summarize(text, source_tokens, budget, **_):
+        seen.append((source_tokens, budget))
+        return "summary", 1
+
+    monkeypatch.setattr(engine, "_summarize_leaf_text", summarize)
+    results = []
+    for sidecar in (None, "spill reference", "word " * 60_000):
+        seen.clear()
+        chunk = [{"role": "user", "content": "word " * 6000, "api_content": sidecar} for _ in range(3)]
+        _, source_tokens, *_ = engine._summarize_leaf_chunk_with_rescue(chunk)
+        results.append((source_tokens, sorted(seen)))
+    assert results[0][0] > 15_000 and len(results[0][1]) > (1 if parallel else 0)
+    assert results[1] == results[0] and results[2] == results[0]
 
 
 def test_the_token_counter_prices_what_is_sent():

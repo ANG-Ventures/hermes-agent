@@ -64,11 +64,27 @@ def test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar():
     from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
 
     rows = [{"role": "tool", "tool_call_id": "c", "content": content, "api_content": sidecar}
-            for content, sidecar in ((BIG, "S" * 20_000), (BIG, "stale reference"), ("short", "S" * 20_000))]
+            for content, sidecar in ((BIG, "S" * 20_000), (BIG, "spill reference"), ("short", "S" * 20_000))]
     small = {"role": "tool", "tool_call_id": "c", "content": "short", "api_content": "sent live"}
     *capped, untouched = _cap_history_tool_outputs([*rows, small], 1000)
     for row in capped:
-        assert len(json.dumps(row)) < 1200
+        assert len(json.dumps(row)) < 2200  # both texts are capped
         substitute_api_content(row)
-    assert [row["content"][:5] for row in capped] == ["xxxxx", "xxxxx", "short"]
+    # What was sent live still replays, cut to the cap; only the bytes past the cap are gone.
+    assert [row["content"][:5] for row in capped] == ["SSSSS", "spill", "SSSSS"]
     assert untouched is small and rows[0]["api_content"] == "S" * 20_000
+
+
+def test_cap_keeps_the_path_of_a_spilled_output():
+    """A spilled result's row holds the full output; only its sidecar names the file (t_f8274214)."""
+    from agent.turn_context import substitute_api_content
+    from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
+    from tools.tool_result_storage import _build_persisted_message, extract_persisted_path
+
+    for preview in ("p" * 100, "p" * 5_000):  # the reference fits the cap / is itself over it
+        sent = _build_persisted_message(preview, True, len(BIG), "/cache/spillover/c.txt")
+        [row] = _cap_history_tool_outputs(
+            [{"role": "tool", "tool_call_id": "c", "content": BIG, "api_content": sent}], 1000)
+        substitute_api_content(row)
+        assert extract_persisted_path(row["content"]) == "/cache/spillover/c.txt"
+        assert len(row["content"]) < 1100
