@@ -1,1 +1,45 @@
-lane 02 run 2: all 28 files resolved plus 3 extra edits; tests and ledger still to do
+Lane 02 (t_96faeb3c), parked by the operator during run 2 on msa2-4, 2026-12-23. Delete this file from the final commit.
+
+FILES DONE: all 28 lane files are resolved. Zero markers, Python compiles (py_compile), ruff F shows no undefined name.
+EXTRA EDITS (unowned files, 3; no other pushed lane branch touched them when checked at about 01:00 PST):
+- tests/fixtures/child_env.py: reads environ_snapshot(), so the fork's thread-safe env copy also covers upstream's hermes_child_env.
+- tests/_fixtures/provider_registry_isolation.py: tolerates names providers/__init__.py lacks (the fork has no _PROVIDER_LIST_CACHE).
+- .github/scripts/check-typecheck-files.mjs: lists workspaces with pnpm instead of npm, and counts run-tsrs.mjs commands as well as tsc. NOT RUN YET.
+
+TESTS RUN: none. No pytest, no vitest, no tsc.
+CHECKED: `uv lock` (uv 0.13.5) resolves the merged pyproject.toml in the scaffolded tree: browser-harness 0.1.16 -> fork 0.1.13 (502ea129), mem0ai 2.0.10 added, pyyaml 6.0.4 -> 6.0.3. uv.lock is regenerated at assembly and is not in this branch.
+
+CHOICES (for the ledger):
+- batch_runner.py: fork's VALID_REASONING_EFFORTS constant; it already holds upstream's new "persistent".
+- evals/api_delegation_{http,sync}_probe.py: upstream's store API and agent.subagents.batch import.
+- hermes_bootstrap.py: upstream's eviction loop (superset of the fork's list() copy).
+- hermes_logging.py, hermes_yaml.py, pm/index_config.py: union. Registry row 60 = functools.lru_cache in hermes_logging.py; its test is not run.
+- hermes_yaml.compose (fork) does not call upstream's new _release_loader; not changed.
+- pm/network.py: same value on both sides, upstream's comment.
+- web/package.json: upstream's run-tsrs launcher, with the fork's one -p per referenced project.
+- pyproject.toml: pydantic 2.14.4 (above the fork's 2.14.3 floor, comment kept), setuptools 84.2.1, pyyaml test pin kept, quickjs-ng taken, fork browser-harness commit kept (lease IPC), Pillow override comment corrected, [tool.ruff] kept (slice 2: the blocking CI job reads it).
+- tests/_fixtures/live_system_guard.py: upstream's (also fails closed on an unreadable PID).
+- tests/fakes/platforms/discord_standin.py: both: upstream's Via header and message_bucket, fork's module-level _bucket_headers() on every other answer.
+- tests/e2e/core/tui_pty/_helpers.py: child_base_env() keeps the fork's credential scrub, now through hermes_child_env.
+- tests/e2e/core/cli_tmux/test_resize_scrollback.py: upstream's hermes_child_env.
+- tests/e2e/core/upgrade/{test_upgrade_path.py,handoff/_handoff.py}: upstream's upgrade_base(); fork's _nearest_release_tag removed from both (release_tags(before=True) reads every parent of a merge). Not run.
+- tests/e2e/core/upgrade/test_fresh_process_entrypoints.py: fork's psutil_android test kept.
+- tests/e2e/core/chaos/test_agent_turn_liveness.py: API_MAX_RETRIES import dropped with upstream's removed test; HUNG_TOOL_TIMEOUT_S kept.
+- tests/e2e/core/providers/test_catalog_matrix_0.py: upstream's discovered_dirs check plus the fork's is_discoverable_plugin_dir filter.
+- tests/providers/test_installed_plugin_discovery.py: upstream's isolated_provider_registry.
+- tests/providers/test_registry_home_scope.py: upstream's DEEPSEEK_API_KEY line plus the fork's keep_generation.
+- tests/test_batch_runner_checkpoint.py: the three cases upstream removed go (fork never changed them); the fork's max and ultra effort tests stay.
+- tests/test_tests_tree_layout.py: website -> docs_site; fork dirs kept; hermes_state kept while fork-only tests live there.
+- tests/pm/test_cold_runtime_e2e.py: upstream's list plus hermes_test_context.py.
+- ui-tui: createSlashHandler keeps the fork's two /browser use rows and takes "/reload mcp"; virtualHistoryOffsetCache upstream's; messages.ts union of imports.
+- tests/conftest.py: union; keychain-item stub placed in the fork's per-module loop; state-db guard uses upstream's `guarded` loop with the fork's _inherited_home_path; stale 3b comment dropped (it had no code under it).
+
+Name comparison against both sides: only the drops named above are missing; no duplicate (safe_dump is typing.overload).
+
+FILES LEFT: none to resolve. STILL TO DO:
+1. Run the lane's test files plus tests naming the modules, in a scaffolded tree (brief, Testing in a half-merged tree), and fix what breaks.
+2. Run check-typecheck-files.mjs and the two ui-tui test files (node is in ~/.hermes-worker/tools; no pnpm was found on PATH).
+3. Write docs/sync/review/ledger-20261222-s3/lane-02.md and lane-02.json.
+4. Final single commit on 3307790714c3 as branch parity/s3/lane-02.
+
+CANDIDATE LINES: OPERATOR-DECISION: rebase Kyzcreig/browser-harness's lease commit (0.1.13) onto 0.1.16, or keep the pin. FOLLOWUP: uv.lock regenerate at assembly.
