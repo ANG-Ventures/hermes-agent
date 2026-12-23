@@ -1,0 +1,39 @@
+=== PRODUCTION SYMBOLS: 15443 fork-authored, 14 absent tree-wide
+   gateway/platforms/api_server.py _put_from_thread file kept  
+   gateway/run_notifications.py _is_delegated_completion_target file kept  
+   gateway/run_notifications.py _retarget_completion_at_compression_tip file kept  
+   gateway/slash_commands.py compose_setup_prompt file kept  
+   hermes_cli/auth.py _LazyProviderRegistry file kept still named in merged tree 
+   hermes_cli/auth.py _ensure_registry_extended file kept  
+   hermes_cli/auth_constants.py codex_oauth_user_agent file kept  
+   hermes_cli/backup.py _restore_prompts file kept  
+   hermes_cli/backup_sqlite.py _pin_read_snapshot file kept  
+   hermes_cli/cli_session_mixin.py _undo_last_user_turn file kept  
+   hermes_cli/cli_session_mixin.py _undo_warm_only file kept  
+   plugins/observability/langfuse/__init__.py _unknown_flags_namespace FILE GONE  
+   plugins/observability/langfuse/__init__.py _unknown_usage_details FILE GONE  
+   tools/terminal_tool.py _disk_warning_gb file kept  
+=== TEST FUNCTIONS: 25208 fork-authored, 23 absent tree-wide
+   tests/agent/test_gpt62_astra_call_sites.py test_copilot_effort_ladder file kept  
+   tests/agent/test_gpt62_astra_call_sites.py test_copilot_effort_ladder_negative_sol file kept  
+   tests/agent/test_usage_unknown_null_container_exports.py test_null_container_sessiondb_and_langfuse file kept  
+   tests/agent/test_usage_unknown_persisted_export.py test_langfuse_export_omits_unmeasured_terms file kept  
+   tests/agent/test_usage_unknown_persisted_export.py test_langfuse_observation_metadata_declares_unknown file kept  
+   tests/agent/test_usage_unknown_persisted_export.py test_langfuse_summary_dict_path_preserves_flags file kept  
+   tests/gateway/test_artifact_transport_off_loop.py test_concurrent_cold_requests_share_one_store_instance FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_concurrent_uploads_do_not_lose_receipts FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_download_keeps_the_loop_alive_while_the_read_is_held FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_first_request_for_a_profile_resolves_the_store_off_loop FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_store_resolution_stays_on_the_loop_when_already_cached FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_upload_keeps_the_loop_alive_while_the_rename_is_held FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_upload_still_round_trips_through_the_offload FILE GONE  
+   tests/gateway/test_artifact_transport_off_loop.py test_upload_surfaces_a_failed_write_instead_of_a_success_receipt FILE GONE  
+   tests/gateway/test_async_delegation_session_binding.py test_kanban_wake_dropped_by_child_refusal_pages file kept  
+   tests/hermes_cli/test_copilot_auth.py test_env_token_still_resolves_under_shim FILE GONE  
+   tests/hermes_cli/test_copilot_auth.py test_probe_skips_shim_candidates_and_runs_real_ones FILE GONE  
+   tests/hermes_cli/test_model_cache_plugin_fingerprint.py test_providers_outside_the_generic_probe_keep_file_mtimes file kept  
+   tests/run_agent/test_run_agent_api_kwargs.py test_reasoning_sent_for_copilot_gpt5 file kept  
+   tests/run_agent/test_run_agent_api_kwargs.py test_reasoning_xhigh_normalized_for_copilot file kept  
+   tests/run_agent/test_run_agent_api_kwargs.py test_returns_max_completion_tokens_for_github_copilot file kept  
+   tests/run_agent/test_run_agent_api_kwargs.py test_returns_max_completion_tokens_for_github_copilot_path file kept  
+   tests/run_agent/test_run_agent_misc.py test_aiagent_uses_copilot_acp_client file kept  

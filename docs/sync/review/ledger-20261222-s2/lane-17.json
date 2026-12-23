@@ -1,0 +1,40 @@
+{
+ "lane": "17",
+ "card": "t_ea52176a",
+ "resolved": [
+  "agent/codex_responses_adapter.py",
+  "agent/credential_pool_plugin.py",
+  "agent/models_dev.py",
+  "agent/reasoning_effort.py",
+  "agent/reasoning_timeouts.py",
+  "tests/agent/test_anthropic_adapter.py",
+  "tests/agent/test_codex_xai_oauth_recovery.py",
+  "tests/agent/test_usage_pricing.py",
+  "agent/bedrock_adapter.py",
+  "agent/transports/chat_completions.py",
+  "tests/agent/test_openai_ultrafast.py",
+  "tests/agent/test_run_agent_codex_responses.py",
+  "agent/codex_runtime.py",
+  "providers/__init__.py",
+  "providers/base.py",
+  "agent/anthropic_adapter.py",
+  "agent/anthropic_message_convert.py",
+  "agent/credential_pool.py",
+  "agent/usage_pricing.py",
+  "agent/auxiliary_client.py",
+  "agent/model_metadata.py"
+ ],
+ "deleted": [],
+ "extra_edits": [],
+ "followups": [
+  "12 upstream tests (no lane) do `monkeypatch.setattr(providers, \"_PROVIDER_LIST_CACHE\", None)`, which raises AttributeError: the fork keeps that memo on the provider_seam generation (row 30, tests/providers/test_provider_list_memo_identity.py asserts the name is absent). Drop the line, and where the test also pops or clears a registry, save `provider_seam.current()` and `provider_seam._restore()` it: tests/agent/test_account_usage_fetch.py, tests/agent/test_aux_alias_home_scope.py, tests/agent/test_models_dev_provider_capabilities.py, tests/hermes_cli/test_api_key_providers.py, tests/hermes_cli/test_auth_registry_home_scope.py, tests/hermes_cli/test_auth_registry_profile_rows.py, tests/hermes_cli/test_external_process_auth_status.py, tests/hermes_cli/test_provider_plugin_alias_identity.py, tests/hermes_cli/test_static_models_home_scope.py, tests/providers/test_profile_miss_ttl.py, tests/providers/test_registry_home_scope.py, tests/tools/test_delegation_profile_route.py",
+  "9 upstream tests (no lane) assign `providers._PROVIDER_LIST_CACHE = None`. It does not raise, but it creates the attribute and can turn test_provider_list_memo_identity.py red in the same process. Those that pop registry rows also hit `TypeError: additive container`. Same fix: tests/agent/test_endpoint_profile_seams.py, tests/agent/test_moa_slot_request_headers.py, tests/agent/test_provider_hook_policy.py, tests/agent/test_provider_wire_seams.py, tests/agent/test_reasoning_gate_claimed_hosts.py, tests/hermes_cli/test_profile_model_id_seam.py, tests/hermes_cli/test_profile_setup_login_seams.py, tests/hermes_cli/test_runtime_api_mode_profile_default.py, tests/providers/test_profile_host_seams.py",
+  "tests/agent/test_auxiliary_named_custom_providers.py (no lane) test_main_resolves_plugin_provider_alias removes registry rows in teardown and hits `TypeError: additive container`. Restore the provider_seam generation instead.",
+  "tests/agent/test_token_memo_lru_budget.py (no lane) counts calls of `_estimate_message_tokens_without_images`, which the fork's dense/sparse estimator does not call. Patch `_estimate_message_dense_sparse` instead; with that one change the whole file passed in the probe.",
+  "tests/agent/test_preserved_thinking_flag.py (no lane) has two fork assertions upstream's contract changed: test_binding_controls_never_sent_without_adaptive_thinking must use claude-haiku-4-5 (Haiku 5.5 now thinks adaptively), and test_other_third_party_endpoint_still_strips_when_flag_off must use an unknown relay host (MiniMax is now a signed route). Both passed in the probe with those edits.",
+  "tests/agent/test_aux_cache_isolation.py (TestRuntimeMainIsolation) and tests/agent/test_fallback_syncs_aux_runtime.py (no lane) read `_RUNTIME_MAIN_PROVIDER` / `_RUNTIME_MAIN_MODEL`, which upstream removed. Read `_runtime_main_value(\"provider\")` / `(\"model\")`. tests/agent/test_aux_runtime_main_context_only.py asserts the globals stay gone.",
+  "tests/agent/test_aux_resolver_api_mode.py (no lane) stubs a profile as a SimpleNamespace without `name`, `ambient_credentials`, `auth_type` or `env_vars`; `_profile_credentials_bypass_custom` now reads them. Use a real ProviderProfile.",
+  "tests/agent/test_invalid_context_length_warning.py (no lane) line 21 patches `agent.agent_init.query_ollama_num_ctx`, which moved. Patch `agent.agent_init_ollama.query_ollama_num_ctx`.",
+  "tests/agent/transports/test_codex_transport_cron_scope.py (no lane) line 82 expects the system prompt in `instructions`; the fork sends it as a `developer` input message (t_cc446f44). Adapt the assertion."
+ ]
+}

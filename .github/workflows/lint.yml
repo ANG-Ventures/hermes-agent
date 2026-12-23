@@ -3,7 +3,7 @@ name: Lint (ruff + ty)
 # Three things here:
 #   1. Advisory diff — ruff + ty diagnostics as a diff vs the target branch.
 #      Writes a Markdown summary to the run page. Exit zero always.
-#   2. Blocking ``ruff check .`` — enforces the explicit rules in
+#   2. Blocking ``ruff check --config pyproject.toml .`` — enforces the explicit rules in
 #      ``[tool.ruff.lint.select]`` (currently PLW1514). Failure blocks merge.
 #      Separate job so the advisory diff still runs even when enforcement
 #      fails.
@@ -17,6 +17,10 @@ name: Lint (ruff + ty)
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       event_name:
         description: The event name from the calling orchestrator (pull_request or push).
         type: string
@@ -32,8 +36,8 @@ permissions:
 # push:main keys by run_id and never cancels: under CI_MAIN_GROUP_PER_SHA two
 # main runs are live at once and a shared ref group would cancel one's child.
 concurrency:
-  group: lint-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+  group: lint-${{ (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
   lint-diff:
@@ -55,6 +59,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           # pull_request: the checked-out ref is GitHub's refs/pull/N/merge
           # commit, whose first parent IS the diff base, so depth 2 (one ref,
           # full blobs) is all this job needs. The old fetch-depth 0 +
@@ -73,7 +78,7 @@ jobs:
       - name: Install ruff + ty
         uses: ./.github/actions/retry
         with:
-          command: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)" ty==0.0.82
+          command: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)" ty==0.0.89
 
       - name: Determine base ref
         id: base
@@ -102,19 +107,23 @@ jobs:
           echo "Base SHA: ${BASE_SHA}"
           echo "Base ref: ${BASE_REF}"
 
+      # Reports live under $RUNNER_TEMP, not the checkout: the clean-worktree step at the end of
+      # every job fails (or warns) on untracked files, and .lint-reports/ is not gitignored.
       - name: Run ruff + ty on HEAD
         run: |
-          mkdir -p .lint-reports/head
+          R="$RUNNER_TEMP/lint-reports"
+          mkdir -p "$R/head"
           ruff check --output-format json --exit-zero \
-            > .lint-reports/head/ruff.json || true
+            > "$R/head/ruff.json" || true
           ty check --output-format gitlab --exit-zero \
-            > .lint-reports/head/ty.json || true
-          echo "HEAD ruff: $(wc -c < .lint-reports/head/ruff.json) bytes"
-          echo "HEAD ty:   $(wc -c < .lint-reports/head/ty.json) bytes"
+            > "$R/head/ty.json" || true
+          echo "HEAD ruff: $(wc -c < "$R/head/ruff.json") bytes"
+          echo "HEAD ty:   $(wc -c < "$R/head/ty.json") bytes"
 
       - name: Run ruff + ty on base (via git worktree)
         run: |
-          mkdir -p .lint-reports/base
+          R="$RUNNER_TEMP/lint-reports"
+          mkdir -p "$R/base"
           # Use a worktree so we don't clobber the main checkout. If the basex
           # SHA is identical to HEAD (e.g. first commit), skip and leave the
           # base reports empty — the diff script handles missing files.
@@ -122,35 +131,43 @@ jobs:
           BASE_SHA="${{ steps.base.outputs.sha }}"
           if [ "$BASE_SHA" = "$HEAD_SHA" ]; then
             echo "Base SHA == HEAD SHA, skipping base scan."
-            echo '[]' > .lint-reports/base/ruff.json
-            echo '[]' > .lint-reports/base/ty.json
+            echo '[]' > "$R/base/ruff.json"
+            echo '[]' > "$R/base/ty.json"
           else
             git worktree add --detach /tmp/lint-base "$BASE_SHA"
             (
               cd /tmp/lint-base
               ruff check --output-format json --exit-zero \
-                > "$GITHUB_WORKSPACE/.lint-reports/base/ruff.json" || true
+                > "$R/base/ruff.json" || true
               ty check --output-format gitlab --exit-zero \
-                > "$GITHUB_WORKSPACE/.lint-reports/base/ty.json" || true
+                > "$R/base/ty.json" || true
             )
             git worktree remove --force /tmp/lint-base
           fi
-          echo "base ruff: $(wc -c < .lint-reports/base/ruff.json) bytes"
-          echo "base ty:   $(wc -c < .lint-reports/base/ty.json) bytes"
+          echo "base ruff: $(wc -c < "$R/base/ruff.json") bytes"
+          echo "base ty:   $(wc -c < "$R/base/ty.json") bytes"
 
       - name: Generate diff summary
         env:
           HEAD_REF: ${{ inputs.event_name == 'pull_request' && github.head_ref || github.ref_name }}
         run: |
+          R="$RUNNER_TEMP/lint-reports"
           uv run --no-project --python 3.11 python scripts/lint_diff.py \
-            --base-ruff .lint-reports/base/ruff.json \
-            --head-ruff .lint-reports/head/ruff.json \
-            --base-ty   .lint-reports/base/ty.json \
-            --head-ty   .lint-reports/head/ty.json \
+            --base-ruff "$R/base/ruff.json" \
+            --head-ruff "$R/head/ruff.json" \
+            --base-ty   "$R/base/ty.json" \
+            --head-ty   "$R/head/ty.json" \
             --base-ref  "${{ steps.base.outputs.ref }}" \
             --head-ref  "$HEAD_REF" \
-            --output    .lint-reports/summary.md
-          cat .lint-reports/summary.md >> "$GITHUB_STEP_SUMMARY"
+            --output    "$R/summary.md"
+          cat "$R/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   ruff-blocking:
     # Enforce the rules in pyproject.toml [tool.ruff.lint.select]. Currently
@@ -167,6 +184,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - uses: ./.github/actions/setup-pm
         with:
@@ -178,11 +197,19 @@ jobs:
         with:
           command: python -m scripts.ci.python_packages "$(python -m scripts.code_health --print-pins)"
 
-      - name: ruff check .
+      - name: ruff check  .
         # No --exit-zero, no || true. Exit code propagates to the job,
         # which propagates to the required-check gate.
         run: |
-          ruff check .
+          # Fork: pyproject.toml holds the fork's rules; ruff.toml (upstream's) would win without --config.
+          ruff check --config pyproject.toml .
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   code-health:
     # Per-unit ratchet: every function and file keeps its own cap (its value on main when it is
@@ -199,6 +226,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           fetch-depth: 2 # the merge commit and its first parent (the base branch tip)
 
       - uses: ./.github/actions/setup-pm
@@ -213,6 +241,13 @@ jobs:
 
       - name: Ratchet the PR against the base branch tip
         run: python scripts/check --only health --base HEAD^1
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree
 
   windows-footguns:
     # Static guardrails on Windows-unsafe Python primitives — os.kill(pid, 0),
@@ -229,6 +264,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
 
       - uses: ./.github/actions/setup-pm
         with:
@@ -306,6 +343,13 @@ jobs:
       - name: Forbid mem0 store host literals
         run: python scripts/mem0_host_literal_lint.py
 
+      # A child in its own session/group (start_new_session, os.setsid/setpgid) does not die with
+      # a SIGKILLed Hermes. Long-lived children start through process_identity.spawn_owned; a line
+      # that must stay detached says why with `detached-spawn: ok — <why>`.
+      - name: Forbid detached spawns outside the owned-child helper
+        continue-on-error: true  # fork: report only until the fork-only call sites are ruled (parity s2 lane 18 ledger)
+        run: python scripts/check_detached_spawns.py
+
       # config.yaml is hand-edited and commented; a PyYAML dump of it destroys every comment
       # (#92554, regressed repeatedly). All writers go through the hermes_cli.config writer seam.
       - name: Forbid config.yaml writers that bypass the comment-preserving writer
@@ -367,6 +411,12 @@ jobs:
       - name: Forbid kanban route entries that bypass the fleet pause hold
         run: python scripts/check_pause_hold_route_entries.py --selftest && python scripts/check_pause_hold_route_entries.py
 
+      # Every read of a user config.yaml goes through hermes_cli.config_backend, so a non-file
+      # config backend (config-config design §4.1) sees every reader.
+      - name: Forbid config.yaml readers that bypass the config backend
+        continue-on-error: true  # fork: report only until the fork-only call sites are ruled (parity s2 lane 18 ledger)
+        run: python scripts/check_config_yaml_readers.py
+
       # The OS lanes import only files carrying the matching marker, so a test that fakes
       # macOS (is_macos -> True, sys.platform -> "darwin") without `platforms("macos")` is green on
       # Linux over a faked branch and never runs on macOS (#111866, tests/AGENTS.md § Don't fake the host OS).
@@ -423,3 +473,10 @@ jobs:
             git fetch --no-tags --deepen=1000 origin "${{ github.base_ref }}" "$PR_HEAD"
           done
           python scripts/ci/check_public_surface.py --base "origin/${{ github.base_ref }}" --head origin/pr-head
+
+      - name: Check the checkout is clean
+        # Last step of every job (tests/ci/test_clean_worktree_check.py): a test or CI step that
+        # leaves an untracked or modified file in the checkout is reported here. Runs only when
+        # every earlier step passed: a step that failed midway can leave its own temp files
+        # (a half-extracted download, a worktree its later cleanup never removed).
+        uses: ./.github/actions/check-clean-worktree

@@ -20,7 +20,7 @@ from plugins.web.firecrawl.provider import _is_tool_gateway_ready, check_firecra
 from tools.debug_helpers import DebugSession
 from tools.tool_backend_helpers import NOUS_MANAGED_PROVIDER, read_selection, selection_exists
 from tools.url_safety import async_is_safe_url
-from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_extract, _rescue_search  # noqa: F401
+from tools.web_tools_rescue import _managed_search_fallback, _rescue_eligible, _rescue_search
 from tools.web_tools_truncate import _effective_char_limit, _trim_results, _truncate_results, convert_base64_images_to_links
 from tools.web_tools_extract import (
     _extract_safe_urls, _merge_in_order, _no_provider_error, _resolve_extract_provider, _result_entry,
@@ -71,7 +71,7 @@ def _registry_call(func_name: str, default, *args):
     try:
         import agent.web_search_registry as registry_mod
         return getattr(registry_mod, func_name)(*args)
-    except Exception as exc:  # noqa: BLE001 — registry optional; never fatal
+    except Exception as exc:
         logger.debug("web provider registry %s%r failed: %s", func_name, args, exc)
         return default
 
@@ -91,7 +91,7 @@ def _probe(provider, method: str, context: str = "") -> Optional[bool]:
     appended to the debug log line, e.g. " during readiness check")."""
     try:
         return bool(getattr(provider, method)())
-    except Exception as exc:  # noqa: BLE001 — a broken provider is "unavailable"
+    except Exception as exc:
         name = getattr(provider, "name", provider)
         logger.debug("web provider %r.%s() raised%s: %s", name, method, context, exc)
         return None
@@ -150,7 +150,7 @@ def _keyless_backend() -> Optional[str]:
                 provider = _registered_web_provider(name)
                 if provider is not None and _probe(provider, "is_keyless_available"):
                     return name
-    except Exception as exc:  # noqa: BLE001 — registry optional; never fatal
+    except Exception as exc:
         logger.debug("keyless fallback walk failed: %s", exc)
     return None
 
@@ -194,7 +194,7 @@ def _get_extract_backend() -> str:
 def _ddgs_package_importable() -> bool:
     """ddgs is the only backend gated on package presence; single symbol so tests can patch it."""
     try:
-        import ddgs  # noqa: F401
+        import ddgs
         return True
     except ImportError:
         return False
@@ -284,7 +284,7 @@ def _ensure_web_plugins_loaded() -> None:
     try:
         from hermes_cli.plugins import _ensure_plugins_discovered
         _ensure_plugins_discovered()
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         # Warning, not debug: a broken plugin import is otherwise invisible.
         logger.warning("Web plugin discovery failed (non-fatal): %s", exc)
 
@@ -336,7 +336,7 @@ def _keyed_fallbacks(capability: str, primary: str):
         try:
             if provider.is_available():
                 yield provider
-        except Exception as exc:  # noqa: BLE001 — skip broken fallback
+        except Exception as exc:
             logger.debug("keyed web fallback %r unavailable: %s", name, exc)
 
 
@@ -432,7 +432,7 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         _finish_debug("web_search_tool", debug_call_data)
         return result_json
     except Exception as e:
-        return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {str(e)}")
+        return _finish_debug("web_search_tool", debug_call_data, f"Error searching web: {e!s}")
 
 
 def _memoized_search(provider, query: str, limit: int) -> dict:
@@ -450,7 +450,7 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
         current = provider
         try:
             resp = _breaker_search(current, query, fetch_limit)
-        except Exception as exc:  # noqa: BLE001 — candidate for fallback / rescue
+        except Exception as exc:
             resp = {"success": False, "error": str(exc)}
             if not _load_web_config().get("search_fallbacks"):
                 served = _served_after_failure(current, str(exc), fetch_limit)
@@ -467,7 +467,7 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
             current = candidate
             try:
                 resp = _breaker_search(candidate, query, fetch_limit)
-            except Exception as exc:  # noqa: BLE001 — next keyed candidate
+            except Exception as exc:
                 resp = {"success": False, "error": str(exc)}
         rescued = current is not provider  # never cache under the primary vendor's key
         if rescued and resp.get("success"):
@@ -501,7 +501,7 @@ def _memoized_search(provider, query: str, limit: int) -> dict:
     return slice_search_response(response_data, limit)
 
 
-async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Optional[int] = None) -> str:
+async def web_extract_tool(urls: list[Any], format: str | None = None, char_limit: Optional[int] = None) -> str:
     """Extract clean page content (no LLM) from URLs via the configured backend.
 
     Pages over ``char_limit`` (default web.extract_char_limit or 15000) are head+tail truncated with a footer
@@ -581,7 +581,7 @@ async def web_extract_tool(urls: List[Any], format: str = None, char_limit: Opti
         _finish_debug("web_extract_tool", debug_call_data)
         return cleaned_result
     except Exception as e:
-        return _finish_debug("web_extract_tool", debug_call_data, f"Error extracting content: {str(e)}")
+        return _finish_debug("web_extract_tool", debug_call_data, f"Error extracting content: {e!s}")
 
 
 def _provider_is_ready(provider) -> bool:
@@ -636,7 +636,7 @@ def check_web_api_key() -> bool:
             if _provider_is_ready(provider):
                 return True
         return False
-    except Exception as exc:  # noqa: BLE001 — registry optional; never fatal
+    except Exception as exc:
         logger.debug("web provider registry availability check failed: %s", exc)
         return False
 
@@ -646,7 +646,7 @@ from tools.registry import registry, tool_error
 
 WEB_SEARCH_SCHEMA = {
     "name": "web_search",
-    "description": "Search the web for information. Returns up to 5 results by default with titles, URLs, and descriptions. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+    "description": "Search the web: returns titles, URLs and snippets (5 by default). Read pages with web_extract. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -668,7 +668,7 @@ WEB_SEARCH_SCHEMA = {
 
 WEB_EXTRACT_SCHEMA = {
     "name": "web_extract",
-    "description": "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Also works with PDF URLs (arxiv papers, documents) — pass the PDF link directly. Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. If a URL fails or times out, use the browser tool instead.",
+    "description": "Extract content from web page URLs. Returns clean page content in markdown/text (no LLM summarization — fast). Also works with PDF URLs (arxiv papers, documents) — pass the PDF link directly. Pages within the char budget (default 15000) return whole; larger pages return a head+tail window with a footer telling you the full text's saved file path and the read_file call to page through the omitted middle. Inline images appear as [IMAGE: alt] placeholders; real image URLs are kept as links. If a URL fails, times out, or needs JS, login or clicks, use a browser tool instead.",
     "parameters": {
         "type": "object",
         "properties": {

@@ -35,7 +35,7 @@ _CONNECT = "connect"
 
 @pytest.fixture(autouse=True)
 def _no_backoff(monkeypatch):
-    monkeypatch.setattr(run_inbound, "_STT_RETRY_DELAYS_S", (0.0, 0.0), raising=False)
+    monkeypatch.setattr("gateway.run_inbound_transcription._STT_RETRY_DELAYS_S", (0.0, 0.0))
 
 
 @pytest.fixture

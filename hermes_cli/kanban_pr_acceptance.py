@@ -164,8 +164,8 @@ def collect_acceptance(contract: str, published_pr: str | None,
         owner, name = repo.split("/")
         # Branch protection is read over REST below: GraphQL's branchProtectionRule needs
         # Administration:read, which the fleet's GitHub App token does not hold (t_b5b407c8).
-        query = '''{repository(owner:%s,name:%s){pullRequest(number:%d){headRefOid baseRefName state}}}''' % (
-                json.dumps(owner), json.dumps(name), number)
+        query = (f'{{repository(owner:{json.dumps(owner)},name:{json.dumps(name)})'
+                 f'{{pullRequest(number:{number:d}){{headRefOid baseRefName state}}}}}}')
         stage = "read pull request (graphql)"
         repository = _api("graphql", query=query, profile_home=profile_home)["data"]["repository"]
         if repository is None:

@@ -251,6 +251,7 @@ def test_t4_reentrant_owner_thread_read_sees_committed_generation():
 
 def test_t5_bypass_returns_same_content_and_held_base_iterator_is_loud():
     registry = hermes_cli.auth.PROVIDER_REGISTRY
+    len(registry)  # the first facade read of a process fills the storage the bypass reads
     assert list(dict.items(registry)) == list(registry.items())
     assert dict.__len__(registry) == len(registry) > 0
     canonical = models.CANONICAL_PROVIDERS

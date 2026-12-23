@@ -1,0 +1,8 @@
+modules swept: 3045
+failures: 6
+{"m": "plugins.memory.mem0.test_capture_drain", "err": "ModuleNotFoundError: No module named 'capture_queue'", "at": ["repo/plugins/memory/mem0/test_capture_drain.py:9"], "calls": []}
+{"m": "plugins.memory.mem0.test_capture_experience", "err": "ModuleNotFoundError: No module named 'capture_experience'", "at": ["repo/plugins/memory/mem0/test_capture_experience.py:10"], "calls": []}
+{"m": "plugins.memory.mem0.test_capture_pipeline", "err": "ModuleNotFoundError: No module named 'capture_pipeline'", "at": ["repo/plugins/memory/mem0/test_capture_pipeline.py:10"], "calls": []}
+{"m": "plugins.memory.mem0.test_capture_queue", "err": "ModuleNotFoundError: No module named 'capture_queue'", "at": ["repo/plugins/memory/mem0/test_capture_queue.py:13"], "calls": []}
+{"m": "plugins.memory.mem0.test_capture_retention", "err": "ModuleNotFoundError: No module named 'capture_retention'", "at": ["repo/plugins/memory/mem0/test_capture_retention.py:9"], "calls": []}
+{"m": "plugins.memory.mem0.test_capture_router", "err": "ModuleNotFoundError: No module named 'capture_router'", "at": ["repo/plugins/memory/mem0/test_capture_router.py:19"], "calls": []}

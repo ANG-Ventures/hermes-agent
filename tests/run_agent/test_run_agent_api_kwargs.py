@@ -614,7 +614,7 @@ class TestBuildApiKwargs:
         kwargs = agent._build_api_kwargs(messages)
 
         assert kwargs["max_tokens"] == 32000
-        assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+        assert kwargs["extra_body"]["thinking"] == {"type": "enabled", "keep": "all"}
         assert "reasoning_effort" not in kwargs
 
     def test_moonshot_cn_endpoint_sends_max_tokens_and_reasoning(self, agent):
@@ -628,7 +628,7 @@ class TestBuildApiKwargs:
         kwargs = agent._build_api_kwargs(messages)
 
         assert kwargs["max_tokens"] == 32000
-        assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+        assert kwargs["extra_body"]["thinking"] == {"type": "enabled", "keep": "all"}
         assert "reasoning_effort" not in kwargs
 
     def test_provider_preferences_injected(self, agent):
@@ -680,41 +680,6 @@ class TestBuildApiKwargs:
         messages = [{"role": "user", "content": "hi"}]
         kwargs = agent._build_api_kwargs(messages)
         assert kwargs["extra_body"]["reasoning"]["effort"] == "medium"
-
-    def test_reasoning_sent_for_copilot_gpt5(self, agent):
-        """Copilot/GitHub Models: GPT-5 reasoning goes in extra_body.reasoning."""
-        from agent.transports import get_transport
-        from providers import get_provider_profile
-
-        transport = get_transport("chat_completions")
-        profile = get_provider_profile("copilot")
-        msgs = [{"role": "user", "content": "hi"}]
-        kwargs = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=msgs,
-            tools=None,
-            supports_reasoning=True,
-            provider_profile=profile,
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "medium"}
-
-    def test_reasoning_xhigh_normalized_for_copilot(self, agent):
-        """xhigh effort should normalize to high for Copilot GitHub Models."""
-        from agent.transports import get_transport
-        from providers import get_provider_profile
-
-        transport = get_transport("chat_completions")
-        profile = get_provider_profile("copilot")
-        msgs = [{"role": "user", "content": "hi"}]
-        kwargs = transport.build_kwargs(
-            model="gpt-5.4",
-            messages=msgs,
-            tools=None,
-            supports_reasoning=True,
-            reasoning_config={"enabled": True, "effort": "xhigh"},
-            provider_profile=profile,
-        )
-        assert kwargs["extra_body"]["reasoning"] == {"effort": "high"}
 
     def test_reasoning_omitted_for_non_reasoning_copilot_model(self, agent):
         agent.base_url = "https://api.githubcopilot.com"
@@ -879,20 +844,6 @@ class TestMaxTokensParam:
         agent.base_url = "https://my-resource.openai.azure.com/openai/v1"
         result = agent._max_tokens_param(4096)
         assert result == {"max_completion_tokens": 4096}
-
-    def test_returns_max_completion_tokens_for_github_copilot(self, agent):
-        """GitHub Copilot's OpenAI-compatible API rejects max_tokens for newer models."""
-        agent.base_url = "https://api.githubcopilot.com"
-        result = agent._max_tokens_param(4096)
-        assert result == {"max_completion_tokens": 4096}
-
-    def test_returns_max_completion_tokens_for_github_copilot_path(self, agent):
-        """Detect Copilot by hostname even when the configured URL includes a path."""
-        agent.base_url = "https://api.githubcopilot.com/chat/completions"
-        result = agent._max_tokens_param(4096)
-        assert result == {"max_completion_tokens": 4096}
-
-    # ── Model-name fallback for non-openai.com endpoints serving newer families ──
 
     def test_returns_max_completion_tokens_for_gpt5_on_custom_endpoint(self, agent):
         """Custom OpenAI-compatible endpoint serving gpt-5.x must also use

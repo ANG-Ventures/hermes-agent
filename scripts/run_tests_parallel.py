@@ -67,12 +67,13 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 # The CI lane selector owns the platforms() spec resolver; share it so the
 # "skipped on this host" note and the lanes can never disagree.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts  # noqa: E402
+from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
+from scripts.run_tests_launch import start_pytest
 
 
 def _sweep_killed_run_roots(root: str) -> None:
@@ -128,7 +129,7 @@ _DEFAULT_ROOTS = ["tests"]
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
-def effective_cpu_count(cgroup_root: Path = _CGROUP_ROOT) -> Tuple[int, str]:
+def effective_cpu_count(cgroup_root: Path = _CGROUP_ROOT) -> tuple[int, str]:
     """How many CPUs this process may actually use, and where we learned it.
 
     ``os.cpu_count()`` reports the HOST's cores, which is a lie inside a
@@ -273,8 +274,8 @@ def _call_site_nodeids(repo_root: Path) -> dict[Path, set[str]]:
 
 
 def _unexecuted_call_site_nodeids(
-    all_summaries: List[Tuple[Path, Dict[str, int]]], repo_root: Path,
-) -> List[Tuple[Path, List[str]]]:
+    all_summaries: list[tuple[Path, dict[str, int]]], repo_root: Path,
+) -> list[tuple[Path, list[str]]]:
     """Registered call-site nodeids in this run that did not execute.
 
     With a junit dir, every registered nodeid of a file in the run must appear
@@ -289,7 +290,7 @@ def _unexecuted_call_site_nodeids(
     # Lazy: stripped runner copies (tests/scripts runner-root, the placement
     # artifact) ship only list_os_marked_tests.py, and have no manifest either.
     from scripts.ci.flake_quarantine import JunitError, junit_outcomes
-    out: List[Tuple[Path, List[str]]] = []
+    out: list[tuple[Path, list[str]]] = []
     seen: set[Path] = set()
     for f, s in all_summaries:
         rp = f.resolve()
@@ -400,7 +401,7 @@ _CORE_SMOKE_TESTS = (
 _MAX_PLUGIN_DEPENDENT_TESTS = 60
 
 
-def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> List[Path]:
+def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> list[Path]:
     """Return test files outside ``tests/plugins/<name>/`` that reference the plugin.
 
     Plain text match, deliberately over-inclusive: a mention in a comment or
@@ -413,7 +414,7 @@ def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> List[Path]:
         rf"|\bfrom\s+plugins\s+import\s+[^\n]*\b{name}\b"
     )
     own_root = (repo_root / "tests" / "plugins" / plugin_name).resolve()
-    out: List[Path] = []
+    out: list[Path] = []
     for path in _discover_files([repo_root / root for root in _DEFAULT_ROOTS]):
         if path.resolve().is_relative_to(own_root):
             continue
@@ -426,7 +427,7 @@ def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> List[Path]:
     return out
 
 
-def _split_pathspec(value: str) -> List[str]:
+def _split_pathspec(value: str) -> list[str]:
     """Split a separator-joined path list (``--paths``/``--files``/
     ``HERMES_TEST_PATHS``) into individual paths.
 
@@ -442,7 +443,7 @@ def _split_pathspec(value: str) -> List[str]:
     """
     if sys.platform != "win32":
         return [p for p in value.split(":") if p.strip()]
-    parts: List[str] = []
+    parts: list[str] = []
     for chunk in value.split(";"):
         raw = chunk.split(":")
         i = 0
@@ -468,8 +469,8 @@ def _split_pathspec(value: str) -> List[str]:
 
 
 def _apply_pytest_ignores(
-    files: List[Path], pytest_args: List[str], repo_root: Path
-) -> List[Path]:
+    files: list[Path], pytest_args: list[str], repo_root: Path
+) -> list[Path]:
     """Drop the files a passthrough ``--ignore``/``--ignore-glob`` names.
 
     Each file is handed to its own pytest as an explicit argument, and pytest
@@ -480,8 +481,8 @@ def _apply_pytest_ignores(
     with pytest's own matching (``fnmatch`` on the absolute path, relative
     patterns anchored at the invocation directory, the repo root here).
     """
-    paths: List[Path] = []
-    globs: List[str] = []
+    paths: list[Path] = []
+    globs: list[str] = []
     i = 0
     while i < len(pytest_args):
         tok = pytest_args[i]
@@ -515,8 +516,8 @@ def _apply_pytest_ignores(
 
 
 def _select_files(
-    args: argparse.Namespace, pytest_passthrough: List[str], repo_root: Path
-) -> Tuple[List[Path], List[Path], set[Path]]:
+    args: argparse.Namespace, pytest_passthrough: list[str], repo_root: Path
+) -> tuple[list[Path], list[Path], set[Path]]:
     """Return ``(files, discovery roots, explicitly requested files)``, passthrough ignores applied.
 
     Explicitly requested = named by --files / --files-from or by a positional .py path, not
@@ -531,7 +532,7 @@ def _select_files(
             "error: --files and --files-from are mutually exclusive", file=sys.stderr
         )
         sys.exit(2)
-    roots: List[Path] = []
+    roots: list[Path] = []
     explicit_files: set[Path] = set()
     if args.files:
         files = [repo_root / f for f in _split_pathspec(args.files)]
@@ -544,6 +545,13 @@ def _select_files(
         # were supplied, otherwise --paths (which itself defaults to 'tests').
         if args.paths_positional:
             roots = [repo_root / p for p in args.paths_positional]
+            # Discovery skips a root that does not exist, which is right for
+            # the --paths defaults but turns a mistyped or deleted file the
+            # caller NAMED into a green run that never tested it.
+            missing = [p for p, root in zip(args.paths_positional, roots) if not root.exists()]
+            if missing:
+                print(f"error: no such test path: {' '.join(missing)}", file=sys.stderr)
+                sys.exit(2)
             # A positional that names a .py file directly is an explicit
             # request for that file's tests.
             explicit_files = {
@@ -556,14 +564,14 @@ def _select_files(
 
         if args.include_integration:
             # Caller takes responsibility — typically used via explicit -k filter.
-            global _SKIP_PARTS  # noqa: PLW0603 — config knob
+            global _SKIP_PARTS
             _SKIP_PARTS = set()
 
         files = _discover_files(roots)
     return _apply_pytest_ignores(files, pytest_passthrough, repo_root), roots, explicit_files
 
 
-def _read_files_from(spec: str) -> List[str]:
+def _read_files_from(spec: str) -> list[str]:
     """Read an explicit test-file list from *spec* - a path, or ``-`` for stdin.
 
     One path per line, blank lines ignored. This is the file-backed
@@ -594,7 +602,7 @@ _LANES = {
 }
 
 
-def _off_host_marker_files(files: List[Path]) -> dict[str, int]:
+def _off_host_marker_files(files: list[Path]) -> dict[str, int]:
     """Count discovered files carrying a platforms() spec that excludes this host.
 
     Text-level scan, same resolver as scripts/ci/list_os_marked_tests.py:
@@ -616,7 +624,7 @@ def _off_host_marker_files(files: List[Path]) -> dict[str, int]:
 
 
 def _approximately_count_tests(
-    files: List[Path], repo_root: Path
+    files: list[Path], repo_root: Path
 ) -> dict[Path, int]:
     """
     Make a decent estimate at individual tests per file.
@@ -638,7 +646,7 @@ def _approximately_count_tests(
     return results
 
 
-def _discover_files(roots: List[Path]) -> List[Path]:
+def _discover_files(roots: list[Path]) -> list[Path]:
     """Return every ``test_*.py`` under the given roots (sorted).
 
     Roots may be directories (recursed for ``test_*.py``) or explicit
@@ -653,7 +661,7 @@ def _discover_files(roots: List[Path]) -> List[Path]:
     the sharded matrix from blowing up, not to block targeted runs.
     """
     seen: set[Path] = set()
-    out: List[Path] = []
+    out: list[Path] = []
     for root in roots:
         if not root.exists():
             continue
@@ -685,7 +693,7 @@ def _discover_files(roots: List[Path]) -> List[Path]:
     return sorted(out)
 
 
-def _plugin_scope_from_changes(changed_paths: List[str]) -> str:
+def _plugin_scope_from_changes(changed_paths: list[str]) -> str:
     """Return ``plugin:<name>`` only for one isolated plugin tree.
 
     Any empty, malformed, cross-plugin, shared-fixture, or out-of-plugin path
@@ -1053,7 +1061,7 @@ def _scoped_plugin_matrix(
     return matrix
 
 
-def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
+def _kill_tree(proc: subprocess.Popen, pgid: int | None = None) -> None:
     """Kill the pytest subprocess and every descendant it spawned.
 
     A test run can spin up uvicorn servers, async runtimes, or other
@@ -1091,6 +1099,7 @@ def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=10,
+                check=False,
             )  # windows-footgun: ok
         except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
             pass
@@ -1109,6 +1118,36 @@ def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
         proc.kill()
     except (ProcessLookupError, OSError):
         pass
+
+
+def _kill_detached_leftovers(temproot: str) -> None:
+    """SIGKILL every process whose environment still points into this attempt's temp root.
+
+    ``_kill_tree`` reaches the attempt's process group only. A detached child
+    (``start_new_session=True``: an auto-started ``gateway run``, a ``setsid``
+    server) leaves that group, is reparented to init when its parent exits, and
+    used to run forever: 215 orphan gateways (~52 GB RSS) piled up on one host.
+    Every descendant carries the attempt's unique temproot in its environment
+    (``PYTEST_DEBUG_TEMPROOT``/``TMPDIR``, or a ``HOME``/``HERMES_HOME`` a fixture
+    made under it), so it names exactly this attempt's processes and nothing else.
+    Linux-only (``/proc``); elsewhere the process-group kill is all there is.
+    """
+    if not os.path.isdir("/proc"):
+        return
+    import signal as _signal
+
+    root = os.fsencode(temproot)
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as fh:
+                values = [item.partition(b"=")[2] for item in fh.read().split(b"\0")]
+            if not any(v == root or v.startswith(root + b"/") for v in values):
+                continue
+            os.kill(int(entry), _signal.SIGKILL)  # windows-footgun: ok — /proc exists only on Linux
+        except OSError:
+            continue
 
 
 def _effective_file_timeout(
@@ -1142,10 +1181,10 @@ def _effective_file_timeout(
 
 
 def _clean_pass_durations(
-    file_times: List[Tuple[Path, float]],
-    failures: List[Tuple[Path, str, Dict[str, int]]],
-    flaky: List[Tuple[Path, str]],
-) -> List[Tuple[Path, float]]:
+    file_times: list[tuple[Path, float]],
+    failures: list[tuple[Path, str, dict[str, int]]],
+    flaky: list[tuple[Path, str]],
+) -> list[tuple[Path, float]]:
     """Keep only durations from files that passed on their first attempt.
 
     ``file_times`` records every file's total subprocess wall, including a
@@ -1163,12 +1202,12 @@ def _clean_pass_durations(
 
 def _run_one_file(
     file: Path,
-    pytest_args: List[str],
+    pytest_args: list[str],
     repo_root: Path,
     file_timeout: float,
     retries: int = 0,
     idle_timeout: float | None = None,
-) -> Tuple[Path, int, str, dict[str, int], float]:
+) -> tuple[Path, int, str, dict[str, int], float]:
     """Run ``python -m pytest <file> <pytest_args>`` in a fresh subprocess.
 
     Returns (file, returncode, captured_combined_output, summary_counts, subprocess_wall_seconds).
@@ -1257,16 +1296,16 @@ def _junit_path(file: Path, repo_root: Path) -> Path | None:
 # Keeping the traceback is load-bearing: a self-healed flake without its
 # failing assertion is only a filename, which forces another expensive full
 # run to rediscover the race.
-_FLAKY_RESULTS: List[Tuple[Path, str]] = []
+_FLAKY_RESULTS: list[tuple[Path, str]] = []
 _flaky_lock = threading.Lock()
 
 
 def _wait_with_progress(
-    proc: "subprocess.Popen[str]",
+    proc: subprocess.Popen[str],
     started: float,
     file_timeout: float,
     idle_timeout: float,
-) -> Tuple[str, str | None]:
+) -> tuple[str, str | None]:
     """Drain ``proc.stdout`` live; return ``(output, kill_reason, finalize)``.
 
     ``kill_reason`` is ``None`` when pytest exited on its own, ``"idle"`` when
@@ -1275,7 +1314,9 @@ def _wait_with_progress(
     file was still progressing (the absolute backstop). The caller kills the
     tree; this function never does.
     """
-    chunks: List[str] = []
+    if not hasattr(proc, "stdout"):
+        return _wait_forked_with_progress(proc, started, file_timeout, idle_timeout)
+    chunks: list[str] = []
     last_progress = [started]
 
     def _pump() -> None:
@@ -1320,23 +1361,61 @@ def _wait_with_progress(
     def _finalize() -> str:
         # After the caller kills the tree the pipe hits EOF and the pump
         # yields the in-flight partial line (the nodeid of the hung test).
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         pump.join(timeout=10)
         return "".join(chunks)
 
     return "".join(chunks), reason, _finalize
 
 
+def _wait_forked_with_progress(
+    proc, started: float, file_timeout: float, idle_timeout: float,
+) -> tuple[str, str | None, Callable[[], str]]:
+    """:func:`_wait_with_progress` for a fork-server child (``run_tests_launch._ForkedPytest``).
+
+    Its output goes to a file, not a pipe: growth of that file is the progress
+    signal, and ``communicate()`` returns the text once the child has exited.
+    """
+    last_size, last_progress = 0, started
+    while True:
+        try:
+            return proc.communicate(timeout=0.5)[0], None, lambda: ""
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        size = os.path.getsize(proc._out)
+        if size != last_size:
+            last_size, last_progress = size, now
+        if now - last_progress > idle_timeout:
+            reason = "idle"
+            break
+        if now - started > file_timeout:
+            reason = "wall"
+            break
+
+    def _finalize() -> str:
+        try:
+            return proc.communicate(timeout=10)[0]
+        except subprocess.TimeoutExpired:
+            return ""
+
+    return "", reason, _finalize
+
+
 def _run_one_file_once(
     file: Path,
-    pytest_args: List[str],
+    pytest_args: list[str],
     repo_root: Path,
     file_timeout: float,
     idle_timeout: float | None = None,
-) -> Tuple[Path, int, str, dict[str, int], float]:
+) -> tuple[Path, int, str, dict[str, int], float]:
     """Single attempt of a per-file pytest subprocess (see _run_one_file)."""
     if idle_timeout is None:
         idle_timeout = _DEFAULT_IDLE_TIMEOUT_SECONDS
-    cmd = [sys.executable, "-m", "pytest", str(file), *pytest_args]
+    args = list(pytest_args)
     junit = _junit_path(file, repo_root)
     if junit is not None:
         # One attempt, one junit: a stale file from a failed first attempt
@@ -1344,7 +1423,7 @@ def _run_one_file_once(
         junit.unlink(missing_ok=True)
         # xunit1 carries file= on every testcase, which the verdict uses to
         # rebuild the exact node ID.
-        cmd += [f"--junitxml={junit}", "-o", "junit_family=xunit1"]
+        args += [f"--junitxml={junit}", "-o", "junit_family=xunit1"]
 
     # Give this subprocess its own pytest temp root.
     #
@@ -1387,41 +1466,18 @@ def _run_one_file_once(
         private_basetemp = Path(
             tempfile.mkdtemp(prefix="hermes-pytest-tmproot-", dir=temproot)
         )
-        env["PYTEST_DEBUG_TEMPROOT"] = str(private_basetemp)
-        cmd.append(f"--basetemp={private_basetemp}")
+        # A pytest a test spawns itself gets no --basetemp: keep it inside this file's root too.
+        env["PYTEST_DEBUG_TEMPROOT"] = temproot
+        args.append(f"--basetemp={private_basetemp}")
 
     subproc_start = time.monotonic()
     timed_out = False
-    # launch the pytest process
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=repo_root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True, encoding="utf-8", errors="replace",
-            env=env,
-            # POSIX: place the child at the head of its own process group so
-            # _kill_tree can SIGKILL the group atomically.
-            # Windows: this maps to CREATE_NEW_PROCESS_GROUP in CPython 3.12+;
-            # _kill_tree handles the Windows path via taskkill /F /T.
-            start_new_session=True,
-        )
+        proc, pgid = start_pytest(file, args, repo_root, env, _runner_scratch_root())
     except BaseException:
         # A spawn failure must not leak the runner-owned temp root.
         _rmtree_force(temproot)
         raise
-
-    # Capture the pgid NOW, before the leader can exit and be reaped. Once
-    # the leader is reaped, os.getpgid(proc.pid) raises ProcessLookupError
-    # even though grandchildren in that group are still alive — defeating
-    # the whole cleanup. None on Windows where the pgid concept doesn't apply.
-    pgid: int | None = None
-    if sys.platform != "win32":
-        try:
-            pgid = os.getpgid(proc.pid)
-        except (ProcessLookupError, PermissionError):
-            pgid = None
 
     idle_killed = False
     try:
@@ -1431,15 +1487,11 @@ def _run_one_file_once(
         if kill_reason is None:
             rc = proc.returncode
         else:
-            raise subprocess.TimeoutExpired(cmd, file_timeout)
+            raise subprocess.TimeoutExpired(str(file), file_timeout)
     except subprocess.TimeoutExpired:
         timed_out = True
         idle_killed = kill_reason == "idle"
         _kill_tree(proc, pgid=pgid)
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
         output = finalize_output()
         rc = 124  # de facto convention for "killed by timeout".
         if junit is not None:
@@ -1453,8 +1505,8 @@ def _run_one_file_once(
             )
         else:
             output = (
-                f"({file_timeout:.0f}s absolute ceiling exceeded while still "
-                f"progressing; process tree SIGKILL'd)\n{output}"
+                f"({file_timeout:.0f}s exceeded; process tree SIGKILL'd at the absolute "
+                f"ceiling, while still progressing)\n{output}"
             )
     except BaseException:
         # KeyboardInterrupt / runner crash — make sure no zombie
@@ -1468,6 +1520,7 @@ def _run_one_file_once(
 
         output +=  "\n"
     finally:
+        _kill_detached_leftovers(temproot)
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
         # runner over one suite. Permission fixtures leave read-only dirs
@@ -1476,6 +1529,10 @@ def _run_one_file_once(
 
     if rc not in (0, 5) and not output.strip():
         output = f"pytest child exited {rc} (0x{rc & 0xffffffff:08x}) with no output: {file}\n"
+    elif rc > 1 and rc not in (5, 124):
+        # A file can pass every test and still exit non-zero; without the
+        # status the failure dump shows only a green pytest summary.
+        output += f"(pytest child exit status {rc})\n"
 
     summary = _parse_pytest_summary(output)
     if timed_out:
@@ -1530,6 +1587,8 @@ def _run_one_file_once(
                     summary["noop_testless"] = 1
             except Exception:
                 pass
+    if rc != 0 and not timed_out and _COLLECTION_ERROR_RE.search(output):
+        summary["collect_error"] = 1
     crash = _describe_interpreter_crash(rc, output) if rc != 0 else None
     if crash:
         # Same convention as the timeout path: the diagnosis leads the
@@ -1795,7 +1854,7 @@ def _print_progress(
 
 
 def _print_inline_failure(
-    file: Path, output: str, repo_root: Path, pytest_passthrough: List[str]
+    file: Path, output: str, repo_root: Path, pytest_passthrough: list[str]
 ) -> None:
     """Print a compact failure summary immediately when a file fails.
 
@@ -1837,13 +1896,13 @@ def _load_durations(repo_root: Path) -> dict[str, float]:
         return {}
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (json.JSONDecodeError, OSError) as e:
+    except (json.JSONDecodeError, OSError):
         print("[ERROR] Failed to load json durations file! {e}")
         return {}
 
 
 def _save_durations(
-    file_times: List[Tuple[Path, float]],
+    file_times: list[tuple[Path, float]],
     repo_root: Path,
 ) -> None:
     """Write the duration cache so future ``--slice`` runs can use it.
@@ -1861,20 +1920,27 @@ def _save_durations(
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+#: Estimate for a file with no cached duration (roughly the P50 from profiling).
+_DEFAULT_FILE_DURATION = 2.0
+
+
+def _estimated_duration(file: Path, durations: dict[str, float], repo_root: Path) -> float:
+    return float(durations.get(_format_file(file, repo_root), _DEFAULT_FILE_DURATION))
+
+
 def _compute_lpt_slices(
-    files: List[Path],
+    files: list[Path],
     slice_count: int,
     durations: dict[str, float],
     repo_root: Path,
-) -> List[List[Path]]:
+) -> list[list[Path]]:
     """Distribute files across N slices using LPT (Longest Processing Time first).
 
     Sorts files by estimated duration descending, then greedily assigns each
     file to the slice with the smallest accumulated time so far. This
     minimizes the makespan (max slice duration) and keeps CI jobs balanced.
 
-    Files with no cached duration get a default estimate of 2.0s (roughly
-    the P50 from profiling). This means first-time runs (no cache) still
+    Files with no cached duration get _DEFAULT_FILE_DURATION. This means first-time runs (no cache) still
     get reasonable distribution, and new files don't all land in one slice.
 
     Returns a list of N file-lists, one per slice (0-indexed).
@@ -1882,11 +1948,9 @@ def _compute_lpt_slices(
     if slice_count < 2:
         return [files]
 
-    default_dur = 2.0
-    file_durs: List[Tuple[Path, float]] = []
+    file_durs: list[tuple[Path, float]] = []
     for f in files:
-        rel = _format_file(f, repo_root)
-        dur = durations.get(rel, default_dur)
+        dur = _estimated_duration(f, durations, repo_root)
         file_durs.append((f, dur))
 
     # Sort longest first (LPT).
@@ -1894,8 +1958,8 @@ def _compute_lpt_slices(
 
     # Greedy assignment: for each file, add it to the slice with the
     # smallest current total.
-    bucket_files: List[List[Path]] = [[] for _ in range(slice_count)]
-    bucket_totals: List[float] = [0.0] * slice_count
+    bucket_files: list[list[Path]] = [[] for _ in range(slice_count)]
+    bucket_totals: list[float] = [0.0] * slice_count
 
     for f, dur in file_durs:
         min_idx = min(range(slice_count), key=lambda i: bucket_totals[i])
@@ -1905,13 +1969,29 @@ def _compute_lpt_slices(
     return bucket_files
 
 
+def _longest_first(
+    files: list[Path], durations: dict[str, float], repo_root: Path
+) -> list[Path]:
+    """Order files for submission: slowest cached duration first.
+
+    The pool starts files in submission order, so a slow file submitted late
+    runs alone at the end while the other workers sit idle. Starting the slow
+    ones first leaves only short files for the tail. Files without a cached
+    duration get _DEFAULT_FILE_DURATION. Ties keep their original order, so an
+    empty cache leaves the order unchanged.
+    """
+    if not durations:
+        return files  # skip a path resolve per file when there is nothing to sort by
+    return sorted(files, key=lambda f: -_estimated_duration(f, durations, repo_root))
+
+
 def _slice_files(
-    files: List[Path],
+    files: list[Path],
     slice_index: int,
     slice_count: int,
     durations: dict[str, float],
     repo_root: Path,
-) -> List[Path]:
+) -> list[Path]:
     """Return the subset of *files* belonging to slice *slice_index*.
 
     Every slice job computes the partition on its own, so it must come only from
@@ -1934,13 +2014,9 @@ def _slice_files(
     bucket_files = _compute_lpt_slices(sorted(files), slice_count, {}, repo_root)
 
     target = bucket_files[slice_index - 1]
-    target_dur = sum(
-        durations.get(_format_file(f, repo_root), 2.0) for f in target
-    )
+    target_dur = sum(_estimated_duration(f, durations, repo_root) for f in target)
     total_dur = sum(
-        durations.get(_format_file(f, repo_root), 2.0)
-        for bucket in bucket_files
-        for f in bucket
+        _estimated_duration(f, durations, repo_root) for bucket in bucket_files for f in bucket
     )
     print(
         f"Slice {slice_index}/{slice_count}: {len(target)} files "
@@ -1976,7 +2052,7 @@ def _make_stdio_glyph_safe() -> None:
                 pass
 
 
-def _pytest_flag_error(tokens: List[str]) -> Optional[str]:
+def _pytest_flag_error(tokens: list[str]) -> Optional[str]:
     """Return pytest's own complaint about the bare passthrough tokens, if any.
 
     A mistyped flag (``--jbs``) that is not one of OUR options used to be
@@ -2006,6 +2082,165 @@ def _pytest_flag_error(tokens: List[str]) -> Optional[str]:
         return str(exc).rsplit("error: ", 1)[-1].strip()
     unknown = [tok for tok in unknown if tok.startswith("-")]
     return f"unrecognized arguments: {' '.join(unknown)}" if unknown else None
+
+
+def _report_skips(
+    skipped_files: list[tuple[Path, int]], repo_root: Path,
+) -> bool:
+    """--fail-on-skip: a skip is a failure of the lane, not of a test.
+
+    Decided from pytest's parsed per-file counts, never from the progress
+    line's display format. Returns True when the run must fail.
+    """
+    total = sum(n for _, n in skipped_files)
+    if not total:
+        return False
+    print()
+    print(f"=== ✗ {total} test{'s' if total != 1 else ''} SKIPPED under --fail-on-skip. This is NOT a pass. ===")
+    for file, n in sorted(skipped_files, key=lambda item: str(item[0])):
+        print(f"  {_format_file(file, repo_root)}  ({n} skipped)")
+    return True
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'s' if n != 1 else ''}"
+
+
+# A file that dies while importing/collecting is interrupted by pytest with
+# exit 2 and ``collected 0 items / 1 error``: it has no failed-test count, so
+# it must be named as its own cause or a run reads "N passed, 0 failed".
+_COLLECTION_ERROR_RE = re.compile(
+    r"\d+ errors? during collection|^_+ ERROR collecting ", re.MULTILINE,
+)
+
+
+def _collection_error_reason(output: str) -> str:
+    """The one-line cause pytest gave for a file that failed to import/collect."""
+    # The traceback's last ``E`` line is whole; the short-summary ``ERROR``
+    # line is cut to the terminal width and only stands in under --tb=no.
+    lines = output.splitlines()
+    for prefix in ("E   ", "ERROR "):
+        for line in reversed(lines):
+            if line.startswith(prefix):
+                return line[len(prefix):].strip()
+    return "(see the failure output above)"
+
+
+def _failure_cause(output: str, summary: dict[str, int]) -> str:
+    """Bucket key for one failing file, most specific diagnosis first."""
+    # A file KILLED at its ceiling prints no counts line; name the hang before
+    # anything reads the empty summary as "collected nothing".
+    if summary.get("timed_out"):
+        return "timed_out"
+    if summary.get("crashed"):
+        return "crashed"
+    if summary.get("collect_error"):
+        return "collect"
+    if summary.get("failed", 0):
+        return "failed"
+    if summary.get("errors", 0):
+        return "errors"
+    if summary.get("passed", 0):
+        return "nonzero"
+    # An ABSENT summary is not evidence of no collection: require a positive
+    # signal, and report the rest as unknown rather than assert a cause.
+    return "none_ran" if _looks_like_no_collection(output, summary) else "unknown"
+
+
+# cause -> (header after "=== N file(s) ", per-file detail(output, summary)),
+# printed in this order.
+_FAILURE_BUCKETS: dict[str, tuple[str, Callable[[str, dict[str, int]], str]]] = {
+    "timed_out": (
+        "TIMED OUT (killed at the per-file wall ceiling — a hang, NOT a no-op)",
+        lambda out, s: _format_timeout_verdict(out, s),
+    ),
+    "crashed": (
+        "where the interpreter CRASHED mid-run (native fault — a real bug, not a "
+        "collection error; the tests that did run are not counted)",
+        lambda out, _s: out.splitlines()[0],
+    ),
+    "collect": (
+        "that FAILED AT IMPORT/COLLECTION (0 tests ran)",
+        lambda out, _s: _collection_error_reason(out),
+    ),
+    "failed": (
+        "with test failures",
+        lambda _o, s: f"({_plural(s.get('failed', 0), 'test')} failed)",
+    ),
+    # Setup/teardown ERRORs with no test failures: under "all tests passed but
+    # pytest exited non-zero" they read like a warnings-as-errors quirk.
+    "errors": (
+        "with pytest ERRORs (fixture setup/teardown; grep '^ERROR ' in the failure output)",
+        lambda _o, s: f"({s.get('passed', 0)} passed, {_plural(s.get('errors', 0), 'error')})",
+    ),
+    "nonzero": (
+        "where all tests passed but pytest exited non-zero (warnings-as-errors, hook failures, etc.)",
+        lambda _o, s: f"({s.get('passed', 0)} passed)",
+    ),
+    "none_ran": (
+        "where no tests ran (timeout before collection, pytest usage error, etc.)",
+        lambda _o, _s: "",
+    ),
+    "unknown": (
+        "exited non-zero with no pytest summary (cause not determinable from output — "
+        "read the captured output above)",
+        lambda _o, _s: "",
+    ),
+}
+
+
+def _print_failure_report(
+    failures: list[tuple[Path, str, dict[str, int]]], repo_root: Path,
+) -> None:
+    """Every failing file's output, then the failures grouped by cause."""
+    print()
+    print("=== Failure output ===")
+    for file, output, _summary in failures:
+        print()
+        print(f"--- {_format_file(file, repo_root)} ---")
+        print(output.rstrip())
+    print()
+    by_cause: dict[str, list[tuple[Path, str, dict[str, int]]]] = {}
+    for failure in failures:
+        by_cause.setdefault(_failure_cause(failure[1], failure[2]), []).append(failure)
+    for cause, (header, detail) in _FAILURE_BUCKETS.items():
+        group = by_cause.get(cause, [])
+        if not group:
+            continue
+        print(f"=== {_plural(len(group), 'file')} {header} ===")
+        for file, output, summary in group:
+            print(f"  {_format_file(file, repo_root)}  {detail(output, summary)}".rstrip())
+
+
+def _summary_notes(
+    failures: list[tuple[Path, str, dict[str, int]]],
+    total_files: int,
+    tests_errored: int,
+    files_crashed: int,
+    tests_skipped: int,
+    n_timed_out: int = 0,
+) -> str:
+    """Everything the Summary line must say beyond passed/failed counts.
+
+    ERRORs, crashes and import/collection failures have no failed-test count;
+    without these notes a red run reads "N passed, 0 failed" on the one line
+    everyone reads, while the exit code says 1.
+    """
+    notes = ""
+    if tests_errored:
+        notes += f", {_plural(tests_errored, 'error')}"
+    if files_crashed:
+        notes += f", {_plural(files_crashed, 'file')} CRASHED"
+    if tests_skipped:
+        notes += f", {tests_skipped} skipped"
+    if n_timed_out:
+        notes += f", {_plural(n_timed_out, 'timed-out file')}"
+    if failures:
+        collect = sum(1 for _f, _o, s in failures if s.get("collect_error"))
+        notes += f"; FAILED: {len(failures)} of {_plural(total_files, 'file')}"
+        if collect:
+            notes += f" ({collect} at import/collection)"
+    return notes
 
 
 def main() -> int:
@@ -2275,6 +2510,15 @@ def main() -> int:
         help="Explicit off (already the default); kept for back-compat.",
     )
     parser.add_argument(
+        "--fail-on-skip",
+        action="store_true",
+        help=(
+            "Fail the run if any test is skipped. For lanes whose whole point "
+            "is coverage a skip would hide (e.g. the real SSH/Docker backend "
+            "tests, which skip when their host is not wired through)."
+        ),
+    )
+    parser.add_argument(
         "paths_positional",
         nargs="*",
         metavar="PATH",
@@ -2308,6 +2552,7 @@ def main() -> int:
         "--x64-hosted-min", "--blacksmith-slices", "--event", "--same-repo", "--ref",
         "--min-tests", "--strict-noop", "--no-strict-noop",
         "--junit-dir", "--result-file",
+        "--fail-on-skip",
     }
     # pytest short flags that consume the NEXT token as their value.
     PYTEST_VALUE_FLAGS = {"-k", "-m", "-p", "-o", "-c", "-r", "-W"}
@@ -2339,8 +2584,8 @@ def main() -> int:
     else:
         before, explicit_passthrough = argv, []
 
-    our_args: List[str] = []
-    bare_passthrough: List[str] = []
+    our_args: list[str] = []
+    bare_passthrough: list[str] = []
     i = 0
     while i < len(before):
         tok = before[i]
@@ -2423,9 +2668,9 @@ def main() -> int:
     # "No test files to run" — the selector looked accepted but nothing ran.
     # Translate instead: run the FILE and narrow with ``-k`` on the last
     # segment, which is what the caller meant.
-    node_id_selectors: List[Tuple[str, str]] = []
+    node_id_selectors: list[tuple[str, str]] = []
     if args.paths_positional:
-        translated: List[str] = []
+        translated: list[str] = []
         for raw in args.paths_positional:
             if "::" not in raw:
                 translated.append(raw)
@@ -2602,15 +2847,15 @@ def main() -> int:
 
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
-    failures: List[Tuple[Path, str, Dict[str, int]]] = []
-    file_times: List[Tuple[Path, float]] = []  # (file, subprocess_wall) for distribution
+    failures: list[tuple[Path, str, dict[str, int]]] = []
+    file_times: list[tuple[Path, float]] = []  # (file, subprocess_wall) for distribution
     # Per-file summary for EVERY completed file (not just failures), so the
     # aggregate no-op gate can see exit-5→0-coerced zero-collect files that
     # never enter `failures`. Without this the silent no-op is invisible.
-    all_summaries: List[Tuple[Path, Dict[str, int]]] = []
+    all_summaries: list[tuple[Path, dict[str, int]]] = []
     # Final exit code per file for the --result-file manifest (-1 = the
     # runner itself crashed on this file: no junit, gating).
-    file_rcs: Dict[Path, int] = {}
+    file_rcs: dict[Path, int] = {}
     started = time.monotonic()
     files_done = 0
     tests_done = 0
@@ -2619,6 +2864,11 @@ def main() -> int:
     tests_passed = 0
     tests_failed = 0
     tests_skipped = 0
+    skipped_files: list[tuple[Path, int]] = []
+    # pytest setup/teardown ERRORs ("41 passed, 7 errors"). Not failures, but
+    # they make pytest exit non-zero, so the Summary line must name them or it
+    # reads "0 failed" under an exit code of 1.
+    tests_errored = 0
     # Every collected outcome, not just pass/fail: a legitimately all-skipped
     # (platform-gated) file reports "2 skipped" and must NOT trip the
     # nothing-ran guard, whereas a file that died before collection reports
@@ -2627,13 +2877,13 @@ def main() -> int:
     files_crashed = 0
     lock = threading.Lock()
 
-    def _on_done(file: Path, started_at: float, fut: "Future[Tuple[Path, int, str, Dict[str, int], float]]") -> None:
+    def _on_done(file: Path, started_at: float, fut: Future[tuple[Path, int, str, dict[str, int], float]]) -> None:
         nonlocal files_done, tests_done, pass_count, fail_count, tests_passed, tests_failed, tests_skipped
-        nonlocal tests_collected, files_crashed
+        nonlocal tests_collected, files_crashed, tests_errored
         n_tests = test_counts.get(file, 0)
         try:
             fpath, rc, output, summary, subproc_wall = fut.result()
-        except Exception as exc:  # noqa: BLE001 — must always advance counter
+        except Exception as exc:
             with lock:
                 files_done += 1
                 tests_done += n_tests
@@ -2655,6 +2905,9 @@ def main() -> int:
             tests_passed += summary.get("passed", 0)
             tests_failed += summary.get("failed", 0)
             tests_skipped += summary.get("skipped", 0)
+            if summary.get("skipped", 0):
+                skipped_files.append((fpath, summary["skipped"]))
+            tests_errored += summary.get("errors", 0)
             files_crashed += summary.get("crashed", 0)
             tests_collected += sum(
                 summary.get(k, 0)
@@ -2688,8 +2941,8 @@ def main() -> int:
         # proportional headroom instead of a false timeout-kill under
         # CI load (see _effective_file_timeout).
         timeout_durations = _load_durations(repo_root)
-        futures: List[Future] = []
-        for file in files:
+        futures: list[Future] = []
+        for file in _longest_first(files, timeout_durations, repo_root):
             t0 = time.monotonic()
             fut = pool.submit(
                 _run_one_file, file, pytest_passthrough, repo_root,
@@ -2711,7 +2964,7 @@ def main() -> int:
     # slow, not hung. Re-run each one ONCE, alone, now that the pool has
     # drained. Pass => counted as passed and reported as SLOW (fix it); a file
     # that times out alone too stays failed. --file-retries 0 disables this.
-    slow_rescued: List[Tuple[Path, float, float]] = []
+    slow_rescued: list[tuple[Path, float, float]] = []
     if args.file_retries > 0:
         for entry in [e for e in failures if e[2].get("timed_out")]:
             fpath, old_output, old_summary = entry
@@ -2730,6 +2983,10 @@ def main() -> int:
             tests_passed += summ2.get("passed", 0) - old_summary.get("passed", 0)
             tests_failed += summ2.get("failed", 0) - old_summary.get("failed", 0)
             tests_skipped += summ2.get("skipped", 0) - old_summary.get("skipped", 0)
+            if summ2.get("skipped", 0):
+                skipped_files.append((fpath, summ2["skipped"]))
+            tests_errored += summ2.get("errors", 0) - old_summary.get("errors", 0)
+            files_crashed += summ2.get("crashed", 0) - old_summary.get("crashed", 0)
             tests_collected += sum(
                 summ2.get(k, 0) - old_summary.get(k, 0)
                 for k in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed")
@@ -2745,22 +3002,12 @@ def main() -> int:
     elapsed = time.monotonic() - started
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
-    skipped_note = f", {tests_skipped} skipped" if tests_skipped else ""
     # A file killed at the per-file wall ceiling contributes 0 passed / 0
     # failed (a SIGKILL'd pytest prints no counts line), so a run whose ONLY
     # problem is a hang used to read "0 failed" on a red job. Name it here.
     n_timed_out = sum(1 for _f, s in all_summaries if s.get("timed_out"))
-    timeout_note = (
-        f", {n_timed_out} timed-out file{'s' if n_timed_out != 1 else ''}"
-        if n_timed_out else ""
-    )
-    # A crashed interpreter has no failed-test count; say so on the one line
-    # everyone reads, or "0 failed" + exit 1 looks like a runner bug.
-    crashed_note = (
-        f", {files_crashed} file{'s' if files_crashed != 1 else ''} CRASHED"
-        if files_crashed else ""
-    )
-    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{crashed_note}{skipped_note}{timeout_note} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
+    notes = _summary_notes(failures, len(files), tests_errored, files_crashed, tests_skipped, n_timed_out)
+    print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed{notes} ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
 
     # Host-OS gating note: tests marked for another OS were skipped by the
     # conftest hook, not run. Say so explicitly — a green local run on Linux
@@ -2860,78 +3107,10 @@ def main() -> int:
         for f, t in slowest:
             print(f"    {t:>6.2f}s  {_format_file(f, repo_root)}")
 
-    had_failures = False
+    skips_fail_the_run = bool(args.fail_on_skip) and _report_skips(skipped_files, repo_root)
+    had_failures = bool(failures)
     if failures:
-        print()
-        print("=== Failure output ===")
-        for file, output, _summary in failures:
-            print()
-            print(f"--- {_format_file(file, repo_root)} ---")
-            print(output.rstrip())
-        print()
-        # Split: files with actual test failures vs non-zero exit for other reasons
-        crashed_files = [(f, o, s) for f, o, s in failures if s.get("crashed")]
-        rest = [(f, s) for f, _o, s in failures if not s.get("crashed")]
-        test_fail_files = [(f, s) for f, s in rest if s.get("failed", 0) > 0]
-        all_passed_but_nonzero = [(f, s) for f, s in rest
-                                  if s.get("failed", 0) == 0 and s.get("passed", 0) > 0]
-        # A file KILLED at the per-file wall ceiling prints no counts line, so
-        # its parsed summary is empty — which used to fall through to
-        # `no_tests_ran` and get reported as "collected 0 tests (no-op)". That
-        # diagnosis is false whenever collection succeeded (the captured output
-        # carries `collected N items` and/or a progress marker) and it hides the
-        # real event: a hang. Classify these first and never let them reach the
-        # no-op bucket.
-        timed_out_files = [(f, o, s) for f, o, s in failures if s.get("timed_out")]
-        _timed_out_paths = {f for f, _o, _s in timed_out_files}
-        no_tests_ran = [(f, s) for f, _o, s in failures
-                        if not s.get("crashed")
-                        and f not in _timed_out_paths
-                        and s.get("failed", 0) == 0 and s.get("passed", 0) == 0
-                        # Ask #2: an ABSENT summary is not evidence of no
-                        # collection. Require a positive signal that nothing
-                        # was collected — pytest's own "no tests ran" /
-                        # "collected 0 items", the exit-5 no-op tag, or a
-                        # collection/import error.
-                        and _looks_like_no_collection(_o, s)]
-        if timed_out_files:
-            print(f"=== {len(timed_out_files)} file{'s' if len(timed_out_files) != 1 else ''} TIMED OUT (killed at the per-file wall ceiling — a hang, NOT a no-op) ===")
-            for file, output, s in timed_out_files:
-                print(f"  {_format_file(file, repo_root)}  {_format_timeout_verdict(output, s)}")
-        if crashed_files:
-            print(f"=== {len(crashed_files)} file{'s' if len(crashed_files) != 1 else ''} where the interpreter CRASHED mid-run (native fault — a real bug, not a collection error; the tests that did run are not counted) ===")
-            for file, output, _s in crashed_files:
-                print(f"  {_format_file(file, repo_root)}  {output.splitlines()[0]}")
-        if test_fail_files:
-            total_tf = sum(s.get("failed", 0) for _, s in test_fail_files)
-            print(f"=== {len(test_fail_files)} file{'s' if len(test_fail_files) != 1 else ''} with test failures ({total_tf} test{'s' if total_tf != 1 else ''} failed) ===")
-            for file, s in test_fail_files:
-                nf = s.get("failed", 0)
-                print(f"  {_format_file(file, repo_root)}  ({nf} test{'s' if nf != 1 else ''} failed)")
-        if all_passed_but_nonzero:
-            print(f"=== {len(all_passed_but_nonzero)} file{'s' if len(all_passed_but_nonzero) != 1 else ''} where all tests passed but pytest exited non-zero (warnings-as-errors, hook failures, etc.) ===")
-            for file, s in all_passed_but_nonzero:
-                print(f"  {_format_file(file, repo_root)}  ({s.get('passed', 0)} passed)")
-        if no_tests_ran:
-            print(f"=== {len(no_tests_ran)} file{'s' if len(no_tests_ran) != 1 else ''} where no tests ran (collection/import error, timeout before collection, etc.) ===")
-            for file, s in no_tests_ran:
-                print(f"  {_format_file(file, repo_root)}")
-        # Residual: a non-zero exit with no counts line and no positive
-        # evidence of zero-collection. Previously these were swept into
-        # `no_tests_ran` and mislabelled; report them honestly as unknown
-        # rather than asserting a cause we cannot see.
-        _classified = (
-            {f for f, _s in test_fail_files}
-            | {f for f, _s in all_passed_but_nonzero}
-            | _timed_out_paths
-            | {f for f, _s in no_tests_ran}
-        )
-        unclassified = [f for f, _o, _s in failures if f not in _classified]
-        if unclassified:
-            print(f"=== {len(unclassified)} file{'s' if len(unclassified) != 1 else ''} exited non-zero with no pytest summary (cause not determinable from output — read the captured output above) ===")
-            for file in unclassified:
-                print(f"  {_format_file(file, repo_root)}")
-        had_failures = True
+        _print_failure_report(failures, repo_root)
 
     # ── No-op guard: count EXECUTED tests, don't trust exit codes ────────────
     # This is the single aggregate-verdict site (test-gate-honesty §5). It
@@ -2949,7 +3128,7 @@ def main() -> int:
         repo_root=repo_root,
     )
 
-    final_rc = 1 if (had_failures or noop_red or no_tests_ran_at_all) else 0
+    final_rc = 1 if (had_failures or noop_red or no_tests_ran_at_all or skips_fail_the_run) else 0
     if args.result_file:
         _write_result_file(
             Path(args.result_file), final_rc, bool(noop_red),
@@ -2963,8 +3142,8 @@ def _write_result_file(
     runner_rc: int,
     noop_red: bool,
     no_tests_ran_at_all: bool,
-    file_rcs: Dict[Path, int],
-    all_summaries: List[Tuple[Path, Dict[str, int]]],
+    file_rcs: dict[Path, int],
+    all_summaries: list[tuple[Path, dict[str, int]]],
     repo_root: Path,
 ) -> None:
     """Manifest the flake-quarantine verdict reads (schema 1)."""
@@ -2990,7 +3169,7 @@ def _write_result_file(
 
 def _noop_guard(
     *,
-    all_summaries: List[Tuple[Path, Dict[str, int]]],
+    all_summaries: list[tuple[Path, dict[str, int]]],
     total_executed: int,
     explicit_files: set[Path],
     strict_noop: bool,
@@ -3018,7 +3197,7 @@ def _noop_guard(
     if it skipped or was not collected, the run is RED, because the D2b lint
     counts it as coverage.
     """
-    def _executed(s: Dict[str, int]) -> int:
+    def _executed(s: dict[str, int]) -> int:
         return s.get("passed", 0) + s.get("failed", 0)
 
     red = False

@@ -207,18 +207,3 @@ def test_requires_account_discovery_negatives():
 
     assert not _model_requires_account_discovery("openai-codex", SOL_62)
     assert not _model_requires_account_discovery("cpa", "gpt-6.2-astra")
-
-
-# hermes_cli/models.py:2931
-@pytest.mark.parametrize("model", ("gpt-6.2-astra", "openai/gpt-6.2-astra", "gpt-6.2-astra-900k"))
-def test_copilot_effort_ladder(model):
-    from agent.reasoning_effort import CODEX_ASTRA_EFFORTS
-    from hermes_cli.models import _github_reasoning_efforts_for_model_id
-
-    assert _github_reasoning_efforts_for_model_id(model) == list(CODEX_ASTRA_EFFORTS)
-
-
-def test_copilot_effort_ladder_negative_sol():
-    from hermes_cli.models import _github_reasoning_efforts_for_model_id
-
-    assert _github_reasoning_efforts_for_model_id(SOL_62) == []

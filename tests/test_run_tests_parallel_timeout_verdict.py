@@ -277,7 +277,7 @@ def test_e2e_import_error_still_reported_as_no_tests_ran(tmp_path: Path) -> None
     )
     proc = _run_runner("--file-timeout", "60", "--file-retries", "0", str(probe))
     assert proc.returncode != 0, proc.stdout
-    assert "where no tests ran" in proc.stdout, proc.stdout
+    assert "FAILED AT IMPORT/COLLECTION" in proc.stdout, proc.stdout
     assert "TIMED OUT" not in proc.stdout, proc.stdout
 
 

@@ -17,17 +17,21 @@ import pytest
 from tools.environments.ssh import SSHEnvironment
 from tools.environments import ssh as ssh_env
 
-_SSH_HOST = os.getenv("TERMINAL_SSH_HOST", "")
-_SSH_USER = os.getenv("TERMINAL_SSH_USER", "")
-_SSH_PORT = int(os.getenv("TERMINAL_SSH_PORT", "22"))
-_SSH_KEY = os.getenv("TERMINAL_SSH_KEY", "")
+# A real sshd to run against: scripts/ci/start_test_sshd.sh starts a throwaway one
+# and prints these (the remote-backends CI lane exports them). HERMES_TEST_* rather
+# than the product's TERMINAL_SSH_* so the hermetic conftest, which blanks
+# TERMINAL_SSH_KEY as a credential, cannot strip them before the tests read them.
+_SSH_HOST = os.getenv("HERMES_TEST_SSH_HOST", "")
+_SSH_USER = os.getenv("HERMES_TEST_SSH_USER", "")
+_SSH_PORT = int(os.getenv("HERMES_TEST_SSH_PORT", "22"))
+_SSH_KEY = os.getenv("HERMES_TEST_SSH_KEY", "")
 
 _has_ssh = bool(_SSH_HOST and _SSH_USER)
 _REAL_POPEN = subprocess.Popen  # TestBuildSSHCommand mocks subprocess.Popen/run module-wide
 
 requires_ssh = pytest.mark.skipif(
     not _has_ssh,
-    reason="TERMINAL_SSH_HOST / TERMINAL_SSH_USER not set",
+    reason="HERMES_TEST_SSH_HOST / HERMES_TEST_SSH_USER not set (scripts/ci/start_test_sshd.sh)",
 )
 
 
@@ -37,8 +41,12 @@ def _run(command, task_id="ssh_test", **kwargs):
 
 
 def _cleanup(task_id="ssh_test"):
+    # The env is cached under the resolved key ("default" without a session key), not
+    # the raw task id: cleaning the raw id was a no-op that let one test's env leak
+    # into the next.
+    from tools.terminal_tool import _resolve_container_task_id
     from tools.terminal_tool_lifecycle import cleanup_vm
-    cleanup_vm(task_id)
+    cleanup_vm(_resolve_container_task_id(task_id))
 
 
 class TestBuildSSHCommand:
@@ -110,7 +118,7 @@ class TestBuildSSHCommand:
     def test_run_bash_forwards_passthrough_by_sendenv_never_in_remote_argv(self, monkeypatch):
         """#14091: allowlisted names travel as ``-o SendEnv=NAME`` with values only in the ssh client env;
         provider credentials on the allowlist stay behind; a .env value fills an unset shell var."""
-        import tools.env_passthrough as env_passthrough
+        from tools import env_passthrough
 
         env = SSHEnvironment(host="h", user="u")
         monkeypatch.setenv("NEXTCLOUD_URL", "https://next.example")
@@ -131,7 +139,7 @@ class TestBuildSSHCommand:
         assert "sk-must-not-forward" not in remote_text
 
     def test_run_bash_without_passthrough_inherits_env_unchanged(self, monkeypatch):
-        import tools.env_passthrough as env_passthrough
+        from tools import env_passthrough
 
         monkeypatch.setattr(env_passthrough, "get_all_passthrough", lambda: frozenset())
         captured = self._capture_run_bash(monkeypatch, SSHEnvironment(host="h", user="u"))
@@ -306,7 +314,7 @@ def test_runtime_dir_lookup_ignores_bash_startup_override(
 
     def kill_remote(command, timeout):
         return subprocess.run([*shell_argv, command], timeout=timeout,
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False)
 
     monkeypatch.setattr(ssh_env, "_popen_bash", spawn)
     monkeypatch.setattr(env, "_run_ssh", kill_remote)
@@ -337,7 +345,7 @@ def test_failed_runtime_write_removes_empty_file_before_fallback(monkeypatch, tm
     # Redirection really creates the file; simulate a write failure only on tmpfs.
     setup = 'echo() { if [ "$PWD" = "$XDG_RUNTIME_DIR" ]; then return 1; fi; builtin echo "$@"; }\n'
     result = subprocess.run(["bash", "-c", setup + ssh_env._run_preamble(token)
-                             + f'[ -s {shlex.quote(legacy)} ]'], stdin=subprocess.DEVNULL, timeout=10)
+                             + f'[ -s {shlex.quote(legacy)} ]'], stdin=subprocess.DEVNULL, timeout=10, check=False)
     assert result.returncode == 0
     assert not runtime_pid.exists()
 
@@ -375,7 +383,7 @@ def test_remote_group_kill_reaps_the_whole_tree(body, use_runtime, request, monk
         if not use_runtime:
             monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "other-runtime"))
         monkeypatch.setenv("HERMES_SSH_RUNTIME_PIDFILES", "0")
-        rc = subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], timeout=30).returncode
+        rc = subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], timeout=30, check=False).returncode
         assert rc == 0
         tree.wait(timeout=5)
         deadline = time.monotonic() + 5
@@ -406,12 +414,12 @@ def test_runtime_dir_case_arms_parse_inside_command_substitution():
     for shell in ("sh", "bash", "/bin/bash", "dash", "zsh"):
         if shutil.which(shell):
             r = subprocess.run([shell, "-n", "-c", f"p=$({{ {snippet}; }} && echo x)"], capture_output=True,
-                               text=True, timeout=10)
+                               text=True, timeout=10, check=False)
             assert r.returncode == 0, (shell, r.stderr)
 
 
 def _pgrep(pattern: str) -> list[str]:
-    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout
+    out = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False).stdout
     return out.split()
 
 
@@ -434,7 +442,7 @@ def test_remote_deadline_hangs_up_the_command_and_spares_nohup(monkeypatch):
         assert _pgrep(f"slee[p] 70.{tag}") == []
         assert len(_pgrep(f"slee[p] 71.{tag}")) == 1
     finally:
-        subprocess.run(["pkill", "-f", f"slee[p] 7[01].{tag}"])
+        subprocess.run(["pkill", "-f", f"slee[p] 7[01].{tag}"], check=False)
         proc.kill()
         proc.wait()
 
@@ -444,7 +452,7 @@ def test_remote_deadline_passes_stdin_and_status_and_leaves_no_watchdog(monkeypa
     monkeypatch.setenv("SHELL", "/bin/sh")
     timeout = f"3{uuid.uuid4().int % 10**6}.5"
     r = subprocess.run(["sh", "-c", ssh_env.remote_deadline_command("cat; [ \"it's\" = \"it's\" ] && exit 7", float(timeout))],
-                       input="it's =here\n", capture_output=True, text=True, start_new_session=True, timeout=10)
+                       input="it's =here\n", capture_output=True, text=True, start_new_session=True, timeout=10, check=False)
     assert (r.returncode, r.stdout) == (7, "it's =here\n")
     deadline = time.monotonic() + 3
     while _pgrep(f"slee[p] {timeout}") and time.monotonic() < deadline:
@@ -465,7 +473,7 @@ def test_finished_command_leaves_no_pidfile_and_kill_is_a_noop(monkeypatch, tmp_
     token = uuid.uuid4().hex
     subprocess.run(["bash", "-c", ssh_env._run_preamble(token) + "true"], check=True, timeout=10)
     assert not os.path.exists(_pidfile(token))
-    assert subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], timeout=10).returncode == 0
+    assert subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], timeout=10, check=False).returncode == 0
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX remote shell")
@@ -483,7 +491,7 @@ def test_next_command_sweeps_a_pidfile_the_command_left(body, rc, monkeypatch, t
     monkeypatch.setenv("HOME", str(tmp_path))
     token = uuid.uuid4().hex
     res = subprocess.run(["bash", "-c", ssh_env._run_preamble(token) + body], timeout=10,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     assert res.returncode == rc
     nxt = uuid.uuid4().hex
     seen = subprocess.run(["bash", "-c", ssh_env._run_preamble(nxt) + f'[ -f "{_pidfile(nxt)}" ] && echo own; '
@@ -500,7 +508,7 @@ def test_kill_dollar_dollar_still_ends_the_command(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     marker = tmp_path / "survived"
     res = subprocess.run(["bash", "-c", ssh_env._run_preamble(uuid.uuid4().hex) + f"kill $$; sleep 1; touch {marker}"],
-                         timeout=10)
+                         timeout=10, check=False)
     time.sleep(1.5)
     assert res.returncode == -15
     assert not marker.exists()
@@ -544,7 +552,7 @@ def test_stale_pidfile_sweep_removes_dead_keeps_live_and_foreign(both_dirs, requ
 @pytest.mark.skipif(os.name == "nt", reason="POSIX remote shell")
 def test_stale_pidfile_sweep_without_dir_is_a_noop(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
-    assert subprocess.run(["bash", "-c", ssh_env._stale_pidfile_sweep()], timeout=10).returncode == 0
+    assert subprocess.run(["bash", "-c", ssh_env._stale_pidfile_sweep()], timeout=10, check=False).returncode == 0
     assert not (tmp_path / ".hermes-run").exists()
 
 
@@ -625,6 +633,26 @@ class TestTerminalToolConfig:
         monkeypatch.setenv("TERMINAL_PERSISTENT_SHELL", "false")
         from tools.terminal_tool import _get_env_config
         assert _get_env_config()["ssh_persistent"] is False
+
+    @requires_ssh
+    @pytest.mark.parametrize("setting, expected", [(None, True), ("false", False)])
+    def test_ssh_persistent_reaches_the_environment(self, monkeypatch, setting, expected):
+        """terminal.persistent_shell (bridged to TERMINAL_PERSISTENT_SHELL) reaches SSHEnvironment."""
+        from tools.terminal_tool import _get_env_config
+        from tools.terminal_tool_lifecycle import _create_configured_env
+        _setup_ssh_env(monkeypatch, persistent=True)
+        monkeypatch.delenv("TERMINAL_SSH_PERSISTENT")
+        if setting is None:
+            monkeypatch.delenv("TERMINAL_PERSISTENT_SHELL", raising=False)
+        else:
+            monkeypatch.setenv("TERMINAL_PERSISTENT_SHELL", setting)
+        config = _get_env_config()
+        env = _create_configured_env(config, "ssh", image="", cwd="~", timeout=30,
+                                     task_id="ssh-persist-config", host_cwd=None)
+        try:
+            assert env._persist_env is expected
+        finally:
+            env.cleanup()
 
 
 class TestSSHPreflight:
@@ -763,9 +791,11 @@ class TestOneShotSSH:
 
 
     def test_state_does_not_persist(self):
-        _run("export HERMES_ONESHOT_TEST=yes")
-        r = _run("echo $HERMES_ONESHOT_TEST")
-        assert r["output"].strip() == ""
+        """Exports stay in their own command; cwd still carries (file tools rely on it)."""
+        home = _run("pwd")["output"].strip()
+        _run("mkdir -p oneshot && cd oneshot && export HERMES_ONESHOT_TEST=yes")
+        r = _run("echo ${HERMES_ONESHOT_TEST:-unset}; pwd")
+        assert r["output"].split() == ["unset", f"{home}/oneshot"]
 
 
 @requires_ssh
@@ -918,12 +948,68 @@ def test_remote_group_kill_reports_whether_it_killed_a_live_command(monkeypatch,
         while not os.path.exists(_pidfile(token)) and time.monotonic() < deadline:
             time.sleep(0.05)
         out = subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], capture_output=True,
-                             text=True, timeout=30).stdout
+                             text=True, timeout=30, check=False).stdout
         assert ssh_env._KILLED_MARK in out
         tree.wait(timeout=5)
         out = subprocess.run(["sh", "-c", ssh_env._remote_group_kill_command(token)], capture_output=True,
-                             text=True, timeout=30).stdout
+                             text=True, timeout=30, check=False).stdout
         assert ssh_env._KILLED_MARK not in out
     finally:
         tree.kill()
         tree.wait()
+
+
+@requires_ssh
+class TestRealSSHBackend:
+    """terminal_tool and the file tools over a real sshd, with the default (persistent) config."""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, monkeypatch):
+        _setup_ssh_env(monkeypatch, persistent=True)
+        yield
+        _cleanup()
+
+    def test_exit_code_and_stderr_come_back(self):
+        r = _run("echo out; echo err >&2; exit 3")
+        assert r["exit_code"] == 3
+        assert "out" in r["output"] and "err" in r["output"]
+
+    def test_cwd_persists_and_workdir_does_not(self):
+        home = _run("pwd")["output"].strip()
+        assert home.startswith("/")
+        _run("mkdir -p 'proj/with space' && cd 'proj/with space'")
+        assert _run("pwd")["output"].strip() == f"{home}/proj/with space"
+        assert _run("pwd", workdir="/usr")["output"].strip() == "/usr"
+        assert _run("pwd")["output"].strip() == f"{home}/proj/with space"
+
+    def test_quoting_survives_the_ssh_hop(self):
+        # One quoting layer for bash -c, one for the remote login shell sshd runs it under.
+        payload = "it's \"quoted\" $HOME `tick` \\back; echo injected"
+        r = _run(f"printf '%s\\n' {shlex.quote(payload)}")
+        assert r["output"].rstrip("\n") == payload
+
+    def test_passthrough_env_reaches_remote_via_sendenv(self, monkeypatch):
+        """#14091 end to end: the name rides SendEnv, the value the ssh client env, and the
+        test sshd's ``AcceptEnv HERMES_RB_*`` hands it to the remote shell."""
+        from tools import env_passthrough
+
+        monkeypatch.setenv("HERMES_RB_PASS", "through-sendenv")
+        monkeypatch.setenv("HERMES_RB_PRIVATE", "stays-local")
+        env_passthrough.register_env_passthrough(["HERMES_RB_PASS"])
+        try:
+            r = _run('echo "p=$HERMES_RB_PASS q=${HERMES_RB_PRIVATE:-unset}"')
+        finally:
+            env_passthrough.clear_env_passthrough()
+        assert r["output"].strip() == "p=through-sendenv q=unset"
+
+    def test_file_tools_write_and_read_on_the_remote(self):
+        from tools.file_tools import read_file_tool, write_file_tool
+
+        home = _run("pwd")["output"].strip()
+        path = f"{home}/notes/remote.txt"
+        content = "alpha\nbeta: ünïcödé ✓\n"
+        wrote = json.loads(write_file_tool(path, content, task_id="ssh_test"))
+        assert "error" not in wrote, wrote
+        assert _run(f"wc -c < {shlex.quote(path)}")["output"].strip() == str(len(content.encode()))
+        read = json.loads(read_file_tool(path, task_id="ssh_test"))
+        assert "beta: ünïcödé ✓" in read["content"], read

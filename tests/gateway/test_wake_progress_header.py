@@ -85,7 +85,7 @@ def test_no_header(text, kind):
 # ── editable progress bubbles ───────────────────────────────────────────────────────────────
 
 async def _drive_progress(monkeypatch, items, header, grouping="grouped"):
-    import gateway.run_turn_runner as rtr
+    import gateway.run_turn_progress as rtr
     from gateway.run_turn_runner import TurnRunner
 
     clock = iter(range(0, 10**6, 100))  # every edit is outside the 1.5 s throttle window

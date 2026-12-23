@@ -35,7 +35,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from gateway import status
+from gateway import status, status_scoped_locks
 from gateway.platforms.base import BasePlatformAdapter
 
 
@@ -190,7 +190,7 @@ def _held_registry(monkeypatch, held: set, release_threads: list):
         held.discard((scope, identity))
 
     monkeypatch.setattr(status, "acquire_scoped_lock", _fake_acquire)
-    monkeypatch.setattr(status, "release_scoped_lock", _fake_release)
+    monkeypatch.setattr(status_scoped_locks, "release_scoped_lock", _fake_release)
 
 
 @pytest.mark.asyncio

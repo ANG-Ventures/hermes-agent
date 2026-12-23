@@ -36,6 +36,7 @@ def _admitted(tmp_path, isolated_registry, *, parent="parent-sess"):
     runner = _runner(adapter)
     runner._session_db = None
     runner._classify_completion_target = AsyncMock(return_value="deliver")
+    runner._classify_completion_owner = AsyncMock(return_value=("deliver", "", ""))
     runner._gateway_started_at = 0.0
     runner._is_session_running = lambda key: False
     runner._peek_session_state = lambda key: None
@@ -340,6 +341,7 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
     runner = _runner(adapter)
     runner._session_db = None
     runner._classify_completion_target = AsyncMock(return_value="deliver")
+    runner._classify_completion_owner = AsyncMock(return_value=("deliver", "", ""))
     runner._gateway_started_at = 0.0
     runner._is_session_running = lambda key: False
     runner._peek_session_state = lambda key: None

@@ -94,8 +94,10 @@ output_path, exit_code_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
 env = dict(os.environ, PYTHONUNBUFFERED="1")
 with open(output_path, "wb") as f:
     rc = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env).wait(timeout=3600)
-with open(exit_code_path, "w", encoding="utf-8") as f:
+# Temp + replace: the gateway watcher polls the exit code and reads an empty file as failure.
+with open(exit_code_path + ".tmp", "w", encoding="utf-8") as f:
     f.write(str(rc))
+os.replace(exit_code_path + ".tmp", exit_code_path)
 """.strip()
 
 
@@ -158,6 +160,7 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
         subprocess.Popen(
             [sys.executable, "-c", _WINDOWS_UPDATE_HELPER, str(output_path), str(exit_code_path),
              sys.executable, "-m", "hermes_cli.main", "update", "--gateway"],
+            # detached-spawn: ok — /update runs `hermes update`, which must outlive the gateway it restarts
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **windows_detach_popen_kwargs())
         return
     hermes_cmd_str = " ".join(shlex.quote(part) for part in hermes_cmd)
@@ -166,11 +169,14 @@ def _spawn_detached_update(hermes_cmd, output_path, exit_code_path) -> None:
         f" > {shlex.quote(str(output_path))} 2>&1; "
         # Avoid `status=$?`: `status` is read-only in zsh and this template is reused in
         # macOS/zsh operator wrappers, so keep it zsh-safe even though bash runs it here.
-        f"rc=$?; printf '%s' \"$rc\" > {shlex.quote(str(exit_code_path))}")
+        # Temp + mv: the gateway watcher polls the exit code and reads an empty file as failure.
+        f"rc=$?; printf '%s' \"$rc\" > {shlex.quote(str(exit_code_path) + '.tmp')}"
+        f" && mv -f {shlex.quote(str(exit_code_path) + '.tmp')} {shlex.quote(str(exit_code_path))}")
     # Preferred: setsid creates a new session, fully detached; fallback start_new_session=True
     # calls os.setsid() in the child.
     setsid_bin = shutil.which("setsid")
     argv = [setsid_bin, "bash", "-c", update_cmd] if setsid_bin else ["bash", "-c", update_cmd]
+    # detached-spawn: ok — /update runs `hermes update`, which must outlive the gateway it restarts
     subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -453,11 +459,15 @@ class GatewaySlashCommandsMixin(
         from gateway.run import _telegramize_command_mentions
         return _telegramize_command_mentions(text, getattr(getattr(event, "source", None), "platform", None))
 
-    def _checkpoint_manager(self):
-        """A CheckpointManager from gateway config, or None when checkpoints are disabled."""
+    def _checkpoint_manager(self, source=None):
+        """A CheckpointManager from a local session's frozen policy, else gateway config; None when disabled."""
         from gateway.run import _checkpoint_agent_kwargs, _load_gateway_config
+        from gateway.session_authorities import active_authority
+        from gateway.session_policy import policy_for_source
         from tools.checkpoint_manager import CheckpointManager
-        cp = _checkpoint_agent_kwargs(_load_gateway_config())
+        policy = policy_for_source(self, source) if source is not None else None
+        cp = _checkpoint_agent_kwargs(policy.config(active_authority(self), secrets=False) if policy
+                                      else _load_gateway_config())
         if not cp["checkpoints_enabled"]:
             return None
         # AIAgent kwargs are ``checkpoint_<field>``; CheckpointManager takes the bare field names.
@@ -750,7 +760,7 @@ class GatewaySlashCommandsMixin(
         await asyncio.to_thread(_sub)
         return True
 
-    async def _handle_stop_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _handle_stop_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /stop command - interrupt a running agent.  A truly hung agent (blocked thread
         never checking _interrupt_requested) is caught by the early intercept in _handle_message();
         this handler runs via normal dispatch or as a fallback, and force-cleans the session lock in
@@ -759,6 +769,7 @@ class GatewaySlashCommandsMixin(
         source = event.source
         session_entry = await self.async_session_store.get_or_create_session(source)
         session_key = session_entry.session_key
+        await self._hm_stop_owner_turn(session_key)  # also between turns, before the next claim (N53)
 
         async def _stop(key: str, invalidation_reason: str) -> None:
             await self._interrupt_and_clear_session(
@@ -766,21 +777,24 @@ class GatewaySlashCommandsMixin(
                 invalidation_reason=invalidation_reason,
                 **({"invoke_timing": event.invoke_timing}
                    if isinstance(getattr(event, "invoke_timing", None), dict) else {}))
-        def _queue_suffix() -> str:
+        # A turn the app started while the chat was elsewhere still runs on its own key (/resume).
+        from gateway.session_detached import chat_running_key
+        run_key = chat_running_key(self, session_key, session_entry)
+        def _queue_suffix(key: str = session_key) -> str:
             try:  # import here: a queue_mgmt failure must never stop /stop from stopping a hung agent
                 from gateway import queue_mgmt
-                return queue_mgmt.stop_reply_suffix(self, session_key, self._delivery_adapter_for(source))
+                return queue_mgmt.stop_reply_suffix(self, key, self._delivery_adapter_for(source))
             except Exception:
-                logger.warning("queue suffix skipped on /stop for %s", session_key, exc_info=True)
+                logger.warning("queue suffix skipped on /stop for %s", key, exc_info=True)
                 return ""
-        agent = self._running_agents.get(session_key)
+        agent = self._running_agents.get(run_key)
         if agent is _AGENT_PENDING_SENTINEL:  # force-clean the sentinel so the session is unlocked
-            await _stop(session_key, "stop_command_pending")
-            logger.info("STOP (pending) for session %s — sentinel cleared", session_key)
-            return EphemeralReply(t("gateway.stop.stopped_pending") + _queue_suffix())
+            await _stop(run_key, "stop_command_pending")
+            logger.info("STOP (pending) for session %s — sentinel cleared", run_key)
+            return EphemeralReply(t("gateway.stop.stopped_pending") + _queue_suffix(run_key))
         if agent:  # force-clean the session lock so a truly hung agent doesn't keep it forever
-            await _stop(session_key, "stop_command_handler")
-            return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix())
+            await _stop(run_key, "stop_command_handler")
+            return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix(run_key))
 
         # No run under the caller's own key: a live turn in THIS chat may still carry a differently
         # shaped key. One scan feeds both tiers; the chat tier is a superset of the thread-sibling
@@ -888,7 +902,7 @@ class GatewaySlashCommandsMixin(
         self._resume_paused_platform(platform)
         return t("gateway.platform.resumed", name=name)
 
-    async def _handle_restart_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _handle_restart_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /restart command - drain active work, then restart the gateway."""
         from gateway.run import _hermes_home
         # Idempotency check: if the previous gateway process recorded this same /restart (platform +
@@ -947,6 +961,15 @@ class GatewaySlashCommandsMixin(
         if active_agents:
             return t("gateway.draining", count=active_agents)
         return EphemeralReply(t("gateway.restart.restarting"))
+
+    async def _handle_autoprune_command(self, event: MessageEvent) -> str:
+        """Handle /autoprune — the low-disk auto-prune decision (same text as the CLI)."""
+        from hermes_cli.prune_advisor import answered
+        reply = _execute("autoprune", args=event.get_command_args()).text
+        if event.get_command_args().strip() and answered():  # a failed save or `status` keeps it
+            from gateway.run_housekeeping_disk import clear_local_auto_prune_notice
+            clear_local_auto_prune_notice(self, event.source)
+        return reply
 
     async def _handle_version_command(self, event: MessageEvent) -> str:
         """Handle /version — show the running Hermes Agent version."""
@@ -1033,6 +1056,8 @@ class GatewaySlashCommandsMixin(
         def _set_mode(mode: str) -> None:
             self._voice_mode[voice_key] = mode
             self._save_voice_modes()
+            from gateway.session_config import local_voice_transition
+            local_voice_transition(event.source, mode)
             if not adapter:
                 return
             if mode == "off":
@@ -1075,7 +1100,7 @@ class GatewaySlashCommandsMixin(
     async def _handle_rollback_command(self, event: MessageEvent) -> str:
         """Handle /rollback command — list or restore filesystem checkpoints."""
         from tools.checkpoint_manager import format_checkpoint_list
-        mgr = self._checkpoint_manager()
+        mgr = self._checkpoint_manager(event.source)
         if mgr is None:
             return t("gateway.rollback.not_enabled")
         cwd = self._terminal_cwd()
@@ -1126,7 +1151,7 @@ class GatewaySlashCommandsMixin(
         cwd = self._terminal_cwd()
         if mode == "session":
             # Cumulative checkpoint-baseline diff.
-            mgr = self._checkpoint_manager()
+            mgr = self._checkpoint_manager(event.source)
             if mgr is None:
                 return t("gateway.diff.not_enabled")
             if reason := mgr.unsupported_backend_reason():  # host baseline is not this session's tree
@@ -1298,7 +1323,7 @@ class GatewaySlashCommandsMixin(
         # system prompt/tool schema (prompt-cache prefix is sacred).
         return run_approval_mode_command(requested).message
 
-    async def _handle_yolo_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _handle_yolo_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /yolo — toggle dangerous command approval bypass for this session only. The flag is
         persisted on the routing entry so it survives a gateway restart."""
         from tools.approval_yolo import toggle_session_yolo
@@ -1307,7 +1332,7 @@ class GatewaySlashCommandsMixin(
         if (store := self.session_store) is not None:
             # A first-message /yolo has no routing entry yet; materialize it so the flag has a home.
             persisted = (await self.async_session_store.get_or_create_session(event.source)).yolo is True
-            persist = lambda on: store.set_session_yolo(session_key, on)  # noqa: E731
+            persist = lambda on: store.set_session_yolo(session_key, on)
         # Off the loop: the persist is a routing-store write (thread-safe, like AsyncSessionStore's calls).
         enable = await asyncio.to_thread(toggle_session_yolo, session_key, persisted=persisted, persist=persist)
         return EphemeralReply(t("gateway.yolo.enabled" if enable else "gateway.yolo.disabled"))
@@ -1317,20 +1342,28 @@ class GatewaySlashCommandsMixin(
         *current platform*, saved to ``display.platforms.<platform>.tool_progress``. Gated by
         ``display.tool_progress_command`` (default off)."""
         from gateway.run import _load_gateway_config
+        from gateway.session_setting_commands import local_live
         config_path, platform_key = self._display_config_target(event)
+        live = local_live(self, event.source)
         try:
             user_config = _load_gateway_config()
             gate_enabled = is_truthy_value(cfg_get(user_config, "display", "tool_progress_command"),
                                            default=False)
         except Exception:
-            gate_enabled = False
-        if not gate_enabled:
+            user_config, gate_enabled = {}, False
+        # The opt-in gate is for messaging chats; a local session always owned /verbose.
+        if not gate_enabled and live is None:
             return t("gateway.verbose.not_enabled")
-        # Cycle mode (per-platform), reading the current effective mode via the resolver.
+        # Cycle mode (per-platform), reading the current effective mode via the resolver. ``log``
+        # (tool calls to a log file instead of the chat) is a messaging mode: a local client renders
+        # every tool event itself.
         from gateway.display_config import resolve_display_setting
-        cycle = ["off", "new", "all", "verbose", "log"]
-        current = resolve_display_setting(user_config, platform_key, "tool_progress", "all")
+        cycle = ["off", "new", "all", "verbose"] + ([] if live is not None else ["log"])
+        current = (getattr(live, "tool_progress_mode", None) if live is not None else None) or \
+            resolve_display_setting(user_config, platform_key, "tool_progress", "all")
         new_mode = cycle[(cycle.index(current if current in cycle else "all") + 1) % len(cycle)]
+        if live is not None:
+            live.tool_progress_mode = new_mode  # what ``config.get verbose`` and the next tool event read
         description = t(f"gateway.verbose.mode_{new_mode}")
         try:
             _write_raw_config_leaf(config_path, ("display", "platforms", platform_key, "tool_progress"), new_mode)
@@ -1339,11 +1372,13 @@ class GatewaySlashCommandsMixin(
             logger.warning("Failed to save tool_progress mode: %s", e)
             return f"{description}\n" + t("gateway.verbose.save_failed", error=e)
 
-    async def _handle_busy_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _handle_busy_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /busy — control what happens when messaging while Hermes is working."""
+        from gateway.session_setting_commands import local_live, session_busy_mode
         arg = event.get_command_args().strip().lower()
+        live = local_live(self, event.source)
         if not arg or arg == "status":
-            mode = self._effective_busy_input_mode(event.source)
+            mode = session_busy_mode(self, live) if live is not None else self._effective_busy_input_mode(event.source)
             behavior = t(_BUSY_MODE_BEHAVIOR.get(mode, _BUSY_MODE_BEHAVIOR["interrupt"])[0])
             return EphemeralReply(t("gateway.busy.status", mode=mode, behavior=behavior))
         if arg not in _BUSY_MODE_BEHAVIOR:
@@ -1353,6 +1388,8 @@ class GatewaySlashCommandsMixin(
         from cli import save_config_value
         if not save_config_value("display.busy_input_mode", arg):
             return EphemeralReply(t("gateway.busy.save_failed"))
+        if live is not None:
+            live.busy_input_mode = arg  # the frozen session does not re-read config.yaml
         profile_name = self._busy_profile_name_for_source(event.source)
         if profile_name:
             from gateway.run import _load_gateway_config
@@ -1373,14 +1410,7 @@ class GatewaySlashCommandsMixin(
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         from gateway.runtime_footer import format_runtime_footer, resolve_footer_config
         config_path, platform_key = self._display_config_target(event)
-        arg = ""
-        try:
-            text = (getattr(event, "message", None) or "").strip()
-            if text.startswith("/"):
-                parts = text.split(None, 1)
-                arg = parts[1].strip().lower() if len(parts) > 1 else ""
-        except Exception:
-            arg = ""
+        arg = event.get_command_args().strip().lower()
         try:
             user_config: dict = _load_gateway_config()
         except Exception as e:
@@ -1396,7 +1426,13 @@ class GatewaySlashCommandsMixin(
             return t("gateway.footer.usage")
         new_state = _FOOTER_STATE_BY_ARG[arg] if arg else not effective["enabled"]
         try:
-            _write_raw_config_leaf(config_path, ("display", "runtime_footer", "enabled"), new_state)
+            # A local session writes the ``cli`` key, as /reasoning show|hide saves: every local
+            # surface reads it (gateway.display_config.local_display_config), so the setting holds
+            # wherever it was set (T7). A chat's /footer keeps the global key it always wrote.
+            leaf = (("display", "platforms", platform_key) if event.source.platform == Platform.LOCAL
+                    else ("display",)) + ("runtime_footer", "enabled")
+            if new_state != effective["enabled"]:  # fork: nothing changes, nothing is written
+                _write_raw_config_leaf(config_path, leaf, new_state)
         except Exception as e:
             logger.warning("Failed to save runtime_footer.enabled: %s", e)
             return t("gateway.config_save_failed", error=e)
@@ -1537,26 +1573,6 @@ class GatewaySlashCommandsMixin(
             lines += [t("gateway.bundles.item", slug=info["slug"], desc=desc, count=len(skills))] + [f"    · {s}" for s in skills]
         return "\n".join(lines + ["", t("gateway.bundles.invoke_hint")])
 
-    async def _hm_cmd_initiate_setup(self, event, source, _quick_key):
-        from agent.initiate_setup_prompt import build_initiate_setup_prompt
-        from gateway.run import _load_gateway_config, _platform_config_key
-        from hermes_cli.setup_profile import primary_profile
-        from hermes_constants import get_hermes_home
-        from model_tools import get_tool_definitions
-
-        def compose_setup_prompt() -> str:
-            with self._profile_scope_for_source(source):
-                enabled, disabled = self._resolve_turn_toolsets(
-                    _load_gateway_config(), source, _platform_config_key(source.platform))
-                tools = get_tool_definitions(enabled_toolsets=enabled, disabled_toolsets=disabled, quiet_mode=True,
-                                             skip_tool_search_assembly=True)
-                return build_initiate_setup_prompt(
-                    source.platform.value, [tool["function"]["name"] for tool in tools],
-                    primary_profile(get_hermes_home()))
-
-        return await self._hm_rewrite_turn_to_prompt(
-            event, source, "initiate-setup", t("gateway.initiate_setup.ack"), compose_setup_prompt)
-
     def _blocking_approval_or_stale(self, event: MessageEvent, stale_key: str, none_key: str):
         """``(session_key, None)`` when an agent thread is blocked on approval, else the reply to send.
         A pending-approvals entry with no blocked thread is a stale prompt: drop it and say so."""
@@ -1615,6 +1631,28 @@ class GatewaySlashCommandsMixin(
         confirmation_text = t(key, count=count, reason=reason)
         return await self._deliver_approval_confirmation(event, confirmation_text, "deny")
 
+    async def _handle_curator_command(self, event: MessageEvent) -> str:
+        """Handle /curator — the ``hermes curator`` handler set (status by default), as main's CLI ran
+        it in-process; its printed report is the reply. Runs in the executor with the session's
+        context so the profile's skills tree and curator state are the ones read and written."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from hermes_cli.curator import cli_main
+        tokens = shlex.split(event.get_command_args() or "") or ["status"]
+
+        def _run() -> str:
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(out):
+                try:
+                    cli_main(tokens)
+                except SystemExit:
+                    pass  # argparse exits on --help/usage errors; its text is the reply
+                except Exception as exc:  # health: allow BLE001 -- main's CLI handler: the failure line is the reply
+                    print(t("cli.commands.curator.failed", error=exc))
+            return out.getvalue().rstrip()
+
+        return await self._run_in_executor_with_context(_run)
+
     async def _handle_debug_command(self, event: MessageEvent) -> str:
         """Handle /debug — upload ONLY the summary (system info + log tails), never full logs, to
         protect privacy; ``hermes debug share`` from the CLI does full uploads."""
@@ -1622,6 +1660,22 @@ class GatewaySlashCommandsMixin(
                                       _capture_dump, _is_dpaste_url, _schedule_auto_delete,
                                       collect_debug_report, upload_to_pastebin)
         from hermes_cli.debug_redaction import redact_debug_support_text
+
+        wants_local = "local" in {w.lower() for w in (event.get_command_args() or "").split()}
+        if wants_local and getattr(event.source, "platform", None) != Platform.LOCAL:
+            # From a chat the report can't stay on the machine; `/debug local` must never fall
+            # through to the public paste. Bare `/debug` is the upload form.
+            return t("gateway.debug.local_refused")
+        if wants_local:
+            # A local session's `/debug local` (main's CLI form) asks for the report on this machine:
+            # return the redacted report for the client to show, with no network call at all (not
+            # even the expired-paste sweep). Uploading stays on the explicit `/debug` form (T7).
+            from hermes_cli.debug import collect_share_bundle
+
+            def _collect_local():
+                return collect_share_bundle(log_lines=200)["report"]
+
+            return await self._run_in_executor_with_context(_collect_local)
 
         def _collect_and_upload():  # blocking I/O (dump capture, log reads, uploads) -> thread
             _best_effort_sweep_expired_pastes()
@@ -1789,7 +1843,7 @@ class GatewaySlashCommandsMixin(
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(self._cleanup_agent_resources, _old_agent),
                 timeout=_RESET_CLEANUP_TIMEOUT_S)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "Agent resource cleanup for session %s exceeded %ss during /new reset; proceeding with "
                 "reset (the worker thread is left to finish on its own). (#35994)",
@@ -1799,7 +1853,7 @@ class GatewaySlashCommandsMixin(
                 "Agent resource cleanup for session %s failed during /new reset: %s (#35994)",
                 session_key, cleanup_exc)
 
-    async def _handle_reset_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _handle_reset_command(self, event: MessageEvent) -> str | EphemeralReply:
         """Handle /new or /reset command. However it ends, its drop note ends with it (PR-B F4)."""
         try:
             return await self._reset_session_command(event)
@@ -1807,10 +1861,11 @@ class GatewaySlashCommandsMixin(
             from gateway import queue_mgmt
             queue_mgmt.end_reset_note(self, self._session_key_for_source(event.source))
 
-    async def _reset_session_command(self, event: MessageEvent) -> Union[str, EphemeralReply]:
+    async def _reset_session_command(self, event: MessageEvent) -> str | EphemeralReply:
         """The /new or /reset body (``_handle_reset_command`` ends its drop note)."""
         source = event.source
         session_key = self._session_key_for_source(source)
+        await self._hm_stop_owner_turn(session_key)  # idle and confirmed resets too (N53)
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently
@@ -1837,15 +1892,18 @@ class GatewaySlashCommandsMixin(
         preserve_route_preferences = (
             self._preserve_route_preferences_on_manual_reset()
         )
-        new_entry = await self.async_session_store.reset_session(
-            session_key,
-            preserve_route_preferences=preserve_route_preferences,
-        )
-        if preserve_route_preferences:
-            await asyncio.to_thread(
-                self._rehydrate_manual_reset_route_preferences, session_key, new_entry
-            )
         _old_sid = old_entry.session_id if old_entry else None
+        from gateway.session_automation import move_route_wakes, route_owner_lock
+        async with route_owner_lock(self, _old_sid):
+            new_entry = await self.async_session_store.reset_session(
+                session_key,
+                preserve_route_preferences=preserve_route_preferences,
+            )
+            if preserve_route_preferences:  # before a moved wake can start on the fresh session
+                await asyncio.to_thread(
+                    self._rehydrate_manual_reset_route_preferences, session_key, new_entry
+                )
+            await move_route_wakes(self, session_key, _old_sid)  # main #114456: a parked wake survives /new
         await self._fire_session_reset_hooks(source, session_key, _old_sid,
                                              new_entry.session_id if new_entry else None)
         # Scoped to the profile serving this source so a multiplexed /new banner reports the
@@ -2836,12 +2894,14 @@ class GatewaySlashCommandsMixin(
             return t("gateway.compress.failed", error=e)
 
     async def _resolve_context_figures(self, agent, ctx, session_entry, source):
-        """``(used, context_length, model_name)`` for /context: used = compressor -> SessionStore;
-        model = agent -> SessionDB row; window = compressor -> gateway model route -> model metadata.
+        """``(used, context_length, model_name, window_suffix)`` for /context: used = compressor -> SessionStore;
+        model = agent -> SessionDB row; window = compressor -> gateway model route -> model metadata. The suffix
+        is `` (pinned)`` / `` (fallback)`` from whichever source supplied the window.
 
         The compressor reading goes through ``live_context_tokens``: ``-1`` after a compaction means
         the post-compaction estimate, never the stored pre-compaction figure (t_64728f32), so the
         SessionStore fallback is skipped in that case."""
+        from agent.context_pin import agent_context_suffix, context_window_suffix
         from gateway.runtime_footer import live_context_tokens
 
         used = 0
@@ -2853,6 +2913,7 @@ class GatewaySlashCommandsMixin(
         if not used and not used_post_compaction:
             used = max(0, _int_value(getattr(session_entry, "last_prompt_tokens", 0)))
         context_length = _n(ctx, "context_length")
+        suffix = agent_context_suffix(agent) if context_length else ""
         model_name = _clean_str(getattr(agent, "model", "")) if agent is not None else ""
         # getattr guard: reachable on a GatewayRunner built via object.__new__ (plugin-command
         # tests, partially-initialised runners) where __init__ never ran and _session_db is absent.
@@ -2865,12 +2926,14 @@ class GatewaySlashCommandsMixin(
             if resolved is not None:
                 model_name = model_name or resolved.model
                 context_length = _int_value(resolved.context_length)
+                suffix = {"config": " (pinned)", "default": " (fallback)"}.get(resolved.context_source, "")
         if not context_length and model_name:
             from agent.model_metadata import get_model_context_length
             context_length = _int_value(
                 await _quiet(lambda: asyncio.to_thread(get_model_context_length, model_name))
             )
-        return used, context_length, model_name
+            suffix = context_window_suffix(context_length, None, model=model_name)
+        return used, context_length, model_name, suffix
 
     async def _handle_status_command(self, event: MessageEvent) -> str:
         """Handle /status command."""
@@ -2941,21 +3004,16 @@ class GatewaySlashCommandsMixin(
             lines.append(t("gateway.status.model_provider", model=fields["model"], provider=fields["provider"]))
         elif fields["model"]:
             lines.append(t("gateway.status.model", model=fields["model"]))
-        try:
-            from hermes_cli.anon_auth import free_tier_route
-
-            free_tier_active = await self._run_in_executor_with_context(free_tier_route)
-            if free_tier_active:
-                lines.append(t("gateway.status.free_tier"))
-        except Exception:
-            pass
         from agent.context_breakdown import context_display_source
         # "~": upstream's preflight-seed provenance OR the fork's post-compaction estimate.
         mark = "~" if (context_estimated or context_display_source(_ctx) != "provider_usage") else ""
         if context_total:
             pct = min(100, round((context_used / context_total) * 100))
+            from agent.context_pin import agent_context_suffix  # (pinned) / (fallback) for the agent's own window
+            compressor_total = _n(_ctx, "context_length")
+            suffix = agent_context_suffix(status_agent) if compressor_total and compressor_total == context_total else ""
             lines.append(t("gateway.status.context", used=mark + _fmt(context_used), total=_fmt(context_total),
-                           pct=f"{mark}{pct}"))
+                           pct=f"{mark}{pct}") + suffix)
         elif context_used:
             # Template already carries "~" (a stored figure is an estimate by construction).
             lines.append(t("gateway.status.context_used", used=_fmt(context_used)))
@@ -3078,7 +3136,11 @@ class GatewaySlashCommandsMixin(
         try:
             from agent.account_usage import nous_credits_lines
 
-            credits_lines = await asyncio.to_thread(nous_credits_lines, markdown=True)
+            credits_state = getattr(agent, "_credits_state", None) if agent else None
+            credits_lines = await asyncio.to_thread(nous_credits_lines, markdown=True, credits_state=credits_state)
+            # Window plans: a chat's /topup has no Keep going control, so point the setting at the Portal.
+            from agent.plan_limits import portal_wording
+            credits_lines = [portal_wording(line) for line in credits_lines]
         except Exception:
             credits_lines = []  # fail-open: never break /usage
 
@@ -3249,6 +3311,9 @@ class GatewaySlashCommandsMixin(
         _reasoning_source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(_reasoning_source)
         self._show_reasoning = self._load_show_reasoning()
+        from gateway.session_setting_commands import local_live
+        if (_live := local_live(self, event.source)) is not None:
+            self._show_reasoning = getattr(_live, "show_reasoning", None) is True
         # Effective model (session /model override wins) so per-model reasoning_overrides display.
         _session_model = str(
             ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {}).get("model") or ""
@@ -3349,9 +3414,7 @@ class GatewaySlashCommandsMixin(
         source = event.source
         _command_profile_home = None
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):
-            _command_profile_home = getattr(
-                self, "_resolve_profile_home_for_source"
-            )(source)
+            _command_profile_home = self._resolve_profile_home_for_source(source)
 
         # Parse --provider, --global, --session, --once, and --refresh flags
         # via the shared single-owner parser (hermes_cli.model_switch).
@@ -3365,7 +3428,9 @@ class GatewaySlashCommandsMixin(
         if request.errors:
             # Gateway decoration: "❌ " prefix over the canonical error copy.
             return f"❌ {request.error_messages()[0]}"
-        if request.reasoning_effort:
+        from gateway.session_setting_commands import local_live
+        is_local = local_live(self, source) is not None
+        if request.reasoning_effort and not is_local:
             # Chat surfaces never carry an effort with a model switch (t_d61d063b): refuse before any change.
             return ("❌ The model was not switched: `--reasoning` does not ride with `/model` in chat. "
                     f"Send the model switch and `/reasoning {request.reasoning_effort}` as two commands.")
@@ -3472,10 +3537,24 @@ class GatewaySlashCommandsMixin(
         except Exception:
             logger.debug("live-agent route read skipped (non-fatal)", exc_info=True)
 
+        def _local_ctx():
+            """The sibling mixin's switch context for a LOCAL session (gateway/session_setting_commands.py)."""
+            from gateway.slash_commands_model import _ModelSwitchContext
+            local = _ModelSwitchContext(
+                session_key=session_key, source=source, config_path=config_path, persist_global=persist_global,
+                one_turn=one_turn, reasoning_effort=request.reasoning_effort)
+            local.read_config()
+            local.current_model, local.current_provider = current_model, current_provider
+            local.current_base_url, local.current_api_key = current_base_url, current_api_key
+            return local
+
         # Explicit preference clear is authoritative. It clears both the
         # identity field and the legacy sanitized mirror so a later /new or
         # restart cannot resurrect the prior pin.
         if model_input.strip().lower() == "reset" and not explicit_provider:
+            if is_local:
+                # A local session runs a frozen policy with no override tier: the owner commits the pick.
+                return await self._handle_model_reset(event, _local_ctx())
             try:
                 await self._persist_session_model_override(
                     session_key,
@@ -3489,6 +3568,8 @@ class GatewaySlashCommandsMixin(
                     "store could not persist the reset. No route change was made."
                 )
             getattr(self, "_last_resolved_model", {}).pop(session_key, None)
+            # An armed ``--once`` restore would bring the cleared override back after the next turn.
+            getattr(self, "_pending_one_turn_model_restores", {}).pop(session_key, None)
             _fb_cleared = await asyncio.to_thread(
                 self._clear_fallback_for_user_route,
                 session_key,
@@ -3517,7 +3598,7 @@ class GatewaySlashCommandsMixin(
         if not model_input and not explicit_provider:
             _mct.phase("listing")
             # Try interactive picker if the platform supports it
-            adapter = getattr(self, "_adapter_for_source")(source)
+            adapter = self._adapter_for_source(source)
             has_picker = (
                 adapter is not None
                 and getattr(type(adapter), "send_model_picker", None) is not None
@@ -3632,6 +3713,7 @@ class GatewaySlashCommandsMixin(
             lines.append(t("gateway.model.usage_switch_model"))
             lines.append(t("gateway.model.usage_switch_provider"))
             lines.append(t("gateway.model.usage_persist"))
+            lines.append(t("gateway.model.usage_reset"))
             return "\n".join(lines)
 
         # Perform the switch
@@ -3682,6 +3764,9 @@ class GatewaySlashCommandsMixin(
 
         async def _finish_switch() -> str:
             """Apply the resolved switch (agent, session, config) and build the reply."""
+            if is_local:
+                # The owner's canonical mutation at the next turn boundary is the only commit there.
+                return await self._commit_model_switch_locked(result, _local_ctx(), source=source, picker=False)
             from gateway.slash_commands_model import _model_selection_owner
             owner = _model_selection_owner.get()
             # If there's a cached agent, update it in-place
@@ -3887,7 +3972,7 @@ class GatewaySlashCommandsMixin(
             # Context: always resolve via the provider-aware chain so Codex OAuth,
             # Copilot, and Nous-enforced caps win over the raw models.dev entry.
             mi = result.model_info
-            from hermes_cli.model_switch import resolve_display_context_length_async
+            from hermes_cli.model_switch import effective_context_pin, resolve_display_context_length_async
             _sw2_config_ctx = None
             _sw2_model_cfg = {}
             try:
@@ -3901,23 +3986,26 @@ class GatewaySlashCommandsMixin(
                 pass
             if not isinstance(_sw2_model_cfg, dict):
                 _sw2_model_cfg = {}
+            _sw2_base_url = result.base_url or current_base_url or ""
+            # The pin applies only while the route matches the config; the number and its label use the same answer.
+            _sw2_config_ctx = effective_context_pin(
+                _sw2_config_ctx, result.new_model, result.target_provider, _sw2_base_url,
+                _sw2_model_cfg.get("default") or _sw2_model_cfg.get("model"),
+                _sw2_model_cfg.get("provider"), _sw2_model_cfg.get("base_url"))
             ctx = await resolve_display_context_length_async(
                 result.new_model,
                 result.target_provider,
-                base_url=result.base_url or current_base_url or "",
+                base_url=_sw2_base_url,
                 api_key=result.api_key or current_api_key or "",
                 model_info=mi,
                 custom_providers=custom_provs,
                 config_context_length=_sw2_config_ctx,
-                configured_model=(
-                    _sw2_model_cfg.get("default")
-                    or _sw2_model_cfg.get("model")
-                ),
-                configured_provider=_sw2_model_cfg.get("provider"),
-                configured_base_url=_sw2_model_cfg.get("base_url"),
             )
             if ctx:
-                lines.append(t("gateway.model.context_label", tokens=f"{ctx:,}"))
+                from agent.context_pin import context_window_suffix
+                lines.append(t("gateway.model.context_label", tokens=f"{ctx:,}") + context_window_suffix(
+                    ctx, _sw2_config_ctx, model=result.new_model, provider=result.target_provider,
+                    base_url=_sw2_base_url))
             if mi:
                 if mi.max_output:
                     lines.append(t("gateway.model.max_output_label", tokens=f"{mi.max_output:,}"))
@@ -3933,6 +4021,8 @@ class GatewaySlashCommandsMixin(
 
             if result.warning_message:
                 lines.append(t("gateway.model.warning_prefix", warning=result.warning_message))
+            if getattr(result, "usage_notice", ""):
+                lines.append(f"⚠️ {result.usage_notice}")
 
             if persist_global:
                 lines.append(t("gateway.model.saving_global"))
@@ -4048,8 +4138,8 @@ class GatewaySlashCommandsMixin(
         new_provider: str,
         old_effort: Any = None,
         new_effort: Any = None,
-        old_window: "int | None" = None,
-        new_window: "int | None" = None,
+        old_window: int | None = None,
+        new_window: int | None = None,
     ) -> None:
         """Announce a deliberate ``/model`` switch in-chat, like failover does.
 
@@ -4101,7 +4191,7 @@ class GatewaySlashCommandsMixin(
                     source.chat_id, message,
                     metadata=self._thread_metadata_for_source(source, None),
                 )
-        except Exception as exc:  # noqa: BLE001 — announce must never break the switch
+        except Exception as exc:
             logger.debug("model-switch announce failed: %s", exc)
 
     def _build_merge_summarizer(self):
@@ -4759,9 +4849,9 @@ class GatewaySlashCommandsMixin(
         agent,
         *,
         source: Any = None,
-        session_key: "str | None" = None,
+        session_key: str | None = None,
         model: str = "",
-    ) -> "dict | None":
+    ) -> dict | None:
         """The reasoning config the session ACTUALLY runs at after the switch.
 
         #467 rule 3 — never compute the displayed effort from the field that
@@ -4777,7 +4867,7 @@ class GatewaySlashCommandsMixin(
             return self._resolve_session_reasoning_config(
                 source=source, session_key=session_key, model=model,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             return None
 
     @staticmethod
@@ -5068,7 +5158,7 @@ class GatewaySlashCommandsMixin(
         except Exception:
             logger.debug("compress progress ack send failed", exc_info=True)
 
-    def _session_turn_draining(self, source: "SessionSource") -> bool:
+    def _session_turn_draining(self, source: SessionSource) -> bool:
         """True if this source's session has a /stop'd-but-still-draining turn.
 
         After /stop, the running-agent slot is released immediately but the turn
@@ -5100,7 +5190,7 @@ class GatewaySlashCommandsMixin(
         self,
         *,
         source: Any = None,
-        session_key: "str | None" = None,
+        session_key: str | None = None,
         model: str = "",
     ) -> dict:
         """Kwargs threading the session's resolved effort into ``switch_model``.
@@ -5125,7 +5215,7 @@ class GatewaySlashCommandsMixin(
                     source=source, session_key=session_key, model=model,
                 )
             }
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.debug("session reasoning resolution for /model failed", exc_info=True)
             return {}
 

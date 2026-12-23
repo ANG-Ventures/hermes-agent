@@ -26,7 +26,7 @@ import os
 import re
 import subprocess
 import sys
-from functools import lru_cache
+from functools import lru_cache, cache
 from pathlib import Path
 from typing import Any
 
@@ -85,7 +85,7 @@ def _real_classifier(paths: list[str]) -> dict[str, bool]:
 # -- workflow replay ---------------------------------------------------------------------
 
 
-@lru_cache(maxsize=None)
+@cache
 def _yaml(rel: str) -> dict:
     yaml = pytest.importorskip("hermes_yaml")
     return yaml.safe_load((_REPO / rel).read_text(encoding="utf-8-sig"))
@@ -98,8 +98,11 @@ def _on(workflow: dict) -> dict:
 _REPO_VARS = {"CI_DESKTOP_JOBS": "on"}
 
 
-def _detect_outputs(lanes: dict[str, bool]) -> dict[str, Any]:
-    """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs."""
+def _detect_outputs(lanes: dict[str, bool], event_name: str = "pull_request") -> dict[str, Any]:
+    """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs.
+
+    Replays a pull request by default: on the fork a set E2E lane reaches its suites there too
+    (upstream forces the E2E lanes off outside a dispatch or a release run)."""
     # Fork: ci.yaml passes two raw classifier values on (no lane booleans), and gates every Electron job on
     # `desktop` AND the repo var CI_DESKTOP_JOBS (off by default); the replay opens that gate.
     raw = {"test_scope": "full", "changed_files": "[]", "ci_review_files": "",
@@ -114,7 +117,7 @@ def _detect_outputs(lanes: dict[str, bool]) -> dict[str, Any]:
     classify = next(s for s in detect["steps"] if s.get("id") == "classify")
     assert classify["uses"] == "./.github/actions/detect-changes"
     steps = {"classify": {"outputs": action_out}}
-    ctx = {"steps": steps, "github": {"event_name": "pull_request"}, "inputs": {}, "vars": _REPO_VARS}
+    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": {}, "vars": _REPO_VARS}
     steps["gate-lanes"] = {"outputs": workflow_steps.outputs(gate, ctx)}
     return {k: gha.render(v, ctx) for k, v in detect["outputs"].items()}
 
@@ -345,7 +348,7 @@ def test_update_path_change_selects_every_suite_that_exercises_it(path, lanes):
 
 # Review CI2/CI3: update-path files the classifier sent to the wrong suites.
 _CI3_CASES = {
-    # /api/health `commit`: host-backend-attach compares it before attaching after an update.
+    # /api/health `commit`: the Desktop compares it before attaching after an update.
     "hermes_cli/web_routers/status.py": ("python", "e2e_desktop_update"),
     # The SSH remote's marker judge/gate: typecheck/vitest and the marker contract's script tests.
     "apps/desktop/electron/remote-update-marker-programs.ts": ("frontend", "desktop_updater"),
@@ -425,7 +428,7 @@ def test_marker_corpus_change_runs_every_language_that_reads_it():
 def _tracked_mentions(name: str) -> list[str]:
     try:
         out = subprocess.run(["git", "-C", str(_REPO), "grep", "-l", "-F", name, "--", "."],
-                             capture_output=True, text=True, timeout=60)
+                             capture_output=True, text=True, timeout=60, check=False)
     except OSError:
         pytest.skip("git unavailable: cannot list the fixture's consumers")
     if out.returncode not in (0, 1):
@@ -587,7 +590,7 @@ def test_replay_python3_is_the_replay_interpreter_when_its_dir_has_only_python(t
              "print(json.dumps([sys.executable, workflow_steps.outputs(json.loads(sys.argv[1]), {})]))")
     env = {**os.environ, "PYTHONPATH": str(_REPO)}
     result = subprocess.run([str(interpreter), "-c", probe, json.dumps(_PROBE_STEP)], cwd=_REPO, env=env,
-                            capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 0, result.stderr
     replay_python, out = json.loads(result.stdout)
     assert out["py3"] == replay_python
@@ -661,7 +664,7 @@ def _module_file(module: str) -> Path | None:
     return None
 
 
-@lru_cache(maxsize=None)
+@cache
 def _imports(path: Path) -> frozenset[str]:
     """Repo modules ``path`` imports anywhere (module level or lazily in a function)."""
     try:
@@ -696,7 +699,7 @@ def _entry_modules(prefixes: tuple[str, ...]) -> list[Path]:
     return sorted(hits)
 
 
-@lru_cache(maxsize=None)
+@cache
 def _importers() -> dict[str, int]:
     counts: dict[str, int] = {}
     for path in _product_python():
@@ -828,6 +831,16 @@ def test_pull_requests_never_run_strict():
         assert _strict_env(run, path, rel, job, step) == "", "/".join(path)
 
 
+@pytest.mark.parametrize("event_name", ["pull_request", "push"])
+def test_pull_requests_and_main_pushes_run_the_e2e_lanes_the_classifier_sets(event_name):
+    """Fork: upstream's gate forces every E2E lane off here; the fork keeps path-gated PRs and a full main."""
+    lanes = cc.classify([], run_e2e=True)
+    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name))
+    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
+        reached = _consumers_reached(run, lane)
+        assert all(reached.values()), f"{event_name}: {lane} forced off: {reached}"
+
+
 def test_windows_install_update_dispatch_alone_sets_strict():
     jobs = _run_workflow(".github/workflows/windows-install-update-e2e.yml",
                          inputs={"strict_acceptance": "upd-txn"})
@@ -840,5 +853,5 @@ def test_windows_install_update_dispatch_alone_sets_strict():
 def test_run_tests_forwards_the_strict_switch():
     """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives."""
     text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
-    allow = re.search(r"for _test_var in (.*?); do", text, re.S)
+    allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
     assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()

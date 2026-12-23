@@ -775,7 +775,7 @@ async def test_fix4_a_control_failed_photo_at_the_cap_replaces_a_wake_head_as_on
 async def test_fix4_b_yuanbao_recall_notice_queues_behind_a_leftover_steer(rig):
     """Residual (b): during P1's turn X is in the slot, where main's slot holds W. The yuanbao recall
     notice used to overwrite the slot outright and destroy X. It now queues behind X; X runs once."""
-    from gateway.platforms.yuanbao import RecallGuardMiddleware
+    from plugins.platforms.yuanbao.adapter import RecallGuardMiddleware
     runner, adapter, agent, *_ = rig
     adapter.gateway_runner = runner
     adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"
@@ -798,7 +798,7 @@ async def test_fix4_b_yuanbao_recall_notice_queues_behind_a_leftover_steer(rig):
 @pytest.mark.asyncio
 async def test_fix4_b_control_yuanbao_recall_notice_replaces_a_wake_head_as_on_main(rig):
     """Control: with the wake W in the slot the recall notice overwrites it, as on main."""
-    from gateway.platforms.yuanbao import RecallGuardMiddleware
+    from plugins.platforms.yuanbao.adapter import RecallGuardMiddleware
     runner, adapter, *_ = rig
     adapter.gateway_runner = runner
     adapter.build_source, adapter.name = (lambda **_kw: _source()), "yuanbao"

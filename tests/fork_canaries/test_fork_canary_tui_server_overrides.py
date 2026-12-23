@@ -14,18 +14,18 @@ _TUI = Path(__file__).resolve().parents[2] / "tui_gateway"
 
 _READ_AGAINST = {
     "agent_callbacks.py::_reset_session_agent": "2e54e1bf83552a8e",
-    "compute_host_bridge.py::_compute_host_turn_frame": "5cd58bc0f6e52f43",
+    "compute_host_bridge.py::_compute_host_turn_frame": "78bf8634b5855a23",
     "compute_host_bridge.py::_on_compute_host_turn_done": "deb88cb20ebc8c2e",
     "compute_host_bridge.py::_submit_prompt_to_compute_host": "c7e1a2e443abca68",
     "methods_slash.py::_mirror_slash_side_effects": "31f43bb02f054312",
     "model_switch.py::_sync_bot_capabilities": "0ef3a33ae1752c5d",
-    "prompt_turn.py::_run_prompt_submit": "0cb6c1d0c60a5715",
+    "prompt_turn.py::_run_prompt_submit": "a115c9e555937964",
     "rpc_dispatch.py::handle_request": "5d0df3882a3c43ec",
     "session_auto_continue.py::_enqueue_prompt": "a1b2b4f6bcd29956",
     "session_auto_continue.py::_handle_busy_submit": "4a7b225aa4f6d5ff",
     "session_auto_continue.py::_drain_queued_prompt": "66f1521473d6021c",
     "session_compression.py::_compress_session_history": "8332135042ca150b",
-    "session_history.py::_history_to_messages": "141f9aa9cbfb2046",
+    "session_history.py::_history_to_messages": "1cff75b87f14c8ac",
     "session_history.py::_fail_inflight_turn": "3d0d8932b23079ed",
     "tool_progress.py::_on_tool_start": "42d971c7a390180c",
 }

@@ -98,7 +98,7 @@ def _build_connect_harness(monkeypatch, captured, adapter=None):
         lambda scope, identity, metadata=None: (True, None),
     )
     monkeypatch.setattr(
-        "gateway.status.release_scoped_lock",
+        "gateway.status_scoped_locks.release_scoped_lock",
         lambda scope, identity: None,
     )
 

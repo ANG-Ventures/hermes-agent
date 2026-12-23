@@ -286,7 +286,7 @@ def _set_card_boomerang_wake(conn: sqlite3.Connection, task_id: str, value: bool
     _kbc.write_card_boomerang_wake(conn, task_id, stored)   # also re-syncs a stale legacy mirror
     if row[0] == stored:
         return False
-    _kb._append_event(conn, task_id, "boomerang_wake_set", {"boomerang_wake": bool(value)})  # noqa: SLF001
+    _kb._append_event(conn, task_id, "boomerang_wake_set", {"boomerang_wake": bool(value)})
     return True
 
 
@@ -1140,5 +1140,5 @@ def rehome_card(
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
-from hermes_cli import kanban_db_connect as _kbc  # noqa: E402
+from hermes_cli import kanban_db as _kb
+from hermes_cli import kanban_db_connect as _kbc

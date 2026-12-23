@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import subprocess
 
 
@@ -88,6 +89,8 @@ agent:
     pinned = captured["cmd"][captured["cmd"].index("--toolsets") + 1].split(",")
     for required in ("terminal", "web", "file", "skills", "code_execution", "delegation"):
         assert required in pinned
+    assert captured["env"]["HERMES_KANBAN_RUN_ID"] == "7"
+    assert captured["env"]["HERMES_KANBAN_CLAIM_LOCK"] == "lock"
 
 
 def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_path):
@@ -183,6 +186,52 @@ def test_default_spawn_resolves_env_passthrough_under_multiplex(monkeypatch, tmp
     assert pid == 4243
     # The assignee's own scoped value, not the dispatcher's ambient os.environ one.
     assert captured["env"].get("MY_PASSTHROUGH_VAR") == "elias-value"
+
+
+def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tmp_path, monkeypatch):
+    """The worker's toolsets are frozen by the assignee profile's own gateway (its config), never
+    by the dispatcher's root/active profile: a root config that only lists ``kanban`` must not
+    reach a worker whose profile grants ``terminal`` and ``web``."""
+    import json
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from gateway.session_contract import SessionActor
+    from gateway.session_kanban import build_kanban_policy
+
+    profile = tmp_path / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    monkeypatch.setattr("hermes_cli.profiles.resolve_profile_env", lambda name: str(profile))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    kb.create_board("owned")  # explicit creation; connect() never creates a board (#43243)
+    with closing(connect(board="owned")) as conn:
+        task_id = kb.create_task(conn, title="t", body="b", assignee="elias",
+                                 workspace_kind="dir", workspace_path=str(workspace))
+        kb.recompute_ready(conn)
+        task = kb.claim_task(conn, task_id)
+    actor = SessionActor("owner", str(profile), frozenset({"session:create"}), "transport")
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id=str(profile)), actor=actor, native_owner=True)
+    params = dict(board="owned", task_id=task.id, run_id=task.current_run_id, claim_lock=task.claim_lock)
+
+    assignee_config = {"model": {"default": "m", "provider": "custom"},
+                       "platform_toolsets": {"cli": ["terminal", "web"]}, "toolsets": ["hermes-cli"]}
+    policy, _ = build_kanban_policy(connection, params, assignee_config)
+    assert {"terminal", "web", "kanban"} <= set(policy.toolsets)
+
+    root_only_kanban = {"model": {"default": "m", "provider": "custom"}, "platform_toolsets": {"cli": ["kanban"]}}
+    other_profile = tmp_path
+    with pytest.raises(Exception):
+        # A dispatcher acting for another profile cannot mint this worker's policy at all.
+        build_kanban_policy(SimpleNamespace(authority=SimpleNamespace(profile_id=str(other_profile)),
+                                            actor=actor, native_owner=True), params, root_only_kanban)
+    assert json.loads(policy.kanban_json)["profile"] == "elias"
 
 
 def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):

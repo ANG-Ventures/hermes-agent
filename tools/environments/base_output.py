@@ -6,10 +6,8 @@ stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 """
 
 import codecs
-import errno
 import logging
 import os
-import select
 import subprocess
 import threading
 import time
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import IO, Callable, Protocol
 
 from hermes_constants import get_hermes_home
+from tools.environments.fd_wait import open_fd_waiter
 from tools.tool_output_truncate import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -38,7 +37,7 @@ class _BoundedOutputCollector:
     # Hard ceiling on spill file size; protects disk from runaway output.
     _SPILL_CAP_CHARS = 5_000_000
 
-    def __init__(self, max_chars: int, spill_path: "Path | None" = None):
+    def __init__(self, max_chars: int, spill_path: Path | None = None):
         self.max_chars = max(1, int(max_chars))
         self._head_limit = int(self.max_chars * 0.4)
         self._tail_limit = self.max_chars - self._head_limit
@@ -83,7 +82,7 @@ class _BoundedOutputCollector:
             # Disk trouble must never break command execution.
             self._spill_capped = True
 
-    def close_spill(self) -> "str | None":
+    def close_spill(self) -> str | None:
         """Close the spill file and return its path if it was used."""
         with self._lock:
             if self._spill_fh is None:
@@ -373,7 +372,7 @@ class _ThreadedProcessHandle:
 
 
 # --- Stdout drain thread ---
-def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: "threading.Event | None" = None) -> None:
+def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None) -> None:
     """Drain ``proc.stdout`` into *output* until EOF or shortly after exit.
     ``for line in proc.stdout`` would block on ``readline()`` until EOF, and a backgrounded
     grandchild (``cmd &``, ``setsid cmd & disown``) inherits the pipe's write end — so the
@@ -429,58 +428,53 @@ def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: "t
 
 
 def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, stop=None) -> None:
-    """POSIX drain: poll() loop, stopping ~300ms after bash exits with the pipe idle, or
-    when *stop* is set (the pipe is being handed to another reader — yield-to-background).
+    """POSIX drain: selector readiness (no FD_SETSIZE ceiling, #94928), stopping ~300ms after
+    bash exits with the pipe idle, or when *stop* is set (the pipe is being handed to another
+    reader — yield-to-background).
 
-    ``poll()`` rather than ``select()`` (fork #553): ``select()`` raises ``ValueError`` for any
-    fd >= FD_SETSIZE (1024), so in a gateway holding many descriptors EVERY command returned
-    ``{"output": "", "returncode": 0}`` — a silent blackout. An abnormal abort is recorded in
-    ``output.drain_error`` so the result renders a loud marker instead of an empty capture.
+    An abnormal abort is recorded in ``output.drain_error`` (fork #553) so the result renders a
+    loud marker: a capture we failed to read must never look like a command that printed nothing.
     """
-    drain_error = output.drain_error
-    idle_after_exit = 0
-    poller = select.poll()
     try:
-        poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-    except (ValueError, OSError) as exc:
-        drain_error.append(f"{type(exc).__name__}: {exc}")
+        waiter = open_fd_waiter(fd)
+    except (ValueError, OSError) as exc:  # no safe wait on a live fd (fd limit)
+        output.drain_error.append(f"{type(exc).__name__}: {exc}")
         return
+    if waiter is None:
+        return  # fd already closed
     try:
-        while True:
-            if stop is not None and stop.is_set():
-                return
-            try:
-                events = poller.poll(100)
-            except OSError as exc:
-                if getattr(exc, "errno", None) == errno.EINTR:
-                    continue
-                drain_error.append(f"{type(exc).__name__}: {exc}")
-                return
-            except ValueError as exc:
-                # The fd was closed under us: expected once the child has exited.
-                if proc.poll() is None:
-                    drain_error.append(f"{type(exc).__name__}: {exc}")
-                return
-            if events:
-                try:
-                    chunk = os.read(fd, 4096)
-                except (ValueError, OSError):
-                    return
-                if not chunk:
-                    return  # true EOF — all writers closed
-                output.append(decoder.decode(chunk))
-                idle_after_exit = 0
-            elif proc.poll() is not None:
-                # bash is gone and the pipe was idle ~100ms; allow two more cycles
-                # for a buffered tail, then stop (a grandchild may hold the pipe).
-                idle_after_exit += 1
-                if idle_after_exit >= 3:
-                    return
+        _drain_fd_waiter(proc, fd, waiter, output, decoder, stop)
     finally:
+        waiter.close()
+
+
+def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, decoder, stop) -> None:
+    idle_after_exit = 0
+    while True:
+        if stop is not None and stop.is_set():
+            return
         try:
-            poller.unregister(fd)
-        except (KeyError, ValueError, OSError):
-            pass
+            ready = waiter.wait(0.1)
+        except (ValueError, OSError) as exc:
+            # A ValueError is the fd closed under us: expected once the child has exited.
+            if isinstance(exc, OSError) or proc.poll() is None:
+                output.drain_error.append(f"{type(exc).__name__}: {exc}")
+            return
+        if ready:
+            try:
+                chunk = os.read(fd, 4096)
+            except (ValueError, OSError):
+                return
+            if not chunk:
+                return  # true EOF — all writers closed
+            output.append(decoder.decode(chunk))
+            idle_after_exit = 0
+        elif proc.poll() is not None:
+            # bash is gone and the pipe was idle ~100ms; allow two more cycles
+            # for a buffered tail, then stop (a grandchild may hold the pipe).
+            idle_after_exit += 1
+            if idle_after_exit >= 3:
+                return
 
 
 def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, stop=None) -> None:
@@ -532,7 +526,7 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
 
 
 def _start_drain_thread(
-        proc: ProcessHandle, output: _BoundedOutputCollector, stop: "threading.Event | None" = None,
+        proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None,
 ) -> threading.Thread:
     """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early."""
     thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop), daemon=True)

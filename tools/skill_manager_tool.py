@@ -156,10 +156,8 @@ def _validate_category(category: Optional[str]) -> Optional[str]:
     return _check_identifier(category, "Category", invalid)
 
 
-def _validate_frontmatter(content: str, *, new_skill: bool = False) -> Optional[str]:
-    """Validate frontmatter (name + description) and a non-empty body. ``new_skill`` (create
-    only) also enforces SKILL_PROMPT_DESC_LIMIT so new skills never lose routing signal to
-    index truncation; edit/patch skip it so existing over-limit skills stay maintainable."""
+def _validate_frontmatter(content: str) -> Optional[str]:
+    """Validate frontmatter (name + description) and a non-empty body."""
     if not content.strip():
         return "Content cannot be empty."
     content = content.lstrip("\ufeff")  # tolerate a Windows UTF-8 BOM
@@ -180,16 +178,23 @@ def _validate_frontmatter(content: str, *, new_skill: bool = False) -> Optional[
     desc = str(parsed["description"])
     if len(desc) > MAX_DESCRIPTION_LENGTH:
         return f"Description exceeds {MAX_DESCRIPTION_LENGTH} characters."
-    if new_skill and len(desc.strip().strip("'\"")) > SKILL_PROMPT_DESC_LIMIT:
-        return (
-            f"Description is {len(desc.strip())} chars — new skills must fit the "
-            f"{SKILL_PROMPT_DESC_LIMIT}-char system-prompt budget (one sentence, trigger first, "
-            f"ends with a period). The skill index truncates longer descriptions to "
-            f"{SKILL_PROMPT_DESC_LIMIT - 3} chars + '...', destroying the routing signal. "
-            f"Move detail into the skill body.")
     if not content[end_match.end() + 3:].strip():
         return "SKILL.md must have content after the frontmatter (instructions, procedures, etc.)."
     return None
+
+
+def _description_budget_error(content: str, before: Optional[str] = None) -> Optional[str]:
+    """A description written by this call (a create, or an edit/patch that changes it from the one in
+    ``before``) must fit SKILL_PROMPT_DESC_LIMIT, the width the skill index shows. An unchanged legacy
+    over-limit description stays editable: a body patch must not be blocked by an old frontmatter."""
+    desc = _description_of(content) or ""
+    if len(desc) <= SKILL_PROMPT_DESC_LIMIT or (before is not None and desc == _description_of(before)):
+        return None
+    return (
+        f"Description is {len(desc)} chars; a skill description must fit the "
+        f"{SKILL_PROMPT_DESC_LIMIT}-char skill index (one sentence, trigger first, ends with a "
+        f"period, without repeating the category name). The index clips anything longer. "
+        f"Move detail into the skill body.")
 
 
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
@@ -198,6 +203,13 @@ def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[st
             f"{label} content is {len(content):,} characters (limit: {MAX_SKILL_CONTENT_CHARS:,}). "
             f"Consider splitting into a smaller SKILL.md with supporting files in references/ "
             f"or templates/.")
+    return None
+
+
+def _description_of(content: Optional[str]) -> Optional[str]:
+    """Normalized frontmatter description of a SKILL.md text; None when absent or unparseable."""
+    with suppress(Exception):
+        return str(_parse_frontmatter(content or "")[0]["description"]).strip().strip("'\"")
     return None
 
 
@@ -240,7 +252,7 @@ def _shared_skills_root() -> Path:
         return HERMES_HOME / "skills-shared"
 
 
-def _valid_shared_groups() -> List[str]:
+def _valid_shared_groups() -> list[str]:
     """Live subdirs of skills-shared/ that are real groups (self-maintaining: reads the directory;
     reuses the index's EXCLUDED_SKILL_DIRS so a dir the indexer ignores can never be a group)."""
     shared = _shared_skills_root()
@@ -284,7 +296,7 @@ def _shared_authoring_enabled() -> bool:
     return _shared_skills_root().is_dir()
 
 
-def _invalid_group_msg(category: Optional[str], groups: List[str]) -> str:
+def _invalid_group_msg(category: Optional[str], groups: list[str]) -> str:
     grouplist = ", ".join(groups) if groups else "(none found under skills-shared/)"
     if not category:
         return (
@@ -357,7 +369,7 @@ def _record_create_metric(name: str, category: Optional[str], *, shared: bool) -
         logger.debug("create-destination metric failed for %s", name, exc_info=True)
 
 
-def _find_existing_skill_anywhere(name: str) -> Optional[Dict[str, Any]]:
+def _find_existing_skill_anywhere(name: str) -> Optional[dict[str, Any]]:
     """Existence check for CREATE — scans the WHOLE shared tree, not just subscribed groups (#717).
 
     ``_find_skill``'s scan set answers "which skill would I load" and is deliberately narrow; it
@@ -393,7 +405,7 @@ def _find_existing_skill_anywhere(name: str) -> Optional[Dict[str, Any]]:
 _LIBRARY_WRITE_ACTIONS = frozenset({"edit", "patch", "write_file", "remove_file"})
 
 
-def find_library_skill(name: str) -> Tuple[Optional[Path], Optional[str]]:
+def find_library_skill(name: str) -> tuple[Optional[Path], Optional[str]]:
     """Look ``name`` up in the WHOLE shared library (``skills-shared/<group>/<name>/``), mounted
     or not -> ``(skill_dir, None)`` | ``(None, error)`` when ambiguous | ``(None, None)``.
 
@@ -431,7 +443,7 @@ def find_library_skill(name: str) -> Tuple[Optional[Path], Optional[str]]:
     return (hits[0][1], None) if hits else (None, None)
 
 
-def _find_write_target(name: str) -> Optional[Dict[str, Any]]:
+def _find_write_target(name: str) -> Optional[dict[str, Any]]:
     """``_find_skill``, then an unambiguous shared-library hit: the skill a library-reaching op
     would write (batch snapshot/rollback and the audit ledger must see the same dir)."""
     if existing := _find_skill(name):
@@ -471,7 +483,7 @@ def _read_frontmatter_name(skill_md: Path) -> Optional[str]:
     return None
 
 
-def _discover_skill(name: str) -> Optional[Dict[str, Any]]:
+def _discover_skill(name: str) -> Optional[dict[str, Any]]:
     """Find a skill (local skills dir, then skills.external_dirs) -> ``{"path": Path}`` | None.
 
     Accepts the bare dir name (``axolotl``; matches category-nested skills too) and the
@@ -497,7 +509,7 @@ def _discover_skill(name: str) -> Optional[Dict[str, Any]]:
                 "skills dir resolve failed; categorized lookups fall back to the unresolved path",
                 exc_info=True)
             local_root = _skills_dir()
-    display_matches: List[Path] = []
+    display_matches: list[Path] = []
     seen_display: set = set()
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
@@ -529,7 +541,7 @@ def _discover_skill(name: str) -> Optional[Dict[str, Any]]:
 
 class _OperationMemo(dict):
     """name -> discovery answer for ONE public skill_manage call, owned by the calling thread."""
-    __slots__ = ("thread", "closed")
+    __slots__ = ("closed", "thread")
 
     def __init__(self):
         super().__init__()
@@ -541,7 +553,7 @@ class _OperationMemo(dict):
 _SKILL_OPERATION_MEMO = _ctxvars.ContextVar("skill_operation_memo", default=None)
 
 
-def _find_skill(name: str) -> Optional[Dict[str, Any]]:
+def _find_skill(name: str) -> Optional[dict[str, Any]]:
     """``_discover_skill`` with a per-call memo: one public skill_manage call resolves a name in
     preflight, ledger capture, the handler and post-capture. The memo is emptied on entering the
     per-skill mutation lock (so nothing taken before the lock is reused under it), after the
@@ -560,10 +572,10 @@ def _clear_skill_memo() -> None:
         memo.clear()
 
 
-def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
+def _find_skill_in_other_profiles(name: str) -> list[tuple[str, Path]]:
     """``(profile, skill_dir)`` pairs for OTHER profiles holding ``name`` (so the not-found
     error can explain a wrong-profile mistake). Fail-quiet."""
-    matches: List[Tuple[str, Path]] = []
+    matches: list[tuple[str, Path]] = []
     try:
         from hermes_constants import get_default_hermes_root
         root = get_default_hermes_root()
@@ -573,7 +585,7 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
     active_dir = _active.resolve() if _active.exists() else _active
     # Every profile's skills dir EXCEPT the active one (already searched). A candidate whose
     # path cannot be resolved is skipped (not a fatal error); is_dir() checks stay unguarded.
-    candidates: List[Tuple[str, Path]] = []
+    candidates: list[tuple[str, Path]] = []
     with suppress(OSError, RuntimeError):
         if (root / "skills").resolve() != active_dir:
             candidates.append(("default", root / "skills"))
@@ -718,7 +730,7 @@ def _load_tier_module(root: Path):
     return mod
 
 
-def _exec_tier_refusal(skill_dir: Path, target: Path, action: str) -> Optional[Dict[str, Any]]:
+def _exec_tier_refusal(skill_dir: Path, target: Path, action: str) -> Optional[dict[str, Any]]:
     """Refuse a write/delete of an exec-tier file inside the live shared skills tree.
 
     Exec tier = the root's ``scripts/lib/autocommit-tier.json`` globs (read through its one reader),
@@ -777,9 +789,10 @@ def _exec_tier_refusal(skill_dir: Path, target: Path, action: str) -> Optional[D
 
 
 def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label: str,
-                   content: str) -> Optional[Dict[str, Any]]:
-    """Read-before-write guard (existing targets only), atomic write, then the security scan;
-    a blocked scan restores the original (or unlinks a new file). Error dict or None."""
+                   content: str) -> Optional[dict[str, Any]]:
+    """Read-before-write guard (existing targets only), the description budget for the root SKILL.md
+    (whichever action and file_path reach it), atomic write, then the security scan; a blocked scan
+    restores the original (or unlinks a new file). Error dict or None."""
     if refusal := _exec_tier_refusal(skill_dir, target, action):
         return refusal
     original = None
@@ -787,6 +800,8 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
+    if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
+        return _err(err)
     from hermes_constants import mkdir_under_hermes_home
     mkdir_under_hermes_home(target.parent)
     atomic_write_text(target, content, preserve_mode=True, create_mode=0o644)
@@ -800,16 +815,16 @@ def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label:
     return _err(scan_error)
 
 
-def _add_description_prompt_preview(result: Dict[str, Any], content: str) -> Dict[str, Any]:
+def _add_description_prompt_preview(result: dict[str, Any], content: str) -> dict[str, Any]:
     fm, _ = _parse_frontmatter(content)
     if is_skill_description_truncated_for_prompt(fm):
         result["system_prompt_preview"] = (
-            f"System prompt will show: \"{extract_skill_description(fm)}\" — keep the trigger "
-            f"self-contained in the first {SKILL_PROMPT_DESC_LIMIT - 3} chars.")
+            f"System prompt will show: \"{extract_skill_description(fm)}\" — shorten the "
+            f"description to {SKILL_PROMPT_DESC_LIMIT} chars so the index shows all of it.")
     return result
 
 
-def _attach_lint_findings(result: Dict[str, Any], skill_md: Path, before: Optional[str] = None) -> None:
+def _attach_lint_findings(result: dict[str, Any], skill_md: Path, before: Optional[str] = None) -> None:
     """Attach ADVISORY authoring findings (hard rejects already ran in _validate_frontmatter).
     With ``before`` (the pre-write content) only rules the write INTRODUCED are attached, so a
     patch reports the line it crossed rather than re-listing the skill's standing findings."""
@@ -835,7 +850,7 @@ def _attach_lint_findings(result: Dict[str, Any], skill_md: Path, before: Option
 _LANE_SCRIPT = ("scripts", "skills-prose-lane.py")
 
 
-def _attach_lane_check(result: Dict[str, Any], target: Path) -> Dict[str, Any]:
+def _attach_lane_check(result: dict[str, Any], target: Path) -> dict[str, Any]:
     """ADVISORY: for a write under skills-shared/, attach the line the root's skills-prose-lane --check prints when
     the lane will REFUSE the file (portability, load-notation, skill-bindings, refpath, ...), so the author fixes it
     now instead of the lane holding it on disk. No script, a check that cannot run, or a pass: nothing attached."""
@@ -868,8 +883,8 @@ def _clip(text: str, n: int, ellipsis: str) -> str:
 
 # --- Core actions -------------------------------------------------------------
 
-def _create_skill(name: str, content: str, category: str = None, *, local: bool = False,
-                  justification: Optional[str] = None) -> Dict[str, Any]:
+def _create_skill(name: str, content: str, category: str | None = None, *, local: bool = False,
+                  justification: Optional[str] = None) -> dict[str, Any]:
     """Create a new user skill. By default (when a git-backed skills-shared/ tree exists) authors
     into skills-shared/<group>/ so the skill is backed up and fleet-shareable; ``local=True`` for a
     genuine single-agent skill in the gitignored local tree. Validation runs BEFORE mkdir, so a
@@ -877,7 +892,7 @@ def _create_skill(name: str, content: str, category: str = None, *, local: bool 
     A near-duplicate of an existing skill is refused unless ``justification`` says why it is distinct
     (tools/skill_manager_neardup.py)."""
     if err := (_validate_name(name) or _validate_category(category)
-               or _validate_frontmatter(content, new_skill=True) or _validate_content_size(content)):
+               or _validate_frontmatter(content) or _validate_content_size(content)):
         return _err(err)
     # Name collisions across all directories AND every shared group (subscribed or not).
     if existing := _find_existing_skill_anywhere(name):
@@ -889,13 +904,13 @@ def _create_skill(name: str, content: str, category: str = None, *, local: bool 
 
 
 def _create_skill_locked(name: str, content: str, category: str = None, *, local: bool, justification,
-                         _neardup) -> Dict[str, Any]:
+                         _neardup) -> dict[str, Any]:
     refusal, payload, content, neardup_row = _neardup.check_create(
         name, content, justification, shared_root=_shared_skills_root(), profile=_active_profile_name())
     if refusal:
         return _err(refusal, **payload)
     # The justification rewrote the frontmatter: the written bytes must pass the same checks.
-    if neardup_row and (err := _validate_frontmatter(content, new_skill=True) or _validate_content_size(content)):
+    if neardup_row and (err := _validate_frontmatter(content) or _validate_content_size(content)):
         return _err(err)
     # A bad/missing group in shared mode fails loud here, BEFORE any directory is created.
     try:
@@ -952,7 +967,7 @@ def _create_skill_locked(name: str, content: str, category: str = None, *, local
     return _attach_lane_check(result, skill_md)
 
 
-def _edit_skill(name: str, content: str) -> Dict[str, Any]:
+def _edit_skill(name: str, content: str) -> dict[str, Any]:
     """Replace the SKILL.md of any existing skill (full rewrite)."""
     if err := _validate_frontmatter(content) or _validate_content_size(content):
         return _err(err)
@@ -966,8 +981,8 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
     return _attach_lane_check(_add_description_prompt_preview(result, content), skill_dir / "SKILL.md")
 
 
-def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = None,
-                 replace_all: bool = False) -> Dict[str, Any]:
+def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | None = None,
+                 replace_all: bool = False) -> dict[str, Any]:
     """Targeted find-and-replace in SKILL.md (default) or a supporting file; unique match unless replace_all."""
     if not old_string:
         return _err(_PATCH_NEEDS_OLD_STRING)
@@ -993,8 +1008,9 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = N
 
     # Use the same fuzzy matching engine as the file patch tool.
     from tools.fuzzy_match import fuzzy_find_and_replace
+    correction_notes = []
     new_content, match_count, _strategy, match_error = fuzzy_find_and_replace(
-        content, old_string, new_string, replace_all)
+        content, old_string, new_string, replace_all, correction_notes=correction_notes)
     if match_error:
         with suppress(Exception):
             from tools.fuzzy_match import format_no_match_hint
@@ -1010,6 +1026,8 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = N
         "success": True,
         "message": f"Patched {target_label} in skill '{name}' ({match_count} replacement{'s' if match_count > 1 else ''}).",
         "_change": {"old": _clip(old_string, 200, "…"), "new": _clip(new_string, 200, "…")}}
+    if correction_notes:
+        result["note"] = "\n".join(correction_notes)
     # SKILL.md grows by patches, not by creates: surface findings on the patch that crosses a line
     # (oversized-body, incident-log-shape) — a clean patch attaches nothing and stays quiet.
     if not file_path:
@@ -1017,7 +1035,7 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str = N
     return _attach_lane_check(result, target)
 
 
-def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, Any]:
+def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, Any]:
     """Delete a skill. ``absorbed_into``: None = undeclared (legacy, accepted); "" = explicit prune;
     "<skill>" = absorbed into that umbrella, which must exist (so the model can't claim one)."""
     skill_dir, guard = _locate_for_write(name, "delete")
@@ -1059,7 +1077,7 @@ def _rmdir_if_empty(parent: Path, stop: Path) -> None:
         parent.rmdir()
 
 
-def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
+def _write_file(name: str, file_path: str, file_content: str) -> dict[str, Any]:
     """Add or overwrite a supporting file within any skill directory."""
     if err := _validate_file_path(file_path):
         return _err(err)
@@ -1089,7 +1107,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     return _attach_lane_check(result, target)
 
 
-def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
+def _remove_file(name: str, file_path: str) -> dict[str, Any]:
     """Remove a supporting file from any skill directory."""
     if err := _validate_file_path(file_path):
         return _err(err)
@@ -1122,7 +1140,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
 # --- Main entry point ---------------------------------------------------------
 
 # Set while replaying an approved staged skill write so skill_manage() does not re-gate it.
-_skill_gate_bypass: "_ctxvars.ContextVar[bool]" = _ctxvars.ContextVar(
+_skill_gate_bypass: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_gate_bypass", default=False)
 
 
@@ -1162,7 +1180,7 @@ _FLAT_OP_KEYS = ("content", "category", "file_path", "file_content", "old_string
                  "absorbed_into", "local", "justification", "operations")
 
 
-def _skill_manage_from(payload: Dict[str, Any], **extra) -> str:
+def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
     """Call ``skill_manage`` with the flat-shape fields (and absorbed_into/operations) of ``payload``."""
     return skill_manage(
         action=payload.get("action", ""), name=payload.get("name", ""),
@@ -1170,7 +1188,7 @@ def _skill_manage_from(payload: Dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: Dict[str, Any]) -> str:
+def apply_skill_pending(payload: dict[str, Any]) -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler)."""
     token = _skill_gate_bypass.set(True)
     try:
@@ -1258,10 +1276,10 @@ def _per_call_skill_memo(fn):
 
 @_per_call_skill_memo
 def skill_manage(
-    action: str, name: str, content: str = None, category: str = None, file_path: str = None,
-    file_content: str = None, old_string: str = None, new_string: str = None,
-    replace_all: bool = False, absorbed_into: str = None, local: bool = False, task_id: str = None,
-    session_id: str = None, operations=None, justification: str = None) -> str:
+    action: str, name: str, content: str | None = None, category: str | None = None, file_path: str | None = None,
+    file_content: str | None = None, old_string: str | None = None, new_string: str | None = None,
+    replace_all: bool = False, absorbed_into: str | None = None, local: bool = False, task_id: str | None = None,
+    session_id: str | None = None, operations=None, justification: str | None = None) -> str:
     """Dispatch to the action handler -> JSON string. ``operations`` (atomic batch shape,
     see _skill_manage_batch) overrides the flat fields."""
     if operations is not None:
@@ -1316,8 +1334,8 @@ def skill_manage(
 
 def _skill_manage_description() -> str:
     return (
-        "Create, update, or delete skills — your procedural memory for "
-        "recurring task types. The call is an operations array (a single "
+        "Create, update or delete skills: your procedural memory for recurring "
+        "tasks. The call is an operations array (a single "
         "edit is a list of one); it applies atomically — any failure rolls "
         "every touched skill back. Ops: create (full SKILL.md; when a "
         "shared skills tree exists it lands in "
@@ -1328,9 +1346,9 @@ def _skill_manage_description() -> str:
         "ops), patch (targeted old_string/new_string fix — preferred; "
         "content alone REPLACES the whole file, read it via skill_view() "
         "first), write_file/remove_file (supporting files), delete (sole "
-        "op only). Existing skills are modified wherever they live. Keep "
-        "the description's first 57 chars a self-contained trigger: 'Use "
-        "when <trigger>. <one-line behavior>.' Write lessons, not logs: "
+        "op only). Existing skills are modified wherever they live. "
+        f"Description: max {SKILL_PROMPT_DESC_LIMIT} chars, 'Use when <trigger>. <behavior>.', never "
+        "the category name (the index shows it). Write lessons, not logs: "
         "imperative rule + why, no PR numbers/dates/incident narration, one "
         "rule per lesson, references/ named by topic (extend before adding). "
         "skill_view() shows format conventions."

@@ -183,9 +183,7 @@ def _agent_browser_command_env(socket_dir: str) -> Dict[str, str]:
     env = _bt._build_browser_env()
     env["PATH"] = _install._merge_browser_path(env.get("PATH", ""))
     env = env_for("agent-browser", base_env=env)
-    from hermes_cli.browser_runtime import chromium_executable
-
-    executable = chromium_executable()
+    executable = _install.agent_browser_chromium()
     if executable:
         env["AGENT_BROWSER_EXECUTABLE_PATH"] = executable
     env["AGENT_BROWSER_SOCKET_DIR"] = socket_dir

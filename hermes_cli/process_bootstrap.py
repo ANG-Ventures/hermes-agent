@@ -271,7 +271,8 @@ def _load_bridge_config(config_path: Path) -> dict:
 
 def load_and_bridge_config(config_path: Path) -> dict:
     """Read ``config_path`` and bridge it into os.environ. Returns the config ({} when absent/broken)."""
-    if not config_path.exists():
+    from hermes_cli.config_backend import config_exists
+    if not config_exists(config_path):  # the config can live outside a file (config backend)
         return {}
     try:
         cfg = _load_bridge_config(config_path)

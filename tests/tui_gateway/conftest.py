@@ -49,10 +49,10 @@ import sys
 
 import pytest
 
-import hermes_bootstrap  # noqa: F401
+import hermes_bootstrap
 # Capture the watchdog's real Thread before turn fixtures replace the shared
 # threading.Thread with synchronous starters. State is intentionally lazy now.
-import hermes_state_lockowners  # noqa: F401
+import hermes_state_lockowners
 
 _PRISTINE: dict = {}
 
@@ -72,10 +72,8 @@ def _restore_server_method_table():
         yield
     finally:
         table = _table()
-        if table is None:
-            return
-        if not _PRISTINE:
+        if table is not None and not _PRISTINE:
             _PRISTINE.update(table)
-        elif table != _PRISTINE:
+        elif table is not None and table != _PRISTINE:
             table.clear()
             table.update(_PRISTINE)

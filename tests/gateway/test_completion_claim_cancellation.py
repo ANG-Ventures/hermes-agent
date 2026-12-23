@@ -154,7 +154,7 @@ def test_cancel_claim_preserves_other_owner_and_cancellation(
 
 
 @pytest.mark.parametrize("count", [1, 3])
-@pytest.mark.parametrize("phase", ["classify", "retarget", "terminal_receipt"])
+@pytest.mark.parametrize("phase", ["classify", "terminal_receipt"])
 def test_cancel_preflight_releases_primary_and_siblings(
     tmp_path, monkeypatch, count, phase,
 ):
@@ -178,15 +178,11 @@ def test_cancel_preflight_releases_primary_and_siblings(
             await asyncio.Event().wait()
 
         monkeypatch.setattr(
-            runner, "_classify_completion_target",
+            runner, "_classify_completion_owner",
             blocked if phase == "classify" else AsyncMock(
-                return_value="terminal" if phase == "terminal_receipt" else "deliver",
+                return_value=("terminal", "", "") if phase == "terminal_receipt" else ("deliver", "", ""),
             ),
         )
-        if phase == "retarget":
-            runner._session_db = SimpleNamespace(
-                get_compression_tip=blocked,
-            )
         if phase == "terminal_receipt":
             original = asyncio.to_thread
 
@@ -219,7 +215,7 @@ def test_preflight_exception_releases_primary_and_siblings(tmp_path, monkeypatch
         event["parent_session_id"] = "parent-target"
     adapter = SimpleNamespace(handle_message=AsyncMock())
     runner = _runner(adapter)
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(
         side_effect=RuntimeError("preflight failed"),
     ))
     with pytest.raises(RuntimeError, match="preflight failed"):
@@ -253,7 +249,7 @@ def test_cancel_running_terminal_receipt_releases_claims(tmp_path, monkeypatch, 
         event["parent_session_id"] = "closed-parent"
     adapter = SimpleNamespace(handle_message=AsyncMock())
     runner = _runner(adapter)
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
     entered = threading.Event()
     release = threading.Event()
     finished = threading.Event()

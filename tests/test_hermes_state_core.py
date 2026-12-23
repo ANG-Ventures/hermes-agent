@@ -2751,7 +2751,7 @@ class TestListCronJobRuns:
     """
 
     def _seed_run(self, db, job_id: str, idx: int, started_at: float):
-        sid = f"cron_{job_id}_{idx:08d}"
+        sid = f"cron_{job_id}_20261011_{idx:06d}"  # the scheduler's own id shape
         db.create_session(session_id=sid, source="cron")
         db.append_message(sid, role="user", content=f"run {idx} for {job_id}")
         db.append_message(sid, role="assistant", content="done")
@@ -2812,7 +2812,7 @@ class TestListCronJobRuns:
 
         runs = db.list_cron_job_runs("alpha", limit=20)
 
-        assert [r["id"] for r in runs] == ["cron_alpha_00000000"]
+        assert [r["id"] for r in runs] == ["cron_alpha_20261011_000000"]
 
     def test_prefix_match_excludes_substring_collision(self, db):
         """A job whose id contains the target id as a substring must not leak.
@@ -2829,7 +2829,7 @@ class TestListCronJobRuns:
 
         runs = db.list_cron_job_runs("alpha", limit=20)
 
-        assert [r["id"] for r in runs] == ["cron_alpha_00000000"]
+        assert [r["id"] for r in runs] == ["cron_alpha_20261011_000000"]
 
     def test_uses_index_range_scan(self, db):
         """The query must use the (source, id) index, not a full table scan."""

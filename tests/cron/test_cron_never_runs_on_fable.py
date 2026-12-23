@@ -7,6 +7,9 @@ import pytest
 
 from cron.scheduler import run_job
 
+# Agent jobs run inside the gateway owner since parity slice 2; the fixture replaces only the client transport.
+pytestmark = pytest.mark.usefixtures("cron_owner")
+
 # The live main config on 2026-12-21: a Fable primary whose own lanes come first.
 _CONFIG = """\
 model: {default: claude-fable-5-2, provider: claude-alr}
@@ -53,7 +56,6 @@ def _run(tmp_path, job, *, overloaded=(), config=_CONFIG, agent_kwargs=None):
          patch("cron.scheduler_delivery._resolve_origin", return_value=None), \
          patch("hermes_cli.env_loader.load_hermes_dotenv"), \
          patch("hermes_cli.env_loader.reset_secret_source_cache"), \
-         patch("hermes_state_registry.acquire", return_value=MagicMock()), \
          patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=resolve), \
          patch("tools.mcp_tool_discovery.discover_mcp_tools", return_value=[]), \
          patch("cron.scheduler._deliver_result", side_effect=lambda j, m, **k: alerts.append(m)), \

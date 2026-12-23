@@ -27,7 +27,7 @@ DEFAULT_MAX_LEASES = 512
 DEFAULT_LEASE_WAIT = 5.0
 
 
-def _holder_desc(holder: Optional["TurnLeaseToken"]) -> tuple:
+def _holder_desc(holder: "Optional[TurnLeaseToken]") -> tuple:
     return (holder.owner_key, holder.generation) if holder else ("?", "?")
 
 # Wait bound (seconds) for a waiter queued behind a STALE-generation holder —
@@ -92,8 +92,16 @@ class TurnLeaseToken:
     release idempotent."""
 
     __slots__ = (
-        "session_id", "owner_key", "generation", "released", "lease",
-        "tool_name_hint", "_owner_task", "_workers", "release_requested", "_notify",
+        "_notify",
+        "_owner_task",
+        "_workers",
+        "generation",
+        "lease",
+        "owner_key",
+        "release_requested",
+        "released",
+        "session_id",
+        "tool_name_hint",
     )
 
     def __init__(self, session_id: str, owner_key: str, generation: int, lease: "_SessionLease") -> None:
@@ -109,12 +117,12 @@ class TurnLeaseToken:
         # Optional: the asyncio task whose ``finally`` releases this token, set
         # by the dispatch layer (see the ``owner_task`` property). None = never
         # reclaimed (standalone use).
-        self._owner_task: Optional["asyncio.Task[Any]"] = None
+        self._owner_task: Optional[asyncio.Task[Any]] = None
         # Executor work items (concurrent.futures / asyncio futures) running
         # on this turn's behalf. A cancelled handler task does NOT stop them:
         # the agent thread keeps writing the transcript until it returns, so
         # the lease stays held until every one is done (FleetReview #1409).
-        self._workers: List[Any] = []
+        self._workers: list[Any] = []
         # Set by release_when_idle(): the owner asked to release but a worker
         # is still running; the release happens when the last one finishes.
         self.release_requested = False
@@ -147,7 +155,7 @@ class TurnLeaseToken:
         self._workers.append(future)
         future.add_done_callback(self._fire_notify)
 
-    def pending_workers(self) -> List[Any]:
+    def pending_workers(self) -> list[Any]:
         """Work items still running on this turn's behalf."""
         self._workers = [f for f in self._workers if not f.done()]
         return list(self._workers)
@@ -188,10 +196,10 @@ def current_token() -> Optional[TurnLeaseToken]:
 
 class _SessionLease:
     __slots__ = (
-        "lock",
-        "holder",
         "acquired_at",
+        "holder",
         "last_used",
+        "lock",
         "pending_acquires",
         "stale_logged",
     )
@@ -224,7 +232,7 @@ class SessionTurnLeaseRegistry:
         is_generation_invalidated: Optional[Callable[[str, int], bool]] = None,
         stale_wait: float = DEFAULT_STALE_LEASE_WAIT,
     ) -> None:
-        self._leases: Dict[str, _SessionLease] = {}
+        self._leases: dict[str, _SessionLease] = {}
         self._max_entries = max(1, int(max_entries))
         # Predicates supplied by the gateway runner. ``is_generation_invalidated``
         # (``GatewayRunner._is_session_run_invalidated``) answers "was this
@@ -500,7 +508,7 @@ class SessionTurnLeaseRegistry:
         lease.pending_acquires += 1
         try:
             await asyncio.wait_for(lease.lock.acquire(), timeout=wait)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 "turn lease wait timed out after %.0fs on session %s (waiter: routing key %s gen "
                 "%s; holder: routing key %s gen %s) — failing closed: refusing to run this turn "

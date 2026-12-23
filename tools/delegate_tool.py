@@ -17,7 +17,7 @@ import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb  # noqa: F401  (used via _ChildRun.await_child)
+from tools.terminal_tool import set_approval_callback as _set_subagent_approval_cb
 from utils import is_truthy_value
 from hermes_logging import session_context_handback
 
@@ -25,12 +25,13 @@ logger = logging.getLogger(__name__)
 
 # The delegate_tool_* siblings hold the pieces split out of this module; every name callers or patching tests reach as
 # ``tools.delegate_tool.<name>`` is re-imported here. Mutable flag globals live only in their owning module.
-from tools.delegate_tool_child_run import (  # noqa: F401
-    _ChildRun, _attach_child, _build_child_goal_message, _build_result_entry, _child_last_event_age,
-    _drain_abandoned_child_transports, _dump_subagent_timeout_diagnostic, _fabricated_entry,
-    _lease_child_credential, _merge_late_steer, _register_child, _start_heartbeat, _validate_child_output_schema,
+from tools.delegate_tool_child_run import (
+    _ChildRun, _attach_child, _build_child_goal_message, _build_result_entry, _child_last_event_age, _close_child,
+    _detach_child, _drain_abandoned_child_transports, _dump_subagent_timeout_diagnostic, _fabricated_entry,
+    _lease_child_credential, _merge_late_steer, _register_child, _reserve_child_transcript, _route_report,
+    _start_heartbeat, _validate_child_output_schema,
 )
-from tools.delegate_tool_config import (  # noqa: F401
+from tools.delegate_tool_config import (
     _DEFAULT_MAX_CONCURRENT_CHILDREN, _get_child_timeout, _get_max_async_children, _get_max_concurrent_children,
     _get_detached_background, _get_max_spawn_depth, _get_oneshot_max_children, _get_orchestrator_enabled, _get_subagent_approval_callback, _get_worktree_isolation,
     _inherit_parent_capabilities, _load_config, _merge_request_overrides, _resolve_child_credential_pool,
@@ -38,28 +39,31 @@ from tools.delegate_tool_config import (  # noqa: F401
     _subagent_auto_approve, _subagent_auto_deny,
 )
 from tools.delegate_tool_dispatch import _Batch, _announce_batch, _capture_origin, _resolve_async_wake_sid, _run_batch
-from tools.delegate_tool_progress import (  # noqa: F401
+from tools.delegate_tool_progress import (
     DelegateEvent, SUBAGENT_FAILURE_STATUSES, _batch_prefix, _build_child_progress_callback,
     _build_child_system_prompt, _clean_error_text, _emit_parent_console, _quiet, _resolve_workspace_hint,
     _safe_progress, format_batch_tag, format_subagent_failure_line,
 )
-from tools.delegate_tool_registry import (  # noqa: F401
+from tools.delegate_tool_registry import (
     _CONTROL_ACTIONS, _active_subagents, _active_subagents_lock, _capture_gateway_steer_authority,
     _handle_control_action, _is_descendant_of, _owns_subagent_record, _register_subagent, _unregister_subagent,
     child_interrupt_message, get_subagent_attribution, interrupt_subagent, is_spawn_paused, list_active_subagents,
     set_spawn_paused, steer_subagent,
 )
-from tools.delegate_tool_tasks import (  # noqa: F401
+from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
 )
-from tools.delegate_tool_toolsets import (  # noqa: F401
+from tools.delegate_tool_tuning import pin_child_service_tier
+from tools.delegation_redaction import redact_child_result, redact_child_text, redact_summary
+from tools.delegate_tool_toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
 )
-from tools.delegate_tool_results import (  # noqa: F401
+from tools.delegate_tool_results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
 )
 
 # Fork-side imports (child-lifecycle supervisor, late results, durable background recovery).
+import contextlib
 import contextvars
 import copy
 import enum
@@ -80,13 +84,13 @@ from typing import Callable, Tuple
 
 from agent.interrupt_compat import request_hard_interrupt
 from tools import file_state
-from tools.delegate_tool_config import _RUNTIME_PROVIDER_CUSTOM  # noqa: F401
+from tools.delegate_tool_config import _RUNTIME_PROVIDER_CUSTOM
 # Sibling-owned helpers the fork's inline _run_single_child / delegate_task still call directly.
-from tools.delegate_tool_registry import _close_subagent_steering  # noqa: F401
-from tools.delegate_tool_results import (  # noqa: F401
+from tools.delegate_tool_registry import _close_subagent_steering
+from tools.delegate_tool_results import (
     _extract_output_tail, _finalize_child_results, _looks_like_error_output, _stringify_tool_content,
 )
-from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks  # noqa: F401
+from tools.delegate_tool_tasks import _recover_tasks_from_json_string, _validate_batch_tasks
 
 
 _ROLES = frozenset({"leaf", "orchestrator"})
@@ -170,7 +174,15 @@ def _open_child_session_db(parent_agent) -> Any:
     # profiles), and a bare SessionDB() would write the child's transcript into the launch profile's db,
     # breaking parent_session_id lineage and session_search. AsyncSessionDB wrappers (gateway) forward
     # .db_path via __getattr__, so this works through them.
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerPersistenceError, is_worker_process
     parent_session_db = getattr(parent_agent, "_session_db", None)
+    if is_worker_process() or isinstance(parent_session_db, RuntimeSessionStore):
+        # Missing db_path on a scoped store is NOT permission to open the launch profile: the
+        # owner reserves the child's row and execution under the parent's own (#141793).
+        if not isinstance(parent_session_db, RuntimeSessionStore):
+            raise WorkerPersistenceError('worker_child_registration_required')
+        from agent.runtime_session_child import reserve_child_store
+        return reserve_child_store(parent_session_db)
     if parent_session_db is None:
         return None
     with _quiet("subagent: failed to open dedicated SessionDB; child persistence disabled", exc_info=True):
@@ -224,7 +236,7 @@ def _arm_first_request_pin(child, parent, mode) -> None:
 _CHILD_CAP_MIN = 16_000  # below this a child compresses on every call; treat as a config error
 
 
-def _child_compression_cap_tokens(raw) -> "int | None":
+def _child_compression_cap_tokens(raw) -> int | None:
     """Validated ``delegation.compression_threshold_tokens``: an int >= 16000, or None for "no cap".
 
     Unset / ``0`` / ``false`` / ``null`` mean no subagent-specific cap: the child compacts at the
@@ -299,9 +311,9 @@ class _SteerLedger:
     def __init__(self, path: Any = None) -> None:
         self.path = path
         self._lock = threading.RLock()
-        self._entries: List[Dict[str, Any]] = []
-        self._slot: List[Tuple[str, Optional[List[int]]]] = []
-        self._batches: List[Dict[str, Any]] = []
+        self._entries: list[dict[str, Any]] = []
+        self._slot: list[tuple[str, Optional[list[int]]]] = []
+        self._batches: list[dict[str, Any]] = []
         self._write_failed = False
         # Set by ``seal`` at the child's linearization point. A closed
         # ledger refuses every producer, including a direct ``child.steer()``
@@ -338,7 +350,7 @@ class _SteerLedger:
             orig_steer = getattr(child, "steer", None)
             orig_drain = getattr(child, "_drain_pending_steer", None)
             if callable(orig_steer):
-                child.steer = lambda text, _o=orig_steer: self.steer_via(_o, text)
+                child.steer = lambda text, ticket=None, _o=orig_steer: self.steer_via(_o, text, ticket=ticket)
             if callable(orig_drain):
                 child._drain_pending_steer = lambda _o=orig_drain: self.drain_via(_o)
             child._steer_ledger = self
@@ -349,7 +361,7 @@ class _SteerLedger:
         except Exception:
             logger.debug("could not attach steer ledger to %s", subagent_id, exc_info=True)
 
-    def _append(self, op: Dict[str, Any]) -> None:
+    def _append(self, op: dict[str, Any]) -> None:
         if self.path is None:
             return
         try:
@@ -385,22 +397,23 @@ class _SteerLedger:
         with self._lock:
             self._closed = True
 
-    def steer_via(self, orig: Any, text: Any) -> bool:
-        """The child's ``steer``: ledger entry first, then the real slot.
+    def steer_via(self, orig: Any, text: Any, ticket: Any = None) -> bool:
+        """The child's ``steer``: ledger entry first, then the real slot. ``ticket`` goes on to it.
 
         Refused (False, no entry, slot untouched) once the ledger is closed:
         the child's record is final, so an accepted text could be neither
         delivered nor reported.
         """
+        kw = {} if ticket is None else {"ticket": ticket}
         if not isinstance(text, str) or not text.strip():
-            return bool(orig(text))
+            return bool(orig(text, **kw))
         with self._lock:
             if self._closed:
                 logger.debug("steer refused: the child's steering is closed")
                 return False
             seq = self.accept(text)
             try:
-                ok = bool(orig(text))
+                ok = bool(orig(text, **kw))
             except BaseException:
                 self.withdraw(seq)
                 raise
@@ -419,7 +432,7 @@ class _SteerLedger:
                 return text  # cleared by interrupt: those entries stay open
             for k in range(len(pieces) + 1):
                 if "\n".join(p[0] for p in pieces[k:]) == text:
-                    seqs: Optional[List[int]] = []
+                    seqs: Optional[list[int]] = []
                     for _t, ids in pieces[k:]:
                         if ids is None:
                             seqs = None
@@ -432,7 +445,7 @@ class _SteerLedger:
             del self._batches[: -self._MAX_BATCHES]
             return text
 
-    def _take_batch(self, text: str, *, injected: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    def _take_batch(self, text: str, *, injected: Optional[bool] = None) -> Optional[dict[str, Any]]:
         for i in range(len(self._batches) - 1, -1, -1):
             b = self._batches[i]
             if b["text"] == text and (injected is None or b["injected"] is injected):
@@ -473,7 +486,7 @@ class _SteerLedger:
             b = self._take_batch(text, injected=False) or {"text": text, "seqs": None}
             self._settle(b)
 
-    def _settle(self, batch: Dict[str, Any]) -> None:
+    def _settle(self, batch: dict[str, Any]) -> None:
         seqs = batch.get("seqs")
         if seqs is None:
             open_ = [e for e in self._entries if e["state"] == "accepted" and e["text"]]
@@ -487,21 +500,21 @@ class _SteerLedger:
             self._append({"op": "deliver", "seq": e["seq"]})
 
     @staticmethod
-    def _tile(text: str, open_: List[Dict[str, Any]], budget: int = 10000) -> Optional[List[Dict[str, Any]]]:
+    def _tile(text: str, open_: list[dict[str, Any]], budget: int = 10000) -> Optional[list[dict[str, Any]]]:
         """Fallback for text with no batch: open entries whose texts, joined
         by "\n" in some order, equal *text*; newest acceptance preferred.
 
         Iterative (explicit stack), so a batch of thousands of steers cannot
         hit the recursion limit; *budget* bounds the search.
         """
-        by_text: Dict[str, List[Dict[str, Any]]] = {}
+        by_text: dict[str, list[dict[str, Any]]] = {}
         for e in sorted(open_, key=lambda e: -e["seq"]):
             by_text.setdefault(e["text"], []).append(e)
         texts = sorted(by_text, key=lambda t: -max(e["seq"] for e in by_text[t]))
-        used: Dict[str, int] = {}
-        picked: List[Dict[str, Any]] = []
+        used: dict[str, int] = {}
+        picked: list[dict[str, Any]] = []
         # Frame: (pos, next text index to try, text taken to reach pos or None).
-        stack: List[List[Any]] = [[0, 0, None]]
+        stack: list[list[Any]] = [[0, 0, None]]
         steps = 0
         while stack:
             frame = stack[-1]
@@ -538,7 +551,7 @@ class _SteerLedger:
         return None
 
     @staticmethod
-    def _aligned_spans(text: str, open_: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _aligned_spans(text: str, open_: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Fallback: newest-first, longest-first, line-aligned, disjoint spans."""
         remaining = "\n" + text + "\n"
         chosen = []
@@ -555,7 +568,7 @@ class _SteerLedger:
         with self._lock:
             return "\n".join(e["text"] for e in self._entries if e["state"] == "accepted") or None
 
-    def counts(self) -> Dict[str, int]:
+    def counts(self) -> dict[str, int]:
         with self._lock:
             out = {"accepted": 0, "delivered": 0, "withdrawn": 0}
             for e in self._entries:
@@ -585,7 +598,7 @@ def _close_and_read_missed(subagent_id: Optional[str], child: Any) -> Optional[s
 TIMED_OUT_RUNNING = "timed_out_running"
 
 
-def _live_subtree_records(root_agent: Any) -> List[Dict[str, Any]]:
+def _live_subtree_records(root_agent: Any) -> list[dict[str, Any]]:
     """Live registry records strictly BELOW *root_agent* in the spawn tree.
 
     Matches on the weakref identity chain and, as a fallback for a broken
@@ -619,14 +632,14 @@ def _live_subtree_records(root_agent: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def _reap_subtree(root_agent: Any, reason: str) -> List[str]:
+def _reap_subtree(root_agent: Any, reason: str) -> list[str]:
     """Cancel every live descendant of *root_agent* (its own stop is the caller's).
 
     Called on a GENUINE failure of *root_agent* (exception, kill) so no orphan
     outlives its parent's reported failure. A descendant carrying an explicit
     internal ``_delegate_detach`` flag is left running. Returns reaped ids.
     """
-    reaped: List[str] = []
+    reaped: list[str] = []
     for r in _live_subtree_records(root_agent):
         agent = r.get("agent")
         if agent is None or getattr(agent, "_delegate_detach", False) is True:
@@ -646,7 +659,7 @@ def _reap_subtree(root_agent: Any, reason: str) -> List[str]:
     return reaped
 
 
-def _classify_child_outcome(result: Dict[str, Any]) -> Tuple[str, str]:
+def _classify_child_outcome(result: dict[str, Any]) -> tuple[str, str]:
     """One terminal-outcome classifier for a child turn that RETURNED a result.
 
     Returns ``(status, exit_reason)``. A child whose run_conversation returned
@@ -857,8 +870,8 @@ _LATE_RESULT_MAX_CHARS = 8000
 # cache/delegation/late/<late_result_id>.json and mirrored in memory, and
 # delegate_task(action='list') returns it as ``late_results`` so the owning
 # conversation can always read the result.
-_late_results: Dict[str, Dict[str, Any]] = {}
-_late_handles: Dict[str, "_LateCompletion"] = {}
+_late_results: dict[str, dict[str, Any]] = {}
+_late_handles: dict[str, "_LateCompletion"] = {}
 _late_results_lock = threading.Lock()
 _LATE_RESULTS_CAP = 64
 _LATE_RESULT_RETENTION_SECONDS = 7 * 86400
@@ -885,7 +898,7 @@ class _LateCompletion:
         # its result in the unit's own completion event (no parent steer).
         self.absorbed = absorbed
         self.done = threading.Event()
-        self.entry: Optional[Dict[str, Any]] = None
+        self.entry: Optional[dict[str, Any]] = None
         self.result_path: Optional[str] = None
         # Monotonic time after which a joining unit stops waiting for this
         # thread to publish (wall ceiling + _LATE_JOIN_MARGIN_SECONDS).
@@ -960,7 +973,7 @@ class _ChildLifecycle:
         self.subagent_id = subagent_id
         self.child = child
         self.state = state
-        self.history: List[str] = [state]
+        self.history: list[str] = [state]
         # The turn currently (or last) running off the late thread; None
         # when the last turn ran inline on the late thread itself.
         self.live: Any = None
@@ -988,7 +1001,7 @@ class _ChildLifecycle:
         return self.ledger.missed()
 
 
-def _with_missed_steer(entry: Dict[str, Any], summary: str, pending: Optional[str]) -> None:
+def _with_missed_steer(entry: dict[str, Any], summary: str, pending: Optional[str]) -> None:
     """Report *pending* on *entry* as missed_steer, with a summary note.
 
     Idempotent over *summary* (the un-annotated text), so an amendment can
@@ -1012,7 +1025,7 @@ def _late_results_dir():
     return get_hermes_dir("cache/delegation", "delegation_cache") / "late"
 
 
-def _public_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
+def _public_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """JSON-safe copy of a result entry without private ``_`` keys."""
     out = {k: v for k, v in entry.items() if not str(k).startswith("_")}
     try:
@@ -1024,7 +1037,7 @@ def _public_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
 
 def _record_late_result(
     handle: "_LateCompletion",
-    entry: Dict[str, Any],
+    entry: dict[str, Any],
     *,
     child: Any,
     parent_agent: Any,
@@ -1033,7 +1046,7 @@ def _record_late_result(
     owner_sid = str(getattr(child, "_parent_session_id", "") or "") or str(
         getattr(parent_agent, "session_id", "") or ""
     )
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "late_result_id": handle.late_result_id,
         "owner_agent_session_id": owner_sid or None,
         "finished_at": time.time(),
@@ -1046,7 +1059,10 @@ def _record_late_result(
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"{handle.late_result_id}.json"
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        # The file outlives this process: always scrubbed, whatever security.redact_secrets says.
+        persisted = {**record, "entry": redact_child_result(
+            record["entry"], getattr(child, "_delegate_output_schema", None))}
+        tmp.write_text(json.dumps(persisted, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
         path_str = str(path)
         cutoff = time.time() - _LATE_RESULT_RETENTION_SECONDS
@@ -1084,9 +1100,9 @@ def _record_late_result(
     return path_str
 
 
-def _owned_late_results(parent_agent: Any) -> List[Dict[str, Any]]:
+def _owned_late_results(parent_agent: Any) -> list[dict[str, Any]]:
     """Late results owned by *parent_agent*'s conversation (memory + disk)."""
-    def _owned(rec: Dict[str, Any]) -> bool:
+    def _owned(rec: dict[str, Any]) -> bool:
         probe = {
             "agent": rec.get("agent"),
             "owner_agent_session_id": rec.get("owner_agent_session_id"),
@@ -1117,13 +1133,13 @@ def _owned_late_results(parent_agent: Any) -> List[Dict[str, Any]]:
             continue
         rec["result_path"] = str(p)
         records[rid] = rec
-    out: List[Dict[str, Any]] = []
+    out: list[dict[str, Any]] = []
     for rid, rec in records.items():
         entry = rec.get("entry") or {}
         summary = entry.get("summary")
         if isinstance(summary, str) and len(summary) > _LATE_RESULT_MAX_CHARS:
             summary = summary[:_LATE_RESULT_MAX_CHARS] + " …[truncated; see result_path]"
-        item: Dict[str, Any] = {
+        item: dict[str, Any] = {
             "late_result_id": rid,
             "subagent_id": entry.get("subagent_id"),
             "task_index": entry.get("task_index"),
@@ -1147,13 +1163,13 @@ def _owned_late_results(parent_agent: Any) -> List[Dict[str, Any]]:
     return out[:_LATE_LIST_LIMIT]
 
 
-def _activity_agents(child: Any) -> List[Any]:
+def _activity_agents(child: Any) -> list[Any]:
     return [child] + [
         r.get("agent") for r in _live_subtree_records(child) if r.get("agent") is not None
     ]
 
 
-def _child_progress_ts(summary: Dict[str, Any]) -> Any:
+def _child_progress_ts(summary: dict[str, Any]) -> Any:
     """The agent's last progress EVENT time, not its last liveness tick.
 
     ``last_progress_event_ts`` is advanced by model tokens, API-call
@@ -1168,7 +1184,7 @@ def _child_progress_ts(summary: Dict[str, Any]) -> Any:
     return summary.get("last_activity_ts")
 
 
-def _progress_signature(child: Any) -> Tuple[Any, ...]:
+def _progress_signature(child: Any) -> tuple[Any, ...]:
     """(api calls, current tool, progress ts) of the child and its live subtree."""
     sig = []
     for a in _activity_agents(child):
@@ -1209,7 +1225,7 @@ def _timed_out_running_entry(
     subagent_id: Optional[str],
     child_timeout: Optional[float],
     duration: float,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[dict[str, Any]]:
     """Result entry for a wait that timed out while the child still works.
 
     Returns None (the timeout+diagnostic failure path) for a child that is
@@ -1340,7 +1356,7 @@ def _supervise_child_future(
     wall_deadline: Optional[float],
     *,
     from_now: bool = False,
-) -> Tuple[str, Any]:
+) -> tuple[str, Any]:
     """Wait for a child turn's future under progress + absolute-wall bounds.
 
     Returns ``("done", raw)``, ``("hung", None)`` (no progress anywhere in
@@ -1384,13 +1400,13 @@ def _supervise_child_future(
 
 def _apply_output_schema(
     child: Any,
-    result: Dict[str, Any],
+    result: dict[str, Any],
     *,
     task_index: int,
     child_task_id: Optional[str],
     stream_callback: Any,
     run_turn: Any = None,
-) -> Tuple[Optional[bool], List[str], int]:
+) -> tuple[Optional[bool], list[str], int]:
     """T1-24 structured-output validation + ONE bounded correction retry.
 
     Shared by the normal completion path and the late (timed_out_running)
@@ -1406,6 +1422,7 @@ def _apply_output_schema(
     output_schema = getattr(child, "_delegate_output_schema", None)
     if not isinstance(output_schema, dict):
         return None, [], 0
+    from tools.delegate_tool_routes import child_profile_scope
     from tools.delegation_output_schema import (
         build_retry_message,
         validate_output,
@@ -1427,7 +1444,7 @@ def _apply_output_schema(
             if run_turn is not None:
                 retry_result = run_turn(build_retry_message(schema_errors))
             else:
-                with _inline_turn(child):
+                with _inline_turn(child), child_profile_scope(child):
                     retry_result = child.run_conversation(
                         user_message=build_retry_message(schema_errors),
                         task_id=child_task_id,
@@ -1580,7 +1597,7 @@ def _start_late_completion(
 
     def _late_body() -> None:
         error: Optional[str] = None
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         stop: Optional[str] = None  # "hung" | "wall" | "retry_hung" | "retry_wall"
         turn_outlived_drain = False
         try:
@@ -1597,7 +1614,7 @@ def _start_late_completion(
             error = f"{type(exc).__name__}: {exc}"
 
         schema_valid: Optional[bool] = None
-        schema_errors: List[str] = []
+        schema_errors: list[str] = []
         schema_retries = 0
         if stop is None and error is None:
             try:
@@ -1701,7 +1718,7 @@ def _start_late_completion(
         _model = getattr(child, "model", None)
         _cost = getattr(child, "session_estimated_cost_usd", 0.0)
         _cost = float(_cost) if isinstance(_cost, (int, float)) else 0.0
-        entry: Dict[str, Any] = {
+        entry: dict[str, Any] = {
             "task_index": task_index,
             "subagent_id": subagent_id,
             "status": status,
@@ -1744,6 +1761,13 @@ def _start_late_completion(
                 entry["schema_retries"] = schema_retries
             if not schema_valid and schema_errors:
                 entry["schema_errors"] = schema_errors
+        _route = _route_report(child)
+        if _route is not None:
+            entry["route"] = _route
+        # Parent copy: same projection as the normal path; the file copy is forced (_record_late_result).
+        entry = redact_child_result(entry, getattr(child, "_delegate_output_schema", None), force=False)
+        summary = str(entry.get("summary") or "")
+        error = entry.get("error") if error else error
         _with_missed_steer(entry, summary, pending_steer)
 
         if child_progress_cb:
@@ -1945,8 +1969,8 @@ def _start_late_completion(
 
 
 def _join_late_result(
-    entry: Dict[str, Any], transcript: Optional[str] = None
-) -> Dict[str, Any]:
+    entry: dict[str, Any], transcript: Optional[str] = None
+) -> dict[str, Any]:
     """Replace a TIMED_OUT_RUNNING entry with the child's real late result.
 
     Used by async/recovery units, which must not finalize while a child is
@@ -2018,7 +2042,7 @@ def _build_child_agent(
     task_index: int,
     goal: str,
     context: Optional[str],
-    toolsets: Optional[List[str]],
+    toolsets: Optional[list[str]],
     model: Optional[str],
     max_iterations: int,
     task_count: int,
@@ -2028,22 +2052,22 @@ def _build_child_agent(
     override_base_url: Optional[str] = None,
     override_api_key: Optional[str] = None,
     override_api_mode: Optional[str] = None,
-    override_request_overrides: Optional[Dict[str, Any]] = None,
+    override_request_overrides: Optional[dict[str, Any]] = None,
     # Tier keys (service_tier/speed) the user set explicitly in
     # delegation.request_overrides; kept verbatim through the inherit-branch
     # tier re-gate below.
-    explicit_tier_overrides: Optional[Dict[str, Any]] = None,
+    explicit_tier_overrides: Optional[dict[str, Any]] = None,
     # Legacy (fork callers still pass it): upstream removed the dedicated
     # per-child output cap, the child inherits the route's own max_tokens.
     override_max_tokens: Optional[int] = None,
 
     # ACP transport overrides from trusted delegation config.
     override_acp_command: Optional[str] = None,
-    override_acp_args: Optional[List[str]] = None,
+    override_acp_args: Optional[list[str]] = None,
     # Configuration block that owns the selected provider/model route. Internal
     # callers such as /review pass auxiliary.review here so fallback policy is
     # not accidentally read from the general delegation block.
-    routing_cfg: Optional[Dict[str, Any]] = None,
+    routing_cfg: Optional[dict[str, Any]] = None,
     # Orchestrator is explicit opt-in (fork #1541): a child is a LEAF unless the
     # caller passed role='orchestrator'; depth/kill switch only bound it.
     role: str = "leaf",
@@ -2052,13 +2076,13 @@ def _build_child_agent(
     # every existing caller byte-identical (INV-5).
     inherit_context: bool = False,
     # Recovery reuses the exact prefill captured before the original launch.
-    materialized_prefill_messages: Optional[List[Dict[str, Any]]] = None,
+    materialized_prefill_messages: Optional[list[dict[str, Any]]] = None,
     recovery_max_spawn_depth: Optional[int] = None,
     recovery_orchestrator_enabled: Optional[bool] = None,
     # Per-task skill promotion: names re-promoted to full descriptions in the
     # child's compact skills index (see agent/system_prompt.py). None/empty =
     # pure names-only index.
-    skills: Optional[List[str]] = None,
+    skills: Optional[list[str]] = None,
     # Boomerang v2 (spec §5.1, D-16): "fork"|"branch"|None. None with inherit_context=true is a fork
     # (t_cbd87e59); any other value is refused (delegate_tool_fork.MODE_REFUSAL).
     inherit_mode: Optional[str] = None,
@@ -2070,13 +2094,20 @@ def _build_child_agent(
     parent_route_snapshot: Any = None,
     # A parsed per-call reasoning config (internal callers only, t_54bbaca0): replaces the child's
     # effort on every path, fork included. None = today's rule (delegation.reasoning_effort > parent).
-    reasoning_override: Optional[Dict[str, Any]] = None,
+    reasoning_override: Optional[dict[str, Any]] = None,
+    # Per-task route from the delegation provider (tools/delegate_tool_routes.py): a reasoning
+    # effort that beats delegation.reasoning_effort, and the profile home the child runs as.
+    override_reasoning_effort: Any = None,
+    profile_home: Optional[Path] = None,
+    override_service_tier: Optional[str] = None,  # a route's checked speed tier (tools/delegate_tool_tuning.py)
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
-    inheritance so children can run on a different provider:model pair."""
+    inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
+    see ``_run_single_child``) the child inside that profile's scope; it never shares the parent's pool."""
     import uuid as _uuid
     from run_agent import AIAgent
     from agent.delegation_context import delegated_child_context
+    from tools.delegate_tool_routes import delegated_profile_scope
     # Orchestrator is explicit opt-in: a child is a LEAF unless the caller
     # passed role='orchestrator'. max_spawn_depth is only the ceiling and
     # orchestrator_enabled the kill switch. (Depth-derived promotion made
@@ -2130,94 +2161,106 @@ def _build_child_agent(
 
     # Shared ref: session_id once the child exists, delegation_id once
     # delegate_task stamps it — both ride on every relayed event.
-    child_session_ref: Dict[str, Any] = {}
+    child_session_ref: dict[str, Any] = {}
     child_progress_cb = _build_child_progress_callback(
         task_index, goal, parent_agent, task_count, subagent_id=subagent_id, parent_id=parent_subagent_id,
         depth=max(0, child_depth - 1),  # 0 = first-level child for the UI
         model=model or getattr(parent_agent, "model", None), toolsets=child_toolsets, session_ref=child_session_ref,
     )
-    rt = {} if inherit_parent_route else _resolve_child_runtime(
-        parent_agent, delegation_cfg, parent_api_key, model=model, override_provider=override_provider,
-        override_base_url=override_base_url, override_api_key=override_api_key, override_api_mode=override_api_mode,
-        override_acp_command=override_acp_command,
-        override_acp_args=override_acp_args,
-        routing_cfg=routing_cfg,
-    )
-    if inherit_parent_route:
-        from agent.route_snapshot import snapshot_parent
-        route_parent = parent_route_snapshot or snapshot_parent(parent_agent)
-        rt = _resolve_child_runtime(
-            route_parent, delegation_cfg, route_parent.api_key, model=None, override_provider=None,
-            override_base_url=None, override_api_key=None, override_api_mode=None,
-            override_acp_command=None, override_acp_args=None, routing_cfg={},
+    with delegated_profile_scope(profile_home):
+        rt = {} if inherit_parent_route else _resolve_child_runtime(
+            parent_agent, delegation_cfg, parent_api_key, model=model, override_provider=override_provider,
+            override_base_url=override_base_url, override_api_key=override_api_key, override_api_mode=override_api_mode,
+            override_acp_command=override_acp_command,
+            override_acp_args=override_acp_args,
+            routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
         )
-        rt["fallback_model"] = copy.deepcopy(getattr(route_parent, "_fallback_chain", []))
-        override_request_overrides = copy.deepcopy(getattr(route_parent, "request_overrides", {}) or {})
-        override_provider = None
-    if override_request_overrides is not None:
-        # honored whenever set, incl. the inherit branch where
-        # _resolve_delegation_credentials already merged OVER the parent's
-        request_overrides = dict(override_request_overrides)
-    else:
-        request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
-    parent_sid = getattr(parent_agent, "session_id", None)
-    # ── Boomerang v2 fork (spec §5.1): a requested fork is a real fork or refused, never fresh (t_cbd87e59 r3) ──
-    from tools import delegate_tool_fork as _fork
-    mode = requested_mode = _fork.resolve_inherit_mode(inherit_context, inherit_mode)
-    if mode == "fork":
-        # A fork FORCES the parent's lane/model/thinking/overrides, ignoring delegation.model/provider.
-        _fork_rt = _fork.build_fork_runtime(rt if inherit_parent_route else _resolve_child_runtime(
-            parent_agent, delegation_cfg, parent_api_key, model=None, override_provider=None,
-            override_base_url=None, override_api_key=None, override_api_mode=None,
-            override_acp_command=None, override_acp_args=None, routing_cfg=routing_cfg,
-        ), route_parent if inherit_parent_route else parent_agent)
-        _ok, _reason = _fork.fork_eligible(parent_agent, _fork_rt, delegation_cfg)
-        if explicit_child_route or not _ok:
-            _fork.refuse_fork("explicit_child_route" if explicit_child_route else _reason, parent_agent,
-                              delegation_id=delegation_id, task_index=task_index)
-        rt = _fork_rt
-    if reasoning_override is not None:
-        rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
-    # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
-    child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
-    # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
-    context_inherited: Optional[str] = None
-    if materialized_prefill_messages is not None:
-        child_prefill_messages = copy.deepcopy(materialized_prefill_messages)
-    # Fork: the parent's ephemeral prompt / prefill / request_overrides, not the slim child build (INV-2).
-    _prefix_kwargs = {
-        "prefill_messages": child_prefill_messages, "ephemeral_system_prompt": child_prompt,
-        "request_overrides": request_overrides,
-    }
-    if mode == "fork":
-        _prefix_kwargs = _fork.fork_constructor_overrides(route_parent if inherit_parent_route else parent_agent)
-    child_session_db = _open_child_session_db(parent_agent)
-    with delegated_child_context():
-        try:
-            child = AIAgent(
-                **rt, max_iterations=max_iterations,
-                enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
-                log_prefix=f"[subagent-{task_index}]", platform="subagent",
-                side_agent=True,
-                skip_context_files=True, skip_memory=True, clarify_callback=None,
-                thinking_callback=(
-                    (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
-                    if child_progress_cb else None
-                ),
-                session_db=child_session_db, parent_session_id=parent_sid,
-                tool_progress_callback=child_progress_cb,
-                iteration_budget=None,  # fresh budget per subagent
-                **_prefix_kwargs,
+        if override_service_tier and not inherit_parent_route:
+            rt["service_tier"] = override_service_tier
+        if inherit_parent_route:
+            from agent.route_snapshot import snapshot_parent
+            route_parent = parent_route_snapshot or snapshot_parent(parent_agent)
+            rt = _resolve_child_runtime(
+                route_parent, delegation_cfg, route_parent.api_key, model=None, override_provider=None,
+                override_base_url=None, override_api_key=None, override_api_mode=None,
+                override_acp_command=None, override_acp_args=None, routing_cfg={},
             )
-        except BaseException:
-            # No child close() will ever run: release the dedicated handle here.
-            if child_session_db is not None:
-                with _quiet(None):
-                    from hermes_state_registry import release_or_close
-                    release_or_close(child_session_db)
-            raise
-    from agent.delegation_context import register_delegation_root
-    register_delegation_root(str(getattr(child, "session_id", "") or ""))  # per-tree web_search share
+            rt["fallback_model"] = copy.deepcopy(getattr(route_parent, "_fallback_chain", []))
+            override_request_overrides = copy.deepcopy(getattr(route_parent, "request_overrides", {}) or {})
+            override_provider = None
+        if override_request_overrides is not None:
+            # honored whenever set, incl. the inherit branch where
+            # _resolve_delegation_credentials already merged OVER the parent's
+            request_overrides = dict(override_request_overrides)
+        else:
+            request_overrides = {} if override_provider else dict(getattr(parent_agent, "request_overrides", {}) or {})
+        parent_sid = getattr(parent_agent, "session_id", None)
+        # ── Boomerang v2 fork (spec §5.1): a requested fork is a real fork or refused, never fresh (t_cbd87e59 r3) ──
+        from tools import delegate_tool_fork as _fork
+        mode = requested_mode = _fork.resolve_inherit_mode(inherit_context, inherit_mode)
+        if mode == "fork":
+            # A fork FORCES the parent's lane/model/thinking/overrides, ignoring delegation.model/provider.
+            _fork_rt = _fork.build_fork_runtime(rt if inherit_parent_route else _resolve_child_runtime(
+                parent_agent, delegation_cfg, parent_api_key, model=None, override_provider=None,
+                override_base_url=None, override_api_key=None, override_api_mode=None,
+                override_acp_command=None, override_acp_args=None, routing_cfg=routing_cfg,
+            ), route_parent if inherit_parent_route else parent_agent)
+            _ok, _reason = _fork.fork_eligible(parent_agent, _fork_rt, delegation_cfg)
+            if explicit_child_route or not _ok:
+                _fork.refuse_fork("explicit_child_route" if explicit_child_route else _reason, parent_agent,
+                                  delegation_id=delegation_id, task_index=task_index)
+            rt = _fork_rt
+        if reasoning_override is not None:
+            rt = {**rt, "reasoning_config": copy.deepcopy(reasoning_override)}
+        # Default path (no fork) is byte-identical: keep the historical boot-attr forward (INV-5).
+        child_prefill_messages: Any = getattr(parent_agent, "prefill_messages", None)
+        # Which inheritance construction ACTUALLY delivered (None = none): a sign grant needs it (Prism 8283ee6dbefe).
+        context_inherited: Optional[str] = None
+        if materialized_prefill_messages is not None:
+            child_prefill_messages = copy.deepcopy(materialized_prefill_messages)
+        # Fork: the parent's ephemeral prompt / prefill / request_overrides, not the slim child build (INV-2).
+        _prefix_kwargs = {
+            "prefill_messages": child_prefill_messages, "ephemeral_system_prompt": child_prompt,
+            "request_overrides": request_overrides,
+        }
+        if mode == "fork":
+            _prefix_kwargs = _fork.fork_constructor_overrides(route_parent if inherit_parent_route else parent_agent)
+        child_session_db = _open_child_session_db(parent_agent)
+        with delegated_child_context():
+            try:
+                child = AIAgent(
+                    **rt, max_iterations=max_iterations,
+                    enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
+                    log_prefix=f"[subagent-{task_index}]", platform="subagent",
+                    side_agent=True,
+                    skip_context_files=True, skip_memory=True, clarify_callback=None,
+                    thinking_callback=(
+                        (lambda text: _safe_progress(child_progress_cb, "_thinking", text) if text else None)
+                        if child_progress_cb else None
+                    ),
+                    session_db=child_session_db, parent_session_id=parent_sid,
+                    session_id=getattr(child_session_db, "reserved_session_id", None),
+                    tool_progress_callback=child_progress_cb,
+                    iteration_budget=None,  # fresh budget per subagent
+                    # A profile route carries that profile's identity (its SOUL.md under the bound home).
+                    **({"load_soul_identity": True} if profile_home is not None else {}),
+                    **_prefix_kwargs,
+                )
+            except BaseException:
+                # No child close() will ever run: release the dedicated handle here.
+                if child_session_db is not None:
+                    with _quiet(None):
+                        from hermes_state_registry import release_or_close
+                        release_or_close(child_session_db)
+                raise
+        from agent.delegation_context import register_delegation_root
+        register_delegation_root(str(getattr(child, "session_id", "") or ""))  # per-tree web_search share
+        # Shared pool lets children rotate credentials on rate limits. A profile child loads ITS profile's pool
+        # (inside the scope) and never shares the launching parent's.
+        child_pool = _resolve_child_credential_pool(
+            rt["provider"], None if profile_home is not None else parent_agent, rt["base_url"],
+            effective_requested_provider=rt.get("requested_provider"),
+        )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
     child._boomerang_route_source = ("live-parent" if inherit_parent_route else
                                      "explicit-child" if explicit_child_route else "delegation-default")
@@ -2284,6 +2327,7 @@ def _build_child_agent(
     )
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent
+    _reserve_child_transcript(child)
     # Ownership transfer for the dedicated handle: the child's close() must release it (nothing else holds a
     # reference), and no parent teardown can close it out from under a background child (#81267).
     child_session_ref["session_id"] = getattr(child, "session_id", "") or ""
@@ -2311,10 +2355,7 @@ def _build_child_agent(
     # parent delete orphans them (mirrors /branch's ``_branched_from``).
     if parent_sid and getattr(child, "_session_init_model_config", None) is not None:
         child._session_init_model_config["_delegate_from"] = parent_sid
-    # Shared pool lets children rotate credentials on rate limits.
-    child_pool = _resolve_child_credential_pool(
-        rt["provider"], parent_agent, rt["base_url"], effective_requested_provider=rt.get("requested_provider"),
-    )
+    child._delegate_profile_home = profile_home  # the child's turns run in this scope (child_profile_scope)
     if child_pool is not None and getattr(child, "_fork_credential_pinned", False) is not True:   # t_c503c92a: direct fork
         child._credential_pool = child_pool
 
@@ -2427,7 +2468,7 @@ def _run_single_child(
     owner_transport: Any = None,
     owner_session_record: Any = None,
     **_kwargs,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
     Run a pre-built child agent. Called from within a thread.
     Returns a structured result dict.
@@ -2445,12 +2486,17 @@ def _run_single_child(
         child, "_delegate_saved_tool_names", list(model_tools._last_resolved_tool_names)
     )
 
+    from tools.delegate_tool_routes import child_profile_scope
+
     child_pool = getattr(child, "_credential_pool", None)
     leased_cred_id = None
     if child_pool is not None:
-        leased_cred_id = child_pool.acquire_lease()
+        with child_profile_scope(child):  # a lease may refresh that profile's OAuth entries
+            leased_cred_id = child_pool.acquire_lease()
         if leased_cred_id is not None:
+            _lease_scope = contextlib.ExitStack()
             try:
+                _lease_scope.enter_context(child_profile_scope(child))
                 # Upstream #68237 (child_run._lease_child_credential): resolve the leased entry by
                 # id — the pool is shared with the parent/siblings, so current() is a mutable cursor
                 # that may already point at someone else's pick — and the bound entry must serve the
@@ -2494,6 +2540,8 @@ def _run_single_child(
                         leased_cred_id = None
             except Exception as exc:
                 logger.debug("Failed to bind child to leased credential: %s", exc)
+            finally:
+                _lease_scope.close()
 
     # Heartbeat: periodically propagate child activity to the parent so the
     # gateway inactivity timeout doesn't fire while the subagent is working.
@@ -2658,9 +2706,18 @@ def _run_single_child(
 
     # Worktree-isolation state: populated inside the try once the child's
     # task id is known; the default no-op keeps every early error path safe.
-    _worktree_info: Optional[Dict[str, str]] = None
+    _worktree_info: Optional[dict[str, str]] = None
 
-    def _attach_worktree(entry_dict: Dict[str, Any]) -> None:
+    def _finish_entry(entry_dict: dict[str, Any]) -> dict[str, Any]:
+        """Every return path: the route report (backend-routed children), the worktree report, then the parent's
+        copy scrubbed of secrets (honours security.redact_secrets=false; persisted copies force it)."""
+        _route = _route_report(child)
+        if _route is not None:
+            entry_dict["route"] = _route
+        _attach_worktree(entry_dict)
+        return redact_child_result(entry_dict, getattr(child, "_delegate_output_schema", None), force=False)
+
+    def _attach_worktree(entry_dict: dict[str, Any]) -> None:
         """Inspect + prune the child worktree, reporting into the entry."""
         if _worktree_info is None:
             return
@@ -2743,7 +2800,10 @@ def _run_single_child(
                 register_container_alias,
             )
 
-            record_session_cwd(child_task_id, get_session_cwd(parent_task_id))
+            # Read in the parent's scope, written in the child's: cwd records are keyed by the active profile.
+            _parent_live_cwd = get_session_cwd(parent_task_id)
+            with child_profile_scope(child):
+                record_session_cwd(child_task_id, _parent_live_cwd)
             # Per-session container isolation (docker + container_persistent:
             # false) keys containers by session task_id. The child must share
             # the PARENT's container — register the alias so the child's
@@ -2763,7 +2823,8 @@ def _run_single_child(
             try:
                 from tools.terminal_tool import record_session_cwd as _rsc_pool
 
-                _rsc_pool(_pool_lease.env_key, _pool_lease.workspace)  # the key the child's bound turn reads
+                with child_profile_scope(child):
+                    _rsc_pool(_pool_lease.env_key, _pool_lease.workspace)  # the key the child's bound turn reads
             except Exception as e:
                 logger.debug("pool cwd seed failed: %s", e)
         if _pool_note:
@@ -2800,7 +2861,8 @@ def _run_single_child(
                 try:
                     from tools.terminal_tool import record_session_cwd as _rsc
 
-                    _rsc(child_task_id, _worktree_info["path"])
+                    with child_profile_scope(child):
+                        _rsc(child_task_id, _worktree_info["path"])
                 except Exception as e:
                     logger.debug("worktree cwd seed failed: %s", e)
                 # The child's context is already built; carry the isolation
@@ -2835,7 +2897,7 @@ def _run_single_child(
         )
         # Capture the worker thread so the timeout diagnostic can dump its
         # Python stack (see #14726 — 0-API-call hangs are opaque without it).
-        _worker_thread_holder: Dict[str, Optional[threading.Thread]] = {"t": None}
+        _worker_thread_holder: dict[str, Optional[threading.Thread]] = {"t": None}
 
         def _relay_child_text(delta: str) -> None:
             # Forward the child's streamed reply text up the progress relay so
@@ -2881,7 +2943,9 @@ def _run_single_child(
             _cron_token = _bind_child_cron_session(child)
             from agent.delegation_context import delegated_child_context
             try:
-                with delegated_child_context(str(getattr(child, "session_id", "") or "")), \
+                # A profile-routed child converses as that profile (config, secrets, skills, terminal policy).
+                with child_profile_scope(child), \
+                        delegated_child_context(str(getattr(child, "session_id", "") or "")), \
                         _dpp.bound(getattr(child, "_pool_lease", None)):
                     return child.run_conversation(
                         user_message=user_message,
@@ -3029,7 +3093,7 @@ def _run_single_child(
                         preview=(
                             f"Timed out after {duration}s"
                             if is_timeout
-                            else str(_timeout_exc)
+                            else redact_child_text(str(_timeout_exc), force=False)
                         ),
                         status="timeout" if is_timeout else "error",
                         duration_seconds=duration,
@@ -3101,8 +3165,7 @@ def _run_single_child(
                     " [steer did not land before the subagent stopped: "
                     f"{_late_pending_steer}]"
                 )
-            _attach_worktree(_error_entry)
-            return _error_entry
+            return _finish_entry(_error_entry)
         finally:
             # Shut down executor without waiting — if the child thread
             # is stuck on blocking I/O, wait=True would hang forever.
@@ -3151,8 +3214,8 @@ def _run_single_child(
 
         # Build tool trace from conversation messages (already in memory).
         # Uses tool_call_id to correctly pair parallel tool calls with results.
-        tool_trace: list[Dict[str, Any]] = []
-        trace_by_id: Dict[str, Dict[str, Any]] = {}
+        tool_trace: list[dict[str, Any]] = []
+        trace_by_id: dict[str, dict[str, Any]] = {}
         messages = result.get("messages") or []
         if isinstance(messages, list):
             for msg in messages:
@@ -3192,7 +3255,7 @@ def _run_single_child(
         _output_tokens = getattr(child, "session_completion_tokens", 0)
         _model = getattr(child, "model", None)
 
-        entry: Dict[str, Any] = {
+        entry: dict[str, Any] = {
             "task_index": task_index,
             "status": status,
             "summary": summary,
@@ -3351,7 +3414,11 @@ def _run_single_child(
 
         _output_tail = _extract_output_tail(result, max_entries=8, max_chars=600)
 
-        complete_kwargs: Dict[str, Any] = {
+        # Parent copy + live progress: scrub before anything is shortened (a cut can hide a secret's marker).
+        summary = redact_summary(summary, isinstance(_output_schema, dict), False)
+        entry = redact_child_result(entry, _output_schema, force=False)
+
+        complete_kwargs: dict[str, Any] = {
             "preview": summary[:160] if summary else entry.get("error", ""),
             "status": status,
             "duration_seconds": duration,
@@ -3380,12 +3447,11 @@ def _run_single_child(
 
         if child_progress_cb:
             try:
-                child_progress_cb("subagent.complete", **complete_kwargs)
+                child_progress_cb("subagent.complete", **redact_child_result(complete_kwargs, force=False))
             except Exception as e:
                 logger.debug("Progress callback completion failed: %s", e)
 
-        _attach_worktree(entry)
-        return entry
+        return _finish_entry(entry)
 
     except Exception as exc:
         _late_pending_steer = _close_and_read_missed(_subagent_id, child)
@@ -3396,10 +3462,10 @@ def _run_single_child(
             try:
                 child_progress_cb(
                     "subagent.complete",
-                    preview=str(exc),
+                    preview=redact_child_text(str(exc), force=False),
                     status="failed",
                     duration_seconds=duration,
-                    summary=str(exc),
+                    summary=redact_child_text(str(exc), force=False),
                 )
             except Exception as e:
                 logger.debug("Progress callback failure relay failed: %s", e)
@@ -3419,8 +3485,7 @@ def _run_single_child(
                 f"{_late_pending_steer}]"
             )
         # _attach_worktree defaults to a no-op when isolation never engaged.
-        _attach_worktree(_error_entry)
-        return _error_entry
+        return _finish_entry(_error_entry)
 
     finally:
         # Stop the heartbeat thread so it doesn't keep touching parent activity
@@ -3559,13 +3624,13 @@ def _close_child_persistence(child: Any) -> None:
 # a child outside this door.
 # ---------------------------------------------------------------------------
 _door_lock = threading.Lock()
-_door: "weakref.WeakKeyDictionary[Any, Dict[str, Any]]" = weakref.WeakKeyDictionary()
+_door: "weakref.WeakKeyDictionary[Any, dict[str, Any]]" = weakref.WeakKeyDictionary()
 
 
-_door_strong: Dict[int, Tuple[Any, Dict[str, Any]]] = {}
+_door_strong: dict[int, tuple[Any, dict[str, Any]]] = {}
 
 
-def _door_slot(child: Any) -> Dict[str, Any]:
+def _door_slot(child: Any) -> dict[str, Any]:
     try:
         slot = _door.get(child)
     except TypeError:  # not weak-referenceable: keep it strongly
@@ -3640,7 +3705,7 @@ class _inline_turn:
         with _door_lock:
             _door_slot(self.child)["turns"] += 1
 
-    def __exit__(self, *exc: Any) -> None:
+    def __exit__(self, *exc: object) -> None:
         try:
             _release_hold(self.child, turn=True)
         finally:
@@ -3734,7 +3799,7 @@ def _regate_inherited_child_tier(child, parent_agent, explicit_tier_overrides) -
 
 
 # ── fork: durable background spec + restart recovery (t_1191e078 #1104; gateway/run.py caller) ──
-def _durable_intent_expected(cfg: Dict[str, Any]) -> bool:
+def _durable_intent_expected(cfg: dict[str, Any]) -> bool:
     """True when a background unit dispatched now would carry restart-durable intent (a routable
     gateway session with resume_on_restart on), so its admission also needs a durable registry slot.
 
@@ -3754,7 +3819,7 @@ def _durable_intent_expected(cfg: Dict[str, Any]) -> bool:
     return source_name != "tui" and bool(platform)
 
 
-def _background_not_started(dispatch: Dict[str, Any], goals: List[str], children=(), *,
+def _background_not_started(dispatch: dict[str, Any], goals: list[str], children=(), *,
                             foreground_ok: bool = False) -> str:
     """The tool result for a background delegation that was REFUSED: nothing ran, nothing will.
 
@@ -3786,25 +3851,25 @@ def _background_not_started(dispatch: Dict[str, Any], goals: List[str], children
 
 def _build_durable_background_spec(
     *,
-    task_list: List[Dict[str, Any]],
+    task_list: list[dict[str, Any]],
     shared_context: Optional[str],
     top_role: str,
     inherit_context: Optional[bool],
-    cfg: Dict[str, Any],
-    creds: Dict[str, Any],
+    cfg: dict[str, Any],
+    creds: dict[str, Any],
     parent_agent,
     session_key: str,
     parent_session_id: Optional[str],
     origin_ui_session_id: str,
     origin_session_id: str = "",
     max_iterations: int,
-    children: Optional[List[Any]] = None,
+    children: Optional[list[Any]] = None,
     inherit_mode: Optional[str] = None,
-    task_images: Optional[List[Optional[List[str]]]] = None,
-    task_schemas: Optional[List[Optional[Dict[str, Any]]]] = None,
-    skills: Optional[List[str]] = None,
-    routing_cfg: Optional[Dict[str, Any]] = None,
-) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    task_images: Optional[list[Optional[list[str]]]] = None,
+    task_schemas: Optional[list[Optional[dict[str, Any]]]] = None,
+    skills: Optional[list[str]] = None,
+    routing_cfg: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """Build the non-secret restart intent for a routable gateway session. Call-level inputs that
     delegate_task applies outside ``task_list`` (top-level ``images`` / ``output_schema`` / ``skills``)
     are written into each persisted task: reconstruction rebuilds the children from the tasks alone."""
@@ -4025,11 +4090,11 @@ def _is_legacy_fold(message: Any) -> bool:
 
 
 def build_recovered_delegation_runner(
-    record: Dict[str, Any],
+    record: dict[str, Any],
     continuation: Optional[str],
     parent_agent,
     source: str = "gateway_recovery",
-) -> Callable[[], Dict[str, Any]]:
+) -> Callable[[], dict[str, Any]]:
     """Reconstruct one persisted single/batch unit through ``delegate_task``. ``continuation`` None = a
     first run (detached child, docs/dev/delegate-detached-background.md): task contexts stay as dispatched."""
     session_source = source
@@ -4053,7 +4118,7 @@ def build_recovered_delegation_runner(
         original = task.get("context")
         task["context"] = f"{original}\n\n{continuation}" if original else continuation
 
-    def _runner() -> Dict[str, Any]:
+    def _runner() -> dict[str, Any]:
         from gateway.session_context import restore_session_vars, set_session_vars
 
         route = record.get("route") or {}
@@ -4090,25 +4155,43 @@ def build_recovered_delegation_runner(
     return _runner
 
 
-def _build_children(
-    task_list: List[Dict[str, Any]], task_schemas: List[Optional[Dict[str, Any]]], creds: Dict[str, Any], *,
-    top_role: str, max_iterations: int, parent_agent, routing_cfg: Dict[str, Any],
-    live_deleg_id: Optional[str], live_writers: list, task_images: Optional[List[Optional[List[str]]]] = None,
-) -> tuple[List[tuple], Optional[str]]:
-    """Build every child on the main thread (construction is not thread-safe);
-    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure."""
-    from tools.delegation_live_log import wrap_progress_callback
-    from tools.delegation_output_schema import append_output_contract
-    overrides = {
+def _credential_overrides(creds: dict[str, Any], routing_cfg: dict[str, Any]) -> dict[str, Any]:
+    """``_build_child_agent`` override kwargs for a resolved credential bundle (delegate_task and the lifecycle API)."""
+    return {
         "override_provider": creds["provider"], "override_base_url": creds["base_url"],
         "override_api_key": creds["api_key"], "override_api_mode": creds["api_mode"],
         "override_request_overrides": creds.get("request_overrides"),
         "override_acp_command": creds.get("command"),
         "override_acp_args": creds.get("args"),
+        "override_service_tier": creds.get("service_tier"),
+        "explicit_tier_overrides": creds.get("explicit_tier_overrides"),
+        "override_max_tokens": creds.get("max_output_tokens"),
         "routing_cfg": routing_cfg,
     }
+
+
+def _route_overrides(route: Any) -> dict[str, Any]:
+    """``_build_child_agent`` kwargs for one task route (``tools.delegate_tool_routes.TaskRoute``)."""
+    return {
+        **_credential_overrides(route.creds, route.routing_cfg),
+        "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
+    }
+
+
+def _build_children(
+    task_list: list[dict[str, Any]], task_schemas: list[Optional[dict[str, Any]]], routes: list[Any], *,
+    top_role: str, max_iterations: int, parent_agent,
+    live_deleg_id: Optional[str], live_writers: list, task_images: Optional[list[Optional[list[str]]]] = None,
+) -> tuple[list[tuple], Optional[str]]:
+    """Build every child on the main thread (construction is not thread-safe), each on its task's route;
+    ``(children, None)`` or ``([], error)`` on an explicit-pin preflight failure."""
+    from tools.delegation_live_log import wrap_progress_callback
+    from tools.delegation_output_schema import append_output_contract
     children = []
     for i, t in enumerate(task_list):
+        route = routes[i]
+        if route.error:
+            continue  # refused by its backend: no child; its result entry is the refusal
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
         _child_context = t.get("context")
         if _task_schema is not None:
@@ -4117,12 +4200,17 @@ def _build_children(
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context,
                 toolsets=None,  # always inherit the parent's toolsets
-                model=creds["model"], max_iterations=max_iterations, task_count=len(task_list),
-                parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role), **overrides,
+                model=route.creds["model"], max_iterations=max_iterations, task_count=len(task_list),
+                parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role), **_route_overrides(route),
                 delegation_id=live_deleg_id,
             )
         except ValueError as exc:
+            # An owner refusal can land mid-batch: the siblings built so far hold reservations.
+            for _, _, built in children:
+                _detach_child(parent_agent, built)
+                _close_child(built, "Failed to close child after a refused sibling")
             return [], str(exc)
+        pin_child_service_tier(child, route.creds)
         if _task_schema is not None:
             with _quiet("Could not attach output schema to child %d", i):
                 child._delegate_output_schema = _task_schema
@@ -4137,8 +4225,10 @@ def _build_children(
         if _writer is not None:
             child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
             child._live_transcript_path = str(_writer.path)
+        if route.report() is not None:
+            child._delegate_route = route.report()
         if live_deleg_id:
-            setattr(child, "_delegation_id", live_deleg_id)
+            child._delegation_id = live_deleg_id
             _ident_ref = getattr(child, "_progress_identity_ref", None)
             if isinstance(_ident_ref, dict):
                 _ident_ref["delegation_id"] = live_deleg_id
@@ -4152,6 +4242,53 @@ def _attach_placement(child: Any, task: Any) -> None:
     if isinstance(task, dict) and task.get("placement") is not None:
         with _quiet("Could not attach placement to child"):
             child._delegate_placement = task.get("placement")
+
+
+def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
+                parent_agent: Any) -> tuple[list[Any], Optional[str]]:
+    """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
+    every task's route; otherwise the active delegation provider decides each one."""
+    from tools.delegate_tool_routes import resolve_task_routes, route_for_config
+    if credentials_cfg is None:
+        return resolve_task_routes(task_list, cfg, parent_agent)
+    try:
+        route = route_for_config(credentials_cfg, parent_agent)
+    except ValueError as exc:
+        return [], str(exc)
+    return [route] * len(task_list), None
+
+
+# Per-task fields the fork's delegate_task owns beside upstream's RESERVED_TASK_PARAMETERS: core reads them, so a
+# delegation provider never sees them (and never refuses the task as carrying an undeclared parameter).
+_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "sign_grant"})
+
+
+def _hot_path_routes(task_list: list[dict[str, Any]], cfg: dict[str, Any], routing_cfg: dict[str, Any],
+                     own_creds: Optional[dict[str, Any]], inherits: list[bool],
+                     parent_agent: Any) -> tuple[list[Any], Optional[str]]:
+    """``_routes_for`` for the fork's ``delegate_task``: *own_creds* (a route the call itself owns) serves every task;
+    otherwise the active delegation provider decides each one, except a task that runs on the parent's own route."""
+    from tools.delegate_tool_routes import TaskRoute
+    from tools.delegate_tool_sign_grant import GOAL_BEFORE_GRANT
+    if own_creds is not None:
+        return [TaskRoute(own_creds, routing_cfg)] * len(task_list), None
+    hidden = _FORK_TASK_FIELDS | {GOAL_BEFORE_GRANT}
+    routes, err = _routes_for([{k: v for k, v in t.items() if k not in hidden} for t in task_list], cfg, None, parent_agent)
+    if err or not any(inherits):
+        return routes, err
+    parent_route = TaskRoute(_resolve_delegation_credentials({}, parent_agent), {})
+    return [parent_route if own else route for route, own in zip(routes, inherits)], None
+
+
+def _settle_refused_transcripts(refused: list[dict[str, Any]], live_deleg_id: Optional[str], live_writers: list,
+                                live_home: Any) -> None:
+    from tools.delegation_live_log import update_manifest_statuses
+    for entry in refused:
+        _writer = live_writers[entry["task_index"]] if entry["task_index"] < len(live_writers) else None
+        if _writer is not None:
+            with _quiet("Live transcript finalize failed", exc_info=True):
+                _writer.finalize(entry)
+    update_manifest_statuses(live_deleg_id, refused, home=live_home, completed=False)
 
 
 def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
@@ -4179,26 +4316,26 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
 def _delegate_task_impl(
     goal: Optional[str] = None,
     context: Optional[str] = None,
-    tasks: Optional[List[Dict[str, Any]]] = None,
+    tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
     background: Optional[bool] = None,
     inherit_context: Optional[bool] = None,
-    skills: Optional[List[str]] = None,
-    output_schema: Optional[Dict[str, Any]] = None,
+    skills: Optional[list[str]] = None,
+    output_schema: Optional[dict[str, Any]] = None,
     model: Optional[str] = None,
     inherit_mode: Optional[str] = None,
     provider: Optional[str] = None,
     allow_flagship_reason: Optional[str] = None,
     force_model: Optional[str] = None,
-    images: Optional[List[str]] = None,
+    images: Optional[list[str]] = None,
     action: Optional[str] = None,
     subagent_id: Optional[str] = None,
     message: Optional[str] = None,
     parent_agent=None,
-    _recovery_spec: Optional[Dict[str, Any]] = None,
-    credentials_cfg: Optional[Dict[str, Any]] = None,
-    sign_grant: Optional[Dict[str, Any]] = None,
+    _recovery_spec: Optional[dict[str, Any]] = None,
+    credentials_cfg: Optional[dict[str, Any]] = None,
+    sign_grant: Optional[dict[str, Any]] = None,
     reasoning_effort: Optional[str] = None,
     # Internal: the retired id delegate_task rewrote into ``model``; the live manifest records both (t_af1571d1).
     _model_requested: Optional[str] = None,
@@ -4311,6 +4448,8 @@ def _delegate_task_impl(
     # as one message once ALL children finish — the chat is not blocked while
     # they run.
     background = is_truthy_value(background, default=False) if background is not None else False
+    if background and session_joins_delegation(parent_agent):
+        background = False  # the delegate_task this session carries says results return in this call (gateway_mode)
 
     # Depth limit — configurable via delegation.max_spawn_depth,
     # default 2 for parity with the original MAX_DEPTH constant.
@@ -4420,7 +4559,11 @@ def _delegate_task_impl(
               or resolve_inherit_mode(t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode)))
              and (not _recovery_spec or t.get("route_source") not in ("explicit-child", "delegation-default")))
             for t in _routing_tasks if isinstance(t, dict))
-        creds = _resolve_delegation_credentials({} if _only_parent_routes else routing_cfg, parent_agent)
+        # A route this call already owns (per-call model/provider, credentials_cfg, a recovered record, the parent's
+        # own route) resolves once, here. Every other call asks the active delegation provider per task, below.
+        _own_route = None
+        if _only_parent_routes or model or provider or credentials_cfg is not None or _recovery_spec:
+            _own_route = _resolve_delegation_credentials({} if _only_parent_routes else routing_cfg, parent_agent)
     except ValueError as exc:
         return tool_error(str(exc))
     if _recovery_spec and not model and _inherited_route and _model_pinned:
@@ -4428,8 +4571,7 @@ def _delegate_task_impl(
         # dispatch recorded: alias resolution is not idempotent (gpt-5.5 -> openai-codex), so it must not
         # run twice. The child then resolves as pinned on the inherited route, as at dispatch (Prism
         # e087e98e6bb8, 0418dcff8ba7).
-        creds = dict(creds)
-        creds["model"] = _execution.get("model") or None
+        _own_route = {**_own_route, "model": _execution.get("model") or None}
 
     # Normalize to task list
     max_children = _get_max_concurrent_children()
@@ -4457,7 +4599,7 @@ def _delegate_task_impl(
             )
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
-        single_task: Dict[str, Any] = {
+        single_task: dict[str, Any] = {
             "goal": goal, "context": context, "role": top_role,
             "inherit_context": inherit_context, "skills": skills,
         }
@@ -4514,7 +4656,7 @@ def _delegate_task_impl(
     # new code paths downstream.
     from tools.delegation_output_schema import coerce_output_schema
 
-    task_schemas: List[Optional[Dict[str, Any]]] = []
+    task_schemas: list[Optional[dict[str, Any]]] = []
     for i, task in enumerate(task_list):
         raw_schema = task.get("output_schema")
         if raw_schema is None and len(task_list) == 1 and output_schema is not None:
@@ -4527,8 +4669,30 @@ def _delegate_task_impl(
     task_images, _images_err = _coerce_task_images(task_list, images)
     if _images_err:
         return tool_error(_images_err)
+    # One route per task (upstream delegation backends, delegation.backend). A task its backend cannot route is
+    # refused alone; the call is a tool error only when no task can run.
+    _inherits = [
+        bool(parent_route_only or resolve_inherit_mode(
+            t.get("inherit_context", inherit_context), t.get("inherit_mode", inherit_mode)))
+        for t in task_list
+    ]
+    routes, _routes_err = _hot_path_routes(task_list, cfg, routing_cfg, _own_route, _inherits, parent_agent)
+    if _routes_err:
+        return tool_error(_routes_err)
+    runnable = [r for r in routes if not r.error]
+    if not runnable:
+        return tool_error(" ".join(dict.fromkeys(r.error for r in routes)))
+    route_refused = [r.refused_entry(i) for i, r in enumerate(routes) if r.error]
+    # Batch-level model/provider labels: blank when tasks took different routes, so each child reports what it runs
+    # on. Tasks on the parent's own route do not count (their children ignore these).
+    _labelled = [r for r, inherits in zip(routes, _inherits) if not r.error and not inherits] or runnable
+    creds = (_labelled[0].creds if all(r.creds == _labelled[0].creds for r in _labelled)
+             else dict.fromkeys(_labelled[0].creds))
+    # The durable record, the kanban unit and the detached child rebuild children from the ``delegation`` section,
+    # which cannot reproduce a backend's route (profile, tier, effort): such a unit stays in this process.
+    _backend_routed = any(r.backend != "default" for r in routes)
     # One-shot sessions charge every child against delegation.oneshot_max_children (upstream a79d1d3a71).
-    _budget_err = _oneshot_spawn_budget(parent_agent, len(task_list))
+    _budget_err = _oneshot_spawn_budget(parent_agent, len(runnable))
     if _budget_err:
         return tool_error(_budget_err)
 
@@ -4570,7 +4734,10 @@ def _delegate_task_impl(
         # the origin captured before child construction (see _origin_wake_sid above).
         from gateway.session_context import session_history_delivery_supported
 
-        _wake_sid = _resolve_async_wake_sid(_origin_wake_sid, session_history_delivery_supported())
+        _wake_sid = _resolve_async_wake_sid(
+            _origin_wake_sid, session_history_delivery_supported(),
+            oneshot_session=getattr(parent_agent, "_oneshot_session", None) is True,  # agent_is_oneshot's pin
+        )
         _async_ok = _wake_sid is not None
         _wake_sid = _wake_sid or ""
         if _async_ok:
@@ -4579,7 +4746,8 @@ def _delegate_task_impl(
             from tools.async_delegation import preflight_admission
 
             _refusal = preflight_admission(
-                max_async_children=_get_max_async_children(), durable=_durable_intent_expected(cfg))
+                max_async_children=_get_max_async_children(),
+                durable=not _backend_routed and _durable_intent_expected(cfg))
             if _refusal is not None:
                 from tools.delegate_tool_sign_grant import carries_sign_grant
 
@@ -4617,6 +4785,8 @@ def _delegate_task_impl(
         delegation_id=(_recovery_spec or {}).get("live_delegation_id") or None,
         home=_live_home,
     )
+    if route_refused:  # settled before anything runs: transcripts and manifest show the refusal
+        _settle_refused_transcripts(route_refused, live_deleg_id, live_writers, _live_home)
     # Upstream 0cb996d977: announce the batch tag once so interleaved ``[set N · i/n]`` lines
     # from several fan-outs on one console stay attributable.
     _announce_batch(parent_agent, n_tasks, live_deleg_id)
@@ -4636,8 +4806,12 @@ def _delegate_task_impl(
     # subagent-lifecycle API).
     children = []
     from tools.delegate_tool_fork import ForkRefused as _ForkRefused
-    refused: List[Dict[str, Any]] = []   # t_cbd87e59 r3: a refused fork is that task's result; the others run
+    # t_cbd87e59 r3: a refused fork is that task's result; the others run. So is a task its backend refused.
+    refused: list[dict[str, Any]] = list(route_refused)
     for i, t in enumerate(task_list):
+        route = routes[i]
+        if route.error:
+            continue  # refused by its backend: no child; its result entry is the refusal
         # Per-task role beats top-level; normalise again so unknown
         # per-task values warn and degrade to leaf uniformly.
         effective_role = _normalize_role(t.get("role") or top_role)
@@ -4675,20 +4849,11 @@ def _delegate_task_impl(
                 # Subagents always inherit the parent's toolsets; the model
                 # cannot choose or narrow them (no model-facing toolsets arg).
                 toolsets=None,
-                model=creds["model"],
+                model=route.creds["model"],
                 max_iterations=effective_max_iter,
                 task_count=n_tasks,
                 parent_agent=_route_parent,
-                override_provider=creds["provider"],
-                override_base_url=creds["base_url"],
-                override_api_key=creds["api_key"],
-                override_api_mode=creds["api_mode"],
-                override_request_overrides=creds.get("request_overrides"),
-                explicit_tier_overrides=creds.get("explicit_tier_overrides"),
-                override_max_tokens=creds.get("max_output_tokens"),
-                override_acp_command=creds.get("command"),
-                override_acp_args=creds.get("args"),
-                routing_cfg=routing_cfg,
+                **_route_overrides(route),
                 role=effective_role,
                 inherit_context=bool(
                     t.get("inherit_context")
@@ -4715,8 +4880,19 @@ def _delegate_task_impl(
             continue
         except ValueError as exc:
             # Explicit-pin preflight failures (e.g. pinned delegation.command
-            # missing from PATH) refuse the spawn loudly (#80450).
+            # missing from PATH) refuse the spawn loudly (#80450). The siblings built so far
+            # never run: they may hold owner reservations.
+            for _, _, built in children:
+                _detach_child(parent_agent, built)
+                with _quiet("Failed to close child after a refused sibling", exc_info=True):
+                    _teardown(built, "refused_sibling")
             return tool_error(str(exc))
+        pin_child_service_tier(child, route.creds)
+        if route.creds.get("task_tier_overrides") is not None:
+            # The re-gate of an inherited tier may have put the parent's back; the route's own tier wins.
+            child.service_tier = route.creds.get("service_tier")
+        if route.report() is not None:
+            child._delegate_route = route.report()
         # Attach the validated schema for the completion-side validation
         # hook in _run_single_child. Absent (None) on schema-less tasks.
         if _task_schema is not None:
@@ -4746,7 +4922,7 @@ def _delegate_task_impl(
         # Delegation identity for the live registry + process-notification
         # attribution (child-started background processes report under it).
         if live_deleg_id:
-            setattr(child, "_delegation_id", live_deleg_id)
+            child._delegation_id = live_deleg_id
         _attach_placement(child, t)
         children.append((i, t, child))
     if refused and not children:
@@ -4754,7 +4930,7 @@ def _delegate_task_impl(
 
     # Scoped board-signing grants (t_19c567a8): minted only now, bound to each built
     # child's session and model, and revoked when the children's run ends.
-    sign_grants: List[Dict[str, Any]] = []
+    sign_grants: list[dict[str, Any]] = []
     # Batch-owned only when the batch really runs detached from this turn; a background call that falls back to a
     # synchronous join (no async delivery) keeps the foreground, turn-bound lifetime.
     _batch_owned = bool(background) and _async_ok
@@ -4787,9 +4963,9 @@ def _delegate_task_impl(
             register_turn_grants(parent_agent, sign_grants)
 
     _batch_grants_end_lock = threading.Lock()
-    _batch_grants_ended: List[bool] = []
+    _batch_grants_ended: list[bool] = []
 
-    def _end_batch_grants(batch_results: Optional[List[Dict[str, Any]]] = None) -> None:
+    def _end_batch_grants(batch_results: Optional[list[dict[str, Any]]] = None) -> None:
         # Background grants end with their batch, once (the first end wins: a cancel racing the runner's finally
         # never turns a revoke into a close, nor a close into a revoke). ``batch_results`` None revokes every
         # grant; with results, a child that completed CLOSES its grant (its stamps stand until expiry) and any
@@ -4991,7 +5167,8 @@ def _delegate_task_impl(
             # Sort by task_index so results match input order
             results.sort(key=lambda r: r["task_index"])
         if refused:   # a refused fork's line is that task's result (t_cbd87e59 r3)
-            results.extend(copy.deepcopy(refused))
+            # A backend's refusal was already listed in a background call's dispatch payload ("refused").
+            results.extend(copy.deepcopy([r for r in refused if honor_parent_interrupt or r not in route_refused]))
             results.sort(key=lambda r: r["task_index"])
 
         if join_late:
@@ -5021,6 +5198,8 @@ def _delegate_task_impl(
         # future dispatches) — they double as the full-fidelity operational
         # record alongside the summary spill files.
         for entry in results:
+            if (entry.get("route") or {}).get("refused"):
+                continue  # settled at dispatch (_settle_refused_transcripts)
             _idx = entry.get("task_index", -1)
             _w = (
                 live_writers[_idx]
@@ -5037,7 +5216,7 @@ def _delegate_task_impl(
         update_manifest_statuses(live_deleg_id, results, home=_live_home)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
-        combined: Dict[str, Any] = {
+        combined: dict[str, Any] = {
             "results": results,
             "total_duration_seconds": total_duration,
         }
@@ -5085,7 +5264,7 @@ def _delegate_task_impl(
                 _sync_result["note"] = (
                     "background=true is not available in this session — it cannot "
                     "receive a detached subagent result after the turn ends (a "
-                    "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a cron job, a Kanban "
+                    "finite chat using -Q, --oneshot, or non-TTY stdio, `hermes -z`, a /bg background task, a cron job, a Kanban "
                     "worker, an ACP editor session, or a stateless HTTP endpoint). The subagent(s) ran "
                     + _outcome
                 )
@@ -5216,7 +5395,7 @@ def _delegate_task_impl(
             )
 
         try:
-            _durable_spec, _gateway_boot_id = _build_durable_background_spec(
+            _durable_spec, _gateway_boot_id = (None, None) if _backend_routed else _build_durable_background_spec(
                 task_list=task_list,
                 shared_context=context,
                 top_role=top_role,
@@ -5305,7 +5484,9 @@ def _delegate_task_impl(
                 # parent's toolsets (no model-facing toolsets arg).
                 toolsets=None,
                 role=top_role,
-                model=creds["model"],
+                # creds["model"] is None when delegation.model is blank (children inherit): report what runs.
+                model=creds["model"] or next(
+                    (m for m in (getattr(_c, "model", None) for _c in _child_agents) if isinstance(m, str) and m), None),
                 session_key=_session_key,
                 origin_ui_session_id=_origin_ui_session_id,
                 origin_session_id=_wake_sid,
@@ -5333,7 +5514,7 @@ def _delegate_task_impl(
             raise
 
         if dispatch.get("status") == "dispatched":
-            n = len(_goals)
+            n = len(children)  # running children; tasks their backend refused are listed under "refused"
             note = (
                 "Subagent is running in the background. You and the user can "
                 "keep working; its full result re-enters the conversation as a "
@@ -5354,6 +5535,8 @@ def _delegate_task_impl(
                 "goals": _goals,
                 "note": note,
             }
+            if route_refused:
+                payload["refused"] = route_refused
             _sids = [
                 getattr(_c, "_subagent_id", None) for _c in _child_agents
             ]
@@ -5477,16 +5660,12 @@ def _build_top_level_description(*, independent_completions=None) -> str:
 
     if independent_completions is None:
         independent_completions = _get_independent_completions()
-    delivery = (
-        "each ungrouped task / `group` returns on its own"
-        if independent_completions else "one message per call"
-    )
+    delivery = _DELIVERY_INDEPENDENT if independent_completions else _DELIVERY_JOINED
     return _DESCRIPTION_HEAD.format(delivery=delivery) + restrictions_rule + _DESCRIPTION_TAIL
 
-_DESCRIPTION_HEAD = (
-    "Spawn subagents in isolated contexts; each gets its own conversation, terminal session, and toolset, and only its "
-    "final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in parallel "
-    "(limit in the tasks description).\n\n"
+_DELIVERY_INDEPENDENT, _DELIVERY_JOINED = "each ungrouped task / `group` returns on its own", "one message per call"
+
+_DESCRIPTION_DELIVERY = (
     "Sessions without a later-result consumer (including one-shot CLI and cron) join parallel children "
     "and return results in this tool call. "
     "Otherwise runs in the background: dispatch returns live transcript paths and results re-enter "
@@ -5496,6 +5675,13 @@ _DESCRIPTION_HEAD = (
     "While children run, `action` (list/steer/stop) controls them live. "
     "A result with status 'timed_out_running' means timed out ≠ dead: that child is still working and delivers "
     "later; never re-delegate its task, use `action` on the listed ids.\n\n"
+)
+_ONESHOT_DESCRIPTION_DELIVERY = "Parallel children are joined and their results return in this tool call.\n\n"
+_DESCRIPTION_HEAD = (
+    "Spawn isolated subagents for parallel or context-heavy work. Each gets its own conversation, terminal "
+    "session, and toolset, and only its final summary returns to you. Pass every task in `tasks` — one entry spawns one subagent, several run in parallel "
+    "(limit in the tasks description).\n\n"
+    + _DESCRIPTION_DELIVERY +
     "USE FOR: reasoning-heavy subtasks, work that would flood your context, or independent parallel workstreams.\n"
     "DO NOT USE FOR (use these instead):\n"
     "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
@@ -5566,8 +5752,16 @@ def _build_dynamic_schema_overrides() -> dict:
             k: v for k, v in tasks["items"]["properties"].items() if k != "group"
         }}
 
+    # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
+    # built-in default). Built from config with the rest of the definition, never per turn.
+    from tools.delegate_tool_routes import schema_extension
+    extra_params, addendum = schema_extension(_load_config())
+    if extra_params:
+        tasks = overrides_params["properties"]["tasks"]
+        tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
+    description = _build_top_level_description(independent_completions=independent_completions)
     return {
-        "description": _build_top_level_description(independent_completions=independent_completions),
+        "description": f"{description}\n{addendum}" if addendum else description,
         "parameters": overrides_params,
     }
 
@@ -5733,6 +5927,45 @@ DELEGATE_TASK_SCHEMA = {
         "required": [],
     },
 }
+
+
+_LIVE_CONTROL_PARAMS = frozenset({"action", "subagent_id", "message"})
+
+
+def oneshot_delegate_function(function: dict) -> dict:
+    """A built delegate_task definition minus live control, for a one-shot session (agent/oneshot_footprint.py):
+    its children are joined inside the call, so ``action`` list/steer/stop never has a running child to reach and
+    the background-delivery paragraph never applies. The handler still accepts those arguments."""
+    description = function.get("description") or ""
+    for delivery in (_DELIVERY_INDEPENDENT, _DELIVERY_JOINED):
+        description = description.replace(_DESCRIPTION_DELIVERY.format(delivery=delivery), _ONESHOT_DESCRIPTION_DELIVERY)
+    params = function["parameters"]
+    properties = {k: v for k, v in params["properties"].items() if k not in _LIVE_CONTROL_PARAMS}
+    return {**function, "description": description, "parameters": {**params, "properties": properties}}
+
+
+def session_joins_delegation(agent: Any) -> bool:
+    """Whether *agent*'s top-level delegations join in the call because the ``delegate_task`` the model sees is the
+    joined variant (a gateway session with ``delegation.gateway_mode`` inline). Dispatch follows the schema bytes,
+    which ride the session's tools[] pin: a config change can never leave the model reading "results return in
+    this tool call" while children detach, or the reverse. One-shot sessions keep their own fallback (and note)."""
+    if getattr(agent, "_oneshot_session", None) is True:
+        return False
+    for tool in getattr(agent, "tools", None) or ():
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if isinstance(function, dict) and function.get("name") == "delegate_task":
+            return _ONESHOT_DESCRIPTION_DELIVERY in (function.get("description") or "")
+    return False
+
+
+def adopt_session_delegation_mode(agent: Any) -> None:
+    """Re-freeze *agent*'s inline decision (``agent_joins_delegation``) from the ``delegate_task`` it carries once a
+    fresh agent has restored its session's tools[] pin, so the pin is authoritative: a later rebuild from fresh
+    definitions (compaction boundary, ``/reload-mcp``, Bot Chat refresh) derives the session's variant, not the one
+    the current config would build."""
+    tools = getattr(agent, "tools", None) or ()
+    if any(isinstance(tool, dict) and (tool.get("function") or {}).get("name") == "delegate_task" for tool in tools):
+        agent._delegation_inline = session_joins_delegation(agent)
 
 
 # --- Registry ---

@@ -26,7 +26,7 @@ def _no_local_server_probes():
     server: stub both probes where they are bound (each module imports the function by name)."""
     with (
         patch("agent.context_compressor.get_model_context_length", return_value=128_000),
-        patch("agent.agent_init.query_ollama_num_ctx", return_value=None),
+        patch("agent.agent_init_ollama.query_ollama_num_ctx", return_value=None),
     ):
         yield
 

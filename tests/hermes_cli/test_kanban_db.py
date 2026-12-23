@@ -505,7 +505,7 @@ def test_log_tail_redaction_failure_does_not_block_crash_recovery(
     kanban_home, monkeypatch,
 ):
     """Observability failure must not roll back the crash-state transition."""
-    import agent.redact as redact
+    from agent import redact
     import hermes_cli.kanban_db as _kb
     from hermes_cli import kanban_db_dispatch as kbd
     from hermes_cli import kanban_db_notify as kbn
@@ -811,7 +811,7 @@ def test_infrastructure_spawn_refusal_never_charges_the_card(
     ``in_process`` before the systemd probes on any other OS, so the real
     boundary cannot refuse there (the spawn stub's ``unreachable`` would then
     be booked as an ordinary failure)."""
-    import tools.process_registry as process_registry
+    from tools import process_registry
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway")
@@ -3437,7 +3437,7 @@ def test_resolve_hermes_argv_module_actually_runs(tmp_path):
     import subprocess
     from hermes_cli import kanban_db_dispatch as kbd
     import shutil
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("HERMES_BIN", None)
@@ -3445,11 +3445,11 @@ def test_resolve_hermes_argv_module_actually_runs(tmp_path):
             argv = kbd._resolve_hermes_argv()
     # -P drops cwd from sys.path, so boot it the way the dispatcher does: import
     # root propagated into env, cwd = a task workspace (never the repo).
-    env = dict(os.environ)
+    env = {**os.environ, "HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "NO_PROXY": "", "no_proxy": ""}
     kbd._propagate_module_import_root(argv, env)
     r = subprocess.run(
         argv + ["--version"], capture_output=True, text=True, timeout=30,
-        env=env, cwd=tmp_path,
+        env=env, cwd=tmp_path, check=False,
     )
     assert r.returncode == 0, (
         f"`{' '.join(argv)} --version` failed (rc={r.returncode}); "
