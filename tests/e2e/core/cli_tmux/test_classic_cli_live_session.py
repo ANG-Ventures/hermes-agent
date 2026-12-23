@@ -174,6 +174,7 @@ def test_witness_coverage_rejects_an_uninstrumented_cli() -> None:
         check_witness_coverage([gateway], [])
 
 
+@pytest.mark.slow_test(600, reason="a scripted live CLI session in one call: 264 s on a 32-thread pool host")
 def test_classic_cli_live_session_runs_every_turn_in_the_gateway(tmp_path: Path) -> None:
     require_tmux()
     llm = FakeLLMServer(_main, aux=_aux)
