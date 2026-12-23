@@ -19,6 +19,7 @@ from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched, refused
 from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
+from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
 from tests.hermes_cli.test_kanban_linear_real_board import MUTATING, _counts, _ops
 from tests.hermes_cli.test_kanban_linear_transport import _cli_board, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
@@ -37,7 +38,7 @@ def _sql(sql: str, *params) -> None:
 def _add_bad(status: str = "ready") -> None:
     _sql("INSERT INTO tasks (id, title, body, status, created_at) VALUES (?, 'bravo card', 'synthetic note', ?, 0)",
          BAD, status)
-    _sql("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'lane-a', 'synthetic remark', 1)", BAD)
+    _sql("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'lane-a', 'synthetic comment one', 1)", BAD)
 
 
 def _sync(*flags: str) -> dict:
@@ -73,7 +74,7 @@ def enrolled_before(board, monkeypatch):
     fake, good = board
     _add_bad()
     with monkeypatch.context() as old:
-        old.setattr(lid, "recoverable_task_id", lambda task_id: True, raising=False)
+        old.setattr(lo, "recoverable_task_id", lambda task_id: True, raising=False)
         step = _sync()
     assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and _witness() == "clean", step
     return fake, good
@@ -81,7 +82,7 @@ def enrolled_before(board, monkeypatch):
 
 def _never_left(fake) -> None:
     assert BAD not in json.dumps(fake.requests) and "bravo card" not in json.dumps(fake.requests)
-    assert "synthetic remark" not in json.dumps(fake.requests)
+    assert "synthetic comment one" not in json.dumps(fake.requests)
 
 
 def test_dry_run_names_the_card_and_counts_only_the_others(board):
@@ -159,6 +160,22 @@ def test_closing_the_card_before_enrolment_leaves_a_recoverable_board(board, tmp
     matched()
 
 
+def test_the_way_out_after_enrolment_is_unenrol_close_and_enrol_again(board, tmp_path, monkeypatch):
+    """Closing the card alone does not take it out of an enrollment's scope; a fresh enrollment leaves it out."""
+    _fake, good = board
+    _add_bad()
+    assert _sync()["exit"] == 3
+    _sql("UPDATE tasks SET status = 'archived' WHERE id = ?", BAD)
+    step = _sync()
+    assert step["exit"] == 3 and LINE in step["stdout"].splitlines(), step
+    out = cli("linear-unenrol", "--name", BAD)
+    assert out["exit"] == 0, out
+    step = _sync()
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and _sent() == {("card", good)}, step
+    cold(tmp_path, monkeypatch)
+    matched()
+
+
 def test_a_board_enrolled_before_the_rule_loses_its_clean_checkpoint(enrolled_before, tmp_path, monkeypatch):
     """Nothing is pending there and the witness is clean, so only a scope check can see it."""
     fake, _good = enrolled_before
@@ -180,7 +197,7 @@ def test_bootstrap_alone_does_not_call_a_clean_checkpoint_clean(enrolled_before)
 def test_attribution_upgrade_does_not_write_the_card(enrolled_before):
     fake, _good = enrolled_before
     cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text() + "        comment_attribution: true\n")
+    cfg.write_text(cfg.read_text() + ATTR)
     n = len(fake.requests)
     step = _sync("--attribution-upgrade")
     assert step["exit"] == 3 and f"attribution: card {BAD}: refused: linear_card_id" in step["stdout"], step

@@ -59,6 +59,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
+from hermes_cli.kanban_linear_identity import recoverable_task_id
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -147,6 +148,15 @@ link_endpoints = cap.link_endpoints
 LINK_WITHHELD = "link_withheld_cross_scope"
 LINK_PARENT_MISSING = "link_parent_missing"
 LINK_CHILD_MISSING = "link_child_missing"
+# t_7cf15b0c: an in-scope card whose id cold recovery refuses (one such record refuses the whole board). Nothing of it
+# is sent, no link naming it either, and no checkpoint is certified while it is in scope.
+CARD_ID = "linear_card_id"
+
+
+def unrecoverable_cards(conn: sqlite3.Connection) -> list[str]:
+    """The included cards :data:`CARD_ID` refuses, whether or not anything of them is pending."""
+    return sorted(card for (card,) in conn.execute("SELECT id FROM tasks").fetchall()
+                  if not recoverable_task_id(card) and included(conn, card))
 
 
 def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str]] = None,
@@ -1007,6 +1017,8 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     held = conflict_hold(conn, card)
     if held:
         return "stop", (CONFLICT, held)
+    if not recoverable_task_id(card):   # before a remote id is reserved: the card never gets an issue
+        return "stop", (PENDING, f"card {card}: {CARD_ID}")
     dest = key.partition(">")[2] if kind == "link" else card
     dest_held = conflict_hold(conn, dest) if dest != card else None
     if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
@@ -1024,6 +1036,10 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
         # a tombstone for a link never sent has nothing in Linear to remove: acknowledged here, with no request
         _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
         return "done", None
+    if kind == "link":   # its record names both cards
+        for end in key.split(">", 1):
+            if not recoverable_task_id(end):
+                return "skip", f"link {key}: {CARD_ID}:{end}"
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
