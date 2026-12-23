@@ -1407,8 +1407,9 @@ class Gate:
         self._enrollment(conn)
         if self.claim_denied:
             return self.claim_denied
-        if self.completed_blockers and not _locally_completed(conn, self.completed_blockers):
-            return "linear_native_blocked"
+        blocked = _blocker_refusal(conn, self.completed_blockers)
+        if blocked:
+            return blocked
         if self.claim_snapshot is not None and self.claim_snapshot != _claim_snapshot(conn, task_id):
             return "linear_observation_stale"
         held = conflict_hold(conn, task_id)
@@ -1605,18 +1606,21 @@ def _claim_snapshot(conn, task_id):
     ).fetchone()
 
 
-def _locally_completed(conn, blockers):
-    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction."""
+def _blocker_refusal(conn, blockers) -> Optional[str]:
+    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction.
+    The resolved card is a gating parent like a linked one, so the card id rule holds for it too."""
     for iid in blockers:
         projected = str(uuid.UUID(iid, version=5))
         rows = conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='card' AND remote_id IN (?, ?)",
                             (iid, projected)).fetchall()
         if len(rows) != 1:
-            return False
+            return "linear_native_blocked"
         parent = rows[0][0]
+        if not recoverable_task_id(parent):
+            return PARENT_CARD_ID
         if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or unconfirmed(conn, parent):
-            return False
-    return True
+            return "linear_native_blocked"
+    return None
 
 
 def _observe_claim(conn, task_id, gate):

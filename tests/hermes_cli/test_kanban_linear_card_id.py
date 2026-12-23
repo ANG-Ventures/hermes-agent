@@ -20,6 +20,7 @@ from hermes_cli import kanban_linear_transport as lt
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched, refused
 from tests.hermes_cli.test_kanban_linear_cli_recovery import RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_comment_attribution import ATTR
+from tests.hermes_cli.test_kanban_linear_native_observation import _rel
 from tests.hermes_cli.test_kanban_linear_real_board import MUTATING, _counts, _ops
 from tests.hermes_cli.test_kanban_linear_transport import _cli_board, _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
@@ -189,23 +190,39 @@ def test_a_board_enrolled_before_the_rule_loses_its_clean_checkpoint(enrolled_be
     refused("checkpoint is pending")
 
 
-@pytest.mark.parametrize("bad_is_parent", [False, True])
-def test_a_card_sent_before_the_rule_cannot_be_claimed(board, monkeypatch, bad_is_parent):
-    """Everything is confirmed there, so no flush runs: the claim gate itself has to ask the rule."""
+@pytest.mark.parametrize("bad_blocks_by", [None, "link", "native"])
+def test_a_card_sent_before_the_rule_cannot_be_claimed(board, monkeypatch, bad_blocks_by):
+    """Everything is confirmed there, so no flush runs: the claim gate itself has to ask the rule. The bad card is the
+    claimed one, its completed parent by a local link, or its completed parent by a relation only Linear holds."""
     fake, good = board
-    _add_bad("done" if bad_is_parent else "ready")
-    target, code = (good, "linear_parent_card_id") if bad_is_parent else (BAD, "linear_card_id")
-    if bad_is_parent:
+    _add_bad("done" if bad_blocks_by == "link" else "ready")
+    target, code = (good, "linear_parent_card_id") if bad_blocks_by else (BAD, "linear_card_id")
+    if bad_blocks_by == "link":
         _sql("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, 'blocks')", BAD, good)
     with monkeypatch.context() as old:
         old.setattr(lo, "recoverable_task_id", lambda task_id: True, raising=False)
         assert _sync()["exit"] == 0
+        if bad_blocks_by == "native":   # with no local link, a card already done at enrolment is never sent
+            _sql("UPDATE tasks SET status = 'done' WHERE id = ?", BAD)
+            assert _sync()["exit"] == 0
     with contextlib.closing(kb.connect()) as conn:
         assert not lo.unconfirmed(conn, good) and not lo.unconfirmed(conn, BAD)
+        bad_issue, good_issue = _rid(conn, "card", BAD), _rid(conn, "card", good)
+    if bad_blocks_by == "native":
+        observe = fake._IssueNativeObservation
+
+        def blocked(v):
+            result, error = observe(v)
+            edge = _rel("rel-a", "blocks", bad_issue, good_issue)
+            edge["issue"]["state"] = {"type": "completed"}
+            result["issue"]["inverseRelations"]["nodes"].append(edge)
+            return result, error
+
+        monkeypatch.setattr(fake, "_IssueNativeObservation", blocked)
     n = len(fake.requests)
     out = cli("claim", target)
     assert out["exit"] != 0 and f"cannot claim {target}: {code}" in out["stdout"] + out["stderr"], out
-    assert len(fake.requests) == n
+    assert _ops(fake, n) == ([lt.NATIVE_OBSERVATION_OP] if bad_blocks_by == "native" else [])
     with contextlib.closing(kb.connect()) as conn:
         assert kb.get_task(conn, target).status == "ready"
         payload = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claim_rejected'",
