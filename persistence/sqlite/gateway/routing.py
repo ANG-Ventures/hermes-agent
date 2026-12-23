@@ -138,6 +138,8 @@ class SQLiteRoutingRepository:
             def _do(conn):
                 started = time.monotonic()
                 snapshot_current = _gateway_route_snapshot_current(conn, routing_scope, snapshot)
+                if timings is not None:  # before the check: a refused route reports its mode too
+                    timings["route_check_mode"] = "snapshot" if snapshot_current else "full"
                 if not snapshot_current:
                     _assert_unique_gateway_routes(conn, {session_key: entry_json}, routing_scope)
                 checked = time.monotonic()
@@ -151,7 +153,6 @@ class SQLiteRoutingRepository:
                      **route_retired_params(session_key, entry_json, time.time())},
                 )
                 if timings is not None:
-                    timings["route_check_mode"] = "snapshot" if snapshot_current else "full"
                     timings["route_check_s"] = checked - started
                     timings["route_sql_s"] = time.monotonic() - checked
             holder._execute_write(_do, timings=timings)

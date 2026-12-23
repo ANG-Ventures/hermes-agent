@@ -12,6 +12,7 @@ OPENROUTER = "https://openrouter.ai/api/v1"
 
 
 def _rehydrate(tmp_path, monkeypatch, config, persisted):
+    from gateway.run import PersistedSessionRouteLookup
     from gateway.run_agent_cache import GatewayAgentCacheMixin
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
@@ -22,6 +23,9 @@ def _rehydrate(tmp_path, monkeypatch, config, persisted):
 
         def _session_model_override(self, key):
             return None
+
+        def _persisted_session_route_identity(self, key):
+            return PersistedSessionRouteLookup("absent")  # the fork reads the route identity first
 
         def _session_state(self, key):
             return SimpleNamespace(conversation=conversation)

@@ -104,10 +104,10 @@ async def test_drain_withdraws_native_admission_before_listener_close(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_drain_stops_adapter_inbound_before_withdrawing_handlers(tmp_path):
-    """The drain closes the inbound window FIRST: stop_inbound runs while the handler is still
-    installed, so an update fetched just before the stop is admitted instead of hitting the
-    handler-less drop in the disconnect gap."""
+async def test_drain_stops_adapter_inbound_and_keeps_the_handlers(tmp_path):
+    """The drain closes the inbound window and leaves the handler installed (slice 2, lane 09
+    ruling 2): a message that still arrives is spooled for the next boot, not dropped by an
+    adapter with no handler."""
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import BasePlatformAdapter, SendResult
     from gateway.run import GatewayRunner
@@ -152,18 +152,18 @@ async def test_drain_stops_adapter_inbound_before_withdrawing_handlers(tmp_path)
         runner.adapters[Platform.TELEGRAM] = primary
         runner._profile_adapters['secondary'] = {Platform.DISCORD: secondary}
         await drain_gateway_runtime(runner)
-        assert primary.calls == ['stop_inbound', 'set_message_handler=False']
-        assert secondary.calls == ['stop_inbound', 'set_message_handler=False']
-        # A failing stop_inbound cannot block the drain: handlers are still withdrawn.
+        assert primary.calls == ['stop_inbound']
+        assert secondary.calls == ['stop_inbound']
+        # A failing stop_inbound cannot block the drain: every adapter is still asked.
         tertiary = SequencedAdapter(PlatformConfig(enabled=True), Platform.SLACK)
         tertiary.stop_inbound_error = RuntimeError('wedge')
         runner.adapters[Platform.SLACK] = tertiary
         primary.calls.clear()
         secondary.calls.clear()
         await drain_gateway_runtime(runner)
-        assert tertiary.calls == ['stop_inbound', 'set_message_handler=False']
-        assert primary.calls == ['stop_inbound', 'set_message_handler=False']
-        assert secondary.calls == ['stop_inbound', 'set_message_handler=False']
+        assert tertiary.calls == ['stop_inbound']
+        assert primary.calls == ['stop_inbound']
+        assert secondary.calls == ['stop_inbound']
         # Wedged fetchers share one bound and stop together, leaving the settle its leash.
         import asyncio
         import time

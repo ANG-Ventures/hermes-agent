@@ -46,6 +46,7 @@ from gateway.kanban_watchers_dispatcher import (
 from gateway.kanban_watchers_notifier import (
     _adapter_for_subscription,
     _safe_review_reason,
+    _refused_subscriber,
     _served_profile_scope,
     _wake_scope_id,
 )
@@ -2729,6 +2730,33 @@ class GatewayKanbanWatchersMixin:
                             board_slug,
                         )
                         continue
+                    # Per-subscription failure-counter key. Hoisted out of the
+                    # event loop: the wake self-post path (in the loop's
+                    # ``else`` clause) needs it even when every event in the
+                    # claim was skipped before reaching the send site.
+                    sub_key = (
+                        sub["task_id"], sub["platform"],
+                        sub["chat_id"], sub.get("thread_id") or "",
+                    )
+                    _refused = await asyncio.to_thread(
+                        _refused_subscriber, self, plat, sub, sub_profile or None)
+                    if _refused:
+                        # Never ping or wake an unserved profile (#154610): parked keeps its
+                        # subscription, deleted drops it after MAX_SEND_FAILURES refusals.
+                        if _refused == "deleted":
+                            sub_fail_counts[sub_key] = sub_fail_counts.get(sub_key, 0) + 1
+                        if _refused == "deleted" and sub_fail_counts[sub_key] >= MAX_SEND_FAILURES:
+                            logger.warning(
+                                "kanban notifier: dropping subscription %s on %s: profile %r is deleted",
+                                sub["task_id"], platform_str, sub_profile,
+                            )
+                            await _to_thread_process_service(self._kanban_unsub, sub, board_slug)
+                            sub_fail_counts.pop(sub_key, None)
+                        else:
+                            await _to_thread_process_service(
+                                self._kanban_rewind, sub, d["cursor"], d.get("old_cursor", 0), board_slug,
+                            )
+                        continue
                     if (
                         lifecycle_channel is not None
                         and _route_mode == _hr.ROUTE_HOME
@@ -2752,14 +2780,6 @@ class GatewayKanbanWatchersMixin:
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
-                    # Per-subscription failure-counter key. Hoisted out of the
-                    # event loop: the wake self-post path (in the loop's
-                    # ``else`` clause) needs it even when every event in the
-                    # claim was skipped before reaching the send site.
-                    sub_key = (
-                        sub["task_id"], sub["platform"],
-                        sub["chat_id"], sub.get("thread_id") or "",
-                    )
                     mode = sub.get("delivery_mode") or "notify"
                     # Contention gate (t_74bf5296): under measured host load
                     # or a capped waker lane, THIS event's wake is sent as a

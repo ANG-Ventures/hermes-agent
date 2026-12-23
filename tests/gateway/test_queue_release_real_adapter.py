@@ -152,6 +152,7 @@ class _Rig:
         runner._interrupt_and_clear_session = interrupt_and_clear
         runner.session_store = SimpleNamespace(            # the /stop marker the resume gate clears
             _entries={}, lookup_by_session_key=lambda key: None,
+            snapshot_stop_targets=lambda *_a, **_k: [],   # no durable recovery marker here
             clear_user_stopped=lambda key, generation=None: True)
         self.runner = runner
         self.turn_running = 0
@@ -543,16 +544,13 @@ async def test_stop_while_drain_awaits_after_pop_holds_once_and_never_runs(monke
 
 @pytest.mark.asyncio
 async def test_stop_while_drain_awaits_then_cancel_after_drain_holds_once(monkeypatch, tmp_path):
-    """(2) Same, the task is cancelled after the drain returns (during the first reply's send):
-    the finally reclaim must not insert `a` a second time."""
+    """(2) Same, the task is cancelled as the drain returns: the finally reclaim must not insert `a` a
+    second time. The stopped drain hands out nothing (#126167), so no follow-up lane sends the reply."""
     rig = _Rig(monkeypatch, tmp_path)
-    rig.adapter.block_text, rig.adapter.send_entered = "answer ping", asyncio.Event()
-    rig.adapter.send_gate = asyncio.Event()
     gate, task = await _queue_a_then_block_drain(rig, monkeypatch)
     gate.set()
-    await _wait(rig.adapter.send_entered)
+    await asyncio.sleep(0)
     task.cancel()
-    rig.adapter.send_gate.set()
     await rig.settle(expect=1)
     await _wait_stopped_task(task)
     assert rig.calls == ["ping"]
@@ -636,7 +634,7 @@ def _voice_rig(monkeypatch, tmp_path):
     rig.gate_completes.add("ping")
     rig.stt_entered, rig.stt_gate, rig.handoffs = asyncio.Event(), asyncio.Event(), []
 
-    async def enrich(text, audio_paths, *, notes_out=None):
+    async def enrich(text, audio_paths, *, notes_out=None, clip_memo=None):
         rig.stt_entered.set()
         await rig.stt_gate.wait()
         return "voice words", ["voice words"]

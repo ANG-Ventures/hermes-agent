@@ -5,21 +5,12 @@ import threading
 import types
 import pytest
 import hermes_yaml as yaml
-from hermes_state import SessionDB as RealDB
 from tests.gateway.test_model_switch_reply_first import _Harness, _ev, _source, _switched, _wait_for, _drained, FOLLOWUP
-
-
-def real_store(h, tmp_path, monkeypatch):
-    monkeypatch.setattr('hermes_state.SessionDB', RealDB)
-    db = RealDB(db_path=tmp_path / 'real-state.db')
-    h.runner.session_store._db = db
-    return db
 
 
 @pytest.mark.asyncio
 async def test_cross_profile_global_selections_are_independent(tmp_path, monkeypatch):
     h = _Harness(tmp_path, monkeypatch)
-    db = real_store(h, tmp_path, monkeypatch)
     homes = {}
     for name in ('A', 'B'):
         home = tmp_path / name
@@ -33,7 +24,7 @@ async def test_cross_profile_global_selections_are_independent(tmp_path, monkeyp
     async def gate_a(sid, model, **kw):
         if model == 'model-A':
             await original(sid, model, **kw)
-        await asyncio.to_thread(db.update_session_model, sid, model, **kw)
+        await h.runner.session_store.persistence.aio.sessions.update_model(sid, model, **kw)
     h.db.update_session_model = gate_a
     a, b = _ev('/model model-A --global', '111'), _ev('/model model-B --global', '222')
     a.source.profile, b.source.profile = 'A', 'B'
@@ -50,17 +41,15 @@ async def test_cross_profile_global_selections_are_independent(tmp_path, monkeyp
     finally:
         h.db.release.set()
         await _wait_for(lambda: not h.adapter._session_tasks, 'cleanup')
-        db.close()
 
 
 @pytest.mark.asyncio
 async def test_cost_callback_keeps_initial_deferral_decision(tmp_path, monkeypatch):
     h = _Harness(tmp_path, monkeypatch)
-    db = real_store(h, tmp_path, monkeypatch)
     original_update = h.db.update_session_model
     async def update(sid, model, **kw):
         await original_update(sid, model, **kw)
-        await asyncio.to_thread(db.update_session_model, sid, model, **kw)
+        await h.runner.session_store.persistence.aio.sessions.update_model(sid, model, **kw)
     h.db.update_session_model = update
     captured = {}
     async def confirm(**kw):
@@ -90,13 +79,11 @@ async def test_cost_callback_keeps_initial_deferral_decision(tmp_path, monkeypat
         if task and not task.done():
             await asyncio.wait_for(task, 10)
         await _wait_for(lambda: not h.adapter._session_tasks, 'cleanup')
-        db.close()
 
 
 @pytest.mark.asyncio
 async def test_reset_cannot_be_undone_by_started_legacy_write(tmp_path, monkeypatch):
     h = _Harness(tmp_path, monkeypatch)
-    db = real_store(h, tmp_path, monkeypatch)
     h.db.release.set()
     entered, release = threading.Event(), threading.Event()
     store = h.runner.session_store
@@ -127,4 +114,3 @@ async def test_reset_cannot_be_undone_by_started_legacy_write(tmp_path, monkeypa
     finally:
         release.set()
         await _wait_for(lambda: not h.adapter._session_tasks, 'cleanup')
-        db.close()

@@ -230,18 +230,17 @@ async def test_model_reset_persistence_failure_never_claims_success(
 async def test_model_reset_db_commit_survives_json_mirror_failure(
     tmp_path, monkeypatch, caplog
 ):
-    from hermes_state import SessionDB
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     _setup_isolated_home(
         tmp_path,
         monkeypatch,
         {"default": "global-model", "provider": "openai-api"},
     )
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
     store = SessionStore(sessions_dir, GatewayConfig())
-    # Fork store wiring (#98573): the handle is acquired per scope through the process registry;
-    # ``store._db = x`` is the documented pin that makes this store use the test's SessionDB.
+    # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()
     event = _make_event("/model reset")
@@ -251,10 +250,9 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
         "provider": "openai-codex",
         "api_mode": "codex_responses",
     }
-    with store._lock:
-        entry.model_override_identity = dict(identity)
-        entry.model_override = dict(identity)
-        store._save()
+    entry.model_override_identity = dict(identity)
+    entry.model_override = dict(identity)
+    store.persist()
     # On a running loop the mirror write is queued to the writer thread; settle it so its
     # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
     assert store.drain_sessions_json_writes(timeout=10.0)
@@ -285,25 +283,24 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
     durable = restarted.entry_for(entry.session_key)
     assert durable.model_override_identity is None
     assert durable.model_override is None
-    db.close()
+    close_stores_under(tmp_path)
 
 
 @pytest.mark.asyncio
 async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
     tmp_path, monkeypatch
 ):
-    from hermes_state import SessionDB
+    from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
     _setup_isolated_home(
         tmp_path,
         monkeypatch,
         {"default": "global-model", "provider": "openai-api"},
     )
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
     store = SessionStore(sessions_dir, GatewayConfig())
-    # Fork store wiring (#98573): the handle is acquired per scope through the process registry;
-    # ``store._db = x`` is the documented pin that makes this store use the test's SessionDB.
+    # ``store._db = x`` pins this store to one storage handle.
     store._db = db
     runner = _make_runner()
     event = _make_event("/model reset")
@@ -313,10 +310,9 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
         "provider": "openai-codex",
         "api_mode": "codex_responses",
     }
-    with store._lock:
-        entry.model_override_identity = dict(identity)
-        entry.model_override = dict(identity)
-        store._save()
+    entry.model_override_identity = dict(identity)
+    entry.model_override = dict(identity)
+    store.persist()
     # On a running loop the mirror write is queued to the writer thread; settle it so its
     # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
     assert store.drain_sessions_json_writes(timeout=10.0)
@@ -324,8 +320,8 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
     runner.session_store = store
     runner._session_model_overrides[entry.session_key] = dict(runtime)
     monkeypatch.setattr(
-        store._db,
-        "replace_gateway_routing_entries",
+        type(db.routing),
+        "replace_routing_entries",
         MagicMock(side_effect=OSError("primary commit failed")),
     )
 
@@ -348,7 +344,7 @@ async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
         "model": identity["model"],
         "provider": identity["provider"],
     }
-    db.close()
+    close_stores_under(tmp_path)
 
 
 @pytest.mark.asyncio

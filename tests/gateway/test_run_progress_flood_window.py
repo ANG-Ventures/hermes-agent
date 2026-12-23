@@ -192,6 +192,7 @@ def _held_progress(edit_results):
     adapter = SimpleNamespace(
         name="fake", REQUIRES_EDIT_FINALIZE=False, edit_message=AsyncMock(side_effect=edit_results),
         send=AsyncMock(return_value=SendResult(success=True, message_id="m2")))
+    loop._runner = SimpleNamespace(_delivery_adapter_for=lambda source: adapter)  # still the registered adapter
     st = loop._ProgressEditState(adapter, ["search 0", "long build"], "m1", True, len, 4000, False)
     st.flood_pending, st.flood_until = True, 0.0
     return loop, st
