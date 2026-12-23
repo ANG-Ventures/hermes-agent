@@ -830,6 +830,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # The output baseline stays at spawn (field default 0), never here: the spawn call
         # arms the heartbeat only after its bookkeeping, and a fast-starting process has
         # already written its first lines by then. Those lines belong to the first heartbeat.
+        _preload_process_result_pipeline()
         self._ensure_heartbeat_thread()
         return seconds
 
@@ -878,7 +879,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "started_at": session.started_at,
         }
         _redact_process_result(notification)
-        self.completion_queue.put(notification)
+        # The process can exit while the beat is built. ``exited`` is set before ``_move_to_finished``
+        # takes this lock, and the completion is queued after it, so no beat can follow the completion.
+        with self._lock:
+            if not session.exited:
+                self.completion_queue.put(notification)
 
     @staticmethod
     def _clean_shell_noise(text: str) -> str:
@@ -3026,6 +3031,15 @@ def transform_process_output(output: str, *, command: str, returncode: Optional[
     ``env_type`` is not recorded per process, so it is passed empty."""
     from tools.terminal_tool_result import _apply_output_transform_hook
     return _apply_output_transform_hook(command, output, returncode, task_id or "", "")
+
+
+def _preload_process_result_pipeline() -> None:
+    """Pay the one-time cost of ``_redact_process_result`` (its first hook call discovers plugins,
+    about 500 imports) now. Best effort: whatever fails to load here is retried on first use."""
+    with suppress(Exception):
+        from hermes_cli.lifecycle import has_hook
+        from tools import terminal_tool_result  # noqa: F401
+        has_hook("transform_terminal_output")
 
 
 def _redact_process_result(result: dict) -> dict:

@@ -181,7 +181,10 @@ class MicroCompactionMixin:
         # history we lack.
         entry = next((e for e in reversed(messages) if _is_micro_marker(e)), None)
         if entry is not None:
+            from agent.turn_context import drop_stale_api_content
+
             entry["content"] = self._render_micro_marker_content(fresh_summary)
+            drop_stale_api_content(entry)
             # Content changed: clear the persisted stamp so the DB sync rewrites the row. An
             # in-place pop on a live dict would be identity-skipped by the bounded flush scan;
             # flag the finalizer.

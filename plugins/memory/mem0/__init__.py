@@ -338,6 +338,11 @@ def capture_is_on(value: str) -> bool:
     return str(value).strip().lower() in _CAPTURE_ON
 
 
+def _iso_utc(ts: float) -> str:
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
 def _trunc(s: str, n: int = 200) -> str:
     """Truncate resolved memory text for ledger/preview (never store unbounded)."""
     s = s or ""
@@ -422,6 +427,24 @@ def _load_config() -> dict:
     return config
 
 
+def _resolve_backend(config: Optional[dict]) -> tuple:
+    """(backend, recall_backend, problem) from mem0.json: the store that takes the writes, and the
+    one recall reads (absent = the same). Each is "mem0" (default) or "hindsight". A combination
+    that cannot work stays on mem0 for both and names the problem."""
+    cfg = config or {}
+    backend = str(cfg.get("backend") or "mem0").strip().lower()
+    recall = str(cfg.get("recall_backend") or backend).strip().lower()
+    problem = ""
+    if not {backend, recall} <= {"mem0", "hindsight"}:
+        problem = "backend and recall_backend are each mem0 or hindsight"
+    elif backend == "hindsight" and recall == "mem0":
+        problem = "recall_backend mem0 would never see what backend hindsight writes"
+    elif "hindsight" in (backend, recall) and not str(
+            cfg.get("hindsight_host") or "").strip().startswith(("http://", "https://")):
+        problem = "hindsight_host is not an http:// or https:// URL"
+    return ("mem0", "mem0", problem) if problem else (backend, recall, "")
+
+
 def _url_origin(url: str) -> str:
     """scheme://host[:port] of a URL, for logs: userinfo, path and query are dropped (a configured
     host may carry credentials). Never raises."""
@@ -449,6 +472,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 class _DirectRestMem0Client:
     """Small stdlib client for the self-hosted OSS Mem0 server."""
+
+    _LABEL = "Mem0 self-host REST"
 
     def __init__(self, host: str, admin_api_key: str, agent_id: str, user_id: str = "",
                  ca_bundle: str = "", key_refresh: Optional[Callable[[], Optional[str]]] = None):
@@ -531,7 +556,7 @@ class _DirectRestMem0Client:
                       params: Optional[dict] = None,
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
-                      deadline: Optional[float] = None) -> Any:
+                      deadline: Optional[float] = None, timeout: float = 30) -> Any:
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
         query = urllib.parse.urlencode(clean_params)
@@ -558,18 +583,18 @@ class _DirectRestMem0Client:
                     extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
             else:
                 if follow_redirects:
-                    opened = urllib.request.urlopen(req, timeout=30, context=self._ssl_context)
+                    opened = urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
                 else:  # a redirect is an HTTPError: the X-API-Key never goes to another URL
                     opened = urllib.request.build_opener(
                         urllib.request.HTTPSHandler(context=self._ssl_context),
-                        _NoRedirectHandler()).open(req, timeout=30)
+                        _NoRedirectHandler()).open(req, timeout=timeout)
                 with opened as resp:
                     raw = resp.read()
         except urllib.error.URLError as e:
             if isinstance(e, urllib.error.HTTPError):
                 raise
             raise RuntimeError(
-                f"Mem0 self-host REST {method} {path} failed: {e.reason}"
+                f"{self._LABEL} {method} {path} failed: {e.reason}"
             ) from e
 
         if not raw:
@@ -578,7 +603,7 @@ class _DirectRestMem0Client:
             return json.loads(raw.decode("utf-8"))
         except ValueError as e:
             raise RuntimeError(
-                f"Mem0 self-host REST {method} {path} returned invalid JSON"
+                f"{self._LABEL} {method} {path} returned invalid JSON"
             ) from e
 
     def add(self, messages, **kwargs):
@@ -861,6 +886,13 @@ DELETE_SCHEMA = {
 class Mem0MemoryProvider(MemoryProvider):
     """Mem0 Platform memory with server-side extraction and semantic search."""
 
+    # mem0.json `backend` / `recall_backend`, read once at initialize() (README "Backends"). On mem0
+    # nothing in hindsight_backend is imported.
+    _backend = "mem0"
+    _recall_backend = "mem0"
+    _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
+    _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
+
     def __init__(self):
         self._config = None
         self._client = None
@@ -935,6 +967,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def is_available(self) -> bool:
         cfg = _load_config()
+        if _resolve_backend(cfg)[0] == "hindsight":
+            return True
         host = str(cfg.get("host", "") or "").strip()
         if host:
             return bool(str(cfg.get("admin_api_key", "") or "").strip())
@@ -974,6 +1008,10 @@ class Mem0MemoryProvider(MemoryProvider):
         with self._client_lock:
             if self._client is not None:
                 return self._client
+            if self._backend == "hindsight":
+                from .hindsight_backend import HindsightClient
+                self._client = HindsightClient(self._config, user_id=self._user_id, agent_id=self._agent_id)
+                return self._client
             if self._host:
                 self._client = _DirectRestMem0Client(
                     self._host, self._admin_api_key, self._agent_id, self._user_id,
@@ -1009,6 +1047,14 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._client
             except ImportError:
                 raise RuntimeError("mem0 package not installed. Run: pip install mem0ai")
+
+    def _get_recall_client(self):
+        """The client mem0_search and the automatic recall read through."""
+        return self._recall_client or self._get_client()
+
+    def _recall_side(self):
+        """Whose breaker those two use."""
+        return self._recall_breaker or self
 
     def _reread_admin_key_if_rotated(self) -> Optional[str]:
         """401 hook for the self-host client: re-stat mem0.json and, ONLY if its mtime moved since
@@ -1580,6 +1626,26 @@ class Mem0MemoryProvider(MemoryProvider):
             self._orig_sender_id = None
             self._orig_lane = None
         self._agent_id = self._config.get("agent_id", "hermes")
+        self._backend, self._recall_backend, problem = _resolve_backend(self._config)
+        self._recall_client = self._recall_breaker = None
+        if problem:
+            logger.error("mem0: configured backend ignored, staying on mem0: %s", problem)
+        if self._recall_backend == "hindsight":
+            from agent.redact import register_credential_redaction_value
+            from . import hindsight_backend
+            if hs_key := str(self._config.get("hindsight_api_key") or "").strip():
+                register_credential_redaction_value("mem0.hindsight_api_key", hs_key)
+            logger.info("mem0: backend=%s recall_backend=%s for this process (pid %s)",
+                        self._backend, self._recall_backend, os.getpid())
+            if self._backend == "hindsight":
+                # Host and bank: the capture queue file is shared by every profile of this machine,
+                # and each queued row is keyed by and leased for this value.
+                self._host = hindsight_backend.target(self._config, self._user_id)
+            else:
+                self._recall_client = hindsight_backend.RecallClient(
+                    self._config, user_id=self._user_id, agent_id=self._agent_id,
+                    mem0_client=self._get_client, turn_wait_s=self._prefetch_wait_s)
+                self._recall_breaker = hindsight_backend.RecallBreaker()
         # G9: only the two shipped arms survive config loading. Legacy booleans and
         # retired external-provider enums become OFF before lazy client construction.
         self._rerank = normalize_rerank_arm(self._config.get("rerank", RERANK_OFF))
@@ -1618,6 +1684,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._rerank = RERANK_OFF
                 self._rerank_incidents = None
                 logger.error("mem0 rerank disabled: incident detector failed to initialize: %s", e)
+        if self._recall_backend == "hindsight":
+            # Hindsight reranks inside the recall and returns no `_rerank` block: the mem0 incident
+            # detector would report every recall as a rerank failure.
+            self._rerank_incidents = None
         # keyword_search: hybrid BM25+semantic toggle. Resolved here at init (config/env
         # floor) and threaded to the client search call at BOTH enumerated call-sites so
         # setting `keyword_search: true` in mem0.json actually reaches the wire (the
@@ -1923,6 +1993,8 @@ class Mem0MemoryProvider(MemoryProvider):
         metadata = dict(filters["metadata"])
         metadata["dedup_hash"] = self._bgr_norm_hash(conclusion)
         self._conclude_metadata(metadata)
+        if self._backend == "hindsight":  # it ranks by date: the day it was said, not the day it lands
+            metadata["source_turn_at"] = _iso_utc(time.time())
         payload = {"text": conclusion, "user_id": filters["user_id"],
                    "agent_id": filters["agent_id"], "metadata": metadata, "host": self._host,
                    "queued_at": time.time()}
@@ -2141,7 +2213,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._prefetch_specificity_gated(_cap_query(query)):
             # Gate A: no /search for a pure acknowledgment, so no slot either.
             handle = _TurnSearch(self, sid, query, wait_s, status="gated", reason="specificity")
-        elif self._is_breaker_open():
+        elif self._recall_side()._is_breaker_open():
             handle = _TurnSearch(self, sid, query, wait_s, status="breaker_open")
         else:
             with self._turn_lock:
@@ -2227,19 +2299,19 @@ class Mem0MemoryProvider(MemoryProvider):
                     # The store answered and Gate B is still running: its fail-open rows, and the
                     # store counts as up (a slow embed is not a store failure).
                     mem0_text = handle.fallback
-                    self._record_success()
+                    self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, " gate_b=unfinished")
                 elif not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
-                    self._record_failure()
+                    self._recall_side()._record_failure()
                     self._log_turn_wait(handle, "timeout", waited)
                 elif handle.error is not None:
-                    self._record_failure()
+                    self._recall_side()._record_failure()
                     self._log_turn_wait(handle, "error", waited, " " + _error_fields(handle.error))
                 else:
                     mem0_text = handle.result or ""
                     if handle.answered:
-                        self._record_success()
+                        self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited)
         docs_block = ""
         if handle.session_id:
@@ -2263,7 +2335,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # Breaker open: queue_prefetch submitted nothing new, so the only in-flight future is the
         # one already stuck on the dead store. Joining it again would charge every turn the full
         # budget for a result that cannot arrive.
-        if future and not future.done() and not self._is_breaker_open():
+        if future and not future.done() and not self._recall_side()._is_breaker_open():
             try:
                 future.result(timeout=self._prefetch_join_timeout_s)
             except FutureTimeoutError:
@@ -2274,7 +2346,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 # dropped after SYN) used to cost EVERY turn the full join budget and never trip
                 # the breaker: the worker was still inside its 30 s urlopen when the next turn
                 # rotated it away. A join timeout is a failure for the breaker's purposes.
-                self._record_failure()
+                self._recall_side()._record_failure()
             except Exception as e:
                 logger.debug("Mem0 prefetch worker failed: %s", e)
         with self._prefetch_lock:
@@ -2315,7 +2387,7 @@ class Mem0MemoryProvider(MemoryProvider):
             # the breaker here (an ack turn used to reset the failure count, and in the
             # half-open state it would have closed the breaker without a probe).
             return ""   # inject nothing (D-4)
-        client = self._get_client()
+        client = self._get_recall_client()
         # INV-8(ii) PREFETCH profile (the every-turn hot path). Ace's call
         # (2026-06-24): rerank RIDES prefetch too (the cross-encoder's +40
         # semantic / +11 temporal win is worth it), bounded by the prefetch
@@ -2407,11 +2479,11 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._is_exact_token_query(query),
                 self._prefetch_query_hash(query), len(query),
             )
-        (on_answer or self._record_success)()
+        (on_answer or self._recall_side()._record_success)()
         return text
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
-        if self._is_breaker_open():
+        if self._recall_side()._is_breaker_open():
             return
         # Current-turn mode: the mem0 search runs at turn start (on_turn_start); the end of the
         # turn only warms the document leg from this message, for the next turn to use unwaited.
@@ -2445,7 +2517,9 @@ class Mem0MemoryProvider(MemoryProvider):
                         if epoch == self._prefetch_epoch:
                             self._prefetch_result = text
                 except Exception as e:
-                    self._record_failure()
+                    self._recall_side()._record_failure()
+                    if self._backend == "hindsight":
+                        logger.warning("hindsight recall failed, nothing injected: %s", _error_fields(e))
                     logger.debug("Mem0 prefetch failed: %s", e)
 
             # Phase 2b: gbrain document leg (flag-gated). INV-4a/INV-7: the mem0 leg
@@ -2720,8 +2794,8 @@ class Mem0MemoryProvider(MemoryProvider):
         source_turn_at is when this turn's own user message arrived (ISO-8601 UTC); when that time is
         missing or cannot be converted it is sync time and source_turn_at_defaulted is True. Never raises:
         provenance must not drop, delay or fail a capture (sync_turn enqueues without it on any error)."""
-        if not self._capture_provenance:
-            return None
+        if not self._capture_provenance and self._backend != "hindsight":
+            return None  # (Hindsight ranks by date, so a turn sent there is always dated)
         from datetime import datetime, timezone
         at = None
         if isinstance(turn_user_at, (int, float)) and not isinstance(turn_user_at, bool):
@@ -2823,7 +2897,7 @@ class Mem0MemoryProvider(MemoryProvider):
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
-        if tool_name == "mem0_conclude" and args.get("conclusion"):
+        if tool_name == "mem0_conclude" and args.get("conclusion") and self._backend != "hindsight":
             # Maintenance window (PRD-studio-cutover I2b): refuse + journal for replay. Checked
             # before the breaker and the client so a down store never drops the fact.
             from . import window
@@ -2831,20 +2905,21 @@ class Mem0MemoryProvider(MemoryProvider):
             if refused is not None:
                 return refused
 
-        if self._is_breaker_open():
+        side = self._recall_side() if tool_name == "mem0_search" else self
+        if side._is_breaker_open():
             if tool_name == "mem0_conclude" and args.get("conclusion"):
                 queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
                 if queued is not None:
                     return queued
-            left = max(0, int(self._breaker_open_until - time.monotonic()))
+            left = max(0, int(side._breaker_open_until - time.monotonic()))
             return tool_error(
-                f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {self._consecutive_failures} "
+                f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored.")
 
         try:
-            client = self._get_client()
+            client = self._get_recall_client() if tool_name == "mem0_search" else self._get_client()
         except Exception as e:
             return tool_error(str(e))
 
@@ -2897,6 +2972,9 @@ class Mem0MemoryProvider(MemoryProvider):
             # Reranked: never rerank the deep pool (that tripled latency). The reranked
             # top_k search is unchanged and an un-reranked deep fetch runs beside it.
             deep_k = max(top_k, self._temporal_overfetch) if window else top_k
+            native: Dict[str, Any] = {}
+            if self._recall_backend == "hindsight":  # ranks by the window itself: no deep pool, no boost
+                deep_k, native = top_k, {"temporal_window": window}
             # One question = one recall_events row set: the deep leg is sent with
             # X-Mem0-No-Recall-Log, and runs only when the store is known to honour it for
             # this key (admin key). Otherwise it is skipped and the reranked search stands
@@ -2914,10 +2992,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 response = client.search(
                     query=query, filters=self._read_filters(), rerank=rerank,
                     rerank_deadline_ms=self._rerank_deadline_ms if rerank else None,
-                    keyword_search=self._keyword_search, top_k=fetch_k)
+                    keyword_search=self._keyword_search, top_k=fetch_k, **native)
                 self._observe_rerank_response(response, requested=rerank)
                 results = self._drop_forgotten(self._unwrap_results(response))
-                self._record_success()
+                side._record_success()
                 if deep is not None:
                     try:
                         pool = deep.result(timeout=_TEMPORAL_DEEP_GRACE_S)
@@ -2925,7 +3003,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         logger.debug("Mem0 temporal deep fetch dropped (%s)", type(e).__name__)
                         pool = []
                     results = self._merge_temporal(results, pool, window)
-                elif window is not None:
+                elif window is not None and not native:
                     results = self._apply_temporal_boost(results, window)
                 results = results[:top_k]
                 # INV-7/AC4: explicit search fans out to the gbrain document leg
@@ -2959,7 +3037,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     out["history_hint"] = hint
                 return json.dumps(out)
             except Exception as e:
-                self._record_failure()
+                side._record_failure()
                 return tool_error(self._read_failure_text("Search failed", e))
 
         elif tool_name == "mem0_conclude":
@@ -2990,6 +3068,10 @@ class Mem0MemoryProvider(MemoryProvider):
             # so reaching here means "unknown tool" (never a silent enabled-looking no-op).
             if not self._destructive_enabled:
                 return tool_error(f"Unknown tool: {tool_name}")
+            if self._recall_client and (
+                    only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
+                return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
+                                  "cannot be changed here. Nothing was changed. Tell the user.")
             try:
                 if tool_name == "mem0_forget":
                     return self._handle_forget(client, args)
@@ -3162,6 +3244,11 @@ class Mem0MemoryProvider(MemoryProvider):
         truncated set as the whole store.
         """
         page = self._DESTRUCTIVE_LIST_LIMIT
+        if self._backend == "hindsight":  # its list route caps a page at 1,000: the client pages
+            rows, complete = client.list_scope(page)
+            if not complete:
+                raise self.ScopeTruncated(len(rows))
+            return rows
         rows, seen = [], set()
         for _ in range(self._DESTRUCTIVE_MAX_PAGES):
             kw = {"filters": self._read_filters(), "limit": page}
@@ -3224,6 +3311,11 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return None
 
+    def _was(self, text: str, key: str = "was") -> dict:
+        """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole
+        document, and a copy outside the store would outlive its deletion."""
+        return {} if self._backend == "hindsight" else {key: _trunc(text)}
+
     # --- forget handler ------------------------------------------------------
 
     def _handle_forget(self, client, args: dict) -> str:
@@ -3260,12 +3352,12 @@ class Mem0MemoryProvider(MemoryProvider):
             meta.update({"forgotten": True, "forgotten_at": time.time(),
                          "forgotten_by": self._agent_id, "original_text": original})
             self._ledger_append({"op": "forget", "mode": "id", "id": mid,
-                                 "was": _trunc(original), "outcome": "pending"})
+                                 **self._was(original), "outcome": "pending"})
             try:
                 client.update(mid, text=f"{_FORGOTTEN_PREFIX} {safe_reason}", metadata=meta)
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "forgotten", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "forgotten", **self._was(original)})
             except Exception as e:
                 self._ledger_append({"op": "forget", "mode": "id", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})
@@ -3303,7 +3395,8 @@ class Mem0MemoryProvider(MemoryProvider):
         client.update(mid, text=original, metadata=meta)
         self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, "outcome": "ok"})
         self._record_success()
-        return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid, "text": _trunc(original)})
+        return json.dumps({"tool": "mem0_forget", "result": "restored", "id": mid,
+                           **self._was(original, "text")})
 
     # --- delete handler ------------------------------------------------------
 
@@ -3336,13 +3429,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 continue
             original = m.get("memory", "")
             self._ledger_append({"op": "delete", "mode": "id", "id": mid,
-                                 "was": _trunc(original), "delete_linked": delete_linked,
+                                 **self._was(original), "delete_linked": delete_linked,
                                  "outcome": "pending"})
             try:
                 client.delete(mid, delete_linked=delete_linked)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
                 # abort-on-first-error for irreversible delete (ladder the rest)
                 self._ledger_append({"op": "delete", "mode": "id", "id": mid,
@@ -3427,7 +3520,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
-            preview = [{"id": self._mem_id(m), "memory": _trunc(m.get("memory", ""))}
+            preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
             minted = self._mint_token(ids) if ids else None
             resp = {
@@ -3474,12 +3567,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 continue
             original = m.get("memory", "")
             self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
-                                 "was": _trunc(original), "outcome": "pending"})
+                                 **self._was(original), "outcome": "pending"})
             try:
                 client.delete(mid)
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "rows": 1, "outcome": "ok"})
-                results.append({"id": mid, "outcome": "deleted", "was": _trunc(original)})
+                results.append({"id": mid, "outcome": "deleted", **self._was(original)})
             except Exception as e:
                 self._ledger_append({"op": "delete", "mode": "filter", "id": mid,
                                      "outcome": "fail", "error": str(e)[:120]})

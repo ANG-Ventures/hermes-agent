@@ -14,6 +14,8 @@ from agent.image_eviction_policy import images_all_within_many_image_limit, outb
 from agent.anthropic_endpoints import _is_deepseek_anthropic_endpoint
 from agent.anthropic_thinking_policy import anthropic_thinking_route, route_replays_prior_thinking
 
+# sidecar-exempt-module: wire conversion of request copies, the sidecar was substituted before
+
 logger = logging.getLogger(__name__)
 
 _THINKING_TYPES = frozenset(("thinking", "redacted_thinking"))

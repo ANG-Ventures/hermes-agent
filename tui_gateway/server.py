@@ -85,14 +85,21 @@ def _record_crash(kind: str, exc_type, exc_value, exc_tb, *, thread_name: str | 
     print(f"[gateway-crash] {who}{exc_type.__name__}: {first}", file=sys.stderr, flush=True)
 
 
-def _panic_hook(exc_type, exc_value, exc_tb):
+# ``_previous`` is the hook installed before this import (`hermes gateway run` records crashes in one); chain
+# to it, not to the interpreter default. Bound as a default so a module reload can't make it call itself.
+def _panic_hook(exc_type, exc_value, exc_tb, _previous=sys.excepthook):
     _record_crash("unhandled exception", exc_type, exc_value, exc_tb)
-    sys.__excepthook__(exc_type, exc_value, exc_tb)  # chain so the process still terminates normally
+    _previous(exc_type, exc_value, exc_tb)  # chain so the process still terminates normally
+
+
+def _thread_panic_hook(args, _previous=threading.excepthook):
+    _record_crash("thread exception", args.exc_type, args.exc_value, args.exc_traceback, thread_name=args.thread.name)
+    if _previous is not threading.__excepthook__:  # the default only repeats the traceback on stderr
+        _previous(args)
 
 
 sys.excepthook = _panic_hook
-threading.excepthook = lambda args: _record_crash(
-    "thread exception", args.exc_type, args.exc_value, args.exc_traceback, thread_name=args.thread.name)
+threading.excepthook = _thread_panic_hook
 
 with contextlib.suppress(Exception):
     from hermes_cli.banner import prefetch_update_check

@@ -109,7 +109,7 @@ def _terminal_empty(agent: Any, assistant_message: Any, finish_reason: str, mess
     reasoning_text = agent._extract_reasoning(assistant_message)
     agent._drop_trailing_empty_response_scaffolding(messages)
     assistant_msg = agent._build_assistant_message(assistant_message, finish_reason)
-    assistant_msg["content"] = "(empty)"
+    assistant_msg["content"] = "(empty)"  # sidecar-exempt: freshly built assistant row
     assistant_msg["_empty_terminal_sentinel"] = True
     append_message(messages, assistant_msg)
 
@@ -236,7 +236,7 @@ def recover_empty_response(
         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
         # tool → assistant("(empty)") → user keeps the sequence valid.
         _nudge_msg = agent._build_assistant_message(assistant_message, finish_reason)
-        _nudge_msg["content"] = "(empty)"
+        _nudge_msg["content"] = "(empty)"  # sidecar-exempt: freshly built assistant row
         _nudge_msg["_empty_recovery_synthetic"] = True
         append_message(messages, _nudge_msg)
         append_message(messages, {

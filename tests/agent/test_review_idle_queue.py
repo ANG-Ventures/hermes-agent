@@ -394,3 +394,31 @@ def test_dispatch_runs_under_the_enqueuing_profile_context(tmp_path, monkeypatch
 
     assert q.pending_count() == 0
     assert seen == [(on_home, on_home, "on")]
+
+
+# ── the Studio agent pause (t_e48a3549) ──────────────────────────
+
+
+def test_studio_pause_queues_every_review_and_resume_releases_it(monkeypatch):
+    from agent import review_idle_queue as riq
+    from hermes_cli import studio_agent_pause as sap
+
+    paused = {"on": True}
+    monkeypatch.setattr(sap, "state", lambda now=None: {"by": "ace"} if paused["on"] else None)
+    q, clock = _make_queue(server_idle=False)
+    spawn, calls = _wrapper_agent(monkeypatch, managed=False)
+    monkeypatch.setattr(riq, "QUEUE", q)
+    msgs = [{"role": "user", "content": "hi"}]
+    spawn(msgs, review_memory=True)
+    spawn(msgs, review_memory=True, focus="asked for")   # /refine
+    spawn(msgs, review_memory=True, focus="and this")    # a second /refine does not replace the first
+    spawn(msgs, review_skills=True)                      # a later automatic one replaces only the automatic one
+    assert calls["spawned"] == [] and q.pending_count() == 3
+    clock["t"] += 10 * defer_max_age_s(None)
+    assert q._pop_dispatchable() is None                 # aged out, still held
+    paused["on"] = False
+    got = [q._pop_dispatchable() for _ in range(3)]
+    assert sorted(str(i.kwargs["focus"]) for i in got) == ["None", "and this", "asked for"]
+    assert all(i.studio_paused for i in got)
+    spawn(msgs, review_memory=True)
+    assert len(calls["spawned"]) == 1

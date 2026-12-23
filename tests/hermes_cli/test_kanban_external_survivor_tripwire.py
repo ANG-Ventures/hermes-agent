@@ -92,11 +92,10 @@ def remote_with_tag(tmp_path, monkeypatch):
 
 
 def test_ls_remote_from_tripwired_cwd_is_the_incident(tripwired_scratch, remote_with_tag):
-    """Without neutralising cwd/env, remote git dies on the tripwire (rc 128)."""
-    if tripwired_scratch not in INCIDENT_SHAPES:
-        pytest.skip("GIT_DIR bypasses discovery; ls-remote tolerates a missing GIT_DIR")
+    """Without neutralising cwd/env, remote git dies on the tripwire (rc 128). GIT_DIR skips discovery, so
+    ls-remote tolerates that shape."""
     raw = subprocess.run(["git", "ls-remote", "--tags", "--", FAKE_URL], capture_output=True)
-    assert raw.returncode == 128
+    assert raw.returncode == (128 if tripwired_scratch in INCIDENT_SHAPES else 0), raw.stderr
 
 
 def test_survivor_ref_verifies_from_tripwired_scratch(tripwired_scratch, remote_with_tag):

@@ -1,0 +1,15 @@
+# Lane manifests the fork canary lane must find (scripts/hermes_parity/canary_lane.py), one path per line.
+# RED: a listed file that is gone, and a canary-lanes-*/lane-*.json that is not listed.
+docs/sync/review/canary-lanes-20261222/lane-01.json
+docs/sync/review/canary-lanes-20261222/lane-02.json
+docs/sync/review/canary-lanes-20261222/lane-03.json
+docs/sync/review/canary-lanes-20261222/lane-04.json
+docs/sync/review/canary-lanes-20261222/lane-05.json
+docs/sync/review/canary-lanes-20261222/lane-06.json
+docs/sync/review/canary-lanes-20261222/lane-07.json
+docs/sync/review/canary-lanes-20261222/lane-08.json
+docs/sync/review/canary-lanes-20261222/lane-09.json
+docs/sync/review/canary-lanes-20261222/lane-10-hygiene-loop.json
+docs/sync/review/canary-lanes-20261222/lane-11-agent-builds.json
+docs/sync/review/canary-lanes-20261222/lane-11-bot-dm.json
+docs/sync/review/canary-lanes-20261222/lane-12-tool-sidecars.json

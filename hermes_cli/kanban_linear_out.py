@@ -58,7 +58,7 @@ import uuid
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -85,9 +85,9 @@ ISSUE_ACK_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_issue_ack (lin
                     " title_hash TEXT NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL,"
                     " written TEXT NOT NULL)")
 # E1 (t_6bc68fc2): a secret_pattern refusal, remembered per (kind, key, field) with the exact hash of the text refused.
-# Written by the flush of the process whose redactor refused it; every later flush of any process refuses that same
-# text with the same code before judging it. A different text for the field drops the row; unenrol keeps it live (a
-# re-enrol of the same file, which keeps its remote id map, still refuses the unchanged text).
+# Written by the flush that refused it; every later flush judges that same text again (:func:`_secret_remembered`). A
+# different text for the field, or a text that may leave now, drops the row; unenrol keeps it live (a re-enrol of the
+# same file keeps its remote id map).
 SECRET_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_secret (kind TEXT NOT NULL, key TEXT NOT NULL,"
                  " field TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY (kind, key, field))")
 SECRET_PATTERN_EGRESS = "egress:secret_pattern:"   # + field: kanban_linear_transport's SECRET_PATTERN refusal code
@@ -129,7 +129,8 @@ _SCHEMA = (
 OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_linear_out_conflict",
               "kanban_linear_out_text", "kanban_linear_out_meta", "kanban_linear_out_excluded",
               "kanban_linear_out_stored", "kanban_linear_out_agent_release", "kanban_linear_out_secret",
-              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format")
+              "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
+              sr.TABLE, sr.KNOWN_TABLE)   # these two are created by the first release / known value
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -876,50 +877,58 @@ def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> s
     any send writes the text again (the metadata record, an implicit create)."""
     texts = _texts(rev.payload) if rev.kind == "card" else None
     if texts is not None and origin_led(split_body(texts["body"])[1]):
+        sr.settle(conn, rev.kind, rev.key, _text_values(texts))   # this edit voids a release too
         return f"card {rev.key}: {ORIGIN_LINE_EGRESS}"   # H1: never put an origin: line in Linear, whatever is held
-    decide = getattr(transport, "refusal", None)
+    decide, wired, sent = getattr(transport, "refusal", None), getattr(transport, "_wired", None), None
     if decide is None:
         return ""
     if texts is not None:
         held = dict(conn.execute("SELECT field, hash FROM kanban_linear_out_text WHERE card = ?",
                                  (rev.key,)).fetchall())
         texts = _text_values(texts)   # H1: the body as Linear's text, the local header off
+        if wired:   # a card taken in from Linear is stored encoded: what leaves is the text itself
+            sent = lambda: _text_values(_texts(wired(rev).payload))   # noqa: E731
         if all(held.get(f) == text_hash(texts[f]) for f in TEXT_FIELDS):   # E1: a send still carries the text
-            return _secret_remembered(conn, rev, texts) or decide(rev, texts=False) or ""
+            return _secret_remembered(conn, rev, texts, sent) or decide(rev, texts=False) or ""
     elif rev.kind == "comment":
         # t_d94d416c: the author label is a text too (it leaves on a comment_attribution board), so a secret_pattern
         # refusal of it is remembered and held by its hash like the body's, whatever the board's opt-in says now.
         st = rev.payload.get("state") or {}
         texts = {"comment": st.get("body"), "author": st.get("author")}
-    return _secret_remembered(conn, rev, texts or {}) or _secret_remember(conn, rev, texts or {}, decide(rev) or "")
+    texts = texts or {}
+    return _secret_remembered(conn, rev, texts, sent) or _secret_remember(conn, rev, texts, decide(rev) or "", sent)
 
 
-def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict) -> str:
-    """E1: the remembered secret_pattern refusal of a text of ``rev`` about to be sent ('' when none), whatever this
-    process's redactor says. A row whose field now holds a different text is dropped."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'"
-                        ).fetchone():
-        return ""
-    rows = conn.execute("SELECT field, hash FROM kanban_linear_out_secret WHERE kind = ? AND key = ?",
-                        (rev.kind, rev.key)).fetchall()
-    # Author labels recur across comments. Keep the refusal by value even after
-    # the original comment is renamed; a different label is evaluated afresh.
-    if rev.kind == "comment" and texts.get("author") and conn.execute(
-            "SELECT 1 FROM kanban_linear_out_secret WHERE kind='comment' AND field='author' AND hash=?",
-            (text_hash(texts["author"]),)).fetchone():
-        return f"comment {rev.key}: {SECRET_PATTERN_EGRESS}author"
-    rows = [(f, h) for f, h in rows if f != "author"]  # old per-comment rows also stay blocked by value
-    stale = [f for f, h in rows if f not in texts or text_hash(texts[f]) != h]
+def _secret_remembered(conn: sqlite3.Connection, rev: Revision, texts: dict, sent: Any = None) -> str:
+    """E1: the secret_pattern refusal of a text of ``rev`` about to be sent that was refused before ('' when none). A
+    row is judged again by :func:`kanban_linear_secret_release.verdict` (R1, t_a8b33652), which does not depend on the
+    process: it goes when its field now holds a different text or the unchanged text may leave, else it stays. A text
+    recorded as holding a known secret value stays refused whatever the stores hold now, and one the operator released
+    is not held. ``sent()``: ``texts`` in the form a send carries (default: as they are)."""
+    passed = sr.settle(conn, rev.kind, rev.key, texts)
+    hashes = {f: text_hash(t) for f, t in texts.items() if t}
+    hit, stale = [f for f, digest in hashes.items() if sr.known(conn, digest)], []
+    # Author labels recur across comments: their rows are kept, and looked up, by value.
+    rows = conn.execute("SELECT key, field, hash FROM kanban_linear_out_secret WHERE kind = ? AND "
+                        "((key = ? AND field != 'author') OR (field = 'author' AND hash = ?))",
+                        (rev.kind, rev.key, hashes.get("author"))).fetchall() if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kanban_linear_out_secret'").fetchone() else []
+    judged = sent() if rows and sent else texts
+    for key, field, digest in rows:
+        if hashes.get(field) != digest or (field not in hit and field not in passed and not sr.verdict(judged[field])):
+            stale.append((rev.kind, key, field))
+        elif field not in hit and field not in passed:
+            sr.note_refused(conn, texts[field], judged[field])
+            hit.append(field)
     if stale:
         with _txn(conn):
-            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?",
-                             [(rev.kind, rev.key, f) for f in stale])
-    hit = [f for f, _ in rows if f not in stale]
+            conn.executemany("DELETE FROM kanban_linear_out_secret WHERE kind = ? AND key = ? AND field = ?", stale)
     return f"{rev.kind} {rev.key}: {SECRET_PATTERN_EGRESS}{hit[0]}" if hit else ""
 
 
-def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str) -> str:
-    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back."""
+def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refused: str, sent: Any = None) -> str:
+    """E1: a secret_pattern refusal of one of ``texts`` is written down (see :data:`SECRET_SCHEMA`); ``refused`` back.
+    ``sent``: as in :func:`_secret_remembered`."""
     field = refused.rpartition(SECRET_PATTERN_EGRESS)[2] if SECRET_PATTERN_EGRESS in refused else None
     if field in texts:
         with _txn(conn):
@@ -927,6 +936,7 @@ def _secret_remember(conn: sqlite3.Connection, rev: Revision, texts: dict, refus
             digest = text_hash(texts[field])
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_secret (kind, key, field, hash) VALUES (?, ?, ?, ?)",
                          (rev.kind, digest if field == "author" else rev.key, field, digest))
+        sr.note_refused(conn, texts[field], sent()[field] if sent else None)
     return refused
 
 
@@ -1017,6 +1027,8 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
+        if SECRET_PATTERN_EGRESS in refused:
+            getattr(transport, "secret_texts", {})[(kind, key, refused.rpartition(":")[2])] = sr.REFUSED
         # a refused card revision stops the card; a comment or link is independent of the card's own fields
         return ("stop", (PENDING, refused)) if kind == "card" else ("skip", refused)
     return "send", rev
@@ -1095,7 +1107,9 @@ def flush_cards(conn: sqlite3.Connection, cards: Any, transport: Transport, *, c
 
     first = True
     while first or todo:
-        with board_sync_lock(conn):   # held per batch, not for the whole run: a claim's flush gets in between
+        # Both held per batch, not for the whole run: a claim's flush gets in between, and a credential an agent reads
+        # and writes on a card while a long run is under way is known to the batch that would send it.
+        with board_sync_lock(conn), sr.one_store_reading():
             enr = _flush_start(conn, enrollment_id)
             if enr is None:
                 for card in [*todo] if not first else cards:

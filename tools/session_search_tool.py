@@ -247,7 +247,7 @@ def _shape_message(m: dict[str, Any], anchor_id: Optional[int] = None,
         entry["anchor"] = True
     if max_content_len and content and len(content) > max_content_len:
         entry.update(content=content[:max_content_len] + "…", content_truncated=True,
-                     original_content_chars=len(content))
+                     original_content_chars=len(content))  # sidecar-exempt: search hit, not a transcript row
     return {k: v for k, v in entry.items() if v is not None or k == "content"}
 
 

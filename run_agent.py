@@ -886,6 +886,13 @@ class AIAgent(
         kwargs = dict(messages_snapshot=_clone_background_review_messages(messages_snapshot),
                       review_memory=review_memory, review_skills=review_skills, focus=focus, task_cfg=task_cfg,
                       explicit=explicit)
+        from hermes_cli import studio_agent_pause
+        if studio_agent_pause.state() is not None:
+            # Every review waits for the resume. Each /refine keeps its own slot: nothing may replace what was asked for.
+            from agent.review_idle_queue import QUEUE
+            asked = f":asked-{uuid.uuid4().hex[:8]}" if focus is not None or explicit else ""
+            QUEUE.enqueue(self, _review_queue_key(self) + asked, kwargs, studio_paused=True)
+            return
         if focus is None and not explicit and _review_should_defer(self, task_cfg):
             from agent.review_idle_queue import QUEUE
             QUEUE.enqueue(self, _review_queue_key(self), kwargs)

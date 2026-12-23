@@ -367,7 +367,7 @@ def _close_transcript_tail(agent, messages, final_response, interrupted, _recove
         ):
             # Pure tool-call turn or stream-recovered blank (#95514): fill the persisted
             # blank row's content rather than append a second row.
-            _tail["content"] = final_response
+            _tail["content"] = final_response  # sidecar-exempt: blank assistant row (checked above)
             stamp_message_timestamp(_tail)
             _tail.pop(_DB_PERSISTED_MARKER, None)
             agent._db_flush_scan_prefix = None

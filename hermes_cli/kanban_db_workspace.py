@@ -535,13 +535,11 @@ def _lexical_path(path: Path | str) -> Path:
     return Path(_path_key(os.path.abspath(path)))
 
 
-def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
-    """Return whether *p* is managed scratch storage and the matching board."""
-    try:
-        p_abs = p.resolve(strict=False)
-    except OSError:
-        return False, None
-    # (resolved root, board, root as spelled)
+def _managed_scratch_roots(host_root: Optional[str] = None) -> list[tuple[Path, Optional[str], Path]]:
+    """Every kanban-managed ``workspaces/`` root: (resolved, board, as spelled).
+
+    *host_root* stands in for ``kanban.workspaces_root`` when this process's
+    config does not set it."""
     roots: list[tuple[Path, Optional[str], Path]] = []
     override = _kb._kanban_path_override("HERMES_KANBAN_WORKSPACES_ROOT")
     if override:
@@ -563,6 +561,8 @@ def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
         configured, _require_mount = configured_root()
     except Exception:
         configured = None
+    if configured is None and host_root and Path(host_root).expanduser().is_absolute():
+        configured = Path(host_root).expanduser()
     if home is not None:
         try:
             roots.append(((home / "kanban" / "workspaces").resolve(strict=False), _kb.DEFAULT_BOARD,
@@ -599,9 +599,52 @@ def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
                         roots.append(((configured / entry.name).resolve(strict=False), entry.name, configured / entry.name))
                     except OSError:
                         continue
+    return roots
+
+
+def _remote_scratch_root(conn: sqlite3.Connection, path: Path | str) -> Optional[str]:
+    """The managed root of *conn*'s board that *path* is lexically a STRICT descendant of, else ``None``.
+
+    For a workspace on a POOL HOST. The Studio's copy is only a placeholder that
+    its own cleanup removes, so :func:`_is_managed_scratch_path` (inode identity,
+    False for a missing path) says nothing about it. Another board's workspace is
+    refused: the caller reads liveness and owners from *conn* only. Roots can nest
+    (``kanban.workspaces_root`` set to the legacy root), so the most specific one
+    owns *path*, and a path that is or contains any root is refused. The remote
+    deleter itself refuses a symlinked or non-canonical path.
+
+    A named worker completes its own card under its profile's config, which does
+    not carry ``kanban.workspaces_root``: the host's root config does."""
+    from hermes_cli.config import read_host_root_config
+    host_kanban = read_host_root_config().get("kanban")
+    host_root = host_kanban.get("workspaces_root") if isinstance(host_kanban, dict) else None
+    p = os.path.normpath(str(path))
+    roots = [(os.path.normpath(str(spelled)), board) for _resolved, board, spelled
+             in _managed_scratch_roots(host_root if isinstance(host_root, str) else None)]
+    if any((r + os.sep).startswith(p + os.sep) for r, _board in roots):
+        return None
+    root, board = max(((r, b) for r, b in roots if b and p.startswith(r + os.sep)),
+                      key=lambda rb: len(rb[0]), default=(None, None))
+    return root if board and _kb._conn_is_board(conn, board) else None
+
+
+def remote_cleanup_hosts(conn: sqlite3.Connection, rows) -> dict:
+    """``{task_id: pool host}`` for the scratch/worktree *rows* that last ran on a pool host."""
+    from hermes_cli.kanban_continuation import remote_cleanup_host
+    hosts = {r["id"]: remote_cleanup_host(conn, r["id"]) for r in rows
+             if r["workspace_kind"] in ("scratch", "worktree") and r["workspace_path"]}
+    return {tid: host for tid, host in hosts.items() if host}
+
+
+def _managed_scratch_path_info(p: Path) -> tuple[bool, Optional[str]]:
+    """Return whether *p* is managed scratch storage and the matching board."""
+    try:
+        p_abs = p.resolve(strict=False)
+    except OSError:
+        return False, None
     memo: dict = {}
     p_lex = _lexical_path(p.expanduser())
-    for root, board, root_spelled in roots:
+    for root, board, root_spelled in _managed_scratch_roots():
         try:
             # Spelling-blind (card t_ee808d83 round 3): a DB row can store a
             # scratch path in another case/firmlink spelling, and a literal

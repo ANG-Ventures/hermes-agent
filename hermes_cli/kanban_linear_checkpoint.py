@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
 import tempfile
 import uuid
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 
 def _lock(path):
@@ -68,6 +71,21 @@ def _excluded_ok(pairs):
             and len({p[0] for p in pairs}) == len({p[1] for p in pairs}) == len(pairs))
 
 
+# The links the outbound side withholds as history (``kanban_linear_out.LINK_WITHHELD``; t_0a2d99f7): a count per kind
+# and one digest over the sorted ``parent>child:kind`` keys, no ids. Absent: none. Only a clean witness carries it.
+def _withheld_ok(held):
+    from hermes_cli import kanban_db as kb
+
+    return (isinstance(held, dict) and set(held) == {"kinds", "digest"} and isinstance(held["kinds"], dict)
+            and held["kinds"] and set(held["kinds"]) <= set(kb.VALID_LINK_KINDS)
+            and all(type(n) is int and n >= 1 for n in held["kinds"].values())
+            and isinstance(held["digest"], str) and re.fullmatch(r"[0-9a-f]{64}", held["digest"]))
+
+
+def withheld_count(obj):
+    return sum(obj["withheld"]["kinds"].values()) if "withheld" in obj else 0
+
+
 # Version 2 digests bind the informational record rows (status/priority). A version 1 witness, written before them,
 # is read but never confirmed, published or rebuilt from: only an explicit bootstrap recertifies it as version 2.
 FORMAT = 2
@@ -101,8 +119,9 @@ def read(path):
                  obj.get("state") == "pending" and isinstance(obj["previous"], str)
                  and re.fullmatch(r"[0-9a-f]{32}", obj["previous"])))
              and ("excluded" not in obj or _excluded_ok(obj["excluded"]))
-             and set(obj) - {"previous", "excluded"} == {"version", "scope", "incarnation", "file", "generation",
-                                                         "state", "digest", "serial"}
+             and ("withheld" not in obj or (obj.get("state") == "clean" and _withheld_ok(obj["withheld"])))
+             and set(obj) - {"previous", "excluded", "withheld"} == {
+                 "version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
              and obj["version"] in (1, FORMAT) and isinstance(obj["scope"], list) and len(obj["scope"]) == 4
              and all(isinstance(x, str) and x for x in obj["scope"])
              and isinstance(obj["incarnation"], str) and re.fullmatch(r"[0-9a-f]{32}", obj["incarnation"])
@@ -140,6 +159,7 @@ def _changed(path, obj, state, **fields):
     new = {**obj, **fields, "state": state, "serial": uuid.uuid4().hex}
     if state != "clean":
         new["digest"] = None
+        new.pop("withheld", None)
     if state != "pending":
         new.pop("previous", None)
     _store(path, new)
@@ -240,7 +260,7 @@ def bind_writer(conn, db):
     conn._hermes_checkpoint_path = db
     opened = getattr(conn, "_hermes_open_identity", None)
 
-    def dirty(incarnation, scoped):
+    def mark(incarnation, scoped):
         _require(opened is not None and _file(db) == list(opened), "checkpoint board file changed or writer is unbound")
         path = _path(db)
         with _lock(path):
@@ -249,6 +269,15 @@ def bind_writer(conn, db):
             _require(obj["state"] != "retired", "checkpoint enrollment is retired")
             _mark_pending(path, obj)
         return 1
+
+    def dirty(incarnation, scoped):
+        try:
+            return mark(incarnation, scoped)
+        except BaseException as exc:
+            # SQLite refuses the statement but reports only "user-defined function raised exception". BaseException:
+            # an interrupt delivered here (Ctrl-C, a test harness stop) is swallowed by SQLite the same way.
+            _log.error("linear checkpoint refused a board write: %s: %s", type(exc).__name__, exc, exc_info=True)
+            raise
 
     conn.create_function("hermes_linear_checkpoint_dirty", 2, dirty)
 
@@ -490,7 +519,31 @@ def visible_rows(bindings, relations, texts, details):
         yield ["active", by_issue[r.parent_issue_id], by_issue[r.child_issue_id], r.kind]
 
 
-def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
+def _withheld(links, excluded, cards, sent, known):
+    """The witness field for the links between an included card and excluded history; {} when there are none.
+
+    Only a link that was never sent and gates no included card may be withheld: any other crossing is refused by name.
+    """
+    from hermes_cli import kanban_db as kb
+
+    kinds, keys = {}, []
+    for parent, child, kind in links:
+        if not ((parent in cards and child in excluded) or (parent in excluded and child in cards)):
+            continue
+        key, kind = f"{parent}>{child}", kb.DEFAULT_LINK_KIND if kind is None else kind
+        _require(("link", key) not in sent, f"link {key}: crosses the excluded identity set")
+        _require(kind in kb.VALID_LINK_KINDS, f"link {key}: invalid link kind")
+        _require(parent in cards or kind not in kb.GATING_LINK_KINDS,
+                 f"link {key}: excluded parent gates an included card")
+        _require(parent in known and child in known, f"link {key}: withheld link names a missing card")
+        kinds[kind] = kinds.get(kind, 0) + 1
+        keys.append(f"{key}:{kind}")
+    if not keys:
+        return {}
+    return {"kinds": kinds, "digest": hashlib.sha256(_json([DOMAIN, "withheld", sorted(keys)])).hexdigest()}
+
+
+def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), withheld=None):
     """The projected rows of this exact SQLite snapshot.
 
     ``carried``: the witness's excluded identity set; the mapped excluded cards must be exactly that set.
@@ -498,6 +551,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
     comparison instead of refused; its confirmed identity and generation are still required.
     ``attributed``: bootstrap only, the comment keys whose provider index entry carries attribution: their
     unproven record is projected with the local author and created_at (the comparison then decides).
+    ``withheld``: a dict that receives the :func:`_withheld` field of the same snapshot.
     """
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap
     from hermes_cli import kanban_linear_transport as lt, kanban_linear_out as lo
@@ -536,8 +590,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
         _require(rid, f"card {tid}: missing confirmed issue identity")
         try:
             title, body = tr._wire(tid, title, body)
-            title = lt._project("title", title, tr.real_text, large=tr.large)
-            body = lt._project("body", body, tr.real_text, large=tr.large)
+            released = tr._released("card", tid)
+            title = lt._project("title", title, tr.real_text, large=tr.large, released=released)
+            body = lt._project("body", body, tr.real_text, large=tr.large, released=released)
         except lt.TransportRefused as exc:
             raise CheckpointError(f"card {tid}: unsupported projection ({exc.code})") from exc
         iid = lt.linear_id(rid)
@@ -560,7 +615,8 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
             continue  # provider-native comments have no migrated identity/index
         _require(rid, f"comment {key}: missing confirmed identity")
         try:
-            body = lt._project("comment", body, tr.real_text)
+            released = tr._released("comment", key)
+            body = lt._project("comment", body, tr.real_text, released=released)
         except lt.TransportRefused as exc:
             raise CheckpointError(f"comment {key}: unsupported projection ({exc.code})") from exc
         comments.add(key)
@@ -573,7 +629,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
                                                       projection_proof(lt.comment_record(
                                                           tid, cid, lt.linear_id(rid), body, tuple(stored))))):
             try:
-                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored))
+                record = lt.comment_record(tid, cid, lt.linear_id(rid), body, lt.attribution(*stored, released))
             except lt.TransportRefused as exc:
                 raise CheckpointError(f"comment {key}: unsupported attribution") from exc
         yield exact(record, "comment", key)
@@ -585,8 +641,9 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset()):
     carried_removals = {key: (kind, value) for key, kind, value in conn.execute(
         f"SELECT key, kind, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
     # Check before filtering: withheld links may never have entered the sent map.
-    _require(all((p in excluded) == (c in excluded) for p, c, _ in source.links),
-             "active link crosses the excluded identity set")
+    held = _withheld(source.links, excluded, cards, sent, source.records)
+    if withheld is not None:
+        withheld.update(held)
     active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
               if parent in cards and child in cards}
     _require(all(("link", key) in sent for key in active), "active link has no confirmed identity")
@@ -641,10 +698,19 @@ def _ready(conn, board, settings, enrollment):
     return now, path, obj
 
 
+def _certify(path, conn, tr, obj, excluded):
+    """Publish ``obj`` clean: the strict projection's rows and withheld set, from one snapshot, under one digest."""
+    held = {}
+    rows = list(_rows(conn, tr, excluded, withheld=held))
+    obj = {**obj, **({"withheld": held} if held else {})}
+    _changed(path, obj, "clean", digest=digest(obj, rows))
+    return obj
+
+
 def publish(conn, board, settings, enrollment, tr):
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
-    with lo.board_sync_lock(conn), kb.write_txn(conn):
+    with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
         with _lock(_path(db)):
             now, path, obj = _ready(conn, board, settings, enrollment)
@@ -657,9 +723,7 @@ def publish(conn, board, settings, enrollment, tr):
                     _mark_pending(path, obj)
                     raise CheckpointError("clean checkpoint and local generation disagree")
                 return now.revision
-            next_obj = {**obj, "generation": now.revision}
-            value = digest(next_obj, _rows(conn, tr, excluded_pairs(obj)))
-            _changed(path, next_obj, "clean", digest=value)
+            _certify(path, conn, tr, {**obj, "generation": now.revision}, excluded_pairs(obj))
             return now.revision
 
 
@@ -729,15 +793,16 @@ def bootstrap(conn, board, settings, enrollment, tr):
             _require(now.revision == revision and obj == base, "board changed before checkpoint publication")
             next_obj = {**obj, "version": FORMAT, "generation": now.revision}
             next_obj.pop("excluded", None)
+            next_obj.pop("withheld", None)
             if pairs:
                 next_obj["excluded"] = pairs
             # The ordinary strict projection now holds on its own receipts.
-            value = digest(next_obj, _rows(conn, tr, {tuple(p) for p in pairs}))
-            _changed(path, next_obj, "clean", digest=value)
+            next_obj = _certify(path, conn, tr, next_obj, {tuple(p) for p in pairs})
             kinds = Counter(json.loads(r)[0] for r in local.elements())
             return {"generation": now.revision, "already_clean": False, "cards": kinds["card"],
                     "comments": kinds["comment"], "links": kinds["active"] + kinds["removed"],
-                    "receipts": len(unproven), "excluded": len(pairs), "unscoped": unscoped}
+                    "receipts": len(unproven), "excluded": len(pairs), "unscoped": unscoped,
+                    "withheld": withheld_count(next_obj)}
 
 
 def digest(witness, rows):
@@ -745,6 +810,8 @@ def digest(witness, rows):
     head = [DOMAIN, witness["scope"], witness["incarnation"], witness["generation"]]
     if "excluded" in witness:   # the excluded identity set is committed with the rows, separately from them
         head += ["excluded", len(witness["excluded"]), witness["excluded"]]
+    if "withheld" in witness:
+        head += ["withheld", witness["withheld"]]
     h.update(_json(head) + b"\n")
     for row in sorted(_json(r) for r in rows):
         h.update(row + b"\n")

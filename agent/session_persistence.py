@@ -262,7 +262,7 @@ def _persisted_content_projection(msg: dict[str, Any], content: Any) -> Any:
     from agent.tool_dispatch_helpers import _multimodal_message_text_projection
 
     _multimodal_projection = _multimodal_message_text_projection(
-        {**msg, "content": content}
+        {**msg, "content": content}  # sidecar-exempt: input of a text projection, never sent
     )
     if _multimodal_projection is not None:
         return _multimodal_projection
@@ -331,8 +331,8 @@ def _db_flush_repersist_in_place(agent, msg: dict, flushed_row_ids: dict[int, in
 
     * ``finish_reason="interrupt_close"`` (``close_interrupted_tool_sequence`` on a plain-text assistant
       tail): one targeted ``update_message_finish_reason`` so the resume discriminator survives reload.
-    * A flushed ``tool`` row whose content was replaced (the /steer marker or run-budget notice appended
-      after the per-result flush): stamp the sent bytes as the row's ``api_content`` sidecar so replay
+    * A flushed ``tool`` row whose content was replaced (the per-turn output budget swaps an oversized
+      result for a spill reference after the per-result flush): stamp the sent bytes as the row's ``api_content`` sidecar so replay
       sends what was sent and keeps the steer (t_a17e2305).
 
     Returns the content to APPEND as a new row when a pending user-row rewrite cannot land on its row
@@ -345,7 +345,9 @@ def _db_flush_repersist_in_place(agent, msg: dict, flushed_row_ids: dict[int, in
         sent = _persisted_content_projection(msg, msg.get("content"))
         try:
             if isinstance(sent, str) and sent:
-                agent._session_db.set_message_api_content(agent.session_id, row_id, sent)
+                if agent._session_db.set_tool_row_api_content(agent.session_id, row_id, sent) == 0:
+                    # Archived or foreign row: a retry on every later flush would match nothing either.
+                    logger.warning("tool api_content re-persist matched no active row (row=%s)", row_id)
             content_refs[row_id] = msg.get("content")
         except Exception as e:
             logger.warning("tool api_content re-persist failed (row=%s): %s", row_id, e)
@@ -649,7 +651,7 @@ def _db_flush_collect(agent, messages: list[dict], conversation_history: Optiona
         if rewrite_append is not None:
             # The deferred rewrite's row is gone: store exactly the content it would have written. Never
             # marked RESTORED_FROM_STORE: the older row may still be active, and this append must land.
-            row["content"] = rewrite_append
+            row["content"] = rewrite_append  # sidecar-exempt: deferred rewrite of a user row
         elif uid is not None and uid in store_uids:
             row[RESTORED_FROM_STORE] = True
         batch_rows.append(row)
@@ -838,7 +840,7 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
-            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)
+            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)  # sidecar-exempt: user row (checked above)
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)

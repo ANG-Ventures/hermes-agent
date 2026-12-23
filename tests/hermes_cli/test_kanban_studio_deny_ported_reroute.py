@@ -614,7 +614,7 @@ def _moved(root, git, clone, *names):
 def test_remote_proof_tip_equality_mutant_holds_the_behind_clone(tmp_path, monkeypatch):
     """Mutation: drop the reachability walk (tip-equality only, the pre-t_3af8cae9 rule) and the test below is red."""
     from hermes_cli import kanban_survivor as ks
-    anchor = "if k and git(d,'rev-list'"
+    anchor = "if K and git(d,'rev-list'"
     assert ks._REMOTE_PROOF.count(anchor) == 1
     monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(anchor, "if 0 and git(d,'rev-list'"))
     with pytest.raises(AssertionError, match="HEAD has no independently durable ref"):

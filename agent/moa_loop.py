@@ -101,7 +101,7 @@ def _redact_trace_messages(messages: Any) -> Any:
     if not isinstance(messages, list):
         return messages
     return [
-        {**m, "content": _redact_message_content(m.get("content"))} if isinstance(m, dict) else m
+        {**m, "content": _redact_message_content(m.get("content"))} if isinstance(m, dict) else m  # sidecar-exempt: trace of the request as sent
         for m in messages
     ]
 

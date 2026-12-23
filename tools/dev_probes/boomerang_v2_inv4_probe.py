@@ -36,6 +36,8 @@ import secrets
 import sys
 import time
 
+# sidecar-exempt-module: development probe on its own fixture rows
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boomerang_v2_probe_replay import (  # noqa: E402  (sibling dev probe, not a package)
     DEFAULT_URL,

@@ -1932,8 +1932,13 @@ def _launch_kanban_unit(delegation_id: str, record: dict[str, Any], kanban: dict
     # One rule at one point: a launch refused OR failed while this host is held never falls back (in-process or
     # detached would run it on the held host). A pause refusal names its hold; any other failure (a tick-lock
     # timeout raises before spawn_now's pause fence, Prism c-fe2befb7c5f6b742) re-checks it. No hold: today's path.
+    # The Studio agent pause is the exception: it began after this unit was found eligible, and the unit is safe in
+    # this process, where each child waits for a pool host.
+    from hermes_cli import studio_agent_pause as _sap
+
     held = launched.get("paused") or _local_hold_reason()
-    if held:
+    agent_pause = _sap.is_wait(held)
+    if held and not agent_pause:
         task_id = launched.get("task_id")
         try:
             # The card must end in a state the dispatcher honours, never only in this process's memory: the
@@ -1948,7 +1953,8 @@ def _launch_kanban_unit(delegation_id: str, record: dict[str, Any], kanban: dict
     error_class = str(launched.get("error") or "").split(":", 1)[0] or "unknown"
     from tools.delegate_tool_config import _get_kanban_launch_fallback
 
-    mode = LAUNCH_IN_PROCESS if _get_kanban_launch_fallback() == "in_process" else LAUNCH_DETACHED
+    mode = (LAUNCH_IN_PROCESS if agent_pause or _get_kanban_launch_fallback() == "in_process"
+            else LAUNCH_DETACHED)
     try:
         if mode == LAUNCH_DETACHED:
             from tools import delegate_detached as dd

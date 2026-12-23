@@ -1203,6 +1203,19 @@ class SessionMessagesMixin(SessionDetachedResultsMixin, SessionTodoResultMixin):
             conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), row_id))
         return rowcount
 
+    def set_tool_row_api_content(self, session_id: str, row_id: int, api_content: str) -> int:
+        """Stamp the ``api_content`` sidecar onto ONE known active ``tool`` row (0/1 rows).
+
+        The per-result flush writes a tool row before the batch is finalized; the per-turn output budget can
+        then replace the live result with a spill reference. ``content`` stays the tool output as first
+        written, the sidecar carries the bytes that were sent, and replay substitutes it (t_a17e2305).
+
+        Fork-only, and deliberately NOT :meth:`set_message_api_content`: that one is upstream's, matches user
+        rows only, and replaced a fork method of the same name in a parity merge (t_b659ba64)."""
+        return self._write_rowcount(
+            "UPDATE messages SET api_content = ? WHERE id = ? AND session_id = ? AND role = 'tool' AND active = 1",
+            (_scrub_surrogates(api_content), row_id, session_id))
+
     def active_user_row_by_message_uid(self, session_id: str, message_uid: str) -> Optional[tuple[int, Any, Any]]:
         """``(row id, content, api_content)`` of the active user row carrying *message_uid*, else ``None``.
         For a live dict replayed without ``_row_id`` (gateway history): the uid is restored on every load."""

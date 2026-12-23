@@ -802,7 +802,7 @@ class GatewaySessionCommandsMixin:
             _seed_hygiene_system_prompt(_a, session_row)
             return _a
 
-        tmp_agent = await asyncio.to_thread(_build_tmp_agent)
+        tmp_agent = await self._build_agent_off_loop(_build_tmp_agent, context="manual compression build")
         # Real platform during construction (context engines bind correctly); the stamp afterwards
         # only marks this agent as no real surface. Since #104414 Platform is not a restore-identity
         # field, so it no longer forces the next live turn to rebuild; the seed's retain flag is what

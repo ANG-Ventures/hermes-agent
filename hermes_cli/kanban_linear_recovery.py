@@ -189,7 +189,7 @@ def _inventory(transport, enrollment, checkpoint=False, excluded=frozenset()):
             comment = live[cid]
             _checked(_actor(comment, "user") == app, f"issue {iid}: missing or mismatched comment actor")
             body = comment["body"]
-            # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values that pass egress again
+            # t_d94d416c: attribution rides only on an exact-v1 entry, both keys, values of the label and time shape
             # (lt.entry_attribution: the same strict parser the read-back and the upgrade use).
             _checked(lt.COMMENT_EXACT_V1 in entry
                      or not (lt.ATTRIBUTION_AUTHOR in entry or lt.ATTRIBUTION_TIME in entry),
@@ -353,4 +353,5 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
                     os.link(candidate, path)  # atomically publish without clobbering a newly created destination
     return (result, sum(len(d["comments"]) for d in details.values()),
             sum(len(d["removed_links"]) for d in details.values()), unscoped,
-            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded))
+            "matched-to-checkpoint" if witness is not None else "unknown", len(excluded),
+            cp.withheld_count(witness) if witness is not None else "unknown")

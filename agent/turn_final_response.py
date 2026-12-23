@@ -504,7 +504,7 @@ def finish_text_response(
         if _promoted:
             final_msg["api_content"] = final_response
         else:
-            final_msg["content"] = final_response
+            final_msg["content"] = final_response  # sidecar-exempt: freshly built assistant row
     publish_held_final_row(agent, final_msg, final_response, _joined)
 
     append_message(messages, final_msg)
