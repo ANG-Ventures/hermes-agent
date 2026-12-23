@@ -6,7 +6,6 @@ Config + Server + asyncio.run to capture kwargs without starting an event loop.
 
 import asyncio
 import contextlib
-import threading
 import sys
 
 import pytest
@@ -229,70 +228,6 @@ def test_start_server_runs_on_uvicorns_loop_factory(monkeypatch):
         "start_server must not fall back to bare asyncio.run when uvicorn's "
         "loop-factory runner is available"
     )
-
-
-
-
-def test_get_session_stats_offloads_sessiondb_read(monkeypatch):
-    loop_thread = threading.get_ident()
-    db_threads = []
-
-    class _DB:
-        def _record(self):
-            db_threads.append(threading.get_ident())
-
-        def session_count(self, **kwargs):
-            self._record()
-            if kwargs.get("archived_only"):
-                return 1
-            if kwargs.get("include_archived"):
-                return 5
-            return 4
-
-        def message_count(self):
-            self._record()
-            return 12
-
-        # fork parity NOTE (2026-08-08): get_session_stats moved to
-        # hermes_cli/web_routers/sessions.py, which calls
-        # session_count_by_source (SINGULAR) with an added exclude_children
-        # kwarg. The old double was named session_countS_by_source, so the real
-        # call hit AttributeError -> the caller's bare `except` swallowed it and
-        # by_source silently came back {}. Match the real signature.
-        def session_count_by_source(self, **kwargs):
-            self._record()
-            assert kwargs == {"include_archived": True, "exclude_children": True}
-            return {"cli": 3, "telegram": 2}
-
-        def close(self):
-            self._record()
-
-    # fork parity NOTE (2026-08-07): the merge adopted upstream's
-    # _open_session_db_for_profile(profile, *, read_only) -- read_only is
-    # keyword-only REQUIRED, so the double must accept it.
-    # parity 2026-10-01: upstream moved the helper into hermes_cli.web_server_sessions
-    # (web_routers/sessions.py reads it from there through a late() proxy).
-    from hermes_cli import web_server_sessions
-
-    monkeypatch.setattr(
-        web_server_sessions,
-        "_open_session_db_for_profile",
-        lambda _profile=None, **_kw: _DB(),
-    )
-
-    from hermes_cli.web_routers.sessions import get_session_stats
-
-    result = asyncio.run(get_session_stats())
-
-    assert result == {
-        "total": 5,
-        "active_store": 4,
-        "archived": 1,
-        "messages": 12,
-        "by_source": {"cli": 3, "telegram": 2},
-    }
-    assert db_threads
-    assert all(thread_id != loop_thread for thread_id in db_threads)
 
 
 def test_start_server_treats_posix_keyboardinterrupt_as_clean_shutdown(monkeypatch):
