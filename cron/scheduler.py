@@ -2983,7 +2983,7 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
         # OAuth refresh); anything else re-raises.
         is_auth = isinstance(resolve_exc, AuthError)
         is_transient_net = _is_transient_provider_resolve_error(resolve_exc)
-        is_refused = isinstance(resolve_exc, fable_refusal.CronFableRefused)
+        is_refused = isinstance(resolve_exc, fable_refusal.CronFlagshipRefused)
         if not (is_auth or is_transient_net or is_refused):
             raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
