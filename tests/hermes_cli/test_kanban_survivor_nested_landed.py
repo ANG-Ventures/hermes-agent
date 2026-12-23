@@ -113,7 +113,7 @@ def test_merged_survivor_completes_beside_nested_repos(board, remote, tmp_path, 
     assert (repo_of(ws, shape) / "mainwt" / "code.py").read_text() == "value = 2\n"
     held = board.execute("SELECT held_reason FROM task_workspace_survivors WHERE task_id = ?",
                          (tid,)).fetchone()["held_reason"]
-    assert "nested repository" in held
+    assert "registered worktree" in held  # asked before the cleanup runs git in the tree (t_75cd16e1)
 
 
 def test_no_survivor_still_refuses(board, remote, tmp_path, shape):

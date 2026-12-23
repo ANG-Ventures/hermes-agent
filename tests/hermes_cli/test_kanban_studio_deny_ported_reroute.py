@@ -771,7 +771,7 @@ def test_remote_proof_refuses_each_unsupported_shape(tmp_path):
     r = _run(_REMOTE_PROOF, d["path"], env)  # the shipped proof: a path remote is not GitHub
     assert r.returncode == 13 and "unsupported:remote_not_github" in r.stderr, r.stderr
     r = _run(_REMOTE_PROOF, d["insteadof"], env)  # a github.com URL rewritten to a path is still a path
-    assert r.returncode == 13 and "unsupported:remote_not_github" in r.stderr, r.stderr
+    assert r.returncode == 13 and "unsupported:config" in r.stderr, r.stderr  # a clone's own url.* is not inert
     for why in ("alternates", "grafts", "replace_refs", "shallow", "partial_clone"):
         r = _run(proof, d[why], env)
         assert r.returncode == 13 and f"unsupported:{why}" in r.stderr, (why, r.returncode, r.stderr)
@@ -786,29 +786,33 @@ def test_remote_proof_refuses_each_unsupported_shape(tmp_path):
     assert r.returncode == 13 and "unsupported:shallow" in r.stderr, (r.returncode, r.stderr)
 
 
-def test_reclaim_uses_the_same_stranded_predicate(tmp_path):
+def test_reclaim_uses_the_same_stranded_predicate(tmp_path, monkeypatch):
     """kanban_reclaim's call site: the origin-tag clone is clean, an unpushed commit holds, unreadable tags hold."""
+    from hermes_cli import kanban_db_workspace as kbw
     from hermes_cli import kanban_reclaim as kr
+    from hermes_cli import kanban_survivor as ks
     root = tmp_path.resolve()
     git, clone, _env = _tag_repos(root)
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", _gh(root))
+    monkeypatch.setattr(kbw, "_managed_scratch_roots", lambda *_: [])
     clean = clone("clean")
-    assert kr._repo_dirt(clean, "clean", root, {clean}, []) is None
+    assert not kr.plan(clean).diffs
     seed = root / "seed"  # t_3af8cae9: origin moves on; the clone's HEAD is now behind the tip, still not held
     br = git(clean, "symbolic-ref", "--short", "HEAD")
     git(seed, "checkout", "-q", "-B", br, f"origin/{br}")
     (seed / "f.txt").write_text("moved\n")
     git(seed, "commit", "-qam", "moved")
     git(seed, "push", "-q", "origin", br)
-    assert kr._repo_dirt(clean, "clean", root, {clean}, []) is None
+    assert not kr.plan(clean).diffs
     branch = clone("branch")
     (branch / "f.txt").write_text("two\n")
     git(branch, "commit", "-qam", "two")
-    with pytest.raises(kr.ReclaimHeld, match="local commits not on any remote"):
-        kr._repo_dirt(branch, "branch", root, {branch}, [])
+    with pytest.raises(ks.SurvivorUnavailable, match="local commits not on any remote"):
+        kr.plan(branch)
     blind = clone("blind")
     git(blind, "remote", "set-url", "origin", str(root / "gone.git"))
-    with pytest.raises(kr.ReclaimHeld, match="unknown"):
-        kr._repo_dirt(blind, "blind", root, {blind}, [])
+    with pytest.raises(ks.SurvivorUnavailable, match="unknown"):
+        kr.plan(blind)
 
 
 def test_remote_proof_holds_an_exact_tip_on_a_shared_local_remote(tmp_path):

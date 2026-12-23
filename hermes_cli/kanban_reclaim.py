@@ -80,12 +80,6 @@ def _git(repo: Path, *args: str, env=None) -> bytes:
     return ks._git(repo, *args, env=env).stdout
 
 
-def _git_text(repo, *args: str) -> str:
-    """ks.stranded's git: raises on failure; ls-remote is the one network read."""
-    net = bool(args) and args[0] == "ls-remote"
-    return ks._git(repo, *args, network=net, timeout=60 if net else 30).stdout.decode("utf-8", "surrogateescape")
-
-
 @dataclass
 class Plan:
     workspace: Path
@@ -121,12 +115,6 @@ def _tree_bytes(workspace: Path) -> int:
 def _repo_dirt(repo: Path, key: str, workspace: Path, repo_set: set, files: list) -> Optional[tuple]:
     """Add the repository's untracked/ignored non-residue files to ``files``; return (head, diff) or None."""
     head = ks._git(repo, "rev-parse", "--verify", "HEAD", check=False)
-    try:
-        why = ks.stranded(_git_text, repo, ("HEAD",) if head.returncode == 0 else ())
-    except (ks.SurvivorUnavailable, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        raise ReclaimHeld(f"repository {key}: stranded work unknown ({type(exc).__name__})") from exc
-    if why:
-        raise ReclaimHeld(f"repository {key} has {why}")
     if _git(repo, "stash", "list").strip():
         raise ReclaimHeld(f"repository {key} has stashes")
     flags = _git(repo, "ls-files", "-v", "-z").decode("utf-8", "surrogateescape")
@@ -197,6 +185,8 @@ def plan(workspace: Path) -> Plan:
     """What a capture of ``workspace`` would hold. Raises ReclaimHeld / SurvivorUnavailable / OSError."""
     workspace = Path(workspace).resolve(strict=True)
     repos = ks._repos(workspace)
+    # Every network question first (is each ref on GitHub?), so all that is read below is read after it (t_75cd16e1).
+    ks.prove_local(workspace, "dirt", repos)
     repo_set = set(repos)
     out = Plan(workspace=workspace)
     files: list = []
@@ -208,8 +198,6 @@ def plan(workspace: Path) -> Plan:
         dirt = _repo_dirt(repo, key, workspace, repo_set, files)
         if dirt is not None:
             out.diffs[key] = dirt
-    # `stranded` above trusts the clone's own tracking refs; this asks GitHub, about every ref (t_75cd16e1).
-    ks.prove_local(workspace, "dirt", repos)
     out.files = sorted(set(files))
     h = hashlib.sha256()
     for rel in out.files:

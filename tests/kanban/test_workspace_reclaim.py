@@ -185,6 +185,27 @@ def test_a_branch_deleted_on_the_remote_keeps_the_tree(board, tmp_path, monkeypa
     assert "a branch, tag or stash has none" in held and kr.reclaimable(held), held
 
 
+def test_an_edit_made_while_the_last_proof_waits_on_the_network_keeps_the_tree(board, tmp_path, monkeypatch):
+    """Prism 9d754ab203e9: the deleter must read the tree after that wait, not before it."""
+    tid, ws = held_done_card(board)
+    _pushed_repo(ws, tmp_path)
+    (ws / "repo" / "code.py").write_text("value = 1\n")
+    git(ws / "repo", "add", ".")
+    git(ws / "repo", "commit", "-qm", "code")
+    git(ws / "repo", "push", "-q", "origin", "main")
+    real, calls = ks.prove_local, []
+
+    def prove(*a):
+        real(*a)
+        calls.append(a)
+        if len(calls) == 2:
+            (ws / "repo" / "code.py").write_text("ONLY COPY\n")
+    monkeypatch.setattr(ks, "prove_local", prove)
+    rows = kr.sweep(board, dry_run=False, min_age_days=0)
+    assert [a[1] for a in calls] == ["dirt", "dirt"] and [r["outcome"] for r in rows] == ["held"], rows
+    assert (ws / "repo" / "code.py").read_text() == "ONLY COPY\n"
+
+
 def test_card_in_review_is_not_touched(board):
     tid, ws = held_done_card(board)
     board.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))

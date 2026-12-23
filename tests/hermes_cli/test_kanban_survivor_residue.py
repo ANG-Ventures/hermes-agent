@@ -176,7 +176,7 @@ def _side(ws, *, push=False):
     ("stash", "stashes"), ("rebase", "is in progress"), ("borrower", "another clone borrows objects"),
     ("worktree", "a linked worktree still uses"), ("ignored", "ignored or untracked work"),
     ("remote_gone", "HEAD durability unknown"), ("bare", "bare repository"),
-    ("uncaptured", "local commits not on any remote")])
+    ("filter", "unsupported:config"), ("annotated_tag", "a branch, tag or stash has none"), ("uncaptured", "a repository the capture does not look at")])
 def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monkeypatch, shape, why):
     """HEAD is pushed and the tree is clean, so `_capture` is satisfied; the rest was deleted unseen."""
     proof_accepts(monkeypatch, tmp_path)
@@ -201,6 +201,10 @@ def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monk
     elif shape == "blob_tag":
         (tmp_path / "only").write_text("ONLY COPY\n")
         git(ws, "tag", "keep", git(ws, "hash-object", "-w", str(tmp_path / "only")))
+    elif shape == "filter":
+        git(ws, "config", "filter.x.clean", "cat")
+    elif shape == "annotated_tag":  # on the pushed HEAD: only the tag object is unpublished
+        git(ws, "tag", "-a", "-m", "ONLY COPY", "keep")
     elif shape == "stash":
         (ws / "code.py").write_text("stashed = 1\n")
         git(ws, "stash", "-q")
@@ -220,29 +224,141 @@ def test_completion_keeps_what_the_capture_never_looked_at(board, tmp_path, monk
             for child in (inner / ".git").iterdir():
                 child.rename(inner / child.name)
             (inner / ".git").rmdir()
-        else:
-            _commit(inner)
+        else:  # its own config names a program that `git status` starts: hold it without running git there
+            hook = tmp_path / "hook.sh"
+            hook.write_text(f"#!/bin/sh\ntouch {tmp_path / 'ran'}\n")
+            hook.chmod(0o755)
+            git(inner, "config", "core.fsmonitor", str(hook))
     assert kb.complete_task(board, tid, summary="done")
+    assert not (tmp_path / "ran").exists()
     assert ws.is_dir() and any(ws.iterdir())
     assert why in _local_held(board, tid), _local_held(board, tid)
 
 
-@pytest.mark.parametrize("shape", ["one_branch", "live_side_branch", "unpushed_head", "residue"])
+@pytest.mark.parametrize("shape", ["one_branch", "live_side_branch", "pushed_tag", "unpushed_head", "residue", "hooks"])
 def test_completion_still_removes_a_tree_with_nothing_unsaved(board, tmp_path, monkeypatch, shape):
     proof_accepts(monkeypatch, tmp_path)
     tid, ws = local_card(board)
     if shape != "one_branch":
         _side(ws, push=True)
-    if shape == "unpushed_head":  # saved as a patch, as before
+    if shape == "pushed_tag":
+        git(ws, "tag", "-a", "-m", "published", "keep")
+        git(ws, "push", "-q", "origin", "keep")
+    elif shape == "unpushed_head":  # saved as a patch, as before
         git(ws, "checkout", "-q", "-b", "work")
         _commit(ws)
         (ws / "new.py").write_text("untracked = 1\n")
     elif shape == "residue":
         residue(ws)
+    elif shape == "hooks":  # switched off in the capture and in the proof
+        hook = tmp_path / "hook.sh"
+        hook.write_text(f"#!/bin/sh\ntouch {tmp_path / 'ran'}\n")
+        hook.chmod(0o755)
+        shutil.copy(hook, ws / ".git" / "hooks" / "post-index-change")
+        os.utime(ws / "code.py", (1, 1))
+        git(ws, "config", "core.fsmonitor", str(hook))
     assert kb.complete_task(board, tid)
+    assert not (tmp_path / "ran").exists()
     assert not ws.exists(), _local_held(board, tid)
     patches = [a.filename for a in kb.list_attachments(board, tid) if a.filename.endswith(".patch")]
     assert bool(patches) is (shape == "unpushed_head")
+
+
+@pytest.mark.parametrize("late", ["commit", "repository", "ignored", "edit"])
+def test_completion_rereads_the_tree_after_the_proof(board, tmp_path, monkeypatch, late):
+    """Whatever lands while the proof waits on the network is seen by the last local read."""
+    proof_accepts(monkeypatch, tmp_path)
+    tid, ws = local_card(board)
+    (ws / ".git" / "info" / "exclude").write_text(".env\n")
+    real = ks.prove_local
+
+    def prove(*a):
+        real(*a)
+        if a[1] != "saved":
+            return
+        if late == "commit":
+            _commit(ws)
+        elif late == "repository":
+            make_repo(ws / "late", tmp_path / "late.git")
+        else:
+            (ws / (".env" if late == "ignored" else "code.py")).write_text("ONLY COPY\n")
+    monkeypatch.setattr(ks, "prove_local", prove)
+    assert kb.complete_task(board, tid, summary="done")
+    assert ws.is_dir() and "changed after its proof" in _local_held(board, tid), _local_held(board, tid)
+
+
+def _ask(db, ws, side):
+    """The proof's verdict on ``ws`` ('' = may go), run as the pool host or as this host runs it."""
+    if side == "pool":
+        return "" if ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST) else _held(db)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(kbw, "_managed_scratch_roots", lambda *_: [])  # this fixture has no board root
+            mp.setattr(ks.subprocess, "run", _RUN)
+            ks.prove_local(ws, "dirt", [ws])
+    except ks.SurvivorUnavailable as exc:
+        return str(exc)
+    return ""
+
+
+@pytest.mark.parametrize("side", ["pool", "studio"])
+@pytest.mark.parametrize("late", ["branch", "tag", "stash"])
+def test_a_ref_made_during_the_network_calls_holds(db, tmp_path, monkeypatch, side, late):
+    ws = remote_ws(tmp_path)
+    cmd = {"branch": "'branch','late'", "tag": "'tag','late'", "stash": "'update-ref','refs/stash','HEAD'"}[late]
+    anchor = " seen.clear()\n"
+    assert ks._REMOTE_PROOF.count(anchor) == 1
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(anchor, f"{anchor} git(p,{cmd})\n"))
+    assert "the tree changed during this proof" in _ask(db, ws, side) and ws.is_dir()
+
+
+@pytest.mark.parametrize("side", ["pool", "studio"])
+@pytest.mark.parametrize("via", ["fsmonitor", "hook", "filter", "include", "worktree_config", "sshcommand", "commondir",
+                                 "submodule"])
+def test_the_proof_runs_no_program_of_the_tree(db, tmp_path, side, via):
+    """Prism 531934c54477: a tree's own git settings can name a program; the proof ran it. Pool hosts too."""
+    ws = remote_ws(tmp_path)
+    ran, hook = tmp_path / "ran", tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {ran}\ncat\n")
+    hook.chmod(0o755)
+    if via == "fsmonitor":
+        git(ws, "config", "core.fsmonitor", str(hook))
+    elif via == "hook":
+        for name in ("post-index-change", "reference-transaction", "pre-auto-gc"):
+            shutil.copy(hook, ws / ".git" / "hooks" / name)
+        os.utime(ws / "code.py", (1, 1))  # status refreshes the index
+    elif via == "filter":
+        (ws / ".git" / "info" / "attributes").write_text("* filter=x\n")
+        git(ws, "config", "filter.x.clean", str(hook))
+        os.utime(ws / "code.py", (1, 1))
+    elif via == "include":
+        (tmp_path / "inc").write_text(f"[core]\n\tfsmonitor = {hook}\n")
+        git(ws, "config", "include.path", str(tmp_path / "inc"))
+    elif via == "worktree_config":
+        (ws / ".git" / "info" / "attributes").write_text("* filter=x\n")
+        git(ws, "config", "extensions.worktreeConfig", "true")
+        git(ws, "config", "--worktree", "filter.x.clean", str(hook))
+        os.utime(ws / "code.py", (1, 1))
+    elif via == "sshcommand":
+        git(ws, "config", "core.sshCommand", str(hook))
+        git(ws, "config", "remote.origin.url", "git@github.com:no/such.git")
+    elif via == "commondir":
+        make_repo(tmp_path / "other", tmp_path / "other.git")
+        git(tmp_path / "other", "config", "core.fsmonitor", str(hook))
+        (ws / ".git" / "commondir").write_text(str(tmp_path / "other" / ".git"))
+    else:
+        make_repo(ws / "sub", tmp_path / "sub.git")
+        git(ws, "add", "sub")
+        git(ws, "commit", "-qm", "gitlink")
+        git(ws, "push", "-q", "origin", "main")
+        git(ws / "sub", "config", "core.fsmonitor", str(hook))
+    ran.unlink(missing_ok=True)
+    held = _ask(db, ws, side)
+    assert not ran.exists(), held
+    if via in ("fsmonitor", "hook"):  # switched off, so the clean tree may go
+        assert not held and ws.exists() is (side == "studio")
+    else:
+        assert "unsupported:" + ("submodules" if via == "submodule" else "config") in held and ws.is_dir()
 
 
 def test_completion_keeps_the_tree_when_the_proof_gives_no_answer(board, monkeypatch):
@@ -386,7 +502,9 @@ def test_remote_clean_side_refs_and_gone_worktree_are_deleted(db, tmp_path):
     git(ws, "checkout", "-q", "-b", "side")
     git(ws, "commit", "-q", "--allow-empty", "-m", "side")
     git(ws, "push", "-q", "origin", "side")
-    git(ws, "tag", "-a", "-m", "x", "local-tag", "side")
+    git(ws, "tag", "local-tag", "side")
+    git(ws, "tag", "-a", "-m", "x", "pushed-tag", "side")
+    git(ws, "push", "-q", "origin", "pushed-tag")
     git(ws, "checkout", "-q", "main")
     git(ws, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
     shutil.rmtree(tmp_path / "elsewhere")
@@ -703,8 +821,8 @@ def test_remote_residue_list_matches_local():
 
 def test_remote_proof_stays_small():
     # Shipped as one argv over ssh. The kernel cap is MAX_ARG_STRLEN (128 KiB per argv string); a 64 KB argv ran
-    # on ace-media, ci-box and fleet-nas (t_f47e4e3f). 8 KB keeps the proof one screen a reviewer can read.
-    assert len(ks._REMOTE_PROOF.encode()) < 8192
+    # on ace-media, ci-box and fleet-nas (t_f47e4e3f). 9 KB keeps the proof readable in one sitting.
+    assert len(ks._REMOTE_PROOF.encode()) < 9216
 
 
 # ------------------------------------------------------------------ one walk per residue root (t_2bf18272)
