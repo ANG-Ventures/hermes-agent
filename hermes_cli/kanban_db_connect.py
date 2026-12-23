@@ -24,6 +24,7 @@ import time
 import socket
 from dataclasses import dataclass
 from dataclasses import field
+from agent.deadline import poll_until
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -144,7 +145,7 @@ def _try_lock_nb(handle) -> bool:
         import msvcrt
 
         handle.seek(0)
-        getattr(msvcrt, "locking")(handle.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
     else:
         import fcntl
 
@@ -161,7 +162,7 @@ def _unlock(handle) -> None:
         import msvcrt
 
         handle.seek(0)
-        getattr(msvcrt, "locking")(handle.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
     else:
         import fcntl
 
@@ -202,19 +203,21 @@ def _cross_process_init_lock(path: Path):
     handle = lock_path.open("a+b")
     acquired = False
     try:
-        deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
         holder = None
-        while True:
+
+        def _try_lock() -> bool:
+            nonlocal holder
             try:
-                acquired = _try_lock_nb(handle)
+                if _try_lock_nb(handle):
+                    return True
             except OSError:
-                acquired = False
-            if acquired or time.monotonic() >= deadline:
-                break
+                pass
             if holder is None:
                 holder = _read_init_holder(handle)
                 _kb._log.warning("kanban init waiting on %s holder=%s", lock_path, holder)
-            time.sleep(_INIT_LOCK_POLL_SECONDS)
+            return False
+
+        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
         if acquired:
             _stamp_init_holder(handle)
         if not acquired:
@@ -2267,4 +2270,4 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
-from hermes_cli import kanban_db as _kb  # noqa: E402
+from hermes_cli import kanban_db as _kb
