@@ -310,7 +310,7 @@ class GatewayInboundTranscriptionMixin:
                     notes_out[path] = note
                 continue
             try:
-                logger.debug("Transcribing user voice: %s", path)
+                logger.info("Transcribing user voice: %s", path)
                 transcript, note = await self._transcribe_one_clip(
                     path, transcribe_audio, transcribe_audio_local_fallback,
                 )
