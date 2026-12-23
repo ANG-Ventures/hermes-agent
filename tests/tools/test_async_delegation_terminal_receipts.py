@@ -114,7 +114,8 @@ def test_store_generated_recovery_failures(monkeypatch, case, batch):
     assert failed["completed_at"] == rec["terminal"]["completed_at"]
     if not deliverable:
         assert failed["event_json"] is None
-        assert failed["delivery_state"] == "pending"
+        # Nothing will ever be delivered: a pending row would hold one of upstream's report slots for good.
+        assert failed["delivery_state"] == "dropped"
         assert json.loads(failed["result_json"])["error"] == rec["terminal"]["error"]
     for event in canonical_events:
         claim = ad.claim_event_delivery(event, "failure-consumer")
@@ -207,7 +208,7 @@ from pytest import MonkeyPatch
 spec = importlib.util.spec_from_file_location("receipt_tests", Path.cwd() / "tests/tools/test_async_delegation_terminal_receipts.py")
 t = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(t)
-assert Path(t.ad.__file__).resolve() == Path.cwd() / "tools/async_delegation.py"
+assert Path(t.ad.__file__).resolve() == Path.cwd() / "agent/subagents/background.py"
 '''
     producer = bootstrap + f'''
 m = MonkeyPatch()
@@ -869,7 +870,7 @@ def test_explicit_finalization_home_does_not_touch_root(monkeypatch, tmp_path):
 
 def test_import_provenance():
     root = Path(__file__).resolve().parents[2]
-    assert Path(ad.__file__).resolve() == root / "tools" / "async_delegation.py"
+    assert Path(ad.__file__).resolve() == root / "agent" / "subagents" / "background.py"
     assert Path(ad._store.__file__).resolve() == root / "tools" / "async_delegation_store.py"
 
 

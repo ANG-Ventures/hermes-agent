@@ -76,7 +76,7 @@ def _seams(monkeypatch):
 
     monkeypatch.setattr(dt, "_build_child_agent", build)
     monkeypatch.setattr(dt, "_run_single_child", run)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: {
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: {
         "model": "m", "provider": None, "base_url": None, "api_key": None,
         "api_mode": None, "command": None, "args": None})
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)

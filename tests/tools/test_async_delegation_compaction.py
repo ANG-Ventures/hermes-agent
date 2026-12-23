@@ -730,8 +730,13 @@ def test_locked_write_never_serves_a_stamp_preserving_rewrite_from_cache(monkeyp
     assert on_disk[rid]["profile"] == "remote1", "the locked write overwrote the remote update"
 
 
+def _sync_mirror(payload, result, disposition=None) -> None:
+    with ad._DB_LOCK, ad._ledger() as ledger:
+        ledger.delegation_mirror.sync_completion(ad._canonical_completion(payload, result, disposition))
+
+
 def test_compacted_canonical_never_reopens_a_mirror_row_with_a_stub(monkeypatch):
-    """Prism 565b0259b9ff: ``_sync_completion`` with a delivered, compacted canonical payload onto a
+    """Prism 565b0259b9ff: ``sync_completion`` with a delivered, compacted canonical payload onto a
     mirror row whose event_json is NULL must not make the row pending with the identity-only stub."""
     identifier, worker, _result = helpers.dispatch(monkeypatch)
     worker()
@@ -742,9 +747,7 @@ def test_compacted_canonical_never_reopens_a_mirror_row_with_a_stub(monkeypatch)
     assert _compacted(stub) and "summary" not in stub and "results" not in stub
     with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET event_json=NULL WHERE delegation_id=?", (identifier,))
-    with ad._DB_LOCK, ledger_transaction() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        ad._sync_completion(conn, stub, None)
+    _sync_mirror(stub, None)
     row = helpers.row(identifier)
     assert row["delivery_state"] != "pending", "a compacted stub must never become a pending replay source"
     replay = json.loads(row["event_json"] or "null")
@@ -766,9 +769,7 @@ def test_compacted_other_attempt_writes_its_result_without_reopening(monkeypatch
         conn.execute(
             "UPDATE async_delegations SET event_json=?, result_json=?, state='running' WHERE delegation_id=?",
             (json.dumps(attempt_a), json.dumps({"summary": "old"}), identifier))
-    with ad._DB_LOCK, ledger_transaction() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        ad._sync_completion(conn, stub, {"summary": "new"}, disposition="delivered")
+    _sync_mirror(stub, {"summary": "new"}, "delivered")
     row = helpers.row(identifier)
     assert json.loads(row["result_json"]) == {"summary": "new"}, "the previous attempt's result survived"
     assert row["state"] == stub.get("status", "completed")
@@ -780,7 +781,5 @@ def test_compacted_other_attempt_writes_its_result_without_reopening(monkeypatch
     with ledger_transaction() as conn:
         conn.execute("UPDATE async_delegations SET event_json=?, result_json=? WHERE delegation_id=?",
                      (json.dumps(attempt_a), json.dumps({"summary": "old"}), identifier))
-    with ad._DB_LOCK, ledger_transaction() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        ad._sync_completion(conn, stub, None, disposition="delivered")
+    _sync_mirror(stub, None, "delivered")
     assert helpers.row(identifier)["result_json"] is None

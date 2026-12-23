@@ -67,7 +67,7 @@ CAPABILITY_ATTRIBUTES: tuple[str, ...] = (
     "runtime",
     "bindings",
     "coordination",
-    "delegation_mirror",
+    "delegation_mirror",  # lane 06
     "worker_executions",
     "maintenance",
     "state_meta",
@@ -80,6 +80,7 @@ CAPABILITY_ATTRIBUTES: tuple[str, ...] = (
     "hosted_room_policy",
     "hosted_room_attachments",
     "health",
+    "fork",  # fork-only verbs (persistence/sqlite/fork.py); not part of PersistenceStore
 )
 
 # Facts of a per-file SQLite store, which offers the physical admin capability; every flag a repository earns by its

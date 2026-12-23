@@ -269,7 +269,6 @@ def test_completion_lifecycle_uses_producer_profile(tmp_path, monkeypatch, batch
     root.mkdir()
     secondary.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     for home in (root, secondary):
         with gateway_run._profile_runtime_scope(home):
             db = hermes_state.SessionDB()
@@ -793,7 +792,7 @@ def test_explicit_kill_returns_output_before_consuming_notification(monkeypatch)
 
 
 def test_process_tool_redacts_explicit_kill_output(monkeypatch):
-    from terminal_backends import process_registry as pr_module
+    from tools import process_manage_tool as pr_module
 
     registry = ProcessRegistry()
     session = ProcessSession(
@@ -807,6 +806,7 @@ def test_process_tool_redacts_explicit_kill_output(monkeypatch):
     )
     registry._finished[session.id] = session
     monkeypatch.setattr(pr_module, "process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
 
     def _redact(result):
         assert result["output"] == "PRIVATE_TOKEN=opaque-value\n"
@@ -1460,7 +1460,8 @@ def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavail
             assert (row["delivery_state"], row["delivery_attempts"]) == ("pending", 0)
 
     runner = _runner(adapter)
-    db = SessionDB(tmp_path / "owner.db")
+    (tmp_path / "owner").mkdir()
+    db = SessionDB(tmp_path / "owner" / "state.db")
     try:
         if raw:
             db.create_session("opaque-client-session", "api_server")

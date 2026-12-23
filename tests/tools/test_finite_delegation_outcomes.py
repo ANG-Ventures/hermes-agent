@@ -180,15 +180,16 @@ def test_finite_batch_returns_parent_interruption(harness, monkeypatch):
     # The child's own close() runs inside its worker before the future resolves, so stopping the
     # parent then can catch the sibling still pending and report it interrupted. Wait until the
     # parent has collected the completed sibling instead.
-    from agent.subagents import batch as dispatch_mod
+    # The fork's dispatch prints one "✓" line per collected child.
     collected = threading.Event()
-    report = dispatch_mod._report_child_done
+    emit = dt._emit_parent_console
 
-    def report_and_signal(*args, **kwargs):
-        report(*args, **kwargs)
-        collected.set()
+    def emit_and_signal(parent_agent, text, *args, **kwargs):
+        emit(parent_agent, text, *args, **kwargs)
+        if "✓" in text:
+            collected.set()
 
-    monkeypatch.setattr(dispatch_mod, "_report_child_done", report_and_signal)
+    monkeypatch.setattr(dt, "_emit_parent_console", emit_and_signal)
 
     def stop_parent():
         try:

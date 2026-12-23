@@ -104,6 +104,9 @@ class _QueuedFuture:
     def add_done_callback(self, fn):
         self._callbacks.append(fn)
 
+    def cancelled(self):
+        return False
+
     def wrap(self, fn):
         def run():
             try:

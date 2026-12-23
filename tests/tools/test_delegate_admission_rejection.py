@@ -21,7 +21,7 @@ def admission(monkeypatch):
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     dt = _patch_delegate(monkeypatch)
-    monkeypatch.setattr(dt, "_load_config", lambda: {})
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
     monkeypatch.setattr("tools.async_delegation_kanban.ineligible_reason", lambda **kw: "test")
     tokens = set_session_vars(platform="telegram", chat_id="admission-test",
                               session_key="admission-test", session_id="parent-test",
@@ -140,7 +140,8 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
     dt, release, entered = admission
     if refuse:
         monkeypatch.setattr(dt, "_get_max_async_children", lambda: 0)
-    db = SessionDB(db_path=tmp_path / "http-state.db")
+    (tmp_path / "http").mkdir()
+    db = SessionDB(db_path=tmp_path / "http" / "state.db")
     db.create_session("http-parent", source="api_server")
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "fixture-key"}))
     adapter._session_db = db

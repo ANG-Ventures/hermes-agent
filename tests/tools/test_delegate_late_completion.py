@@ -170,7 +170,7 @@ def test_hung_child_after_one_api_call_is_reaped_at_child_timeout(fleet_home, mo
 
     child_timeout = 0.3
     hang_seconds = 30.0
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: child_timeout)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: child_timeout)
     forever = threading.Event()
     child_returned = threading.Event()
 
@@ -220,7 +220,7 @@ def test_child_already_idle_for_child_timeout_is_not_timed_out_running(
     """Idle for the whole wait after its API call: a failure, not live work."""
     from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     forever = threading.Event()
 
     def _hang(self):
@@ -246,7 +246,7 @@ def test_child_already_idle_for_child_timeout_is_not_timed_out_running(
 def test_working_child_is_not_reaped_by_the_hang_ceiling(fleet_home, monkeypatch):
     from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.2)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.2)
     release = threading.Event()
 
     def _slow(self):
@@ -271,7 +271,7 @@ def test_late_result_is_durable_when_parent_steer_is_lost(
 ):
     from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _slow(self):
@@ -317,7 +317,7 @@ def test_async_batch_waits_for_timed_out_running_child(fleet_home, monkeypatch):
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
 
-    monkeypatch.setattr(dt, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _slow(self):
@@ -336,7 +336,7 @@ def test_async_batch_waits_for_timed_out_running_child(fleet_home, monkeypatch):
         "api_mode": None, "command": None, "args": None,
     }
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: child)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
 
     def _drain(timeout):
         deadline = time.monotonic() + timeout
@@ -375,7 +375,7 @@ def test_async_batch_waits_for_timed_out_running_child(fleet_home, monkeypatch):
 def test_accepted_steer_survives_late_completion(fleet_home, monkeypatch):
     from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _slow(self):
@@ -402,7 +402,7 @@ def test_accepted_steer_survives_late_completion(fleet_home, monkeypatch):
 def test_output_schema_validated_with_one_retry_on_late_path(fleet_home, monkeypatch):
     from agent.subagents import spawn as delegate_tool
 
-    monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
+    monkeypatch.setattr("agent.subagents.child_run._get_child_timeout", lambda: 0.3)
     release = threading.Event()
 
     def _answers(self):

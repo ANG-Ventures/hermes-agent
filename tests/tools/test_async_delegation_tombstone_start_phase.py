@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import Future
 
 import pytest
 
@@ -77,7 +78,7 @@ def test_terminal_tombstone_names_died_before_start_when_submission_never_landed
     class QueuingExecutor:
         def submit(self, fn):
             queued.append(fn)
-            return object()
+            return Future()
 
     monkeypatch.setattr(ad, "_get_executor", lambda workers: QueuingExecutor())
     monkeypatch.setattr(

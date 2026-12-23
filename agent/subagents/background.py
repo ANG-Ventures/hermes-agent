@@ -37,7 +37,7 @@ from persistence.authority.coordination import (
     DELEGATION_REPLAY_MAX_AGE_SECONDS, DELEGATION_TASK_FIELDS, OwnerStamp,
 )
 from persistence.authority.delegation_mirror import (
-    CanonicalCompletion, UndeliverableTerminal, same_completion_event as _same_completion_event,
+    DELIVERY_PARKED, CanonicalCompletion, UndeliverableTerminal, same_completion_event as _same_completion_event,
 )
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from storage_user_copy import error_type_name
@@ -156,7 +156,7 @@ def _max_async(value: Optional[int]) -> int:
     """None -> delegation.max_concurrent_children, the one bound every production caller already passes."""
     if value is not None:
         return value
-    from agent.subagents.config import _get_max_async_children
+    from agent.subagents.spawn import _get_max_async_children  # the dispatcher's own bound
     return _get_max_async_children()
 
 
@@ -310,7 +310,8 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
     """*delivery* ``delivered``: a unit whose every child waits on a promised automatic resume is recorded but never
     offered (restart recovery must not resurrect it). An event of the fork registry (``event_id``) is synced by its
     identity: a consumer may have accepted THIS event before the mirror write, and a late old token must not
-    acknowledge a new result."""
+    acknowledge a new result. An event without one keeps the row's receipt the same way; only a row a session
+    stop dropped takes the ledger's own write, which strips the retry promises."""
     event = redact_completion_event(event)
     if remote := worker_ledger():
         return remote.complete(event, redact_child_result(result), delivery)
@@ -318,6 +319,11 @@ def _persist_completion(event: dict[str, Any], result: dict[str, Any], *, delive
     with _DB_LOCK, _ledger() as store:
         if event.get("event_id"):
             return store.delegation_mirror.sync_completion(completion)
+        receipt = store.delegation_mirror.get_delegation_receipt(delegation_id=event["delegation_id"])
+        if receipt is not None and receipt.delivery_state != "dropped":
+            store.delegation_mirror.sync_completion(completion)
+            receipt = store.delegation_mirror.get_delegation_receipt(delegation_id=event["delegation_id"])
+            return receipt.delivery_state if receipt is not None else None
         return store.coordination.record_delegation_completion(
             delegation_id=event["delegation_id"], state=event.get("status", "completed"),
             completed_at=event.get("completed_at", time.time()), event=event, result=completion.result, delivery=delivery)
@@ -493,7 +499,8 @@ def recover_abandoned_delegations(*, invalid_ids: Optional[set[str]] = None) -> 
     # is still the one read here.
     with _ledger_reader() as reader:
         recovered = recovered_records(recovery_plan(reader.coordination.list_inflight_subagents(), alive))
-        recoveries, promised = _recoveries(reader.coordination, alive, recovered, settled)
+        recoveries, promised = _recoveries(reader.coordination, alive, recovered, settled,
+                                           receipt_of=reader.delegation_mirror.get_delegation_receipt)
     if not (recoveries or recovered):
         return 0
     with _DB_LOCK, _ledger() as store:
@@ -502,10 +509,10 @@ def recover_abandoned_delegations(*, invalid_ids: Optional[set[str]] = None) -> 
 
 
 def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, Any],
-                settled: frozenset = frozenset()) -> tuple[list[Any], set[str]]:
+                settled: frozenset = frozenset(), *, receipt_of: Callable[..., Any]) -> tuple[list[Any], set[str]]:
     """``(recoveries, promised ids)``: the ``unknown`` outcome of every ``running`` unit whose owner
     is gone, and the subagents among *recovered* the scheduler will report on (``boot_notice``). *settled*: units
-    whose outcome the fork registry owns."""
+    whose outcome the fork registry owns. A row *receipt_of* shows as already accepted (or parked) is never reopened."""
     from persistence import DelegationId
     from persistence.authority.coordination import DelegationRecovery
     from agent.subagents.resumable import continuable_of
@@ -521,6 +528,9 @@ def _recoveries(ledger, alive: Callable[[Any, Any], bool], recovered: dict[str, 
         if row.delegation_id in settled or alive(row.owner_pid, row.owner_started_at):
             continue
         delegation_id, last_state = row.delegation_id, row.state
+        receipt = receipt_of(delegation_id=delegation_id)
+        if receipt is not None and receipt.delivery_state in ("delivered", DELIVERY_PARKED):
+            continue
         task = row.task if isinstance(row.task, dict) else {}
         error = "Delegation owner exited before recording a terminal result; outcome unknown."
         recovered_results = _recovered_results(task, row.result, error)

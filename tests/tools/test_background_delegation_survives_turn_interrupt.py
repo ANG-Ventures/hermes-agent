@@ -154,7 +154,7 @@ def _patch_delegate(monkeypatch, child_body, provider="openrouter", base_url="ht
 
     monkeypatch.setattr(dt, "_build_child_agent", _registering_build_child)
     monkeypatch.setattr(dt, "_run_single_child", child_body)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     # ``child_body`` runs in THIS process: pin the in-gateway thread path.
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)
     return dt
