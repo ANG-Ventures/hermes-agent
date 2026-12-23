@@ -44,7 +44,7 @@ def test_strict_args_alone_does_not_refuse_an_undeclared_arg():
     """Upstream sets strict_args on every SDK plugin tool; there it means stricter coercion only."""
     reg = ToolRegistry()
     reg.register(name="probe", toolset="t", strict_args=True, handler=lambda args, **kw: "ran",
-                 schema={"name": "probe", "parameters": {"type": "object", "properties": {}}})
+                 schema={"name": "probe", "parameters": {"type": "object", "properties": {"goal": {"type": "string"}}}})
     assert reg.dispatch("probe", {"extra": 1}) == "ran"
 
 
