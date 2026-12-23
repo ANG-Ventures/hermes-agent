@@ -36,3 +36,20 @@ No conflicted file is left. Left to do: tests, name comparison against both side
 - gateway/response_filters.py (lane 41): keep is_internal_silence_response, strip_internal_silence_marker_lines,
   is_machinery_display_kind, internal_short_note_words, route_notice_muted, lifecycle_notice_muted.
 - agent/subagents/progress.py (lane 49): keep renders_failure_notice; run_turn_progress imports it from there.
+
+## Run 2 (msa2-2), parked by the operator before any test ran
+- Files done: all 10 lane files + 2 extra edits, UNCHANGED since run 1. Files left: none.
+- Tests run: NONE. No pytest run has graded these files yet.
+- Checked in run 2: merge fingerprint cfc9b604... matches; ruff F821/F811/F823 clean on the 11 changed .py files;
+  gateway.run_turn_runner, run_turn_progress, stream_consumer, stream_consumer_transport, rich_sent_store, runtime_footer import
+  in a scratch tree filled from the other lanes' -wip branches.
+- Still failing: `import gateway.run`. It is lane 32's file and has no wip branch; the scratch copy needs
+  legacy_lease_token_property, which gateway/turn_lease.py no longer exports there.
+- Scratch tools (never commit): attached to the card as lane09-scratch.tgz. Order, inside the staged merge:
+  scafA.py, uv sync, scaf4.py, autostub.py <modules>, fix821.py (then delete its three `from evals...` imports), patchgw.py
+  (then set `fb = bool(_paf._PENDING_FALLBACK.get()[0])` in it), upstream's side for agent/turn_context.py,
+  agent/conversation_loop.py, gateway/run_startup.py, gateway/run_notifications_update.py. Refetch parity/s3/* first: a pushed
+  lane 32 or 41 file replaces the stand-in.
+  In gateway/run_turn.py (lane 41) the scratch copy still has quiet_chrome, _api_text and session_id undefined.
+- testfiles.txt in the archive lists 273 test files that name these modules.
+- Left: tests, name comparison, ledger lane-09.md, lane-09.json, single final commit on parity/s3/lane-09 (without this file).
