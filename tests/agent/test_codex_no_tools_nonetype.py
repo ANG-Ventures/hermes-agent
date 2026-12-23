@@ -35,9 +35,6 @@ import pytest
 
 # Stub optional deps the parent module imports at top level — keeps this
 # test file runnable in the same environment as the existing Codex tests.
-sys.modules.setdefault("fire", types.SimpleNamespace(Fire=lambda *a, **k: None))
-sys.modules.setdefault("firecrawl", types.SimpleNamespace(Firecrawl=object))
-sys.modules.setdefault("fal_client", types.SimpleNamespace())
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -94,13 +91,10 @@ def test_build_kwargs_keeps_required_codex_fields_without_tools(transport, codex
     kwargs = _build_kwargs_no_tools(transport, codex_messages)
 
     assert kwargs["model"] == "gpt-5.5"
-    from agent.transports.codex import _CODEX_INSTRUCTIONS_STUB
-
-    assert kwargs["instructions"] == _CODEX_INSTRUCTIONS_STUB  # system prompt rides input[0] (t_cc446f44)
+    assert kwargs["instructions"] == "You are Hermes."  # only gpt-6.2+ moves the prompt into input
     assert kwargs["store"] is False
     assert isinstance(kwargs["input"], list)
-    assert [item["role"] for item in kwargs["input"]] == ["developer", "user"]
-    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "You are Hermes."}]
+    assert [item["role"] for item in kwargs["input"]] == ["user"]
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
