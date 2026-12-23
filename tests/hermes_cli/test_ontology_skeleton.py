@@ -107,12 +107,13 @@ def test_waits_of_cards_that_left_or_were_deleted_do_not_stay_open(home):
 
 
 def test_a_file_without_the_table_gets_no_trigger(home):
-    from hermes_cli.kanban_lifecycle_guards import sync_wait_triggers
+    from hermes_cli.kanban_lifecycle_guards import wait_trigger_changes
 
     conn = sqlite3.connect(":memory:", isolation_level=None)
     conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
-    sync_wait_triggers(conn, True)
-    conn.execute("INSERT INTO tasks VALUES ('t', 'blocked')")
+    assert wait_trigger_changes(conn, True) == {}
+    conn.execute("CREATE TABLE task_waits (id TEXT)")
+    assert set(wait_trigger_changes(conn, True)) == {f"tasks_wait_{t}" for t in ("insert", "enter", "leave", "delete")}
 
 
 # --- code that knows nothing of the records ------------------------------------------------------

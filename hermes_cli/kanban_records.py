@@ -96,10 +96,12 @@ def _guarded(conn: sqlite3.Connection, what: str, strict: bool, fn: Callable[[],
 def before_write(conn: sqlite3.Connection) -> None:
     """First thing in every ``write_txn``: the wait triggers follow ``records.waits`` BEFORE the status write they
     must see (or, switched off, must not see)."""
-    from hermes_cli.kanban_lifecycle_guards import sync_wait_triggers
+    from hermes_cli.kanban_lifecycle_guards import apply_wait_triggers, wait_trigger_changes
 
     mode = _modes(conn)["waits"]
-    _guarded(conn, "wait triggers", mode == "on", lambda: sync_wait_triggers(conn, mode != "off"))
+    changes = wait_trigger_changes(conn, mode != "off")
+    if changes:
+        _guarded(conn, "wait triggers", mode == "on", lambda: apply_wait_triggers(conn, changes))
 
 
 def on_event(conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict], *,

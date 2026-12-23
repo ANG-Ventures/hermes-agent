@@ -13,14 +13,9 @@ def install(conn: sqlite3.Connection) -> None:
     _apply(conn, _trigger_definitions())
 
 
-def sync_wait_triggers(conn: sqlite3.Connection, enabled: bool) -> None:
-    """Install or drop the ``task_waits`` triggers (``records.waits``; ontology D2). Off means absent, not idle.
-
-    They cover the writers that bypass the kernel verbs (dashboard, repair, import, an older process): a card that
-    enters ``blocked`` or ``scheduled`` with no open park wait gets an ``unknown`` one, a card that leaves those
-    statuses has its park waits released, and a deleted card's waits go with it. They cannot fail a status write: the
-    insert can violate no constraint. Installing them releases the park waits of cards that left while they were
-    absent; a card parked meanwhile gets its row from slice W1's backfill. A current receipt stays current."""
+def wait_trigger_changes(conn: sqlite3.Connection, enabled: bool) -> dict:
+    """``{trigger: SQL, or None to drop it}`` that brings the wait triggers to ``enabled``; ``{}`` = nothing to do.
+    One read. Off means absent, not idle."""
     have, tables = {}, set()
     for kind, name, sql in conn.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, 11) = 'tasks_wait_') "
@@ -31,13 +26,22 @@ def sync_wait_triggers(conn: sqlite3.Connection, enabled: bool) -> None:
             have[name] = sql
     # A file without the tables is not a migrated board yet: a trigger there would fail every status write.
     wanted = _wait_trigger_definitions() if enabled and len(tables) == 2 else {}
-    if have == wanted:
-        return
+    return {} if have == wanted else {**dict.fromkeys(have), **wanted}
+
+
+def apply_wait_triggers(conn: sqlite3.Connection, changes: dict) -> None:
+    """Install or drop the ``task_waits`` triggers (``records.waits``; ontology D2).
+
+    They cover the writers that bypass the kernel verbs (dashboard, repair, import, an older process): a card that
+    enters ``blocked`` or ``scheduled`` with no open park wait gets an ``unknown`` one, a card that leaves those
+    statuses has its park waits released, and a deleted card's waits go with it. They cannot fail a status write: the
+    insert can violate no constraint. Installing them releases the park waits of cards that left while they were
+    absent; a card parked meanwhile gets its row from slice W1's backfill. A current receipt stays current."""
     from hermes_cli import kanban_db_connect as kbc
 
     current = kbc._initialization_is_current(conn)
-    _apply(conn, {**dict.fromkeys(have), **wanted})
-    if wanted:
+    _apply(conn, changes)
+    if any(changes.values()):
         conn.execute("UPDATE task_waits SET state='released', closed_at=CAST(strftime('%s','now') AS INTEGER), "
                      "evidence='not parked when the triggers were installed' WHERE scope='park' AND state='open' "
                      f"AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_waits.task_id AND status IN {_PARKED})")
