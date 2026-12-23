@@ -43,11 +43,13 @@ def test_prune_keeps_a_registered_gateways_shell_after_a_clock_step(tmp_path, mo
         shell = int(wait_until(lambda: shell_pidfile.exists() and shell_pidfile.read_text().strip(),
                                timeout=20, what="registered gateway started its shell"))
         real_btime = psutil.boot_time()
-        monkeypatch.setattr(psutil._pslinux, "boot_time", lambda: real_btime + step)
         ancient = time.time() - 30 * 3600
         os.utime(lane, (ancient, ancient))
-
-        prune_scratch_dir(scratch)
+        # Only the prune sees the step: the fork's live-system guard identifies our children by
+        # create_time, so a step still in force would refuse the cleanup kills below.
+        with monkeypatch.context() as stepped:
+            stepped.setattr(psutil._pslinux, "boot_time", lambda: real_btime + step)
+            prune_scratch_dir(scratch)
 
         assert psutil.Process(shell).status() != psutil.STATUS_ZOMBIE, "the gateway's shell was killed"
         assert lane.exists(), "the entry the gateway's shell works in was deleted"
