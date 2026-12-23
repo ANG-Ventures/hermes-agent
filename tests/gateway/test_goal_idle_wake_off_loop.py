@@ -4,6 +4,8 @@ Live: ``GoalManager()`` was built on the loop, its ``SessionDB.get_meta`` waited
 another thread wrote, and the whole gateway loop stalled 60 s (Discord ack_stale, Matrix sync late).
 """
 import asyncio
+import contextlib
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -15,7 +17,6 @@ from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
 from hermes_cli.goals import manager as goals
-from tests.fixtures.storage_holder import raw_holder
 
 
 class _Adapter(BasePlatformAdapter):
@@ -81,10 +82,8 @@ async def test_idle_wake_scan_keeps_the_loop_responsive_while_another_thread_hol
     db = await asyncio.to_thread(goals._get_session_db)
     held, release = threading.Event(), threading.Event()
 
-    def _writer():  # another thread mid-write on the SessionDB lock
-        with db._lock:
-            held.set()
-            release.wait(5)
+    def _writer():  # another thread mid-write on the store's one writer
+        db.state_meta.transact(lambda _txn: (held.set(), release.wait(5)))
 
     writer = threading.Thread(target=_writer, daemon=True)
     writer.start()
@@ -112,15 +111,16 @@ async def test_goal_load_does_not_queue_behind_a_writer_holding_the_db_lock(rig)
     every in-process writer's BEGIN IMMEDIATE retry while another process held the write lock (4.05 s
     before a Discord send). Under WAL the committed read goes through the reader pool instead."""
     await asyncio.to_thread(_due_goal)
-    db = raw_holder(await asyncio.to_thread(goals._get_session_db))
-    if not db._wal_active:
+    db = await asyncio.to_thread(goals._get_session_db)
+    from persistence_assembly import profile_scope, store_location
+    with contextlib.closing(sqlite3.connect(store_location(profile_scope()))) as probe:
+        wal = probe.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    if not wal:
         pytest.skip("reader pool needs WAL on this filesystem")
     held, release = threading.Event(), threading.Event()
 
     def _writer():
-        with db._lock:
-            held.set()
-            release.wait(5)
+        db.state_meta.transact(lambda _txn: (held.set(), release.wait(5)))
 
     writer = threading.Thread(target=_writer, daemon=True)
     writer.start()
@@ -137,16 +137,16 @@ async def test_goal_load_does_not_queue_behind_a_writer_holding_the_db_lock(rig)
 async def test_idle_wake_scan_never_calls_get_meta_on_the_loop_thread(rig, monkeypatch):
     runner, adapter, received = rig
     await asyncio.to_thread(_due_goal)
-    meta = type((await asyncio.to_thread(goals._get_session_db)).state_meta)
+    db = await asyncio.to_thread(goals._get_session_db)
     loop_thread = threading.get_ident()
     threads = []
-    real = meta.get_committed
+    real = type(db.state_meta).get_committed
 
     def _spy(self, key):
         threads.append(threading.get_ident())
         return real(self, key)
 
-    monkeypatch.setattr(meta, "get_committed", _spy)
+    monkeypatch.setattr(type(db.state_meta), "get_committed", _spy)
     await runner._goal_idle_wake_scan()
     for task in list(getattr(adapter, "_session_tasks", {}).values()):
         await asyncio.wait_for(task, 2)
@@ -158,14 +158,13 @@ async def test_idle_wake_scan_never_calls_get_meta_on_the_loop_thread(rig, monke
 @pytest.mark.asyncio
 async def test_durable_claim_settle_runs_off_the_loop_thread(monkeypatch):
     import agent.subagents.background as ad
-    from gateway.run_notifications_ledger import settle_claims
+    from gateway import run_notifications_ledger as ledger
 
     loop_thread = threading.get_ident()
     calls = []
     monkeypatch.setattr(ad, "release_completion_delivery", lambda d, c: calls.append((d, c, threading.get_ident())))
     runner = object.__new__(GatewayRunner)
-    await settle_claims(runner._settle_durable_claim, [("release", "deleg-1", "claim-1")])
-    await settle_claims(runner._settle_durable_claim, [
-        ("release", "deleg-2", "claim-2"), ("release", "deleg-3", "claim-3")])
+    await ledger.settle_claims(runner._settle_durable_claim, [
+        ("release", "deleg-1", "claim-1"), ("release", "deleg-2", "claim-2"), ("release", "deleg-3", "claim-3")])
     assert [(d, c) for d, c, _ in calls] == [("deleg-1", "claim-1"), ("deleg-2", "claim-2"), ("deleg-3", "claim-3")]
     assert all(tid != loop_thread for _, _, tid in calls)

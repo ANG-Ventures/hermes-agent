@@ -126,7 +126,6 @@ def catalog_profile(monkeypatch):
                                                   "regional.inference-vendor.example.test"))
     providers.list_providers()  # discovery first, so the registration is not shadowed
     monkeypatch.setattr(providers, "_REGISTRY", providers._REGISTRY.copy())
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
     providers.register_provider(profile)
     return profile
 
@@ -182,12 +181,12 @@ def test_ignored_leftover_url_is_logged_by_host_once(monkeypatch, caplog):
 def auth_registry_rows():
     """Discovering a ``$HERMES_HOME`` profile writes its alias keys into the process-wide auth registry:
     put the stored rows back afterwards so no later test in the worker sees them."""
-    from hermes_cli.auth import PROVIDER_REGISTRY
+    import hermes_cli.auth  # the registry must exist before the snapshot
+    from hermes_cli import provider_seam
 
-    saved = list(dict.items(PROVIDER_REGISTRY))
+    generation = provider_seam.snapshot()
     yield
-    PROVIDER_REGISTRY.clear()
-    PROVIDER_REGISTRY.update(saved)
+    provider_seam._restore(generation)
 
 
 def test_user_codex_profile_keeps_its_proxy_through_its_aliases(monkeypatch, auth_registry_rows):

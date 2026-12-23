@@ -10,6 +10,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 from agent.auxiliary_client import clear_runtime_main
 from agent.error_classifier import FailoverReason
 from gateway.config import Platform
@@ -48,7 +49,7 @@ class RecordingAdapter:
 
 
 def make_agent(monkeypatch):
-    monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: [])
+    monkeypatch.setattr("tools.schemas.get_tool_definitions", lambda **kw: [])
     monkeypatch.setattr("run_agent.check_toolset_requirements", lambda *a, **kw: {})
     monkeypatch.setattr("run_agent.OpenAI", MagicMock())
     monkeypatch.setattr(
@@ -142,7 +143,7 @@ async def bind_delivery(agent, adapter):
         source=source,
         _run_still_current=lambda: True,
         _loop_for_step=asyncio.get_running_loop(),
-        _current_status_adapter=lambda: adapter,
+        _live_status_adapter=lambda: adapter,
         _status_chat_id=source.chat_id,
         _status_thread_metadata={"thread_id": "test-thread"},
     )
@@ -401,7 +402,7 @@ async def run_turn(owner, agent, adapter, user_config=None):
         resolve_display_setting=lambda *a: False,
         _run_still_current=lambda: True,
         _hooks_ref=SimpleNamespace(loaded_hooks=False),
-        _current_status_adapter=lambda: adapter,
+        _live_status_adapter=lambda: adapter,
         _status_chat_id="test-chat",
         _loop_for_step=asyncio.get_running_loop(),
     )
@@ -610,7 +611,7 @@ def test_warm_cache_blocked_recovery_keeps_fallback_effort(
         await _drain_scheduled_sends()
         old_model = agent.model
         adapter.messages.clear()
-        agent._rate_limited_until = time.monotonic() + 3600
+        agent._rate_limited_until = hermes_time.deadline_clock() + 3600
         for _ in range(2):
             result = await run_turn(owner, agent, adapter, config)
             assert agent.model == old_model

@@ -253,7 +253,7 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if f.name in NOT_CARRIED_FIELDS:
             continue
         if not f.init and f.name not in CARRIED_FLAGS:
-            continue   # process-local state ``event_kwargs`` never rebuilds; one is a set, which JSON refuses
+            continue  # process-local state ``event_kwargs`` never restores; some of it is not JSON
         value = getattr(event, f.name, None)
         if f.name == "message_type":
             value = getattr(value, "value", value)

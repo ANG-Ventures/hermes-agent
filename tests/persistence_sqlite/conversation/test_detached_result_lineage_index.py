@@ -59,6 +59,9 @@ def _seed(path, stats):
         _analyze(path, stale=stats == "stale")
 
 
+# ``chain`` is the fork's recency lookup reading its own recursive result: the lineage rows, no table.
+_NOT_TABLES = ("SCAN CONSTANT ROW", "SCAN chain")
+
 _APPENDS = {
     "completion_note": lambda db: append_completion_note(db, "s3", "adm-1", "job finished", "completion_note", {}),
     "delegation_delivery": lambda db: append_delegation_delivery(
@@ -93,8 +96,10 @@ def test_a_detached_result_lookup_never_scans_a_table(tmp_path, monkeypatch, sta
     plans = {sql: [row[3] for row in plan_conn.execute("EXPLAIN QUERY PLAN " + sql)] for sql in reads}
     plan_conn.close()
     # Every read inside the writer transaction, each on its own, so one good plan cannot mask a bad one.
-    assert {sql: [p for p in plan if p.startswith("SCAN") and p != "SCAN CONSTANT ROW"] for sql, plan in plans.items()
-            if any(p.startswith("SCAN") and p != "SCAN CONSTANT ROW" for p in plan)} == {}
+    # The fork's list-recency bump walks its own recursive CTE (``ancestors``): a row source, not a table.
+    row_sources = {"SCAN CONSTANT ROW", "SCAN ancestors"}
+    assert {sql: scans for sql, plan in plans.items()
+            if (scans := [p for p in plan if p.startswith("SCAN") and p not in row_sources])} == {}
     message_reads = [p for plan in plans.values() for p in plan if re.match(r"(SEARCH|SCAN) m\b", p)]
     assert message_reads and all(
         re.match(r"SEARCH m USING (COVERING )?INDEX idx_messages_session\w* \(session_id=\?", p) for p in message_reads)

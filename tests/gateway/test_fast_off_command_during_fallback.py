@@ -31,6 +31,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 import gateway.run as gateway_run
 import providers
 from agent import fast_mode
@@ -103,8 +104,8 @@ async def _command(runner, text):
 
 def _build(turn_route):
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
@@ -145,7 +146,7 @@ def _fall_back(agent):
             patch("agent.model_metadata.get_model_context_length", return_value=128_000):
         assert agent._try_activate_fallback() is True
     assert (agent.provider, agent.model) == ("openai-codex", "gpt-6.3-astra")
-    agent._rate_limited_until = time.monotonic() + 600  # primary cooldown holds the fallback
+    agent._rate_limited_until = hermes_time.deadline_clock() + 600  # primary cooldown holds the fallback
 
 
 def _wire_body(agent) -> dict:
@@ -237,8 +238,8 @@ def _wired_turn(runner, rungs, served="gpt-6.3-astra"):
 
     def build(**kwargs):
         with (
-            patch("model_tools.get_tool_definitions", return_value=[]),
-            patch("model_tools.check_toolset_requirements", return_value={}),
+            patch("tools.schemas.get_tool_definitions", return_value=[]),
+            patch("tools.schemas.check_toolset_requirements", return_value={}),
             patch("agent.process_bootstrap.OpenAI"),
             patch("agent.context_compressor.get_model_context_length", return_value=200_000),
         ):

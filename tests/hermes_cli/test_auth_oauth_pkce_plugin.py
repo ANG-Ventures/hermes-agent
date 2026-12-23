@@ -20,11 +20,13 @@ import pytest
 import hermes_cli.auth
 import providers
 from hermes_cli import auth_oauth_pkce_plugin as pkce
+from hermes_cli import provider_seam
 from hermes_cli.auth_constants import AuthError
 from providers import register_provider
 from providers.base import ProviderProfile
 from tests.providers.fake_pkce_idp import FakeIdP
 from tests.waiting import wait_until
+from tests.provider_generation import drop_providers
 
 
 def test_loopback_timeout_closes_listener_and_frees_port(monkeypatch, tmp_path):
@@ -93,6 +95,7 @@ def test_access_denied_cancels_neutrally_preserves_existing_accounts_and_never_l
         timeout_seconds=5.0,
     )
     handler = pkce.pkce_auth_handler(cfg)
+    generation = provider_seam.snapshot()
     register_provider(ProviderProfile(
         name=provider_name,
         auth_type="oauth_external",
@@ -101,8 +104,7 @@ def test_access_denied_cancels_neutrally_preserves_existing_accounts_and_never_l
         refresh_credential=pkce.pkce_refresh_credential(cfg),
     ))
     request.addfinalizer(lambda: (
-        providers._REGISTRY.pop(provider_name, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(provider_name, None),
+        provider_seam._restore(generation),
     ))
 
     # Pre-seed an existing signed-in account in the pool.
@@ -315,6 +317,7 @@ def test_desktop_oauth_router_generic_pkce_start_poll_submit_active_provider_and
             "account_email": state["email"],
         }
 
+    generation = provider_seam.snapshot()
     register_provider(ProviderProfile(
         name=provider_name,
         display_name="Example PKCE",
@@ -326,8 +329,7 @@ def test_desktop_oauth_router_generic_pkce_start_poll_submit_active_provider_and
         disconnect_account=disconnect_account,
     ))
     request.addfinalizer(lambda: (
-        providers._REGISTRY.pop(provider_name, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(provider_name, None),
+        provider_seam._restore(generation),
         hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS.discard(provider_name),
     ))
 
@@ -406,6 +408,7 @@ def test_refreshable_oauth_session_counts_as_configured_and_default_model_fallba
 
     oauth_slug = "test-unlisted-oauth"
     apikey_slug = "test-unlisted-apikey"
+    generation = provider_seam.snapshot()
     register_provider(ProviderProfile(
         name=oauth_slug,
         auth_type="oauth_external",
@@ -425,10 +428,7 @@ def test_refreshable_oauth_session_counts_as_configured_and_default_model_fallba
         fallback_models=("should-not-become-default",),
     ))
     request.addfinalizer(lambda: (
-        providers._REGISTRY.pop(oauth_slug, None),
-        providers._REGISTRY.pop(apikey_slug, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(oauth_slug, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(apikey_slug, None),
+        provider_seam._restore(generation),
         hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS.discard(oauth_slug),
         hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS.discard(apikey_slug),
     ))
@@ -541,6 +541,7 @@ def test_manual_pkce_submit_stays_pending_during_exchange_and_honors_cancellatio
         session = pkce.start_pkce_session(provider_name, cfg)
         return {"session": session, "on_complete": lambda tok: (persisted.append(dict(tok)), {})[1]}
 
+    generation = provider_seam.snapshot()
     register_provider(ProviderProfile(
         name=provider_name,
         display_name="Race PKCE",
@@ -550,8 +551,7 @@ def test_manual_pkce_submit_stays_pending_during_exchange_and_honors_cancellatio
         start_pkce_login=start_pkce,
     ))
     request.addfinalizer(lambda: (
-        providers._REGISTRY.pop(provider_name, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(provider_name, None),
+        provider_seam._restore(generation),
         hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS.discard(provider_name),
     ))
 

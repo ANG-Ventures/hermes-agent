@@ -8,7 +8,7 @@ from typing import Any
 
 def tool_search_scoped_names(agent) -> frozenset:
     try:
-        import model_tools
+        from tools import schemas as tool_schemas
         from tools import deferral as _ts
         from tools.registry import registry as _registry
     except Exception:  # pragma: no cover - import failure is a fail-closed safety net
@@ -25,7 +25,7 @@ def tool_search_scoped_names(agent) -> frozenset:
     if cached is not None and cached[0] == cache_key:
         return cached[1]
     try:
-        scoped_defs = model_tools.get_tool_definitions(
+        scoped_defs = tool_schemas.get_tool_definitions(
             enabled_toolsets=enabled,
             disabled_toolsets=disabled,
             quiet_mode=True,

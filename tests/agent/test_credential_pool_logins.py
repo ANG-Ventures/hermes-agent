@@ -3,21 +3,21 @@ from pathlib import Path
 
 import pytest
 
-import hermes_cli.auth
 import hermes_cli.auth_plugin_providers
 import providers
 from agent.credential_pool.logins import ExternalLogins
 from providers import ExternalProcess, ModelProvider
+from hermes_cli import provider_seam
 
 
 @pytest.fixture
 def cli_provider(request: pytest.FixtureRequest) -> ModelProvider:
     name = "test-external-logins"
+    generation = provider_seam.snapshot()
     provider = ModelProvider(name, ExternalProcess("synthetic-cli", args=("--stdio",)))
     provider.register()
     request.addfinalizer(lambda: (
-        providers._REGISTRY.pop(name, None),
-        hermes_cli.auth.PROVIDER_REGISTRY.pop(name, None),
+        provider_seam._restore(generation),  # the registries are additive facades: no pop
         hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS.discard(name),
     ))
     return provider

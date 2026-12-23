@@ -149,7 +149,8 @@ def test_pre_exhausted_relay_row_does_not_skip_same_route_retry(tmp_path, monkey
     calls = []
     out = arh._recover_rate_limit(
         pool, has_retried_429=False, error_context=None, api_key_hint="sk-relay",
-        credential_id="r1", rotate_and_swap=lambda *a: calls.append(a) or False)
+        credential_id="r1", rotate_and_swap=lambda *a: calls.append(a) or False,
+        model="m", base_url="")
     assert calls == [] and out == (False, True)
 
 

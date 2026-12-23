@@ -72,7 +72,7 @@ def _run(agent, streams):
     with (
         patch("run_agent.AIAgent._create_request_openai_client", return_value=mock_client),
         patch("run_agent.AIAgent._close_request_openai_client"),
-        patch("model_tools.handle_function_call", return_value='{"output": "ok"}') as hfc,
+        patch("tools.calls.handle_function_call", return_value='{"output": "ok"}') as hfc,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),

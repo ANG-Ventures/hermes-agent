@@ -274,6 +274,21 @@ def _reset_persistence() -> None:
             tui_srv._db_error = None
 
 
+def drop_from_provider_seam(seam: object, dropped: set[str], *extra: str) -> None:
+    """Fork: the provider tables are additive facades over one generation (no ``pop``), so the rows go by
+    rolling the generation back without them."""
+    gen = seam.current()
+    updates = {}
+    for name in ("PROVIDER_REGISTRY", "_PROVIDER_LABELS", *extra):
+        if name in seam.FACADES and dropped & set(gen[name]):
+            updates[name] = seam._freeze("dict", {k: v for k, v in gen[name].items() if k not in dropped})
+    if "CANONICAL_PROVIDERS" in seam.FACADES and any(p.slug in dropped for p in gen["CANONICAL_PROVIDERS"]):
+        updates["CANONICAL_PROVIDERS"] = seam._freeze(
+            "list", [p for p in gen["CANONICAL_PROVIDERS"] if p.slug not in dropped])
+    if updates:
+        seam._restore(seam._with(gen, updates))
+
+
 def _prune_layer_provider_slugs(prov_mod: object, layer_slugs: set[str]) -> None:
     mcs = sys.modules.get("hermes_cli.models_catalog_static")
     if mcs is None:
@@ -290,20 +305,21 @@ def _prune_layer_provider_slugs(prov_mod: object, layer_slugs: set[str]) -> None
     dropped = [slug for slug in candidates if slug not in keep]
     if not dropped:
         return
+    # The containers are ``provider_seam`` facades, which refuse removal at runtime: swap in a generation without them.
+    from hermes_cli import provider_seam
+
     dropped_set = set(dropped)
-    canon[:] = [p for p in canon if p.slug not in dropped_set]
-    cslugs = getattr(mcs, "_canonical_slugs", None)
-    if isinstance(cslugs, set):
-        cslugs.difference_update(dropped_set)
-    plabels = getattr(mcs, "_PROVIDER_LABELS", None)
-    if isinstance(plabels, dict):
-        for slug in dropped:
-            plabels.pop(slug, None)
-    auth_mod = sys.modules.get("hermes_cli.auth")
-    auth_reg = getattr(auth_mod, "PROVIDER_REGISTRY", None) if auth_mod is not None else None
-    if isinstance(auth_reg, dict):
-        for slug in dropped:
-            auth_reg.pop(slug, None)
+    gen = provider_seam.current()
+    kept: dict[str, object] = {}
+    for name in ("CANONICAL_PROVIDERS", "_canonical_slugs", "_PROVIDER_LABELS", "PROVIDER_REGISTRY"):
+        data = gen.get(name)
+        if isinstance(data, tuple):
+            kept[name] = tuple(p for p in data if p.slug not in dropped_set)
+        elif isinstance(data, frozenset):
+            kept[name] = data - dropped_set
+        elif data is not None:
+            kept[name] = types.MappingProxyType({k: v for k, v in data.items() if k not in dropped_set})
+    provider_seam._restore(provider_seam._with(gen, kept))
 
 
 def _reset_providers() -> None:

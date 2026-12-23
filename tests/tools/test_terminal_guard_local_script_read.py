@@ -50,7 +50,7 @@ def local_env(tmp_path):
     Using the real backend means the base code's `head -c` fallback produces its real
     verdicts here, so each test pins the verdict the shell-out reached AND asserts it is
     now reached without spawning anything."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     class _CountingLocal(LocalEnvironment):
         calls: list = []
@@ -70,9 +70,9 @@ def local_env(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _supervised(monkeypatch):
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
 
 
 def _block(command, env, *, env_type="local", cwd, workdir=None):

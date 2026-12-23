@@ -228,7 +228,7 @@ def test_no_gate_reads_the_static_host_rows_directly():
 def test_public_page_call_on_a_host_without_browser_public_is_not_the_rail(board, monkeypatch):
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     tid = _card()
     _placed(monkeypatch, board, tid, 1, "ci-box")
     out = json.loads(registry.dispatch("browser_navigate", {"url": "https://example.com"}, task_id="t"))

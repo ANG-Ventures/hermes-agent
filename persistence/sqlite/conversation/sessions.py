@@ -58,6 +58,7 @@ from ._store.sessions import (
     update_session_runtime_lock, update_session_tool_names, update_system_prompt,
 )
 from ._store.telegram import list_unlinked_telegram_sessions_for_user
+from ._store.title_search import search_session_ids_by_title
 from ._store.titles import (
     _resolve_title_conflict, get_next_title_in_lineage, get_session_by_title, get_session_title,
     get_session_title_source, resolve_session_by_title, sanitize_title, set_auto_title, set_session_title,
@@ -613,10 +614,11 @@ class SQLiteSessionRepository:
         with refusals(holder, session_id):
             set_session_yolo(holder, session_id, enabled)
 
-    def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str]) -> None:
+    def update_system_prompt(self, session_id: SessionId, system_prompt: Optional[str], *,
+                             static_prefix_len: Optional[int] = None) -> None:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            update_system_prompt(holder, session_id, system_prompt)
+            update_system_prompt(holder, session_id, system_prompt, static_prefix_len=static_prefix_len)
 
     def request_prompt_refresh(self, session_id: Optional[SessionId] = None) -> int:
         holder = self._store.holder()
@@ -995,6 +997,17 @@ class SQLiteSessionRepository:
                 exclude_sources=_listed(exclude_sources),
             )
         return tuple(_list_entry(holder, row) for row in rows)
+
+    def search_by_title(
+        self, text: str, *, limit: int = 20, include_archived: bool = True
+    ) -> tuple[SessionListEntry, ...]:
+        """Fork: sessions matching *text* by title, channel/thread name or platform, best first
+        (``_store.title_search``). This backend only: not a verb of the ``SessionRepository`` contract."""
+        holder = self._store.holder()
+        with refusals(holder):
+            rows = [get_session_rich_row(holder, sid) for sid in search_session_ids_by_title(
+                holder, text, limit=limit, include_archived=include_archived)]
+        return tuple(_list_entry(holder, row) for row in rows if row)
 
     def count_sessions(self, query: SessionCountQuery = SessionCountQuery()) -> int:
         holder = self._store.holder()

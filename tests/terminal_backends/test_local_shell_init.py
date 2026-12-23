@@ -196,7 +196,7 @@ class TestBackgroundSpawnShellInit:
         import types
         from unittest.mock import MagicMock
 
-        from tools.process_registry import ProcessRegistry
+        from terminal_backends.process_registry import ProcessRegistry
 
         captured = {}
 
@@ -218,11 +218,11 @@ class TestBackgroundSpawnShellInit:
         registry = ProcessRegistry()
         fake_ptyprocess = types.SimpleNamespace(PtyProcess=_FakePty)
         with patch(
-            "tools.environments.local._read_terminal_shell_init_config",
+            "terminal_backends.local._read_terminal_shell_init_config",
             return_value=config,
         ), patch.dict(sys.modules, {"ptyprocess": fake_ptyprocess}), \
-                patch("tools.process_registry._find_shell", return_value="/bin/zsh"), \
-                patch("tools.process_registry._is_supervised_gateway_process", return_value=False), \
+                patch("terminal_backends.process_registry._find_shell", return_value="/bin/zsh"), \
+                patch("gateway.systemd_scope._is_supervised_gateway_process", return_value=False), \
                 patch("subprocess.Popen", side_effect=fake_popen), \
                 patch("threading.Thread", return_value=MagicMock()), \
                 patch.object(registry, "_write_checkpoint"):

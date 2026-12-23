@@ -20,6 +20,7 @@ import httpx
 import openai
 import pytest
 
+import hermes_time
 import providers
 from agent import fast_mode
 from gateway.run_turn import GatewayTurnMixin
@@ -55,8 +56,8 @@ def _agent(rung_tier, mode="auto"):
     if rung_tier is not None:
         rungs[0]["service_tier"] = rung_tier
     with (
-        patch("model_tools.get_tool_definitions", return_value=[]),
-        patch("model_tools.check_toolset_requirements", return_value={}),
+        patch("tools.schemas.get_tool_definitions", return_value=[]),
+        patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
@@ -108,7 +109,7 @@ def _wire_body(agent) -> dict:
 
 
 def _cool_down(agent, on: bool):
-    agent._rate_limited_until = time.monotonic() + 600 if on else 0
+    agent._rate_limited_until = hermes_time.deadline_clock() + 600 if on else 0
 
 
 @pytest.mark.parametrize("mode", ["auto", "cold"])

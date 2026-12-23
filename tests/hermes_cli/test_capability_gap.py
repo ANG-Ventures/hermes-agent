@@ -244,6 +244,7 @@ def test_hook_b_out_of_scope_is_profile_toolset_with_null_requirement(fleet, mon
 def test_hook_b_check_fn_filtered_is_check_fn_unavailable_on_dispatcher_host(fleet, monkeypatch):
     from tools.registry import registry
     import tools.registry as reg
+    import tools.schemas  # noqa: F401  (loads the built-in tools)
     tid, _ = _card(monkeypatch)
     entry = registry.get_entry("computer_use")
     assert entry is not None and entry.check_fn is not None
@@ -296,9 +297,9 @@ def test_drill_shape_through_the_real_scope_branch(fleet, monkeypatch):
 
 
 def test_drill_shape_through_the_bridge_dispatch(fleet, monkeypatch):
-    import model_tools
+    from tools import calls as tool_calls
     tid, _ = _card(monkeypatch)
-    out = model_tools._dispatch_bridge_tool("tool_call", {"name": "computer_use", "arguments": {"action": "capture"}},
+    out = tool_calls._dispatch_bridge_tool("tool_call", {"name": "computer_use", "arguments": {"action": "capture"}},
                                             ["terminal", "file", "todo"], None)
     assert "is not available in this session" in out[0]
     (e,) = _events(tid)
@@ -575,11 +576,11 @@ def test_named_scope_reason_is_recorded_through_tool_executor(fleet, monkeypatch
 
 
 def test_named_scope_reason_is_recorded_through_bridge_dispatch(fleet, monkeypatch):
-    import model_tools
+    from tools import calls as tool_calls
     from tools import deferral as ts
     tid, _ = _card(monkeypatch)
     monkeypatch.setattr(ts, "out_of_scope_reason", lambda name: _NAMED)
-    out = model_tools._dispatch_bridge_tool("tool_call", {"name": "computer_use", "arguments": {"action": "capture"}},
+    out = tool_calls._dispatch_bridge_tool("tool_call", {"name": "computer_use", "arguments": {"action": "capture"}},
                                             ["terminal", "file", "todo"], None)
     assert _NAMED in out[0]
     (e,) = _events(tid)
@@ -615,7 +616,7 @@ def test_failed_onboard_load_is_retried(fleet, monkeypatch):
 _ALLOWED_EMITTER_CALLERS = {"tools/capability_gap_hooks.py"}
 _ALLOWED_HOOK_CALLERS = {
     "on_rail_absent": {"hermes_cli/kanban_worker_exit.py"},
-    "on_scope_block": {"agent/tool_executor.py", "model_tools.py"},
+    "on_scope_block": {"agent/tool_executor.py", "tools/calls.py"},
     "on_command_not_found": {"tools/terminal_tool_result.py"},
     "on_describe_not_found": {"tools/deferral.py"},
 }
