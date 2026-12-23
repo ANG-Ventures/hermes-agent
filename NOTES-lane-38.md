@@ -1,0 +1,3 @@
+lane 38 (t_7788695a) WIP
+done: agent/turn_tool_round.py agent/tool_guardrails.py agent/turn_explainers.py agent/turn_response_check.py agent/turn_failure_copy.py agent/turn_final_response.py agent/turn_tool_validation.py agent/turn_truncation.py agent/turn_response_intake.py
+left: agent/conversation_loop.py agent/tool_executor.py agent/turn_finalizer.py tests/agent/test_tool_call_guardrail_runtime.py tests/agent/test_tool_call_incremental_persistence.py tests/agent/test_turn_finalizer_final_response_persistence.py tests/agent/test_continuation_ceiling_wedge.py tests/agent/test_empty_response_recovery_persistence.py tests/agent/test_inline_edit_persistence.py tests/agent/test_kanban_stop.py
