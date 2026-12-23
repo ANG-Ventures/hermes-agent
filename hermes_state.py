@@ -187,11 +187,6 @@ def _held(method: "Any") -> "Any":
     return call
 
 
-@_held
-def _forward_to_fork(db: "_SessionDB", name: "str", *args: "Any", **kwargs: "Any") -> "Any":
-    return getattr(db._store.fork, name)(*args, **kwargs)
-
-
 # The store handles of writable stand-ins collected unclosed. A finalizer runs on whatever thread the collector does,
 # which can hold a lock the release takes (the handle's, the shared-backend cache's, the registry's, a path's lifecycle
 # lock, the read budget's, the WAL guard's), so it only puts the handle's stack here (SimpleQueue.put is safe in a
@@ -327,8 +322,6 @@ class _SessionDB:
         return released
 
     def __getattr__(self, name: "str") -> "Any":
-        if name in _FORK_METHODS:
-            return _functools.partial(_forward_to_fork, self, name)
         raise AttributeError(
             f"hermes_state.SessionDB has no attribute {name!r}: it carries only the methods the plugin guide lists; "
             f"use the storage interface instead ({_MIGRATION_GUIDE})"
@@ -582,6 +575,18 @@ class _SessionDB:
         if not prefix:
             return []
         return [(entry.key, entry.value) for entry in self._store.state_meta.list_prefix(prefix)]
+
+
+def _fork_method(name: "str") -> "Any":
+    def forward(self: "_SessionDB", *args: "Any", **kwargs: "Any") -> "Any":
+        return getattr(self._store.fork, name)(*args, **kwargs)
+    forward.__name__, forward.__qualname__ = name, f"_SessionDB.{name}"
+    return _held(forward)
+
+
+for _name in _FORK_METHODS:
+    setattr(_SessionDB, _name, _fork_method(_name))
+del _name
 
 
 def _hit_dict(hit: "Any", names: "tuple[str, ...]") -> "dict[str, Any]":

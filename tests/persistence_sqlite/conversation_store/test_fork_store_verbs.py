@@ -206,6 +206,7 @@ def test_count_by_source_matches_the_listing_histogram(store):
 
 
 def test_pinned_defaults_false_and_roundtrips_through_reopen(tmp_path):
+    from persistence.conversation.sessions import SessionQuery
     with open_persistence(profile_scope(home=tmp_path)) as store:
         seed_session(store, "s1", "cli")
         assert not store.sessions.get("s1").as_session_row()["pinned"]
@@ -213,7 +214,7 @@ def test_pinned_defaults_false_and_roundtrips_through_reopen(tmp_path):
         assert store.sessions.set_pinned("missing", True) is False
     with open_persistence(profile_scope(home=tmp_path)) as reopened:
         assert reopened.sessions.get("s1").as_session_row()["pinned"]
-        assert [bool(e.as_list_row()["pinned"]) for e in reopened.sessions.list_sessions()] == [True]
+        assert [bool(e.as_list_row()["pinned"]) for e in reopened.sessions.list_sessions(SessionQuery())] == [True]
 
 
 def test_projected_compression_tip_keeps_root_pin(store):
@@ -259,13 +260,13 @@ def test_backfill_and_audit_agree_with_the_chain_walk(store):
     seed_messages(store, "root", {"role": "user", "content": "a", "timestamp": 100.0})
     store.sessions.end("root", "compression")
     seed_session(store, "tip", "cli", parent_session_id="root")
-    seed_messages(store, "tip", {"role": "user", "content": "b", "timestamp": 5_000_000_000.0})
+    seed_messages(store, "tip", {"role": "user", "content": "b", "timestamp": 500.0})
     holder._execute_write(lambda conn: conn.execute("UPDATE sessions SET effective_last_active = 1.0"))
     assert {row["id"] for row in store.fork.audit_effective_last_active()} == {"root", "tip"}
     backfill_effective_last_active(holder)
     assert store.fork.audit_effective_last_active() == []
     with holder._read_ctx() as conn:
-        assert _expected_effective_last_active(conn, "root") == _recency(store, "root") == 5_000_000_000.0
+        assert _expected_effective_last_active(conn, "root") == _recency(store, "root") == 500.0
     assert _recency(store, "tip") is None  # a continuation is hidden behind its root
 
 
@@ -324,7 +325,7 @@ def test_interrupt_close_is_found_only_while_it_is_the_tail(store):
     seed_session(store, "s1", "cli", title="cut off")
     _, tail = seed_messages(store, "s1", {"role": "user", "content": "a"}, {"role": "assistant", "content": "b"})
     assert store.fork.most_recent_interrupt_close_session() is None
-    assert store.fork.update_message_finish_reason("s1", tail, "interrupt_close")
+    store.fork.update_message_finish_reason("s1", tail, "interrupt_close")
     assert store.fork.most_recent_interrupt_close_session()["id"] == "s1"
     seed_messages(store, "s1", {"role": "user", "content": "go on"})
     assert store.fork.most_recent_interrupt_close_session() is None

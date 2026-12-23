@@ -77,7 +77,7 @@ def test_open_db_default_retries_a_transient_lock_on_the_wal_pragma(monkeypatch,
         return real_apply(conn, **kwargs)
 
     monkeypatch.setattr(sqlite_support, "apply_wal_with_fallback", flaky)
-    monkeypatch.setattr(sqlite_util.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(sqlite_support.time, "sleep", lambda _s: None)
     conn = sqlite_util.open_db(tmp_path / "race.db", db_label="race.db")
     try:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"

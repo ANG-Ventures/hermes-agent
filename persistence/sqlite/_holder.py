@@ -475,7 +475,10 @@ class StoreHolder:
         self._read_open_failed_at = 0.0
         self._wal_active, self._write_count = False, 0
         # A kanban worker's transcript writes give up before the dispatcher's reaper kills it (t_bd57a584).
-        self._TRANSCRIPT_WRITE_PATIENCE_S = _transcript_write_patience_s(self._TRANSCRIPT_WRITE_PATIENCE_S)
+        # Set on the instance only then: everywhere else the class value stays the one to read and to patch.
+        patience_s = _transcript_write_patience_s(self._TRANSCRIPT_WRITE_PATIENCE_S)
+        if patience_s != self._TRANSCRIPT_WRITE_PATIENCE_S:
+            self._TRANSCRIPT_WRITE_PATIENCE_S = patience_s
         # Periodic PASSIVE checkpoint runs on its OWN connection, off self._lock, in one background thread
         # (single-flight via _ckpt_lock; lock order _ckpt_lock -> _lock). Measured 2026-10-25 on the live
         # gateway: run under self._lock it held every writer for >=42 s on a 6.25 GB state.db.
