@@ -143,6 +143,11 @@ def test_every_printer_shows_a_native_amount_as_an_estimate(store, monkeypatch):
     assert commands.handle_cost("top").count("$1.2228 (estimated)") == 3
     session = commands.handle_cost("session")
     assert "over 4 turns" in session and "includes 3 Duet turn(s) whose amount is an estimate" in session
+    # two different amounts for one message: the turn has no amount, so there is none to call an estimate
+    clash = [native, dict(native, spent_usd="9")]
+    _duet_turn(store, "clash", clash, None, "unknown", ts_end=now)
+    assert last() == "• Turn Cost: n/a (unknown)" and "• Turn Cost: n/a\n" in commands.handle_cost("")
+    assert "includes 3 Duet" in commands.handle_cost("session")
 
 
 # ----------------------------------------------------------------------------------------- pricing

@@ -205,11 +205,12 @@ def render_card(record: TurnRecord, threshold_usd: float) -> str:
     dt = datetime.fromtimestamp(record.ts_end or record.ts_start or 0, tz=_PT)
     session = _session_line(record.platform, record.chat_id, record.chat_name)
     latency = round(record.latency_s)
+    estimated = " (estimated)" if record.cost_usd is not None and has_derived(record.cost_receipts) else ""
 
     return "\n".join(
         [
             "💸 Spending Alert",
-            f"• Turn Cost: {_money(record.cost_usd)}{' (estimated)' if has_derived(record.cost_receipts) else ''}",
+            f"• Turn Cost: {_money(record.cost_usd)}{estimated}",
             f"• Threshold: {_money(threshold_usd)}",
             f"• API Calls: {record.api_calls}",
             f"• Tool Calls: {len(record.tools)} ({tools_summary(record.tools)})",

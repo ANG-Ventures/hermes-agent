@@ -49,7 +49,8 @@ def _fmt_usd(value: Any) -> str:
 
 def _turn_usd(turn: dict) -> str:
     """A turn's cost, marked when it holds a derived Duet amount (t_14b3878d)."""
-    return _fmt_usd(turn.get("cost_usd")) + (" (estimated)" if has_derived(turn.get("cost_receipts_json")) else "")
+    cost = turn.get("cost_usd")
+    return _fmt_usd(cost) + (" (estimated)" if cost is not None and has_derived(turn.get("cost_receipts_json")) else "")
 
 
 def _field(record: dict, *names: str, default: Any = "") -> Any:

@@ -2124,7 +2124,7 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
         "max_turn": dict(max_row) if max_row else None,
         "subagent_count": len(sub_rows),
         "subagent_usd": sub_total,
-        "derived_count": sum(has_derived(r["cost_receipts_json"]) for r in rows),
+        "derived_count": sum(r["cost_usd"] is not None and has_derived(r["cost_receipts_json"]) for r in rows),
     }
 
 
