@@ -2,8 +2,10 @@
 
 Default (no override anywhere): a WARM wake is a fork of the live parent on the parent's model
 (Ace msg 1573512367600308385). A COLD wake (the home chat has no live agent) has no prompt cache to
-reuse: it is a fresh child on the written brief, on the ``opus`` slot (:func:`cold_route`; Ace msg
-1585300001263718491). Its route-only parent is built on that route, so "the parent" below is Opus there.
+reuse: it is a fresh child on the written brief, on the parent's route, except that a flagship parent
+(Fable, Mythos, Astra) is swapped for the ``opus`` slot (:func:`cold_route`; Ace msg 1585300001263718491).
+An override wins over that swap: it is read against the home session's own lane, and a cold wake with no
+usable Opus lane still runs its override.
 
 Precedence, first set wins:
 
@@ -201,14 +203,20 @@ def resolve_route(value: Any, parent_provider: Optional[str], *, source: str = "
 COLD_WAKE_SLOT = "opus"
 
 
-def cold_route(model: Any, runtime: dict, chain: Optional[list]) -> tuple[Any, dict, Optional[list]]:
+class NoColdLane(RuntimeError):
+    """A flagship session's cold wake has no usable Opus lane; it is never run on the flagship."""
+
+
+def cold_route(model: Any, runtime: dict, chain: Optional[list],
+               live_routing: Any = None) -> tuple[Any, dict, Optional[list]]:
     """``(model, runtime, chain)`` of a cold wake, from the home session's (t_fdefac57).
 
-    The model is the ``opus`` slot, on the session's own lane when that lane runs the same vendor and
-    does not refuse the id, else on the lane ``model.aliases`` names for ``opus``. The chain is the
-    gateway's, re-aimed at the slot like any pinned child's, minus every flagship rung (Fable, Mythos,
-    Astra). With no usable Opus lane the session's model runs it, unless that is a flagship: then this
-    raises and the wake fails to the home like any dispatch failure. A home with no ``opus`` slot is unchanged.
+    Only a flagship session (Fable, Mythos, Astra) is re-routed; any other model is returned unchanged.
+    The re-routed model is the ``opus`` slot, on the session's own lane when that lane runs the same
+    vendor and does not refuse the id, else on the lane ``model.aliases`` names for ``opus`` (not while
+    provider routing filters are configured: the other lane would drop them). The chain is the gateway's,
+    re-aimed at the slot like any pinned child's, minus every flagship rung. With no usable Opus lane this
+    raises :class:`NoColdLane`. A home with no ``opus`` slot is unchanged.
     """
     from hermes_cli.fallback_config import remodel_chain_for_child
     from hermes_cli.model_normalize import detect_vendor
@@ -216,7 +224,7 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list]) -> tuple[Any, d
     from hermes_cli.model_registry import resolve, slot_resolve
 
     model_id, slot = slot_resolve(COLD_WAKE_SLOT)
-    if not slot:
+    if not slot or not flagship_model_match(model, {}):
         return model, runtime, chain
 
     def lane_of(rt: dict) -> str:
@@ -225,13 +233,11 @@ def cold_route(model: Any, runtime: dict, chain: Optional[list]) -> tuple[Any, d
     same_vendor = detect_vendor(str(slot_resolve(model)[0] or "")) == detect_vendor(model_id)
     if not (same_vendor and resolve(lane_of(runtime), model_id, resolve_aliases=False).ok):
         try:
+            _refuse_if_filtered(None, live_routing)
             runtime = _configured_slot_runtime(model_id)
         except Exception as exc:
-            why = f"cold wake: no usable lane for the {slot} slot ({exc})"
-            if flagship_model_match(model, {}):
-                raise RuntimeError(f"{why}; not run on {shown(model)}") from exc
-            logger.warning("%s; running on the session's %s", why, shown(model))
-            slot = model
+            raise NoColdLane(f"cold wake: no usable lane for the {slot} slot ({exc}); "
+                             f"not run on {shown(model)}") from exc
     if chain:
         chain = [rung for rung in remodel_chain_for_child(
             chain, child_provider=lane_of(runtime), child_model=slot, owner="cold wake") or []
@@ -247,9 +253,7 @@ def _configured_slot_runtime(model_id: str) -> dict:
     alias = _load_direct_aliases()[0].get(COLD_WAKE_SLOT)
     if alias is None or not alias.provider:
         raise Unusable(f"model.aliases names no lane for {COLD_WAKE_SLOT}")
-    runtime = dict(_resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id))
-    runtime.pop("model", None)
-    return runtime
+    return _resolve_runtime_agent_kwargs_for_provider(alias.provider, target_model=model_id)
 
 
 def delegate_kwargs(route: Optional[dict], mode: str) -> dict:

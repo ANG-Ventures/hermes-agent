@@ -1,4 +1,5 @@
-"""t_fdefac57 (owner ruling 2026-12-23): a COLD wake child runs on the ``opus`` slot, a warm fork on its parent's model.
+"""t_fdefac57 (owner ruling 2026-12-23): a flagship chat's COLD wake runs on the ``opus`` slot; a warm fork, and a
+cold wake of any other chat, on the chat's model; an operator override wins over the swap.
 
 Cold = the owning chat has no live agent, so there is no prompt cache to reuse. Both cases go through
 ``resolve_parent`` and the real child builder; only the network and the credential reads are replaced.
@@ -19,7 +20,7 @@ from tools.delegate_tool import _build_child_agent
 pytestmark = pytest.mark.usefixtures("no_endpoint_probes")
 
 OPUS, FABLE = "claude-opus-5-6", "claude-fable-5-2"
-SLOTS = {"opus": OPUS, "fable": FABLE, "mythos": "claude-mythos-5-2", "sol": "gpt-6.2-sol", "astra": "gpt-6.3-astra"}
+SLOTS = {"opus": OPUS, "sonnet": "claude-sonnet-5-2", "fable": FABLE, "mythos": "claude-mythos-5-2", "sol": "gpt-6.2-sol", "astra": "gpt-6.3-astra"}
 CATALOG = {"claude-alr": (OPUS, FABLE), "claude-btpr": (OPUS, FABLE), "fable-only": (FABLE,), "cpa": ("gpt-6.2-sol",)}
 # The root config's shape: Fable rungs first, then Opus, then Sol; plus the flagships that must never serve a cold wake.
 CHAIN = [{"provider": "claude-dtlr", "model": "fable"}, {"provider": "claude-btpr", "model": "fable"},
@@ -33,6 +34,7 @@ def _registry(monkeypatch):
     from gateway import kanban_owner_wake as owner
     from hermes_cli import model_registry, model_switch
 
+    monkeypatch.setattr("gateway.kanban_wake_child_route.read_provider_routing", lambda: None)
     monkeypatch.setattr(model_registry, "slot_view", lambda: dict(SLOTS))
     monkeypatch.setattr(model_registry, "catalog_for", lambda p, **_k: CATALOG.get(p, ()))
     monkeypatch.setattr(model_switch, "_load_direct_aliases", lambda *_a: (
@@ -76,7 +78,7 @@ def test_cold_wake_of_a_flagship_parent_starts_its_child_on_the_opus_slot(model)
     assert chain == [("claude-dtlr", "opus"), ("claude-alr", "opus"), ("cpa", "sol")]
 
 
-@pytest.mark.parametrize("model,provider", [("sol", "cpa"), ("astra", "cpa"), (FABLE, "fable-only")])
+@pytest.mark.parametrize("model,provider", [("astra", "cpa"), (FABLE, "fable-only")])
 def test_a_session_lane_without_opus_uses_the_configured_opus_lane(monkeypatch, model, provider):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime)
     assert _cold_child(_runner(model, provider))[:2] == ("claude-alr", OPUS)
@@ -94,11 +96,64 @@ def test_warm_fork_of_the_same_fable_parent_still_starts_on_fable():
         live.close()
 
 
-def test_no_opus_lane_never_runs_a_flagship_and_keeps_any_other_model(monkeypatch):
-    def dead(*_a, **_k):
-        raise RuntimeError("no credentials")
+@pytest.mark.parametrize("model,provider,ran", [("sol", "cpa", "gpt-6.2-sol"), ("sonnet", "claude-btpr", "claude-sonnet-5-2")])
+def test_cold_wake_of_a_non_flagship_chat_keeps_its_model_lane_and_chain(model, provider, ran):
+    assert _cold_child(_runner(model, provider)) == (provider, ran, [(r["provider"], r["model"]) for r in CHAIN])
 
-    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", dead)
-    with pytest.raises(RuntimeError, match="opus"):   # becomes the claim's "dispatch failed" line to the home
-        _resolve(_runner("astra", "cpa"))
-    assert _cold_child(_runner("sol", "cpa"))[:2] == ("cpa", "gpt-6.2-sol")
+
+def _dead(*_a, **_k):
+    raise RuntimeError("no credentials")
+
+
+def _dispatched(monkeypatch, runner, *, card=None, wake_child=None):
+    """``(children started, failure reasons)`` of one cold wake through the real dispatcher; every child fails."""
+    from gateway import kanban_wake_child_route as wcr
+    from tools import delegate_tool
+
+    children, reasons = [], []
+    claim = {"key": "c1", "task_id": "t_1", "delegation_id": "d1", "home_sid": HOME.session_id, "wake_model": card}
+
+    class State:
+        def get_claim(self, _key):
+            return dict(claim)
+
+        def update_claim(self, _key, unless_state=(), **kw):
+            claim.update(kw)
+            return dict(claim)
+
+    async def fail(_runner, _entry, reason, _state, **_kw):
+        reasons.append(reason)
+
+    def delegate(**kw):
+        parent = kw["parent_agent"]
+        children.append((kw.get("provider") or parent.provider, kw.get("model") or parent.model))
+        return '{"results": [{"status": "failed", "error": "stop here"}]}'
+
+    monkeypatch.setattr(wcr, "_delegation_cfg", lambda: {"boomerang": {"wake_child": wake_child or {}}})
+    monkeypatch.setattr(delegate_tool, "delegate_task", delegate)
+    monkeypatch.setattr(ah, "build_goal", lambda _entry: "read the card")
+    monkeypatch.setattr(ah, "ledger_append", lambda *_a, **_k: None)
+    monkeypatch.setattr(ah, "_fail", fail)
+    asyncio.run(ah._run_entry_scoped(runner, dict(claim), State()))
+    return children, reasons
+
+
+@pytest.mark.parametrize("override", [{"card": "sol"}, {"wake_child": {"model": "sol"}}])
+@pytest.mark.parametrize("opus_lane", ["works", "dead"])
+def test_an_override_wins_over_the_cold_swap(monkeypatch, override, opus_lane):
+    """The override is read against the chat's own lane (cpa), not Opus's. The child fails here, so the rerun
+    shows too: on Opus, and none at all (never the flagship) when no Opus lane works."""
+    works = opus_lane == "works"
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime if works else _dead)
+    children, _reasons = _dispatched(monkeypatch, _runner("astra", "cpa"), **override)
+    assert children == [("cpa", "gpt-6.2-sol")] + ([("claude-alr", OPUS)] if works else [])
+
+
+@pytest.mark.parametrize("why", ["no credentials", "provider routing filters are configured"])
+def test_a_flagship_wake_with_no_usable_opus_lane_starts_no_child(monkeypatch, why):
+    runner = _runner("astra", "cpa")
+    filtered = why != "no credentials"   # another lane would send the brief without the filter
+    runner._provider_routing = {"data_collection": "deny"} if filtered else {}
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", _runtime if filtered else _dead)
+    children, [reason] = _dispatched(monkeypatch, runner)
+    assert children == [] and why in reason and "not run on astra" in reason
