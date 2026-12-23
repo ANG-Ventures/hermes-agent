@@ -89,7 +89,7 @@ def test_recovery_that_replaces_the_result_keeps_its_handed_back_steer(capsys):
     first = {"final_response": "", "failed": True, "failure_reason": "timeout", "messages": [],
              "pending_steer": "steer from the failed turn"}
 
-    def recover(run_turn, current, emit):
+    def recover(run_turn, current, emit, persist_pending):
         run_turn("continue")
 
     with patch("agent.kanban_turn_recovery.recover_failed_kanban_turns", recover):
