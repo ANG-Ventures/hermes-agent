@@ -33,7 +33,7 @@ from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.thread_context import propagate_context_to_thread
 from tools import async_delegation_store as _store
 from tools.async_delegation_worker import worker_ledger, require_ledger_owner
-from tools.delegation_redaction import redact_child_result, redact_completion_event
+from tools.delegation_redaction import redact_child_result, redact_completion_event, unwrap_parent_copies
 
 logger = logging.getLogger(__name__)
 
@@ -322,20 +322,20 @@ def _same_completion_event(persisted: Optional[dict[str, Any]], event: dict[str,
 
 
 class _Unarchivable(dict):
-    """A redacted projection of a result JSON could not preserve exactly. A dict SUBCLASS on purpose:
-    ``_store.exact_json_archive`` accepts plain dicts only, so the projection is delivered but never
-    stored as if it were the exact result."""
+    """Stands for a result JSON cannot preserve exactly. A dict SUBCLASS on purpose:
+    ``_store.exact_json_archive`` accepts plain dicts only, so it is never stored as the exact result."""
 
 
 def _redacted_for_archive(result: Any) -> Any:
-    """The forced secret projection a persisted copy carries (``delegation_redaction`` policy), keeping the
-    archive contract: redaction coerces tuples and non-string keys into JSON shapes, so a result that was
-    not exactly archivable before it stays unarchivable after it."""
-    if not isinstance(result, dict):
-        return result
-    exact = _store.exact_json_archive(result) is not None
-    cleaned = redact_child_result(result)
-    return cleaned if exact else _Unarchivable(cleaned)
+    """The forced secret projection a persisted copy carries (``delegation_redaction`` policy). The result is
+    untrusted runner output: redaction reads the exact JSON archive of it, never the runner's own objects,
+    and a result with no exact archive has none after redaction either."""
+    if result is None:
+        return None
+    archived = _store.exact_json_archive(unwrap_parent_copies(result))
+    if archived is None:
+        return _Unarchivable()
+    return redact_child_result(archived) if isinstance(archived, dict) else archived
 
 
 def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> None:
@@ -2418,8 +2418,8 @@ def _finalize(
             if registry_path is not None
             else _record_profile_home(snapshot)
         )
-        # The canonical outbox is a persisted copy, and its payload is also what gets queued.
-        result = _redacted_for_archive(result)
+        # The canonical outbox is a persisted copy, and its payload is also what gets queued: the store
+        # redacts both, after it has turned the untrusted runner result into plain JSON.
         payload = _store.append_terminal(
             delegation_id, expected_attempt, result, status, profile_home=profile_home)
         if payload is None:

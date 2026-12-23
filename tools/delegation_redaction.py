@@ -71,6 +71,22 @@ def parent_copy(text: str, forced: str) -> str:
     return carrier
 
 
+def unwrap_parent_copies(value: Any) -> Any:
+    """``value`` with every parent copy replaced by its plain forced text. Only plain dicts and lists are
+    rebuilt: any other shape reaches the exact-archive check as it is. The value is untrusted runner output,
+    so a level that cannot be rebuilt (a hostile key, runaway nesting) is returned unchanged."""
+    try:
+        if type(value) is _ParentCopy:
+            return value.forced
+        if type(value) is dict:
+            return {key: unwrap_parent_copies(item) for key, item in value.items()}
+        if type(value) is list:
+            return [unwrap_parent_copies(item) for item in value]
+    except Exception:  # health: allow BLE001 -- runner-controlled __hash__/__eq__ may raise anything
+        pass
+    return value
+
+
 def redact_child_text(text: Any, *, force: bool = True) -> str:
     """Scrub one child-produced string. ``force=False`` honours the user's opt-out."""
     if isinstance(text, _ParentCopy):  # already projected; forced sinks take the pre-trim projection
