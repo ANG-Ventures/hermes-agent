@@ -124,6 +124,12 @@ class NtfyAdapter(BasePlatformAdapter):
     MAX_MESSAGE_LENGTH = MAX_MESSAGE_LENGTH
     serial_receive_loop = True  # the stream loop awaits each message before reading the next line
 
+    @property
+    def message_len_fn(self):
+        """UTF-8 bytes, the unit ``send`` cuts at: a prompt measured in characters could lose its middle
+        and still offer ``/approve``."""
+        return lambda text: len(text.encode("utf-8"))
+
     def __init__(self, config: PlatformConfig):
         super().__init__(config=config, platform=Platform("ntfy"))
         extra = config.extra or {}

@@ -119,6 +119,18 @@ def test_a_long_backtick_run_never_leaves_the_fence_open_past_the_cut(command, p
     assert pending.card_deny_only is True
 
 
+def test_ntfy_counts_bytes_so_a_command_it_would_cut_is_never_offered_for_approval(pending):
+    """Fork: ntfy cuts at 4096 BYTES and keeps head and tail. 3,000 two-byte characters pass a character
+    count, and the send then drops the middle of the command while the prompt still says ``/approve``."""
+    adapter, wire = _ntfy()
+    adapter.pause_typing_for_chat = lambda _c: None
+    _render(adapter, "echo " + "é" * 3000 + " " + TAIL)
+    delivered = wire[-1]
+    assert "characters omitted" not in delivered
+    assert "/approve" not in delivered and "/deny" in delivered and "Preview shortened" in delivered
+    assert pending.card_deny_only is True
+
+
 @pytest.mark.parametrize("make", [_photon, _ntfy, _line], ids=["photon", "ntfy", "line"])
 def test_command_that_fits_only_beside_deny_is_shown_whole_and_not_called_shortened(make, pending):
     """One character too long for every choice, short enough for Deny alone: the whole command is
