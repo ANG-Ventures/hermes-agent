@@ -20,14 +20,9 @@ if TYPE_CHECKING:
     from hermes_cli.kanban_db import Event
 
 # The three plain modes are the only STORED modes.
-from hermes_cli.kanban_constants import NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
+from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
 # Modes that start an agent turn in the subscriber's session.
 NOTIFY_WAKE_MODES = ("notify+wake", "wake")
-# Boomerang wake level (t_7be18632): accepted on a REQUEST only. The level lives on
-# ``tasks.boomerang_wake``; the row is stored as the plain wake mode, so a gateway that
-# predates the level still wakes on it (Apollo F-1: no stored mode an old notifier
-# cannot read).
-BOOMERANG_REQUEST_MODES = {"notify+boomerang": "notify+wake", "boomerang": "wake"}
 
 
 def card_level(boomerang_wake: Any, subs: list) -> str:

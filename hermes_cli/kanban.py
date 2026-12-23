@@ -23,6 +23,7 @@ from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
 kbd = Module("hermes_cli.kanban_db_dispatch")
 from hermes_cli import kanban_db_workspace as kbw
@@ -605,20 +606,6 @@ def _linear_out(conn) -> Any:
 
 
 # --- Handlers ---
-
-# Status/ownership subcommands policed by the home-session guard
-# (kanban_db.check_home_session). Runtime actions (dispatch, daemon, gc,
-# heartbeat) are deliberately absent: they are the execution lane. ``claim``
-# is guarded: the verb is chat-reachable and a foreign claim would hold the
-# home card's lease (the assignee / its dispatched worker stay exempt).
-_HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
-    "claim", "complete", "block", "unblock", "archive", "assign", "reassign",
-    "reclaim", "set-model", "priority", "edit", "update", "promote", "triage-resolve",
-    "schedule", "requeue", "reopen", "reopen-review", "request-review",
-    "request-changes", "link", "unlink", "specify", "decompose", "workspace",
-    "rehome", "sendback",
-})
-
 
 # The invoking chat session when the CLI runs IN-PROCESS for a gateway
 # ``/kanban`` slash command. The gateway passes it explicitly to

@@ -50,12 +50,89 @@ VALID_SORT_ORDERS: dict[str, str] = {
 # (default); "notify+wake" = send AND wake the destination agent; "wake" = wake only.
 NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
+# Dependency edge kinds (why each exists: ``kanban_db``).
+LINK_KIND_BLOCKS = "blocks"
+LINK_KIND_DERIVED_FROM = "derived-from"
+LINK_KIND_AFTER_MERGE = "after-merge"
+VALID_LINK_KINDS = {LINK_KIND_BLOCKS, LINK_KIND_DERIVED_FROM, LINK_KIND_AFTER_MERGE}
+DEFAULT_LINK_KIND = LINK_KIND_BLOCKS
+
+# Per-card harness brain spellings (``kanban_db.normalize_card_brain`` validates).
+CARD_BRAIN_ALLOWED = (
+    "clrf | clxf-<N> | dtlrf | dtlxf-<N> | alrf | cliproxy:<model> | openrouter:<model>"
+)
+
+# Who is minting a card (``kanban_db.classify_create_origin``).
+CREATE_ORIGIN_WORKER = "worker"
+CREATE_ORIGIN_CRON = "cron"
+CREATE_ORIGIN_GATEWAY = "gateway"
+CREATE_ORIGIN_HAND = "hand"
+CREATE_ORIGIN_SCRIPT = "script"
+
+# What sent an operator send-back back (request_changes ``operator_kind``).
+OPERATOR_KIND_HUMAN = "human"
+OPERATOR_KIND_MACHINE = "machine"
+OPERATOR_KINDS: tuple[str, ...] = (OPERATOR_KIND_HUMAN, OPERATOR_KIND_MACHINE)
+
+# ``--takeover`` on these verbs ADOPTS the card: the taking session becomes its
+# home (children and pings follow). Other verbs stay a one-off foreign action;
+# ``edit --session <sid>`` re-homes without a status change. ``--operator``
+# never re-homes (it applies a relayed ruling, it does not adopt). ``complete``
+# is terminal, so it never adopts either. Sweep actors (cron sessions,
+# delegate children) never re-home: see ``kanban_db._can_adopt_home``.
+REHOME_ON_TAKEOVER_ACTIONS: frozenset[str] = frozenset({
+    "assign", "unblock", "promote", "reclaim", "triage-resolve",
+})
+
+#: Statuses a human may resolve a ``triage`` card into. Deliberately does NOT
+#: include ``ready`` — routing straight into the work pool would re-arm the very
+#: unblock→re-block spin the escalation exists to stop. ``todo`` goes through
+#: ``recompute_ready``, so parent gating still applies.
+TRIAGE_RESOLVE_TARGETS = ("todo", "done", "archived")
+
+# Boomerang wake level (t_7be18632): accepted on a REQUEST only. The level lives on
+# ``tasks.boomerang_wake``; the row is stored as the plain wake mode, so a gateway that
+# predates the level still wakes on it (Apollo F-1: no stored mode an old notifier
+# cannot read).
+BOOMERANG_REQUEST_MODES = {"notify+boomerang": "notify+wake", "boomerang": "wake"}
+
+# Status/ownership subcommands policed by the home-session guard
+# (kanban_db.check_home_session). Runtime actions (dispatch, daemon, gc,
+# heartbeat) are deliberately absent: they are the execution lane. ``claim``
+# is guarded: the verb is chat-reachable and a foreign claim would hold the
+# home card's lease (the assignee / its dispatched worker stay exempt).
+HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
+    "claim", "complete", "block", "unblock", "archive", "assign", "reassign",
+    "reclaim", "set-model", "priority", "edit", "update", "promote", "triage-resolve",
+    "schedule", "requeue", "reopen", "reopen-review", "request-review",
+    "request-changes", "link", "unlink", "specify", "decompose", "workspace",
+    "rehome", "sendback",
+})
+
 __all__ = [
+    "BOOMERANG_REQUEST_MODES",
+    "CARD_BRAIN_ALLOWED",
+    "CREATE_ORIGIN_CRON",
+    "CREATE_ORIGIN_GATEWAY",
+    "CREATE_ORIGIN_HAND",
+    "CREATE_ORIGIN_SCRIPT",
+    "CREATE_ORIGIN_WORKER",
     "DEFAULT_CLAIM_TTL_SECONDS",
     "DEFAULT_FAILURE_LIMIT",
+    "DEFAULT_LINK_KIND",
+    "HOME_GUARDED_ACTIONS",
+    "LINK_KIND_AFTER_MERGE",
+    "LINK_KIND_BLOCKS",
+    "LINK_KIND_DERIVED_FROM",
     "NOTIFY_DELIVERY_MODES",
+    "OPERATOR_KINDS",
+    "OPERATOR_KIND_HUMAN",
+    "OPERATOR_KIND_MACHINE",
+    "REHOME_ON_TAKEOVER_ACTIONS",
+    "TRIAGE_RESOLVE_TARGETS",
     "VALID_BLOCK_KINDS",
     "VALID_INITIAL_STATUSES",
+    "VALID_LINK_KINDS",
     "VALID_SORT_ORDERS",
     "VALID_STATUSES",
 ]
