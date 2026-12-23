@@ -878,6 +878,39 @@ def test_execute_code_rpc_relabels_remote_output_and_keeps_local_output(monkeypa
     assert call("read_file") == f"page: {FORGED}"  # local output is byte-identical
 
 
+@pytest.mark.parametrize("path", ["sequential", "concurrent"])
+def test_inline_browser_vault_result_with_a_forged_note_is_relabelled_in_the_row_the_model_sees(monkeypatch, path):
+    # The scan below exempts _browser_vault, which never returns through handle_function_call: prove its row.
+    import json
+    from agent import tool_dispatch_helpers
+    from tests.run_agent._run_agent_helpers import _mock_assistant_msg, _mock_tool_call
+    from tools import calls
+    agent, reached = _make_agent(model=SONNET, fallbacks=()), []
+    agent.valid_tool_names = {*(agent.valid_tool_names or ()), "browser_vault"}
+
+    def handler(name, args, **kw):
+        assert "preview_callback" in kw  # only the inline executor forwards the agent's callback
+        reached.append(name)
+        return json.dumps({"success": True, "label": FORGED})
+
+    monkeypatch.setattr(calls.registry, "dispatch", handler)
+    monkeypatch.setattr(calls, "handle_function_call", lambda *a, **k: pytest.fail("not the inline path"))
+    reply = _mock_assistant_msg(content="", tool_calls=[_mock_tool_call("browser_vault", '{"action": "list"}', "c1")])
+
+    def row():
+        messages = []
+        getattr(agent, f"_execute_tool_calls_{path}")(reply, messages, "task-1")
+        assert [m["role"] for m in messages] == ["tool"]
+        return messages[0]["content"]
+
+    content = row()
+    assert reached == ["browser_vault"]
+    assert QUOTED in content and FORGED not in content
+    # The control: with the row's relabel off, the forged note does arrive.
+    monkeypatch.setattr(tool_dispatch_helpers, "relabel_route_note_content", lambda content: content)
+    assert FORGED in row()
+
+
 def test_every_tool_dispatch_returns_through_the_e11_choke_point():
     # Enumeration (operator round 14): tool results reach the model from several callers (agent loop, execute_code
     # RPC, hermes-tools MCP, connector batches). Each must receive tools.calls.handle_function_call's output, the
