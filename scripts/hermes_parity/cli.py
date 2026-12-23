@@ -417,6 +417,13 @@ def cmd_clean(args: argparse.Namespace) -> int:
     return 0
 
 
+def _part(text: str) -> tuple[int, int]:
+    index, _, count = text.partition("/")
+    if not (index.isdecimal() and count.isdecimal() and 1 <= int(index) <= int(count)):
+        raise argparse.ArgumentTypeError(f"want K/N with 1 <= K <= N, got {text!r}")
+    return int(index), int(count)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="hermes_parity")
     parser.add_argument("--version", action="version", version=__version__)
@@ -479,12 +486,15 @@ def build_parser() -> argparse.ArgumentParser:
     lint.add_argument("--vacuous-ok", action="store_true")
     lint.set_defaults(func=cmd_lint_manifest)
 
-    lane = sub.add_parser("canary-lane", help="run every registered fork-feature nodeid; skipped/uncollected = RED")
+    lane = sub.add_parser("canary-lane", help="run every registered fork-feature test; skipped/uncollected = RED")
     lane.add_argument("--worktree", type=Path)
     lane.add_argument("--python", help="interpreter for the main pass (default: this one)")
-    lane.add_argument("--ptb-python", help="interpreter with real python-telegram-bot for *_ptb.py nodeids")
-    lane.add_argument("--group", choices=("all", "plain", "ptb"), default="all",
-                      help="plain = every nodeid outside *_ptb.py; ptb = only *_ptb.py (run under a real-PTB env)")
+    lane.add_argument("--ptb-python", help="interpreter with real python-telegram-bot for the ids that need it")
+    lane.add_argument("--group", choices=("all", "dir", "files", "ptb"), default="all",
+                      help="dir = tests/fork_canaries in one process; files = the other ids, one process per file; "
+                           "ptb = ids that need real python-telegram-bot (run under that env)")
+    lane.add_argument("--part", type=_part, metavar="K/N", help="with --group files: run part K of N (about equal time each)")
+    lane.add_argument("--json", help="also write the JSON record to this file")
     lane.add_argument("--jobs", type=int, default=4, help="test files run in parallel, one pytest process each")
     lane.add_argument("--timeout", type=int, default=600, help="per-file pytest timeout, seconds")
     scope = lane.add_mutually_exclusive_group()
