@@ -117,8 +117,8 @@ def test_real_spawn_path(tmp_path, monkeypatch, subscription):
     from run_agent import AIAgent
     from tools import delegate_tool as dt
     import tools.delegate_tool_config as dtc
-    monkeypatch.setattr(dt, "_load_config", lambda: {})
-    monkeypatch.setattr(dtc, "_load_config", lambda: {})
+    monkeypatch.setattr(dt, "_load_config", dict)
+    monkeypatch.setattr(dtc, "_load_config", dict)
     seen = []
     monkeypatch.setattr(rl, "is_subscription_lane", lambda p: seen.append(p) or subscription)
     kw = dict(api_key="k", base_url="https://openrouter.ai/api/v1", provider="openrouter",

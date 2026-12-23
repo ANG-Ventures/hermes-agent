@@ -1,0 +1,49 @@
+{
+ "lane": "13",
+ "branch": "parity/s2/lane-13",
+ "base": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce",
+ "theirs": "2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19",
+ "resolved": [
+  "gateway/authz_mixin.py",
+  "gateway/config.py",
+  "gateway/config_env.py",
+  "gateway/display_config.py",
+  "gateway/platforms/api_server.py",
+  "gateway/platforms/api_server_openai_routes.py",
+  "gateway/platforms/api_server_turn_boundary.py",
+  "gateway/platforms/base.py",
+  "gateway/platforms/event.py",
+  "gateway/platforms/webhook.py",
+  "plugins/platforms/discord/adapter.py",
+  "plugins/platforms/line/adapter.py",
+  "plugins/platforms/matrix/adapter.py",
+  "plugins/platforms/photon/cli.py",
+  "plugins/platforms/slack/adapter.py",
+  "plugins/platforms/telegram/adapter.py",
+  "plugins/platforms/wecom/adapter.py",
+  "plugins/platforms/weixin/adapter.py",
+  "tests/gateway/test_discord_clarify_buttons.py",
+  "tests/gateway/test_discord_split_cap.py",
+  "tests/gateway/test_matrix_approval_reaction_fail_closed.py",
+  "tests/gateway/test_telegram_documents.py",
+  "tests/gateway/test_weixin_plugin.py",
+  "tests/gateway/test_whatsapp_bridge_pidfile.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "tests/gateway/test_adapter_split_tail_siblings.py",
+  "tests/gateway/test_person_first_pick_paths.py",
+  "tests/gateway/test_shutdown_pending_flush_off_loop.py",
+  "tests/gateway/test_weixin_state_write_off_loop.py",
+  "tests/gateway/test_yuanbao_cron_wrapper_strip.py"
+ ],
+ "followups": [
+  "plugins/platforms/whatsapp/gateway_env.py (no lane, new upstream file) needs the fork's WHATSAPP_ENABLED opt-out rule. The fork kept it in config_env._whatsapp, which upstream replaced with this file. Upstream disables only on the exact strings false/0/no, so `off`, ` false ` and an empty value stop being an opt-out, and tests/gateway/test_whatsapp_optin_gate.py::test_set_false_env_beats_yaml_enable fails. In _enabled_flag: import `_getenv` from gateway.config and drop the `getenv` import; `raw = _getenv(\"WHATSAPP_ENABLED\", None)`; disable when `wa_cfg is not None and raw is not None and not is_truthy_value(raw)`; else enable when `is_truthy_value(raw or \"\")`. I ran that version of the function on six values and it gave the fork's results.",
+  "tests/gateway/test_artifact_transport_off_loop.py (no lane, merged clean) should be deleted. It tests the browser-control artifact handlers, which upstream removed from api_server.py with the rest of browser control (b87977cadd).",
+  "gateway.status.release_scoped_lock is gone: upstream moved it to gateway/status_scoped_locks.py, and base.py now imports it from there. These tests (no lane) still patch the old place and will fail or patch nothing; repoint them to gateway.status_scoped_locks: tests/gateway/test_platform_lock_acquire_off_loop.py (10 places), tests/gateway/test_discord_connect.py lines 829, 944, 1105, tests/gateway/test_loop_io_residue_offloop.py:193, tests/gateway/test_telegram_restart_parity.py:101, tests/gateway/test_whatsapp_connect.py:217, tests/test_p2_backfill_remainder.py:68. acquire_scoped_lock stays in gateway.status; do not move those patches.",
+  "tests/gateway/test_no_atomic_write_on_loop_platform_plugins.py (no lane): on the staged tree its scanner reports one new site, google_chat dispatch_http_event -> _release_unadmitted -> decr -> _save -> os.replace, and no longer finds the baseline row feishu connect -> os.replace. Move the google_chat write off the loop (asyncio.to_thread) and drop the feishu row. Rerun it on the assembled tree first: files with markers were in the scan.",
+  "tests/gateway/test_no_sync_syscalls_on_event_loop.py (no lane): the PER_MESSAGE_BASELINE row for gateway/platforms/qqbot/adapter.py needs the new path plugins/platforms/qqbot/adapter.py. I did not run this scanner.",
+  "docs/sync/fork-features.json (no lane): the path gateway/platforms/yuanbao.py is now plugins/platforms/yuanbao/adapter.py.",
+  "ruff: the extra_edits tests have 14 findings under upstream's ruff.toml (test_person_first_pick_paths.py, test_shutdown_pending_flush_off_loop.py, test_weixin_state_write_off_loop.py). They were there before this slice; I changed only imports in those files. Fix them with the other fork files when ruff.toml starts to apply."
+ ]
+}

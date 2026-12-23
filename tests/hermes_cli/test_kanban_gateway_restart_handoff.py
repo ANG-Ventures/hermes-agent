@@ -31,6 +31,7 @@ def worker_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
     profile.mkdir(parents=True)
     root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
     profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: ["hermes"])
@@ -98,6 +99,9 @@ def test_managed_gateway_worker_is_spawned_in_restart_safe_scope(
     assert "MemoryMax=536870912" in captured_cmd
     separator = captured_cmd.index("--", n)
     assert captured_cmd[separator + 1 : separator + 4] == ["hermes", "-p", "coder"]
+    assert task.assignee is not None
+    assert captured_env["HERMES_PROFILE"] == task.assignee
+    assert captured_env["HERMES_HOME"] == str(workspace.parent / ".hermes" / "profiles" / task.assignee)
     assert captured_cwd == str(workspace)
     assert captured_env["HERMES_KANBAN_TASK"] == task.id
     assert captured_env["HERMES_KANBAN_RUN_ID"] == "23"
@@ -209,6 +213,7 @@ def test_oneshot_unit_dispatcher_scope_wraps_or_warns_never_dooms_silently(
 
 @pytest.mark.platforms("linux")
 def test_real_user_systemd_scope_preserves_worker_context(
+    request,
     worker_setup: tuple[Path, kb.Task], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tools import process_registry
@@ -217,6 +222,13 @@ def test_real_user_systemd_scope_preserves_worker_context(
         pytest.skip("systemd-run --user --scope is unavailable on this host")
 
     workspace, task = worker_setup
+    from dataclasses import replace
+    from uuid import uuid4
+    # User-manager transient units outlive pytest's temporary directories.
+    task = replace(task, id=f"t_candidate_{uuid4().hex}")
+    unit = f"hermes-worker-kanban-{task.id}-run-{task.current_run_id}.scope"
+    # Only this freshly named scope is test-owned; the live-system guard still refuses every other unit.
+    request.node.live_system_guard_owned_units = {unit}
     receipt = workspace / "worker-receipt.json"
     script = (
         "import json, os, pathlib, sys, time; "
@@ -225,22 +237,50 @@ def test_real_user_systemd_scope_preserves_worker_context(
         "'pid': os.getpid(), 'cwd': os.getcwd(), "
         "'task': os.environ.get('HERMES_KANBAN_TASK'), "
         "'run': os.environ.get('HERMES_KANBAN_RUN_ID'), "
+        "'claim': os.environ.get('HERMES_KANBAN_CLAIM_LOCK'), "
+        "'board': os.environ.get('HERMES_KANBAN_BOARD'), "
+        "'home': os.environ.get('HERMES_HOME'), "
+        "'profile': os.environ.get('HERMES_PROFILE'), "
+        "'source': os.environ.get('HERMES_SESSION_SOURCE'), "
+        "'terminal_cwd': os.environ.get('TERMINAL_CWD'), "
         "'cgroup': pathlib.Path('/proc/self/cgroup').read_text()})); os.replace(t, p); time.sleep(0.5)"
     )
+    # Replace only the worker payload; keep real scope creation and env handoff.
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: [sys.executable, "-c", script, str(receipt)])
     monkeypatch.setenv("INVOCATION_ID", "managed-gateway-test")
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
 
     pid = kbd._default_spawn(task, str(workspace))
-    deadline = time.monotonic() + 15
-    while not receipt.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    try:
+        deadline = time.monotonic() + 15
+        while not receipt.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
 
-    assert receipt.exists()
-    payload = json.loads(receipt.read_text(encoding="utf-8"))
-    assert payload["pid"] == pid
-    assert payload["cwd"] == str(workspace)
-    assert payload["task"] == task.id
-    assert payload["run"] == "23"
-    assert ".scope" in payload["cgroup"]
-    assert "hermes-gateway.service" not in payload["cgroup"]
+        log_path = kb.worker_logs_dir() / f"{task.id}.log"
+        assert receipt.exists(), log_path.read_text(encoding="utf-8", errors="replace")
+        payload = json.loads(receipt.read_text(encoding="utf-8"))
+        assert payload["pid"] == pid
+        assert payload["cwd"] == str(workspace)
+        assert payload["task"] == task.id
+        assert payload["run"] == "23"
+        assert payload["claim"] == task.claim_lock
+        assert payload["board"] is None  # S7: the worker derives its board from the DB pin
+        assert payload["home"] == str(workspace.parent / '.hermes' / 'profiles' / task.assignee)
+        assert payload["profile"] == task.assignee
+        assert payload["source"] == 'kanban'
+        assert payload["terminal_cwd"] == str(workspace)
+        assert unit in payload["cgroup"]
+        assert "hermes-gateway.service" not in payload["cgroup"]
+        import psutil
+        assert psutil.Process(pid).wait(timeout=5) == 0
+    finally:
+        # Stop only this test's freshly named scope, never the historical fixed
+        # name or another producer's unit. The live-system guard stays enabled.
+        subprocess.run(["systemctl", "--user", "stop", unit], stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=10, check=False,
+                       env=process_registry.systemd_user_bus_env())
+        state = subprocess.run(["systemctl", "--user", "show", unit, "--property=ActiveState", "--value"],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                               env=process_registry.systemd_user_bus_env(), check=False)
+        assert state.stdout.strip() in ('inactive', 'failed'), state.stdout + state.stderr
+    print(json.dumps({'worker': payload, 'scope_after_cleanup': state.stdout.strip()}))

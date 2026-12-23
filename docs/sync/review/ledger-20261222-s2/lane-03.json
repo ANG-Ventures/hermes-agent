@@ -1,0 +1,33 @@
+{
+  "lane": "03",
+  "card": "t_deb8c9e2",
+  "resolved": [
+    "gateway/slash_access.py",
+    "gateway/slash_commands_session.py",
+    "gateway/wake.py",
+    "tests/gateway/test_choice_picker.py",
+    "tests/gateway/test_stream_consumer_silence.py",
+    "tests/gateway/test_stuck_loop.py",
+    "gateway/slash_commands.py",
+    "gateway/run_agent_cache.py",
+    "gateway/stream_consumer.py",
+    "gateway/slash_commands_model.py",
+    "gateway/run_turn_runner.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "gateway/run_turn_progress.py",
+    "gateway/session_execution.py"
+  ],
+  "followups": [
+    "gateway/run_turn_prepare.py (lane 04) needs the fork contract of `_resolve_turn_agent_config` (`service_tier=`, `origin=`, `reasoning_config=`, and `route[\"service_tier\"]`) and of `_resolve_session_agent_runtime` (`with_origin=`, `refuse_fallback=`). Upstream moved both there. run_turn_runner.py calls the fork form, so without this every turn fails.",
+    "gateway/response_filters.py (lane 04) needs both sides' helpers and only one `strip_trailing_silence_marker`, the fork's strict one. In the staged tree it is defined twice.",
+    "gateway/run_config_loaders.py (lane 04) needs to keep `provider_routing_agent_kwargs`. session_execution.py now imports it.",
+    "gateway/run.py (lane 09) needs `_persist_active_agents` removed. The copy there hides the merged one in run_agent_cache.py. `_dispatch_runtime_status_write` must stay.",
+    "gateway/session.py (lane 09) needs upstream's three-state `set_session_yolo`. run_agent_cache.py now passes None.",
+    "gateway/session_messaging_picks.py needs `runner._model_switch_lock(runner._model_switch_lock_key(live.source))`. It calls the fork's per-session lock with no key, so an app pick and a chat `/model` on one session do not exclude each other.",
+    "locales/*.yaml need the fork-only keys kept, among them gateway.merge.*, gateway.redo.*, gateway.undo.*, gateway.compress.*, gateway.fast.route_*, gateway.fast.preference_*, gateway.branch.inherits*, gateway.model.save_*, gateway.model.saving_global, gateway.model.reasoning_label, gateway.reset.*preference*.",
+    "gateway/run_inbound.py (lane 11), hermes_cli/commands_platforms.py and tui_gateway/methods_tools.py need the `initiate-setup` entries removed. Its handler and prompt are gone.",
+    "tests/gateway/test_inflight_tool_status.py, test_midturn_reconnect_probe.py, test_progress_bubble_reconnect.py and test_wake_progress_header.py need to patch `time` / `asyncio` on `gateway.run_turn_progress`. They patch `gateway.run_turn_runner`, where that code no longer lives."
+  ]
+}

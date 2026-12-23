@@ -45,7 +45,7 @@ for _name in ("_cmd_daemon", "_kanban_config", "_cmd_dispatch", "_cmd_gc", "_cmd
 from hermes_cli import kanban_verb_input as kvi
 from hermes_cli.kanban_close_on_guard import check_comment as check_close_on_comment
 from hermes_cli.kanban_close_on_guard import HoldAuthorRefused, ReleaseSuperseded
-from hermes_cli.kanban_parser import build_parser  # noqa: F401  (re-exported: hermes_cli.main, run_slash)
+from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_parser import (
     HUMAN_CREATED_BY, _LIVE_BAND_OPERATORS, create_default_priority, live_band_default,
 )
@@ -623,11 +623,11 @@ _HOME_GUARDED_ACTIONS: frozenset[str] = frozenset({
 # ``/kanban`` slash command. The gateway passes it explicitly to
 # :func:`run_slash`; env is never consulted there (it is process-global and
 # shared by every concurrent session).
-_SLASH_SESSION_ID: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+_SLASH_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "kanban_slash_session_id", default=None
 )
 # True inside run_slash: a /kanban call has no body stream, so ``edit --body-file -`` is refused there.
-_IN_SLASH: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_in_slash", default=False)
+_IN_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_in_slash", default=False)
 
 
 def _caller_session_id() -> Optional[str]:
@@ -1116,7 +1116,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 try:
                     factory = kb.factory_first_refusal(args.title, _scratch[0] if _scratch else args.body,
                                                        creator_task_id)
-                except Exception as exc:  # noqa: BLE001 - reported, never read as "no refusal"
+                except Exception as exc:
                     factory = f"factory-first check could not run: {type(exc).__name__}: {exc}"
                 if factory:
                     problems.append(f"body: {factory}")
@@ -1588,7 +1588,7 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: "frozenset[str]", refusals=None) -> str:
+def _format_session_grouped(tasks, home: frozenset[str], refusals=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
@@ -2163,7 +2163,7 @@ def _run_batch_reclaims(
                 "the worker may already have been signalled"
             )
             continue
-        except BaseException as exc:  # noqa: BLE001 - see docstring
+        except BaseException as exc:
             applied.append((task.id, False))
             errors[task.id] = (
                 f"{exc.__class__.__name__}: {exc or 'no detail'} "
@@ -2517,7 +2517,7 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
                 )
             else:
                 applied = [(task.id, False) for task in tasks]
-    except BaseException as exc:  # noqa: BLE001 - re-raised unless committed
+    except BaseException as exc:
         if not committed:
             # Nothing was written, so a bare error line is the whole truth.
             # Non-(ValueError|RuntimeError) still propagates: an unexpected
@@ -5259,7 +5259,7 @@ _RoutingLane = tuple[str, str, str, str]
 
 
 def _routing_participant_index(
-) -> "dict[_RoutingLane, set[_RoutingEvidence]] | None":
+) -> dict[_RoutingLane, set[_RoutingEvidence]] | None:
     """Map one exact routing lane to complete identities seen in that lane.
 
     Built from the gateway routing index (``state.db``'s ``gateway_routing``
@@ -5395,7 +5395,7 @@ def _cmd_notify_repair(args: argparse.Namespace) -> int:
             # evidence as unavailable rather than as absent.
             return None
 
-    def _resolve(row: dict) -> "dict[str, str | None] | None":
+    def _resolve(row: dict) -> dict[str, str | None] | None:
         platform = str(row.get("platform") or "").strip().lower()
         chat_id = str(row.get("chat_id") or "").strip()
         chat_type = str(row.get("chat_type") or "").strip().lower()
@@ -6231,7 +6231,7 @@ def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from
 # Set by tui_gateway's slash worker for a request that came from the browser web chat (operator ruling,
 # t_81d42ebf): run_slash then treats it as a chat with no admin list. Checked on the parsed verb, so a profile
 # quick_commands alias the worker expands cannot reach dispatch-pause/resume from the browser.
-WEB_CHAT_SURFACE: "contextvars.ContextVar[bool]" = contextvars.ContextVar("kanban_web_chat_surface", default=False)
+WEB_CHAT_SURFACE: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_web_chat_surface", default=False)
 
 
 def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Optional[bool] = None,

@@ -117,6 +117,38 @@ def _git_cfg_digest_script() -> str:
         "__hermes_cm=1; }; }")
 
 
+def _pipe_marker(session_id: str) -> str:
+    return f"__HERMES_PIPE_{session_id}__"
+
+
+def _pipe_marker_printf(marker: str) -> str:
+    """Emit the pipeline's per-segment exit statuses (``PIPESTATUS``) on their own line.
+
+    ``cmd | tail`` exits with tail's status, so the shell's code cannot prove ``cmd``
+    passed. The array holds each segment's own status and is captured before anything
+    else runs.
+    """
+    return f"printf '\\n{marker}%s{marker}\\n' \"${{__hermes_ps[*]-}}\""
+
+
+def _eval_capturing_pipestatus(escaped: str) -> str:
+    """``eval`` the command and keep its last pipeline's ``PIPESTATUS`` as side data.
+
+    The array must be read inside the same ``eval`` (afterwards it holds only ``eval``'s
+    status), while ``$?`` stays the exit code: the two differ for ``!``, ``if``/``while``,
+    ``pipefail`` and parse errors. The blank line stops the capture joining a command
+    continued by a trailing backslash. The restore sits on the left of ``&&`` so its
+    non-zero status fires neither a user's ``ERR`` trap a second time nor ``set -e``.
+    """
+    return f"eval '{escaped}\n\n__hermes_rc=$? __hermes_ps=(\"${{PIPESTATUS[@]}}\"); (exit $__hermes_rc) && :'"
+
+
+def _can_capture_pipestatus(command: str) -> bool:
+    """An unterminated heredoc would read the capture line as its body (into the user's
+    file), and a trailing ``\\`` would join onto it: such commands run unchanged."""
+    return "<<" not in command and not command.endswith("\\")
+
+
 def _cwd_marker_printf(marker: str) -> str:
     """Emit the CWD marker on its own line (leading ``\\n`` guards against a
     command whose output lacks a trailing newline; ``_split_cwd_marker`` strips it).
@@ -255,8 +287,11 @@ def _passthrough_save_restore(names: Iterable[str]) -> tuple[list[str], list[str
 
 def _wrap_command_script(
     command: str, *, quoted_cwd: str, quoted_snap: str, snap_tmp_template: str,
-    passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str) -> str:
+    passthrough_names: Iterable[str], snapshot_ready: bool, cwd_marker: str,
+    pipe_marker: str = "", persist_env: bool = True) -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
+    ``persist_env=False`` skips the re-dump, so every command starts from the login-time
+    snapshot and exports from one command never reach the next (the CWD marker still runs).
     ``source`` stdout goes to /dev/null because macOS bash 3.2 / some Homebrew builds echo
     ``declare -x`` lines when sourcing. AI_AGENT/HERMES_AGENT advertise the harness to remote
     backends (whose env is not inherited); ``${VAR:-default}`` never clobbers an outer harness.
@@ -267,6 +302,7 @@ def _wrap_command_script(
     changing the command's umask.
     """
     escaped = command.replace("'", "'\\''")
+    capture = bool(pipe_marker) and _can_capture_pipestatus(command)
     save, restore = _passthrough_save_restore(passthrough_names)
     parts = list(save)
     if snapshot_ready:
@@ -278,19 +314,23 @@ def _wrap_command_script(
         # ``--`` keeps hyphen-prefixed directory names from being parsed as options.
         *_seq_bump_lines(),
         f"builtin cd -- {quoted_cwd} || exit 126",
-        f"eval '{escaped}'",
+        _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'",
         "__hermes_ec=$?",
         f"export {_SEQ_VAR}=\"${_SEQ_NOW}\" 2>/dev/null || true",
         "umask 077"]
-    # No snapshot: nothing to publish. With one, a failed publish leaves the OLD snapshot for the next command,
-    # so the config digests of this shell would not describe it (``_git_cfg_digest_script``: UNKNOWN).
-    parts.append(f"{_GIT_CFG_PUB}={0 if snapshot_ready else 1}")
-    if snapshot_ready:
+    # Nothing to publish without a snapshot, or when exports do not persist: every command then starts from
+    # the same fixed state. Otherwise a failed publish leaves the OLD snapshot for the next command, so the
+    # config digests of this shell would not describe it (``_git_cfg_digest_script``: UNKNOWN).
+    publish = snapshot_ready and persist_env
+    parts.append(f"{_GIT_CFG_PUB}={0 if publish else 1}")
+    if publish:
         parts.append(
             f"__hermes_snap_tmp=$(mktemp {snap_tmp_template}) && "
             f"{{ {_export_dump_excluding_session_vars(_SNAP_TMP, passthrough_names)} "
             f"&& mv -f {_SNAP_TMP} {quoted_snap} && {_GIT_CFG_PUB}=1; }} "
             f"2>/dev/null || rm -f {_SNAP_TMP} 2>/dev/null || true")
+    if capture:
+        parts.append(_pipe_marker_printf(pipe_marker))
     parts += [_cwd_marker_printf(cwd_marker), "exit $__hermes_ec"]
     return "\n".join(parts)
 

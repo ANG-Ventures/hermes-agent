@@ -14,6 +14,7 @@ under the producer's profile via ``_producer_scoped``."""
 
 from __future__ import annotations
 
+import collections
 import contextvars
 import json
 import logging
@@ -31,6 +32,8 @@ from hermes_constants import get_hermes_home, hermes_home_key
 from tools.daemon_pool import DaemonThreadPoolExecutor
 from tools.thread_context import propagate_context_to_thread
 from tools import async_delegation_store as _store
+from tools.async_delegation_worker import worker_ledger, require_ledger_owner
+from tools.delegation_redaction import redact_child_result, redact_completion_event
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +50,12 @@ _executor_max_workers: int = 0
 
 _records_lock = threading.Lock()
 # delegation_id -> record dict; kept for the run plus a short completed tail.
-_records: Dict[str, Dict[str, Any]] = {}
+_records: dict[str, dict[str, Any]] = {}
+# A closed session's token -> the (field, value) selectors a new dispatch is refused for (``refuse_for_session``),
+# and each selector -> the tokens refusing it, so a dispatch checks its own selectors, not every fence.
+_refused: dict[Any, frozenset] = {}
+_refused_by: dict[tuple, set] = {}
+_FENCED_FIELDS = ("session_key", "parent_session_id")
 
 def _max_async(value: Optional[int]) -> int:
     """None -> delegation.max_concurrent_children, the one bound every production caller already passes."""
@@ -89,7 +97,18 @@ _orphan_lock = threading.Lock()
 # that copy is alive. A consumer that discards its copy with the row still pending hands it back
 # (``return_completion_offer``); the delivery claim stays the only thing that settles the row.
 _offered: set = set()
-_last_orphan_sweep: Dict[str, float] = {}
+# Delegation ids this process first offered from its startup replay. Their copies carry
+# ``startup_replay`` on the sweep's later re-offers too, so a refused one stays gated.
+_startup_replayed: set = set()
+_last_orphan_sweep: dict[str, float] = {}
+# (home key, delegation_id) -> when the sweep last re-offered a lost copy. A consumer that keeps
+# handing the copy back would otherwise be re-offered every tick: re-offering touches no ledger
+# column, so each re-offer gets its own ``_CLAIM_LEASE_S`` here, and only the first one warns.
+_reoffered_at: dict[tuple[str, str], float] = {}
+# delegation_id -> number of copies a consumer holds off-queue (``mark_copy_held``). The sweep counts
+# them as live alongside the queued ones, so it never adds a duplicate beside a held copy.
+_held_copies: collections.Counter = collections.Counter()
+_held_lock = threading.Lock()  # taken after a queue's mutex, never before
 
 # ── Stale-delegation detection (progress-based, on by default) ──────────────
 # A runner wedged before returning never reaches its finalizer, so it would show
@@ -124,7 +143,7 @@ def _registry_path():
     return _store.registry_path()
 
 
-def _write_registry_for_tests(registry: Dict[str, Any]) -> None:
+def _write_registry_for_tests(registry: dict[str, Any]) -> None:
     _store.write_for_tests(registry)
 
 
@@ -151,11 +170,11 @@ def current_boot_id() -> str:
         return ""
 
 
-def observability_counters() -> Dict[str, int]:
+def observability_counters() -> dict[str, int]:
     return {"sync_fallback_registry_cap": _sync_fallback_registry_cap}
 
 
-def _record_profile_home(record: Dict[str, Any]) -> Optional[Path]:
+def _record_profile_home(record: dict[str, Any]) -> Optional[Path]:
     value = record.get("registry_profile_home")
     return Path(value) if value else None
 
@@ -168,6 +187,9 @@ def _db_path():
 
 
 def _connect() -> sqlite3.Connection:
+    from agent.runtime_session_store import WorkerPersistenceError, is_worker_process
+    if is_worker_process():
+        raise WorkerPersistenceError('worker_delegation_ledger_unavailable')
     from hermes_cli.sqlite_util import open_db
     # Same state.db as hermes_state.SessionDB -- reuse its owner-only (0600)
     # hardening so this writer doesn't create/leave the file (and its WAL
@@ -208,18 +230,20 @@ def _transaction():
     return transaction(_connect())
 
 
-def _capture_routing_origin() -> Dict[str, Any]:
+def _capture_routing_origin() -> dict[str, Any]:
     """Snapshot scope_id/user_id/user_name on the PARENT thread (the daemon worker
     has no contextvars) so a restart-replayed completion can rebuild a SessionSource.
     Best-effort: empty values are omitted."""
     try:
         from gateway.session_context import get_session_env
         return {k: v for k in _ROUTING_KEYS if (v := get_session_env(f"HERMES_SESSION_{k.upper()}", ""))}
-    except Exception:  # noqa: BLE001 - routing origin is additive, never fatal
+    except Exception:
         return {}
 
 
-def _persist_dispatch(record: Dict[str, Any]) -> None:
+def _persist_dispatch(record: dict[str, Any]) -> None:
+    if remote := worker_ledger():
+        return remote.dispatch(record)
     now = time.time()
     try:
         from gateway.status import get_process_start_time
@@ -249,6 +273,7 @@ def _persist_dispatch(record: Dict[str, Any]) -> None:
 
 def _prune_durable_records() -> None:
     """Bound terminal history, preferring delivered records for deletion."""
+    require_ledger_owner()
     cutoff = time.time() - _DURABLE_RETENTION_SECONDS
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
@@ -272,7 +297,7 @@ def _prune_durable_records() -> None:
                    )""", (pending_count - _MAX_DURABLE_PENDING,))
 
 
-def _same_completion_event(persisted: Optional[Dict[str, Any]], event: Dict[str, Any]) -> bool:
+def _same_completion_event(persisted: Optional[dict[str, Any]], event: dict[str, Any]) -> bool:
     """Receipts belong to an event, not to every result of a delegation."""
     previous = persisted or {}
     if previous.get("event_id") or event.get("event_id"):
@@ -296,13 +321,33 @@ def _same_completion_event(persisted: Optional[Dict[str, Any]], event: Dict[str,
     ))
 
 
-def _persist_completion(event: Dict[str, Any], result: Dict[str, Any]) -> None:
+class _Unarchivable(dict):
+    """A redacted projection of a result JSON could not preserve exactly. A dict SUBCLASS on purpose:
+    ``_store.exact_json_archive`` accepts plain dicts only, so the projection is delivered but never
+    stored as if it were the exact result."""
+
+
+def _redacted_for_archive(result: Any) -> Any:
+    """The forced secret projection a persisted copy carries (``delegation_redaction`` policy), keeping the
+    archive contract: redaction coerces tuples and non-string keys into JSON shapes, so a result that was
+    not exactly archivable before it stays unarchivable after it."""
+    if not isinstance(result, dict):
+        return result
+    exact = _store.exact_json_archive(result) is not None
+    cleaned = redact_child_result(result)
+    return cleaned if exact else _Unarchivable(cleaned)
+
+
+def _persist_completion(event: dict[str, Any], result: dict[str, Any]) -> None:
+    event, archived = redact_completion_event(event), _redacted_for_archive(result)
+    if remote := worker_ledger():
+        return remote.complete(event, redact_child_result(result))
     # An outbox consumer may accept THIS event before mirror synchronization.
     # Serializing identity replacement with claims prevents a late old token
     # from acknowledging the new result (including across processes).
     with _DB_LOCK, _transaction() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _sync_completion(conn, event, result)
+        _sync_completion(conn, event, archived)
 
 
 def _sync_completion(conn, event, result, disposition=None):
@@ -397,27 +442,30 @@ def _note_delivery_attempt(delegation_id: str) -> None:
         )
 
 
-def record_unit_child(delegation_id: str, entry: Dict[str, Any]) -> None:
+def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
     """Durably record ONE finished child of a still-running multi-child unit on the unit's own row, so a crash before
     the unit joins loses only the children that had not finished. Stored in ``result_json`` (overwritten by the real
     result at finalize); ``recover_abandoned_delegations`` replays it. Best-effort: a failed write costs recovery
     fidelity, never the live result."""
+    entry = redact_child_result(entry)
+    if remote := worker_ledger():
+        return remote.child(delegation_id, entry)
     try:
         with _DB_LOCK, _transaction() as conn:
             row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state='running'",
                                (delegation_id,)).fetchone()
             if row is None:
                 return
-            partial = json.loads(row[0] or "{}") or {}
+            partial = redact_child_result(json.loads(row[0] or "{}") or {})
             results = [r for r in partial.get("results") or [] if r.get("task_index") != entry.get("task_index")]
             results.append(entry)
             conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
                          (json.dumps({"results": results, "partial": True}), time.time(), delegation_id))
-    except Exception:  # noqa: BLE001 — recovery bookkeeping must never fail a live child
+    except Exception:
         logger.warning("Async delegation %s: could not record finished child %s", delegation_id, entry.get("task_index"), exc_info=True)
 
 
-def _recovered_results(task: Dict[str, Any], result_json: Optional[str], error: str) -> Optional[List[Dict[str, Any]]]:
+def _recovered_results(task: dict[str, Any], result_json: Optional[str], error: str) -> Optional[list[dict[str, Any]]]:
     """Per-task results for an abandoned unit: recorded children as they finished, the rest ``unknown``."""
     partial = json.loads(result_json or "{}") or {}
     if not (task.get("is_batch") and partial.get("partial") and partial.get("results")):
@@ -445,7 +493,7 @@ def _owner_liveness() -> Optional[Callable[[Any, Any], bool]]:
 _NO_EVIDENCE_WARNED: set[str] = set()
 
 
-def _cancel_terminal_evidence(canonical: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _cancel_terminal_evidence(canonical: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Terminal facts of a durably ``cancelled`` record, which the runner never finalizes: the
     cancel time from ``cancel_attribution`` (else the last ``cancelled`` lifecycle event), or None
     when the record carries neither. Derived here, not written into ``terminal``: the fleet's
@@ -469,6 +517,7 @@ def recover_abandoned_delegations(*, invalid_ids: Optional[set[str]] = None) -> 
     """Classify records whose owning process disappeared as outcome unknown; children a multi-child unit had already
     recorded (``record_unit_child``) are replayed with their real results. Canonical JSON terminal evidence
     (fork registry) is synchronized into the mirror first."""
+    require_ledger_owner()
     # Failed reads remain retryable. The JSON lock covers only taking a private snapshot: the state.db
     # pass waits on SessionDB writers (busy_timeout 10 s) and held the registry lock across that wait,
     # 6-8 s every few sweeps, long enough to time out a dispatch-path writer (t_ad0710c9). Every
@@ -571,6 +620,7 @@ def _recover_abandoned_delegations(registry, invalid_ids=None) -> int:
                 **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
             result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
                       **({"results": recovered_results} if recovered_results else {})}
+            event, result = redact_completion_event(event), redact_child_result(result)
             # A different process can acknowledge or finalize after SELECT.
             # Never replace that result or turn its terminal receipt pending.
             cur = conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
@@ -599,6 +649,11 @@ def restore_undelivered_completions(target_queue) -> int:
     ownership, otherwise a brand-new session adopts a dead session's delegation results seconds after boot
     (#64484).
     """
+    from agent.runtime_session_store import is_worker_process
+    if is_worker_process():
+        # The ordinary owner restores delivery-only results; a compute import
+        # must neither reap that owner's ledger nor steal its delivery queue.
+        return 0
     if not _db_path().exists():
         return 0  # nothing to replay; a replay must not create (or migrate) the ledger (#123265)
     invalid_ids: set[str] = set()
@@ -627,10 +682,10 @@ def restore_undelivered_completions(target_queue) -> int:
                 )
                 continue
             replayable.append((delegation_id, payload, completed_at, dispatched_at))
-        return _replay_pending(conn, replayable, target_queue, now)
+        return _replay_pending(conn, replayable, target_queue, now, startup=True)
 
 
-def _replay_pending(conn, rows, target_queue, now: float) -> int:
+def _replay_pending(conn, rows, target_queue, now: float, *, startup: bool = False) -> int:
     """Put each pending ``(delegation_id, event_json, completed_at, dispatched_at)`` row on ``target_queue``
     stamped ``restored``, or terminally drop it past ``_MAX_COMPLETION_REPLAY_AGE_S``. Records the offer so
     the orphan sweep skips the row until the copy is handed back (``return_completion_offer``)."""
@@ -647,11 +702,23 @@ def _replay_pending(conn, rows, target_queue, now: float) -> int:
                            "(cap %.1fh); terminally dropping the replay (result remains queryable).",
                            delegation_id, (now - age_basis) / 3600.0, _MAX_COMPLETION_REPLAY_AGE_S / 3600.0)
             continue
+        with _orphan_lock:
+            if (home, delegation_id) in _offered:
+                # The owner's explicit startup replay and the first-consume replay
+                # (process_registry.restore_completions) may both run: offer once.
+                continue
         evt = json.loads(payload)
         if isinstance(evt, dict):
-            evt["restored"] = True
-            # Shared-queue consumers re-enter the producer's profile (``_producer_scoped``).
-            evt["_registry_profile_home"] = producer_home
+            evt = redact_completion_event(evt)
+        with _orphan_lock:
+            if startup:
+                _startup_replayed.add(delegation_id)
+            if isinstance(evt, dict):
+                evt["restored"] = True
+                # Shared-queue consumers re-enter the producer's profile (``_producer_scoped``).
+                evt["_registry_profile_home"] = producer_home
+                if delegation_id in _startup_replayed:
+                    evt["startup_replay"] = True
         target_queue.put(evt)
         with _orphan_lock:
             _offered.add((home, delegation_id))
@@ -659,37 +726,126 @@ def _replay_pending(conn, rows, target_queue, now: float) -> int:
     return restored
 
 
+def completion_copy_id(evt: Any) -> str:
+    """The delegation id ``evt`` is the final-result copy of, or "" (other events, interim notices)."""
+    if not isinstance(evt, dict) or evt.get("type") != "async_delegation" or is_interim_delegation_event(evt):
+        return ""
+    return str(evt.get("delegation_id") or "")
+
+
+def mark_copy_held(delegation_id: str) -> None:
+    """Record that a consumer holds a copy of ``delegation_id`` off every queue (a poller between dequeue and
+    requeue, a parked copy). The orphan sweep treats a held copy like a queued one. A holder that moves a copy
+    onto a queue marks before it dequeues, or under the queue's mutex, and unmarks only after any requeue, so
+    the sweep never sees the copy as neither queued nor held. Pair every call with ``unmark_copy_held``."""
+    if delegation_id:
+        with _held_lock:
+            _held_copies[delegation_id] += 1
+
+
+def unmark_copy_held(delegation_id: str) -> None:
+    """End one ``mark_copy_held`` hold on ``delegation_id``."""
+    if delegation_id:
+        with _held_lock:
+            _held_copies[delegation_id] -= 1
+            if _held_copies[delegation_id] <= 0:
+                del _held_copies[delegation_id]
+
+
+def _queued_completion_ids(*queues) -> Optional[set]:
+    """Delegation ids with a final-result copy sitting in any of ``queues`` or held off-queue by a consumer
+    (``mark_copy_held``), or None when a queue cannot be inspected. Each queue is read under its own mutex
+    (the lock ``put``/``get`` and ``take_ready`` take) with the held ids read inside it, so a copy moving
+    between a queue and a hold is always seen in one of them. Interim per-task notices share their batch's
+    id but are not the result, so they never count as its copy."""
+    ids: set = set()
+    for q in {id(q): q for q in queues if q is not None}.values():
+        mutex, items = getattr(q, "mutex", None), getattr(q, "queue", None)
+        if mutex is None or items is None:
+            return None
+        with mutex:
+            snapshot = list(items)
+            with _held_lock:
+                ids.update(_held_copies)
+        ids.update(completion_copy_id(evt) for evt in snapshot)
+    ids.discard("")
+    return ids
+
+
+def _copy_may_be_live(delegation_id: str, pid, updated_at: float, live_ids: set, home: str,
+                      offered: set, now: float) -> bool:
+    """For a row whose copy this process made (it owns the row or offered it): whether that copy may still be
+    delivered, so the sweep must not add another. Live = queued or held (``live_ids``), or the row or this
+    process's last re-offer was touched within a claim lease, the span after which a silent claim counts as
+    abandoned. A row owned by ANOTHER live process is left to it: its queue is out of sight."""
+    if not (delegation_id in offered or int(pid) == os.getpid()):
+        return True
+    if delegation_id in live_ids or updated_at >= now - _CLAIM_LEASE_S:
+        return True
+    with _orphan_lock:
+        return _reoffered_at.get((home, delegation_id), float("-inf")) >= now - _CLAIM_LEASE_S
+
+
+def _note_reoffers(home: str, lost: list, now: float) -> None:
+    """Start each lost copy's re-offer lease and log it: WARNING the first time a row is re-offered, DEBUG
+    after that (a consumer that keeps handing the copy back would otherwise warn once per lease)."""
+    with _orphan_lock:
+        first = [d for d in lost if (home, d) not in _reoffered_at]
+        for key in [k for k, at in _reoffered_at.items() if now - at > _MAX_COMPLETION_REPLAY_AGE_S]:
+            del _reoffered_at[key]  # its row is past the replay cap, so it was dropped
+        _reoffered_at.update({(home, d): now for d in lost})
+        _offered.difference_update({(home, d) for d in lost})
+    log = logger.warning if first else logger.debug
+    log("Re-offering %d pending async completion(s) whose in-memory copy was lost while this process ran: %s",
+        len(lost), ", ".join(lost))
+
+
 def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> int:
-    """Offer this home's completions whose owner died after THIS process started (#97202).
+    """Re-offer this home's pending completions that no live in-memory copy will deliver (#97202, #140718).
 
     Startup replay (``restore_undelivered_completions``) covers owners that died before the process
     started; this covers the rest while it runs. Abandoned in-flight rows are first classified by
     ``recover_abandoned_delegations``. A terminal row qualifies when it is pending with an event, idle
-    past ``_ORPHAN_STALE_S``, not under a live delivery claim, and its owner fails the shared liveness
-    check. A row is offered once per live in-memory copy: a consumer that discards the copy with the row
-    still pending hands it back for the next sweep. The consumer's ``claim_completion_delivery`` stays
-    the atomic cross-process gate, so two processes offering one row never both deliver it. Rows past
-    the delivery budget or the replay age converge to ``dropped``. Reads the current profile's ledger:
-    callers bind the owning profile first."""
+    past ``_ORPHAN_STALE_S`` and not under a live delivery claim, and then:
+
+    - its owner is dead and this process has not offered it yet; or
+    - its owner is THIS process, or this process already offered it, the row has been idle for a whole
+      ``_CLAIM_LEASE_S`` and no copy of it sits in ``target_queue`` or the producers'
+      ``completion_queue``: the one in-memory copy was lost (a consumer discarded it, or it went onto
+      a queue no delivery loop drains), and without this the row would stay pending with zero
+      attempts until a restart (#144563).
+
+    The sweep never adds a copy beside a live one: queued, held off-queue by a consumer
+    (``mark_copy_held``), under a claim lease (filtered above), or touched within a lease (a claim, defer
+    or release refreshes ``updated_at``). Each re-offer starts its own lease, so a consumer that keeps
+    handing the copy back sees it at most once per lease, and only the first re-offer warns. A row owned
+    by ANOTHER live process is left to that process, whose queue this one cannot see. The consumer's
+    ``claim_completion_delivery`` stays the atomic cross-process gate, so a duplicate copy can never
+    deliver twice. Rows past the delivery budget or the replay age converge to ``dropped``. Reads the
+    current profile's ledger: callers bind the owning profile first."""
     alive = _owner_liveness()
     if alive is None or not _db_path().exists():
         return 0  # never create a ledger just to sweep it
     recover_abandoned_delegations()
     now = time.time() if now is None else now
     home = hermes_home_key(get_hermes_home())
+    from tools.process_registry import process_registry
+    live = _queued_completion_ids(target_queue, process_registry.completion_queue)
     with _orphan_lock:
         offered = {delegation_id for key, delegation_id in _offered if key == home}
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at,
-                      owner_pid, owner_started_at, delivery_attempts
+                      owner_pid, owner_started_at, delivery_attempts, updated_at
                FROM async_delegations
                WHERE state NOT IN ('running','finalizing') AND delivery_state='pending'
                  AND event_json IS NOT NULL AND updated_at < ?
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)
                ORDER BY completed_at, delegation_id""", (now - _ORPHAN_STALE_S, now - _CLAIM_LEASE_S)).fetchall()
-        orphans = []
-        for delegation_id, payload, completed_at, dispatched_at, pid, started, attempts in rows:
-            if delegation_id in offered or alive(pid, started):
+        orphans, lost = [], []
+        for delegation_id, payload, completed_at, dispatched_at, pid, started, attempts, updated_at in rows:
+            copy_lost = alive(pid, started) or delegation_id in offered
+            if copy_lost and (live is None or _copy_may_be_live(delegation_id, pid, updated_at, live, home,
+                                                                  offered, now)):
                 continue
             if (attempts or 0) >= _MAX_DELIVERY_ATTEMPTS:
                 # Its last claimant died holding the final attempt; converge like release_completion_delivery.
@@ -701,6 +857,10 @@ def sweep_orphaned_completions(target_queue, *, now: Optional[float] = None) -> 
                                delegation_id, _MAX_DELIVERY_ATTEMPTS)
                 continue
             orphans.append((delegation_id, payload, completed_at, dispatched_at))
+            if copy_lost:
+                lost.append(delegation_id)
+        if lost:
+            _note_reoffers(home, lost, now)
         return _replay_pending(conn, orphans, target_queue, now)
 
 
@@ -729,6 +889,7 @@ def _update_delivery(sql: str, params: tuple) -> bool:
 
 def mark_completion_delivered(delegation_id: str) -> bool:
     """Atomically acknowledge successful injection of a durable completion."""
+    require_ledger_owner()
     now = time.time()
     return _update_delivery(
         """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
@@ -736,10 +897,12 @@ def mark_completion_delivered(delegation_id: str) -> bool:
 
 
 def claim_completion_delivery(
-    delegation_id: str, claim_id: str, *, event: Optional[Dict[str, Any]] = None,
+    delegation_id: str, claim_id: str, *, event: Optional[dict[str, Any]] = None,
 ) -> bool:
     """Claim one pending completion across competing consumers/processes. With ``event``, the claim is
     refused unless the event is the canonical (JSON registry) terminal of this delegation in THIS profile."""
+    if remote := worker_ledger():  # before the registry file: a worker never opens the owner's stores
+        return remote.claim(delegation_id, claim_id)
     try:
         profile_home = (event or {}).get("_registry_profile_home")
         if profile_home and Path(profile_home).resolve() != _registry_path().parent.parent.resolve():
@@ -786,7 +949,7 @@ def _claim_completion_delivery(delegation_id, claim_id, *, event=None, terminal=
         return cur.rowcount == 1
 
 
-def is_interim_delegation_event(evt: Dict[str, Any]) -> bool:
+def is_interim_delegation_event(evt: dict[str, Any]) -> bool:
     """An early per-task notice for a batch that is still running. It shares the batch's
     ``delegation_id`` but is NOT the durable completion: it must never claim, acknowledge or
     dedup against the final result's row (independent review reproduced exactly that loss)."""
@@ -810,7 +973,7 @@ def _producer_scoped(operation):
 
 
 @_producer_scoped
-def note_event_delivery_attempt(evt: Dict[str, Any]) -> None:
+def note_event_delivery_attempt(evt: dict[str, Any]) -> None:
     """Count a pre-claim refusal in the producer ledger, not the consumer's."""
     delegation_id = str(evt.get("delegation_id") or "")
     if evt.get("type") == "async_delegation" and delegation_id:
@@ -818,7 +981,7 @@ def note_event_delivery_attempt(evt: Dict[str, Any]) -> None:
 
 
 @_producer_scoped
-def claim_event_delivery(evt: Dict[str, Any], consumer: str) -> Optional[str]:
+def claim_event_delivery(evt: dict[str, Any], consumer: str) -> Optional[str]:
     """Claim a durable delegation event; non-durable events (and interim notices) need no token."""
     if is_interim_delegation_event(evt):
         return ""
@@ -833,7 +996,7 @@ def claim_event_delivery(evt: Dict[str, Any], consumer: str) -> Optional[str]:
 
 
 @_producer_scoped
-def _reconcile_terminal_event_receipt(evt: Dict[str, Any]) -> None:
+def _reconcile_terminal_event_receipt(evt: dict[str, Any]) -> None:
     """Repair JSON only from an unambiguous same-event SQLite terminal receipt.
 
     A live claim, parked row or legacy payload without generation evidence is
@@ -870,6 +1033,8 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Release a failed delivery claim so another consumer may retry. Attempts are
     counted at claim time; once the budget is exhausted the row converges to
     terminal ``dropped`` (only pending rows replay on restart)."""
+    if remote := worker_ledger():
+        return remote.release(delegation_id, claim_id)
     now = time.time()
     with _DB_LOCK, _transaction() as conn:
         capped = conn.execute("""UPDATE async_delegations SET delivery_state='dropped',
@@ -891,6 +1056,8 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
 
 def defer_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Return an unadmitted completion to pending without spending a delivery attempt."""
+    if remote := worker_ledger():
+        return remote.defer(delegation_id, claim_id)
     return _update_delivery("""UPDATE async_delegations SET delivery_claim=NULL,
                   delivery_claimed_at=NULL, delivery_attempts=MAX(0, delivery_attempts-1),
                   updated_at=?
@@ -903,6 +1070,8 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     spawning session ended at an explicit user boundary such as /new or reset).
     ``dropped`` — not ``delivered`` — keeps the ack honest; not ``pending`` keeps
     restart recovery from replaying it into a fail-closed drop forever."""
+    if remote := worker_ledger():
+        return remote.drop(delegation_id, claim_id)
     return _update_delivery("""UPDATE async_delegations SET delivery_state='dropped',
                   updated_at=?, delivery_claim=NULL,
                   delivery_claimed_at=NULL
@@ -912,6 +1081,8 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
 
 def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
+    if remote := worker_ledger():
+        return remote.ack(delegation_id, claim_id)
     now = time.time()
     return _update_delivery("""UPDATE async_delegations SET delivery_state='delivered',
                   delivered_at=?, updated_at=?, delivery_claim=NULL,
@@ -922,7 +1093,7 @@ def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
 
 @_producer_scoped
 def acknowledge_event_outbox(
-    evt: Dict[str, Any], *, outcome: str, reason: Optional[str] = None,
+    evt: dict[str, Any], *, outcome: str, reason: Optional[str] = None,
 ) -> None:
     """Acknowledge the restart outbox, using the producer's profile and event ID.
 
@@ -944,8 +1115,48 @@ def acknowledge_event_outbox(
         logger.warning("Async delegation outbox receipt not found: %s", event_id)
 
 
+def requeue_admitted_completion(delegation_id: str, target_queue) -> bool:
+    """Offer an acknowledged completion again when its receiving turn could not confirm the owner.
+
+    The row returns to pending and its event goes back on ``target_queue``, so the next delivery
+    re-runs the pre-flight. A row past the delivery budget converges to ``dropped`` instead, which
+    bounds the loop; a row without a stored event is left as it is.
+
+    Fork: the JSON outbox went ``admitted`` with that turn. It is reopened after the mirror (mirror first, as
+    in ``reopen_admitted_event``) and outside ``_DB_LOCK`` (claims take registry lock then DB lock), or the
+    replayed copy's claim would re-sync the mirror to the old receipt and be refused."""
+    now, home = time.time(), _registry_path().parent.parent
+    with _DB_LOCK, _transaction() as conn:
+        stored = conn.execute("SELECT event_json FROM async_delegations WHERE delegation_id=?", (delegation_id,)).fetchone()
+        event_id = str(_json_object(stored[0] if stored else None).get("event_id") or "")
+        exhausted = conn.execute("""UPDATE async_delegations SET delivery_state='dropped', updated_at=?
+               WHERE delegation_id=? AND delivery_state='delivered' AND delivery_attempts>=?""",
+            (now, delegation_id, _MAX_DELIVERY_ATTEMPTS))
+        reopened = conn.execute("""UPDATE async_delegations SET delivery_state='pending',
+                      delivered_at=NULL, updated_at=?
+               WHERE delegation_id=? AND delivery_state='delivered' AND event_json IS NOT NULL""",
+            (now, delegation_id))
+    if exhausted.rowcount == 1:
+        logger.warning("Async delegation %s exhausted its %d delivery attempts; "
+                       "marking terminally dropped (result remains queryable).",
+                       delegation_id, _MAX_DELIVERY_ATTEMPTS)
+        if event_id:
+            drop_admitted_event(event_id, "delivery_attempts_exhausted", home)
+        return False
+    if reopened.rowcount != 1:
+        return False
+    if event_id:
+        _store.reopen_admitted(event_id, reason="receiving_turn_unconfirmed_owner", profile_home=home)
+    with _DB_LOCK, _transaction() as conn:
+        rows = conn.execute("""SELECT delegation_id, event_json, completed_at, dispatched_at
+               FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchall()
+        with _orphan_lock:  # an admitted copy already had its consumer: requeue keeps live routing
+            _startup_replayed.discard(delegation_id)
+        return _replay_pending(conn, rows, target_queue, now) == 1
+
+
 @_producer_scoped
-def admit_event_outbox(evt: Dict[str, Any], *, session_key: str, session_id: str = "",
+def admit_event_outbox(evt: dict[str, Any], *, session_key: str, session_id: str = "",
                        admitted_at: Optional[float] = None) -> bool:
     """Gateway wake admitted (queued/steered), not yet consumed: the JSON outbox goes ``admitted``
     so the consumption sweeper can confirm or re-inject it (t_97a879af). False = no JSON receipt."""
@@ -961,7 +1172,7 @@ def admit_event_outbox(evt: Dict[str, Any], *, session_key: str, session_id: str
                    "admitted_at": admitted_at})
 
 
-def admitted_outbox_events(profile_home: Path) -> List[Dict[str, Any]]:
+def admitted_outbox_events(profile_home: Path) -> list[dict[str, Any]]:
     return _store.admitted_events(profile_home)
 
 
@@ -974,7 +1185,7 @@ def drop_admitted_event(event_id: str, reason: str, profile_home: Path) -> bool:
     return _store.acknowledge(event_id, outcome="dropped", reason=reason, profile_home=profile_home)
 
 
-def reopen_admitted_event(event_id: str, profile_home: Path, *, reason: str) -> Optional[Dict[str, Any]]:
+def reopen_admitted_event(event_id: str, profile_home: Path, *, reason: str) -> Optional[dict[str, Any]]:
     """Re-open a lost admitted wake for ONE re-injection: the legacy SQLite row back to claimable, THEN
     JSON back to ``pending``, both under the canonical registry lock, so the normal delivery path claims
     and admits it again. Mirror first: a crash between the writes leaves JSON ``admitted`` (the sweep
@@ -982,7 +1193,7 @@ def reopen_admitted_event(event_id: str, profile_home: Path, *, reason: str) -> 
     replay's failed claim would reconcile back to ``delivered`` and lose for good (Prism 9057f657dd27).
     Returns the payload stamped with its producer home, or None when it settled meanwhile."""
 
-    def _reset_mirror(payload: Dict[str, Any]) -> None:
+    def _reset_mirror(payload: dict[str, Any]) -> None:
         delegation_id = str(payload.get("delegation_id") or "")
         if not (delegation_id and payload.get("type") == "async_delegation"):
             return
@@ -1009,7 +1220,7 @@ def reopen_admitted_event(event_id: str, profile_home: Path, *, reason: str) -> 
     return payload
 
 
-def admission_receipt_needle(evt: Dict[str, Any]) -> str:
+def admission_receipt_needle(evt: dict[str, Any]) -> str:
     """The text a consuming turn's persisted user row must contain: the rendered ``Event: <event_id>``
     line, which names the attempt generation (``<deleg>:terminal:g<N>``)."""
     event_id = str(evt.get("event_id") or "")
@@ -1017,7 +1228,7 @@ def admission_receipt_needle(evt: Dict[str, Any]) -> str:
 
 
 @_producer_scoped
-def complete_event_delivery(evt: Dict[str, Any], claim_id: Optional[str]) -> None:
+def complete_event_delivery(evt: dict[str, Any], claim_id: Optional[str]) -> None:
     """Record consumer acceptance, not completion of the resulting model turn. A gateway push wake
     (``_gateway_admission``, set at adapter admission) is only queued: its JSON outbox goes
     ``admitted`` until the consumption sweep confirms the transcript (t_97a879af)."""
@@ -1034,7 +1245,7 @@ def complete_event_delivery(evt: Dict[str, Any], claim_id: Optional[str]) -> Non
             complete_completion_delivery(str(evt.get("delegation_id") or ""), claim_id)
 
 
-def complete_event_delivery_with_retry(evt: Dict[str, Any], claim_id: Optional[str]) -> bool:
+def complete_event_delivery_with_retry(evt: dict[str, Any], claim_id: Optional[str]) -> bool:
     """Retry only receipts, never an already accepted submission.
 
     Persistent storage failure retains the at-least-once crash limitation.
@@ -1055,14 +1266,14 @@ def complete_event_delivery_with_retry(evt: Dict[str, Any], claim_id: Optional[s
 
 
 @_producer_scoped
-def release_event_delivery(evt: Dict[str, Any], claim_id: str) -> None:
+def release_event_delivery(evt: dict[str, Any], claim_id: str) -> None:
     """Release a failed claim for a consumer that discards its copy (the TUI poller): the row is pending
     again, so it must stay eligible for the orphan sweep."""
     _event_delivery(release_completion_delivery, evt, claim_id)
     return_completion_offer(evt)
 
 
-def return_completion_offer(evt: Dict[str, Any]) -> None:
+def return_completion_offer(evt: dict[str, Any]) -> None:
     """Hand an offered completion back to the orphan sweep after its in-memory copy was discarded while
     the durable row stays pending, e.g. a TUI session that cannot prove it owns the event drops it (every
     session poller drains one process-wide queue). The next sweep may offer the row again. Delegation ids
@@ -1074,16 +1285,21 @@ def return_completion_offer(evt: Dict[str, Any]) -> None:
         _offered.difference_update({key for key in _offered if key[1] == delegation_id})
 
 
-def _event_delivery(fn, evt: Dict[str, Any], claim_id: str) -> None:
+def _event_delivery(fn, evt: dict[str, Any], claim_id: str) -> None:
     if claim_id and evt.get("type") == "async_delegation":
         fn(str(evt.get("delegation_id") or ""), claim_id)
 
 
-def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
+def get_durable_delegation(delegation_id: str) -> Optional[dict[str, Any]]:
     """Read mirror facts; result may be absent or only recovery-error metadata.
 
     Full raw execution results are available only when JSON archival succeeded.
     """
+    if remote := worker_ledger():
+        saved = remote.read(delegation_id)
+        if saved is not None and saved.get("result") is not None:
+            return {**saved, "result": redact_child_result(saved["result"])}
+        return saved
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute("""SELECT origin_session, state, dispatched_at, completed_at,
                       result_json, delivery_state, delivery_attempts,
@@ -1091,7 +1307,7 @@ def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
                FROM async_delegations WHERE delegation_id=?""", (delegation_id,)).fetchone()
     return None if row is None else {
         "delegation_id": delegation_id, "origin_session": row[0], "state": row[1], "dispatched_at": row[2],
-        "completed_at": row[3], "result": json.loads(row[4]) if row[4] else None, "delivery_state": row[5],
+        "completed_at": row[3], "result": redact_child_result(json.loads(row[4])) if row[4] else None, "delivery_state": row[5],
         "delivery_attempts": row[6], "origin_session_id": row[7] or ""}
 
 
@@ -1099,7 +1315,7 @@ _FAILED_TASK_STATES = frozenset({"error", "failed", "failure", "timeout", "stall
 _FAILURE_SURFACE_WINDOW_S = 24 * 3600.0
 
 
-def _json_object(raw: Optional[str]) -> Dict[str, Any]:
+def _json_object(raw: Optional[str]) -> dict[str, Any]:
     try:
         value = json.loads(raw) if raw else {}
     except ValueError:
@@ -1109,7 +1325,7 @@ def _json_object(raw: Optional[str]) -> Dict[str, Any]:
 
 def failed_delegations_for_session(
     origin_ui_session_id: str = "", parent_session_id: str = "", *, limit: int = 20, now: Optional[float] = None,
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Recently failed async delegation tasks owned by a session, newest first.
 
     The live roster forgets a child once it ends and does not survive a renderer reload, so a failed
@@ -1129,9 +1345,9 @@ def failed_delegations_for_session(
                 WHERE ({owner_sql}) AND state NOT IN ('running','finalizing') AND completed_at >= ?
                 ORDER BY completed_at DESC LIMIT ?""",
             (*(val for _, val in selectors), cutoff, limit)).fetchall()
-    failed: List[Dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
     for delegation_id, state, dispatched_at, completed_at, task_json, result_json in rows:
-        task, result = _json_object(task_json), _json_object(result_json)
+        task, result = _json_object(task_json), redact_child_result(_json_object(result_json))
         goals = task.get("goals") if isinstance(task.get("goals"), list) and task["goals"] else [task.get("goal") or ""]
         goal_for = dict(zip(task.get("task_indexes") or range(len(goals)), goals))
         tasks = result["results"] if isinstance(result.get("results"), list) else [] if task.get("is_batch") else [result]
@@ -1258,11 +1474,11 @@ def _current_origin_session_id() -> str:
 # ── Dispatch ────────────────────────────────────────────────────────────────
 
 
-def _single_crash(error: str, duration: float) -> Dict[str, Any]:
+def _single_crash(error: str, duration: float) -> dict[str, Any]:
     return {"status": "error", "summary": None, "error": error, "api_calls": 0, "duration_seconds": duration}
 
 
-def _batch_crash(error: str, duration: float) -> Dict[str, Any]:
+def _batch_crash(error: str, duration: float) -> dict[str, Any]:
     return {"results": [], "error": error, "total_duration_seconds": duration}
 
 
@@ -1294,7 +1510,7 @@ def _child_status(child: Any) -> str | None:
     return status if type(status) is str else None
 
 
-def _batch_status(combined: Dict[str, Any]) -> str:
+def _batch_status(combined: dict[str, Any]) -> str:
     """Batch status: completed unless every child errored/was interrupted.
 
     Children are runner-controlled: a non-list ``results``, or an entry that is not a dict, must
@@ -1312,13 +1528,13 @@ def _batch_status(combined: Dict[str, Any]) -> str:
                 "async_delegation_batch_open_children delegation_id=%s live=%d (late results: delegate_task action='list')",
                 _store._safe_get(combined, "delegation_id"), votes.count("timed_out_running"))
         all_failed = bool(votes) and all(s not in ("completed", "success", "timed_out_running") for s in votes)
-    except Exception:  # noqa: BLE001 - classification must never lose children
+    except Exception:
         logger.warning("async_delegation_child_classification_failed", exc_info=True)
         all_failed = False
     return "error" if all_failed else "completed"
 
 
-def _coerce_runner_result(raw: Any, label: str) -> Dict[str, Any]:
+def _coerce_runner_result(raw: Any, label: str) -> dict[str, Any]:
     """No truth test on a runner-controlled object (``__bool__`` can raise), and a non-mapping
     return is NOT a success: reporting it completed would deliver a fabricated green."""
     if raw is None:
@@ -1328,7 +1544,7 @@ def _coerce_runner_result(raw: Any, label: str) -> Dict[str, Any]:
     raise TypeError(f"{label}runner returned {type(raw).__name__}, expected a mapping")
 
 
-def _single_status(result: Dict[str, Any]) -> str:
+def _single_status(result: dict[str, Any]) -> str:
     # No == on runner data (__eq__ is user-defined). Default only on a genuinely absent status;
     # the store's guarded terminal_state and _envelope_safe already handle hostile values safely.
     status = _store._safe_get(result, "status")
@@ -1337,13 +1553,13 @@ def _single_status(result: Dict[str, Any]) -> str:
     return status
 
 
-def _envelope_status(result: Dict[str, Any]) -> str:
+def _envelope_status(result: dict[str, Any]) -> str:
     # Field presence through the store's safe reader: ``in`` runs a runner-controlled ``__contains__``.
     has_results = _store._safe_get(result, "results", _store._MISSING) is not _store._MISSING
     return _batch_status(result) if has_results else _single_status(result)
 
 
-def preflight_admission(*, max_async_children: int, durable: bool) -> Optional[Dict[str, Any]]:
+def preflight_admission(*, max_async_children: int, durable: bool) -> Optional[dict[str, Any]]:
     """Would a background unit be admitted right now? None, or a ``rejected`` dispatch result.
 
     delegate_task calls this BEFORE it builds any child: a refusal costs zero child sessions. It does
@@ -1363,7 +1579,7 @@ def preflight_admission(*, max_async_children: int, durable: bool) -> Optional[D
     return None
 
 
-def _dispatch(**kwargs) -> Dict[str, Any]:
+def _dispatch(**kwargs) -> dict[str, Any]:
     from hermes_cli.backend_retirement import retirement
 
     with retirement.work() as admitted:
@@ -1374,18 +1590,18 @@ def _dispatch(**kwargs) -> Dict[str, Any]:
 
 
 def _dispatch_admitted(
-    *, delegation_id: str, goal: str, goals: Optional[List[str]], context: Optional[str],
-    toolsets: Optional[List[str]], role: str, model: Optional[str], session_key: str,
-    parent_session_id: Optional[str], runner: Callable[[], Dict[str, Any]], origin_ui_session_id: str,
+    *, delegation_id: str, goal: str, goals: Optional[list[str]], context: Optional[str],
+    toolsets: Optional[list[str]], role: str, model: Optional[str], session_key: str,
+    parent_session_id: Optional[str], runner: Callable[[], dict[str, Any]], origin_ui_session_id: str,
     origin_session_id: str, interrupt_fn: Optional[Callable[[], None]], max_async_children: int,
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
-    task_indexes: Optional[List[int]] = None,
-    task_transcripts: Optional[Dict[str, str]] = None,
-    durable_spec: Optional[Dict[str, Any]] = None,
+    task_indexes: Optional[list[int]] = None,
+    task_transcripts: Optional[dict[str, str]] = None,
+    durable_spec: Optional[dict[str, Any]] = None,
     current_boot_id: Optional[str] = None,
-    detached: Optional[Dict[str, Any]] = None,
-    kanban: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    detached: Optional[dict[str, Any]] = None,
+    kanban: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """Shared dispatch core for single (``goals is None``) and batch units. Capacity check +
     record insert happen under ONE lock hold so concurrent dispatches can't both pass the check
     and exceed the cap. At capacity the dispatch is REJECTED (never queued) so a runaway model
@@ -1400,6 +1616,7 @@ def _dispatch_admitted(
     ``durable_spec`` (fork) registers the unit in the restart-durable JSON registry under
     ``current_boot_id``; a registry refusal rejects the dispatch (``reason``) so the caller falls
     back to a synchronous run."""
+    worker_ledger()  # refuse unbound workers before publishing a live record
     is_batch = goals is not None
     label = " batch" if is_batch else ""
     # A batch result without ``results`` is an envelope (a detached child's infrastructure error):
@@ -1407,7 +1624,7 @@ def _dispatch_admitted(
     classify = _envelope_status if is_batch else _single_status
     crash_result = _batch_crash if is_batch else _single_crash
     dispatched_at = time.time()
-    record: Dict[str, Any] = {
+    record: dict[str, Any] = {
         "delegation_id": delegation_id, "goal": goal, **({"goals": list(goals)} if is_batch else {}),
         "context": context, "toolsets": list(toolsets) if toolsets else None, "role": role, "model": model,
         "session_key": session_key, "origin_ui_session_id": origin_ui_session_id,
@@ -1429,6 +1646,9 @@ def _dispatch_admitted(
         # Stale-monitor bookkeeping (see _stale_monitor_loop).
         "_progress_token": None, "_progress_ts": dispatched_at, "_interrupted_at": None}
     with _records_lock:
+        if any((field, record[field]) in _refused_by for field in _FENCED_FIELDS):
+            return {"status": "rejected", "reason": "session_closed",
+                    "error": "This session was closed (exit or /new): no new background work."}
         active_slots = {r.get("slot_key") or r["delegation_id"] for r in _records.values() if r.get("status") in _ACTIVE_STATES}
         if record["slot_key"] not in active_slots and len(active_slots) >= max_async_children:
             return {"status": "rejected", "reason": "pool_capacity", "error": capacity_error}
@@ -1462,7 +1682,7 @@ def _dispatch_admitted(
     executor = _get_executor(max(max_async_children, live_units))
 
     def _worker() -> None:
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         status = "error"
         with _records_lock:
             rec = _records.get(delegation_id)
@@ -1522,7 +1742,7 @@ def _dispatch_admitted(
             # Shutdown handed the unit to the next boot; it adopts and finalizes. ``finally`` still runs:
             # an adopter may already own the live record, so this supervisor must not touch it.
             handed_off = True
-        except Exception as exc:  # noqa: BLE001 — must never crash the worker
+        except Exception as exc:
             logger.exception(f"Async delegation{label} %s crashed", delegation_id)
             result = crash_result(f"{type(exc).__name__}: {exc}", round(time.time() - dispatched_at, 2))
             status = "error"
@@ -1557,8 +1777,11 @@ def _dispatch_admitted(
             )
         with _records_lock:
             _records.pop(delegation_id, None)
-        with _DB_LOCK, _transaction() as conn:
-            conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
+        if remote := worker_ledger():
+            remote.unscheduled(delegation_id)
+        else:
+            with _DB_LOCK, _transaction() as conn:
+                conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
         return {
             "status": "rejected",
             "reason": "submission_failed",
@@ -1573,12 +1796,12 @@ def _dispatch_admitted(
 
 
 def dispatch_async_delegation(
-    *, goal: str, context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
-    session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
+    *, goal: str, context: Optional[str], toolsets: Optional[list[str]], role: str, model: Optional[str],
+    session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: Optional[int] = None, progress_fn: Optional[Callable[[], tuple]] = None,
-    durable_spec: Optional[Dict[str, Any]] = None, current_boot_id: Optional[str] = None,
-) -> Dict[str, Any]:
+    durable_spec: Optional[dict[str, Any]] = None, current_boot_id: Optional[str] = None,
+) -> dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
     ``session_key``/``parent_session_id`` are captured on the parent thread (the worker carries
     no contextvars) and route the completion back to the spawning session.
@@ -1605,16 +1828,16 @@ def dispatch_async_delegation(
 
 
 def dispatch_async_delegation_batch(
-    *, goals: List[str], context: Optional[str], toolsets: Optional[List[str]], role: str, model: Optional[str],
-    session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], Dict[str, Any]],
+    *, goals: list[str], context: Optional[str], toolsets: Optional[list[str]], role: str, model: Optional[str],
+    session_key: str, parent_session_id: Optional[str] = None, runner: Callable[[], dict[str, Any]],
     origin_ui_session_id: str = "", origin_session_id: str = "", interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: Optional[int] = None, delegation_id: Optional[str] = None,
     progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
-    task_indexes: Optional[List[int]] = None,
-    task_transcripts: Optional[Dict[str, str]] = None,
-    durable_spec: Optional[Dict[str, Any]] = None, current_boot_id: Optional[str] = None,
-    detached: Optional[Dict[str, Any]] = None, kanban: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    task_indexes: Optional[list[int]] = None,
+    task_transcripts: Optional[dict[str, str]] = None,
+    durable_spec: Optional[dict[str, Any]] = None, current_boot_id: Optional[str] = None,
+    detached: Optional[dict[str, Any]] = None, kanban: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
     """Dispatch a fan-out unit (a whole batch, or one ``group`` of a delegate_task call) as ONE
     background unit: ``runner`` runs its tasks and returns the combined ``{"results": [...],
     "total_duration_seconds": N}`` dict. The unit occupies ONE async slot — or joins the slot named
@@ -1656,7 +1879,7 @@ _TRANSIENT_LAUNCH_ERRORS = ("TimeoutError", "OperationalError")
 LAUNCH_KANBAN, LAUNCH_DETACHED, LAUNCH_IN_PROCESS = "kanban", "detached", "in_process"
 
 
-def _launch_kanban_unit(delegation_id: str, record: Dict[str, Any], kanban: Dict[str, Any]) -> str:
+def _launch_kanban_unit(delegation_id: str, record: dict[str, Any], kanban: dict[str, Any]) -> str:
     """§5.2 steps 2-5, on the dispatch worker after ``mark_submitted``. ``LAUNCH_KANBAN``: the unit's
     card runs it (this live record becomes a ``kanban_unit`` the card-end watcher settles). Otherwise the
     attempt is superseded onto ``record["attempt_id"]`` and the unit runs as a detached child
@@ -1763,7 +1986,7 @@ def _note_kanban_fallback_receipt(delegation_id: str, mode: str, reason: str, re
                        exc_info=True)
 
 
-def _refuse_in_process() -> Dict[str, Any]:
+def _refuse_in_process() -> dict[str, Any]:
     """Fallback runner of a unit that left the kanban runtime for a detached child: when the child cannot
     spawn either, the unit errors instead of running inside the gateway (t_49e02567)."""
     raise RuntimeError("background unit not started: kanban spawn and detached spawn both failed; no "
@@ -1907,7 +2130,7 @@ def kanban_launch_runtime(delegation_id: str, timeout: float) -> Optional[str]:
         return rec.get("kanban_runtime")
 
 
-def _fall_back_in_process(delegation_id: str, record: Dict[str, Any], launched: Dict[str, Any],
+def _fall_back_in_process(delegation_id: str, record: dict[str, Any], launched: dict[str, Any],
                           old_attempt: str, profile_home: Any, *, detached: bool = False) -> None:
     if not launched.get("fenced"):
         # The card could not be archived and its runner may have started: running the unit here too
@@ -1928,13 +2151,13 @@ def _fall_back_in_process(delegation_id: str, record: Dict[str, Any], launched: 
         raise RuntimeError("background unit stopped before it started (fallback attempt refused)")
 
 
-def _durable_record(delegation_id: str, profile_home: Optional[Path]) -> Optional[Dict[str, Any]]:
+def _durable_record(delegation_id: str, profile_home: Optional[Path]) -> Optional[dict[str, Any]]:
     with _store.locked_registry(profile_home, write=False) as registry:
         record = registry["records"].get(delegation_id)
         return json.loads(json.dumps(record)) if isinstance(record, dict) else None
 
 
-def _handed_off_ids() -> List[str]:
+def _handed_off_ids() -> list[str]:
     with _records_lock:
         return [r["delegation_id"] for r in _records.values()
                 if r.get("detached_handed_off") and r.get("attempt_id")]
@@ -1981,7 +2204,7 @@ _STAND_DOWN_RETRY_DELAYS = (0.2, 0.5, 1.0)
 
 
 def _fence_stand_down(delegation_id: str, attempt_id: str, profile_home: Optional[Path],
-                      block: Optional[Dict[str, Any]] = None) -> Optional[bool]:
+                      block: Optional[dict[str, Any]] = None) -> Optional[bool]:
     """``_store.stand_down_detached`` retried with a short backoff; None when the outcome stays unknown
     (a registry error says nothing about whether another boot already adopted the attempt)."""
     for delay in (*_STAND_DOWN_RETRY_DELAYS, None):
@@ -2099,7 +2322,7 @@ def _cleanup_detached_job(delegation_id: str, job_dir: Path, profile_home: Optio
 
 
 def _adopt_detached(
-    durable: Dict[str, Any], profile_home: Path, max_async_children: int,
+    durable: dict[str, Any], profile_home: Path, max_async_children: int,
 ) -> None:
     """Register + supervise one adopted detached unit (same live record shape as the dispatcher's)."""
     from tools import delegate_detached as dd
@@ -2131,7 +2354,7 @@ def _adopt_detached(
     executor = _get_executor(max(max_async_children, live_units))
 
     def _supervise() -> None:
-        result: Dict[str, Any] = {}
+        result: dict[str, Any] = {}
         status = "error"
         handed_off = False
         with _records_lock:
@@ -2143,7 +2366,7 @@ def _adopt_detached(
             status = _envelope_status(result)
         except dd.HandedOff:
             handed_off = True  # handed to the next boot at shutdown; it adopts and finalizes
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             result = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
         finally:
             if not handed_off:
@@ -2195,6 +2418,8 @@ def _finalize(
             if registry_path is not None
             else _record_profile_home(snapshot)
         )
+        # The canonical outbox is a persisted copy, and its payload is also what gets queued.
+        result = _redacted_for_archive(result)
         payload = _store.append_terminal(
             delegation_id, expected_attempt, result, status, profile_home=profile_home)
         if payload is None:
@@ -2205,7 +2430,7 @@ def _finalize(
     _finish_finalization(delegation_id, status)
 
 
-def _finalize_batch(delegation_id: str, combined: Dict[str, Any], status: str) -> None:
+def _finalize_batch(delegation_id: str, combined: dict[str, Any], status: str) -> None:
     """Batch units finalize through the shared ``_finalize`` (fork tests drive it directly)."""
     _finalize(delegation_id, combined, status)
 
@@ -2214,6 +2439,9 @@ def _finish_finalization(delegation_id: str, status: str) -> None:
     with _records_lock:
         if delegation_id in _records:
             _records[delegation_id]["status"] = status
+            # Only an active record is ever force-finalized under its dispatcher's Context; a
+            # retained completed one would otherwise pin that turn's agent and history.
+            _records[delegation_id].pop("_context", None)
         _prune_completed_locked()
 
 
@@ -2238,7 +2466,7 @@ def _settle_kanban_record(delegation_id: str, state: Optional[str]) -> bool:
 
 
 def _publish_restartable_completion(
-    payload: Dict[str, Any], result: Dict[str, Any], status: str,
+    payload: dict[str, Any], result: dict[str, Any], status: str,
     profile_home: Optional[Path],
 ) -> None:
     """Synchronize the legacy mirror before exposing the canonical outbox event."""
@@ -2275,11 +2503,15 @@ def _publish_restartable_completion(
         _finish_finalization(delegation_id, status)
 
 
-def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], status: str) -> None:
+def _push_completion_event(record: dict[str, Any], result: dict[str, Any], status: str) -> None:
     """Push a type='async_delegation' event onto the shared completion queue. Batch records
     (``is_batch``) carry the per-task ``results`` list (plus live transcript paths, the
     full-fidelity record of each child's run) instead of a single summary. Best-effort: failure
-    must not crash the worker, but it WOULD mean a silently-lost result, so we log loudly."""
+    must not crash the worker, but it WOULD mean a silently-lost result, so we log loudly.
+
+    The queued event is the parent's in-process copy and honours ``security.redact_secrets: false``;
+    ``_persist_completion`` re-scrubs with force for the durable row (and the worker IPC)."""
+    result = redact_child_result(result, force=False)
     is_batch = bool(record.get("is_batch"))
     label = " batch" if is_batch else ""
     try:
@@ -2297,8 +2529,10 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
             "total_duration_seconds": result.get("total_duration_seconds"),
             **({"group": result["group"]} if result.get("group") is not None else {})}
     else:
+        # A runner with no measured count (a cron run without a session) omits api_calls: never a fake 0.
         payload = {
-            "summary": result.get("summary"), "error": result.get("error"), "api_calls": result.get("api_calls", 0),
+            "summary": result.get("summary"), "error": result.get("error"),
+            **({"api_calls": result["api_calls"]} if result.get("api_calls") is not None else {}),
             "duration_seconds": result.get("duration_seconds", round(completed_at - dispatched_at, 2)),
             **{k: result[k] for k in _store.SCHEMA_KEYS if k in result}}
     evt = {
@@ -2317,7 +2551,7 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
         **{k: result[k] for k in _STALL_META_KEYS if k in result}}
     try:
         _persist_completion(evt, result)
-    except Exception as exc:  # noqa: BLE001 — a lost durable row is recoverable; a lost result + leaked slot is not
+    except Exception as exc:
         logger.error(f"Async delegation{label} %s: durable completion write failed; delivering in-memory "
                      "only (a restart may report this unit as unknown): %s", record.get("delegation_id"), exc)
     try:
@@ -2327,14 +2561,16 @@ def _push_completion_event(record: Dict[str, Any], result: Dict[str, Any], statu
                      "result lost: %s", record.get("delegation_id"), exc)
 
 
-def push_task_failure_notice(delegation_id: str, entry: Dict[str, Any], *, n_tasks: int) -> None:
+def push_task_failure_notice(delegation_id: str, entry: dict[str, Any], *, n_tasks: int) -> None:
     """Surface ONE failed child of a still-running detached batch to the parent now, instead of
     when the slowest sibling finishes. In a 1,393-agent run every wave-1 child died in a 401 storm
     at 08:29 and the parent learned of it at 09:36, when the batch's "unknown outcome" block finally
     arrived: 66 minutes of a dead wave with nothing running. The notice rides the same
     ``type="async_delegation"`` event shape as the batch result (so every drain/route/format path
     treats it identically) with ``task_failure_notice=True`` and a single-entry ``results`` list; the
-    batch record is NOT finalized and its consolidated result still arrives as before."""
+    batch record is NOT finalized and its consolidated result still arrives as before. In-process
+    queue only (never persisted), so the parent's copy honours ``security.redact_secrets: false``."""
+    entry = redact_child_result(entry, force=False)
     with _records_lock:
         record = _records.get(delegation_id)
         if record is None or record.get("status") not in _ACTIVE_STATES:
@@ -2453,7 +2689,7 @@ def _stale_monitor_loop() -> None:
             return
 
 
-def _stalled_error_text(event_record: Dict[str, Any]) -> str:
+def _stalled_error_text(event_record: dict[str, Any]) -> str:
     """Human wording for a force-finalized stall. This string reaches the user (CLI timeline, Desktop
     async-result card), so it names the task, how long it was silent, and what to do — no issue
     numbers or worker internals (those stay in the log line and the stall_* metadata)."""
@@ -2465,7 +2701,7 @@ def _stalled_error_text(event_record: Dict[str, Any]) -> str:
             "ask me to run it again if you still need it.")
 
 
-def _stalled_result(delegation_id: str, event_record: Dict[str, Any]) -> Dict[str, Any]:
+def _stalled_result(delegation_id: str, event_record: dict[str, Any]) -> dict[str, Any]:
     """Synthetic terminal result for a stalling delegation whose runner never returned."""
     completed_at = event_record.get("completed_at") or time.time()
     duration = round(completed_at - (event_record.get("dispatched_at") or completed_at), 2)
@@ -2487,7 +2723,7 @@ def _stalled_result(delegation_id: str, event_record: Dict[str, Any]) -> Dict[st
 # ── Observability + control ─────────────────────────────────────────────────
 
 
-def _children_activity_from_token(token: Any, now: float) -> Optional[List]:
+def _children_activity_from_token(token: Any, now: float) -> Optional[list]:
     """Parse a progress token into per-child activity dicts (best-effort): delegate_tool
     emits one ``(api_call_count, current_tool, last_activity_ts)`` tuple per child;
     foreign token shapes degrade to ``None`` entries."""
@@ -2495,12 +2731,12 @@ def _children_activity_from_token(token: Any, now: float) -> Optional[List]:
         parts = list(token)
     except TypeError:
         return None
-    out: List[Optional[Dict[str, Any]]] = []
+    out: list[Optional[dict[str, Any]]] = []
     for part in parts:
         if not (isinstance(part, (list, tuple)) and len(part) >= 2):
             out.append(None)
             continue
-        entry: Dict[str, Any] = {"api_calls": part[0], "current_tool": part[1]}
+        entry: dict[str, Any] = {"api_calls": part[0], "current_tool": part[1]}
         if len(part) >= 3 and isinstance(part[2], (int, float)):
             entry["seconds_since_activity"] = round(max(0.0, now - float(part[2])), 1)
         out.append(entry)
@@ -2519,12 +2755,12 @@ _RESTART_CONTINUATION = (
 # re-checked in the same boot: the startup pass runs once per boot, so without this one transient
 # inspection failure would leave a live child unsupervised (and its result undelivered) until restart.
 _RECOVERY_RETRY_DELAYS = (15.0, 30.0, 60.0, 120.0, 300.0)  # the last delay repeats while undecided
-_recovery_retry_pending: Dict[str, threading.Timer] = {}
-_recovery_retry_attempts: Dict[str, int] = {}
+_recovery_retry_pending: dict[str, threading.Timer] = {}
+_recovery_retry_attempts: dict[str, int] = {}
 _recovery_retries_lock = threading.Lock()
 
 
-def _schedule_recovery_retry(kwargs: Dict[str, Any], undecided: List[str]) -> None:
+def _schedule_recovery_retry(kwargs: dict[str, Any], undecided: list[str]) -> None:
     key = str(kwargs["profile_home"])
     with _recovery_retries_lock:
         if key in _recovery_retry_pending:
@@ -2553,7 +2789,7 @@ def _schedule_recovery_retry(kwargs: Dict[str, Any], undecided: List[str]) -> No
     timer.start()
 
 
-def _detached_attempt_alive(ident: Dict[str, Any]) -> bool:
+def _detached_attempt_alive(ident: dict[str, Any]) -> bool:
     """Is anything of this attempt possibly still running? Its leader, a recorded tool, or a tool still in
     the leader's process group that no members.json captured (the dispatcher died before its kill).
     Unknown counts as alive: this only decides whether a fence / block may be released, never a signal."""
@@ -2572,11 +2808,11 @@ def _detached_attempt_alive(ident: Dict[str, Any]) -> bool:
 def recover_async_delegations(
     *,
     current_boot_id: str,
-    runner_factory: Callable[[Dict[str, Any], str], Any],
+    runner_factory: Callable[[dict[str, Any], str], Any],
     resume_enabled: bool = True,
     profile_home=None,
     max_async_children: Optional[int] = None,
-) -> Dict[str, int]:
+) -> dict[str, int]:
     """Claim and submit restartable records once for one profile/boot."""
     max_async_children = _max_async(max_async_children)
     profile_home = _store.registry_path(profile_home).parent.parent
@@ -2585,7 +2821,7 @@ def recover_async_delegations(
     # Detached units first, unconditionally (resume_on_restart / detached_background do not gate a child
     # that is already running): adopt live/finished children; a dead child loses its block and falls
     # through to claim_recoveries below as a normal re-dispatch.
-    undecided: List[str] = []
+    undecided: list[str] = []
     adopted, kill = _store.claim_detached_adoptions(
         current_boot_id=current_boot_id, profile_home=profile_home, owner_alive=is_boot_id_alive,
         probe=dd.probe_job, identity=dd.job_identity, job_dir_for=dd.job_dir_for,
@@ -2658,7 +2894,7 @@ def recover_async_delegations(
             summary["failed_validation"] += 1
             continue
 
-        live_record: Dict[str, Any] = {
+        live_record: dict[str, Any] = {
             "delegation_id": delegation_id,
             "goal": goals[0] if len(goals) == 1 else f"{len(goals)} parallel subagents",
             "goals": goals,
@@ -2688,7 +2924,7 @@ def recover_async_delegations(
             _delegation_id=delegation_id,
             _attempt_id=attempt_id,
         ) -> None:
-            result: Dict[str, Any] = {}
+            result: dict[str, Any] = {}
             status = "error"
             handed_off = False
             try:
@@ -2767,7 +3003,7 @@ def _detached_enabled() -> bool:
 
 def _detached_recovery_runner(delegation_id, attempt_id, profile_home, continuation, fallback_runner):
     """Re-dispatch of a detached unit whose child died: spawn a new child for the new attempt."""
-    def _runner() -> Dict[str, Any]:
+    def _runner() -> dict[str, Any]:
         result, job_dir = _run_detached_unit(
             delegation_id, attempt_id, profile_home, continuation=continuation,
             live_delegation_id=None, fallback_runner=fallback_runner)
@@ -2804,7 +3040,7 @@ def acknowledge_outbox_event(
     outcome: str,
     reason: Optional[str] = None,
     profile_home=None,
-    admission: Optional[Dict[str, Any]] = None,
+    admission: Optional[dict[str, Any]] = None,
 ) -> bool:
     return _store.acknowledge(
         event_id,
@@ -2815,7 +3051,7 @@ def acknowledge_outbox_event(
     )
 
 
-def list_async_delegations() -> List[Dict[str, Any]]:
+def list_async_delegations() -> list[dict[str, Any]]:
     """Snapshot of async delegations (running + recently completed) without callables or private
     monitor bookkeeping; adds computed live fields for UIs (``seconds_since_progress``,
     ``children_activity``/``in_tool`` sampled from ``progress_fn``) and stall context once tripped.
@@ -2825,9 +3061,9 @@ def list_async_delegations() -> List[Dict[str, Any]]:
     Safe to call from any thread. See #51690.
     """
     now = time.time()
-    samplers: Dict[str, Callable] = {}
+    samplers: dict[str, Callable] = {}
     with _records_lock:
-        live: Dict[str, Dict[str, Any]] = {}
+        live: dict[str, dict[str, Any]] = {}
         for r in _records.values():
             item = {k: v for k, v in r.items() if k not in {"interrupt_fn", "progress_fn"} and not k.startswith("_")}
             status = r.get("status")
@@ -2903,7 +3139,7 @@ def list_async_delegations() -> List[Dict[str, Any]]:
 
 
 def _mark_recoverable(
-    delegation_ids: List[str], *, lock_timeout: float = 0.1,
+    delegation_ids: list[str], *, lock_timeout: float = 0.1,
     reason: str = "unspecified", caller: str = "",
 ) -> bool:
     return _store.transition_owned(
@@ -2932,7 +3168,7 @@ def _immediate_caller(depth: int = 2) -> str:
         return "unknown"
 
 
-def _interrupt_records(targets: List[Dict[str, Any]], caller: str, reason: str, msg: str) -> int:
+def _interrupt_records(targets: list[dict[str, Any]], caller: str, reason: str, msg: str) -> int:
     """Call ``interrupt_fn`` on each record; log ``msg`` once; returns how many succeeded."""
     count = sum(
         _call_interrupt(r.get("interrupt_fn"), "%s: %s interrupt failed: %s", caller, r.get("delegation_id"))
@@ -3022,6 +3258,33 @@ def interrupt_for_session(
         targets, "interrupt_for_session", reason, "Interrupted %d async delegation(s) for ending session (%s)")
 
 
+def refuse_for_session(token: Any, *, session_key: str = "", parent_session_ids=()) -> None:
+    """Refuse new dispatches for ONE closing session (any selector matches) until ``allow_for_session``.
+    Set before ``interrupt_for_session``: a dispatch registered first is interrupted, a later one refused."""
+    fence = {("session_key", session_key)} if session_key else set()
+    fence.update(("parent_session_id", parent) for parent in parent_session_ids if parent)
+    with _records_lock:
+        _unfence(token)
+        _refused[token] = frozenset(fence)
+        for selector in fence:
+            _refused_by.setdefault(selector, set()).add(token)
+
+
+def allow_for_session(token: Any) -> None:
+    """Lift ONE session's refusal: a viewer attached again, or the owner retired its live state."""
+    with _records_lock:
+        _unfence(token)
+
+
+def _unfence(token: Any) -> None:
+    """Drop *token*'s refusal; caller holds ``_records_lock``."""
+    for selector in _refused.pop(token, ()):
+        tokens = _refused_by[selector]
+        tokens.discard(token)
+        if not tokens:
+            del _refused_by[selector]
+
+
 def _reset_for_tests() -> None:
     """Test-only: clear all state and tear down the executor + monitor."""
     global _executor, _executor_max_workers, _monitor_thread, _sync_fallback_registry_cap
@@ -3037,6 +3300,8 @@ def _reset_for_tests() -> None:
         thread.join(timeout=2)
     with _records_lock:
         _records.clear()
+        _refused.clear()
+        _refused_by.clear()
     with _recovery_retries_lock:
         for timer in _recovery_retry_pending.values():
             timer.cancel()
@@ -3044,5 +3309,9 @@ def _reset_for_tests() -> None:
         _recovery_retry_attempts.clear()
     with _orphan_lock:
         _offered.clear()
+        _startup_replayed.clear()
         _last_orphan_sweep.clear()
+        _reoffered_at.clear()
+    with _held_lock:
+        _held_copies.clear()
     _sync_fallback_registry_cap = 0

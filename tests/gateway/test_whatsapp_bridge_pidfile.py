@@ -115,7 +115,7 @@ class TestKillPortProcess:
         # A separate process holding a *client* connection to that port.
         client = subprocess.Popen([
             sys.executable, "-c",
-            "import socket,sys; c=socket.create_connection(('127.0.0.1',%d)); sys.stdin.buffer.read(1)" % port,
+            f"import socket,sys; c=socket.create_connection(('127.0.0.1',{port:d})); sys.stdin.buffer.read(1)",
         ], stdin=subprocess.PIPE)
         try:
             conn, _ = srv.accept()  # establish the client connection

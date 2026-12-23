@@ -26,6 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
+from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +51,13 @@ def _get_flush_dir():
     flush_dir = get_hermes_home() / "pending_messages"
     from hermes_constants import assert_named_profile_home_live
     assert_named_profile_home_live(flush_dir)
-    flush_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_user_dir(flush_dir, parents=True, exist_ok=True, mode=0o700)
     if os.name == "posix":
         os.chmod(flush_dir, 0o700)
     return flush_dir
 
 
-def _write_payload(flush_dir: Path, payload: Dict[str, Any]) -> Path:
+def _write_payload(flush_dir: Path, payload: dict[str, Any]) -> Path:
     """Atomically write one private, uniquely named recovery payload; return its path."""
     from utils import atomic_json_write
     final_path = flush_dir / f"pending-{uuid.uuid4().hex}.json"
@@ -132,7 +133,7 @@ def _on_spool_lane() -> bool:
     return getattr(_SPOOL_LANE_STATE, "in_lane", False)
 
 
-def _run_on_spool_lane(payload: Dict[str, Any]) -> None:
+def _run_on_spool_lane(payload: dict[str, Any]) -> None:
     """Lane body: perform the real write, then publish completion."""
     global _SPOOL_COMPLETED
     _SPOOL_LANE_STATE.in_lane = True
@@ -150,7 +151,7 @@ def _run_on_spool_lane(payload: Dict[str, Any]) -> None:
             _SPOOL_PROGRESS.notify_all()
 
 
-def _submit_spool_write(payload: Dict[str, Any]) -> None:
+def _submit_spool_write(payload: dict[str, Any]) -> None:
     """Queue one payload on the FIFO lane."""
     global _SPOOL_SUBMITTED
     with _SPOOL_PROGRESS:
@@ -213,7 +214,7 @@ def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **ext
         return False
 
 
-def flush_pending_to_file(pending: Dict[str, Any], *, reason: str = "shutdown") -> int:
+def flush_pending_to_file(pending: dict[str, Any], *, reason: str = "shutdown") -> int:
     """Serialise non-empty ``_pending_messages`` slots (``MessageEvent`` or str); return count."""
     if not pending:
         return 0
@@ -226,7 +227,7 @@ def flush_pending_to_file(pending: Dict[str, Any], *, reason: str = "shutdown") 
     return flushed
 
 
-def flush_overflow_to_file(overflow_by_session: Dict[str, Any], *, reason: str = "shutdown") -> int:
+def flush_overflow_to_file(overflow_by_session: dict[str, Any], *, reason: str = "shutdown") -> int:
     """Serialise the FIFO overflow tails (``queued_events``) to disk; return events flushed.
 
     The adapter slot holds the queue head and ``SessionState.conversation.queued_events`` the
@@ -286,7 +287,7 @@ def _on_flush_lane() -> bool:
     return getattr(_FLUSH_LANE_STATE, "in_lane", False)
 
 
-def _run_on_flush_lane(pending: Dict[str, Any], reason: str) -> int:
+def _run_on_flush_lane(pending: dict[str, Any], reason: str) -> int:
     """Lane body: perform the real flush, then publish completion."""
     global _FLUSH_COMPLETED
     _FLUSH_LANE_STATE.in_lane = True
@@ -337,7 +338,7 @@ def _fence_flush_lane_at_exit() -> None:
 atexit.register(_fence_flush_lane_at_exit)
 
 
-_HARD_EXIT_FENCES: "list[tuple[str, Any]]" = []
+_HARD_EXIT_FENCES: list[tuple[str, Any]] = []
 _HARD_EXIT_FENCES_LOCK = threading.Lock()
 
 
@@ -413,7 +414,7 @@ register_hard_exit_fence("spool", fence_spool_lane)
 
 
 async def flush_pending_to_file_async(
-    pending: Dict[str, Any],
+    pending: dict[str, Any],
     *,
     reason: str = "shutdown",
     drain: bool = False,
@@ -515,7 +516,7 @@ SPOOL_QUEUED = _QueuedSpool("<queued on the transcript spool lane>")
 
 def spool_dropped_transcript_message(  # noqa: atomic-write-on-loop loop-conditional dispatch: the durable write runs on the FIFO spool lane whenever a loop is running
     session_id: str,
-    message: Dict[str, Any],
+    message: dict[str, Any],
 ) -> Optional[Path]:
     """Spool a transcript message evicted by the runtime pending cap.
 
@@ -635,7 +636,7 @@ def _json_safe(value: Any) -> bool:
 def _serialise_value(value: Any) -> Optional[dict]:
     """Convert a pending message value to a JSON-serialisable dict."""
     if hasattr(value, "text"):  # MessageEvent-like object
-        result: Dict[str, Any] = {"text": getattr(value, "text", "")}
+        result: dict[str, Any] = {"text": getattr(value, "text", "")}
         for attr in ("session_id", "platform", "sender_id", "sender_name", "reply_to", "media",
                      "raw_event"):
             val = getattr(value, attr, None)
@@ -668,7 +669,7 @@ def _sort_number(value: Any) -> float:
     return number if math.isfinite(number) else 0.0
 
 
-def _spool_sort_key(payload: Dict[str, Any], name: str) -> tuple:
+def _spool_sort_key(payload: dict[str, Any], name: str) -> tuple:
     """Drop-order key ``(ts, seq, filename)`` for one spool payload. The live drain and the restart
     pass both sort on it, so they replay a session's files in the same order."""
     # seq is per process (_TRANSCRIPT_SPOOL_SEQ) and ts has one-second resolution, so files two
@@ -768,7 +769,7 @@ def recover_pending_spool(session_db=None, *, session_resolver=None) -> tuple[in
     recovered = 0
     # Sessions whose spool replay already failed this pass -> files held back for them. Ordering is a
     # per-session property, so one unhealthy session must not hold back the others.
-    blocked_sessions: Dict[str, int] = {}
+    blocked_sessions: dict[str, int] = {}
     try:
         for path in flush_files:
             if path in _REPLAYED_UNREMOVABLE:
@@ -805,8 +806,8 @@ def recover_pending_spool(session_db=None, *, session_resolver=None) -> tuple[in
     return recovered, set(blocked_sessions)
 
 
-def _recover_one_payload(session_db, path: Path, payload: Dict[str, Any], *,
-                         session_resolver=None, blocked_sessions: Dict[str, int]) -> bool:
+def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
+                         session_resolver=None, blocked_sessions: dict[str, int]) -> bool:
     """Append one flush payload to ``session_db``; False when it was not replayed (the file is kept,
     or quarantined when the database rejected the row itself)."""
     # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it

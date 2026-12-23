@@ -70,7 +70,8 @@ def _run_script_job(home: WinHome, script: str, env_extra: dict[str, str] | None
     started = time.monotonic()
     ran = hermes(home, "cron", "run", job_id, cwd=home.profile, env_extra=env_extra)
     run_s = time.monotonic() - started
-    assert ran.returncode == 0 and "Ran now:" in ran.stdout, f"job did not run synchronously:\n{ran.tail()}"
+    # A synchronous failure exits 1 by contract ("Ran now: failed."); the caller judges it.
+    assert ran.returncode in (0, 1) and "Ran now:" in ran.stdout, f"job did not run synchronously:\n{ran.tail()}"
     # Runtime fields (last_status, last_error) live in cron/runtime_state.db since t_94e91559;
     # jobs.json is a coalesced mirror a short-lived `cron run` exits before flushing.
     job = next(j for j in merged_jobs(home.hermes_home / "cron" / "jobs.json") if j["id"] == job_id)

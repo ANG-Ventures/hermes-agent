@@ -86,9 +86,9 @@ def _fold_moa_usage(agent, canonical_usage):
 
 
 def record_response_usage(
-    agent: Any, response: Any, *, messages: List[Dict[str, Any]], api_call_count: int,
+    agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
-    turn_calls: Optional[List[Dict[str, Any]]] = None, call_route: Optional[Dict[str, str]] = None,
+    turn_calls: Optional[list[dict[str, Any]]] = None, call_route: Optional[dict[str, str]] = None,
     call_composition: Any = None, turn_id: Any = None, dispatched_pressure: int = 0,
 ) -> ResponseUsageOutcome:
     """Fold ``response.usage`` into compressor, anchors, session counters, state.db
@@ -173,15 +173,23 @@ def record_response_usage(
     # stay 0 so arithmetic consumers keep working; the flags ride alongside.
     output_unknown = bool(canonical_usage.output_tokens_unknown)
     usage_flags = {key: bool(getattr(canonical_usage, key)) for key in USAGE_UNKNOWN_FIELDS}
+    # Gemini long decode sums every hop's re-sent prefix into prompt_tokens (billing, session totals);
+    # the context actually in the window is the first hop's prompt: compaction and the meter read that.
+    _raw_usage = getattr(response, "usage", None)
+    _initial_prompt = getattr(_raw_usage, "initial_prompt_tokens", None)
+    context_prompt_tokens = _initial_prompt if isinstance(_initial_prompt, int) and _initial_prompt > 0 else None
+    # The canonical buckets follow the same split, so engines reading them never see cache_read > prompt.
+    _initial_cached = getattr(_raw_usage, "initial_cached_tokens", 0) if context_prompt_tokens else None
+    context_cache_read = _initial_cached if isinstance(_initial_cached, int) else None
     # Canonical token + cache buckets for context engines; legacy keys stay for back-compat.
     usage_dict = {
         **usage_flags,
-        "prompt_tokens": prompt_tokens,
+        "prompt_tokens": context_prompt_tokens or prompt_tokens,
         "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "input_tokens": canonical_usage.input_tokens,
+        "total_tokens": (context_prompt_tokens + completion_tokens) if context_prompt_tokens else total_tokens,
+        "input_tokens": (context_prompt_tokens - context_cache_read) if context_cache_read is not None else canonical_usage.input_tokens,
         "output_tokens": canonical_usage.output_tokens,
-        "cache_read_tokens": canonical_usage.cache_read_tokens,
+        "cache_read_tokens": canonical_usage.cache_read_tokens if context_cache_read is None else context_cache_read,
         "cache_write_tokens": canonical_usage.cache_write_tokens,
         "reasoning_tokens": canonical_usage.reasoning_tokens,
     }
@@ -191,7 +199,7 @@ def record_response_usage(
     _implausible_context_reading = None
     if has_usage:
         _implausible_context_reading = implausible_prompt_reading(
-            aggregator_usage.prompt_tokens, messages, getattr(agent, "_usage_anchor", None),
+            context_prompt_tokens or aggregator_usage.prompt_tokens, messages, getattr(agent, "_usage_anchor", None),
             context_length=getattr(compressor, "context_length", 0),
             after_usage_gap=bool(getattr(agent, "_usage_gap_pending", False)),
         )
@@ -237,10 +245,13 @@ def record_response_usage(
             if callable(_note_usage_less):
                 _note_usage_less()
         elif _prompt_measured:
-            compressor.update_from_response(
-                usage_dict if aggregator_usage is canonical_usage
-                else _loop._compressor_usage_dict(aggregator_usage)
-            )
+            _occupancy = usage_dict
+            if aggregator_usage is not canonical_usage:
+                _occupancy = _loop._compressor_usage_dict(aggregator_usage)
+                if context_prompt_tokens:  # the first hop's prompt, as in ``usage_dict``
+                    _occupancy.update(prompt_tokens=context_prompt_tokens,
+                                      total_tokens=context_prompt_tokens + aggregator_usage.output_tokens)
+            compressor.update_from_response(_occupancy)
             # Display-only, once per session: first large-window Codex prompt above the 272K
             # price tier (t_a56d83c1).
             from agent.codex_tier_notice import maybe_emit_codex_tier_notice
@@ -255,19 +266,20 @@ def record_response_usage(
     # The provider just priced this request exactly: if the delta since the previous anchor
     # introduced images, the residual is their real per-image cost (learned before re-anchoring).
     if has_usage and not _implausible_context_reading:
-        calibrate_from_usage(agent, messages, aggregator_usage.prompt_tokens)
+        calibrate_from_usage(agent, messages, context_prompt_tokens or aggregator_usage.prompt_tokens)
     # An anchor is exact only when BOTH prompt and completion are measured: installing an UNKNOWN
     # placeholder as zero would make anchored_context_tokens skip the reply as "already counted".
     _new_anchor = (
         None if _implausible_context_reading
-        else _loop._capture_measured_usage_anchor(aggregator_usage, messages)
+        else _loop._capture_measured_usage_anchor(
+            aggregator_usage, messages, context_prompt_tokens=context_prompt_tokens)
     )
     if _new_anchor is not None:
         set_usage_anchor(agent, _new_anchor, turn_base=api_call_count == 1)
     _compression_threshold = int(getattr(compressor, "threshold_tokens", 0) or 0)
     # A rejected count can only rearm from the calibrated estimate of the dispatch
     # that produced this response. No estimate (e.g. cached reply) means no refund.
-    _rearm_tokens = dispatched_pressure if _implausible_context_reading else prompt_tokens
+    _rearm_tokens = dispatched_pressure if _implausible_context_reading else usage_dict["prompt_tokens"]
     if has_usage and _loop._should_rearm_compression_budget(
         compression_attempts, completed_compaction_pending=_completed_compaction_pending,
         prompt_tokens=_rearm_tokens, threshold_tokens=_compression_threshold,
@@ -290,7 +302,7 @@ def record_response_usage(
     # The parent's CURRENT prompt size for headroom math (delegate summary budgets): the
     # aggregator's own prompt, never the MoA-folded total (advisor prompts are not in this context).
     if not _implausible_context_reading:
-        agent._last_prompt_size_tokens = int(aggregator_usage.prompt_tokens or 0)
+        agent._last_prompt_size_tokens = int(context_prompt_tokens or aggregator_usage.prompt_tokens or 0)
 
     # Persist only provider-confirmed context lengths, not probe tiers.
     if has_usage and getattr(compressor, "_context_probed", False):

@@ -59,7 +59,7 @@ def _real_platform_state_root() -> Optional[Path]:
 # dependency graph: ``hermes_state`` -> ``agent.redact`` snapshots its toggle at import). Re-exported
 # here so the guard, ``hermes_state`` and ``managed_scope`` all bind the SAME function
 # (tests/hermes_cli/test_managed_scope_test_context.py).
-from hermes_test_context import (  # noqa: E402,F401
+from hermes_test_context import (
     _TEST_ISOLATION_MARKER_ENV,
     _has_pytest_ancestor,
     _in_test_context,
@@ -92,7 +92,7 @@ def _is_production_state_db(resolved: Path, root: Path) -> bool:
 # Population is gated on the isolation marker (exported by tests/conftest.py
 # before any test module imports). Production processes never populate it;
 # do not "simplify" the gate away. WeakSet membership never pins an instance.
-_test_instance_registry: "weakref.WeakSet[Any]" = weakref.WeakSet()
+_test_instance_registry: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def _register_test_instance(db: Any) -> None:

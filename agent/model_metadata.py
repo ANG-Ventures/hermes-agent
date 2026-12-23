@@ -21,12 +21,19 @@ from urllib.parse import urlparse
 import hermes_yaml as yaml
 
 from agent import model_metadata_http
+from agent.model_metadata_cache import _write_context_cache, locked_context_cache
+from agent.context_default_record import mark_context_defaulted, records_context_defaults
+from agent.model_metadata_llamacpp import llamacpp_context
+from agent.model_metadata_memo_bounds import MEMO_LOCK, bound_codex_caches, remember_endpoint_models as _remember_endpoint_models
 
-from utils import atomic_json_write, atomic_yaml_write, base_url_host_matches, base_url_hostname
+from utils import atomic_json_write, base_url_host_matches, base_url_hostname
 
 from hermes_constants import OPENROUTER_MODELS_URL, openrouter_variant_base
 from tools.async_delegation_store import redact_url  # base_url userinfo never reaches agent.log
-from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, without_persistence_fields
+from agent.message_metadata import PERSISTENCE_ONLY_MESSAGE_FIELDS, unpriced_replay_fields, without_persistence_fields
+from agent.model_metadata_token_memo import (  # _MSG_TOKENS_CACHE: tests and benches read it here
+    _MSG_TOKENS_CACHE, MemoPins, lookup_message_tokens, remember_message_tokens,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +117,7 @@ def _strip_provider_prefix(model: str) -> str:
     return model
 
 
-_model_metadata_cache: Dict[str, Dict[str, Any]] = {}
+_model_metadata_cache: dict[str, dict[str, Any]] = {}
 _model_metadata_cache_time: float = 0
 _MODEL_CACHE_TTL = 259200  # 3 days — model pricing/context rarely change; long cache keeps notional cost cheap & resilient to OpenRouter blips
 # A failed OpenRouter catalog fetch is not retried for this long (monotonic ts; None = no recent failure).
@@ -118,8 +125,8 @@ _MODEL_FETCH_FAILURE_TTL = 60.0
 _model_metadata_fetch_failed_at: Optional[float] = None
 # In-memory memo keyed by (base_url, api-key fingerprint): per-key gateways return a per-key catalog, and
 # in a multiplexed process two profiles may share a URL with different keys. The disk memo stays per URL.
-_endpoint_model_metadata_cache: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
-_endpoint_model_metadata_cache_time: Dict[Tuple[str, str], float] = {}
+_endpoint_model_metadata_cache: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+_endpoint_model_metadata_cache_time: dict[tuple[str, str], float] = {}
 _ENDPOINT_MODEL_CACHE_TTL = 300
 # Server-type verdicts (server_type, monotonic_ts): positive ones live an hour so a
 # server swap on the same port is re-detected; None gets the short TTL so a
@@ -131,11 +138,11 @@ _ENDPOINT_PROBE_TTL_SECONDS = 3600.0
 # verdict was never cached, so every turn re-probed). Short TTL keeps a transient failure (server starting
 # up, key being fixed) recoverable within minutes instead of pinning "undetected" for an hour.
 _ENDPOINT_PROBE_FAILURE_TTL_SECONDS = 300.0
-_endpoint_probe_path_cache: Dict[str, tuple] = {}
+_endpoint_probe_path_cache: dict[str, tuple] = {}
 # Routable-but-dead endpoints (corp LAN off-VPN) blackhole TCP: once ANY probe paid
 # a full connect timeout, later probes short-circuit for a while.
 _ENDPOINT_BLACKHOLE_TTL_SECONDS = 30.0
-_endpoint_blackhole_cache: Dict[str, float] = {}  # host:port -> monotonic ts
+_endpoint_blackhole_cache: dict[str, float] = {}  # host:port -> monotonic ts
 
 
 def _parse_base_url(base_url: str, scheme: str = "http"):
@@ -202,7 +209,7 @@ def _cache_file(name: str) -> Path:
     return get_hermes_home() / "cache" / name
 
 
-def _load_json_dict(path: Path) -> Dict[str, Any]:
+def _load_json_dict(path: Path) -> dict[str, Any]:
     """JSON object at ``path``, or {} when missing/invalid."""
     try:
         with path.open("r", encoding="utf-8-sig") as f:
@@ -264,7 +271,7 @@ def _model_metadata_disk_cache_age_seconds() -> Optional[float]:
         return None
 
 
-def _load_model_metadata_disk_cache() -> Dict[str, Dict[str, Any]]:
+def _load_model_metadata_disk_cache() -> dict[str, dict[str, Any]]:
     """Processed OpenRouter metadata cache from disk ({} on any failure)."""
     try:
         with _get_model_metadata_cache_path().open("r", encoding="utf-8-sig") as f:
@@ -275,7 +282,7 @@ def _load_model_metadata_disk_cache() -> Dict[str, Dict[str, Any]]:
         return {}
 
 
-def _save_model_metadata_disk_cache(data: Dict[str, Dict[str, Any]]) -> None:
+def _save_model_metadata_disk_cache(data: dict[str, dict[str, Any]]) -> None:
     try:
         atomic_json_write(_get_model_metadata_cache_path(), data, indent=0, separators=(",", ":"))
     except Exception as e:
@@ -287,7 +294,7 @@ def _get_endpoint_metadata_cache_path() -> Path:
     return _cache_file("endpoint_model_metadata.json")
 
 
-def _endpoint_disk_cache_get(normalized: str) -> Optional[Dict[str, Dict[str, Any]]]:
+def _endpoint_disk_cache_get(normalized: str) -> Optional[dict[str, dict[str, Any]]]:
     """Fresh cross-process memo of a remote ``/models`` probe (same TTL as in-memory): one-shot
     runs (``hermes -q``, cron) start cold and Nous bypasses the persistent context cache, so
     without this every launch paid the live probe. Local endpoints are never memoized."""
@@ -295,7 +302,7 @@ def _endpoint_disk_cache_get(normalized: str) -> Optional[Dict[str, Dict[str, An
     return models if isinstance(models, dict) else None
 
 
-def _endpoint_disk_cache_put(normalized: str, cache: Dict[str, Dict[str, Any]]) -> None:
+def _endpoint_disk_cache_put(normalized: str, cache: dict[str, dict[str, Any]]) -> None:
     """Memoize a successful remote ``/models`` probe; expired siblings are dropped."""
     _ttl_memo_put(
         _get_endpoint_metadata_cache_path(), normalized, cache, _ENDPOINT_MODEL_CACHE_TTL,
@@ -311,14 +318,12 @@ _FALLBACK_WARNED: set = set()  # the fallback is never cached, so dedupe its war
 def _warn_context_length_fallback(model: str, base_url: str) -> None:
     """Warn once per model+endpoint that detection failed and the hard default is used,
     so small-context models (8K, 32K) don't silently get 256K and fail at the API."""
+    mark_context_defaulted()  # the "fallback" label reads this, not a re-derivation (agent.context_default_record)
     key = (model, base_url or "")
     if key not in _FALLBACK_WARNED:
         _FALLBACK_WARNED.add(key)
-        logger.warning(
-            "Could not determine context length for model %r (base_url=%s) — falling back to %s tokens. "
-            "Set model.context_length in config.yaml to override.",
-            model, base_url or "default", f"{DEFAULT_FALLBACK_CONTEXT:,}",
-        )
+        logger.warning("Could not determine context length for model %r (base_url=%s) — falling back to %s tokens. "
+                       "Set model.context_length in config.yaml to override.", model, base_url or "default", f"{DEFAULT_FALLBACK_CONTEXT:,}")
 
 
 # Sessions, model switches and cron jobs reject models below this (too little working memory).
@@ -419,7 +424,7 @@ PER_MESSAGE_FRAMING_TOKENS = _per_message_framing_tokens()
 _LOCAL_CTX_PROBE_TTL_SECONDS = 30.0
 # A failed or empty probe is held this long per key (see _memo_local_probe), then probed again.
 _LOCAL_CTX_PROBE_FAILURE_HOLD_SECONDS = 60.0
-_LOCAL_CTX_PROBE_CACHE: Dict[tuple, tuple] = {}
+_LOCAL_CTX_PROBE_CACHE: dict[tuple, tuple] = {}
 # In-process (model, region) -> monotonic_ts memo of a FAILED Bedrock context probe. That probe pads
 # prompts of 1.3M/2.2M tokens and attempts up to two converse calls (agent/bedrock_adapter.py
 # _BEDROCK_PROBE_TIERS; the second tier is sent only when the first yields no parseable limit, i.e. on
@@ -429,7 +434,7 @@ _LOCAL_CTX_PROBE_CACHE: Dict[tuple, tuple] = {}
 # reasoning as _ENDPOINT_PROBE_FAILURE_TTL_SECONDS: a failure is usually transient (expired SSO
 # session, offline box), so it must expire rather than stick.
 _BEDROCK_PROBE_FAILURE_TTL_SECONDS = 300.0
-_BEDROCK_PROBE_FAILURE_CACHE: Dict[tuple, float] = {}
+_BEDROCK_PROBE_FAILURE_CACHE: dict[tuple, float] = {}
 # Anthropic — bare ids only (prefixed ids resolve via OpenRouter/models.dev
 # and would collide: "anthropic/claude-sonnet-4" ⊂ "anthropic/claude-sonnet-4.6").
 # Generation-5 ids are listed explicitly (fable-5-2, fable-5-1, opus-5-6, opus-5-5, sonnet-5-6, sonnet-5-5, haiku-5-5, mythos-5) so the
@@ -437,7 +442,7 @@ _BEDROCK_PROBE_FAILURE_CACHE: Dict[tuple, float] = {}
 # An IMMUTABLE ((id, window), ...) tuple, not dict rows: it is the FALLBACK hermes-home's
 # scripts/anthropic-limits-render.py --check certifies against config/anthropic-limits.json, and a tuple
 # cannot be changed after this line (hermes-home#7860, Prism f-ce7cb29c7df69f55 / f-bbf4d7c761341baa).
-ANTHROPIC_CONTEXT_FALLBACK: Tuple[Tuple[str, int], ...] = (
+ANTHROPIC_CONTEXT_FALLBACK: tuple[tuple[str, int], ...] = (
     ("claude-fable-5-2", 1000000),
     ("claude-fable-5-1", 1000000),
     ("claude-fable-5", 1000000),
@@ -532,9 +537,9 @@ DEFAULT_CONTEXT_LENGTHS = {
     "hy4-preview": 1_048_576, "hy3-preview": 262144, "hy3": 262144,
     # "Ox Alpha" stealth model (OpenCode Zen / OpenRouter slugs); "Union Alpha" stealth model
     # (OpenRouter ``stealth/union-alpha``, 262144 per /api/v1/models); NVIDIA Nemotron (128K
-    # except 3.5 Lightning); Poolside Laguna 2.1 (:free / -free slugs); Arcee; OpenRouter.
+    # except 3.5 Lightning and 3.5 Super); Poolside Laguna 2.1 (:free / -free slugs); Arcee; OpenRouter.
     "x-preview-f": 1_048_576, "ox-alpha": 1_048_576, "union-alpha": 262144,
-    "nemotron-3.5-lightning": 1_000_000, "nemotron": 131072,
+    "nemotron-3.5-lightning": 1_000_000, "nemotron-3.5-super-vl": 1_000_000, "nemotron": 131072,
     "laguna-s-2.1": 262144, "laguna-xs-2.1": 262144, "trinity": 262144, "elephant": 262144,
     # Hugging Face Inference Providers — model IDs use org/name format
     "Qwen/Qwen3.5-397B-A17B": 131072, "Qwen/Qwen3.5-35B-A3B": 131072, "deepseek-ai/DeepSeek-V3.2": 65536,
@@ -607,7 +612,7 @@ def _normalize_base_url(base_url: str) -> str:
     return (base_url or "").strip().rstrip("/")
 
 
-def _auth_headers(api_key: object = "") -> Dict[str, str]:
+def _auth_headers(api_key: object = "") -> dict[str, str]:
     from agent.command_token_source import materialize_probe_api_key
     token = materialize_probe_api_key(api_key)
     return {"Authorization": f"Bearer {token}"} if token else {}
@@ -618,10 +623,9 @@ def _is_custom_endpoint(base_url: str) -> bool:
     return bool(normalized) and not base_url_host_matches(normalized, "openrouter.ai")
 
 
-# Host substring -> provider. ".githubcopilot.com" covers api.enterprise./api.business.
-# hosts; models.inference.ai.azure.com (GitHub Models free tier, ~8K per-request cap)
-# is mapped so a targeted hint fires instead of the custom-endpoint path.
-_URL_TO_PROVIDER: Dict[str, str] = {
+# Host substring -> provider. Profiles claim further hosts through ``hostnames`` /
+# ``metadata_hostnames`` (``providers.profile_for_host``), resolved per home at lookup time.
+_URL_TO_PROVIDER: dict[str, str] = {
     "api.openai.com": "openai", "chatgpt.com": "openai", "api.anthropic.com": "anthropic",
     "api.z.ai": "zai", "open.bigmodel.cn": "zai",
     "api.moonshot.ai": "kimi-coding", "api.moonshot.cn": "kimi-coding-cn", "api.kimi.com": "kimi-coding",
@@ -629,8 +633,6 @@ _URL_TO_PROVIDER: Dict[str, str] = {
     "dashscope.aliyuncs.com": "alibaba", "dashscope-intl.aliyuncs.com": "alibaba", "portal.qwen.ai": "qwen-oauth",
     "openrouter.ai": "openrouter", "generativelanguage.googleapis.com": "gemini",
     "inference-api.nousresearch.com": "nous", "api.deepseek.com": "deepseek",
-    "api.githubcopilot.com": "copilot", ".githubcopilot.com": "copilot", "models.github.ai": "copilot",
-    "models.inference.ai.azure.com": "copilot",
     "api.fireworks.ai": "fireworks", "opencode.ai": "opencode-go", "api.x.ai": "xai",
     "integrate.api.nvidia.com": "nvidia", "api.xiaomimimo.com": "xiaomi", "xiaomimimo.com": "xiaomi",
     "api.gmi-serving.com": "gmi", "api.novita.ai": "novita",
@@ -722,6 +724,9 @@ def _infer_provider_from_url(base_url: str) -> Optional[str]:
     if parsed is None:
         return None
     host = parsed.netloc.lower() or parsed.path.lower()
+    from providers import profile_for_host
+    if (profile := profile_for_host(host, metadata=True)) is not None:  # exact claims beat substring rows
+        return profile.name
     for url_part, provider in _URL_TO_PROVIDER.items():
         if url_part in host:
             return provider
@@ -783,7 +788,7 @@ def _lmstudio_server_root(base_url: str) -> str:
 def _server_root(base_url: str) -> str:
     """Probe root for a local server: IPv4-resolved, ``/v1`` suffix stripped."""
     server_url = _localhost_to_ipv4(base_url.rstrip("/"))
-    return server_url[:-3] if server_url.endswith("/v1") else server_url
+    return server_url.removesuffix("/v1")
 
 
 # Families whose generation digit is part of the name (``solar-mini`` vs ``solar-mini4``): their keys
@@ -810,9 +815,9 @@ def _catalog_key_matches(key: str, model_lower: str) -> bool:
 # (models[*].context_window + aliases; agent/anthropic_limits.py). The literal rows are the FALLBACK when the
 # catalog is unreadable; hermes-home's `anthropic-limits-render.py --check` keeps the tuple equal to it. The overlay
 # is applied in place on the first lookup and again whenever the catalog's mtime changes.
-_ANTHROPIC_LITERAL_ROWS: Dict[str, int] = dict(ANTHROPIC_CONTEXT_FALLBACK)
+_ANTHROPIC_LITERAL_ROWS: dict[str, int] = dict(ANTHROPIC_CONTEXT_FALLBACK)
 _anthropic_rows_lock = threading.Lock()
-_anthropic_rows_applied: Dict[str, Any] = {"catalog": None}
+_anthropic_rows_applied: dict[str, Any] = {"catalog": None}
 
 
 def _sync_anthropic_context_rows() -> None:
@@ -838,7 +843,7 @@ def _sync_anthropic_context_rows() -> None:
         _anthropic_rows_applied["catalog"] = cat
 
 
-def _longest_key_match(table: Dict[str, int], model_lower: str) -> Optional[Tuple[str, int]]:
+def _longest_key_match(table: dict[str, int], model_lower: str) -> Optional[tuple[str, int]]:
     """First ``(key, value)`` whose key is a substring of ``model_lower``, longest key first so
     specific entries (``gpt-5.4-mini``) beat their family catch-all (``gpt-5``); ties keep table order."""
     if table is DEFAULT_CONTEXT_LENGTHS:
@@ -849,7 +854,7 @@ def _longest_key_match(table: Dict[str, int], model_lower: str) -> Optional[Tupl
     return None
 
 
-def _ollama_show_context(data: Dict[str, Any], *, gguf_first: bool, minimum: Optional[int] = None) -> Optional[int]:
+def _ollama_show_context(data: dict[str, Any], *, gguf_first: bool, minimum: Optional[int] = None) -> Optional[int]:
     """Context length from an Ollama ``/api/show`` payload. ``parameters.num_ctx`` is the RUNTIME
     window (Modelfile override), ``model_info.*.context_length`` the GGUF training max. Local users
     control num_ctx (prefer it); hosted operators may cap it arbitrarily (``gguf_first``)."""
@@ -1147,7 +1152,7 @@ def _coerce_reasonable_int(value: Any, minimum: int = 1024, maximum: int = 10_00
     return result if minimum <= result <= maximum else None
 
 
-def _extract_first_int(payload: Dict[str, Any], keys: tuple[str, ...]) -> Optional[int]:
+def _extract_first_int(payload: dict[str, Any], keys: tuple[str, ...]) -> Optional[int]:
     keyset = {key.lower() for key in keys}
     for mapping in _iter_nested_dicts(payload):
         for key, value in mapping.items():
@@ -1158,13 +1163,13 @@ def _extract_first_int(payload: Dict[str, Any], keys: tuple[str, ...]) -> Option
     return None
 
 
-def _extract_flat_context_length(payload: Dict[str, Any]) -> Optional[int]:
+def _extract_flat_context_length(payload: dict[str, Any]) -> Optional[int]:
     """Top-level-only context WINDOW read (no nested walk, so an unrelated nested section can't leak
     a same-named key). ``max_tokens`` is NOT a window key: on OpenAI-compatible passthroughs it is the max OUTPUT."""
     return next((c for c in map(_coerce_reasonable_int, (payload.get(k) for k in _CONTEXT_LENGTH_KEYS)) if c is not None), None)
 
 
-def _context_length_from_model_payload(payload: Dict[str, Any]) -> Optional[int]:
+def _context_length_from_model_payload(payload: dict[str, Any]) -> Optional[int]:
     """Context window from a ``/v1/models`` object: window keys first, ``max_tokens`` last (Anthropic
     payloads carry ``max_input_tokens`` = 1M window AND ``max_tokens`` = 128k OUTPUT cap)."""
     if not isinstance(payload, dict):
@@ -1186,10 +1191,10 @@ _PER_MILLION_QUOTE_MIN = 0.001
 _TOKEN_RATE_FIELDS = ("prompt", "completion", "cache_read", "cache_write")
 
 
-def _normalize_token_rates(pricing: Dict[str, Any], unit: Any) -> Dict[str, Any]:
+def _normalize_token_rates(pricing: dict[str, Any], unit: Any) -> dict[str, Any]:
     """Rescale the generic path's token rates to per-token strings (the contract usage_pricing
     multiplies by 1e6), the way the Novita/DeepInfra branches already do for their known units."""
-    rates: Dict[str, float] = {}
+    rates: dict[str, float] = {}
     for key in _TOKEN_RATE_FIELDS:
         try:
             rates[key] = float(pricing[key])
@@ -1203,8 +1208,8 @@ def _normalize_token_rates(pricing: Dict[str, Any], unit: Any) -> Dict[str, Any]
     return pricing
 
 
-def _extract_pricing(payload: Dict[str, Any]) -> Dict[str, Any]:
-    def _per_token(source: Dict[str, Any], fields: Dict[str, str], scale) -> Dict[str, Any]:
+def _extract_pricing(payload: dict[str, Any]) -> dict[str, Any]:
+    def _per_token(source: dict[str, Any], fields: dict[str, str], scale) -> dict[str, Any]:
         # Provider $/MTok (or Novita's 1/10_000-$ per M) -> per-token strings, the same path usage_pricing uses for OpenRouter.
         return {target: str(scale(float(source[key]))) for target, key in fields.items() if source.get(key) is not None}
     novita_fields = {"prompt": "input_token_price_per_m", "completion": "output_token_price_per_m"}
@@ -1225,7 +1230,7 @@ def _extract_pricing(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
     for mapping in _iter_nested_dicts(payload):
         normalized = {str(key).lower(): value for key, value in mapping.items()}
-        pricing: Dict[str, Any] = {}
+        pricing: dict[str, Any] = {}
         for target, aliases in alias_map.items():
             for alias in aliases:
                 if alias in normalized and normalized[alias] not in {None, ""}:
@@ -1236,13 +1241,13 @@ def _extract_pricing(payload: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
-def _add_model_aliases(cache: Dict[str, Dict[str, Any]], model_id: str, entry: Dict[str, Any]) -> None:
+def _add_model_aliases(cache: dict[str, dict[str, Any]], model_id: str, entry: dict[str, Any]) -> None:
     cache[model_id] = entry
     if "/" in model_id:
         cache.setdefault(model_id.split("/", 1)[1], entry)
 
 
-def _model_metadata_offline_fallback() -> Dict[str, Dict[str, Any]]:
+def _model_metadata_offline_fallback() -> dict[str, dict[str, Any]]:
     """The memory cache, else the disk cache of any age (marked stale), else ``{}``."""
     global _model_metadata_cache, _model_metadata_cache_time
     if _model_metadata_cache:
@@ -1257,7 +1262,7 @@ def _model_metadata_offline_fallback() -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+def fetch_model_metadata(force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Fetch model metadata from OpenRouter (cached for _MODEL_CACHE_TTL seconds).
 
     A failed fetch is remembered for _MODEL_FETCH_FAILURE_TTL seconds: until then a non-forced call returns the
@@ -1306,13 +1311,13 @@ def fetch_model_metadata(force_refresh: bool = False) -> Dict[str, Dict[str, Any
         return _model_metadata_offline_fallback()
 
 
-def _endpoint_model_entry(model: Dict[str, Any], model_id: str, context_length: Optional[int]) -> Dict[str, Any]:
+def _endpoint_model_entry(model: dict[str, Any], model_id: str, context_length: Optional[int]) -> dict[str, Any]:
     """Cache entry for one ``/models`` item; optional keys are set only when known."""
     optional = (("context_length", context_length), ("max_completion_tokens", _extract_first_int(model, _MAX_COMPLETION_KEYS)), ("pricing", _extract_pricing(model) or None))
     return {"name": model.get("name", model_id), **{k: v for k, v in optional if v is not None}}
 
 
-def _lmstudio_loaded_context(model: Dict[str, Any]) -> Optional[int]:
+def _lmstudio_loaded_context(model: dict[str, Any]) -> Optional[int]:
     """Context of the first loaded LM Studio instance (the runtime value), else None."""
     for inst in model.get("loaded_instances", []) or []:
         cfg = inst.get("config", {}) if isinstance(inst, dict) else None
@@ -1322,11 +1327,11 @@ def _lmstudio_loaded_context(model: Dict[str, Any]) -> Optional[int]:
     return None
 
 
-def _lmstudio_native_models(normalized: str, headers: Dict[str, str]) -> Dict[str, Dict[str, Any]]:
+def _lmstudio_native_models(normalized: str, headers: dict[str, str]) -> dict[str, dict[str, Any]]:
     """LM Studio ``/api/v1/models`` → cache; context comes from the first loaded instance."""
     response = model_metadata_http.get(_lmstudio_server_root(normalized).rstrip("/") + "/api/v1/models", headers=headers, timeout=(5, 10), verify=model_metadata_http.resolve_verify(normalized))
     response.raise_for_status()
-    cache: Dict[str, Dict[str, Any]] = {}
+    cache: dict[str, dict[str, Any]] = {}
     for model in response.json().get("models", []):
         model_id = (model.get("key") or model.get("id")) if isinstance(model, dict) else None
         if not model_id:
@@ -1339,7 +1344,7 @@ def _lmstudio_native_models(normalized: str, headers: Dict[str, str]) -> Dict[st
     return cache
 
 
-def _apply_llamacpp_props(cache: Dict[str, Dict[str, Any]], request_candidate: str, headers: Dict[str, str], verify) -> None:
+def _apply_llamacpp_props(cache: dict[str, dict[str, Any]], request_candidate: str, headers: dict[str, str], verify) -> None:
     """Overwrite ``context_length`` with llama.cpp's allocated ``n_ctx`` from /props (``/v1/props``, then
     ``/props`` for older builds). In router mode the bare endpoint 400s, so each LOADED child is read
     via ``/props?model=``; unloaded children are skipped — probing could autoload them."""
@@ -1349,7 +1354,7 @@ def _apply_llamacpp_props(cache: Dict[str, Dict[str, Any]], request_candidate: s
         if resp.is_error:
             resp = model_metadata_http.get(base + "/props", params=params, headers=headers, timeout=5, verify=verify)
         return resp
-    def _n_ctx(props: Dict[str, Any]) -> Any:
+    def _n_ctx(props: dict[str, Any]) -> Any:
         return (props.get("default_generation_settings") or {}).get("n_ctx")
     props_resp = _props()
     if not props_resp.is_error:
@@ -1365,26 +1370,20 @@ def _apply_llamacpp_props(cache: Dict[str, Dict[str, Any]], request_candidate: s
         child_id = child.get("id") if isinstance(child, dict) else None
         if not child_id or child_id not in cache or (child.get("status") or {}).get("value") not in ("loaded", "ready"):
             continue
-        pr = _props({"model": child_id})
+        pr = _props({"model": child_id, "autoload": "false"})  # it may have unloaded since /models
         child_ctx = _n_ctx(pr.json()) if not pr.is_error else None
         if child_ctx:
             cache[child_id]["context_length"] = child_ctx
 
 
-def _endpoint_memo_key(normalized: str, api_key: object) -> Tuple[str, str]:
+def _endpoint_memo_key(normalized: str, api_key: object) -> tuple[str, str]:
     from agent.credential_persistence import fingerprint_secret_value
     # Callable (minted) keys are not fingerprinted here: doing so would mint on every cache hit.
     return normalized, (fingerprint_secret_value(api_key) or "") if isinstance(api_key, str) else ""
 
 
-def _remember_endpoint_models(memo_key: Tuple[str, str], cache: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
-    _endpoint_model_metadata_cache[memo_key] = cache
-    _endpoint_model_metadata_cache_time[memo_key] = time.time()
-    return cache
-
-
-def _parse_models_payload(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    cache: Dict[str, Dict[str, Any]] = {}
+def _parse_models_payload(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    cache: dict[str, dict[str, Any]] = {}
     for model in payload.get("data", []):
         model_id = model.get("id") if isinstance(model, dict) else None
         if model_id:
@@ -1392,7 +1391,7 @@ def _parse_models_payload(payload: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     return cache
 
 
-def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Model metadata from an OpenAI-compatible ``/models`` endpoint (cached per base URL)."""
     normalized = _normalize_base_url(base_url)
     if not normalized or base_url_host_matches(normalized, "openrouter.ai"):
@@ -1489,18 +1488,9 @@ def _load_context_cache_document() -> dict:
         return {}
 
 
-def _load_context_cache() -> Dict[str, int]:
+def _load_context_cache() -> dict[str, int]:
     """Load scalar lengths, preserving the legacy reader contract."""
     return _load_context_cache_document().get("context_lengths") or {}
-
-
-def _write_context_cache(cache: Dict[str, int], bedrock_confirmed: dict | None = None) -> None:
-    """Atomic write (a truncating write killed mid-dump leaves a partial file that
-    _load_context_cache() swallows as {}, wiping EVERY cached length). Raises on failure."""
-    document = {"context_lengths": cache}
-    if bedrock_confirmed:
-        document["bedrock_confirmed_v1"] = bedrock_confirmed
-    atomic_yaml_write(_get_context_cache_path(), document)
 
 
 def _context_cache_key(model: str, base_url: str) -> str:
@@ -1508,6 +1498,7 @@ def _context_cache_key(model: str, base_url: str) -> str:
     return f"{model}@{(base_url or '').rstrip('/')}"
 
 
+@locked_context_cache
 def save_context_length(model: str, base_url: str, length: int, *, source: str = "") -> None:
     """Persist a discovered context length under ``model@base_url`` (same model, different providers, different limits)."""
     # 0/negative is always a bug and would make get_model_context_length() return 0 (`0 is not None`).
@@ -1569,12 +1560,10 @@ def _invalidate_cached_context_length(model: str, base_url: str) -> None:
 
     Bedrock callers without a runtime endpoint must pass ``bedrock://``, as
     the resolver does; a blank URL addresses the distinct generic cache key.
+    In-process caches are dropped unconditionally; only the file update takes the cache lock.
     """
+    from agent.model_metadata_cache import drop_context_cache_rows
     key = _context_cache_key(model, base_url)
-    document = _load_context_cache_document()
-    cache = document.get("context_lengths") or {}
-    confirmed = document.get("bedrock_confirmed_v1") or {}
-    confirmed = confirmed if isinstance(confirmed, dict) else {}
     # Also drop the in-memory TTL probe entries, or the next resolution inside the TTL window reuses the stale value.
     bare, stripped = _strip_provider_prefix(model), (base_url or "").rstrip("/")
     _LOCAL_CTX_PROBE_CACHE.pop((bare, stripped), None)
@@ -1586,16 +1575,7 @@ def _invalidate_cached_context_length(model: str, base_url: str) -> None:
         if memo_key[:2] == (hermes_home_key(), stripped) and memo_key[2] in (model, bare):
             _BEDROCK_PROBE_FAILURE_CACHE.pop(memo_key, None)
     # Every key shape get_cached_context_length consults.
-    stale_keys = {key, f"{model}@{base_url}", f"{key}/"}
-    if not any(k in cache or k in confirmed for k in stale_keys):
-        return
-    for k in stale_keys:
-        cache.pop(k, None)
-        confirmed.pop(k, None)
-    try:
-        _write_context_cache(cache, confirmed)
-    except Exception as e:
-        logger.debug("Failed to invalidate context length cache entry %s: %s", key, e)
+    drop_context_cache_rows({key, f"{model}@{base_url}", f"{key}/"}, key)
 
 
 def get_next_probe_tier(current_length: int) -> Optional[int]:
@@ -1758,7 +1738,7 @@ _PARSEABLE_OUTPUT_CAP_SIGNALS = (
 )
 
 
-def _sglang_window_and_input(error_lower: str) -> Optional[Tuple[int, int]]:
+def _sglang_window_and_input(error_lower: str) -> Optional[tuple[int, int]]:
     """``(window, input_tokens)`` from SGLang's wording, else None; both figures are explicit there."""
     _m_ctx = re.search(r'maximum context length of (\d+)\s*token', error_lower)
     _m_in = re.search(r'(\d+)\s*tokens from the input messages', error_lower)
@@ -1794,7 +1774,7 @@ def _model_id_matches(candidate_id: str, lookup_model: str) -> bool:
     return candidate_id == lookup_model or ("/" in candidate_id and candidate_id.rsplit("/", 1)[1] == lookup_model)
 
 
-def _ollama_show(server_url: str, api_key: str, bare_model: str, timeout: float = 3.0, *, note_blackhole: bool = False) -> Optional[Dict[str, Any]]:
+def _ollama_show(server_url: str, api_key: str, bare_model: str, timeout: float = 3.0, *, note_blackhole: bool = False) -> Optional[dict[str, Any]]:
     """Ollama ``/api/show`` JSON for ``bare_model``, or None on any failure (``note_blackhole``: connect timeouts condemn the host)."""
     import httpx
     try:
@@ -1960,23 +1940,6 @@ def _lmstudio_context(client, lmstudio_url: str, model: str) -> Optional[int]:
     return None
 
 
-def _llamacpp_context(client, server_url: str, model: str) -> Optional[int]:
-    """llama.cpp /props: the RUNTIME n_ctx, answered by the router even for a not-yet-loaded model
-    (while /v1/models has meta=null), so a lazily-loaded model doesn't fall to a family catch-all."""
-    import httpx
-    for props_path in (f"/props?model={model}", "/props"):
-        try:
-            resp = client.get(f"{server_url}{props_path}")
-        except httpx.HTTPError:
-            return None
-        if resp.status_code != 200:
-            continue
-        n_ctx = _positive_int((resp.json().get("default_generation_settings") or {}).get("n_ctx"))
-        if n_ctx is not None:
-            return n_ctx
-    return None
-
-
 def _openai_models_list_context(client, server_url: str, model: str) -> Optional[int]:
     """/v1/models list: match by id, else the sole model on single-model servers (llama.cpp reports a GGUF path as id)."""
     resp = client.get(f"{server_url}/v1/models")
@@ -2027,7 +1990,7 @@ def _query_local_context_length_uncached(model: str, base_url: str, api_key: str
     typed = {
         "ollama": _ollama_ctx,
         "lm-studio": lambda client: _lmstudio_context(client, lmstudio_url, model),
-        "llamacpp": lambda client: _llamacpp_context(client, server_url, model),
+        "llamacpp": lambda client: llamacpp_context(client, server_url, model),
     }.get(server_type)
     probes = ([typed] if typed else []) + [_model_detail_ctx, lambda client: _openai_models_list_context(client, server_url, model)]
     try:
@@ -2068,7 +2031,7 @@ def _query_anthropic_context_length(model: str, base_url: str, api_key: Any) -> 
 
 # Codex OAuth `context_window` values (what Codex enforces — lower than the direct API for the same
 # slugs). Fallback when the live probe fails; longest-key-first. gpt-5.3-codex-spark is listed so "gpt-5.3-codex" doesn't win.
-_CODEX_OAUTH_CONTEXT_FALLBACK: Dict[str, int] = {
+_CODEX_OAUTH_CONTEXT_FALLBACK: dict[str, int] = {
     "gpt-6-astra": 272_000, "gpt-6.1-sol": 272_000, "gpt-6-sol": 272_000, "gpt-6-luna": 272_000,
     # gpt-6.1-terra: the codex-sub catalog advertises context_window=500,000 (2026-11-06, client 0.162.1).
     "gpt-6.1-terra": 500_000,
@@ -2089,10 +2052,10 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: Dict[str, int] = {
 # aren't routable on Codex); ``gpt-5.4`` is EXACT because gpt-5.4-mini enforces 272K. The gpt-6 tiers
 # carry the 5.6 verdict forward: they replace Sol/Terra/Luna on the same Codex route, and the live
 # catalog's ``max_context_window`` still caps the bump (#105443) if it publishes a lower ceiling.
-_CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_PREFIXES: Dict[str, int] = {
+_CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_PREFIXES: dict[str, int] = {
     "gpt-5.6": 900_000,   # sol / terra / luna — all three verified live at 900K
 }
-_CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT: Dict[str, int] = {
+_CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_EXACT: dict[str, int] = {
     "gpt-5.4": 900_000, "gpt-daybreak-blue-latest": 900_000,
     # GPT-6 Astra advertises 272K on the codex-sub catalog but reports max_context_window=872,000
     # (measured 2026-09-04). GPT-6 Sol/Luna: same shape, measured 2026-09-22 against
@@ -2127,7 +2090,7 @@ _CODEX_OAUTH_STALE_ADVERTISED_CTX = 272_000  # the only advertised value the bum
 # 2026-11-06 (client_version 0.162.1): gpt-6.1-terra and gpt-6.1-sol both advertise 500K with
 # max_context_window 872K (terra accepted an 832,408-token request). The bump may override exactly that value.
 # gpt-6.2-sol also advertises 500K (2026-11-17, client_version 0.169.0); gpt-6.2-astra advertises 272K.
-_CODEX_OAUTH_STALE_ADVERTISED_EXACT: Dict[str, int] = {
+_CODEX_OAUTH_STALE_ADVERTISED_EXACT: dict[str, int] = {
     "gpt-6.1-terra": 500_000, "gpt-6.1-sol": 500_000, "gpt-6.2-sol": 500_000,
 }
 CODEX_CONTEXT_VARIANT_SUFFIX = "-900k"  # picker-only opt-in suffix; never sent on the wire
@@ -2352,10 +2315,10 @@ def _verified_codex_ctx_for_slug(model_bare: str) -> Optional[int]:
     return next((ctx for key, ctx in _CODEX_OAUTH_VERIFIED_ABOVE_ADVERTISED_PREFIXES.items() if base == key or base.startswith((key + "-", key + "."))), None)
 
 
-_codex_oauth_context_cache: Dict[str, Tuple[Dict[str, int], float]] = {}
+_codex_oauth_context_cache: dict[str, tuple[dict[str, int], float]] = {}
 # ``{slug: max_context_window}`` from the same fetch, keyed by the same token fingerprint. Only the
 # opted-in ``-900k`` bump reads it (#105443); a catalog without the field leaves the entry empty.
-_codex_oauth_max_context_cache: Dict[str, Dict[str, int]] = {}
+_codex_oauth_max_context_cache: dict[str, dict[str, int]] = {}
 _CODEX_OAUTH_CONTEXT_CACHE_TTL = 3600  # 1 hour
 _CODEX_OAUTH_CONTEXT_NEGATIVE_TTL = 300  # a probe that found no catalog is retried after 5 minutes; must stay < TTL
 # The Codex models endpoint reads ``client_version`` as a Codex CLI compatibility version and
@@ -2371,7 +2334,7 @@ CODEX_NEWEST_CLIENT_VERSION = "99.0.0"
 CODEX_UNGATED_CLIENT_VERSION = "0.0.0"
 
 
-def _codex_catalog_urls(base_url: str = "") -> Tuple[str, ...]:
+def _codex_catalog_urls(base_url: str = "") -> tuple[str, ...]:
     """Catalog URLs against ``base_url`` when it names a Codex-compatible gateway, else the
     hard-coded endpoint. A custom base's credential belongs to that service — sending it to
     chatgpt.com (or fetching the direct catalog behind a gateway's back) is wrong (#121486)."""
@@ -2403,7 +2366,7 @@ def _codex_catalog_probe_allowed(access_token: str, base_url: str = "") -> bool:
     return bool(_decode_jwt_claims(access_token))
 
 
-def fetch_codex_catalog_entries(get: Callable[[str], Any], base_url: str = "") -> Tuple[List[Any], Optional[int]]:
+def fetch_codex_catalog_entries(get: Callable[[str], Any], base_url: str = "") -> tuple[list[Any], Optional[int]]:
     """``(models, last_status)`` from the first catalog URL that answers HTTP 200 with a non-empty
     ``models`` list; ``get(url)`` is any client returning an object with ``status_code``/``json()``.
     An empty or non-200 answer on the newest-client URL falls through to the ``0.0.0`` sentinel."""
@@ -2430,7 +2393,7 @@ def _extract_chatgpt_account_id(access_token: str) -> Optional[str]:
 def _codex_oauth_token_fingerprint(access_token: str, base_url: str = "") -> str:
     """Non-secret cache key for a Codex OAuth access token (plus the base it was probed against —
     a gateway's catalog can differ from chatgpt.com's for the same forwarded token)."""
-    return hashlib.sha256(f"{access_token}\n{(base_url or '').strip().rstrip('/')}".encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(f"{access_token}\n{(base_url or '').strip().rstrip('/')}".encode()).hexdigest()[:16]
 
 
 def _remember_no_codex_catalog(cache_key: str) -> None:
@@ -2439,18 +2402,18 @@ def _remember_no_codex_catalog(cache_key: str) -> None:
     stamped as if cached ``TTL - NEGATIVE_TTL`` ago, so the shared freshness check expires it after
     ``_CODEX_OAUTH_CONTEXT_NEGATIVE_TTL``. A fresh catalog a concurrent probe just stored is kept, and the
     max cache is left alone so an observed cap survives."""
-    now = time.time()
-    current = _codex_oauth_context_cache.get(cache_key)
-    if current is not None and current[0] and now - current[1] < _CODEX_OAUTH_CONTEXT_CACHE_TTL:
-        return
-    _codex_oauth_context_cache[cache_key] = ({}, now - _CODEX_OAUTH_CONTEXT_CACHE_TTL + _CODEX_OAUTH_CONTEXT_NEGATIVE_TTL)
+    with MEMO_LOCK:
+        now = time.time()
+        current = _codex_oauth_context_cache.get(cache_key)
+        if current is not None and current[0] and now - current[1] < _CODEX_OAUTH_CONTEXT_CACHE_TTL:
+            return
+        bound_codex_caches(cache_key)
+        _codex_oauth_context_cache[cache_key] = ({}, now - _CODEX_OAUTH_CONTEXT_CACHE_TTL + _CODEX_OAUTH_CONTEXT_NEGATIVE_TTL)
 
 
-def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: str = "") -> Tuple[Dict[str, int], bool]:
-    """Codex catalogue ``{slug: context_window}`` plus whether it came from HTTP. Cached per token
-    fingerprint (windows vary by entitlement); ``max_context_window`` lands in
-    ``_codex_oauth_max_context_cache`` under the same key. An in-process hit reports False: not a
-    fresh provider confirmation, must not drive persistent writes."""
+def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: str = "") -> tuple[dict[str, int], bool]:
+    """Account-scoped catalogue context lengths and HTTP freshness; also retain max-context and
+    speed metadata. In-process hits report False and must not drive persistent writes."""
     if not _codex_catalog_probe_allowed(access_token, base_url):
         return {}, False
     now = time.time()
@@ -2475,8 +2438,10 @@ def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: 
         logger.debug("Codex /models probe failed: %s", exc)
         _remember_no_codex_catalog(cache_key)
         return {}, False
-    result: Dict[str, int] = {}
-    max_result: Dict[str, int] = {}
+    from agent.codex_service_tiers import remember_catalog
+    remember_catalog(cache_key, entries)
+    result: dict[str, int] = {}
+    max_result: dict[str, int] = {}
     for item in entries:
         slug, ctx, max_ctx = (item.get("slug"), item.get("context_window"), item.get("max_context_window")) if isinstance(item, dict) else (None, None, None)
         if isinstance(slug, str) and isinstance(ctx, int) and ctx > 0:
@@ -2487,8 +2452,10 @@ def _fetch_codex_oauth_context_lengths_with_source(access_token: str, base_url: 
         _remember_no_codex_catalog(cache_key)
         return {}, False
     # Max first: a reader that sees the fresh context entry must also see its cap.
-    _codex_oauth_max_context_cache[cache_key] = max_result
-    _codex_oauth_context_cache[cache_key] = (result, now)
+    with MEMO_LOCK:
+        bound_codex_caches(cache_key)
+        _codex_oauth_max_context_cache[cache_key] = max_result
+        _codex_oauth_context_cache[cache_key] = (result, now)
     return result, True
 
 
@@ -2503,14 +2470,14 @@ def _cached_codex_catalog_max(access_token: str, base_url: str, slug: str) -> Op
     return published.get(_codex_catalog_key(published, slug))
 
 
-def _resolve_codex_oauth_context_length_with_source(model: str, access_token: str = "", base_url: str = "") -> Tuple[Optional[int], str]:
+def _resolve_codex_oauth_context_length_with_source(model: str, access_token: str = "", base_url: str = "") -> tuple[Optional[int], str]:
     """``(context_length, source)`` for a Codex OAuth slug. source: "live" (fresh authenticated probe —
     the only one eligible for persistent writes), "memory" (same-token in-process hit), "fallback"
     (static table), or "" when unresolved."""
     model_bare = _strip_provider_prefix(model).strip()
     if not model_bare:
         return None, ""
-    def _apply_verified_bump(ctx: int, source: str, catalog_max: Optional[int] = None) -> Tuple[int, str]:
+    def _apply_verified_bump(ctx: int, source: str, catalog_max: Optional[int] = None) -> tuple[int, str]:
         """Lift an EXACT stale 272K advertisement to the verified cap for eligible slugs per
         ``model.codex_context_policy`` (bare + ``-900k`` under ``large``; ``-900k`` only under
         ``advertised``), never above the catalog's own ``max_context_window`` when it publishes one (#105443)."""
@@ -2585,7 +2552,7 @@ def provider_serves_codex_subscription(provider: Optional[str]) -> bool:
     return bool(getattr(profile, "codex_subscription_backend", False))
 
 
-def _resolve_nous_context_length(model: str, base_url: str = "", api_key: str = "") -> Tuple[Optional[int], str]:
+def _resolve_nous_context_length(model: str, base_url: str = "", api_key: str = "") -> tuple[Optional[int], str]:
     """``(context_length, source)`` for a Nous Portal model: portal /v1/models is authoritative
     ("portal"). Fallback matches OR's prefixed ids against the bare Nous id with dot/dash
     normalisation ("openrouter" — callers must NOT persist it, or a portal blip freezes the wrong value)."""
@@ -2841,14 +2808,12 @@ def _config_override_context_length(model: str, base_url: str, provider: str, cu
 
 def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: str, provider: str, effective_provider: str) -> Optional[int]:
     """Step 5: provider-specific sources, tried in order; None when all miss."""
-    # 5a. Copilot live /models — account-specific models (claude-opus-4.6-1m) absent from
-    # models.dev, and the provider-enforced limit for the rest.
-    if effective_provider in {"copilot", "copilot-acp", "github-copilot"}:
-        with contextlib.suppress(Exception):  # fall through to models.dev
-            from hermes_cli.models import get_copilot_model_context
-            ctx = get_copilot_model_context(model, api_key=api_key)
-            if ctx:
-                return ctx
+    # 5a. The profile's live, credentialed catalog: account-specific models absent from models.dev.
+    from providers import get_provider_profile
+    profile = get_provider_profile(effective_provider) if effective_provider else None
+    with contextlib.suppress(Exception):  # fall through to models.dev
+        if profile is not None and (ctx := profile.live_context_length(model, api_key=api_key or "", base_url=base_url or "")):
+            return ctx
     # 5b/5c. Nous portal and Codex OAuth (lower limits than the direct API for the same slug; its
     # own /models is authoritative). Persist ONLY the authoritative source ("portal" / "live"): an
     # OR-fallback or static-table value cached on a blip would be frozen in by step 1 forever.
@@ -2902,6 +2867,7 @@ def _resolve_provider_aware_context_length(model: str, base_url: str, api_key: s
 _LANE_WINDOW_PROVIDERS = frozenset({"openai-codex", "copilot", "copilot-acp", "github-copilot"})
 
 
+@records_context_defaults
 def get_model_context_length(
     model: str, base_url: str = "", api_key: str = "", config_context_length: int | None = None,
     provider: str = "", custom_providers: list | None = None,
@@ -2909,8 +2875,8 @@ def get_model_context_length(
     """Context length for a model. Resolution order: 0 config override / MoA aggregator /
     model_overrides / custom_providers / endpoint-scoped; 1 persistent cache (Nous, LM
     Studio, Codex OAuth bypass it) and Bedrock; 2-3 custom endpoints (/models, local
-    probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware (Copilot,
-    Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for
+    probe, Ollama); 4 Anthropic /v1/models (API keys only); 5 provider-aware (profile live
+    catalog, Nous, Codex OAuth, GMI, Ollama, OpenRouter live, models.dev); 6 OpenRouter for
     unknown providers; 7 local server; 8 hardcoded defaults; 9 256K fallback."""
     # 0. Explicit config override — user knows best
     if isinstance(config_context_length, int) and config_context_length > 0:
@@ -3002,7 +2968,7 @@ def get_model_context_length(
                 save_context_length(model, base_url, ctx)
             return ctx
     # 2. Live /models for truly custom endpoints. Known providers skip this: their /models may
-    # report a provider-imposed limit (Copilot: 128k) rather than the window. The native
+    # report a provider-imposed limit (e.g. 128k) rather than the window. The native
     # openai-codex provider skips it too even on a proxy URL — step 5 runs its live catalog probe.
     if _is_custom_endpoint(base_url) and not _is_known_provider_base_url(base_url) and (provider or "").strip().lower() != "openai-codex":
         resolve = _resolve_custom_codex_route_context_length if codex_route else _resolve_custom_endpoint_context_length
@@ -3170,7 +3136,7 @@ def estimate_tokens_rough(text: str) -> int:
     return dense + ((len(stripped.encode("utf-8", "replace")) + 3) // CHARS_PER_TOKEN)
 
 
-def estimate_messages_tokens_rough(messages: List[Dict[str, Any]], *, charge_stale_thinking: bool = True) -> int:
+def estimate_messages_tokens_rough(messages: list[dict[str, Any]], *, charge_stale_thinking: bool = True) -> int:
     """Rough token estimate for a message list (pre-flight only). Images cost the per-image price
     learned from provider usage (``agent.image_token_cost``; flat default before calibration)
     rather than their base64 length. ``charge_stale_thinking=False`` mirrors the tail-budget
@@ -3199,7 +3165,7 @@ def estimate_messages_tokens_rough(messages: List[Dict[str, Any]], *, charge_sta
     return dense_total + _ceil_chars_to_tokens(sparse_total) + image_count * image_cost + media_tokens
 
 
-def estimate_native_anthropic_messages_tokens_rough(messages: List[Dict[str, Any]]) -> int:
+def estimate_native_anthropic_messages_tokens_rough(messages: list[dict[str, Any]]) -> int:
     """Estimate native Anthropic messages with replayed readable thinking charged exactly once."""
     from agent.message_sanitization import native_anthropic_accounting_projection
 
@@ -3210,8 +3176,8 @@ def estimate_native_anthropic_messages_tokens_rough(messages: List[Dict[str, Any
 
 
 def estimate_native_anthropic_request_tokens_rough(
-    messages: List[Dict[str, Any]], *, system_prompt: str = "",
-    tools: Optional[List[Dict[str, Any]]] = None,
+    messages: list[dict[str, Any]], *, system_prompt: str = "",
+    tools: Optional[list[dict[str, Any]]] = None,
 ) -> int:
     """Request estimate for native Anthropic; opaque replay bytes never enter text accounting."""
     from agent.message_sanitization import native_anthropic_accounting_projection
@@ -3227,7 +3193,7 @@ def estimate_native_anthropic_request_tokens_rough(
 _STALE_THINKING_ESTIMATE_KEYS = ("reasoning", "reasoning_content")
 
 
-def _strip_stale_thinking_for_estimate(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _strip_stale_thinking_for_estimate(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copy of ``messages`` with stale thinking keys removed (newest kept). Shallow stripped copies
     share the original value objects, so the per-message memo still hits for the stripped shape."""
     def _is_assistant(m: Any) -> bool:
@@ -3253,15 +3219,14 @@ def _strip_stale_thinking_for_estimate(messages: List[Dict[str, Any]]) -> List[D
 # deep-equal messages built from identical immutable leaves ⇒ identical ``str(shadow)`` bytes ⇒ identical
 # estimate. Because the api_messages build shallow-copies history dicts each iteration, the copies share the
 # same content strings — so unchanged history messages hit the memo even though the outer dicts are fresh
-# objects every turn.
+# objects every turn. Storage, LRU + retained-bytes bounds and release live in ``model_metadata_token_memo``.
 #
 # Parity note (fork): the fork's estimator is a CJK dense / sparse SPLIT whose sparse remainder
 # must be summed across the whole list before ONE ceil() is applied (otherwise per-message
-# rounding inflates multi-message totals), so the memo caches the parts tuple — same soundness
-# argument, same cache key, but the additive contract survives. Image COUNT (not cost) is
-# cached so a recalibrated per-image price re-prices cached rows without invalidating them.
-_MSG_TOKENS_CACHE: Dict[Any, Tuple[list, Tuple[int, int, int, int]]] = {}  # pins, (dense, sparse, image count, media tokens)
-_MSG_TOKENS_CACHE_MAX = 4096
+# rounding inflates multi-message totals), so the memo entry is ``(pins, (dense, sparse, image count,
+# media tokens), image count)`` — same soundness argument, same cache key, the 3-field shape the memo
+# module unpacks, but the additive contract survives. Image COUNT (not cost) is cached so a
+# recalibrated per-image price re-prices cached rows without invalidating them.
 
 
 def _msg_fingerprint(value: Any, pins: list) -> Any:
@@ -3280,35 +3245,29 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
     raise ValueError("unfingerprintable message value")
 
 
-def _estimate_message_parts_cached(msg: Any) -> Tuple[int, int, int, int]:
+def _estimate_message_parts_cached(msg: Any) -> tuple[int, int, int, int]:
     """Memoized ``(dense_tokens, sparse_chars, image_count, media_tokens)`` for one message.
 
     The caller sums the parts across the list and prices them once: sparse chars through the
     shared divisor, images through the learned per-image cost (so a recalibrated price re-prices
     cached rows without invalidating them), documents/audio at their header-derived cost.
     """
-    def _compute() -> Tuple[int, int, int, int]:
+    def _compute() -> tuple[int, int, int, int]:
         dense, sparse = _estimate_message_dense_sparse(msg)
         return dense, sparse, _count_image_tokens(msg, 1), _count_media_tokens(msg)
     try:
-        pins: list = []
+        pins = MemoPins()
         # Persistence-only fields (identity, timestamps, display metadata) never reach the estimate: keep them
         # out of the key so stamping them neither costs a walk nor misses the memo.
         key = _msg_fingerprint(
             without_persistence_fields(msg) if type(msg) is dict else msg, pins)
-        hash(key)
+        cached = lookup_message_tokens(key)
     except Exception:
         return _compute()
-    cached = _MSG_TOKENS_CACHE.get(key)
     if cached is not None:
         return cached[1]
     parts = _compute()
-    _MSG_TOKENS_CACHE[key] = (pins, parts)
-    while len(_MSG_TOKENS_CACHE) > _MSG_TOKENS_CACHE_MAX:
-        try:
-            _MSG_TOKENS_CACHE.pop(next(iter(_MSG_TOKENS_CACHE)))
-        except (StopIteration, KeyError, RuntimeError):
-            break
+    remember_message_tokens(key, (pins, parts, parts[2]))
     return parts
 
 
@@ -3332,14 +3291,14 @@ def _count_parts(parts: Any, types: set) -> int:
 # drove spurious compaction (2026-08-07). Rates + the cheap header parsers that
 # recover page count / duration live in agent/media_tokens.py, imported by BOTH
 # this estimator and the LCM engine's so the two cannot drift.
-from agent.media_tokens import (  # noqa: E402
+from agent.media_tokens import (
     IMAGE_PART_TYPES as _IMAGE_PART_TYPES,
     MEDIA_PART_TYPES as _MEDIA_PART_TYPES,
     media_part_token_cost as _media_part_token_cost,
 )
 
 
-def _count_media_tokens(msg: Dict[str, Any]) -> int:
+def _count_media_tokens(msg: dict[str, Any]) -> int:
     """Token cost of every NON-image media part in a message (documents, audio).
 
     Each part is priced individually by ``media_part_token_cost`` — documents by
@@ -3369,7 +3328,7 @@ def _count_media_tokens(msg: Dict[str, Any]) -> int:
     return total
 
 
-def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
+def _count_image_tokens(msg: dict[str, Any], cost_per_image: int) -> int:
     """Count image-like content parts in a message; return their token cost."""
     if not isinstance(msg, dict):
         return 0
@@ -3397,7 +3356,7 @@ def strip_opaque_replay_items(items: Any) -> Any:
     ]
 
 
-def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
+def _wire_message_shadow(msg: dict[str, Any]) -> dict[str, Any]:
     """Shadow of a message holding only what the provider actually receives.
     * ``api_content`` SUBSTITUTES ``content`` (mirrors ``turn_context.substitute_api_content`` exactly):
       only a non-empty STRING sidecar on a user/assistant row displaces content; substituting any
@@ -3411,9 +3370,9 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
       prices them, and the usage anchor carries that price forward."""
     sidecar = msg.get("api_content")
     sidecar_wins = isinstance(sidecar, str) and bool(sidecar) and msg.get("role") in ("user", "assistant")
-    _rc = msg.get("reasoning_content")
-    drop_reasoning_dup = isinstance(_rc, str) and bool(_rc.strip())
-    shadow: Dict[str, Any] = {}
+    drop_reasoning_dup = isinstance(_rc := msg.get("reasoning_content"), str) and bool(_rc.strip())
+    unpriced = unpriced_replay_fields()
+    shadow: dict[str, Any] = {}
     # Every media part priced flat by ``_count_image_tokens`` / ``_count_media_tokens`` (images,
     # documents, audio) is stripped here, or its base64 is billed twice: once flat, once as
     # characters. Keep this stripped set and those functions' tallied sets identical.
@@ -3426,7 +3385,7 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
         ]
 
     for k, v in msg.items():
-        if k in ("_anthropic_content_blocks", "reasoning_details", "_src_idx") or k in PERSISTENCE_ONLY_MESSAGE_FIELDS or (k == "reasoning" and drop_reasoning_dup):
+        if k in unpriced or k == "_src_idx" or k in PERSISTENCE_ONLY_MESSAGE_FIELDS or (k == "reasoning" and drop_reasoning_dup):
             continue
         if k == "api_content":
             if sidecar_wins:
@@ -3451,7 +3410,7 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
     return shadow
 
 
-def _estimate_message_chars(msg: Dict[str, Any]) -> int:
+def _estimate_message_chars(msg: dict[str, Any]) -> int:
     """Char count for the composition breakdown, excluding stripped media payloads.
 
     Media parts are counted via ``_count_image_tokens`` / ``_count_media_tokens`` instead;
@@ -3462,7 +3421,7 @@ def _estimate_message_chars(msg: Dict[str, Any]) -> int:
     return len(str(_wire_message_shadow(msg)))
 
 
-def _estimate_message_dense_sparse(msg: Dict[str, Any]) -> tuple[int, int]:
+def _estimate_message_dense_sparse(msg: dict[str, Any]) -> tuple[int, int]:
     """(cjk_dense, sparse) split for a message with media payloads stripped.
 
     Every media part counted at a flat cost by ``_count_image_tokens`` /
@@ -3475,7 +3434,7 @@ def _estimate_message_dense_sparse(msg: Dict[str, Any]) -> tuple[int, int]:
     return _split_dense_sparse(str(_wire_message_shadow(msg)))
 
 
-def _estimate_message_tokens_without_images(msg: Dict[str, Any]) -> int:
+def _estimate_message_tokens_without_images(msg: dict[str, Any]) -> int:
     """Token estimate for a message shadow with image payloads stripped.
 
     Parity note: upstream's per-message scalar estimator (CHARS_PER_TOKEN). The fork's
@@ -3487,7 +3446,7 @@ def _estimate_message_tokens_without_images(msg: Dict[str, Any]) -> int:
 
 
 def estimate_request_tokens_rough(
-    messages: List[Dict[str, Any]], *, system_prompt: str = "", tools: Optional[List[Dict[str, Any]]] = None, charge_stale_thinking: bool = True,
+    messages: list[dict[str, Any]], *, system_prompt: str = "", tools: Optional[list[dict[str, Any]]] = None, charge_stale_thinking: bool = True,
 ) -> int:
     """Rough token estimate for a full request: system prompt + messages + tool schemas (50+ tools
     add 20-30K on their own). ``charge_stale_thinking`` is forwarded — pass False when the route
@@ -3504,12 +3463,12 @@ def estimate_request_tokens_rough(
 
 
 def compose_request_breakdown(
-    messages: List[Dict[str, Any]],
+    messages: list[dict[str, Any]],
     *,
     system_prompt: str = "",
     skills_prompt: str = "",
-    tools: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, int]:
+    tools: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, int]:
     """Decompose an outgoing request into fixed vs non-fixed token buckets.
 
     Single source of truth for "what did this request actually contain" --
@@ -3650,7 +3609,7 @@ def compose_request_breakdown(
 
 # Keyed by ``id(tools)``; bounded, oldest-first eviction. Repeated ``str(tools)`` on
 # large schemas stalls GUI event loops under GIL pressure.
-_TOOLS_TOKENS_CACHE: dict[int, Tuple[int, str, str, int]] = {}
+_TOOLS_TOKENS_CACHE: dict[int, tuple[int, str, str, int]] = {}
 _TOOLS_TOKENS_CACHE_MAX = 256
 
 
@@ -3663,7 +3622,7 @@ def _tool_name_for_cache(tool: Any) -> str:
     return name if isinstance(name, str) else ""
 
 
-def _estimate_tools_tokens_rough(tools: List[Dict[str, Any]]) -> int:
+def _estimate_tools_tokens_rough(tools: list[dict[str, Any]]) -> int:
     if not tools:
         return 0
     key = id(tools)

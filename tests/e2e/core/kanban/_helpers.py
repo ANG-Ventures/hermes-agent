@@ -25,6 +25,7 @@ PY = sys.executable
 # Clocks shrunk through the documented env knobs, never by patching code.
 KANBAN_FAST_CONFIG = (
     "kanban:\n"
+    "  dispatch_in_gateway: false\n"
     "  rate_limit_cooldown_seconds: 0\n"
     "  receipt_gate: false\n"
     "  dispatch_load_gate:\n"
@@ -105,6 +106,8 @@ class Board:
             #   one-shot ``kanban dispatch`` is ``saturated`` (allowance 0) and the respawn /
             #   reviewer these rigs expect on the NEXT tick never comes. The gate guards a
             #   shared production host; a scratch board whose ticks are the test is not one.
+            # - ``kanban.dispatch_in_gateway: false``: an embedded gateway dispatcher would race
+            #   the explicit ticks these tests count. A test that wants it brings its own block.
             + ("" if "kanban:" in self.extra_config else KANBAN_FAST_CONFIG)
             + self.extra_config,
             encoding="utf-8",
@@ -162,6 +165,7 @@ class Board:
             # S7: a non-derivable verb names its board; every card in this harness is on default.
             [PY, "-m", "hermes_cli.main", "kanban", "--board", "default", *args], cwd=str(self.root), env=self.env(),
             capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+            check=False,
         )
         if check and proc.returncode != 0:
             raise AssertionError(f"kanban {' '.join(args)} rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}")

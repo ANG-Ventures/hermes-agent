@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 if TYPE_CHECKING:
-    from gateway.session import SessionEntry
+    from gateway.session import SessionEntry, SessionSource
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.session")
@@ -38,6 +38,56 @@ def _is_live_system_guard(exc: BaseException) -> bool:
 
 class SessionPersistenceMixin:
     """SessionStore storage plumbing: SessionDB handle resolution and routing-index load/save."""
+
+    def retire_runtime_sessions(self, session_ids):
+        """Publish committed retirement; durable fences reject delayed saves."""
+        with self._lock:
+            targets = set(session_ids)
+            for key, entry in list(self._entries.items()):
+                if entry.session_id in targets:
+                    del self._entries[key]
+            for sid in targets:
+                self._session_owner_hints.pop(sid, None)
+
+    def fence_retired_routes(self, session_ids, *, namespace, expiring=()) -> None:
+        """Durably retire *session_ids* in the routing index's own database (fences + route
+        drop in one transaction). A delete committed in another profile's store fences only that
+        store; the shared index lives in the launch home, so its saves need the fence here too,
+        keyed by the deleting profile's routing *namespace* (``retire_gateway_routes``).
+        Raises when the routing store cannot take the fence: the delete must not report success."""
+        retire = self._routing_db_method("retire_gateway_routes")
+        if retire is None:
+            raise RuntimeError("routing store unavailable for deletion fence")
+        retire(session_ids, namespace=namespace, expiring=expiring)
+
+    def strip_retired_mirror_routes(self, session_ids=None) -> None:
+        """Drop from an existing sessions.json every route a routing save now skips as retired
+        (``route_retired``, the check ``replace_gateway_routing_entries`` applies), only those naming
+        *session_ids* when given. Runs whatever ``write_sessions_json`` says and never creates the
+        file: the mirror is derived, and a retired route left in it would come back through the
+        next start's legacy import once a prune's fence ages out."""
+        db = self._routing_db
+        sessions_file = self.sessions_dir / "sessions.json"
+        if db is None or not sessions_file.exists():
+            return
+        from hermes_state_mutation_retirement import route_retired
+        targets = None if session_ids is None else set(session_ids)
+        with self._lazy("_save_lock", threading.Lock):  # never interleaves with a full save's write
+            # A snapshot queued before the fence still carries the route: let the writer thread land
+            # it first. Holding ``_save_lock`` keeps any new one from being queued meanwhile.
+            self.drain_sessions_json_writes()
+            with open(sessions_file, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            kept = {}
+            for key, entry in data.items():
+                sid = entry.get("session_id") if isinstance(entry, dict) else None
+                if (key.startswith("_") or not isinstance(sid, str) or (targets is not None and sid not in targets)
+                        or not route_retired(db, key, json.dumps({"session_id": sid}))):
+                    kept[key] = entry
+            if len(kept) < len(data):
+                self._write_sessions_json_unlocked(kept)
 
     def _open_session_db_for_active_scope(self, db_path: Optional[Path] = None):
         """SessionDB for the active profile scope. ``db_path`` pins the store; otherwise
@@ -229,7 +279,7 @@ class SessionPersistenceMixin:
             if not self.stop_sessions_json_writer(timeout=10.0):
                 logger.warning(
                     "gateway.session: sessions.json mirror writer did not drain within 10s at shutdown")
-        except Exception as exc:  # noqa: BLE001 - shutdown must continue
+        except Exception as exc:
             logger.debug("sessions.json writer shutdown error: %s", exc)
 
         self._db_handle_cache.close_all(_close)
@@ -256,6 +306,38 @@ class SessionPersistenceMixin:
         """Bound ``_routing_db.<name>`` if the handle exists and has it, else None."""
         method = getattr(self._routing_db or None, name, None)
         return method if callable(method) else None
+
+    @staticmethod
+    def _chat_labels_meta_key(platform, scope_id, chat_id) -> str:
+        return f"gateway_chat_labels:{getattr(platform, 'value', platform)}:{scope_id or ''}:{chat_id}"
+
+    def record_chat_labels(self, source: SessionSource) -> bool:
+        """Persist *source*'s ``chat_name`` / ``chat_topic`` as the chat's current labels, at the
+        moment they are observed; True once written. A session origin cannot answer "what is this
+        chat called now": it is written when its session is created, which can be after a newer
+        observation (a delayed first turn), and a reset inherits it under a fresh ``created_at``.
+
+        False when there is no database handle right now (open failed, backoff, JSONL fallback):
+        nothing was written, so the caller must not treat these labels as recorded."""
+        setter = self._routing_db_method("set_meta")
+        if setter is None:
+            return False
+        setter(self._chat_labels_meta_key(source.platform, source.scope_id, source.chat_id),
+               json.dumps([source.chat_name, source.chat_topic]))
+        return True
+
+    def chat_labels(self, platform, scope_id, chat_id) -> Optional[tuple]:
+        """The ``(chat_name, chat_topic)`` last recorded for a chat, or None when none was. Raises
+        when the store cannot be read, including when there is no database handle right now:
+        "unreadable now" is not "never labelled"."""
+        getter = self._routing_db_method("get_meta")
+        if getter is None:
+            raise LookupError("session database unavailable")
+        raw = getter(self._chat_labels_meta_key(platform, scope_id, chat_id))
+        if not raw:
+            return None
+        chat_name, chat_topic = json.loads(raw)
+        return chat_name, chat_topic
 
     @staticmethod
     def _routing_entry_from_json(key: str, entry_json: str) -> Optional[SessionEntry]:
@@ -295,11 +377,14 @@ class SessionPersistenceMixin:
                 if entry is not None:
                     self._entries[key] = entry
         db_had_entries = db_load_succeeded and bool(self._entries)
-        self._import_legacy_sessions_json(db_had_entries, legacy_data, legacy_error)
+        mirror_retired = self._import_legacy_sessions_json(db_had_entries, legacy_data, legacy_error)
         self._loaded = True
         self._valid_routing_keys = set(self._entries)
         self._seed_chat_model_pins_locked()
         self._routing_db_loaded = db_load_succeeded
+        # Heal before the fallback baseline: a heal after it reads as a caller edit, and recovery
+        # would then keep the stale mirror entry over the newer DB row.
+        self._heal_missing_origins(self._entries.values())
         self._routing_fallback_baseline = None if db_load_succeeded else self._entries_as_dicts()
         # Legacy spellings the resolver already retires (Discord ``channel`` -> ``group``) are
         # folded into the canonical key HERE, before any producer can write: the adapter-driven
@@ -311,29 +396,73 @@ class SessionPersistenceMixin:
         except Exception:
             logger.warning("Legacy session alias redirect failed", exc_info=True)
         # A hard crash skips graceful shutdown and leaves sessions.json pointing at ended sessions.
-        if self._find_session_key_conflict() is None:
+        conflicted = self._find_session_key_conflict() is not None
+        if mirror_retired and db_load_succeeded:
+            # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
+            # ages out, and the import would then restore the retired route.
+            if not conflicted:  # the write guard refuses a full save until the migration has run
+                self._save()
+            if conflicted or not getattr(self, "_write_sessions_json", True):
+                # No full save rewrites an existing mirror here: strip the routes from it directly,
+                # or every later start imports them again.
+                self._strip_mirror_after_load()
+        if not conflicted:
             self._prune_stale_sessions_locked()
         else:
             logger.warning("Legacy duplicate session routes await canonical migration")
 
-    def _import_legacy_sessions_json(self, db_had_entries: bool, legacy_data=None, legacy_error=None) -> None:
+    def _strip_mirror_after_load(self) -> None:
+        """Best-effort :meth:`strip_retired_mirror_routes`; file I/O, so never under ``_lock``."""
+        if self._defer_while_locked(self._strip_mirror_after_load):
+            return
+        try:
+            self.strip_retired_mirror_routes()
+        except Exception:
+            logger.warning("gateway.session: could not strip retired routes from sessions.json", exc_info=True)
+
+    def _heal_missing_origins(self, entries) -> None:
+        for entry in entries:
+            if entry.origin is None:
+                entry.origin = self._stored_origin(entry)
+
+    def _stored_origin(self, entry: SessionEntry) -> Optional[SessionSource]:
+        """*entry*'s messaging source rebuilt from its conversation row, if it still routes to the
+        entry's key. A routing entry persisted without an origin (#146696) otherwise leaves restart
+        resume, route recovery and wakes nothing to route by until the chat speaks again. Local and
+        API routes are left alone: their receipts, not the row, name their owner."""
+        import sqlite3
+
+        from gateway.session_route_recovery import _messaging_platform, _row_source
+        db = self._db_for_key(entry.session_key)
+        try:
+            row = db.get_session(entry.session_id) if db is not None else None
+        except sqlite3.Error:
+            return None
+        platform = row and _messaging_platform(entry.platform.value if entry.platform else row['source'])
+        source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
+        if source is None or source.platform != platform:
+            return None
+        return source if self._generate_session_key(source) == entry.session_key else None
+
+    def _import_legacy_sessions_json(self, db_had_entries: bool, legacy_data=None, legacy_error=None) -> int:
         """Legacy import: sessions.json fills only keys the DB lacks. Lock held. ``legacy_data`` /
         ``legacy_error`` come from ``_read_routing_sources`` (read with the lock released); without
-        them the file is read here."""
+        them the file is read here. Returns how many mirror entries it skipped as retired routes."""
         from gateway.session import SessionEntry
+        retired = 0
         if legacy_error is not None:
             print(f"[gateway] Warning: Failed to load sessions: {legacy_error}")
-            return
+            return retired
         if legacy_data is None:
             sessions_file = self.sessions_dir / "sessions.json"
             if not sessions_file.exists():
-                return
+                return retired
             try:
                 with open(sessions_file, "r", encoding="utf-8-sig") as f:
                     legacy_data = json.load(f)
             except Exception as e:
                 print(f"[gateway] Warning: Failed to load sessions: {e}")
-                return
+                return retired
         try:
             data = legacy_data
             imported = 0
@@ -347,6 +476,12 @@ class SessionPersistenceMixin:
                         type(entry_data).__name__)
                     continue
                 try:
+                    from hermes_state_mutation_retirement import route_retired
+                    db = self._routing_db
+                    if db is not None and route_retired(db, key, json.dumps(
+                            {'session_id': entry_data['session_id']})):
+                        retired += 1
+                        continue
                     self._entries[key] = SessionEntry.from_dict(entry_data)
                     imported += 1
                 except (ValueError, KeyError, TypeError) as e:
@@ -357,6 +492,7 @@ class SessionPersistenceMixin:
                     "state.db routing table", imported, "y" if imported == 1 else "ies")
         except Exception as e:
             print(f"[gateway] Warning: Failed to load sessions: {e}")
+        return retired
 
     def _prune_stale_sessions_locked(self) -> None:
         """Remove routing entries whose session has ended in state.db, and old inert routes that
@@ -385,7 +521,7 @@ class SessionPersistenceMixin:
         """Decide stale / repointed routes; performs the state.db I/O. Returns ``(stale_keys,
         repointed)`` or ``None`` when a DB error made the pass unsafe (pruning skipped)."""
         stale_keys: list = []
-        repointed: Dict[str, "SessionEntry"] = {}
+        repointed: dict[str, SessionEntry] = {}
         try:
             for key, entry in items:
                 # Ask the store that owns the key, not the ambient handle, or a live
@@ -417,6 +553,21 @@ class SessionPersistenceMixin:
         """For a routing entry whose row has ended: ``"prune"``, a replacement entry (repoint), or
         None (keep as-is)."""
         from gateway.session_lifecycle import _now
+        local_target = self._local_receipt_target(entry)
+        if local_target is not None:
+            # The authority's receipt names the route's target (a compression child after a
+            # split); its first admitted turn reopens a stamped row. A peer-row recovery here
+            # adopted an empty, never-admitted replacement instead (#140642).
+            if local_target == entry.session_id:
+                return None
+            import copy
+            repointed = copy.copy(entry)
+            repointed.session_id = local_target
+            logger.warning(
+                "gateway.session: repointing stale sessions.json entry %r from ended %s "
+                "(end_reason=%r) to its local receipt target %s", key, entry.session_id,
+                row["end_reason"], local_target)
+            return repointed
         recovered_entry = None
         if entry.origin is not None:
             try:
@@ -457,7 +608,7 @@ class SessionPersistenceMixin:
             "a crashed gateway", key, entry.session_id, row["end_reason"])
         return "prune"
 
-    def _entries_as_dicts(self) -> Dict[str, Any]:
+    def _entries_as_dicts(self) -> dict[str, Any]:
         """Serializable snapshot of ``_entries``. Lock held."""
         return {key: entry.to_dict() for key, entry in self._entries.items()}
 
@@ -511,10 +662,11 @@ class SessionPersistenceMixin:
                 continue  # loaded from fallback and deliberately removed
             elif current[key] == baseline[key]:
                 self._entries[key] = durable_entry  # unchanged fallback data yields to the DB copy
+        self._heal_missing_origins(self._entries.values())
         self._routing_db_loaded = True
         self._routing_fallback_baseline = None
 
-    def _snapshot_routing_locked(self) -> tuple[Dict[str, Any], int]:
+    def _snapshot_routing_locked(self) -> tuple[dict[str, Any], int]:
         """Capture immutable routing data and a monotonic generation."""
         self._reconcile_recovered_routing_locked()
         self._assert_unique_session_routes()
@@ -525,7 +677,7 @@ class SessionPersistenceMixin:
         return self._entries_as_dicts(), generation
 
     def _persist_routing_data(
-        self, data: Dict[str, Any], generation: int, *, require_primary: bool = False,
+        self, data: dict[str, Any], generation: int, *, require_primary: bool = False,
         retired_keys=(),
     ) -> None:
         """Serialize all whole-index writers through one durable write lock. Never runs under
@@ -553,10 +705,14 @@ class SessionPersistenceMixin:
             replacer = self._routing_db_method("replace_gateway_routing_entries")
             if replacer is not None:
                 try:
-                    replacer(
+                    retired = replacer(
                         {k: json.dumps(v) for k, v in data.items()}, scope=self._routing_scope(),
                         **({"retired_keys": retired_keys} if retired_keys else {}))
                     db_saved = True
+                    # A retired route the save skipped stays out of the mirror too: its fence may
+                    # age out (a prune's), and the next start's legacy import would restore it.
+                    if retired:
+                        data = {k: v for k, v in data.items() if k not in retired}
                 except SessionKeyConflict as exc:
                     self._reject_session_key_conflict(exc)
                 except Exception as exc:
@@ -586,7 +742,7 @@ class SessionPersistenceMixin:
                 for key in [k for k, (rev, _) in fast_persisted.items() if rev <= generation]:
                     del fast_persisted[key]
 
-    def _save_sessions_json(self, data: Dict[str, Any], *, retired_keys=()) -> None:
+    def _save_sessions_json(self, data: dict[str, Any], *, retired_keys=()) -> None:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync), guarded
         by a cross-process lock and the routing-identity uniqueness check before replace."""
         from gateway.status import _try_acquire_file_lock, _release_file_lock
@@ -604,7 +760,7 @@ class SessionPersistenceMixin:
             finally:
                 _release_file_lock(lock)
 
-    def _write_sessions_json_unlocked(self, data: Dict[str, Any]) -> None:
+    def _write_sessions_json_unlocked(self, data: dict[str, Any]) -> None:
         """Write the legacy sessions.json mirror of the routing index."""
         import os
         import tempfile
@@ -642,8 +798,8 @@ class SessionPersistenceMixin:
         self._persist_routing_data(data, generation)
 
     def _save_entry(
-        self, session_key: str, *, entry_data: Optional[Dict[str, Any]] = None,
-        lock_held: bool = False, timings: Optional[Dict[str, float]] = None) -> Optional[int]:
+        self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None,
+        lock_held: bool = False, timings: Optional[dict[str, float]] = None) -> Optional[int]:
         """Persist ONE routing entry via UPSERT — the per-turn fast path (a full rewrite fsyncs a
         multi-MB sessions.json). Returns the routing revision allocated to this write (``None``
         when the key vanished before capture). The key -> session_id mapping never changes here:
@@ -660,7 +816,7 @@ class SessionPersistenceMixin:
         """
         from gateway.session import SessionEntry
 
-        def _capture() -> Optional[tuple[str, int, Optional[Dict[str, Any]]]]:
+        def _capture() -> Optional[tuple[str, int, Optional[dict[str, Any]]]]:
             candidate = SessionEntry.from_dict(entry_data) if entry_data is not None else None
             self._assert_unique_session_routes(candidate)
             entry = self._entries.get(session_key)
@@ -677,7 +833,7 @@ class SessionPersistenceMixin:
         if captured is None:
             return None
         entry_json, revision, candidate_entry = captured
-        persist = lambda inline_lock_held=False: self._persist_captured_entry(  # noqa: E731
+        persist = lambda inline_lock_held=False: self._persist_captured_entry(
             session_key, entry_json, revision, candidate_entry, lock_held=inline_lock_held,
             **({"timings": timings} if timings is not None else {}))
         if not self._defer_while_locked(persist):

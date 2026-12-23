@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-22T20:18:02Z",
+  "updated_at": "2026-10-26T19:00:43Z",
   "metadata": {
     "source": "hermes-agent repo",
     "docs": "https://hermes-agent.nousresearch.com/docs/reference/model-catalog"
@@ -13,10 +13,6 @@
       },
       "models": [
         {
-          "id": "anthropic/claude-fable-5.2",
-          "description": ""
-        },
-        {
           "id": "anthropic/claude-fable-5.1",
           "description": ""
         },
@@ -25,16 +21,8 @@
           "description": ""
         },
         {
-          "id": "anthropic/claude-opus-5.6",
-          "description": ""
-        },
-        {
           "id": "anthropic/claude-opus-5.5",
           "description": ""
-        },
-        {
-          "id": "anthropic/claude-opus-5.5-fast",
-          "description": "2x price, higher output speed"
         },
         {
           "id": "anthropic/claude-opus-5",
@@ -51,10 +39,6 @@
         {
           "id": "anthropic/claude-opus-4.8-fast",
           "description": "2x price, higher output speed"
-        },
-        {
-          "id": "anthropic/claude-sonnet-5.6",
-          "description": ""
         },
         {
           "id": "anthropic/claude-sonnet-5.5",
@@ -105,6 +89,10 @@
           "description": ""
         },
         {
+          "id": "openai/gpt-6.1-terra",
+          "description": ""
+        },
+        {
           "id": "openai/gpt-6-sol",
           "description": ""
         },
@@ -130,6 +118,10 @@
         },
         {
           "id": "openai/gpt-5.4-mini",
+          "description": ""
+        },
+        {
+          "id": "google/gemini-4-argon",
           "description": ""
         },
         {
@@ -165,6 +157,10 @@
           "description": ""
         },
         {
+          "id": "deepseek/deepseek-v4.1-flash-1017",
+          "description": "dated snapshot of v4.1-flash"
+        },
+        {
           "id": "deepseek/deepseek-v4-flash-0731",
           "description": "dated snapshot of v4-flash"
         },
@@ -186,7 +182,8 @@
         },
         {
           "id": "z-ai/glm-5.3",
-          "description": ""
+          "description": "default",
+          "default": true
         },
         {
           "id": "z-ai/glm-5.3-flash",
@@ -198,8 +195,7 @@
         },
         {
           "id": "z-ai/glm-5.2",
-          "description": "default",
-          "default": true
+          "description": ""
         },
         {
           "id": "xiaomi/mimo-v2.6-pro",
@@ -322,9 +318,6 @@
       },
       "models": [
         {
-          "id": "anthropic/claude-fable-5.2"
-        },
-        {
           "id": "anthropic/claude-fable-5.1"
         },
         {
@@ -376,6 +369,9 @@
           "id": "openai/gpt-6.1-sol-pro"
         },
         {
+          "id": "openai/gpt-6.1-terra"
+        },
+        {
           "id": "openai/gpt-6-sol"
         },
         {
@@ -395,6 +391,9 @@
         },
         {
           "id": "openai/gpt-5.4-mini"
+        },
+        {
+          "id": "google/gemini-4-argon"
         },
         {
           "id": "google/gemini-3.1-pro-preview"
@@ -421,6 +420,9 @@
           "id": "deepseek/deepseek-v4.1-flash"
         },
         {
+          "id": "deepseek/deepseek-v4.1-flash-1017"
+        },
+        {
           "id": "deepseek/deepseek-v4-flash-0731"
         },
         {
@@ -436,7 +438,8 @@
           "id": "minimax/minimax-m3"
         },
         {
-          "id": "z-ai/glm-5.3"
+          "id": "z-ai/glm-5.3",
+          "default": true
         },
         {
           "id": "z-ai/glm-5.3-flash"
@@ -445,8 +448,7 @@
           "id": "z-ai/glm-5.3-flashx"
         },
         {
-          "id": "z-ai/glm-5.2",
-          "default": true
+          "id": "z-ai/glm-5.2"
         },
         {
           "id": "xiaomi/mimo-v2.6-pro"
@@ -471,6 +473,12 @@
         },
         {
           "id": "nvidia/nemotron-3-super-120b-a12b"
+        },
+        {
+          "id": "meta/muse-spark-1.2"
+        },
+        {
+          "id": "meta/muse-spark-1.3"
         },
         {
           "id": "sakana/fugu-ultra"

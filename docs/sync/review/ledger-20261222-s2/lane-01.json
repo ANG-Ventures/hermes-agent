@@ -1,0 +1,77 @@
+{
+  "lane": "01",
+  "card": "t_64decda2",
+  "resolved": [
+    "acp_adapter/entry.py",
+    "acp_adapter/server.py",
+    "agent/tool_dispatch_helpers.py",
+    "agent/tool_guardrails.py",
+    "agent/verify/runner.py",
+    "hermes_cli/observability/schemas/hermes.shared_metrics.v4.schema.json",
+    "hermes_cli/tools_config.py",
+    "plugins/context_engine/__init__.py",
+    "plugins/memory/__init__.py",
+    "tests/acp_adapter/test_acp_mcp_discovery.py",
+    "tests/agent/lsp/test_client_e2e.py",
+    "tests/agent/test_verification_stop_caching.py",
+    "tests/fixtures/resolution_allowlist.json",
+    "tests/hermes_cli/test_catalog_json.py",
+    "tests/plugins/image_gen/test_openrouter_compat_provider.py",
+    "tools/AGENTS.md",
+    "tools/close_terminal_tool.py",
+    "tools/focus_pane_tool.py",
+    "tools/read_window_tool.py",
+    "tools/tour_tool.py",
+    "toolsets.py",
+    "agent/copilot_acp_client.py",
+    "agent/lsp/eventlog.py",
+    "agent/lsp/manager.py",
+    "plugins/video_gen/fal/__init__.py",
+    "agent/verification_evidence.py",
+    "model_tools.py",
+    "tools/registry.py"
+  ],
+  "deleted": [
+    "hermes_cli/copilot_auth.py",
+    "mcp_serve.py",
+    "optional-skills/mlops/training/trl-fine-tuning/templates/basic_grpo_training.py",
+    "plugins/model-providers/solstice/__init__.py",
+    "plugins/model-providers/solstice/auth.py",
+    "plugins/model-providers/solstice/transport.py",
+    "plugins/observability/langfuse/__init__.py",
+    "tests/hermes_cli/test_copilot_auth.py",
+    "tests/plugins/test_langfuse_plugin.py",
+    "tests/test_mcp_serve.py",
+    "tools/apply_layout_tool.py",
+    "tools/start_chat_tool.py"
+  ],
+  "extra_edits": [
+    "agent/acp_client.py",
+    "hermes_cli/git_credentials.py",
+    "hermes_cli/gh_shim.py",
+    "tests/hermes_cli/test_gh_shim.py",
+    "tests/agent/test_usage_unknown_null_container_exports.py",
+    "tests/agent/test_usage_unknown_persisted_export.py",
+    "tools/skills_hub_github.py"
+  ],
+  "new_files": [
+    "hermes_cli/gh_shim.py",
+    "tests/hermes_cli/test_gh_shim.py"
+  ],
+  "followups": [
+    "agent/client_lifecycle.py (lane 20) needs its two `hermes_cli.copilot_auth` imports gone (`_apply_copilot_token`, `_try_refresh_copilot_client_credentials`).",
+    "hermes_cli/model_setup_flows.py and hermes_cli/models.py (lane 10) need their `hermes_cli.copilot_auth` imports gone (3 sites).",
+    "agent/agent_runtime_helpers.py line 105 (lane 20) still names the deleted `setup_choose` tool. Registry row 77 names no deleted path.",
+    "tools/browser_use_cli.py and the fork browser modules (lane 02): `browser.backend` unset means Browser Use mode whenever browser-harness is importable, and that mode hides the fork's browser_* tools. With browser_exec in no toolset, such a profile would have NO browser. No Studio config sets `browser.backend` (read 2026-12-22). The browser_* tools must stay offered unless the backend is set to browser-use on purpose.",
+    "tests/fixtures/resolution_allowlist.json (this lane's file): if lane 02 restores fork browser modules that hold a bare which() (`_chromium_installed`, `_find_agent_browser`), the assembler adds one row per site; upstream removed those rows.",
+    "tools/set_theme_tool.py needs \"the Hermes desktop app\" changed to \"the desktop app\" in its description (fork brand lint, tests/tools/test_tool_description_brand_leak.py). The manage_catalog tool's description (\"Find and install Hermes catalog plugins\") needs the same.",
+    "the fork tools session_model and skill_search need a shorter first sentence: upstream's test_builtin_catalog_lines_are_whole_first_sentences flags both as clipped.",
+    "gateway stop paths (lanes 03, 04, 11): keep the fork rule that /stop leaves background units running (t_8c4608e6); upstream's /stop ends them.",
+    "tests/fixtures/prompt_surface/** pins upstream's tool surface with browser_exec; regenerate or re-pin at assembly.",
+    "hermes_cli/github_api.py `_gh_cli_token` runs `gh auth token` without the gh-shim check. It did so before this slice too.",
+    "docs/sync/fork-features.json has no row for the gh-shim check, the ACP refusal marker or the LSP host cap."
+  ],
+  "operator_decisions": [
+    "OPERATOR-DECISION 1: `hermes tools` browser picker. Upstream's rows (taken) set up Chromium for browser_exec and drop the Camofox and Browser Use rows; the hook that installed the agent-browser CLI, which the fork's browser_* tools need, is gone from hermes_cli/tools_config_post_setup.py. Existing hosts are unaffected. A NEW host would need agent-browser installed another way, or the row and hook restored."
+  ]
+}

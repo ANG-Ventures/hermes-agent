@@ -81,3 +81,18 @@ def test_cron_pause_reason_reaches_the_store(monkeypatch):
     seen.clear()
     assert cli.cron_command(parser.parse_args(["cron", "pause", "jid"])) == 0
     assert seen == {"action": "pause", "job_id": "jid", "reason": None}
+
+
+def test_cron_timezone_and_grace_flags():
+    parser = _build()
+    created = parser.parse_args(
+        ["cron", "create", "0 9 * * *", "hi", "--timezone", "Asia/Hong_Kong",
+         "--grace-minutes", "0"])
+    assert created.timezone == "Asia/Hong_Kong"
+    assert created.grace_minutes == "0", "an int-ish string must survive to the normalizer"
+
+    edited = parser.parse_args(["cron", "edit", "j", "--timezone", "", "--grace-minutes", ""])
+    assert edited.timezone == "", "an empty value is the documented clear"
+    assert edited.grace_minutes == ""
+
+    assert parser.parse_args(["cron", "edit", "j"]).timezone is None

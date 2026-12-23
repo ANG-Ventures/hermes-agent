@@ -1,0 +1,40 @@
+{
+ "lane": "12",
+ "card": "t_cecb400b",
+ "resolved": [
+  "tests/hermes_cli/test_cli_preloaded_skills.py",
+  "hermes_cli/commands_platforms.py",
+  "hermes_cli/hooks.py",
+  "hermes_cli/plugins_loader.py",
+  "tests/hermes_cli/test_config.py",
+  "tests/hermes_cli/test_mcp_startup.py",
+  "tests/hermes_cli/test_safe_mode.py",
+  "tests/hermes_cli/test_stream_json.py",
+  "cli.py",
+  "hermes_cli/cli_chat_turn_mixin.py",
+  "hermes_cli/cli_session_mixin.py",
+  "hermes_cli/cli_status_bar_mixin.py",
+  "hermes_cli/commands.py",
+  "hermes_cli/plugins.py",
+  "hermes_cli/profiles.py",
+  "hermes_cli/cli_single_query.py",
+  "hermes_cli/plugins_dispatch.py",
+  "hermes_cli/cli_commands_mixin.py",
+  "hermes_cli/main.py",
+  "hermes_cli/cli_agent_setup_mixin.py",
+  "hermes_cli/config.py",
+  "hermes_cli/config_defaults.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "hermes_cli/cli_session_switch.py"
+ ],
+ "followups": [
+  "hermes_cli/config_migrations_browser.py: R1 no-op for step 52, with test; ready in docs/sync/review/ledger-20261222-s2/lane-12-unowned.patch",
+  "tools/process_registry_wait_policy.py: code fallback for process_wait_auto_notify to False (R6); ready in docs/sync/review/ledger-20261222-s2/lane-12-unowned.patch",
+  "hermes_cli/cli_tui_runtime_mixin.py: restore the _show_browser_backend_notice() call; ready in docs/sync/review/ledger-20261222-s2/lane-12-unowned.patch",
+  "locales/*.yaml: restore the fork's /browser use keys (list in lane-12.md, FOLLOWUP 4)",
+  "tools/delegate_tool_config.py (lane 15): gateway_delegation_inline fallback to background, not auto (R6)",
+  "hermes_state_messages.py (lane 21): keep require_user_role on rewind_to_message"
+ ]
+}

@@ -58,10 +58,16 @@ _HOMEBREW_CI_POLLER_HINT = (
     'loops.'
 )
 
+# A foreground call whose only backgrounding was a trailing `&` is spawned as background=true.
+_AUTO_BACKGROUND_NOTE = (
+    "Ran in the background (the trailing & was converted to background=true; Hermes tracks the "
+    "process). Do NOT re-run it. Use process_manage (poll/log/wait/kill, session_id above) to check it."
+)
+
 _ASYNC_UNSUPPORTED_NOTE = (
     'notify_on_complete / watch_patterns are not available in this session — it cannot receive '
-    'an async completion after the turn ends (a one-shot runner such as `hermes -z`, a cron '
-    'job, a Kanban worker, or a stateless HTTP endpoint). The process is running in the '
+    'an async completion after the turn ends (a one-shot runner such as `hermes -z`, a /bg '
+    'background task, a cron job, a Kanban worker, or a stateless HTTP endpoint). The process is running in the '
     "background; retrieve its result with process_manage(action='poll') or process_manage(action='wait')."
 )
 
@@ -108,7 +114,7 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
             env_vars=env.env if hasattr(env, 'env') else None, use_pty=effective_pty,
             # Fork t_1191e078: file-backed output so a notify child survives a gateway
             # restart and still reports; a plain background spawn stays in-memory.
-            durable_output=durable_output, **common)
+            durable_output=durable_output, restore_login_path=True, **common)
     return process_registry.spawn_via_env(env=env, **common)
 
 
@@ -186,18 +192,26 @@ def _delivery_agent_notify_mode(proc_session) -> str:
 def spawn_background_process(
     *, command: str, env: Any, env_type: str, effective_task_id: str, task_id: Optional[str],
     session_key: str, workdir: Optional[str], cwd: str, effective_pty: bool,
-    notify_on_complete: bool, watch_patterns: Optional[List[str]], approval_note: Optional[str],
+    notify_on_complete: bool, watch_patterns: Optional[list[str]], approval_note: Optional[str],
     completion_output_chars: int = 0,
     pty_disabled_reason: Optional[str],
     heartbeat_seconds: int = 0,
     persist_on_release: bool = False,
     mounted_host: Optional[str] = None,
     resolved_cwd: Optional[str] = None,
+    auto_backgrounded: bool = False,
+    completion_required: bool = False,
 ) -> str:
     """Spawn *command* as a tracked background process and return the JSON result.
 
     ``resolved_cwd`` is the call's cwd already resolved by ``terminal_tool`` (the one its guards judged);
     it is launched as given. Without it the cwd is resolved here from ``workdir``/``cwd``.
+
+    ``auto_backgrounded`` marks a trailing-`&` conversion: the result carries the conversion note
+    and skips the silent-background hint, whose "re-launch" advice would start a second copy.
+
+    ``completion_required``: the caller's flow depends on the completion turn (bot DM delivery), so the
+    gateway delivers it even where model-requested exit notifications are off.
 
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
@@ -227,6 +241,8 @@ def spawn_background_process(
             durable_output=completion_requested,
         )
         proc_session.completion_requested = completion_requested
+        if completion_required:
+            proc_session.completion_required = True
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
         if child_notifications:
@@ -238,7 +254,9 @@ def spawn_background_process(
             result_data["approval"] = approval_note
         if pty_disabled_reason:
             result_data["pty_note"] = pty_disabled_reason
-        if not notify_on_complete and not watch_patterns:
+        if auto_backgrounded:
+            result_data["auto_backgrounded"] = _AUTO_BACKGROUND_NOTE
+        elif not notify_on_complete and not watch_patterns:
             result_data["hint"] = _SILENT_BACKGROUND_HINT
         if command and _looks_like_homebrew_ci_poller(command):
             existing = result_data.get("hint", "")

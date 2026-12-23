@@ -16,6 +16,11 @@ name: Lockfile diff
 
 on:
   workflow_call:
+    inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
     outputs:
       changed:
         description: Whether package-lock.json changed relative to the target branch.
@@ -30,8 +35,9 @@ permissions:
 # The default branch keys per run and never cancels: a push:main backstop (or a caller running on
 # main) is never cancelled or replaced by the next merge. Every other ref keeps its old group (R18, t_7458370e).
 concurrency:
-  group: lockfile-diff-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: lockfile-diff-${{ (github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.event.pull_request.number || github.ref }}
+  # A stable run is on the default branch. It must not queue behind or cancel a push.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
   diff:
@@ -43,8 +49,9 @@ jobs:
       review_status: ${{ steps.emit-status.outputs.review_status }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
+          ref: ${{ inputs.commit }}
           fetch-depth: 0 # need history for the merge base
           filter: tree:0 # treeless: commit graph only; ~1 GiB pack otherwise blows the job timeout on self-hosted
 

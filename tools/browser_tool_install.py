@@ -6,7 +6,7 @@ import functools
 import os
 import shutil
 
-from hermes_constants import agent_browser_runnable, is_termux as _is_termux_environment
+from hermes_constants import _is_executable_file, _version_probe_ok, is_termux as _is_termux_environment
 from tools.browser_tool_origin import origin_module as _origin
 from tools import browser_tool_cdp as _cdp
 from tools import browser_tool_cloud as _cloud
@@ -51,6 +51,37 @@ def _browser_install_hint() -> str:
     return "hermes pm install agent-browser (system libraries: npx playwright install-deps chromium)"
 
 
+def agent_browser_runnable(path: str | None) -> bool:
+    """True when *path* is an agent-browser CLI that runs (``--version`` exits 0).
+
+    Dead/wrong-arch/hung binaries are rejected so callers try the next candidate. A bare presence check is not
+    enough: agent-browser's npm ``postinstall`` re-points a global install symlink at a local ``node_modules``
+    binary that a later update removes, and ``which`` still reports the dangling link (#48521)."""
+    return bool(path) and _is_executable_file(path) and _version_probe_ok(path)
+
+
+def _pm_agent_browser(*, install: bool = False) -> str | None:
+    """PM's agent-browser binary, or None (also when PM carries no such package, so a machine-owned CLI on
+    PATH still works). ``install=True`` acquires it first and lets PM's install error through."""
+    import pm
+
+    try:
+        if install:
+            pm.ensure("agent-browser")
+        installed = pm.installed_package("agent-browser")
+    except KeyError:  # no agent-browser recipe in this PM registry
+        return None
+    return str(installed.binary) if installed and installed.binary is not None else None
+
+
+def agent_browser_chromium() -> str | None:
+    """The Chromium agent-browser launches: ``AGENT_BROWSER_EXECUTABLE_PATH`` (the variable agent-browser itself
+    reads), else the shared selection (``browser.executable_path``, then PM's Chromium)."""
+    from hermes_cli.browser_runtime import chromium_executable
+
+    return os.environ.get("AGENT_BROWSER_EXECUTABLE_PATH") or chromium_executable()
+
+
 def _agent_browser_candidate_present(path: str | None) -> bool:
     if not path:
         return False
@@ -68,10 +99,8 @@ def _find_agent_browser(*, validate: bool = True) -> str:
     import pm
 
     termux = _is_termux_environment()
-    if not termux:
-        installed = pm.installed_package("agent-browser")
-        if installed and installed.binary is not None:
-            return str(installed.binary)
+    if not termux and (managed := _pm_agent_browser()):
+        return managed
     usable = agent_browser_runnable if validate else _agent_browser_candidate_present
     for search_path in (None, _merge_browser_path("")):
         if search_path == "":
@@ -82,12 +111,11 @@ def _find_agent_browser(*, validate: bool = True) -> str:
     hint = f"agent-browser CLI not found. Install it with: {_browser_install_hint()}"
     if validate and not termux:
         try:
-            pm.ensure("agent-browser")
+            managed = _pm_agent_browser(install=True)
         except (pm.InstallError, OSError) as exc:
             raise FileNotFoundError(f"{hint}\n{exc}") from exc
-        installed = pm.installed_package("agent-browser")
-        if installed and installed.binary is not None:
-            return str(installed.binary)
+        if managed:
+            return managed
     raise FileNotFoundError(hint)
 
 
@@ -99,9 +127,7 @@ def warm_agent_browser_npx_cache(timeout: float = 60.0) -> bool:
 
 def _chromium_installed() -> bool:
     """An explicit browser executable or PM's selected full Chromium exists."""
-    from hermes_cli.browser_runtime import chromium_executable
-
-    ab_path = chromium_executable()
+    ab_path = agent_browser_chromium()
     return bool(ab_path and (os.path.isfile(ab_path) or shutil.which(ab_path)))
 
 

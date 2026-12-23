@@ -44,13 +44,13 @@ _kwh = Module("hermes_cli.kanban_worker_hosts")
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
 from utils import env_var_enabled
-import unicodedata  # noqa: E402
-from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES as _REVIEW_LENSES  # noqa: E402
-from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN as _HEAD_SHA_PATTERN  # noqa: E402
-from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_review_v2  # noqa: E402
-from hermes_cli import kanban_review_schema as _review_schema  # noqa: E402
-from hermes_cli import kanban_delegations_board as _kdb  # noqa: E402
-from hermes_cli import kanban_event_status as _kes  # noqa: E402  (status_after on events, t_52958ca7)
+import unicodedata
+from hermes_cli.kanban_review_schema import REQUIRED_REVIEW_LENSES as _REVIEW_LENSES
+from hermes_cli.kanban_review_schema import HEAD_SHA_PATTERN as _HEAD_SHA_PATTERN
+from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_review_v2
+from hermes_cli import kanban_review_schema as _review_schema
+from hermes_cli import kanban_delegations_board as _kdb
+from hermes_cli import kanban_event_status as _kes
 _log = logging.getLogger(__name__)
 
 
@@ -401,7 +401,7 @@ _DELEGATED_CHILD_COMMENT_GRANT: contextvars.ContextVar[bool] = contextvars.Conte
 SUBAGENT_AUTHOR_MARKER = " (subagent)"
 
 
-def _assert_not_delegated_child_mutation(path: "str | Path | None" = None) -> None:
+def _assert_not_delegated_child_mutation(path: str | Path | None = None) -> None:
     """Reject Kanban mutations from ``delegate_task`` child contexts.
 
     The tool/CLI fast-fail guards are UX, not a trust boundary (a child can shell
@@ -465,7 +465,7 @@ def _fire_kanban_lifecycle_hook(event: str, task_id: str, **fields: Any) -> None
         _log.debug("kanban lifecycle hook %s failed: %s", event, exc)
 
 
-def _fire_task_hook(event: str, task: Optional["Task"], task_id: str, run_id: Optional[int], **fields: Any) -> None:
+def _fire_task_hook(event: str, task: Optional[Task], task_id: str, run_id: Optional[int], **fields: Any) -> None:
     """Lifecycle hook for a task transition; ``assignee`` from the (possibly missing) row."""
     _fire_kanban_lifecycle_hook(
         event, task_id, board=get_current_board(),
@@ -495,7 +495,7 @@ def _kanban_observer_consumed(event: str) -> bool:
 
 
 def _fire_worker_spawned_hook(
-    conn: sqlite3.Connection, task: "Task", workspace_path: str, pid: Optional[int], *,
+    conn: sqlite3.Connection, task: Task, workspace_path: str, pid: Optional[int], *,
     board: Optional[str] = None,
 ) -> None:
     """``on_kanban_worker_spawned`` AFTER the PID is durably persisted; best-effort."""
@@ -543,7 +543,7 @@ _TICK_ACTIVITY_FIELDS = (
 
 
 def _fire_dispatch_tick_hook(
-    result: "DispatchResult", *, board: Optional[str] = None, dry_run: bool = False,
+    result: DispatchResult, *, board: Optional[str] = None, dry_run: bool = False,
 ) -> None:
     """``on_kanban_dispatch_tick`` — strictly AFTER ``_dispatch_tick_lock`` is
     released so a slow subscriber cannot stall a sibling dispatcher.
@@ -702,37 +702,6 @@ def _resolve_rate_limit_cooldown_seconds() -> int:
             return parsed
         return _kbd.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS
     return _env_int("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", _kbd.DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS)
-
-# Worker-context caps so build_worker_context() stays bounded on
-# pathological boards (retry-heavy tasks, comment storms, giant
-# summaries). Values chosen to fit a typical 100k-char LLM prompt with
-# plenty of headroom. Each constant is tuned independently so users
-# who need to relax one don't have to relax all of them.
-_CTX_MAX_PRIOR_ATTEMPTS = 10      # most recent N prior runs shown in full
-_CTX_MAX_COMMENTS       = 30      # most recent N comments shown in full
-_CTX_MAX_FIELD_BYTES    = 4 * 1024   # per summary/error/metadata/result
-_CTX_MAX_BODY_BYTES     = 8 * 1024   # per task.body (opening post)
-_CTX_MAX_COMMENT_BYTES  = 2 * 1024   # per comment
-
-
-def _relative_age(ts: Optional[int], now: Optional[int] = None) -> str:
-    """``just now`` / ``18h ago`` / ``3d ago``; "" for a missing/invalid ts. An LLM
-    reads a bare absolute timestamp as current fact — the relative age is what
-    prompts a worker to re-verify stale sibling work."""
-    try:
-        ts = int(ts)
-    except (TypeError, ValueError):
-        return ""
-    if now is None:
-        now = int(time.time())
-    delta = now - ts
-    if delta < 60:  # includes negative = clock skew across machines; never claim "in the future"
-        return "just now"
-    if delta < 3600:
-        return f"{delta // 60}m ago"
-    if delta < 86400:
-        return f"{delta // 3600}h ago"
-    return f"{delta // 86400}d ago"
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -1979,7 +1948,7 @@ def _stamp_worker_log_run_boundary(log_path: Path) -> None:
         import secrets
         with open(log_path, "ab") as fh:
             fh.write(
-                f"\n{_RUN_BOUNDARY_PREFIX}{secrets.token_hex(8)}]\n".encode("utf-8")
+                f"\n{_RUN_BOUNDARY_PREFIX}{secrets.token_hex(8)}]\n".encode()
             )
     except OSError:
         pass
@@ -2022,7 +1991,7 @@ def _worker_log_run_segment(
 # the cause only in its log ("Codex credential is in cooldown." — raised at
 # credential resolve, where the EX_TEMPFAIL sentinel is never reached). Only the
 # run's final lines count, so a stray mention earlier in a real crash does not.
-_STDERR_COOLDOWN_CLASSES: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+_STDERR_COOLDOWN_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("credential_cooldown", re.compile(r"\bcredentials? (?:is|are) in cooldown\b", re.IGNORECASE)),
     ("quota", re.compile(
         r"\b(?:rate[\s_-]?limit(?:ed)?|too many requests|quota (?:exceeded|exhausted)|"
@@ -2222,7 +2191,7 @@ class Task:
     status: str
     priority: int
     created_by: Optional[str]
-    created_at: int
+    created_at: Optional[int]  # None only for an unparseable stamp
     started_at: Optional[int]
     completed_at: Optional[int]
     workspace_kind: str
@@ -2293,14 +2262,15 @@ class Task:
     artifact_pointer: Optional[str] = None
 
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Task":
-        g = lambda col, default=None: _lossy_text(_row_get(row, col, default))  # noqa: E731
+    def from_row(cls, row: sqlite3.Row) -> Task:
+        g = lambda col, default=None: _lossy_text(_row_get(row, col, default))
         parsed = _json_or(g("skills"))
         session_id = g("session_id")
         unhomed = is_unhomed(session_id)
         skills_value = [str(s) for s in parsed if s] if isinstance(parsed, list) else None
         return cls(
             **{col: _lossy_text(row[col]) for col in _TASK_REQUIRED_COLUMNS},
+            **{col: _to_epoch(g(col)) for col in _TASK_EPOCH_COLUMNS},  # outside writers may store text: epoch or None
             **{col: g(col) for col in _TASK_OPTIONAL_COLUMNS if col != "session_id"},
             session_id=None if unhomed else session_id,
             unhomed=unhomed,
@@ -2322,14 +2292,14 @@ class Task:
 
 # Columns every schema version has (KeyError if the SELECT omitted them).
 _TASK_REQUIRED_COLUMNS = (
-    "id", "title", "body", "assignee", "status", "priority", "created_by", "created_at",
-    "started_at", "completed_at", "workspace_kind", "workspace_path", "claim_lock", "claim_expires",
+    "id", "title", "body", "assignee", "status", "priority", "created_by",
+    "workspace_kind", "workspace_path", "claim_lock",
 )
-
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
-    "max_runtime_seconds", "last_heartbeat_at", "current_run_id", "workflow_template_id",
+    "max_runtime_seconds", "current_run_id", "workflow_template_id",
     "current_step_key", "max_retries", "session_id", "completion_contract", "origin_host",
     "workspace_of", "artifact_pointer",
 )
@@ -2365,17 +2335,16 @@ class Run:
     host: Optional[str] = None
 
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Run":
+    def from_row(cls, row: sqlite3.Row) -> Run:
         return cls(
             **{
                 col: _lossy_text(row[col]) for col in (
-                    "task_id", "profile", "step_key", "status", "claim_lock", "claim_expires",
-                    "worker_pid", "max_runtime_seconds", "last_heartbeat_at", "outcome", "summary", "error",
+                    "task_id", "profile", "step_key", "status", "claim_lock",
+                    "worker_pid", "max_runtime_seconds", "outcome", "summary", "error",
                 )
             },
-            id=int(row["id"]),
-            started_at=int(row["started_at"]),
-            ended_at=_opt_int(row["ended_at"]),
+            **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
+            id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
             host=_row_get(row, "host"),
         )
@@ -2404,7 +2373,7 @@ class Comment:
     cron_execution_id: Optional[str] = None
 
     @classmethod
-    def from_row(cls, r: sqlite3.Row, *, board: Optional[str] = None) -> "Comment":
+    def from_row(cls, r: sqlite3.Row, *, board: Optional[str] = None) -> Comment:
         # Tolerates a pre-migration row shape (``SELECT *`` on an older DB):
         # legacy rows simply carry NULL provenance. ``board`` is the board whose
         # database the row was read from (``comments_from_rows``); without it a
@@ -2412,7 +2381,7 @@ class Comment:
         cron_job, cron_execution_id = verified_cron_receipt(r, board)
         return cls(
             id=r["id"], task_id=r["task_id"], author=_lossy_text(r["author"]),
-            body=_lossy_text(r["body"]), created_at=r["created_at"],
+            body=_lossy_text(r["body"]), created_at=_to_epoch(r["created_at"]) or 0,
             run_id=_opt_int(_row_get(r, "run_id")),
             session_ref=_row_get(r, "session_ref") or None,
             cron_job=cron_job, cron_execution_id=cron_execution_id,
@@ -2475,11 +2444,11 @@ class Attachment:
     created_at: int
 
     @classmethod
-    def from_row(cls, r: sqlite3.Row) -> "Attachment":
+    def from_row(cls, r: sqlite3.Row) -> Attachment:
         return cls(
             id=r["id"], task_id=r["task_id"], filename=r["filename"],
             stored_path=r["stored_path"], content_type=r["content_type"],
-            size=r["size"] or 0, uploaded_by=r["uploaded_by"], created_at=r["created_at"],
+            size=r["size"] or 0, uploaded_by=r["uploaded_by"], created_at=_to_epoch(r["created_at"]) or 0,
         )
 
 
@@ -2500,11 +2469,12 @@ class Event:
     actor_profile: Optional[str] = None
 
     @classmethod
-    def from_row(cls, row: sqlite3.Row) -> "Event":
+    def from_row(cls, row: sqlite3.Row) -> Event:
         run_id = _row_get(row, "run_id")
         return cls(
             id=row["id"], task_id=row["task_id"], kind=_lossy_text(row["kind"]),
-            payload=_json_or(_lossy_text(row["payload"])), created_at=row["created_at"], run_id=_opt_int(run_id),
+            payload=_json_or(_lossy_text(row["payload"])), created_at=_to_epoch(row["created_at"]) or 0,
+            run_id=_opt_int(run_id),
             actor_session_id=_row_get(row, "actor_session_id"),
             actor_profile=_row_get(row, "actor_profile"),
         )
@@ -3890,7 +3860,7 @@ CRON_JOB_ID_ENV = "HERMES_CRON_JOB_ID"
 # Set by ``kanban.run_slash`` for a ``/kanban`` typed in the CLI or TUI (never
 # the gateway, which is classified first). Not ``HERMES_INTERACTIVE``: agent
 # subprocesses (-q runs, workers) inherit that env flag.
-HAND_TYPED_SLASH: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+HAND_TYPED_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "kanban_hand_typed_slash", default=False
 )
 
@@ -4462,7 +4432,7 @@ HOME_LINEAGE_MAX_DEPTH = 10
 # cached: a fail-open ``{session_id}`` (no db, no row yet, locked) is retried.
 HOME_IDS_CACHE_MAX = 256
 HOME_IDS_CACHE_TTL_S = 300.0
-_HOME_CACHE: "dict[tuple[str, str, int], tuple[float, frozenset[str], Optional[float]]]" = {}
+_HOME_CACHE: dict[tuple[str, str, int], tuple[float, frozenset[str], Optional[float]]] = {}
 _HOME_CACHE_LOCK = threading.Lock()
 
 
@@ -4948,7 +4918,7 @@ FOREIGN_CHANGE_ACTIONS: frozenset[str] = frozenset({
 # A cited human ruling: ``msg <discord message id>`` (snowflakes grow with time).
 _RULING_MSG_RE = re.compile(r"\bmsg\s+(\d{18,20})\b")
 # A home-session comment that relays a human ruling.
-_HOME_RULING_COMMENT_RE = re.compile(r"APOLLO\b.*\bACE\b|--operator", re.S)
+_HOME_RULING_COMMENT_RE = re.compile(r"APOLLO\b.*\bACE\b|--operator", re.DOTALL)
 
 
 def ruling_msg_id(text: Optional[str]) -> Optional[int]:
@@ -5253,7 +5223,7 @@ REHOME_ON_TAKEOVER_ACTIONS: frozenset[str] = frozenset({
 KEEP_HOME_BY_DEFAULT_ACTIONS: frozenset[str] = frozenset({"reclaim"})
 
 
-def _takeover_transfers_home(action: str, actor: "MutationActor") -> bool:
+def _takeover_transfers_home(action: str, actor: MutationActor) -> bool:
     """Whether this ``--takeover`` asks to move the card's home to the actor."""
     if action not in REHOME_ON_TAKEOVER_ACTIONS:
         return False
@@ -5557,7 +5527,7 @@ _NEEDS_INPUT_PAGE_ON = "needs_input_page_on"
 # format_origin_line). The id is the LAST parenthetical of the first `` · ``
 # field, so a chat name with its own parentheses still resolves. Numeric ids
 # only: a channel NAME is never a delivery target.
-_ORIGIN_DISCORD_CHANNEL_RE = re.compile(r"^origin:\s*discord\b.*\((\d{15,22})\)\s*$", re.I)
+_ORIGIN_DISCORD_CHANNEL_RE = re.compile(r"^origin:\s*discord\b.*\((\d{15,22})\)\s*$", re.IGNORECASE)
 
 
 def origin_discord_channel(body: Optional[str]) -> Optional[str]:
@@ -5837,7 +5807,7 @@ def mint_cap_applies(created_by: Optional[str]) -> bool:
 
 def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: Optional[int] = None) -> None:
     """Retired no-op (the per-creator mint cap was removed 2026-11-09). Kept for API compatibility only."""
-    return None
+    return
 
 
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
@@ -6019,7 +5989,7 @@ def body_repos(body: Optional[str]) -> set[str]:
             om = _FACTORY_OWNER_NAME_RE.match(w) if not w.startswith((".", "~", "/")) else None
             if om:
                 name = om.group(2).lower()
-                name = name[:-4] if name.endswith(".git") else name
+                name = name.removesuffix(".git")
                 line_repos["%s/%s" % (om.group(1).lower(), name)] = name
             elif w:
                 rest.append(w)
@@ -6146,7 +6116,7 @@ def _ledger_mint_cap(conn: sqlite3.Connection, outcome: str, **fields: Any) -> N
         rec = dict(fields, outcome=outcome, at=int(time.time()))
         with open(p, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    except Exception:  # noqa: BLE001 - the ledger is evidence, never a gate
+    except Exception:
         _log.debug("mint-cap ledger write failed", exc_info=True)
 
 
@@ -7488,7 +7458,7 @@ def _inherit_notify_subs(
         ) is not None:
             inherited_mode = "notify"
         conn.execute(
-            f"""
+            """
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  scope_id, chat_type, notifier_profile, delivery_mode,
@@ -7696,7 +7666,7 @@ def _no_worker_refusal(
     )
 
 
-from hermes_cli.model_policy import FlagshipAssigneeRefused  # noqa: E402,F401  (re-export; CLI + dashboard catch it here)
+from hermes_cli.model_policy import FlagshipAssigneeRefused
 
 
 def authorize_flagship(
@@ -10134,7 +10104,7 @@ def _resume_phase_for_park(conn: sqlite3.Connection, task_id: str, status: str) 
     return "ready"
 
 
-def recompute_ready(conn: sqlite3.Connection, failure_limit: int = None) -> int:
+def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
 
@@ -11350,12 +11320,15 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_error
     for row in stale:
+        if owner_reclaim_blocked(conn, row["id"]):
+            continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
-        hb = row["last_heartbeat_at"]
+        hb = _to_epoch(row["last_heartbeat_at"])
         # Backstop: a heartbeat older than the max-stale threshold means no
         # observable progress — reclaim even if the PID is alive (logic loop).
-        heartbeat_stale = hb is not None and (now - int(hb)) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
+        heartbeat_stale = hb is not None and (now - hb) > DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS
         started_at = _row_get(row, "worker_started_at")
         # Identity, not bare liveness: a recycled holder must not keep
         # extending a dead worker's claim forever (t_0ae83825).
@@ -11397,7 +11370,11 @@ def release_stale_claims(
         with write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next sweep re-judges it (t_bf2c4ade)
-            retry_status = _retry_status_for_run(conn, row["id"])
+            # Again under the write lock: an interpreter that bound since the check above
+            # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
+            if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("termination_attempted"))):
+                continue
+            retry_status, error = _retry_status_for_run(conn, row["id"]), reclaim_error(conn, row["id"], row["claim_lock"])
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
@@ -11415,12 +11392,12 @@ def release_stale_claims(
                 continue
             run_id = _record_reclaim(
                 conn, row["id"], termination,
-                error=f"stale_lock={row['claim_lock']}",
+                error=error,
                 payload={
                     "stale_lock": row["claim_lock"],
                     "worker_pid": _opt_int(row["worker_pid"]),
-                    "claim_expires": int(row["claim_expires"]),
-                    "last_heartbeat_at": _opt_int(row["last_heartbeat_at"]),
+                    "claim_expires": _to_epoch(row["claim_expires"]),
+                    "last_heartbeat_at": hb,
                     "now": now,
                     "host_local": host_local,
                     "heartbeat_stale": bool(heartbeat_stale),
@@ -11442,7 +11419,7 @@ def release_stale_claims(
         # still counts: that loop is what the breaker exists for.
         if not operator_review:
             _record_task_failure(
-                conn, row["id"], f"stale_lock={row['claim_lock']}",
+                conn, row["id"], error,
                 outcome="reclaimed", failure_limit=failure_limit,
                 release_claim=False, end_run=False,
                 event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
@@ -11492,9 +11469,9 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
                 "reason": "pid_alive",
                 "worker_pid": int(row["worker_pid"]),
                 "claim_lock": row["claim_lock"],
-                "claim_expires_was": int(row["claim_expires"]),
+                "claim_expires_was": _to_epoch(row["claim_expires"]),
                 "claim_expires_now": new_expires,
-                "last_heartbeat_at": _opt_int(row["last_heartbeat_at"]),
+                "last_heartbeat_at": _to_epoch(row["last_heartbeat_at"]),
             },
             run_id=run_id,
         )
@@ -11730,7 +11707,7 @@ def reassign_task(
             reclaimed = bool(reclaim_task(conn, task_id, reason=reason or "reassign"))
             if receipt is not None:
                 receipt["reclaimed"] = reclaimed
-        except BaseException as exc:  # noqa: BLE001 - see docstring
+        except BaseException as exc:
             if receipt is None:
                 raise
             receipt["reclaimed"] = False
@@ -11754,7 +11731,7 @@ def reassign_task(
             raise
         receipt["hold_error"] = str(exc)
         return False
-    except BaseException as exc:  # noqa: BLE001 - post-reclaim receipt boundary
+    except BaseException as exc:
         if receipt is not None and receipt.get("reclaimed"):
             if isinstance(exc, RuntimeError) and str(exc).startswith(
                 f"cannot reassign {task_id}: currently running (claimed)."
@@ -12014,7 +11991,7 @@ def landing_policy_knob(name: str) -> Optional[str]:
         try:
             from hermes_constants import get_default_hermes_root
             path = str(get_default_hermes_root() / "config" / "landing-policy.json")
-        except Exception:  # noqa: BLE001 -- off
+        except Exception:
             return None
     try:
         with open(path, encoding="utf-8-sig") as fh:
@@ -12032,7 +12009,7 @@ def _assignee_gh_env(worker: str) -> tuple:
     try:
         from hermes_cli.kanban_pr_acceptance import _assignee_profile_home, _gh_env
         return True, _gh_env(_assignee_profile_home(worker))
-    except Exception as exc:  # noqa: BLE001 -- callers fail open
+    except Exception as exc:
         return False, exc
 
 
@@ -12060,7 +12037,7 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         try:
             from hermes_constants import get_default_hermes_root
             root = get_default_hermes_root()
-        except Exception:  # noqa: BLE001 -- fail-open
+        except Exception:
             return []
         try:
             with open(root / "config" / "landing-policy.json", encoding="utf-8-sig") as fh:
@@ -12175,7 +12152,7 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
 
 
 def _enforce_branch_base(
-    conn: sqlite3.Connection, task: "Task", metadata: Optional[dict],
+    conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
 ) -> None:
     """Branch-base guard on a worker handoff (t_18e781d0).
@@ -12356,9 +12333,9 @@ def complete_task(
     expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True,
     force: bool = False,
-    survivor_ref: Optional[Union[str, Sequence[str]]] = None,
-    survivor_pr: Optional[Union[str, Sequence[str]]] = None,
-    survivor_unbound: Union[bool, str, Sequence[Union[bool, str]], None] = None,
+    survivor_ref: Optional[str | Sequence[str]] = None,
+    survivor_pr: Optional[str | Sequence[str]] = None,
+    survivor_unbound: bool | str | Sequence[bool | str] | None = None,
     survivor_none: bool = False,
     survivor_reason: Optional[str] = None,
     superseded_by: Optional[str] = None,
@@ -14952,6 +14929,15 @@ def block_task(
             else 0
         )
 
+        # Truly-blocked kinds. Increment the unblock-loop counter when this is a
+        # re-block for the SAME reason after a prior unblock. block_task only
+        # fires from running/ready (i.e. AFTER an unblock returned the task to
+        # the work pool), so a stored block_kind that matches the incoming kind
+        # means: blocked → unblocked → about-to-re-block for the same cause.
+        # An un-typed (None) block compares as "same" to a prior un-typed block.
+        same_cause = prev_kind == kind
+        recurrences = prev_recurrences + 1 if same_cause else 1
+
         # Genuine parent-gated waits never enter the human ``blocked`` bucket — they
         # wait in ``todo`` and let ``recompute_ready`` gate on parents. Routing
         # here (rather than ``blocked``) is what keeps a cron from ever seeing
@@ -14993,27 +14979,7 @@ def block_task(
                 },
                 run_id=run_id,
             )
-            _blocked_task = get_task(conn, task_id)
-            _fire_kanban_lifecycle_hook(
-                "kanban_task_blocked",
-                task_id,
-                board=get_current_board(),
-                assignee=_blocked_task.assignee if _blocked_task else None,
-                run_id=run_id,
-                reason=reason,
-            )
-            return True
-
-        # Truly-blocked kinds. Increment the unblock-loop counter when this is a
-        # re-block for the SAME reason after a prior unblock. block_task only
-        # fires from running/ready (i.e. AFTER an unblock returned the task to
-        # the work pool), so a stored block_kind that matches the incoming kind
-        # means: blocked → unblocked → about-to-re-block for the same cause.
-        # An un-typed (None) block compares as "same" to a prior un-typed block.
-        same_cause = prev_kind == kind
-        recurrences = prev_recurrences + 1 if same_cause else 1
-
-        if loop_breaker and recurrences >= BLOCK_RECURRENCE_LIMIT:
+        elif loop_breaker and recurrences >= BLOCK_RECURRENCE_LIMIT:
             # Loop detected — stop letting the unblocker spin this task. Route
             # to triage for a human-in-the-loop decision instead of blocked.
             cur = conn.execute(
@@ -15507,7 +15473,7 @@ def count_review_rounds(conn: sqlite3.Connection, task_id: str) -> int:
 
 
 def resolve_per_profile_cap(
-    spec: Union[int, Mapping[str, Any], None], assignee: Optional[str]
+    spec: int | Mapping[str, Any] | None, assignee: Optional[str]
 ) -> Optional[int]:
     """Per-profile in-flight cap for ``assignee`` from ``spec``.
 
@@ -16406,7 +16372,7 @@ def _operator_send_back_refusal(task_id: str, reason: str) -> Optional[str]:
     return None
 
 
-from hermes_cli.kanban_pause_hold import PauseHeld  # noqa: E402  (fleet pause layer 2, t_133d6efd)
+from hermes_cli.kanban_pause_hold import PauseHeld
 
 
 class _SendBackRefused(Exception):
@@ -20031,7 +19997,7 @@ _worker_processes_lock = threading.Lock()
 # pid -> (task_id, run_id, spawned_at) for every worker THIS process spawned. Read when the worker is
 # seen to exit, so the leftovers of a run that ended cleanly (worker called kanban_complete, then
 # exited) are reaped too: the crash path only ever looks at ``running`` cards (fork t_446b6b99).
-_worker_identities: "dict[int, tuple[str, Optional[int], float]]" = {}
+_worker_identities: dict[int, tuple[str, Optional[int], float]] = {}
 
 # Startup stranding is a boot/restart reconciliation pass, not a per-tick
 # mount-probe fan-out. Ready/review candidates are still checked every tick
@@ -21042,7 +21008,7 @@ def _card_terminal_since(conn: sqlite3.Connection, task_id: str) -> Optional[flo
 _INIT_REAPER_NAMES = frozenset({"launchd", "init", "systemd"})
 
 
-def _init_parented(proc: "psutil.Process", ppid: Optional[int]) -> bool:
+def _init_parented(proc: psutil.Process, ppid: Optional[int]) -> bool:
     """True when ``proc`` was reparented to init: ppid 1 (launchd on macOS),
     or a Linux ``systemd --user`` child subreaper that adopts orphans in a
     user session (the CI runner's case)."""
@@ -21143,7 +21109,7 @@ def sweep_terminal_workspace_orphans(
     if not plan:
         return {}
 
-    targets: dict[int, "psutil.Process"] = {}
+    targets: dict[int, psutil.Process] = {}
     reaped: dict[str, list[dict]] = {}
     for card, procs in plan.items():
         for proc, cwd in procs:
@@ -21824,7 +21790,9 @@ def _protocol_violation_history(
                 except (ValueError, TypeError):
                     meta, is_violation = {}, False
             if not is_violation:
-                is_violation = "protocol violation" in (row["error"] or "")
+                # Our own error head only, never the worker's quoted output.
+                head = (row["error"] or "").partition(_kbd.WORKER_OUTPUT_SEP)[0]
+                is_violation = "protocol violation" in head
             if is_violation:
                 streak += 1
                 output = _violation_output_fingerprint(meta)
@@ -22145,7 +22113,7 @@ class ClaimLost(RuntimeError):
     """A run-fenced write found the card owned by another run (t_f60f502f): the launch that issued it stops."""
 
 
-def _claim_still_held(conn: sqlite3.Connection, task: "Task") -> bool:
+def _claim_still_held(conn: sqlite3.Connection, task: Task) -> bool:
     """True while ``task``'s claimed run still owns the card.
 
     Checked immediately before spawning: workspace setup can take minutes,
@@ -22163,7 +22131,7 @@ def _claim_still_held(conn: sqlite3.Connection, task: "Task") -> bool:
 
 
 def _abort_lost_claim_spawn(
-    conn: sqlite3.Connection, task: "Task", pid: Optional[int],
+    conn: sqlite3.Connection, task: Task, pid: Optional[int],
 ) -> None:
     """Record (and, if a process started, terminate) a launch whose claim was
     released while the spawn was in flight."""
@@ -22575,10 +22543,10 @@ def _extract_explicit_dispatch_file_paths(body: Optional[str]) -> set[str]:
     }
 
 
-_SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.I)
+_SCOPE_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*declared\s+file\s+scope\s*#*\s*$", re.IGNORECASE)
 _ANY_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s")
 _FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
-_SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.I | re.M)
+_SCOPE_ANY_RE = re.compile(r"^\s*scope\s*:\s*any\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def card_declared_scope(body: Optional[str]) -> tuple[list[str], str]:
@@ -22937,7 +22905,7 @@ def _check_dispatch_file_collisions(
         _record_dispatch_collision_warning(conn, task_id, collisions)
 
 
-def count_running_by_placement(boards) -> "dict[str, tuple[int, dict[str, int]]]":
+def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     """ONE pass per board: ``slug -> (running_total, running_remote_by_host)``.
 
     Both numbers come from the same connection, so they cannot disagree on
@@ -22946,8 +22914,8 @@ def count_running_by_placement(boards) -> "dict[str, tuple[int, dict[str, int]]]
     """
     from hermes_cli import kanban_worker_pool as _kwp
 
-    out: "dict[str, tuple[int, dict[str, int]]]" = {}
-    seen: "set[str]" = set()
+    out: dict[str, tuple[int, dict[str, int]]] = {}
+    seen: set[str] = set()
     for meta in enumerating_each(boards):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
         if _kdb.is_delegations_board(slug):
@@ -23065,7 +23033,7 @@ def _count_running_strict(conn: sqlite3.Connection) -> int:
     )
 
 
-def _scan_running_tasks(skip_paths: "set[str]") -> "tuple[int, int]":
+def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
     """``(running_total, boards_read)`` over every non-archived board.
 
     Per-board failure isolation: a board that cannot be opened or queried
@@ -23135,7 +23103,7 @@ def _prefetch_pr_gates_for_tick(
 def _drop_no_worker_rows(
     conn: sqlite3.Connection,
     rows: list,
-    result: "DispatchResult",
+    result: DispatchResult,
     *,
     dry_run: bool,
 ) -> list:
@@ -23187,7 +23155,7 @@ def _record_no_worker_skip_once(conn: sqlite3.Connection, task_id: str) -> None:
 
 def _reevaluate_pr_gates_for_tick(
     conn: sqlite3.Connection,
-    result: "DispatchResult",
+    result: DispatchResult,
     *,
     dry_run: bool = False,
     prefetched=None,
@@ -23230,7 +23198,7 @@ WORKER_BACKGROUND_NICE = 19
 
 def worker_cpu_priority_config(
     kanban_cfg: Optional[dict] = None,
-) -> "tuple[str, int]":
+) -> tuple[str, int]:
     """Return ``(mode, nice_value)`` for dispatcher-spawned worker gateways.
 
     ``normal`` (the default since 2026-10-19, Ace 21:52: "Kanban workers,
@@ -23294,7 +23262,7 @@ _WORKER_DARWIN_POLICY_ARGS = {
 }
 
 
-def worker_darwin_qos_prefix(mode: str) -> "list[str]":
+def worker_darwin_qos_prefix(mode: str) -> list[str]:
     """Return the exec-form ``taskpolicy`` argv prefix for *mode*, or ``[]``.
 
     Empty off macOS, for ``normal``, and when ``taskpolicy`` is missing — a
@@ -23965,238 +23933,6 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str,
     return text
 
 
-def _ctx_cap(s: Optional[str], limit: int = _CTX_MAX_FIELD_BYTES) -> str:
-    """Truncate to ``limit`` chars with a visible ellipsis."""
-    if not s:
-        return ""
-    s = s.strip()
-    if len(s) <= limit:
-        return s
-    return s[:limit] + f"… [truncated, {len(s) - limit} chars omitted]"
-
-
-def _ctx_cap_lines(s: Optional[str], more: str) -> str:
-    """``_ctx_cap`` for a send-back: cut at a line end within the field cap and
-    name ``more``, the command that prints the rest (t_5949eafd)."""
-    s = (s or "").strip()
-    limit = _CTX_MAX_FIELD_BYTES
-    if len(s) <= limit:
-        return s
-    head = s[:limit]
-    if s[limit] != "\n":  # the cap already ends a line otherwise
-        cut = head.rfind("\n")
-        head = head[:cut] if cut > 0 else head[:max(head.rfind(" "), 1)]
-    head = head.rstrip()
-    return head + f"\n… [truncated, {len(s) - len(head)} chars omitted; whole text: `{more}`]"
-
-
-def _ctx_stamp(ts: int, now: int) -> str:
-    """``YYYY-MM-DD HH:MM`` plus a relative age when one is available."""
-    disp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
-    age = _relative_age(ts, now)
-    return f"{disp}, {age}" if age else disp
-
-
-def _ctx_metadata_line(metadata: Any) -> Optional[str]:
-    if not metadata:
-        return None
-    try:
-        return f"_metadata_: `{_ctx_cap(json.dumps(metadata, ensure_ascii=False, sort_keys=True))}`"
-    except Exception:
-        return None
-
-
-def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
-    """Keep the newest ``cap`` items; describe the omitted head, if any."""
-    omitted = max(0, len(items) - cap)
-    if not omitted:
-        return items, None
-    return items[-cap:], (
-        f"_({omitted} earlier {noun}{'s' if omitted != 1 else ''} "
-        f"omitted; showing most recent {cap})_"
-    )
-
-
-def _ctx_header(lines: list[str], task: Task, run_started_at: Optional[int] = None) -> None:
-    lines.append(f"# Kanban task {task.id}: {task.title}")
-    lines.append("")
-    lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
-    lines.append(f"Status:   {task.status}")
-    if task.tenant:
-        lines.append(f"Tenant:   {task.tenant}")
-    lines.append(f"Workspace: {task.workspace_kind} @ {task.workspace_path or '(unresolved)'}")
-    if task.max_runtime_seconds is not None:
-        terminal_timeout = _worker_terminal_timeout_env(
-            task.max_runtime_seconds, os.environ.get("TERMINAL_TIMEOUT"),
-        )
-        effective_terminal_timeout = terminal_timeout or os.environ.get("TERMINAL_TIMEOUT")
-        lines.append(f"Max runtime: {task.max_runtime_seconds}s")
-        if effective_terminal_timeout:
-            lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
-        if run_started_at is not None and task.max_runtime_seconds > 0:
-            from hermes_cli.kanban_worker_policy import deadline_line
-            lines.append(f"Deadline: {deadline_line(run_started_at, task.max_runtime_seconds)}")
-    if task.branch_name:
-        lines.append(f"Branch:   {task.branch_name}")
-    lines.append("")
-    if task.body and task.body.strip():
-        lines.append("## Body")
-        lines.append(_ctx_cap(task.body, _CTX_MAX_BODY_BYTES))
-        lines.append("")
-
-
-def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
-    """Attachment ids for ``kanban_attachment_read``, which serves the bytes through the
-    board connection from any host; the board-host path is kept for local readers."""
-    if not attachments:
-        return
-    lines.append("## Attachments")
-    lines.append(
-        "Files attached to this task. Read one with `kanban_attachment_read(attachment_id=<id>)` "
-        "(works on any host). The path after the arrow exists only on the board host:"
-    )
-    for att in attachments:
-        size_kb = max(1, (att.size + 1023) // 1024) if att.size else 0
-        size_str = f", {size_kb} KB" if size_kb else ""
-        ctype = f", {att.content_type}" if att.content_type else ""
-        lines.append(f"- id {att.id} `{att.filename}`{ctype}{size_str} → `{att.stored_path}`")
-    lines.append("")
-
-
-def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int,
-                        current: Optional[tuple[str, int]] = None, marks: Optional[dict] = None) -> None:
-    """Closed runs on this task (the active run is this worker), newest
-    ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
-    from hermes_cli import kanban_archive_read as _kar  # R8 moves old cards' runs out (t_589fb988)
-    all_prior = [r for r in _kar.runs_with_archive(conn, task_id) if r.ended_at is not None]
-    shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
-    if not shown:
-        return
-    first_shown_idx = len(all_prior) - len(shown) + 1
-    lines.append("## Prior attempts on this task")
-    if omitted_note:
-        lines.append(omitted_note)
-    for offset, run in enumerate(shown):
-        profile = run.profile or "(unknown)"
-        outcome = run.outcome or run.status
-        start = len(lines)
-        lines.append(
-            f"### Attempt {first_shown_idx + offset} — {outcome} ({profile}, {_ctx_stamp(run.started_at, now)})"
-        )
-        if run.summary and run.summary.strip():
-            if current == ("run", run.id):  # the one current send-back is whole (t_5949eafd)
-                lines.append(run.summary.strip())
-                if marks is not None:
-                    marks["sendback"] = (start, len(lines))
-            elif run.outcome == "changes_requested":
-                lines.append(_ctx_cap_lines(run.summary, render_operator_command(
-                    get_current_board(), "show", task_id, "--json",
-                    "--state-type", "outcome", "--state-name", "changes_requested")))
-            else:
-                lines.append(_ctx_cap(run.summary))
-        if run.error and run.error.strip():
-            lines.append(f"_error_: {_ctx_cap(run.error)}")
-        meta_line = _ctx_metadata_line(run.metadata)
-        if meta_line:
-            lines.append(meta_line)
-        lines.append("")
-
-
-def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
-    """Done-parent handoffs: newest ``completed`` run's summary+metadata,
-    falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results."""
-    from hermes_cli import kanban_archive_read as _kar  # a parent done > 14 d has its runs archived (R8)
-    parent_rows = conn.execute(
-        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
-    ).fetchall()
-    wrote_header = False
-    for pid in (r["parent_id"] for r in parent_rows):
-        pt = get_task(conn, pid)
-        if not pt or pt.status != "done":
-            continue
-        runs = [r for r in _kar.runs_with_archive(conn, pid) if r.outcome in SUCCESS_RUN_OUTCOMES]
-        runs.sort(key=lambda r: r.started_at, reverse=True)
-        run = runs[0] if runs else None
-        if not wrote_header:
-            lines.append("## Parent task results")
-            lines.append(
-                "_Handoffs from upstream tasks, captured when each parent "
-                "completed (see age below). These are point-in-time "
-                "snapshots, not live state — if a result drives your "
-                "current work and it's not recent, re-verify against the "
-                "source before acting on it as current._"
-            )
-            wrote_header = True
-        done_ts = run.ended_at if run is not None and run.ended_at else (pt.completed_at or None)
-        age = _relative_age(done_ts, now)
-        lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
-        if run is not None and run.summary and run.summary.strip():
-            lines.append(_ctx_cap(run.summary))
-        elif pt.result:
-            lines.append(_ctx_cap(pt.result))
-        else:
-            lines.append("(no result recorded)")
-        meta_line = _ctx_metadata_line(run.metadata) if run is not None else None
-        if meta_line:
-            lines.append(meta_line)
-        lines.append("")
-
-
-def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, now: int) -> None:
-    """The assignee's 5 most recent completed runs on OTHER tasks — implicit
-    role continuity without wiring anything into SOUL.md / MEMORY.md."""
-    if not task.assignee:
-        return
-    role_rows = conn.execute(
-        "SELECT t.id, t.title, r.summary, r.ended_at "
-        "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
-        "WHERE r.profile = ? AND r.task_id != ? "
-        "  AND r.outcome IN " + _SUCCESS_RUN_OUTCOMES_SQL + " "
-        "ORDER BY r.ended_at DESC LIMIT 5", (task.assignee, task.id),
-    ).fetchall()
-    if not role_rows:
-        return
-    lines.append(f"## Recent work by @{task.assignee}")
-    for row in role_rows:
-        first = _first_line(row["summary"], 200) or "(no summary)"
-        lines.append(
-            f"- {row['id']} — {row['title']} ({_ctx_stamp(int(row['ended_at']), now)}): {first}"
-        )
-    lines.append("")
-
-
-def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
-    """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
-    worker" framing stops an operator-controlled HERMES_PROFILE like
-    "hermes-system" being read as a system directive above an
-    attacker-influenceable body (defense-in-depth)."""
-    shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
-    if not shown:
-        return
-    lines.append("## Comment thread")
-    if omitted_note:
-        lines.append(omitted_note)
-    for c in shown:
-        # Render author with explicit "comment from worker" framing so operator-controlled HERMES_PROFILE
-        # values like "hermes-system" or "operator" can't be misread by the next worker as a system
-        # directive above the (attacker-influenceable) comment body. Defense-in-depth — the LLM-controlled
-        # author-forgery surface was already closed in #22435. See #22452.
-        #
-        # The run/session provenance rides inside the same code span so two
-        # concurrent SAME-PROFILE sessions read as different writers. It is
-        # appended AFTER the backtick strip because it comes from trusted
-        # runtime context and is shape-validated at the write path — only
-        # the author is operator-controlled text.
-        safe_author = (c.author or "").replace("`", "")
-        author_disp = format_comment_author(
-            safe_author, run_id=c.run_id, session_ref=c.session_ref
-        )
-        lines.append(f"comment from worker `{author_disp}` at {_ctx_stamp(c.created_at, now)}:")
-        lines.append(_ctx_cap(c.body, _CTX_MAX_COMMENT_BYTES))
-        lines.append("")
-
-
 # ---------------------------------------------------------------------------
 # Stats + SLA helpers
 # ---------------------------------------------------------------------------
@@ -24279,7 +24015,7 @@ def _to_epoch(val) -> Optional[int]:
     # ISO-8601 fallback (e.g. '2026-05-10T15:00:00Z')
     try:
         from datetime import datetime
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        dt = datetime.fromisoformat(s)
         return int(dt.timestamp())
     except (ValueError, OSError):
         return None
@@ -24288,9 +24024,7 @@ def _to_epoch(val) -> Optional[int]:
 def task_age(task: Task) -> dict:
     """Return age metrics for a single task. All values are seconds or None."""
     now = int(time.time())
-    _c = _to_epoch(task.created_at)
-    _s = _to_epoch(task.started_at)
-    _co = _to_epoch(task.completed_at)
+    _c, _s, _co = task.created_at, task.started_at, task.completed_at  # from_row coerced
     return {
         "created_age_seconds": now - _c if _c is not None else None,
         "started_age_seconds": now - _s if _s is not None else None,
@@ -24317,7 +24051,7 @@ def _retention_seconds(older_than_seconds: int) -> int:
 
 def backfill_notify_sub_user_ids(
     conn: sqlite3.Connection,
-    resolve_identity: "Callable[[dict], Optional[Mapping[str, Any]]]",
+    resolve_identity: Callable[[dict], Optional[Mapping[str, Any]]],
     *,
     dry_run: bool = False,
     evidence_unavailable: bool = False,
@@ -24671,7 +24405,7 @@ def list_profiles_on_disk() -> list[str]:
         names.add("default")
     if profiles_dir.is_dir():
         try:
-            names.update(e.name for e in profiles_dir.iterdir() if e.is_dir() and (e / "config.yaml").is_file())
+            names.update(e.name for e in profiles_dir.iterdir() if e.is_dir() and (e / "config.yaml").is_file())  # config-reader: ok — profile directory discovery marker
         except OSError:
             pass
     return sorted(names)
@@ -24839,7 +24573,7 @@ def current_run_started_ats(conn: sqlite3.Connection, task_ids: Iterable[str]) -
 
 
 # --- Split modules (imported at the tail: they import this module as ``_kb``) ---
-from hermes_cli.kanban_db_boards import (  # noqa: E402
+from hermes_cli.kanban_db_boards import (
     _default_board_display_name,
     _dir_holds_board,
     board_metadata_path,
@@ -24849,7 +24583,11 @@ from hermes_cli.kanban_db_boards import (  # noqa: E402
     remove_board,
     write_board_metadata,
 )
-from hermes_cli.kanban_db_connect import (  # noqa: E402
+from hermes_cli.kanban_db_context import (
+    _CTX_MAX_FIELD_BYTES, _ctx_attachments, _ctx_cap, _ctx_cap_lines, _ctx_comments, _ctx_header,
+    _ctx_parent_results, _ctx_prior_attempts, _ctx_role_history, _ctx_stamp,
+)
+from hermes_cli.kanban_db_connect import (
     _INITIALIZED_PATHS,
     _execute_boundary_with_retry,
     _schema_is_present,
@@ -24860,7 +24598,7 @@ from hermes_cli.kanban_db_connect import (  # noqa: E402
     write_card_boomerang_wake,
     write_txn,
 )
-from hermes_cli.kanban_db_workspace import (  # noqa: E402
+from hermes_cli.kanban_db_workspace import (
     _cleanup_workspace,
     _defer_shared_workspace_cleanup,
     _has_active_children,
@@ -24904,7 +24642,7 @@ def __getattr__(name):
         globals().setdefault(exported, getattr(kanban_db_dispatch, exported))
     return globals()[name]
 
-from hermes_cli.kanban_db_board_registry import (  # noqa: E402
+from hermes_cli.kanban_db_board_registry import (
     PINNED_SLUG,
     KanbanBoardDerivationError,
     KanbanBoardUnreadable,
@@ -24917,7 +24655,7 @@ from hermes_cli.kanban_db_board_registry import (  # noqa: E402
     pinned_board_error,
     raw_db_pin,
 )
-from hermes_cli.kanban_db_notify import (  # noqa: E402
+from hermes_cli.kanban_db_notify import (
     NOTIFY_SUB_OWNER_LIVE_SECONDS,
     NOTIFY_WAKE_MODES,
     ONE_WAKER_INDEX,

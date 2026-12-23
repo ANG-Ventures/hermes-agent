@@ -8,7 +8,7 @@ Yuanbao stripper matching nothing.
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from cron.scheduler import _deliver_result
-from gateway.platforms.yuanbao import MessageSender
+from plugins.platforms.yuanbao.adapter import MessageSender
 
 
 def _wrapped(content: str, success: bool = True) -> str:

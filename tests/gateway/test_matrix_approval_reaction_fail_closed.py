@@ -29,7 +29,7 @@ import pytest
 
 def _real_mautrix_importable() -> bool:
     try:
-        import mautrix.types  # noqa: F401
+        import mautrix.types
     except ImportError:
         return False
     return isinstance(getattr(sys.modules.get("mautrix"), "__file__", None), str)

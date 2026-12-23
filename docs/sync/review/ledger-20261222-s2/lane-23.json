@@ -1,0 +1,46 @@
+{
+  "lane": "23",
+  "card": "t_17c01234",
+  "resolved": [
+    "agent/compression_facade.py",
+    "agent/context_compressor.py",
+    "agent/context_engine.py",
+    "agent/conversation_compression.py",
+    "agent/conversation_compression_manual.py",
+    "agent/conversation_compression_telemetry.py",
+    "agent/memory_caller_scope.py",
+    "agent/memory_manager.py",
+    "agent/message_sanitization.py",
+    "agent/prompt_builder.py",
+    "agent/redact.py",
+    "agent/shell_hooks.py",
+    "agent/system_prompt.py",
+    "agent/turn_context.py",
+    "agent/turn_context_compaction.py",
+    "agent/turn_overflow.py",
+    "agent/turn_preflight.py",
+    "agent/usage_anchor.py",
+    "hermes_cli/prompt_size.py",
+    "tests/agent/test_compression_review.py",
+    "tests/agent/test_compression_stall_deterministic_fallback.py",
+    "tests/agent/test_memory_provider.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "agent/conversation_compression_codex.py",
+    "agent/conversation_compression_deadline.py",
+    "agent/memory_context.py"
+  ],
+  "followups": [
+    "agent/agent_init.py (lane 20) needs `initialize_for_agent(say=agent._emit_startup_warning, **_memory_provider_init_kwargs(agent, platform))`; without `say` the user is not told a provider was refused.",
+    "agent/agent_runtime_helpers.py (lane 20) needs `steer_user_row(steer_text, agent=agent)`; `agent` is a required keyword on the fork.",
+    "hermes_cli/config_defaults.py (lane 12) needs `memory.prefetch_spill_enabled: True`, see OPERATOR-DECISION.",
+    "cli-config.yaml.example (lane 16) needs `prefetch_spill_enabled: true` and its comment to match.",
+    "tui_gateway/server.py (lane 06) needs a check that `_reload_session_history_from_db` (/undo, /redo) runs inside the session's profile scope; otherwise `on_session_switch` is refused once the TUI serves a second profile.",
+    "tests/agent/test_turn_context.py needs the order in `test_memory_turn_start_runs_before_compaction_hooks_and_prefetch` changed to on_turn_start, pre_llm_call, compaction, prefetch_all, with no `pre_llm_call` hook registered. Upstream moved the hooks before compaction.",
+    "tests/agent/test_memory_provider_instance_claim.py needs `_emit_startup_warning` on `_stub_agent`, and its `no_tool_injection` fixture to patch agent.memory_manager_tools.",
+    "tests/agent/test_image_replay.py line 133 needs `preflight_compressed` dropped; the fork reads `agent._last_compaction_in_place`.",
+    "tests/hermes_state/test_runtime_worker_metadata.py lines 116 and 122 need `preflight_compressed` dropped, and `_last_compaction_in_place = False` set before the second call.",
+    "tests/gateway/test_canonical_resume_display_projection.py line 44 needs `steer_user_row(..., agent=None)`."
+  ]
+}
