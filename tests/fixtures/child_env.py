@@ -45,10 +45,6 @@ def hermes_child_env(keep: Iterable[str] | Callable[[str], bool], **overrides: s
     # hermetic fixture sets and deletes variables.
     env = {name: value for name, value in environ_snapshot().items() if wanted(name)}
     env.update({name: os.environ.get(name) or default for name, default in SUITE_OPT_OUTS.items()})
-    # The child inherits the suite's RLIMIT_AS (tests/_fixtures/bounds.py). Without its arena cap a daemon with
-    # ~80 threads reserves 64 MiB of address space for each and dies on "can't start new thread".
-    if arenas := os.environ.get("MALLOC_ARENA_MAX"):
-        env["MALLOC_ARENA_MAX"] = arenas
     env.update(overrides)
     return env
 
