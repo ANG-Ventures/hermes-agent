@@ -460,6 +460,23 @@ def test_sticky_survives_compaction_that_rotates_session_id(store):
     assert fss.lineage_root_for_agent(_Agent("lonely")) == "lonely"
 
 
+def test_lineage_root_is_read_from_the_agents_storage_interface(tmp_path):
+    """The live agent's ``_session_db`` is the hermes_state stand-in, which has no ``get_compression_lineage``: without
+    the storage interface the sticky key fell back to the session id and a rotating compaction lost the episode."""
+    from tests.fixtures.storage_seed import seed_session
+    from hermes_state import SessionDB
+
+    db = SessionDB(tmp_path / "state.db")
+    try:
+        seed_session(db._store, "seg-1", "cli", end_reason="compression")
+        seed_session(db._store, "seg-2", "cli", parent_session_id="seg-1")
+        agent = _Agent("seg-2", db)
+        agent.persistence = db._store
+        assert fss.lineage_root_for_agent(agent) == "seg-1"
+    finally:
+        db.close()
+
+
 def test_subagent_with_other_primary_does_not_share(store):
     fp.arm_sticky(store, StickyKey.build("r", *FABLE), cls="conn", now=T0,
                   failing=FABLE, fallback=OPUS, jitter=1.0)
