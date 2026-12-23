@@ -10,8 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -212,3 +216,89 @@ def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
     # A timeout ends what the check started, too.
     assert 3 <= got["timed_out_after"] < 20
     assert _gone(int(grandchild.read_text()))
+
+
+# --- a stuck or dying spawner never outlasts the caller's limit (operator send-back on #1271) -------
+
+@pytest.fixture
+def attached(monkeypatch):
+    """A real spawner attached to THIS process, as the launcher leaves one for a worker."""
+    from agent import shell_hook_spawner as spawner
+
+    ours, theirs = socket.socketpair()
+    proc = subprocess.Popen([sys.executable, "-I", "-S", spawner.__file__, str(theirs.fileno())],
+                            pass_fds=[theirs.fileno()])
+    theirs.close()
+    monkeypatch.setattr(spawner, "_sock", ours)
+    yield spawner, proc
+    proc.kill()
+    proc.wait()
+    ours.close()
+
+
+SLEEPER = "import os,sys,time;open(sys.argv[1],'a').write('%d\\n' % os.getpid());time.sleep(300)"
+
+
+def _pids(path: Path) -> list:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and not (path.exists() and path.read_text().endswith("\n")):
+        time.sleep(0.02)
+    return [int(line) for line in path.read_text().split()]
+
+
+def test_run_keeps_its_limit_when_the_spawner_never_answers(attached, tmp_path):
+    spawner, proc = attached
+    os.kill(proc.pid, signal.SIGSTOP)
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        spawner.run([sys.executable, "-c", SLEEPER, str(tmp_path / "pids")], 1)
+    # The limit went on the spawner, so nothing was started and there is no kill to wait for.
+    assert 1 <= time.monotonic() - start < 1 + spawner.KILL_GRACE_S
+    assert not (tmp_path / "pids").exists()
+
+
+def test_run_keeps_its_limit_when_the_spawner_stops_after_the_launch(attached, tmp_path, monkeypatch):
+    spawner, proc = attached
+    monkeypatch.setattr(spawner, "KILL_GRACE_S", 1.0)
+    pids, raised = tmp_path / "pids", []
+
+    def call():
+        try:
+            spawner.run([sys.executable, "-c", SLEEPER, str(pids)], 5)
+        except subprocess.TimeoutExpired:
+            raised.append(time.monotonic() - start)
+
+    start = time.monotonic()
+    caller = threading.Thread(target=call, daemon=True)  # a thread: before the fix this never came back
+    caller.start()
+    [child] = _pids(pids)
+    os.kill(proc.pid, signal.SIGSTOP)
+    caller.join(30)
+    assert raised and raised[0] >= 5
+    proc.kill()  # its zombie child can be reaped now
+    assert _gone(child)
+
+
+def test_a_launch_the_worker_gave_up_on_is_ended(attached, tmp_path):
+    """Prism 3d14d25bbaf5: the spawner launched the check but answered too late, so two copies ran."""
+    spawner, proc = attached
+    pids = tmp_path / "pids"
+    os.kill(proc.pid, signal.SIGSTOP)
+    with tempfile.TemporaryFile() as err:
+        assert spawner.spawn([sys.executable, "-c", SLEEPER, str(pids)], dict(os.environ), err, timeout=0.2) is None
+    os.kill(proc.pid, signal.SIGCONT)
+    proc.wait(30)
+    # Killed at birth, or after it wrote its pid.
+    assert not pids.exists() or all(_gone(int(pid)) for pid in pids.read_text().split())
+
+
+def test_a_process_whose_spawner_died_is_ended_before_it_is_reported_killed(attached, tmp_path):
+    """Prism 1e3f2c92ae9c: the judge read as exited while it still ran, so the next one started beside it."""
+    spawner, proc = attached
+    pids = tmp_path / "pids"
+    with tempfile.TemporaryFile() as err:
+        child = spawner.popen([sys.executable, "-c", SLEEPER, str(pids)], err)
+        [pid] = _pids(pids)
+        proc.kill()
+        assert child.wait(30) == -9
+    assert _gone(pid)

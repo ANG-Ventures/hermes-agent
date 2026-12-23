@@ -30,6 +30,8 @@ import time
 ENV = "HERMES_HOOK_SPAWNER"
 # The spawner runs at normal priority, so an answer this late means it is stuck: spawn directly.
 _REPLY_TIMEOUT_S = 5.0
+# ``run`` returns within its timeout plus this: the wait for a killed process to be reported gone.
+KILL_GRACE_S = 5.0
 _HEAD = struct.Struct("!I")
 
 _lock = threading.Lock()
@@ -112,8 +114,15 @@ class SpawnedProcess:
                     raise subprocess.TimeoutExpired("spawned process", timeout)
             with self._status_lock:
                 if self.returncode is None:
-                    # EOF with no status: the spawner died, so nobody can say. Count it as killed.
-                    self.returncode = int(self._status.read() or -9)
+                    status = self._status.read()
+                    if not status:
+                        # The spawner died, so nobody can say. Make "killed" true before reporting it.
+                        import signal
+                        try:
+                            os.killpg(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+                        except OSError:
+                            pass  # already gone
+                    self.returncode = int(status or -9)
         return self.returncode
 
     def poll(self):
@@ -128,10 +137,16 @@ class SpawnedProcess:
             os.kill(self.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
 
 
-def spawn(argv, env, stderr, cwd=None):
+def spawn(argv, env, stderr, cwd=None, timeout=_REPLY_TIMEOUT_S):
     """``argv`` started by the spawner in its own process group, or ``None`` when there is no working
-    spawner (the caller starts it directly). A spawner that fails to answer is not asked again."""
+    spawner (the caller starts it directly). A spawner that fails to answer in ``timeout`` seconds is
+    not asked again."""
     global _sock
+    deadline = time.monotonic() + timeout
+
+    def limit():
+        _sock.settimeout(max(0, deadline - time.monotonic()))
+
     with _lock:
         if _sock is None:
             return None
@@ -140,8 +155,11 @@ def spawn(argv, env, stderr, cwd=None):
         in_r, in_w, out_r, out_w, status_r, status_w = fds
         pid = 0
         try:
+            limit()
             socket.send_fds(_sock, [_HEAD.pack(len(body))], [in_r, out_w, stderr.fileno(), status_w])
+            limit()
             _sock.sendall(body)
+            limit()
             pid = _HEAD.unpack(_read_exact(_sock, _HEAD.size))[0]
         except (OSError, EOFError):
             _sock.close()
@@ -154,33 +172,44 @@ def spawn(argv, env, stderr, cwd=None):
         return SpawnedProcess(pid, os.fdopen(in_w, "wb"), os.fdopen(out_r, "rb"), os.fdopen(status_r, "rb"))
 
 
-def popen(argv, stderr, env=None, cwd=None):
+def popen(argv, stderr, env=None, cwd=None, timeout=None):
     """``argv`` with binary pipes in its own process group, at normal priority when this worker has a
-    spawner, else as a plain child."""
+    spawner, else as a plain child. ``TimeoutExpired`` when a stuck spawner used up ``timeout``."""
+    start = time.monotonic()
     claim()
-    return spawn(argv, dict(os.environ if env is None else env), stderr, cwd) or subprocess.Popen(
-        argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, cwd=cwd,
-        start_new_session=os.name == "posix")
+    proc = spawn(argv, dict(os.environ if env is None else env), stderr, cwd,
+                 _REPLY_TIMEOUT_S if timeout is None else min(_REPLY_TIMEOUT_S, timeout))
+    if proc is None:
+        if timeout is not None and time.monotonic() - start >= timeout:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env,
+                                cwd=cwd, start_new_session=os.name == "posix")
+    return proc
 
 
 def run(argv, timeout, env=None):
     """``subprocess.run(argv, capture_output=True, text=True, timeout=...)`` through ``popen``. A timeout
-    ends the whole process group."""
+    ends the whole process group. The limit covers the start too: this returns or raises within
+    ``timeout`` + ``KILL_GRACE_S``, whatever the spawner does."""
     import tempfile
+    deadline = time.monotonic() + timeout
     with tempfile.TemporaryFile() as err:
-        proc = popen(argv, err, env)
+        proc = popen(argv, err, env, timeout=timeout)
         try:
-            out, _ = proc.communicate(b"", timeout)
+            out, _ = proc.communicate(b"", max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             if os.name == "posix":
                 import signal
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX branch
-                except ProcessLookupError:
-                    pass
+                except OSError:
+                    pass  # already gone (macOS says EPERM for a zombie)
             else:
                 proc.kill()
-            proc.wait()
+            try:
+                proc.wait(KILL_GRACE_S)
+            except subprocess.TimeoutExpired:
+                pass  # killed, but a stuck spawner cannot confirm it
             raise
         err.seek(0)
         return subprocess.CompletedProcess(argv, proc.returncode, out.decode("utf-8", "replace"),
@@ -218,7 +247,17 @@ def _serve(sock):
         finally:
             for fd in (stdin, stdout, stderr):
                 os.close(fd)
-        sock.sendall(_HEAD.pack(pid))
+        try:
+            sock.sendall(_HEAD.pack(pid))
+        except OSError:
+            # The worker gave up on this launch and may have started its own copy: end this one.
+            if pid:
+                import signal
+                try:
+                    os.killpg(pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only, no spawner on Windows
+                except OSError:
+                    pass
+            raise
 
 
 if __name__ == "__main__":

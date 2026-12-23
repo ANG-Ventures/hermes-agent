@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -191,7 +192,7 @@ def test_verifier_runs_with_the_assignee_profile_env(kanban_home, tmp_path, monk
     assert not dump.exists()
 
 
-def test_all_prs_of_a_handoff_share_one_limit(tmp_path, monkeypatch, caplog):
+def test_all_prs_of_a_handoff_share_one_limit(tmp_path, monkeypatch):
     """t_c8c14453: the limit was 180 s per PR, so three slow checks could take 540 s inside a 420 s tool call."""
     import subprocess
     from types import SimpleNamespace
@@ -215,9 +216,48 @@ def test_all_prs_of_a_handoff_share_one_limit(tmp_path, monkeypatch, caplog):
     got = kb._pre_pr_refusals(refs, task_id="t_x", worker="")
     assert clock[0] - 1000.0 <= 180
     assert limits == [180.0, 80.0]
-    # The refusal already found still stands; the PRs that were not checked are named in the log.
-    assert got == [("o/r#7", "refused")]
-    assert "o/r#8 did not run" in caplog.text and "o/r#9 did not run" in caplog.text
+    # The refusal already found still stands, and a PR whose check did not finish is never counted as passed.
+    assert got[0] == ("o/r#7", "refused")
+    assert [pr for pr, text in got[1:] if "not checked: time limit" in text] == ["o/r#8", "o/r#9"]
+
+
+@pytest.mark.parametrize("first", ["passes", "hangs"])
+def test_prs_left_when_the_limit_runs_out_block_the_handoff(kanban_home, tmp_path, monkeypatch, first):
+    """Operator send-back on #1271: three PRs, the first uses the whole limit. The unchecked ones were logged and
+    counted as passed, so the handback went through."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    clock = [time.monotonic()]
+
+    def run(argv, timeout, env=None):
+        clock[0] += timeout
+        if first == "hangs":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"landable": True}), "")
+
+    monkeypatch.setattr(kb, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: clock[0]}))
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    unchecked = ["o/r#8", "o/r#9"] if first == "passes" else ["o/r#7", "o/r#8", "o/r#9"]
+    with kb.connect() as conn:
+        tid = _card(conn)
+        with pytest.raises(kb.NotLandableError, match="not checked: time limit") as err:
+            kb.complete_task(conn, tid, summary="shipped", metadata={"pr_url": [
+                f"https://github.com/o/r/pull/{n}" for n in (7, 8, 9)]})
+        assert err.value.prs == unchecked
+        assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()["status"] == "running"
+
+
+@pytest.mark.platforms("posix")
+def test_a_killed_check_is_not_a_pass(tmp_path, monkeypatch):
+    script = tmp_path / "killed.py"
+    script.write_text("import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n")
+    monkeypatch.setenv("KANBAN_PRE_PR_SCRIPT", str(script))
+    [(pr, text)] = kb._pre_pr_refusals(op.extract_pr_refs(PR), task_id="t_x", worker="")
+    assert pr == PR and "not checked: the check was killed (signal 9)" in text
 
 
 def test_pr_lookup_is_pinned_to_github_com(monkeypatch):

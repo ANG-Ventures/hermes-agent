@@ -12357,9 +12357,10 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
-    the handoff proceeds as today. Fail-open on everything else (script absent, timeout, rc 3 unreadable): the
-    land-time copy of every gate stays as the backstop. ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests);
-    inside pytest with no override nothing runs. ``--draft-ok`` is always passed: drafts stay with the freshness
+    the handoff proceeds as today. A PR whose check did not finish (the shared limit ran out before or during it, or
+    it was killed) is refused as "not checked", so the worker retries. Fail-open on the rest (script absent, a crash,
+    rc 3 unreadable): the land-time copy of every gate stays as the backstop. ``KANBAN_PRE_PR_SCRIPT`` overrides
+    the path (tests); inside pytest with no override nothing runs. ``--draft-ok`` is always passed: drafts stay with the freshness
     gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
     t_f38605be), so this gate never pre-empts them. It has no stale/behind check either, so nothing the freshness
     update would fix is refused here (Prism b1fdf6186eca).
@@ -12395,20 +12396,32 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         return []
     from agent import shell_hook_spawner
     out = []
+
+    def not_checked(ref, why):
+        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
+        out.append((f"{ref.repo}#{ref.number}", f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}. "
+                                                "Nothing to fix in this PR: hand back again to retry."))
+
+    out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s for all PRs of a handoff)"
     deadline = time.monotonic() + _PRE_PR_BUDGET_S
     for ref in refs:
         left = deadline - time.monotonic()
         if left <= 0:
-            _log.warning("pre-PR verifier %s#%s did not run: the handoff's %d s limit is used up",
-                         ref.repo, ref.number, _PRE_PR_BUDGET_S)
+            not_checked(ref, out_of_time)
             continue
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
                 "--card", task_id, "--worker", worker or "worker", "--draft-ok"]
         try:
             # At normal priority even when this worker is deprioritised (t_c8c14453).
             proc = shell_hook_spawner.run(argv, left, env)
+        except subprocess.TimeoutExpired:
+            not_checked(ref, out_of_time)
+            continue
         except (OSError, subprocess.SubprocessError) as exc:
             _log.warning("pre-PR verifier %s#%s did not run: %s", ref.repo, ref.number, exc)
+            continue
+        if proc.returncode < 0:
+            not_checked(ref, f"the check was killed (signal {-proc.returncode})")
             continue
         if proc.returncode != 1:
             continue
