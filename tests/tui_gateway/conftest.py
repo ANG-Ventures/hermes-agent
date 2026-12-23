@@ -53,20 +53,15 @@ race and change what the whole directory sees (it makes
 """
 
 import sys
+import threading
+import time
+import uuid
+from types import SimpleNamespace
 
 import pytest
 
 import hermes_bootstrap
 import persistence.sqlite
-
-import sys
-import threading
-import uuid
-import time
-
-from types import SimpleNamespace
-
-import pytest
 
 from tests.waiting import DEFAULT_TIMEOUT
 

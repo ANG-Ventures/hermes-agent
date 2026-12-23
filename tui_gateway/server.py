@@ -2635,6 +2635,7 @@ def _session_live_pinned(session: dict, key: str) -> bool:
 
 def _reload_session_history_from_db(session: dict) -> list[dict]:
     from persistence.conversation.messages import ConversationRequest
+    from tui_gateway.resume import model_history
 
     # repair_alternation: this reload feeds LIVE REPLAY — session["history"] is
     # the working conversation for subsequent turns, and a rewind that lands on
@@ -2647,8 +2648,8 @@ def _reload_session_history_from_db(session: dict) -> list[dict]:
     with _session_db(session) as db, _persistence_for(db) as persistence:
         if persistence is None:
             raise RuntimeError("session database unavailable")
-        active = [m.as_openai_message() for m in persistence.messages.read_conversation(
-            session["session_key"], ConversationRequest(repair_alternation=True, include_row_ids=True))]
+        active = model_history(persistence.messages.read_conversation(
+            session["session_key"], ConversationRequest(repair_alternation=True, include_row_ids=True)))
     with session["history_lock"]:
         session["history"] = list(active)
         session["history_version"] = int(session.get("history_version", 0)) + 1

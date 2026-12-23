@@ -95,8 +95,9 @@ def _load_durable_truncation_history(
         with _session_db(session) as db, _persistence_for(db) as persistence:
             if persistence is None:
                 return None
-            return [message.as_openai_message() for message in persistence.messages.read_conversation(
-                session_key, ConversationRequest(repair_alternation=repair_alternation, include_row_ids=True))]
+            from tui_gateway.resume import model_history
+            return model_history(persistence.messages.read_conversation(
+                session_key, ConversationRequest(repair_alternation=repair_alternation, include_row_ids=True)))
     except Exception:
         logger.debug(
             "prompt.submit: failed loading durable history for session %s", session_key,

@@ -67,9 +67,9 @@ _BRANCH_COPY_FIELDS = (
     "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items",
     # Timeline markers ride as role=user; untagged they become bare user turns after a restart, corrupting
     # the truncate ordinal address space.
-    "display_kind", "display_metadata",
-    # Branch copies are history, not new activity: keep the parent's timestamps.
-    "timestamp")
+    "display_kind", "display_metadata")
+# No "timestamp": a new branch is new activity. With the parent's times it sorts under newer chats and the idle
+# archive can pick it. A copied approval still never counts as fresh (``_replay_row_timestamps``).
 
 
 # Stop-gate reasons that stamp an answer the same turn continued past (``_append_interim_answer``,
@@ -143,6 +143,8 @@ def _branch_source_history(db, session: dict, old_key: str) -> list:
                 display_history = [m.as_openai_message()
                                    for m in persistence.messages.read_resume_conversations(old_key).display]
                 history = _visible_branch_history(_reconcile_display_with_live(display_history, in_memory_history))
+                for row in history:
+                    row.pop("timestamp", None)  # the copies are stamped when the branch is written
             except Exception:
                 logger.debug("branch display projection read failed", exc_info=True)
     return history or _visible_branch_history(in_memory_history)
