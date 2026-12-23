@@ -156,7 +156,7 @@ class TestTryRefreshMatchingAdoptsInsteadOfBurningRefreshToken:
         assert pool.select() is not None
         calls = []
 
-        def _fake_refresh(entry, force=False):
+        def _fake_refresh(entry, force=False, **_kw):
             calls.append((entry.id, force))
             return entry
 
@@ -174,7 +174,7 @@ class TestTryRefreshMatchingAdoptsInsteadOfBurningRefreshToken:
         assert pool.select() is not None
         calls = []
 
-        def _fake_refresh(entry, force=False):
+        def _fake_refresh(entry, force=False, **_kw):
             calls.append(entry.id)
             return entry
 

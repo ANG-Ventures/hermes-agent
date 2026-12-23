@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from agent import credential_pool as CP
+from agent.credential_pool import pool as CP
 from agent.credential_pool import (
     AUTH_TYPE_OAUTH,
     CredentialPool,
@@ -275,7 +275,7 @@ def test_write_through_fires_on_every_refresh_not_just_first(
     # (``from X import Y`` creates a local binding that does not update when
     # ``X.Y`` is reassigned).  Patch CP's bindings separately so the
     # ``_sync_device_code_entry_to_auth_store`` method — whose __globals__
-    # are ``agent.credential_pool.__dict__`` — sees the mocked paths.
+    # are ``agent.credential_pool.pool.__dict__`` — sees the mocked paths.
     monkeypatch.setattr(CP, "_global_auth_file_path", lambda: root_path)
     monkeypatch.setattr(CP, "_same_path", lambda a, b: a == b)
     # Let _write_through_provider_state_to_global_root run for real so it
@@ -430,4 +430,3 @@ def test_manual_hermes_pkce_refresh_does_not_create_duplicate_singleton(
     assert len(matching) == 1
     assert matching[0].source == "manual:hermes_pkce"
     assert matching[0].refresh_token == "manual-rt-1"
-
