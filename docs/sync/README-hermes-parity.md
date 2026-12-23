@@ -29,13 +29,17 @@ timestamp) and show in the gate detail as "acknowledged".
 
 ## canary-lane and parity-pr-check (the parity-merge gate)
 
-`python -m scripts.hermes_parity canary-lane [--group plain|ptb] [--changed-from <base>]`
-runs every nodeid registered in `docs/sync/fork-features.json`, one pytest process
-per test file, and reads each item's outcome. Passed or strict-xfailed = covered.
-Failed = RED. Skipped on this platform = RED (not covered; a skipped member of a
-file/class registration is a WARN while a sibling runs). Not collected = RED
-("repoint or record coverage_gap"). `*_ptb.py` nodeids need a real
-python-telegram-bot interpreter (`--ptb-python`, or `--group ptb` under one).
+`python -m scripts.hermes_parity canary-lane --ptb-python <python with python-telegram-bot> [--json <file>]`
+runs every test id of `docs/sync/fork-features.json` and of the lane manifests
+(`docs/sync/review/canary-lanes-*/lane-*.json`) and reads each item's outcome.
+Passed or strict-xfailed = covered. Failed = RED. Not collected = RED ("repoint or
+record coverage_gap"). Skipped = RED unless `docs/sync/fork-canary-skip-allow.txt`
+names it with a platform and a reason. Two shapes: `tests/fork_canaries` as one
+pytest process (`--group dir`: a canary that only passes or fails beside its
+neighbours shows up there), every other id one process per file (`--group files`).
+Files that need a real python-telegram-bot run under `--ptb-python` (`--group ptb`
+when the current interpreter has it). The last lines are a JSON record and
+GREEN/RED; exit 1 on RED.
 With `--changed-from`/`--changed-file-list` it prints `not affected` and exits 0
 when the change touches no registry input, canary, registered test file or
 registered `paths` glob.
@@ -46,7 +50,9 @@ heads, "parity sync" / "upstream sync" titles, > 1,000 commits). Every commit th
 branch itself authored whose subject says fix/restore/regress and that changes
 code outside `tests/` must touch a test file a registry entry names at the head,
 or carry `Canary-Exempt: <reason>` (printed, never silent). Both run in
-`.github/workflows/fork-canary-lane.yml`.
+`.github/workflows/fork-canary-lane.yml`, on every pull request and on pushes to
+`main`, `sync/**` and `parity/**`. A red there is advisory (a warning on a green
+check) until the repository variable `FORK_CANARY_GATE` is `required`.
 
 ## status
 

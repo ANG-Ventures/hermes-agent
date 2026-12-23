@@ -13,7 +13,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from scripts.hermes_parity import canary_lane, parity_pr_check
+import pytest
+
+from scripts.hermes_parity import canary_lane, cli, parity_pr_check
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -58,7 +60,21 @@ def _lane_repo(tmp_path: Path, tests: list[str]) -> Path:
     (repo / "docs/sync/fork-features.json").write_text(json.dumps([{
         "feature": "x", "tests": tests, "paths": ["tests/test_canary_x.py"], "why": "", "lifecycle": "fork-permanent",
     }]), encoding="utf-8")
+    _allow(repo, "")
+    (repo / "tests/fork_canaries").mkdir()
+    (repo / "tests/fork_canaries/test_dir.py").write_text("def test_d():\n    assert True\n", encoding="utf-8")
+    _lane(repo, ["tests/fork_canaries/test_dir.py::test_d"])
     return repo
+
+
+def _allow(repo: Path, text: str) -> None:
+    (repo / canary_lane.SKIP_ALLOW).write_text(text, encoding="utf-8")
+
+
+def _lane(repo: Path, nodeids: list) -> None:
+    path = repo / "docs/sync/review/canary-lanes-20261222/lane-01.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([{"id": "A", "feature": "a", "nodeids": nodeids}]), encoding="utf-8")
 
 
 def _run(repo: Path) -> canary_lane.LaneResult:
@@ -81,27 +97,81 @@ def test_skip_on_this_platform_is_red_not_covered(tmp_path):
     repo = _lane_repo(tmp_path, [f"{f}::test_holds", f"{f}::test_skipped_here"])
     result = _run(repo)
     assert not result.ok
-    assert any(line.startswith(f"SKIPPED {f}::test_skipped_here") and "coverage_gap" in line for line in result.failures)
+    assert any(line.startswith(f"SKIPPED {f}::test_skipped_here") and canary_lane.SKIP_ALLOW in line for line in result.failures)
     assert f"{f}::test_skipped_here" not in result.executed
 
 
-def test_file_registration_is_red_only_when_nothing_in_it_runs(tmp_path):
-    repo = _lane_repo(tmp_path, ["tests/test_only_skips.py"])
-    (repo / "tests/test_only_skips.py").write_text(
-        "import pytest\n\n@pytest.mark.skip(reason='needs a script outside the repo')\ndef test_a():\n    pass\n",
-        encoding="utf-8")
-    result = _run(repo)
-    assert len(result.failures) == 1 and result.failures[0].startswith("SKIPPED tests/test_only_skips.py: every member")
-
-
-def test_skipped_member_of_a_running_file_registration_is_a_warning(tmp_path):
+def test_skipped_member_of_a_running_file_registration_is_red_until_the_allow_list_names_it(tmp_path):
     f = "tests/test_canary_x.py"
     repo = _lane_repo(tmp_path, [f])
     (repo / f).write_text(CANARY_SRC.replace("def test_red():\n    assert False", "def test_red():\n    assert True"),
                           encoding="utf-8")
     result = _run(repo)
+    assert result.failed_ids == {f"{f}::test_skipped_here"}
+    _allow(repo, f"# why\n{f}::test_skipped_here | nonexistent-os | only runs there\n")
+    result = _run(repo)
     assert result.ok, result.failures
-    assert [w for w in result.warnings if "test_skipped_here" in w]
+    assert result.skipped_allowed == {f"{f}::test_skipped_here": "only runs there"}
+
+
+def test_allow_entry_does_not_excuse_a_skip_on_the_platform_it_names(tmp_path):
+    f = "tests/test_canary_x.py"
+    repo = _lane_repo(tmp_path, [f"{f}::test_skipped_here"])
+    here = {v: k for k, v in canary_lane._OS_NAMES.items()}[sys.platform]
+    _allow(repo, f"{f}::test_skipped_here | {here} | wrong\n")
+    assert _run(repo).failed_ids == {f"{f}::test_skipped_here"}
+
+
+def test_allow_entry_without_a_reason_is_refused(tmp_path):
+    repo = _lane_repo(tmp_path, [])
+    _allow(repo, "tests/test_canary_x.py::test_a | windows\n")
+    with pytest.raises(ValueError, match="test_a"):
+        _run(repo)
+
+
+def test_lane_manifest_ids_run_beside_the_registry_in_all_three_spellings(tmp_path):
+    f = "tests/test_canary_x.py"
+    repo = _lane_repo(tmp_path, [f"{f}::test_holds"])
+    _lane(repo, [f"{f}::test_holds", {"id": f"{f}::test_red", "existing": True}, {"nodeid": f"{f}::test_gone"}])
+    result = _run(repo)
+    assert result.failed_ids == {f"{f}::test_red"}
+    assert result.not_collected == {f"{f}::test_gone"}
+    assert f"{f}::test_holds" in result.executed
+
+
+def test_missing_lane_manifests_are_an_error_not_an_empty_lane(tmp_path):
+    repo = _lane_repo(tmp_path, [])
+    (repo / "docs/sync/review/canary-lanes-20261222/lane-01.json").unlink()
+    with pytest.raises(ValueError, match="lane manifests"):
+        _run(repo)
+
+
+def test_canary_directory_runs_as_one_process_including_unregistered_files(tmp_path):
+    # test_b passes alone and fails after test_a in the same interpreter: only the shared process sees it
+    repo = _lane_repo(tmp_path, [])
+    d = repo / "tests/fork_canaries"
+    (d / "test_a.py").write_text("import sys\n\ndef test_a():\n    sys.leaked = 1\n", encoding="utf-8")
+    (d / "test_b.py").write_text("import sys\n\ndef test_b():\n    assert not hasattr(sys, 'leaked')\n", encoding="utf-8")
+    (d / "test_broken.py").write_text("import no_such_module_x\n", encoding="utf-8")
+    (d / "test_modskip.py").write_text("import pytest\npytest.importorskip('no_such_module_x')\n", encoding="utf-8")
+    result = _run(repo)
+    assert "tests/fork_canaries/test_dir.py::test_d" in result.executed
+    assert result.failed_ids == {"tests/fork_canaries/test_b.py::test_b", "tests/fork_canaries/test_modskip.py"}
+    assert result.not_collected == {"tests/fork_canaries/test_broken.py"}
+
+
+def test_json_record_counts_and_exit_code(tmp_path, capsys):
+    f = "tests/test_canary_x.py"
+    repo = _lane_repo(tmp_path, [f"{f}::test_holds", f"{f}::test_red", f"{f}::test_gone", f"{f}::test_skipped_here"])
+    _allow(repo, f"{f}::test_skipped_here | nonexistent-os | only runs there\n")
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "x")
+    out = tmp_path / "record.json"
+    assert cli.main(["canary-lane", "--worktree", str(repo), "--python", sys.executable, "--json", str(out)]) == 1
+    got = json.loads(out.read_text(encoding="utf-8"))
+    assert got.pop("seconds") >= 0
+    assert got == {"sha": _git(repo, "rev-parse", "HEAD"), "group": "all", "passed": 2, "failed": 1,
+                   "skipped_allowed": 1, "not_collected": 1, "failed_ids": [f"{f}::test_gone", f"{f}::test_red"]}
 
 
 def test_renamed_or_deleted_nodeid_is_red_with_repoint_remedy(tmp_path):
@@ -128,7 +198,7 @@ def test_xfail_run_false_never_executes_so_it_is_not_coverage(tmp_path):
         encoding="utf-8")
     result = _run(repo)
     assert not result.ok and result.failures[0].startswith("SKIPPED tests/test_guard.py::test_guard")
-    assert not result.executed
+    assert "tests/test_guard.py::test_guard" not in result.executed
 
 
 def test_nonzero_pytest_exit_with_passing_items_is_red(tmp_path):
@@ -138,7 +208,7 @@ def test_nonzero_pytest_exit_with_passing_items_is_red(tmp_path):
     (repo / "tests/conftest.py").write_text("def pytest_sessionfinish(session):\n    session.exitstatus = 1\n",
                                             encoding="utf-8")
     result = _run(repo)
-    assert len(result.failures) == 1 and result.failures[0].startswith(f"PYTEST EXIT {f}: rc 1")
+    assert [line.split(": rc 1")[0] for line in result.failures] == [f"PYTEST EXIT {canary_lane.CANARY_DIR}", f"PYTEST EXIT {f}"]
 
 
 def test_member_whose_body_never_ran_is_red_not_a_skipped_member(tmp_path):
@@ -210,9 +280,12 @@ def test_changed_from_returns_non_ascii_paths_unquoted(tmp_path):
 
 
 def test_ptb_nodeids_without_a_ptb_interpreter_are_red_not_dropped(tmp_path):
-    repo = _lane_repo(tmp_path, ["tests/test_thing_ptb.py::test_a"])
+    repo = _lane_repo(tmp_path, ["tests/test_thing_ptb.py::test_a", "tests/test_sender.py::test_b"])
+    (repo / "tests/test_sender.py").write_text('import pytest\npytest.importorskip("telegram", reason="x")\n',
+                                               encoding="utf-8")
     result = _run(repo)
-    assert result.failures and "python-telegram-bot" in result.failures[0]
+    assert result.failed_ids == {"tests/test_thing_ptb.py::test_a", "tests/test_sender.py::test_b"}
+    assert all("python-telegram-bot" in line for line in result.failures)
 
 
 def test_affected_reads_registry_canaries_registered_tests_and_paths(tmp_path):

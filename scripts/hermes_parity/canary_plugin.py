@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-_STATE: dict = {"collected": [], "reports": [], "errors": []}
+_STATE: dict = {"collected": [], "reports": [], "errors": [], "collect_skips": []}
 
 
 def pytest_addoption(parser):
@@ -21,16 +21,22 @@ def pytest_collection_finish(session):
     _STATE["collected"] = [item.nodeid for item in session.items]
 
 
+def _skip_reason(report) -> str:
+    longrepr = report.longrepr
+    return str(longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else longrepr)[-600:]
+
+
 def pytest_collectreport(report):
     if report.failed:
         _STATE["errors"].append({"nodeid": report.nodeid, "longrepr": str(report.longrepr)[-600:]})
+    elif report.skipped:   # a module-level skip / importorskip: its tests never become items
+        _STATE["collect_skips"].append({"nodeid": report.nodeid, "reason": _skip_reason(report)})
 
 
 def pytest_runtest_logreport(report):
     reason = ""
     if report.skipped:
-        longrepr = report.longrepr
-        reason = longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else str(longrepr)
+        reason = _skip_reason(report)
     elif report.failed:
         reason = str(report.longrepr)[-600:]
     _STATE["reports"].append({

@@ -1,32 +1,41 @@
-"""Fork-feature canary lane: every registered nodeid must collect AND execute (t_f34a6e21).
+"""Fork canary lane: run every registered fork-feature test where it really runs (t_f34a6e21, t_786d87c4).
 
-``lint_manifest.lint_nodeids`` proves a nodeid collects. That is not coverage: a test that is
-``skipif``'d on the CI platform, or whose ``importorskip`` misses, collects fine and guards
-nothing. This lane RUNS every nodeid registered in ``docs/sync/fork-features.json`` and reads the
-per-item outcome (``canary_plugin``):
+``python -m scripts.hermes_parity canary-lane --ptb-python <venv with python-telegram-bot>/bin/python``
 
-* passed / xfailed (a strict xfail executed and failed as declared)   -> covered
-* failed / errored                                                     -> RED (the canary fired)
-* skipped                                                              -> RED, not covered
-  (a file/class registration is RED only when none of its members runs; a skipped member is a WARN)
-* never collected (renamed / deleted / module import broke)            -> RED, repoint or record coverage_gap
+The test ids are the union of ``docs/sync/fork-features.json`` and every lane manifest
+(``docs/sync/review/canary-lanes-*/lane-*.json``, ids marked ``existing`` included). A test that
+does not execute guards nothing, so the per-item outcome is read (``canary_plugin``):
 
-``*_ptb.py`` files need real python-telegram-bot and the rest of the suite needs it ABSENT (see
-``scripts/run_tests_parallel.py`` ``_DEDICATED_LANE_SUFFIXES``), so they run in a second pass under
-``--ptb-python``. Without it those nodeids are RED ("not run"), never silently dropped.
+* passed / xfailed (a strict xfail executed and failed as declared) -> covered
+* failed / errored                                                  -> RED (the canary fired)
+* skipped                                                           -> RED unless the skip allow list names it
+* never collected (renamed / deleted / module import broke)         -> RED
+
+Two shapes, because they catch different faults. ``tests/fork_canaries`` runs as ONE pytest process:
+a canary can pass alone yet stay green with its feature removed once another test's leftovers do the
+feature's work, and only the shared process shows that. The other ids run one process PER FILE, the
+isolation ``scripts/run_tests.sh`` gives them: in one shared process those files break each other.
+
+Files that need real python-telegram-bot (``*_ptb.py``, or an ``importorskip("telegram")``) run under
+``--ptb-python``, because the rest of the suite needs it ABSENT (``scripts/run_tests_parallel.py``
+``_DEDICATED_LANE_SUFFIXES``). Without that interpreter those ids are RED ("not run"), never dropped.
+
+Skip allow list (``docs/sync/fork-canary-skip-allow.txt``): ``<test id> | <platform it needs> | <why>``.
+An entry that names an operating system does not excuse a skip on that operating system.
 
 ``--changed-file-list`` / ``--changed-from`` make the lane a no-op (rc 0, ``not affected``) when a
-PR touches nothing the registry guards: the registry itself, ``tests/fork_canaries/``, this
-package, any registered test file, or any file a registry ``paths`` glob matches.
+change touches nothing the registry guards. CI does not use them: it runs the whole lane every time.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,22 +44,73 @@ from typing import Iterable, Sequence
 from . import forkdelta, gitops
 
 PTB_SUFFIX = "_ptb.py"
-LANE_INPUTS = ("docs/sync/fork-features.json", "tests/fork_canaries/", "scripts/hermes_parity/")
+CANARY_DIR = "tests/fork_canaries"
+LANE_MANIFESTS = "docs/sync/review/canary-lanes-*/lane-*.json"
+SKIP_ALLOW = "docs/sync/fork-canary-skip-allow.txt"
+LANE_INPUTS = ("docs/sync/fork-features.json", "docs/sync/review/canary-lanes-", SKIP_ALLOW,
+               CANARY_DIR + "/", "scripts/hermes_parity/")
 REMEDY_MISSING = "repoint the nodeid at its successor, or drop it and record a coverage_gap"
-REMEDY_SKIPPED = "skipped on this platform = not covered: make it run here, or drop it and record a coverage_gap"
+REMEDY_SKIPPED = f"a skipped test guards nothing: make it run here, or give it a reasoned line in {SKIP_ALLOW}"
+_IMPORTORSKIP_PTB = re.compile(r"""importorskip\(\s*["']telegram["']""")
+_OS_NAMES = {"linux": "linux", "macos": "darwin", "windows": "win32"}
 
 
 @dataclass
 class LaneResult:
-    executed: dict[str, str] = field(default_factory=dict)   # nodeid -> passed|xfailed
-    failures: list[str] = field(default_factory=list)
-    warnings: list[str] = field(default_factory=list)
+    executed: dict[str, str] = field(default_factory=dict)          # item -> passed|xfailed
+    failures: list[str] = field(default_factory=list)               # one printed line each
+    failed_ids: set[str] = field(default_factory=set)               # every red id except not_collected
+    not_collected: set[str] = field(default_factory=set)
+    skipped_allowed: dict[str, str] = field(default_factory=dict)   # item -> why
+    allow: dict[str, tuple[str, str]] = field(default_factory=dict) # id -> (platform, why)
     affected: bool = True
     reason: str = ""
 
     @property
     def ok(self) -> bool:
         return not self.failures
+
+    def fail(self, line: str, *ids: str, missing: bool = False) -> None:
+        if line not in self.failures:
+            self.failures.append(line)
+        (self.not_collected if missing else self.failed_ids).update(ids)
+
+    def skip(self, item: str, reason: str) -> None:
+        platform, why = self.allow.get(item) or self.allow.get(item.split("[", 1)[0]) or ("", "")
+        if why and _OS_NAMES.get(platform) != sys.platform:
+            self.skipped_allowed[item] = why
+        else:
+            self.fail(f"SKIPPED {item}: {reason.strip()} ({REMEDY_SKIPPED})", item)
+
+
+def lane_manifest_nodeids(repo: Path) -> list[str]:
+    """Ids of every lane manifest. The lanes write a row's ids as strings, {"id": ...} or {"nodeid": ...}."""
+    out = []
+    for path in sorted(repo.glob(LANE_MANIFESTS)):
+        for row in json.loads(path.read_text(encoding="utf-8-sig")):
+            for entry in row["nodeids"]:
+                out.append(entry if isinstance(entry, str) else entry.get("id") or entry["nodeid"])
+    if not out:
+        raise ValueError(f"no canary id in {LANE_MANIFESTS}: the lane manifests are gone or empty")
+    return out
+
+
+def load_skip_allow(path: Path) -> dict[str, tuple[str, str]]:
+    allow = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split(" | ", 2)]
+        if len(parts) != 3 or not all(parts):
+            raise ValueError(f"{path.name}: want '<test id> | <platform> | <why>', got: {line}")
+        allow[parts[0]] = (parts[1], parts[2])
+    return allow
+
+
+def needs_ptb(repo: Path, file: str) -> bool:
+    path = repo / file
+    return file.endswith(PTB_SUFFIX) or (
+        path.is_file() and bool(_IMPORTORSKIP_PTB.search(path.read_text(encoding="utf-8-sig"))))
 
 
 def registered_test_files(nodeids: Iterable[str]) -> set[str]:
@@ -60,7 +120,8 @@ def registered_test_files(nodeids: Iterable[str]) -> set[str]:
 def is_affected(manifest: Path, changed: Iterable[str]) -> tuple[bool, str]:
     """Does this change touch anything the registry guards? -> (affected, first reason)."""
     features = forkdelta.load_manifest(manifest)
-    test_files = registered_test_files(n for f in features for n in f.tests)
+    repo = manifest.parents[2]
+    test_files = registered_test_files([*forkdelta.manifest_nodeids(manifest), *lane_manifest_nodeids(repo)])
     for path in sorted(set(changed)):
         if any(path == p.rstrip("/") or path.startswith(p) for p in LANE_INPUTS):
             return True, f"{path} is a lane input"
@@ -81,7 +142,7 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int) -
         env = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "PYTEST_ADDOPTS")}
         cmd = [python, "-m", "pytest", "-q", "-rfEs", "-o", "addopts=", "-p", "no:cacheprovider",
                "-p", "no:randomly", "-p", "scripts.hermes_parity.canary_plugin",
-               "--canary-report", str(report), *nodeids]
+               "--continue-on-collection-errors", "--canary-report", str(report), *nodeids]
         try:
             proc = subprocess.run(cmd, cwd=repo, env=env, stdin=subprocess.DEVNULL,
                                   text=True, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
@@ -95,30 +156,32 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int) -
         return data
 
 
-def _run_pass(python: str, repo: Path, nodeids: Sequence[str], result: LaneResult, *, jobs: int,
+def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: LaneResult, *, jobs: int,
               timeout_s: int) -> None:
-    by_file: dict[str, list[str]] = {}
-    for node in nodeids:
-        by_file.setdefault(node.split("::", 1)[0], []).append(node)
+    """Run each unit (a test file with its ids, or the canary directory) in its own pytest process."""
+    def args(unit: str) -> list[str]:
+        return [unit] if unit == CANARY_DIR else units[unit]   # the directory runs whole, registered or not
+
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futures = {f: pool.submit(_run_file, python, repo, nodes, timeout_s) for f, nodes in by_file.items()}
-    for f, fut in sorted(futures.items()):
+        futures = {unit: pool.submit(_run_file, python, repo, args(unit), timeout_s) for unit in units}
+    for unit, fut in sorted(futures.items()):
         data = fut.result()
-        nodes = by_file[f]
-        if len(nodes) > 1 and "crash" not in data and any(not _expand(n, data["collected"]) for n in nodes):
+        nodes = units[unit]
+        if (unit != CANARY_DIR and len(nodes) > 1 and "crash" not in data
+                and any(not _expand(n, data["collected"]) for n in nodes)):
             # pytest runs NOTHING when one nodeid of the batch fails to collect ("found no collectors"):
             # re-run one nodeid per process so only the rotten one is reported
             for n in nodes:
                 one = _run_file(python, repo, [n], timeout_s)
                 if "crash" in one:
-                    result.failures.append(f"NO REPORT {n} (rc {one['rc']}): {one['crash'][-400:].strip()}")
+                    result.fail(f"NO REPORT {n} (rc {one['rc']}): {one['crash'][-400:].strip()}", n)
                 else:
                     _classify_checked(n, [n], one, result)
             continue
         if "crash" in data:
-            result.failures.append(f"NO REPORT {f} (rc {data['rc']}): {data['crash'][-400:].strip()}")
+            result.fail(f"NO REPORT {unit} (rc {data['rc']}): {data['crash'][-400:].strip()}", *nodes)
             continue
-        _classify_checked(f, nodes, data, result)
+        _classify_checked(unit, nodes, data, result)
 
 
 def _classify_checked(label: str, nodes: Sequence[str], data: dict, result: LaneResult) -> None:
@@ -127,15 +190,15 @@ def _classify_checked(label: str, nodes: Sequence[str], data: dict, result: Lane
     before = len(result.failures)
     classify(nodes, data, result)
     if data.get("rc", 0) != 0 and len(result.failures) == before:
-        result.failures.append(f"PYTEST EXIT {label}: rc {data['rc']} with no failing item (session failed or was "
-                               "interrupted; its item outcomes are not trusted)")
+        result.fail(f"PYTEST EXIT {label}: rc {data['rc']} with no failing item (session failed or was "
+                    "interrupted; its item outcomes are not trusted)", label)
 
 
 def _expand(nodeid: str, collected: Sequence[str]) -> list[str]:
-    """Collected items a registered nodeid stands for (a file, class, or parametrized base expands)."""
+    """Collected items a registered nodeid stands for (a directory, file, class, or parametrized base expands)."""
     out = []
     for item in collected:
-        if item == nodeid or item.startswith(nodeid + "::") or item.startswith(nodeid + "["):
+        if item == nodeid or item.startswith((nodeid + "::", nodeid + "[", nodeid + "/")):
             out.append(item)
     return out
 
@@ -161,70 +224,93 @@ def classify(nodeids: Sequence[str], data: dict, result: LaneResult) -> None:
         # worst phase wins (setup skip, call failure, teardown error all outrank a passing phase)
         if prev is None or _RANK.get(state, 3) > _RANK.get(prev[0], 3):
             outcome[node] = (state, r.get("reason", ""))
+    for e in data.get("errors") or []:
+        # an unregistered file of the canary directory that does not import is red too
+        if e["nodeid"] and any(_expand(n, [e["nodeid"]]) for n in nodeids):
+            result.fail(f"COLLECTION ERROR {e['nodeid']}: {_last_line(e['longrepr'])}", e["nodeid"], missing=True)
+    skipped_files = {s["nodeid"]: s["reason"] for s in data.get("collect_skips") or []}
+    for file, reason in skipped_files.items():
+        if any(_expand(n, [file]) for n in nodeids):
+            result.skip(file, reason)
     for nodeid in nodeids:
         items = _expand(nodeid, collected)
-        if not items:
-            hint = "; ".join(e["nodeid"] + ": " + e["longrepr"].strip().splitlines()[-1]
-                             for e in data.get("errors") or [] if nodeid.startswith(e["nodeid"]) and e["longrepr"].strip())
-            result.failures.append(f"NOT COLLECTED {nodeid} ({REMEDY_MISSING})" + (f" [{hint}]" if hint else ""))
+        if not items and nodeid.split("::", 1)[0] in skipped_files:
+            result.skip(nodeid, skipped_files[nodeid.split("::", 1)[0]])
             continue
-        container_skips = []
-        ran = 0
+        if not items:
+            hint = "; ".join(e["nodeid"] + ": " + _last_line(e["longrepr"])
+                             for e in data.get("errors") or [] if e["nodeid"] and nodeid.startswith(e["nodeid"]))
+            result.fail(f"NOT COLLECTED {nodeid} ({REMEDY_MISSING})" + (f" [{hint}]" if hint else ""), nodeid,
+                        missing=True)
+            continue
         for item in items:
             state, reason = outcome.get(item, ("not run", ""))
-            # a file/class registration is a container: one member skipping (a platforms("windows") test on
-            # linux) is that member's OS lane's job, but a container where NOTHING runs guards nothing
-            member = item.startswith(nodeid + "::")
             if state == "xfailed" and item not in called:
                 # xfail(run=False) reports from setup as skipped+wasxfail: the body never ran -> a skip, not coverage
                 state, reason = "skipped", reason or "the test body never ran (no call phase)"
-            elif state == "passed" and item not in called:
+            if state == "passed" and item not in called:
                 # Prism 6c8f20320fee: setup PASSED and no call report (pytest.exit() before the call, a session
                 # hook ending the run). Not a skip (a real skip reports `skipped` from setup): the guard simply
                 # never executed, so it is RED even inside a file/class registration whose siblings ran.
-                result.failures.append(f"NO CALL {item}: setup passed but the test body never ran (session "
-                                       "ended before the call; not coverage)")
-                continue
-            if state in ("passed", "xfailed"):
+                result.fail(f"NO CALL {item}: setup passed but the test body never ran (session "
+                            "ended before the call; not coverage)", item)
+            elif state in ("passed", "xfailed"):
                 result.executed[item] = state
-                ran += 1
-            elif state == "skipped" and member:
-                container_skips.append(f"{item}: {reason.strip()}")
             elif state == "skipped":
-                result.failures.append(f"SKIPPED {item}: {reason.strip()} ({REMEDY_SKIPPED})")
+                result.skip(item, reason)
             elif state == "not run":
-                result.failures.append(f"NOT RUN {item} (collected but no outcome; did the session crash?)")
+                result.fail(f"NOT RUN {item} (collected but no outcome; did the session crash?)", item)
             else:
-                result.failures.append(f"RED {item}: {state}")
-        if container_skips and not ran:
-            result.failures.append(f"SKIPPED {nodeid}: every member skipped ({REMEDY_SKIPPED}): "
-                                   + "; ".join(container_skips[:3]))
-        else:
-            result.warnings.extend(f"skipped member of {nodeid}: {s}" for s in container_skips)
+                result.fail(f"RED {item}: {state}", item)
+
+
+def _last_line(text: str) -> str:
+    return (text.strip().splitlines() or [""])[-1]
 
 
 def run_lane(repo: Path, *, python: str, ptb_python: str | None, manifest: Path | None = None,
              changed: Iterable[str] | None = None, jobs: int = 4, timeout_s: int = 600,
              group: str = "all") -> LaneResult:
     manifest = repo / (manifest or forkdelta.DEFAULT_MANIFEST)
-    result = LaneResult()
+    result = LaneResult(allow=load_skip_allow(repo / SKIP_ALLOW))
     if changed is not None:
         result.affected, result.reason = is_affected(manifest, changed)
         if not result.affected:
             return result
-    nodeids = forkdelta.manifest_nodeids(manifest)
-    plain = [n for n in nodeids if not n.split("::", 1)[0].endswith(PTB_SUFFIX)]
-    ptb = [n for n in nodeids if n.split("::", 1)[0].endswith(PTB_SUFFIX)]
-    passes = {"plain": (plain, python), "ptb": (ptb, ptb_python)}
-    for name in (("plain", "ptb") if group == "all" else (group,)):
-        nodes, py = passes[name]
-        if not nodes:
-            continue
-        if py is None:
-            result.failures.extend(f"NOT RUN {n} (needs real python-telegram-bot: pass --ptb-python)" for n in nodes)
-            continue
-        _run_pass(py, repo, nodes, result, jobs=jobs, timeout_s=timeout_s)
+    # dict.fromkeys: order-preserving de-duplication across the registry and the lane manifests
+    nodeids = dict.fromkeys([*forkdelta.manifest_nodeids(manifest), *lane_manifest_nodeids(repo)])
+    directory: dict[str, list[str]] = {CANARY_DIR: [CANARY_DIR]}
+    files: dict[str, list[str]] = {}
+    ptb: dict[str, list[str]] = {}
+    for node in nodeids:
+        file = node.split("::", 1)[0]
+        if file.startswith(CANARY_DIR + "/"):
+            directory[CANARY_DIR].append(node)
+        else:
+            (ptb if needs_ptb(repo, file) else files).setdefault(file, []).append(node)
+    if group in ("all", "dir", "files"):
+        units = {**(directory if group != "files" else {}), **(files if group != "dir" else {})}
+        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s)
+    if group in ("all", "ptb"):
+        if ptb_python is None:
+            for node in (n for nodes in ptb.values() for n in nodes):
+                result.fail(f"NOT RUN {node} (needs real python-telegram-bot: pass --ptb-python)", node)
+        else:
+            _run_pass(ptb_python, repo, ptb, result, jobs=jobs, timeout_s=timeout_s)
     return result
+
+
+def record(repo: Path, group: str, result: LaneResult, seconds: float) -> dict:
+    return {
+        "sha": gitops.run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(),
+        "group": group,
+        "passed": len(result.executed),
+        "failed": len(result.failed_ids),
+        "skipped_allowed": len(result.skipped_allowed),
+        "not_collected": len(result.not_collected),
+        "failed_ids": sorted(result.failed_ids | result.not_collected),
+        "seconds": round(seconds, 1),
+    }
 
 
 def changed_from(repo: Path, base: str) -> list[str]:
@@ -247,6 +333,7 @@ def main(args) -> int:
     ptb_python = absolute(args.ptb_python)
     if args.group == "ptb" and not ptb_python:
         ptb_python = absolute(args.python) or sys.executable   # the ptb job's own interpreter has real PTB
+    started = time.monotonic()
     result = run_lane(repo, python=absolute(args.python) or sys.executable, ptb_python=ptb_python,
                       changed=changed, jobs=args.jobs, timeout_s=args.timeout, group=args.group)
     if not result.affected:
@@ -254,11 +341,13 @@ def main(args) -> int:
         return 0
     if result.reason:
         print(f"canary-lane: affected ({result.reason})")
-    for line in result.warnings:
-        print(f"WARN {line}")
+    for item, why in sorted(result.skipped_allowed.items()):
+        print(f"skip allowed {item}: {why}")
     for line in result.failures:
         print(line)
-    n_x = sum(1 for s in result.executed.values() if s == "xfailed")
-    print(f"canary-lane: {len(result.executed)} registered items executed ({n_x} strict-xfail), "
-          f"{len(result.failures)} failure(s) -> {'GREEN' if result.ok else 'RED'}")
+    summary = record(repo, args.group, result, time.monotonic() - started)
+    if args.json:
+        Path(args.json).write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    print(json.dumps(summary))
+    print(f"canary-lane: {'GREEN' if result.ok else 'RED'}")
     return 0 if result.ok else 1
