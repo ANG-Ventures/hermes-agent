@@ -41,6 +41,15 @@ def test_half_turn_rewind_and_restore_round_trip(db):
     assert (session['message_count'], session['redo_count'], session['runtime_generation']) == (4, 1, 2)
 
 
+def test_a_cut_that_would_orphan_a_tool_result_is_retryable(db):
+    db.append_message('s', 'tool', 'early result', tool_call_id='c1')
+    call = [{'id': 'c1', 'type': 'function', 'function': {'name': 'x', 'arguments': '{}'}}]
+    target = db.append_message('s', 'assistant', 'calls', tool_calls=call)
+    with pytest.raises(rt.RuntimeStoreError, match='session_busy'):
+        _mutate(db, 'rewind', {'target_message_id': target, 'half_turn': True})
+    assert _live(db)[-1] == 'calls'
+
+
 def test_an_assistant_target_still_needs_half_turn(db):
     with pytest.raises(rt.RuntimeStoreError, match='invalid_params'):
         _mutate(db, 'rewind', {'target_message_id': _id(db, 'a1')})

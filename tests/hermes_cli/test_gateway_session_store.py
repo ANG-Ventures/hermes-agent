@@ -343,6 +343,30 @@ def test_the_undo_core_writes_through_the_gateway(store):
     assert rewind["expected_generation"] == restore["expected_generation"] == 0
 
 
+def test_the_undo_core_reads_the_transcript_a_compression_moved_to(store, tmp_path, monkeypatch):
+    """The CLI keeps the conversation's id; after a rotating compression its live rows are the child's."""
+    import json
+    from hermes_state import SessionDB
+    from hermes_state_keys import local_identity
+    from hermes_state_local import POLICY_PREFIX
+    db, _client = store
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    sid = local_identity("p", "human", "r")
+    writer = SessionDB(db_path=tmp_path / "state.db")
+    writer.create_session(sid, source="local")
+    writer.append_message(sid, "user", "before")
+    writer.end_session(sid, "compression")
+    writer.create_session("child", source="local", parent_session_id=sid)
+    writer.append_message("child", "user", "after")
+    writer.set_meta(POLICY_PREFIX + sid, json.dumps({
+        "session_id": sid, "profile_id": "p", "principal_id": "human", "request_id": "r",
+        "lineage": [sid, "child"], "entry": {"session_id": "child"}}))
+    live = [m["id"] for m in writer.get_messages("child")]
+    writer.close()
+    assert db.transcript_id(sid) == "child" and db.get_active_message_ids(sid) == live
+    assert [m["content"] for m in db.get_messages(sid)] == ["after"]
+
+
 def test_rewind_refuses_when_the_warm_view_diverged(store):
     db, client = store
     _with_history(client)

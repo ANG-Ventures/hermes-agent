@@ -220,7 +220,8 @@ async def write_mutation(authority, ref, params, editor_servers, *, principal_id
             if store is not None and (store._routing_db is None
                     or not _runtime_owns_authority(authority)):
                 raise RuntimeStoreError('runtime_coordination_required')
-        if operation in {'rewind', 'restore', 'reset'} and not callable(getattr(authority.runner, '_evict_cached_agent', None)):
+        if (operation in {'rewind', 'restore', 'reset'}
+                and not callable(getattr(authority.runner, '_evict_cached_agent', None))):
             raise RuntimeStoreError('runtime_coordination_required')
 
     fields = dict(epoch=authority.epoch, principal_id=principal_id, session_id=ref.session_id,

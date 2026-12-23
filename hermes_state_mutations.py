@@ -102,7 +102,8 @@ def apply_action(db, conn, session_id, operation, payload, *, prepared=None):
         from hermes_state_mutation_branch import branch_in_transaction
         return branch_in_transaction(db, conn, session_id, payload, prepared)
     from hermes_state_mutation_reset import reset_in_transaction
-    handlers = {'delete': _delete, 'import': _import, 'rewind': _rewind, 'restore': _restore, 'reset': reset_in_transaction}
+    handlers = {'delete': _delete, 'import': _import, 'rewind': _rewind, 'restore': _restore,
+                'reset': reset_in_transaction}
     if operation in handlers:
         return handlers[operation](db, conn, session_id, payload)
     affected = set()
@@ -150,7 +151,11 @@ def _rewind(db, conn, session_id, payload):
     # main's rewind does; the receipt reports the live ask, so /retry resubmits it, not the summary.
     live = _carrier_live_view(db, conn, physical, payload['target_message_id'])
     if half_turn:
-        db._raise_if_rewind_would_orphan_tool(physical, payload['target_message_id'], conn=conn)
+        from hermes_state import RewindWouldOrphanError
+        try:
+            db._raise_if_rewind_would_orphan_tool(physical, payload['target_message_id'], conn=conn)
+        except RewindWouldOrphanError as exc:  # retryable, as the chat /undo reports it
+            raise RuntimeStoreError('session_busy') from exc
     target, ids, head, replacement = rewind_in_transaction(db, conn, physical, payload['target_message_id'],
         preserve_compaction_handoff=live is not None or payload.get('preserve_compaction_handoff', False),
         require_user_role=not half_turn)
