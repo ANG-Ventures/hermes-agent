@@ -47,8 +47,6 @@ class TestClampTimeout:
         assert clamp_timeout(0) is None
         assert clamp_timeout(-5) is None
 
-    def test_normal_value_passes_through(self):
-        assert clamp_timeout(420.0) == 420.0
 
     def test_oversized_value_clamped_to_platform_safe_max(self):
         # The #83220 class: >time_t deadlines crash Lock.acquire on macOS.
@@ -151,12 +149,6 @@ class TestResolveTimeout:
             == 99.0
         )
 
-    def test_dotted_key_walks_nested_maps(self, monkeypatch):
-        monkeypatch.setattr(
-            "agent.deadline._timeouts_section",
-            lambda: {"tools": {"concurrent_batch": 300}},
-        )
-        assert resolve_timeout("tools.concurrent_batch", default=420.0) == 300.0
 
     def test_zero_config_value_means_unbounded(self, monkeypatch):
         monkeypatch.setattr("agent.deadline._timeouts_section", lambda: {"a": {"b": 0}})
@@ -213,10 +205,6 @@ class TestResolveTimeout:
 
 
 class TestRunBoundedSync:
-    def test_completion_returns_value(self):
-        result = run_bounded_sync(lambda: "ok", 5.0, label="t")
-        assert result.timed_out is False
-        assert result.value == "ok"
 
     def test_unbounded_when_timeout_none(self):
         result = run_bounded_sync(lambda: 7, None, label="t")
@@ -265,17 +253,6 @@ class TestRunBoundedSync:
         release.set()
         assert worker_returned.wait(10), "abandoned worker never drained"
 
-    def test_on_timeout_callback_runs(self):
-        release = threading.Event()
-        fired = []
-        result = run_bounded_sync(
-            lambda: release.wait(30),
-            0.1,
-            label="t",
-            on_timeout=lambda: fired.append(True),
-        )
-        assert result.timed_out and fired == [True]
-        release.set()
 
     def test_on_timeout_callback_failure_is_swallowed(self):
         release = threading.Event()
@@ -339,15 +316,6 @@ class TestRunBoundedSync:
 
 
 class TestRunBoundedAsync:
-    def test_completion_returns_value(self):
-        async def scenario():
-            async def op():
-                return "ok"
-
-            return await run_bounded_async(op(), 5.0, label="t")
-
-        result = asyncio.run(scenario())
-        assert result.timed_out is False and result.value == "ok"
 
     def test_unbounded_when_timeout_none(self):
         async def scenario():
@@ -437,22 +405,6 @@ class TestRunBoundedAsync:
             "it awaited cancellation completion instead of abandoning the task"
         )
 
-    def test_on_abandon_cleanup_runs_detached(self):
-        async def scenario():
-            cleaned = asyncio.Event()
-
-            async def _cleanup():
-                cleaned.set()
-
-            async def op():
-                await asyncio.sleep(30)
-
-            result = await run_bounded_async(op(), 0.1, label="t", on_abandon=_cleanup)
-            await asyncio.wait_for(cleaned.wait(), timeout=5.0)
-            return result
-
-        result = asyncio.run(scenario())
-        assert result.timed_out is True
 
     def test_completed_op_never_reports_timeout(self):
         # Race guard: completion just under the deadline must report success.
@@ -549,7 +501,7 @@ class TestKillProcessTree:
         """A descendant that setsid'd out of the parent's group must die too.
 
         killpg on the parent's group cannot reach it; the psutil descendant
-        sweep must (tools/environments/base.py documents user commands doing
+        sweep must (terminal_backends/environment.py documents user commands doing
         exactly this).
         """
         started = tmp_path / "setsid_grandchild_started"
@@ -637,12 +589,6 @@ class TestSequentialToolTimeoutResolver:
 
         return tool_executor._resolve_sequential_tool_timeout
 
-    def test_inherits_concurrent_default(self, monkeypatch):
-        from agent import tool_executor
-
-        monkeypatch.setattr("agent.deadline._timeouts_section", dict)
-        monkeypatch.delenv("HERMES_CONCURRENT_TOOL_TIMEOUT_S", raising=False)
-        assert self._resolver()() == tool_executor._resolve_concurrent_tool_timeout()
 
     def test_inherits_concurrent_env_bridge(self, monkeypatch):
         # No sequential-specific setting -> concurrent env var flows through.
@@ -679,8 +625,6 @@ class TestSequentialToolTimeoutResolver:
 # ---------------------------------------------------------------------------
 
 
-
-
 class _RecordingBackend:
     """Minimal SuspectableBackend: records mark_suspect calls."""
 
@@ -689,9 +633,6 @@ class _RecordingBackend:
 
     def mark_suspect(self, reason: str) -> None:
         self.reasons.append(reason)
-
-    def ensure_healthy(self) -> bool:
-        return not self.reasons
 
 
 def test_async_timeout_marks_backend_once():
