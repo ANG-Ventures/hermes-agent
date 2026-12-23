@@ -266,7 +266,9 @@ def test_refusal_fallback_books_each_attempt_with_cost_and_anchor_parity(run, tm
     assert ledger() == (3, 312, 15, 12288)
     assert seen[0] is None
     # Both the refused attempt and the fallback retry inherit the prior accepted anchor (4205 + new user msg est).
-    assert seen[1] == seen[2] and seen[1] is not None and seen[1][1] == "provider_usage_plus_estimate"
+    # The fork's retry also carries its one-line route note ("fell back to model ..."), so it reads a few tokens more.
+    assert seen[1] is not None and seen[1][1] == seen[2][1] == "provider_usage_plus_estimate"
+    assert 4205 < seen[1][0] < seen[2][0] <= seen[1][0] + 25
     assert anchored_reading(history, agent._usage_anchor) == (4205, "provider_usage")
     with closing(sqlite3.connect(f"file:{tmp_path / 'state.db'}?mode=ro", uri=True)) as conn:
         cost_usd, cost_status = conn.execute(

@@ -20,7 +20,7 @@ from agent.skill_utils import (
     _external_dirs_cache_clear,
     get_external_skills_dirs,
 )
-from hermes_cli import config_backend
+from hermes_cli import config as hermes_config
 
 
 @pytest.fixture
@@ -156,14 +156,14 @@ def test_hot_path_does_not_reread_or_reparse_config(hermes_home_with_config):
     _external_dirs_cache_clear()
 
     reads = []
-    real_read = config_backend.read_config_doc  # the one reader and parser of config.yaml
+    real_read = hermes_config.read_config_doc  # the raw-config cache's reader and parser of config.yaml
 
     def counting_read(path, *a, **kw):
         if Path(path) == config:
             reads.append(1)
         return real_read(path, *a, **kw)
 
-    with patch.object(config_backend, "read_config_doc", counting_read):
+    with patch.object(hermes_config, "read_config_doc", counting_read):
         results = [get_external_skills_dirs() for _ in range(200)]
 
     assert all(r == [external.resolve()] for r in results)

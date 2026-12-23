@@ -1,10 +1,9 @@
-"""Background wake turns and the model fallback notice (#137738).
+"""Background wake turns and the model fallback notice.
 
-A wake turn (no user message: a finished process, a plugin's scheduled check) shows no switch
-notice, since most end silent and an outage would post one per wake. A hidden switch is never an
-undisclosed one: when the fallback is still serving the next turn the user sends, that turn
-announces it before it runs. Driven through real ``run_conversation`` turns against a loopback
-provider whose primary model answers 402 (a quota failure keeps the fallback across turns).
+Fork contract: every model switch is announced when it happens, on a wake turn too (no user message: a finished
+process, a plugin's scheduled check). Upstream hides it there (#137738); the fork's ``_emit_fallback_announce`` posts
+one line per hop and its growing cooldown keeps an outage from posting one per wake. Driven through real
+``run_conversation`` turns against a loopback provider whose primary model answers 402.
 """
 
 import json
@@ -13,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+import hermes_time
 from run_agent import AIAgent
 
 WAKE = "internal_notification"
@@ -72,23 +72,22 @@ def _turn(agent, shown, kind=None):
     return [line for line in shown if "Model fallback" in line or "Primary model restored" in line]
 
 
-def test_wake_turns_stay_quiet_and_the_next_user_turn_discloses_the_fallback(agent_and_notices):
+def test_a_wake_turn_announces_its_switch_once_and_later_turns_do_not_repeat_it(agent_and_notices):
     agent, shown = agent_and_notices
-    assert _turn(agent, shown, WAKE) == []
-    assert _turn(agent, shown, WAKE) == []
-    # The quota cooldown keeps the backup serving: the user's turn is told before it runs, once.
-    notices = _turn(agent, shown)
+    notices = _turn(agent, shown, WAKE)
     assert len(notices) == 1 and "backup-model" in notices[0] and "Insufficient credits" in notices[0]
+    # The quota cooldown keeps the backup serving: neither the next wake nor the user's turn repeats it.
+    assert _turn(agent, shown, WAKE) == []
     assert _turn(agent, shown) == []
 
 
-def test_wake_turn_after_cooldown_posts_no_restore_or_switch_chatter(agent_and_notices):
+def test_a_retried_primary_that_fails_the_same_way_posts_one_line_and_backs_off(agent_and_notices):
     agent, shown = agent_and_notices
-    assert _turn(agent, shown, WAKE) == []
-    agent._rate_limited_until = 0  # cooldown over: the next turn retries the (still failing) primary
-    assert _turn(agent, shown, WAKE) == []
-    agent._rate_limited_until = 0
-    # A user turn retrying the primary sees the switch it causes, and no restore line for a switch
-    # it never saw.
-    notices = _turn(agent, shown)
-    assert len(notices) == 1 and notices[0].startswith("⚠️ Model fallback")
+    assert len(_turn(agent, shown, WAKE)) == 1
+    cooldowns = []
+    for kind in (WAKE, None):
+        agent._rate_limited_until = 0  # cooldown over: the next turn retries the (still failing) primary
+        notices = _turn(agent, shown, kind)
+        assert len(notices) == 1 and "Model fallback" in notices[0] and "backing off" in notices[0]
+        cooldowns.append(agent._rate_limited_until - hermes_time.deadline_clock())
+    assert cooldowns[1] > cooldowns[0]  # the retry interval grows, so an outage does not post one line per wake

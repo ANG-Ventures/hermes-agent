@@ -285,6 +285,7 @@ def test_a_truncated_reply_ends_the_episode_before_its_continuation(endpoint, fa
         "max_compression_attempts", "length_continue_retries", "truncated_response_parts",
         "truncated_tool_call_retries", "current_turn_user_idx", "api_call_count", "api_request_id",
         "effective_task_id", "turn_id", "_preflight_compression_blocked", "_last_preflight_pressure"))
+    unused["_retry"] = types.SimpleNamespace(invalid_response_retry_floor=None)  # fork: read on every served reply
 
     verdict = trc.check_api_response(child, response=object(), api_start_time=time.time(), **unused)
 

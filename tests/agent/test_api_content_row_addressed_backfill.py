@@ -265,7 +265,7 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
             preflight_compressed=False,
         )
         agent.persistence.messages.set_message_api_content.assert_called_once_with(
-            "s1", 7, "question", "question\n\nPLUGIN CONTEXT")
+            "s1", 7, "question", "question\n\nPLUGIN CONTEXT", display_metadata_patch=None)
         assert agent._session_db.method_calls == []
 
     def test_sidecar_after_in_place_compaction_stamps_the_newest_user_row(self):
@@ -287,7 +287,7 @@ class TestRowAddressedBackfillThroughTheWriterHandle:
         ]}
         _append_multimodal_context(agent, message, "", "PLUGIN CONTEXT", preflight_compressed=False)
         agent.persistence.messages.set_user_message_content.assert_called_once_with(
-            "s1", 9, _durable_content(message["content"]), {"typed_ask": "look"})
+            "s1", 9, _durable_content(message["content"]), display_metadata_patch={"typed_ask": "look"})
         assert agent._session_db.method_calls == []
 
 
