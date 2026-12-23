@@ -43,14 +43,14 @@ database:
 # malloc_arena_max caps glibc malloc arenas in the gateway / `hermes serve`
 # process (Linux/glibc only; child commands keep glibc's default). An explicit
 # MALLOC_ARENA_MAX (exported or in .env) wins. 0, false, or null = glibc default
-# (8 per CPU core). Default: 4.
+# (8 per CPU core). Default: 0 (upstream ships 4).
 #
 # disk_reserve_mb is the size of the file Hermes keeps in its root directory and
 # deletes when the disk fills, so it can still start and clean up. 0, false, or
 # null = no reserve. Default: 16.
 runtime:
   nofile_soft_limit: 4096
-  malloc_arena_max: 4
+  malloc_arena_max: 0
   disk_reserve_mb: 16
 
 # =============================================================================
@@ -832,8 +832,9 @@ compression:
   # Built-in per-model thresholds (legacy, default false = universal threshold).
   # true: Codex OAuth gpt-5.4/5.5/5.6/Astra -> 85% (272K cap; large-window slugs
   # excluded), Codex OAuth gpt-5.3-codex-spark -> 70%, Arcee Trinity Thinking -> 75%.
-  # The old key codex_gpt55_autoraise is read as an alias when this one is unset.
-  per_model_builtins: false
+  # The old key codex_gpt55_autoraise is read as an alias when this one is unset, so it stays
+  # commented out here: an explicit false would switch the alias off.
+  # per_model_builtins: false
 
   # Large-window Codex sessions (model.codex_context_policy: large) show ONE
   # notice per session the first time a prompt passes 272K tokens: requests

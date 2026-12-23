@@ -32,3 +32,30 @@ Scaffold-only stand-ins were added for lanes 02 and 21: kanban_db `_worker_proce
 - BLOCKED-BY missing `provider_routing_agent_kwargs` in gateway/run_config_loaders.py: 6 of 8 in test_config_edit_seed, 2 of 11 in gateway/test_display_config; e2e security/test_secret_redaction does not collect. e2e kanban/test_kanban_rate_limit_review also ended rc 4; its log was not read.
 - test_left_core_weixin: 47 passed, 2 errors ("the worker contract requires real uv": uv was not on PATH).
 - The generated page security-1password.md is byte-identical to a fresh run of generate-skill-docs.py.
+
+# Run 2 (msa2-4), parked on the operator's order at about 00:55 PST
+
+This section replaces item 1 of "Left to do". Files done: all 23. Files left: none. This branch is two commits on 3307790714c3; the final branch must be ONE.
+
+## Cause of the two template failures (static comparison of the template with both sides' DEFAULT_CONFIG)
+
+- The staged tree carries upstream's defaults, so the template's fork values (process_wait_auto_notify, codex_responses_native, prefetch_spill_enabled, delegation.max_iterations) read as custom. That part is lane 03's file.
+- Two template values also differed from the FORK's defaults. Both fixed in this commit:
+  - `runtime.malloc_arena_max: 4` is now 0 (fork default, R6). configuration.mdx says the same.
+  - `compression.per_model_builtins: false` is now commented out. The fork default is None (unset), and an explicit false switches off the codex_gpt55_autoraise alias.
+- NOT yet proved by a test run.
+
+## FOLLOWUP lines for the ledger
+
+- FOLLOWUP: hermes_cli/config_schema.py (no lane; new upstream file, merged clean) now owns the `runtime` and `fallback` defaults. Three fork defaults are lost there: `RuntimeSection.malloc_arena_max` must be 0, not 4; `FallbackSection` needs `no_first_byte_budget_seconds` 600 and `still_waiting_notice_seconds` 120. The fork had them in config_defaults.py (lane 03), so the conflict there hides the loss.
+- FOLLOWUP: hermes_cli/config_defaults.py (lane 03) must keep process_wait_auto_notify False, codex_responses_native False, prefetch_spill_enabled True, delegation.max_iterations 250, per_model_builtins None, codex_tier_notice True, or the two template tests stay red.
+
+## Tests in run 2: no usable result
+
+- test_config_edit_seed.py: 8 setup errors, all `hermes_cli.kanban_db has no attribute '_worker_processes'`: the scaffold stand-ins listed under "Tests run" were not added in run 2. Add them first (also provider_routing_agent_kwargs, copied from the fork's gateway/run_config_loaders.py).
+- test_shared_metrics_config_off_default.py: never started. It waited in the test gate for memory on msa2-4 (admission:saturated:mem_gb) until the 410 s tool limit.
+
+## Left
+
+1. Scaffold, then set the defaults in the two FOLLOWUP lines by hand, and run the two tests with this template (expect green) and with d0ce2348c301's template (expect red).
+2. Write lane-25.md and lane-25.json (extra edit: apps/docs/content/zh-Hans/reference/slash-commands.md), delete this file, make ONE commit on 3307790714c3 as parity/s3/lane-25 with t_b7fbdd48 in the subject, push.

@@ -113,8 +113,9 @@ sandboxes
 where the limit cannot be changed, startup continues without changing the
 limit.
 
-On Linux with glibc, the gateway, `hermes serve` and `hermes dashboard` also cap the number of
-malloc arenas the process may create:
+On Linux with glibc, the gateway, `hermes serve` and `hermes dashboard` can also cap the number of
+malloc arenas the process may create. The default is `0` (no cap); `4` is a good value for a
+long-running gateway:
 
 ```yaml
 runtime:
