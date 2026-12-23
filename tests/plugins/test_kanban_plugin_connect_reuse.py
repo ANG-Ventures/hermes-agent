@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from tests.plugins._kanban_board_client import naming_board
 
 
 def _load_plugin_router():
@@ -43,7 +44,7 @@ def client(tmp_path, monkeypatch):
     kb.init_db()
     app = FastAPI()
     app.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
-    return TestClient(app)
+    return naming_board(TestClient(app))
 
 
 def test_reads_do_not_rerun_the_integrity_probe(client, monkeypatch):

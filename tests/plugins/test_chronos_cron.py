@@ -139,7 +139,7 @@ def _arm_from_config():
 
     prov = ChronosCronScheduler()
     prov._client = fake = FakeClient()
-    prov._arm_one_shot({"id": "j1", "next_run_at": "2026-11-03T09:00:00+00:00"})
+    prov._arm_one_shot({"id": "j1", "next_run_at": FUTURE_A})
     return fake.provisions[0]
 
 
