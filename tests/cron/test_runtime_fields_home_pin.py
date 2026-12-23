@@ -20,7 +20,7 @@ import re
 from cron import runtime_state
 
 HOME_FILE = "ANG-Ventures/hermes-home scripts/lib/cron_runtime_fields.py"
-HOME_REF = "7cd0d8af3c46c60e57f6e6c4872be31ae51ea034"   # hermes-home main: adds next_run_expr
+HOME_REF = "156cbe586009533a839a59968ddd6e1715a07479"   # hermes-home main: adds last_failure
 HOME_PIN = frozenset({
     "fire_claim", "run_claim", "pending_slot", "last_dispatch",
     "last_run_at", "next_run_at", "last_status", "last_error", "last_delivery_error",
@@ -31,6 +31,7 @@ HOME_PIN = frozenset({
     "unreachable_retry", "quota_hold_until", "quota_hold_cron_expr", "monitor_state",
     "replay_pending",
     "next_run_expr",
+    "last_failure",
 })
 HOME_REPEAT_COMPLETED = "repeat.completed"
 
