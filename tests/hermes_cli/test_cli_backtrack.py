@@ -85,7 +85,7 @@ def test_resend_refuses_when_the_picked_turn_changed(cli):
     sid = cli.session_id
     cli._handle_rewind_command("/rewind 2")
     item = _submit(cli, "DELTA")
-    cli.undo_last(2, prefill=False)  # BETA is gone before the edit reaches the loop
+    cli.undo_last(4, prefill=False)  # fork: half-turns (slice 2 lane 12 ruling 2). BETA is gone before the edit reaches the loop
     assert cli._backtrack_apply_resend(item) is None
     assert [m["content"] for m in cli.conversation_history] == ["ALPHA", "a1"]
     assert cli._prefill_input_buffer.call_args[0][0] == "DELTA"  # the edit is handed back
