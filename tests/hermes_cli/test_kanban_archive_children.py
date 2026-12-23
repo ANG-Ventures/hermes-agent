@@ -145,6 +145,15 @@ def test_reparent_keeps_a_stronger_edge_the_child_already_has(conn, chain):
     assert kb.parent_links(conn, child) == [(grandparent, "after-merge")]
 
 
+def test_reparent_keeps_a_blocks_edge_the_child_already_has(conn):
+    """An after-merge edge ends when the target's PR merges; it must not replace the child's wait for the target itself."""
+    parent, target = (kb.create_task(conn, title=t, assignee="worker") for t in ("parent", "target"))
+    child = kb.create_task(conn, title="child", assignee="worker", parents=[parent], parents_kind="after-merge")
+    kb.link_tasks(conn, target, child)
+    assert kb.archive_task(conn, parent, reparent=target)
+    assert kb.parent_links(conn, child) == [(target, "blocks")]
+
+
 def test_reparent_gates_a_child_the_target_only_had_provenance_for(conn, chain):
     grandparent, parent, child = chain
     kb.link_tasks(conn, grandparent, child, kind="derived-from")

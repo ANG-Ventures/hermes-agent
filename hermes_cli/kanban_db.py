@@ -18248,8 +18248,8 @@ def _check_child_home(conn: sqlite3.Connection, child_id: str) -> Optional[Mutat
 
 
 def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) -> None:
-    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind (an ``after-merge`` edge the child
-    already has there stays). Runs in the archive's write txn, so a refused edge leaves the graph as it was. The
+    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind (a gating edge the child already
+    has there stays as it is). Runs in the archive's write txn, so a refused edge leaves the graph as it was. The
     old edge goes: an ``after-merge`` one outlives an archive."""
     from hermes_cli import kanban_after_merge as am
     target = get_task(conn, new_parent)
@@ -18262,8 +18262,9 @@ def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) 
         if child["status"] == "running":
             raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
         override = _check_child_home(conn, cid)
-        if (new_parent, LINK_KIND_AFTER_MERGE) in parent_links(conn, cid):
-            kind = LINK_KIND_AFTER_MERGE
+        existing = dict(parent_links(conn, cid)).get(new_parent)
+        if existing in GATING_LINK_KINDS:
+            kind = existing
         conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
         if cid == new_parent or _would_cycle(conn, new_parent, cid):
             raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
