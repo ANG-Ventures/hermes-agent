@@ -923,7 +923,6 @@ async def test_run_agent_fails_closed_when_persisted_route_credentials_unavailab
     monkeypatch.setattr(runner, "_reresolve_model_override_credentials", resolver)
     monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
     monkeypatch.setattr(gateway_run, "_env_path", tmp_path / ".env")
-    monkeypatch.setattr(gateway_run, "load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
     monkeypatch.setattr(
         gateway_run, "_resolve_gateway_model", lambda config=None: "global-fallback"

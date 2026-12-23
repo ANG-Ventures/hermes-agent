@@ -1563,7 +1563,6 @@ def _state_home() -> Path:
 # Every child-visible start-path env write (spec §5.6): the _HERMES_GATEWAY marker, ~/.hermes/.env +
 # project .env, the turn-lease seed and the config.yaml -> env bridge. The cron script runner runs the same
 # function, so a script sees one env whichever process starts it. AC-17 forbids raw os.environ writes here.
-from dotenv import load_dotenv  # fork tests monkeypatch gateway.run.load_dotenv
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.process_bootstrap import (  # re-exported: callers and tests use these names
