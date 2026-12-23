@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import os
 import threading
@@ -827,6 +828,140 @@ def preempt(workload: str, sample: Mapping, demand: Iterable[Demand], priority: 
         if not v.ok and v.binding != "priority" and not v.reason.startswith("unmeasured"):
             refused += int(d.queued)
     return min(budget, refused)
+
+
+# ── new agent starts wait while a host's run queue is long (t_5cacdb6f; Ace 2026-12-23, Discord 1585228654604980315) ──
+# Every agent loop runs on the Studio, wherever its commands run. admit_start() is the one check each of them asks before
+# it starts: kanban workers (pool-placed ones too), delegate_task children and forks, review forks, agent cron jobs and
+# detached jobs that launch an agent. The caller keeps its unit queued and asks again.
+# The lines and their measurement are fleet/allocation-policy.json `agent_start_line`; a host without a row never holds.
+# The signal is load1 as a QUEUE length, not as CPU use: cpu_busy did not follow the harm (the policy row has the numbers).
+# Fails OPEN on any error, like the Studio agent pause. Kill switch: touch <fleet root>/state/agent-start-line.off
+START_POLICY_REL = Path("fleet") / "allocation-policy.json"
+START_STATE_REL = Path("state") / "agent-start-line.json"
+START_OFF_REL = Path("state") / "agent-start-line.off"
+START_CODE = "studio_load"
+START_LOCK_WAIT_S = 1.0
+_START_LINES: dict = {}
+_START_WARNED: set = set()
+
+
+def start_line_errors(block) -> list:
+    """Structural errors of the policy's `agent_start_line` block ([] = valid)."""
+    hosts = block.get("hosts") if isinstance(block, dict) else None
+    if not isinstance(hosts, dict):
+        return ["agent_start_line.hosts must be an object"]
+    errs = []
+    for name, row in hosts.items():
+        if not isinstance(row, dict) or not isinstance(row.get("hostname"), str) or not row["hostname"]:
+            errs.append(f"agent_start_line.hosts.{name}.hostname must name the machine")
+            continue
+        nums = [row.get(k) for k in ("hold", "release", "start_cost", "ramp_s")]
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 for v in nums):
+            errs.append(f"agent_start_line.hosts.{name}: hold, release, start_cost and ramp_s must be numbers > 0")
+        elif row["release"] >= row["hold"]:
+            errs.append(f"agent_start_line.hosts.{name}: release must be below hold")
+    return errs
+
+
+def _start_line(root: Path, hostname: str) -> Optional[Mapping]:
+    """This machine's row, or None. Cached per file version."""
+    path = Path(root) / START_POLICY_REL
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key not in _START_LINES:
+        block = json.loads(path.read_text(encoding="utf-8-sig")).get("agent_start_line")
+        errs = start_line_errors(block) if block is not None else []
+        if errs:
+            raise ValueError(errs[0])
+        _START_LINES.clear()
+        _START_LINES[key] = (block or {}).get("hosts") or {}
+    short = hostname.split(".")[0].lower()
+    return next((r for r in _START_LINES[key].values() if r["hostname"].lower() == short), None)
+
+
+def start_step(load1: float, now: float, state: Mapping, line: Mapping) -> dict:
+    """The rule, pure. Next state: {"starts": recent start times, "projected", "held": {"since", "load1", "recent"} | None}.
+
+    A start is charged ``start_cost`` that fades to 0 over ``ramp_s``: load1 is a one-minute average, so it has not shown
+    that start yet. A hold begins at ``hold`` and ends under ``release``, both read on the projected load."""
+    starts = [t for t in state.get("starts") or () if 0 <= now - t < line["ramp_s"]]
+    projected = load1 + sum(line["start_cost"] * (1 - (now - t) / line["ramp_s"]) for t in starts)
+    held = state.get("held") or None
+    if held and projected < line["release"]:
+        held = None
+    elif not held and projected >= line["hold"]:
+        held = {"since": now, "load1": round(load1, 1), "recent": len(starts)}
+    return {"starts": starts, "projected": round(projected, 1), "held": held}
+
+
+def _start_reason(held: Mapping, line: Mapping) -> str:
+    """Constant for the length of one hold, so a queue that records its wait reason records it once."""
+    return (f"{START_CODE} (held since {time.strftime('%H:%M', time.localtime(held['since']))}: load {held['load1']:.0f} "
+            f"tasks / {os.cpu_count() or '?'}t "
+            f"and {held['recent']} starts in the last {line['ramp_s'] / 60:.0f} min reached {line['hold']:.0f}; "
+            f"starts again under {line['release']:.0f})")
+
+
+def _start_warn(exc: Exception) -> None:
+    text = f"{type(exc).__name__}: {exc}"
+    if text not in _START_WARNED:
+        _START_WARNED.add(text)
+        logging.getLogger(__name__).warning("AGENT START LINE IGNORED (%s); agents start whatever the load", text)
+
+
+def _start_state(path: Path) -> dict:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return {"starts": [float(t) for t in doc.get("starts") or ()], "held": doc.get("held")}
+    except FileNotFoundError:
+        return {}
+    except (ValueError, TypeError, AttributeError):
+        return {}                                    # a damaged file starts over: the next start writes it whole
+
+
+def admit_start(root, *, book: bool, load1: Optional[float] = None, now: Optional[float] = None,
+                hostname: Optional[str] = None) -> Optional[str]:
+    """None = one agent may start on this machine now; else the reason it waits. Never raises.
+
+    ``book=True`` counts the start in the same locked step, so callers in different processes cannot all pass on one
+    reading. ``book=False`` only asks."""
+    try:
+        import socket
+        root = Path(root)
+        line = _start_line(root, hostname or socket.gethostname())
+        if line is None or (root / START_OFF_REL).exists():
+            return None
+        import fcntl                                 # POSIX; the hosts that have a row
+        path = root / START_STATE_REL
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path.with_suffix(".lock"), "a", encoding="utf-8") as fh:
+            deadline = time.monotonic() + START_LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("agent-start-line.lock busy") from None
+                    time.sleep(0.01)
+            t = time.time() if now is None else now
+            old = _start_state(path)
+            new = start_step(os.getloadavg()[0] if load1 is None else load1, t, old, line)
+            booked = book and new["held"] is None
+            if booked:
+                new["starts"].append(t)
+            if booked or new["held"] != old.get("held"):
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps({**new, "at": t}), encoding="utf-8")
+                os.replace(tmp, path)
+        return _start_reason(new["held"], line) if new["held"] else None
+    except Exception as exc:  # noqa: BLE001 -- a broken check must not stop the fleet
+        _start_warn(exc)
+        return None
 
 
 _GB = float(1 << 30)

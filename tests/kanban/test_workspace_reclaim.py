@@ -112,33 +112,6 @@ def test_dry_run_holds_what_the_apply_would_hold_on_size(board, monkeypatch, cap
                          (tid,)).fetchone()[0] != held, "only the apply records the hold"
 
 
-def test_dry_run_holds_an_oversize_patch_when_the_tarball_fits(board, tmp_path, monkeypatch):
-    """Prism 3ab5a651e66e: a tracked-file diff over the attachment limit, with a small tarball. The apply's
-    ks._store refuses the patch; the dry run must hold it too, with the same reason and bytes."""
-    tid, ws = held_done_card(board)
-    repo = ws / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    git(repo, "config", "user.name", "T")
-    git(repo, "config", "user.email", "t@example.invalid")
-    (repo / "code.py").write_text("value = 1\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "base")
-    git(repo, "init", "-q", "--bare", str(tmp_path / "remote.git"))
-    git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
-    git(repo, "push", "-q", "origin", "HEAD:main")
-    git(repo, "fetch", "-q", "origin")
-    (repo / "code.py").write_text("".join(f"line_{i} = {i * 7919}\n" for i in range(2000)))
-    monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 8192)
-    p = kr.plan(ws)
-    assert len(kr._tarball(p)) <= 8192 < len(kr._patch(p)), "the tarball fits, the patch does not"
-    dry = kr.sweep(board, dry_run=True, min_age_days=0)
-    assert [r["outcome"] for r in dry] == ["held"] and "attachment limit" in dry[0]["why"], dry
-    applied = kr.sweep(board, dry_run=False, min_age_days=0)
-    assert [r["outcome"] for r in applied] == ["held"] and applied[0]["why"] == dry[0]["why"], (dry, applied)
-    assert applied[0]["bytes"] == dry[0]["bytes"] and ws.is_dir()
-
-
 def test_card_in_review_is_not_touched(board):
     tid, ws = held_done_card(board)
     board.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
@@ -179,44 +152,64 @@ def test_tree_changed_after_capture_is_held(board, monkeypatch):
     assert (ws / "late.txt").is_file()
 
 
-def test_dirty_repo_diff_and_untracked_file_are_captured(board, tmp_path):
+@pytest.mark.parametrize("shape", ["pushed", "stale_branch", "unpushed", "worktree"])
+def test_a_tree_with_a_checkout_is_held_and_no_git_runs(board, tmp_path, monkeypatch, shape):
+    """t_75cd16e1. ``stale_branch``: the clone's tracking ref outlives the remote branch, so the old plan read it
+    as pushed. The others hold by the same file check, whatever git would say about them."""
     tid, ws = held_done_card(board)
-    repo = ws / "repo"
+    repo, bare = ws / "repo", tmp_path / "remote.git"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.name", "T")
     git(repo, "config", "user.email", "t@example.invalid")
-    (repo / "code.py").write_text("value = 1\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "base")
-    git(repo, "init", "-q", "--bare", str(tmp_path / "remote.git"))
-    git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
-    git(repo, "push", "-q", "origin", "HEAD:main")
-    git(repo, "fetch", "-q", "origin")
-    (repo / "code.py").write_text("value = 2\n")
-    (repo / "notes.md").write_text("untracked\n")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+    git(repo, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    if shape != "unpushed":
+        git(repo, "push", "-q", "origin", "HEAD:main", "HEAD:side")
+    if shape == "stale_branch":
+        git(repo, "commit", "-q", "--allow-empty", "-m", "side")
+        git(repo, "push", "-q", "origin", "HEAD:side")
+        git(repo, "checkout", "-q", "-B", "main", "HEAD~1")
+        git(bare, "update-ref", "-d", "refs/heads/side")
+    elif shape == "worktree":
+        git(repo, "worktree", "add", "-q", "--detach", str(ws / "wt"))
+        repo.rename(tmp_path / "moved")
+    calls = []
+    monkeypatch.setattr(ks, "_git", lambda repo, *a, **kw: calls.append(a))
+    dry = kr.sweep(board, dry_run=True, min_age_days=0)
     rows = kr.sweep(board, dry_run=False, min_age_days=0)
-    assert rows[0]["outcome"] == "reclaimed", rows
-    patches = [a for a in kb.list_attachments(board, tid) if a.filename.endswith(".patch")]
-    assert len(patches) == 1 and b"+value = 2" in Path(patches[0].stored_path).read_bytes()
-    tar = next(a for a in kb.list_attachments(board, tid) if a.filename.endswith(".tar.gz"))
-    with tarfile.open(tar.stored_path, mode="r:gz") as t:
-        assert "repo/notes.md" in t.getnames() and "repo/code.py" not in t.getnames()
+    where = "wt" if shape == "worktree" else "repo"
+    assert [(r["outcome"], r["why"]) for r in dry + rows] == [("held", f"git checkout: {where}")] * 2
+    assert (ws / where / ".git").exists() and not calls and not kb.list_attachments(board, tid)
 
 
-def test_unpushed_commit_is_held(board, tmp_path):
+def test_a_clone_made_after_the_capture_is_held(board, monkeypatch):
     tid, ws = held_done_card(board)
-    repo = ws / "repo"
-    repo.mkdir()
-    git(repo, "init", "-q", "-b", "main")
-    git(repo, "config", "user.name", "T")
-    git(repo, "config", "user.email", "t@example.invalid")
-    (repo / "code.py").write_text("value = 1\n")
-    git(repo, "add", ".")
-    git(repo, "commit", "-qm", "local only")
-    rows = kr.sweep(board, dry_run=False, min_age_days=0)
-    assert rows[0]["outcome"] == "held" and "local commits" in rows[0]["why"]
-    assert (repo / "code.py").is_file()
+    real_capture = kr.capture
+
+    def late_clone(conn, task_id, p):
+        out = real_capture(conn, task_id, p)
+        git(ws, "init", "-q", "late")
+        return out
+    monkeypatch.setattr(kr, "capture", late_clone)
+    assert kr.sweep(board, dry_run=False, min_age_days=0)[0]["outcome"] == "held"
+    assert (ws / "late" / ".git").is_dir()
+
+
+def test_a_clone_that_lands_during_the_last_scan_is_held(board, monkeypatch):
+    """Prism 635ea6b1e863: under a residue dir it changes no fingerprint."""
+    tid, ws = held_done_card(board)
+    real, calls = kr._scan, []
+
+    def scan(workspace):
+        calls.append(workspace)
+        if len(calls) == 2:
+            git(ws, "init", "-q", "node_modules/late")
+        return real(workspace)
+    monkeypatch.setattr(kr, "_scan", scan)
+    assert kr.sweep(board, dry_run=False, min_age_days=0)[0]["outcome"] == "held"
+    assert len(calls) == 2 and (ws / "node_modules" / "late" / ".git").is_dir()
 
 
 def test_cli_apply_needs_the_operator_token(board, capsys, monkeypatch):

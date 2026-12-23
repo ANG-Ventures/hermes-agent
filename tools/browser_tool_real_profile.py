@@ -142,6 +142,8 @@ def _cdp_on_data_dir(http_cdp: str, data_dir: str) -> bool:
 
 def _agent_browser_close_session(session_name: str) -> None:
     """Best-effort close of an agent-browser session (stale/wrong-dir cleanup)."""
+    if _session._host_daemon_absent(session_name):
+        return
     _agent_browser_session_cmd(session_name, "close", log_label="session close")
 
 

@@ -38,7 +38,7 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Seq
 
 from agent import fallback_sticky_store as _store_mod
 from agent.fallback_sticky_store import StickyKey, StickyState, StickyStore, StoreUnreadable
-from agent.relay_lanes import is_relay_pinned
+from agent.relay_lanes import box_pin, is_relay_pinned
 
 logger = logging.getLogger(__name__)
 
@@ -80,10 +80,14 @@ TRANSIENT_CLASSES = frozenset({"conn"})
 UNSEATED_RETURN_CLASSES = TRANSIENT_CLASSES | {NO_FIRST_BYTE_BUDGET_CLASS}
 TRANSIENT_BRANCH = "transient"
 USER_ROUTE_BRANCH = "user_route"
-# A relay pin (``claude-dtlx-7``) refused for quota has no seat signal (no
-# /eligibility, not a direct pin): once the quota cooldown passes, the primary is
+# A relay pin (``claude-dtlx-7``) refused for quota or capacity has no seat signal (no
+# /eligibility, not a direct pin): once the cooldown passes, the primary is
 # retried; a seat still out refuses at once and re-arms the cooldown (t_b163e2e6).
+# pool_pressure: claude-dtlx-0, "pinned sub unavailable: capacity", 5 min cooldown,
+# held 3 h 10 min on its fallback (2026-12-08, t_50251747). A box-pin name that dials the
+# relay (``claude-apx-0``) is refused for capacity by that relay, so it returns the same way.
 PIN_COOLDOWN_BRANCH = "pin_cooldown"
+PIN_COOLDOWN_CLASSES = frozenset({"quota_seat", "quota_model", "pool_pressure"})
 # The credit-lane relay (claude-elr, openai-elr, or any name it is configured
 # under) has no seat signal either. An episode armed by its own relay code
 # (StickyState.credit_code: credit_lane_exhausted -> quota_model,
@@ -132,14 +136,11 @@ COOLDOWN_TABLE: Dict[str, ClassCooldown] = {
 }
 COOLDOWN_TABLE[NO_FIRST_BYTE_BUDGET_CLASS] = COOLDOWN_TABLE["conn"]
 
-_DIRECT_PIN_RE = re.compile(r"^claude-([abc])px-(\d+)$")
-
 
 def direct_pin(provider: Optional[str]) -> Optional[Tuple[str, int]]:
     """``('b', 16)`` for ``claude-bpx-16`` (``a``/``b``/``c`` = apx/bpx/cpx);
     None for relay / other providers."""
-    m = _DIRECT_PIN_RE.fullmatch(str(provider or "").strip().lower())
-    return (m.group(1), int(m.group(2))) if m else None
+    return box_pin(provider)
 
 
 def is_direct_pin(provider: Optional[str]) -> bool:
@@ -957,11 +958,12 @@ def restore_allowed(state: Optional[StickyState], now: float, *, probe: bool = F
                         f"transient cause ({state.cls}); cooldown elapsed, "
                         "primary has no seat signal")
     _pin = primary_provider or state.primary_provider
-    if (state.cls in RELAY_QUOTA_CLASSES and is_relay_pinned(_pin)
-            and not has_seat_signal(_pin)):
-        return Decision(True, PIN_COOLDOWN_BRANCH,
-                        f"pinned seat quota ({state.cls}); cooldown elapsed, "
-                        "primary has no seat signal")
+    if state.cls in PIN_COOLDOWN_CLASSES and is_relay_pinned(_pin):
+        from agent.fork_ext.relay_headers import pool_capability_lane
+
+        if not has_seat_signal(_pin) or (state.cls == "pool_pressure" and pool_capability_lane(_pin)):
+            return Decision(True, PIN_COOLDOWN_BRANCH,
+                            f"pinned seat refused ({state.cls}); cooldown elapsed")
     if state.cls in CREDIT_COOLDOWN_CLASSES and state.credit_code:
         return Decision(True, CREDIT_COOLDOWN_BRANCH,
                         f"credit lane ({state.cls}); cooldown elapsed, "
@@ -2551,7 +2553,8 @@ def format_recovery_rider(row: Mapping[str, Any], *, seat_names: bool = True) ->
     if branch == USER_ROUTE_BRANCH:
         return f"cleared by /model ({expect}), {dwell}"
     if branch == PIN_COOLDOWN_BRANCH:
-        return f"pinned seat's quota cooldown passed; retrying primary ({expect}), {dwell}"
+        what = "capacity" if row.get("trigger_class") == "pool_pressure" else "quota"
+        return f"pinned seat's {what} cooldown passed; retrying primary ({expect}), {dwell}"
     if branch == CREDIT_COOLDOWN_BRANCH:
         return f"credit lane cooldown passed; retrying primary ({expect}), {dwell}"
     if branch == DUET_COOLDOWN_BRANCH:

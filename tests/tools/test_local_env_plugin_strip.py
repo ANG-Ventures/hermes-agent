@@ -164,8 +164,9 @@ def test_ssh_unsets_an_opted_in_strip_key_the_routed_profile_lacks(child_env, re
     os.environ[STRIP_KEYS[0]] = "remote-account-own"  # the remote shell inherits it
     ssh = SSHEnvironment.__new__(SSHEnvironment)
     # A local shell stands in for sshd: it joins the remote argv into one line and evaluates it.
-    ssh._build_ssh_command = lambda extra_args=None, send_env=(), log_to_file=False: ["bash", "-c", 'eval "$*"', "sshd"]
+    ssh._build_ssh_command = lambda extra_args=None, send_env=(), **_kw: ["bash", "-c", 'eval "$*"', "sshd"]
     ssh.get_temp_dir = lambda: str(child_env)
+    ssh.control_socket = child_env / "master.sock"  # _run_bash names its log after the socket
     secret_scope.set_multiplex_active(True)
     token = secret_scope.set_secret_scope({KEPT_KEY: "routed"})
     try:

@@ -346,3 +346,50 @@ def test_dispatch_and_completion_say_where_each_task_runs(monkeypatch):
     assert [r["placement"] for r in evt["results"]] == ["studio (not requested)", "ace-ai (pool)"]
     text = _format_async_delegation(evt)
     assert "ran on studio (not requested)" in text and "ran on ace-ai (pool)" in text
+
+
+def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypatch):
+    """t_4b6e6c7a: in ``opt_in`` mode a pool outage runs the child here; both messages say so before all else."""
+    from tools import async_delegation_store as store
+    from tools import delegate_pool_placement as dpp
+    from agent.completion_notices.rendering import _format_async_delegation
+
+    dt, _seen = _seams(monkeypatch)
+    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
+                     async_delivery=True)
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_OPT_IN)
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: [])
+    monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
+    ran = dt._run_single_child
+
+    def run(task_index, goal, child=None, parent_agent=None, **kw):
+        child._placement_outcome = dpp.acquire(f"sa-{task_index}", child._delegate_placement,
+                                               studio_reason=child._delegate_studio_reason)[2]
+        child._placement_label = child._placement_outcome.label
+        return ran(task_index, goal, child=child, parent_agent=parent_agent, **kw)
+
+    monkeypatch.setattr(dt, "_run_single_child", run)
+    raw = dt.delegate_task(background=True, parent_agent=_parent(), tasks=[
+        {"goal": "read the vendor changelog", "placement": "pool"},
+        {"goal": "read the gateway log", "placement": "studio", "studio_reason": "gateway.log is here"}])
+    assert raw.startswith('{"placement_warning": "POOL FALLBACK: 1 of 2 children will run on '), raw
+    out = json.loads(raw)
+    assert out["status"] == "dispatched" and "studio_reason: gateway.log is here" in out["placement"][1]
+    evt = process_registry.completion_queue.get(timeout=30)
+    assert evt["local_fallbacks"] == 1
+    assert _format_async_delegation(evt).splitlines()[1].startswith("POOL FALLBACK: 1 of 2 children ran on ")
+    assert store._preview_result({"results": [], "local_fallbacks": 1})["local_fallbacks"] == 1
+
+
+def test_one_task_can_take_the_studio_override(monkeypatch):
+    """Prism da47c9f50a5e claimed a one-entry ``tasks`` list is rejected; it is the canonical single-task shape."""
+    from tools import delegate_pool_placement as dpp
+
+    dt, _seen = _seams(monkeypatch)
+    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
+                     async_delivery=True)
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
+    out = json.loads(dt.delegate_task(background=True, parent_agent=_parent(), tasks=[
+        {"goal": "Review the uncommitted diff", "placement": "studio", "studio_reason": "The checkout exists only here"}]))
+    assert out["status"] == "dispatched" and "studio_reason: The checkout exists only here" in out["placement"][0]
+    process_registry.completion_queue.get(timeout=30)

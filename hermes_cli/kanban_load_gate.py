@@ -498,6 +498,7 @@ class LoadGate:
         return sum(n for _, n in self._ramp)
 
     def snapshot(self) -> dict:
+        from hermes_cli import studio_agent_pause
         now = time.time()
         pool = dict(self.pool)
         if pool.get("planned"):
@@ -528,6 +529,8 @@ class LoadGate:
             "pool": pool,
             "admission": ADMISSION,
             "util": self.util,
+            "studio_load": studio_agent_pause.load_hold(),
+            "starts_waiting": studio_agent_pause.waiting_counts(),
             "updated_at": now,
         }
 
@@ -631,6 +634,8 @@ def format_board_starvation_lines(
     """Lines for boards whose ready cards got no spawn for > threshold while
     the gate had allowance (``hermes kanban diagnostics``, t_f78d1938)."""
     boards = (state or {}).get("boards") or {}
+    if (state or {}).get("studio_load"):
+        return []       # nothing starts while the start line holds; format_state_line says so
     if not isinstance(boards, dict):
         return []
     now = time.time() if now is None else float(now)
@@ -1058,4 +1063,7 @@ def format_state_line(state: Optional[dict], now: Optional[float] = None) -> str
         f"procs={state.get('procs')}/{state.get('proc_limit')} "
         f"band={state.get('band')}/{state.get('spill_reason') or '-'} "
         f"(updated {age:.0f}s ago)"
+        + (f"\nNew agent starts wait: {state['studio_load']}; waiting now: "
+           + (", ".join(f"{k} {n}" for k, n in sorted((state.get("starts_waiting") or {}).items())) or "none")
+           if state.get("studio_load") else "")
     )

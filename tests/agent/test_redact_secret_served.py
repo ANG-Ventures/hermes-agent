@@ -422,3 +422,98 @@ def test_notes_grouped_codes_with_a_dates_widths_but_no_possible_date_stay_maske
     plain = "Renewal dates 2026-12-10, 31-12-2026 and 12-31-2026."
     assert redact_sensitive_text(plain) == plain
     assert _ss().redact_served_in_stored(plain, SID, home) == plain
+
+
+# ── t_c1db3ed9: free text of any class that is not a token class (``unknown`` first) ─────────────────────
+
+_PROSE_NOTE = ("Old login was revoked on the media box, the new one printed and rotated; it holds the earlier answers.\n"
+               "Status DEAD since 2026-11-15, replaced 2026-12-07 on ACE-AI. Backup codes k7Qp2xRa and 8246-1953 apply.")
+_PROSE_WORDS = ("revoked", "printed", "rotated;", "rotated", "answers.", "answers", "earlier", "Status",
+                "2026-11-15,", "2026-12-07", "ACE-AI.", "ACE-AI", "replaced", "Backup")
+
+
+@pytest.mark.parametrize("cls", ["unknown", "card", "a-class-this-build-never-heard-of", ""])
+def test_free_text_of_a_non_token_class_never_masks_its_words(fleet, cls):
+    """Measured 2026-12-23: two prose fields (a rotation note, a status line) were served with class ``unknown``
+    and each of their 6+ char words became a mask for the session: ordinary nouns and verbs, a host name, a
+    date. Only the whole value, each line and the code-shaped tokens are mask forms, on every path."""
+    _record(fleet, "prose.json", _PROSE_NOTE)
+    _serve(fleet, "prose.json", cls=cls)
+    ss = _ss()
+    home = str(fleet / "profiles" / "worker")
+    reply = ("Two answers, both checked just now. The label was printed and rotated on ACE-AI; "
+             "see Closeout (2026-12-07). Status: the old one was revoked earlier and replaced. Backup is fine.")
+    assert redact_sensitive_text(reply) == reply                      # outbound reply / general exact pass
+    assert redact_terminal_output(reply + "\n", "cat x") == reply + "\n"  # model-facing tool result
+    assert ss.redact_served_in_stored(reply, SID, home) == reply      # stored assistant row
+    for word in _PROSE_WORDS:
+        assert word not in ss.served_values()
+    # the codes inside it are still masked on their own, the lines and the whole value too
+    for code in ("k7Qp2xRa", "8246-1953"):
+        assert code not in redact_sensitive_text(f"use {code} now")
+        assert code not in redact_terminal_output(f"code: {code}\n", "cat x")
+        assert code not in ss.redact_served_in_stored(f"code {code}", SID, home)
+    first = _PROSE_NOTE.splitlines()[0]
+    assert first not in redact_sensitive_text(f"it says: {first}")
+    assert ss.MASK in redact_terminal_output(f"note: {_PROSE_NOTE}\n", "cat note")
+
+
+@pytest.mark.parametrize("cls", ["unknown", "card", "a-class-this-build-never-heard-of"])
+def test_one_token_value_of_a_non_token_class_is_still_masked_whole(fleet, cls):
+    """A field nobody classed usually holds one token (an app key, an account number): it is its own whole
+    value and stays masked, a word-shaped one included."""
+    for name, value in (("key.json", "sk-live-zzTOKENzz-0123456789"), ("word.json", "hunterhunter")):
+        _record(fleet, name, value)
+        _serve(fleet, name, cls=cls)
+        assert value not in redact_sensitive_text(f"it is {value} here")
+        assert value not in redact_terminal_output(f"value: {value}\n", "cat x")
+        assert value not in _ss().redact_served_in_stored(f"it is {value}", SID, str(fleet / "profiles" / "worker"))
+
+
+@pytest.mark.parametrize("cls", ["password", "credential", "recovery", "identity", "pin", "key", "otp"])
+def test_token_classes_still_mask_token_by_token(fleet, cls):
+    """The vault's token classes keep the per-token forms: every token of such a value is the secret
+    (a letter-only code block, a passphrase), so the free-text rule must not reach them."""
+    _record(fleet, "tok.json", "abcdefgh ijklmnop")
+    _serve(fleet, "tok.json", cls=cls)
+    assert "abcdefgh" not in redact_sensitive_text("code abcdefgh here")
+    assert "ijklmnop" not in redact_terminal_output("code ijklmnop here\n", "cat x")
+
+
+@pytest.mark.parametrize("cls", ["unknown", "notes"])
+def test_free_text_version_string_is_not_masked_without_its_full_stop(fleet, cls):
+    """Prism 74a27b099fc6: a token is registered as written only. ``v1.2.30.`` ends a sentence in the served
+    text; a later bare ``v1.2.30`` is an ordinary version string and stays."""
+    _record(fleet, "ver.json", "Installed v1.2.30.")
+    _serve(fleet, "ver.json", cls=cls)
+    home = str(fleet / "profiles" / "worker")
+    plain = "Use v1.2.30 next"
+    assert redact_sensitive_text(plain) == plain
+    assert redact_terminal_output(plain + "\n", "cat x") == plain + "\n"
+    assert _ss().redact_served_in_stored(plain, SID, home) == plain
+    assert "v1.2.30" not in _ss().served_values()
+
+
+@pytest.mark.parametrize("cls", ["unknown", "notes"])
+def test_free_text_fixed_width_hex_recovery_code_is_masked(fleet, cls):
+    """Prism e760bde5920a: ``bcdef-83925`` has two letter/digit runs, so the run rule missed it. Equal-width
+    hex groups of 4+ chars holding a digit and a letter are a recovery code; nothing wider is."""
+    _record(fleet, "hex.json", "Backup code: bcdef-83925\nSecond 4f2a-9c1e-77b0 on spark-e047, msa2-1, dead-beef, WF-7820 and abc-1234 fine")
+    _serve(fleet, "hex.json", cls=cls)
+    ss = _ss()
+    home = str(fleet / "profiles" / "worker")
+    for code in ("bcdef-83925", "4f2a-9c1e-77b0"):
+        assert redact_sensitive_text(f"Use {code} now") == f"Use {ss.MASK} now"
+        assert code not in redact_terminal_output(f"code: {code}\n", "cat x")
+        assert ss.redact_served_in_stored(f"Use {code} now", SID, home) == f"Use {ss.MASK} now"
+    plain = "Hosts spark-e047 and msa2-1, word dead-beef, model WF-7820, part abc-1234, Second Backup."
+    assert redact_sensitive_text(plain) == plain
+    assert ss.redact_served_in_stored(plain, SID, home) == plain
+
+
+@pytest.mark.parametrize("tok, code", [
+    ("bcdef-83925", True), ("4f2a-9c1e-77b0", True), ("ABCD-12EF", True), ("(bcdef-83925).", True),
+    ("spark-e047", False), ("msa2-1", False), ("dead-beef", False), ("abc-1234", False), ("abcd-12345", False),
+    ("WF-7820", False), ("2026-12-10", False), ("deadbeef1234", False), ("ace-ai", False)])
+def test_code_token_hex_group_shape_is_narrow(tok, code):
+    assert _ss()._code_token(tok) is code

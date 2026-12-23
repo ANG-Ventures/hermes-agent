@@ -1190,3 +1190,23 @@ async def test_safe_sync_patches_description_only_change():
     assert summary["updated"] == 1
     fake_http.edit_global_command.assert_awaited_once_with(999, 42, desired)
     fake_http.upsert_global_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_registers_the_answer_button_listener(monkeypatch):
+    """Answer buttons (``ask_buttons.py``) have no live View: this listener is all that finds a tap
+    after a restart, and nothing else fails when a merge drops it."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(discord_platform.Intents, "default", lambda: SimpleNamespace())
+    monkeypatch.setattr(discord_platform.commands, "Bot", FakeBot)
+    monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
+    handle = AsyncMock()
+    monkeypatch.setattr(discord_platform.ask_buttons, "handle_interaction", handle)
+
+    assert await adapter.connect() is True
+    tap = object()
+    await adapter._client._events["on_interaction"](tap)
+    handle.assert_awaited_once_with(adapter, tap)
+    await adapter.disconnect()

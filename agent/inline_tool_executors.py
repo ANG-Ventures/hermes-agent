@@ -382,8 +382,10 @@ _RAW_INLINE_TOOL_EXECUTORS: dict[str, InlineToolExecutor] = {
     "session_search": _session_search,
     "memory": _memory,
     "clarify": _tool(
-        "tools.clarify_tool", "clarify_tool", ("questions", "questions"),
+        "tools.clarify_tool", "clarify_tool", ("questions", "questions"), ("wait", "wait", True),
         callback=lambda agent, ctx: agent.clarify_callback,
+        # Messaging gateway only; other surfaces have someone at the prompt and just wait.
+        ask_callback=lambda agent, ctx: getattr(agent, "ask_callback", None),
     ),
     "read_terminal": _callback_tool(
         "tools.read_terminal_tool", "read_terminal_tool", "read_terminal_callback",

@@ -430,7 +430,8 @@ class WebhookAdapter(BasePlatformAdapter):
 
     def _prune_delivery_info(self, now: float) -> None:
         """Drop delivery_info entries older than the idempotency TTL (bounds the dict by ``rate_limit * TTL``
-        even when runs never produce a final response)."""
+        even when runs never produce a final response). A run
+        that outlives its entry keeps its reply: ``send`` reads the admitted destination, not this dict."""
         created, order = self._delivery_info_created, self._delivery_info_order
         if len(order) < len(created):
             order = self._delivery_info_order = deque(

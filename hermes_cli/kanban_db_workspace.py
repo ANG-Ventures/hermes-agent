@@ -104,17 +104,6 @@ def _git(repo_root: Path, *args: str, timeout: int) -> subprocess.CompletedProce
     return run_git(["-C", str(repo_root), *args], cwd=None, env=guarded[1], timeout=timeout, git=guarded[0])
 
 
-def _branch_tip_is_durable(repo_root: Path, branch: str, checked_head: str) -> bool:
-    """Whether force-deleting local *branch* loses no commit: its tip is the
-    HEAD the worktree's unpushed check already cleared. A remote-tracking ref
-    is not proof (it can be stale, Prism 223eff50bada). Fails toward False."""
-    try:
-        tip = _git(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}", timeout=30)
-        return bool(checked_head) and tip.returncode == 0 and tip.stdout.strip() == checked_head
-    except Exception:
-        return False
-
-
 # kanban.workspace.retention_key (read per GC decision, spec §6, D-S3).
 # ``links`` = main before Phase 2b-i (task_links, any kind); ``union`` (the
 # default) = links OR workspace_of OR the canonical-path shared set;
@@ -508,22 +497,6 @@ def _defer_shared_workspace_cleanup(
     return True
 
 
-def _defer_shared_worktree_cleanup(
-    conn: sqlite3.Connection, task_id: str, path: Path | str
-) -> bool:
-    """Defer removing a linked worktree another live task may still use.
-
-    Only a real linked worktree is ever removed, so the sharing scan runs just
-    for those.
-    """
-    wt = Path(path).expanduser()
-    return (
-        wt.is_dir()
-        and _is_linked_worktree_checkout(wt)
-        and _defer_shared_workspace_cleanup(conn, task_id, path)
-    )
-
-
 def _lexical_path(path: Path | str) -> Path:
     """Absolute, ``..``-collapsed, NFC form of *path* WITHOUT following symlinks."""
     return Path(_path_key(os.path.abspath(path)))
@@ -715,9 +688,8 @@ def _is_managed_scratch_path(p: Path) -> bool:
 def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
     """Remove a task's scratch workspace dir and kill its stale tmux session.
     Called from :func:`complete_task` after the transaction commits; best-effort
-    so cleanup never blocks completion. ``scratch`` is removed; ``worktree``
-    only when provably free of work (clean tree, every commit reachable from a
-    remote-tracking ref); ``dir`` is intentionally preserved."""
+    so cleanup never blocks completion. ``scratch`` is removed unless it holds
+    git data; ``worktree`` (always git data) and ``dir`` are kept."""
     try:
         row = conn.execute(_WORKSPACE_ROW_SQL, (task_id,)).fetchone()
         if not row:
@@ -788,28 +760,13 @@ def _cleanup_worktree_workspace(
     conn: Optional[sqlite3.Connection] = None,
     reason: str = "worktree_cleanup",
 ) -> None:
-    """Remove a finished task's linked git worktree when it holds no work.
+    """Record that a finished task's git worktree stays; an operator removes it.
 
-    Mirrors the safety judgment of the CLI startup pruner
-    (``cli._prune_stale_worktrees``): removal requires a clean working tree
-    AND every commit reachable from a remote-tracking ref. Any doubt — dirty
-    files, unpushed commits, unresolvable repo, failing git — preserves the
-    worktree. The task's auto-generated ``wt/<task-id>`` branch is deleted
-    with it; custom branches are kept. Best-effort like the scratch path.
-
-    Carries the same LIVENESS gate and AUDIT trail as
-    :func:`safe_remove_workspace_dir`. Before this (card t_63fb42f9, review
-    round 3) the worktree lane returned before ever reaching the choke point:
-    it gated only on dirty/unpushed, so a ``running`` card with a clean,
-    pushed worktree — run 1880's exact situation, which held a
-    ``git worktree add --force --lock`` — was removed out from under the live
-    process, and nothing was logged. Measured on a temp ``HERMES_HOME``:
-    ``WT_STILL_EXISTS False / AUDIT_EXISTS False``.
+    A worktree always holds git data, and a tree with git data is never removed
+    automatically, nor is git run in it to decide that (operator ruling on
+    t_75cd16e1, see :func:`kanban_survivor.git_hold`). The audit line names the
+    first reason: active children, a live run, a live owner, else git data.
     """
-    try:
-        from hermes_cli.worktree_ops import _worktree_has_unpushed_commits, _worktree_is_dirty
-    except Exception:
-        return  # CLI safety predicates unavailable — preserve
     try:
         wp = Path(path).expanduser()
         if not wp.is_dir():
@@ -850,96 +807,17 @@ def _cleanup_worktree_workspace(
             )
             return
         # ...and a non-terminal card on ANY board that still points here.
-        if conn is not None and _defer_shared_worktree_cleanup(conn, task_id, wp):
+        if conn is not None and _defer_shared_workspace_cleanup(conn, task_id, wp):
             _kb._audit_workspace_deletion(
                 wp, task_id=task_id, reason=reason, allowed=False,
                 detail="used-by-another-nonterminal-card",
             )
             return
-        common = _git_common_dir(wp)
-        if common is None or common.name != ".git":
-            _kb._audit_workspace_deletion(
-                wp, task_id=task_id, reason=reason, allowed=False,
-                detail="not-a-linked-worktree",
-            )
-            return  # not a linked worktree of a normal repo — never guess
-        repo_root = common.parent
-        if _path_key(wp.resolve(strict=False)) == _path_key(repo_root.resolve(strict=False)):
-            _kb._audit_workspace_deletion(
-                wp, task_id=task_id, reason=reason, allowed=False,
-                detail="is-the-main-checkout",
-            )
-            return  # never remove the main checkout
-        if _worktree_is_dirty(str(wp), str(repo_root)) or _worktree_has_unpushed_commits(str(wp)):
-            _kb._audit_workspace_deletion(
-                wp, task_id=task_id, reason=reason, allowed=False,
-                detail="dirty-or-unpushed",
-            )
-            _kb._log.info(
-                "Preserving worktree for task %s: dirty or unpushed work at %s",
-                task_id, wp,
-            )
-            return
-        # Windows cannot delete a directory while this process has its current
-        # directory inside it. Completed workers normally run from their own
-        # linked worktree, so move this process back to the main checkout
-        # before asking Git to remove the worktree.
-        worktree_path = wp.resolve(strict=False)
-        # The HEAD the dirty/unpushed checks just cleared; the recorded wt/
-        # branch is deleted below only when its tip is this commit (Prism
-        # 82b32d35654c, 223eff50bada: a checkout detached
-        # at a pushed commit says nothing about the branch's own commits).
-        head_rev = _git(wp, "rev-parse", "--verify", "HEAD", timeout=30)
-        checked_head = head_rev.stdout.strip() if head_rev.returncode == 0 else ""
-        try:
-            cwd = Path.cwd().resolve(strict=False)
-        except OSError:
-            # cwd was already deleted (a scratch-kind child's own workspace is
-            # rmtree'd before this deferred parent cleanup runs, #33774). A
-            # dead cwd cannot hold the worktree open, so leaving it is safe.
-            cwd = None
-        if cwd is None or cwd == worktree_path or cwd.is_relative_to(worktree_path):
-            try:
-                os.chdir(repo_root)
-            except OSError as exc:
-                _kb._log.warning(
-                    "Preserving worktree for task %s: cannot leave %s for %s: %s",
-                    task_id, cwd or "<deleted cwd>", repo_root, exc,
-                )
-                return
-        # No --force: the dirty/unpushed checks above run before removal, so
-        # git's own dirty guard re-verifies at removal time. If the tree
-        # became dirty between our check and the removal (TOCTOU), removal
-        # fails safe and the worktree is preserved.
-        release_lsp_clients(str(worktree_path))
-        from hermes_cli.kanban_survivor import remove_workspace_dir
-        # Name the OWNING card, not just the caller (review round 5).
-        wt_owners = _kb._live_owners_of_path(wp, conn=conn, live_only=False)
-        wt_detail = "git-worktree-remove"
-        if wt_owners and wt_owners != [task_id]:
-            wt_detail += " owner=%s" % ",".join(wt_owners)
+        release_lsp_clients(str(wp.resolve(strict=False)))
         _kb._audit_workspace_deletion(
-            wp, task_id=task_id, reason=reason, outcome=_kb.AUDIT_ATTEMPT,
-            detail=wt_detail,
+            wp, task_id=task_id, reason=reason, allowed=False,
+            detail="worktree-kept",
         )
-        if not remove_workspace_dir(conn, task_id, wp, worktree_root=repo_root):
-            _kb._audit_workspace_deletion(
-                wp, task_id=task_id, reason=reason, outcome=_kb.AUDIT_FAILED,
-                detail="survivor-refused-or-git-remove-failed",
-            )
-            _kb._log.warning(
-                "worktree removal refused for task %s at %s", task_id, wp,
-            )
-            return
-        _kb._audit_workspace_deletion(
-            wp, task_id=task_id, reason=reason, outcome=_kb.AUDIT_DELETE,
-            detail=wt_detail,
-        )
-        _kb._log.debug("Removed worktree workspace: %s", wp)
-        branch = (branch_name or "").strip() or f"wt/{task_id}"
-        if branch.startswith("wt/"):
-            if _branch_tip_is_durable(repo_root, branch, checked_head):
-                _git(repo_root, "branch", "-D", branch, timeout=30)
     except Exception:
         pass  # best-effort — never block completion
 

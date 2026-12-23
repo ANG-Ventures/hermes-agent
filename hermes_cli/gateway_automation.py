@@ -179,11 +179,12 @@ class GatewayGoalManager(_Remote):
         return GoalCommandResult(**{k: v for k, v in result.items() if k in GoalCommandResult.__dataclass_fields__})
 
     def evaluate_after_turn(self, last_response, *, user_initiated=True, background_processes=None,
-                            active_delegations=0, count_reply_misses=True, user_message="", verify_at=0.0):
+                            active_delegations=0, count_reply_misses=True, user_message="", verify_at=0.0,
+                            real_event=False):
         """The gateway checks its own live delegations before asking the goal judge."""
         decision = self._rpc("evaluate_after_turn", last_response or "", count_reply_misses=count_reply_misses,
                              user_initiated=user_initiated, user_message=user_message, verify_at=verify_at,
-                             submitted_at=getattr(user_message, "submitted_at", None))
+                             real_event=real_event, submitted_at=getattr(user_message, "submitted_at", None))
         if not isinstance(decision, dict):
             return {"status": None, "should_continue": False, "continuation_prompt": None,
                     "verdict": "inactive", "reason": "gateway unavailable", "message": ""}

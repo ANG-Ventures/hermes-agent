@@ -289,6 +289,7 @@ hermes kanban --board atm10-server create "Restart ATM server" --assignee ops
 # A verb on a card finds the card's board itself.
 hermes kanban show t_abc123
 hermes kanban locate t_abc123         # prints <slug><TAB><db path>
+hermes kanban cost t_abc123           # per-run tokens and list-price dollars (read-only)
 
 # Rename the display name (the slug is immutable — it's the directory name).
 hermes kanban boards rename atm10-server "ATM10 (Prod)"
@@ -1421,7 +1422,8 @@ hermes kanban complete <id>... [--result "..."] [--force]
 hermes kanban block <id> "<reason>" [--ids <id>...] [--kind KIND] [--until <ISO|+6h>]
                                     # --kind deferred --until T: park until T, wake to ready, no page
 hermes kanban unblock <id>...
-hermes kanban archive <id>...
+hermes kanban archive <id>... [--reparent CARD | --release-children]
+                                    # refused while an open card waits on <id>: move it to CARD, or let it go
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
 hermes kanban request-changes <id> "<required changes>"               # active reviewer -> implementer

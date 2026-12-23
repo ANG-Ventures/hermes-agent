@@ -38,9 +38,11 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from agent import shell_hook_spawner
 from hermes_cli._subprocess_compat import IS_WINDOWS, kill_process_tree, split_command_line
 
 logger = logging.getLogger("agent.shell_hooks")
+shell_hook_spawner.claim()
 
 DISPATCHER = str(Path(__file__).with_name("shell_hook_dispatcher.py"))
 # Seconds the whole dispatcher run gets past the slowest hook's own timeout before it is killed.
@@ -155,7 +157,7 @@ class _Dispatcher:
 
     __slots__ = ("key", "proc", "errlog")
 
-    def __init__(self, key: Tuple[Any, ...], proc: "subprocess.Popen", errlog: Any) -> None:
+    def __init__(self, key: Tuple[Any, ...], proc: Any, errlog: Any) -> None:
         self.key, self.proc, self.errlog = key, proc, errlog
 
     def close(self) -> None:
@@ -215,9 +217,12 @@ def _take_dispatcher(python: str, env: Dict[str, str]) -> _Dispatcher:
         return found
     errlog = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen([python, DISPATCHER, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                # detached-spawn: ok — covered: --serve exits at stdin EOF, so its owner's death ends it
-                                stderr=errlog, process_group=0, env=env)
+        # A deprioritised worker's servers come from its spawner, at normal priority (t_132b3fdd).
+        proc = shell_hook_spawner.spawn(
+            [python, DISPATCHER, "--serve", "--agent-pid=%d" % os.getpid()], env, errlog,
+        ) or subprocess.Popen([python, DISPATCHER, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              # detached-spawn: ok — covered: --serve exits at stdin EOF, so its owner's death ends it
+                              stderr=errlog, process_group=0, env=env)
     except BaseException:
         errlog.close()
         raise

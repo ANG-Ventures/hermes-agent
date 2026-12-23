@@ -20,7 +20,8 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   before the first send, so an uncertain create is only ever repeated under the SAME id; every delivery reads first.
 * **The claim is the one gate (P3).** :meth:`Gate.claim_refusal` names why an enrolled card may not be claimed:
   ``linear_conflict`` / ``linear_pending`` for the card, ``linear_parent_conflict`` / ``linear_parent_pending``
-  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default).
+  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default), and
+  ``linear_card_id`` / ``linear_parent_card_id`` for an id cold recovery refuses, also on a card already confirmed.
 * **Agent text edits are written directly, with detect-and-hold (P4, Q3 option B).** Per card and field the store
   keeps ``hash`` (exact text last confirmed equal on both sides) and ``sent_hash`` (text about to be sent,
   stored before the send). A pre-send read whose (title, description) pair equals neither pair was changed by a person: nothing is sent, the card is
@@ -59,6 +60,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_secret_release as sr
+from hermes_cli.kanban_linear_identity import recoverable_task_id
 
 CONFIRMED, PENDING, CONFLICT = "confirmed", "pending", "conflict"
 REFUSE_PENDING, REFUSE_CONFLICT = "linear_pending", "linear_conflict"
@@ -147,6 +149,15 @@ link_endpoints = cap.link_endpoints
 LINK_WITHHELD = "link_withheld_cross_scope"
 LINK_PARENT_MISSING = "link_parent_missing"
 LINK_CHILD_MISSING = "link_child_missing"
+# t_7cf15b0c: an in-scope card whose id cold recovery refuses (one such record refuses the whole board). Nothing of it
+# is sent, no link naming it either, and no checkpoint is certified while it is in scope;
+# neither it nor a card it gates is claimable.
+CARD_ID, PARENT_CARD_ID = "linear_card_id", "linear_parent_card_id"
+
+
+def unrecoverable_cards(conn: sqlite3.Connection) -> list[str]:
+    """The included cards :data:`CARD_ID` refuses, whether or not anything of them is pending."""
+    return sorted(card for card in cap.linear_included_cards(conn) if not recoverable_task_id(card))
 
 
 def link_scope(conn: sqlite3.Connection, key: str, *, excluded: Optional[set[str]] = None,
@@ -1007,6 +1018,8 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
     held = conflict_hold(conn, card)
     if held:
         return "stop", (CONFLICT, held)
+    if not recoverable_task_id(card):   # before a remote id is reserved: the card never gets an issue
+        return "stop", (PENDING, f"card {card}: {CARD_ID}")
     dest = key.partition(">")[2] if kind == "link" else card
     dest_held = conflict_hold(conn, dest) if dest != card else None
     if dest_held:   # only that link waits: the card's own later revisions write to an unaffected issue
@@ -1024,6 +1037,10 @@ def _next(conn: sqlite3.Connection, enr: cap.Enrollment, transport: Transport, c
         # a tombstone for a link never sent has nothing in Linear to remove: acknowledged here, with no request
         _confirm(conn, Revision(kind, key, snap[0], "", snap[1]))
         return "done", None
+    if kind == "link":   # its record names both cards
+        for end in key.split(">", 1):
+            if not recoverable_task_id(end):
+                return "skip", f"link {key}: {CARD_ID}:{end}"
     rev = Revision(kind, key, snap[0], _remote_id(conn, enr.enrollment_id, kind, key), snap[1])
     refused = _refusal(conn, transport, rev)
     if refused:   # W6 F1: egress decides before any request; a refusal reads and sends nothing
@@ -1390,16 +1407,22 @@ class Gate:
         self._enrollment(conn)
         if self.claim_denied:
             return self.claim_denied
-        if self.completed_blockers and not _locally_completed(conn, self.completed_blockers):
-            return "linear_native_blocked"
+        blocked = _blocker_refusal(conn, self.completed_blockers)
+        if blocked:
+            return blocked
         if self.claim_snapshot is not None and self.claim_snapshot != _claim_snapshot(conn, task_id):
             return "linear_observation_stale"
         held = conflict_hold(conn, task_id)
         if held:
             return held
+        parents = _gating_parents(conn, task_id)
+        if not recoverable_task_id(task_id):   # not only at send: an older run may have confirmed the card
+            return CARD_ID
+        if not all(recoverable_task_id(p) for p in parents):
+            return PARENT_CARD_ID
         if unconfirmed(conn, task_id):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in _gating_parents(conn, task_id)) else None
+        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in parents) else None
 
     def rejection(self, refusal: str) -> dict:
         """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""
@@ -1583,18 +1606,21 @@ def _claim_snapshot(conn, task_id):
     ).fetchone()
 
 
-def _locally_completed(conn, blockers):
-    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction."""
+def _blocker_refusal(conn, blockers) -> Optional[str]:
+    """Remote Done alone cannot release work. Resolve native v4 and projected v5 IDs under the claim transaction.
+    The resolved card is a gating parent like a linked one, so the card id rule holds for it too."""
     for iid in blockers:
         projected = str(uuid.UUID(iid, version=5))
         rows = conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind='card' AND remote_id IN (?, ?)",
                             (iid, projected)).fetchall()
         if len(rows) != 1:
-            return False
+            return "linear_native_blocked"
         parent = rows[0][0]
+        if not recoverable_task_id(parent):
+            return PARENT_CARD_ID
         if (cap._state(conn, "card", parent) or {}).get("status") != "done" or conflict_hold(conn, parent) or unconfirmed(conn, parent):
-            return False
-    return True
+            return "linear_native_blocked"
+    return None
 
 
 def _observe_claim(conn, task_id, gate):

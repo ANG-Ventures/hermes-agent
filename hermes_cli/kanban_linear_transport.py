@@ -98,6 +98,7 @@ NATIVE_RELATIONS_FIRST = 50
 _NATIVE_OBSERVATION = ("query IssueNativeObservation($id: String!) { issue(id: $id) { id archivedAt team { id }"
                        f" state {{ id name }} inverseRelations(first: {NATIVE_RELATIONS_FIRST}) {{ nodes {{ id type"
                        " issue { id team { id } state { type } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
+CARD_STATUSES = eg.STATUSES   # what a card record may carry: recovery and the stage reader read back what is sent
 NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
@@ -248,8 +249,9 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
             if texts:
                 _project("title", st.get("title"), real_text, released=released)
                 _project("body", st.get("body"), real_text, large=large, released=released)
-            if st.get("status") not in eg.STATUSES:
-                raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+            refused = eg.status_refusal(st.get("status"))
+            if refused:
+                raise TransportRefused(refused)
         elif rev.kind == "comment":
             _project("comment", st.get("body"), real_text, released=released)
             if attribution_on:
@@ -1461,8 +1463,9 @@ class LinearTransport:
         released = self._released("card", rev.key)
         title = _project("title", wt, self.real_text, released=released)
         body = _project("body", wb, self.real_text, large=self.large, released=released)
-        if st["status"] not in eg.STATUSES:
-            raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+        refused = eg.status_refusal(st["status"])
+        if refused:
+            raise TransportRefused(refused)
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         if self.large and issue is not None:
@@ -1939,6 +1942,8 @@ class LinearTransport:
         LinearError from the write or read-back: the outcome is unknown (re-run)."""
         if not self.attribution:   # the board's comment_attribution approval for this destination, whatever the caller
             raise TransportRefused("attribution_not_approved")
+        if not lo.recoverable_task_id(card):
+            raise TransportRefused(lo.CARD_ID)
         if not lo.included(self.conn, card):
             raise TransportRefused(f"card_excluded:{card}")
         card_rid = self._sent("card", key=card)
@@ -2360,6 +2365,12 @@ class DryRunTransport(LinearTransport):
         self.counts = {"card": 0, "comment": 0, "link": 0}
         super().__init__(*args, **kwargs)
         self._collect = []   # never sent: the copy is the whole effect of a dry run
+
+    def prefetch(self, revs: list, attempt: int = 0) -> None:
+        """One provider read per batch. The read-back asks Linear nothing: no write left, so the batch's own pre-read
+        still stands, and what the batch would have written answers from the copy first (t_28ad7ee6)."""
+        if self._pre is None:
+            super().prefetch(revs, attempt)
 
     def _send_card(self, rev: lo.Revision) -> None:
         super()._send_card(rev)

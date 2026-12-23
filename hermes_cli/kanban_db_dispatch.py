@@ -6579,7 +6579,7 @@ def _i0_counts(reason) -> bool:
     return not (code in _I0_EXEMPT or code.startswith("requires:"))
 
 
-_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap"})
+_I0_EXEMPT = frozenset({"unassigned", "per_profile_cap", "studio_load"})
 
 
 def _portable_goes_remote(local_free: bool, cap_only, plan, browser_joined: bool = False,
@@ -8268,6 +8268,8 @@ def _dispatch_once_locked(
     # board (spec v0.3 I-0 per-board key, Momus pass 3 R1); capability-``only``
     # rows are excluded (they never take a local slot, §3.4).
     _portable_room: set = set()
+    from hermes_cli import studio_agent_pause as _sap
+    _start_held: Optional[str] = None       # the start line's reason, once it held a row of this tick
     _lw.mark("route")
     _cap_excl_on = _kce.enabled(_root_kanban_cfg())  # kanban.placement.capability_block_excludes_host (t_ab345afe)
     for row_index, row in enumerate(ready_rows):
@@ -8327,6 +8329,11 @@ def _dispatch_once_locked(
                 result.placement_waits[row["id"]] = _forced
                 continue
         wait = _route_wait(route, route_arg, local_free, spillover)
+        # The agent start line (t_5cacdb6f): the worker's loop runs on this host whatever host it is placed on, so
+        # this holds every route. `kanban admit` is an operator's own start and is never held.
+        if wait is None and force_host is None:
+            _start_held = _start_held or _sap.load_hold()
+            wait = _start_held
         if wait is not None:
             result.placement_waits[row["id"]] = wait
             continue
@@ -8639,6 +8646,12 @@ def _dispatch_once_locked(
                 _per_profile_running[row_assignee] = (
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
+            continue
+        _start_held = _sap.load_hold(book=True)      # counts this start: a burst stops inside one tick
+        if _start_held is not None and force_host is None:
+            if placed_host is not None:
+                spillover.release(placed_host, _rid)
+            result.placement_waits[row["id"]] = _start_held
             continue
         try:
             # reassigned since the gates: the claim's CAS loses (#147534)
@@ -9236,6 +9249,12 @@ def _dispatch_once_locked(
             if _review_origin_host is None:
                 result.placement_waits[row['id']] = spillover.refusal
                 continue
+        _start_held = _start_held or _sap.load_hold(book=not dry_run)
+        if _start_held is not None:
+            if _review_origin_host is not None:
+                spillover.release(_review_origin_host, _review_rid)
+            result.placement_waits[row['id']] = _review_deny_waits[row['id']] = _start_held
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             charge_pool(row["id"])
@@ -9492,8 +9511,8 @@ def _dispatch_once_locked(
             _record_placement_waits(conn, _types.SimpleNamespace(placement_waits=_review_deny_waits,
                                                                  placement_affinity={}, spawned=[]),
                                     {}, dry_run)
-        from hermes_cli import studio_agent_pause as _sap
-        _sap.sync_waiting("kanban", [t for t, why in result.placement_waits.items() if _sap.is_wait(why) or (
+        _sap.sync_waiting("kanban", [t for t, why in result.placement_waits.items()
+                                     if _sap.is_wait(why) or _sap.is_load_wait(why) or (
             _sap.is_wait(spawn_paused) and _pr.take_refusal_code(why) == _pr.LOCAL_FULL)], key=str(board or "default"))
         if result.placement_waits:
             try:
@@ -10242,6 +10261,14 @@ def _default_spawn(
             {"model": _pin_model, "provider": _pin_provider})
     else:
         env.pop(CLAIMED_CARD_PIN_ENV, None)
+    # Whether this card decomposes, for the worker's KANBAN_GUIDANCE (t_1993506d). Always popped first: an
+    # inherited stamp is another card's.
+    from agent.delegation_context import KANBAN_DECOMPOSES_ENV
+    from hermes_cli.kanban_worker_policy import decomposes_stamp
+    env.pop(KANBAN_DECOMPOSES_ENV, None)
+    _decomposes = decomposes_stamp(task, _root_kanban_cfg())
+    if _decomposes is not None:
+        env[KANBAN_DECOMPOSES_ENV] = _decomposes
     # Goal-loop mode: the worker reads these and wraps its run in the
     # Ralph-style /goal judge loop (see cli.py quiet-mode path). Only set
     # when enabled so non-goal tasks keep a clean env.
@@ -10492,7 +10519,8 @@ def _default_spawn(
     limits_prefix = _kpb.worker_limits_launcher_argv(nproc_limit, cpu_nice)
     # macOS: nice alone leaves the worker in the gateway's own QoS class and
     # I/O tier, so worker pytest/git storms still starve the resident gateway
-    # (t_14c130aa). Clamp QoS via exec-form taskpolicy; it keeps the pid.
+    # (t_14c130aa). Clamp QoS via exec-form taskpolicy; it keeps the pid. It
+    # follows the launcher, whose hook spawner must start unclamped (t_132b3fdd).
     darwin_prefix = _kb.worker_darwin_qos_prefix(cpu_priority_mode)
     # Module-form argv carries its import root to the worker (5392a83ccd) and
     # a Linux host wraps the worker in a restart-safe scope (eb28bc1bf7);
@@ -10508,7 +10536,7 @@ def _default_spawn(
         raise
     from gateway.systemd_scope import systemd_user_bus_env
     env = systemd_user_bus_env(env)
-    spawn_cmd = [*darwin_prefix, *limits_prefix, *cmd]
+    spawn_cmd = [*limits_prefix, *darwin_prefix, *cmd]
     _kb._log.info(
         "PHASE=worker_spawn task=%s profile=%s cpu_priority=%s nice=%s darwin_policy=%s nproc=%s",
         task.id,

@@ -1033,3 +1033,100 @@ class TestRealSSHBackend:
         assert _run(f"wc -c < {shlex.quote(path)}")["output"].strip() == str(len(content.encode()))
         read = json.loads(read_file_tool(path, task_id="ssh_test"))
         assert "beta: ünïcödé ✓" in read["content"], read
+
+
+# A stand-in for a mux client: "send fds failed" and rc 255 while FAKE_LOSE runs remain, else the command runs.
+_FAKE_SSH = """#!/usr/bin/env python3
+import os, subprocess, sys
+a, log = sys.argv[1:], None
+if "-O" in a:  # an environment's cleanup, not a command
+    sys.exit(0)
+while a[0].startswith("-"):
+    log = a[1] if a[0] == "-E" else log
+    a = a[2:]
+d = os.environ["FAKE_DIR"]
+with open(d + "/spawns", "a") as f:
+    f.write("x")
+if os.path.getsize(d + "/spawns") <= int(os.environ["FAKE_LOSE"]):
+    msg = "mm_send_fd: sendmsg(2): Message too long\\nmux_client_request_session: send fds failed\\n"
+    open(log, "a").write(msg) if log else sys.stderr.write(msg)
+    sys.exit(255)
+sys.exit(subprocess.run(["sh", "-c", " ".join(a[1:])]).returncode)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ssh ControlMaster")
+class TestCommandTheMuxClientNeverSent:
+    """t_3d2e8cc7: from 2026-12-22 the wrapped size of an ordinary 24-72 byte command fell just under macOS's
+    8192-byte unix socket buffer; ssh could not pass its descriptors to the master and exited 255 unrun."""
+
+    @pytest.fixture
+    def make_env(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(SSHEnvironment, "_establish_connection", lambda self: None)
+        monkeypatch.setattr(ssh_env.tempfile, "gettempdir", lambda: str(tmp_path))
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        def make(log_file=""):
+            env = SSHEnvironment(host="h", user="u", cwd=str(tmp_path), probe_only=True, log_file=log_file)
+            env._snapshot_ready = True
+            env.control_socket.touch()  # a master is up: this ssh will be its client
+            return env
+        return make
+
+    @pytest.fixture
+    def fake_ssh(self, monkeypatch, tmp_path):
+        bindir = tmp_path / "bin"
+        bindir.mkdir()
+        (bindir / "ssh").write_text(_FAKE_SSH)
+        (bindir / "ssh").chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+        monkeypatch.setenv("FAKE_DIR", str(tmp_path))
+        monkeypatch.setenv("FAKE_LOSE", "0")
+        return lambda: len((tmp_path / "spawns").read_text())
+
+    def test_no_command_length_ends_at_the_socket_buffer_edge(self, make_env, monkeypatch):
+        env, argvs = make_env(), []
+        monkeypatch.setattr(ssh_env, "_popen_bash", lambda cmd, *a, **k: argvs.append(cmd) or MagicMock())
+        for n in range(1, 3 * 8192, 16):
+            env._run_bash("x" * n)
+        sizes = [len(" ".join(argv[argv.index("u@h") + 1:])) for argv in argvs]
+        assert max(sizes) > 3 * 8192
+        assert [s for s in sizes if s % 8192 > 8192 - 1024] == []
+
+    def test_padding_never_pushes_a_command_past_the_argument_limit(self):
+        assert ssh_env._mux_padding(8100) == 92
+        assert ssh_env._mux_padding(128 * 1024 - 50) == 0
+
+    def test_padded_command_runs_unchanged(self, make_env, fake_ssh):
+        env = make_env()
+        for n in range(0, 8192, 511):
+            r = env.execute(f"printf '%s|' '{'y' * n}' 'a  b '", timeout=20)
+            assert (r["returncode"], r["output"]) == (0, "y" * n + "|a  b |")
+
+    @pytest.mark.parametrize("run_log", [True, False])
+    def test_lost_command_is_retried_once_and_runs_once(self, run_log, make_env, fake_ssh, monkeypatch, tmp_path):
+        monkeypatch.setenv("FAKE_LOSE", "1")
+        log = tmp_path / "run.log"
+        env = make_env(str(log) if run_log else "")
+        r = env.execute(f"echo ran | tee -a {tmp_path}/ran", timeout=20)
+        assert (r["returncode"], r["output"].strip(), fake_ssh()) == (0, "ran", 2)
+        assert (tmp_path / "ran").read_text() == "ran\n"
+        assert "ssh_not_started" not in r
+        assert not run_log or "send fds failed" in log.read_text()
+        assert list(env.control_dir.glob("*.log")) == []
+
+    def test_second_loss_says_the_command_never_started(self, make_env, fake_ssh, monkeypatch, tmp_path):
+        monkeypatch.setenv("FAKE_LOSE", "9")
+        r = make_env(str(tmp_path / "run.log")).execute("echo ran", timeout=20)
+        assert r["returncode"] == 255 and fake_ssh() == 2
+        assert "never started" in r["output"] and "Message too long" in r["output"] and "tried twice" in r["output"]
+        assert "ssh_not_started" not in r
+
+    def test_a_255_that_may_have_run_is_not_retried(self, make_env, fake_ssh, tmp_path):
+        """A sibling's loss in the shared run log, or the words in the command's own output, prove nothing."""
+        log = tmp_path / "run.log"
+        env = make_env(str(log))
+        lost = ssh_env._MUX_NOT_STARTED
+        r = env.execute(f"echo x >> {tmp_path}/ran; echo '{lost}' | tee -a {log}; exec sh -c 'exit 255'", timeout=20)
+        assert r["returncode"] == 255 and "never started" not in r["output"]
+        assert (tmp_path / "ran").read_text() == "x\n"

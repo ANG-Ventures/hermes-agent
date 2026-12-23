@@ -46,8 +46,10 @@ _LOOP_JUDGE_DEFER: contextvars.ContextVar[Optional[list]] = contextvars.ContextV
 
 def _goal_idle_wake_sub(prompt: str, mgr: Any, max_checkins: int) -> str:
     """Header sub-kind of a goal idle wake: ``check-in N/M`` for a counted check-in (N from the goal
-    state this wake just saved), else ``park expired`` (a timed park's deadline passed)."""
-    from hermes_cli.goals import GOAL_CHECKIN_PREFIX
+    state this wake just saved), ``report`` for a recurring-report wake, else ``park expired`` (a timed park's deadline passed)."""
+    from hermes_cli.goals import GOAL_CHECKIN_PREFIX, GOAL_REPORT_PREFIX
+    if str(prompt or "").startswith(GOAL_REPORT_PREFIX):
+        return "report"
     if str(prompt or "").startswith(GOAL_CHECKIN_PREFIX):
         n = getattr(getattr(mgr, "state", None), "idle_wakes", None)
         return f"check-in {n}/{max_checkins}" if isinstance(n, int) else "check-in"
@@ -480,6 +482,14 @@ class GatewayGoalsMixin:
                 await self._defer_goal_status_notice_after_delivery(
                     source, f"⏸ Goal paused — this turn failed ({_failed}) before the agent could answer. "
                     "Fix the error (see `hermes logs`), then /goal resume.")
+            return
+
+        # A recurring-report turn is not progress on the goal: judging its text could pause the goal on a
+        # "needs the owner" line or queue a turn per report. A person or an event drained into it is judged.
+        from hermes_cli.goals import GOAL_REPORT_PREFIX
+        if (str(getattr(event, "text", "") or "").startswith(GOAL_REPORT_PREFIX)
+                and not getattr(event, "_absorbed_person_input", False)
+                and not getattr(event, "_goal_chain_not_self", False)):
             return
 
         # A claimed event is constructed at dequeue. Only its original admission order

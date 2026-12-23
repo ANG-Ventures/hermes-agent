@@ -324,8 +324,11 @@ def read_pause_marker(board_dir) -> Optional[dict]:
         return None
 
 
-def _run_notify(argv: list[str]) -> bool:
+def _run_notify(argv: list[str], *, producer: str = "kanban-board") -> bool:
     """Fire notify.py out-of-agent. Best-effort by contract.
+
+    ``producer`` is the sender name notify.py books (``NOTIFY_PRODUCER``). The
+    default covers the other board modules that page through this helper.
 
     Returns whether the send exited 0, so a caller that latches "already
     announced" state can refuse to latch a page that never went out.
@@ -334,6 +337,7 @@ def _run_notify(argv: list[str]) -> bool:
         proc = subprocess.run(
             argv,
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=producer),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -438,6 +442,10 @@ def evaluate_board_budget(
     return False
 
 
+# One name for the pause page and its recovery line, so the two can be paired.
+_BUDGET_PRODUCER = "kanban-budget"
+
+
 def _page_paused(
     board: str, spend: float, ceiling: float, window: int, *, home=None,
 ) -> None:
@@ -453,7 +461,7 @@ def _page_paused(
         "Lift it: set kanban.budget.usd_per_24h higher (or null to disable) in "
         "config.yaml. Inspect: hermes kanban budget"
     )
-    _run_notify([sys.executable, script, "--sev", "warn", "--send", body])
+    _run_notify([sys.executable, script, "--sev", "warn", "--send", body], producer=_BUDGET_PRODUCER)
 
 
 def _page_recovered(
@@ -472,7 +480,8 @@ def _page_recovered(
             "--channel", "discord",
             "--target", RECOVERY_TARGET,
             "--send", body,
-        ]
+        ],
+        producer=_BUDGET_PRODUCER,
     )
 
 

@@ -370,7 +370,7 @@
   "hermes_cli/kanban_ops.py::_cmd_tail.tick": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1}},
   "hermes_cli/kanban_ops.py::_cmd_watch": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:task_events": 1}},
   "hermes_cli/kanban_ops.py::_cmd_watch.tick": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:task_events": 1, "read:tasks": 1}},
-  "hermes_cli/kanban_ops.py::_gc_remove_workspaces": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 3, "escape:_cleanup_worktree_workspace": 1}},
+  "hermes_cli/kanban_ops.py::_gc_remove_workspaces": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 2}},
   "hermes_cli/kanban_ops.py::_recent_local_starts": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "exec": 1, "read:task_events": 1, "read:task_runs": 1}},
   "hermes_cli/kanban_overlap.py::_linked_ids": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_links": 3}},
   "hermes_cli/kanban_overlap.py::find_overlaps": {"approved": "legacy-baseline", "findings": {"read:tasks": 1}},

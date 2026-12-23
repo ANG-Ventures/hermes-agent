@@ -239,7 +239,7 @@ def _tick_admitted(
 
         from hermes_cli import studio_agent_pause
         _scan = {} if scan_lane == "all" else {"lane": scan_lane}
-        if scan_lane != "script" and studio_agent_pause.state() is not None:
+        if scan_lane != "script" and studio_agent_pause.start_wait() is not None:
             _scan.update(hold_recurring_agents=True, hold_exempt=studio_agent_pause.exempt_cron_jobs())
         due_jobs = _sched.get_due_jobs(**_scan)
         report(TickOutcome.ADMITTED)

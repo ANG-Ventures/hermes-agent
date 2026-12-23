@@ -205,6 +205,8 @@ def _invoke_interrupted_session_end(agent, session_id, reason: str, **extra) -> 
         _invoke_hook(
             "on_session_end", session_id=session_id, completed=False, interrupted=True,
             model=getattr(agent, "model", None), platform=getattr(agent, "platform", None) or "cli",
+            # Without these Blackbox books a killed kanban worker's turn under no card (t_85db6ad8).
+            chat_id=getattr(agent, "_chat_id", None) or "", chat_name=getattr(agent, "_chat_name", None) or "",
             reason=reason, **extra,
         )
 

@@ -189,7 +189,8 @@ def _run_chrome_fallback_command(task_id: str, command: str, args: List[str], ti
     finally:
         # 5. Tear down the temporary Chrome session and its socket directory.
         try:
-            _run_tmp("close", [])
+            if not _session._host_daemon_absent(tmp_session):
+                _run_tmp("close", [])
         except Exception:
             pass
         shutil.rmtree(task_socket_dir, ignore_errors=True)

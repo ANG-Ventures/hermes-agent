@@ -172,6 +172,22 @@ def _register_scope(control_scope: str) -> str:
             'unset _vr_b _vr_c _vr_d _vr_f\n')
 
 
+# A mux client writes its request to the master's unix socket, then passes three descriptors over it.
+# macOS gives that socket an 8192-byte buffer: a request that all but fills it (or its last 8192-byte
+# part) leaves no room, sendmsg fails "Message too long", and ssh exits 255 before the master opens a
+# session. Measured: the last ~60 bytes below every multiple of 8192 (t_3d2e8cc7).
+_MUX_BUFFER = 8192
+_MUX_MARGIN = 1024  # kept free below each multiple; also covers what ssh adds (TERM, LANG, LC_*, headers)
+_MAX_REMOTE_ARG = 128 * 1024  # Linux MAX_ARG_STRLEN: the login shell gets the command as one argument
+_MUX_NOT_STARTED = "mux_client_request_session: send fds failed"
+
+
+def _mux_padding(request_bytes: int, margin: int = _MUX_MARGIN) -> int:
+    """Blanks to append so a request of about ``request_bytes`` ends clear of the socket buffer's edge."""
+    free = -request_bytes % _MUX_BUFFER
+    return free if 0 < free < margin and request_bytes + free < _MAX_REMOTE_ARG else 0
+
+
 def _run_pidfile(token: str) -> str:
     """Legacy shell path (``$HOME`` expands remotely), in a private 0700 directory."""
     return f"{_RUN_DIR}/{_RUN_MARK}{token}.pid"
@@ -386,6 +402,7 @@ class SSHEnvironment(BaseEnvironment):
     # cleanup() only closes the ControlMaster sockets: a nohup'd background job keeps running on
     # the host and the next execute() reconnects, so its poller still collects the real exit.
     cleanup_stops_processes = False
+    _mux_margin = _MUX_MARGIN
 
     def __init__(self, host: str, user: str, cwd: str = "~",
                  timeout: int = 60, port: int = 22, key_path: str = "",
@@ -479,13 +496,13 @@ class SSHEnvironment(BaseEnvironment):
         return flags
 
     def _build_ssh_command(self, extra_args: list | None = None, send_env: Iterable[str] = (),
-                           log_to_file: bool = False) -> list:
+                           log_file: str = "") -> list:
         send_env = tuple(sorted(send_env))
         cmd = ["ssh"]
-        if log_to_file and self.log_file:
+        if log_file:
             # The command path merges stderr into the tool result: ssh's own diagnostics
             # ("ControlSocket ... already exists") go to the log; the remote command's stderr stays.
-            cmd.extend(["-E", self.log_file])
+            cmd.extend(["-E", log_file])
         if _SSH_MULTIPLEX:
             cmd.extend(["-o", f"ControlPath={self._control_socket_for(send_env)}",
                         "-o", "ControlMaster=auto", "-o", "ControlPersist=300"])
@@ -692,14 +709,50 @@ class SSHEnvironment(BaseEnvironment):
         # Read XDG in POSIX sh, not the user's login shell or Bash startup files.
         # exec keeps the original SSH process group and the final argv is still the Bash script.
         dispatch = 'exec bash "$@" bash "${XDG_RUNTIME_DIR:-}"'
-        cmd = self._build_ssh_command(send_env=values, log_to_file=True) + [
-            "exec", "sh", "-c", shlex.quote(dispatch), "sh",
-            *bash_argv(shlex.quote(remote), login)[1:],
-        ]
+        remote_argv = ["exec", "sh", "-c", shlex.quote(dispatch), "sh", *bash_argv(shlex.quote(remote), login)[1:]]
+        # A client of a live master logs to its own file, so "never started" is read from this command's
+        # ssh and no sibling's. Whoever starts a master keeps the run log: the master writes there for life.
+        call_log = None
+        if _SSH_MULTIPLEX:
+            request = " ".join(remote_argv) + "".join(f"{k}={v}    " for k, v in values.items())
+            if pad := _mux_padding(len(request.encode("utf-8", "surrogateescape")), self._mux_margin):
+                remote_argv.append(" " * (pad - 1))  # ssh joins with a blank; the login shell drops them
+            if self._control_socket_for(tuple(sorted(values))).exists():
+                call_log = self.control_dir / f"{token}.log"
+        cmd = self._build_ssh_command(send_env=values, log_file=str(call_log or self.log_file)) + remote_argv
         client_env = client_env_with(values)
         proc = _popen_bash(cmd, stdin_data, env=client_env) if client_env is not None else _popen_bash(cmd, stdin_data)
-        proc._hermes_run_token = token
+        proc._hermes_run_token, proc._hermes_ssh_log = token, call_log
         return proc
+
+    def _take_ssh_log(self, proc) -> str:
+        """What this command's own ssh client logged, moved to the run log."""
+        path = getattr(proc, "_hermes_ssh_log", None)
+        if not isinstance(path, Path):
+            return ""
+        text = ""
+        with contextlib.suppress(OSError):
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            path.unlink()
+        if text and self.log_file:
+            with contextlib.suppress(OSError), open(self.log_file, "a", encoding="utf-8") as f:
+                f.write(text)
+        return text
+
+    def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
+        """Retry once a command that ssh never handed to its master: it did not run, so this cannot run it
+        twice. A second failure says so in the output (t_3d2e8cc7)."""
+        result = super().execute(command, cwd, **kwargs)
+        if result.pop("ssh_not_started", False):
+            self._mux_margin = 2 * _MUX_MARGIN  # ssh added more than expected: give the retry another length
+            recreated = result.get("environment_recreated")
+            result = super().execute(command, cwd, **kwargs)
+            if result.pop("ssh_not_started", False):
+                logger.warning("SSH: command not started on %s@%s, twice", self.user, self.host)
+                result["output"] += "\n[tried twice]"
+            if recreated:
+                result["environment_recreated"] = True
+        return result
 
     def _kill_process(self, proc):
         """Kill the REMOTE command's process group over a separate ssh (the ControlMaster when one is
@@ -740,12 +793,22 @@ class SSHEnvironment(BaseEnvironment):
         connection (master ended, host gone) while the remote command still runs; sshd sends a
         tty-less command no signal, so it would run on unowned (t_db3261ec). Kill its group and say
         so. With nothing left running the result says it was the command's own 255 or a dropped link."""
-        result = super()._wait_for_process(proc, timeout, **kwargs)
+        try:
+            result = super()._wait_for_process(proc, timeout, **kwargs)
+        finally:
+            ssh_log = self._take_ssh_log(proc)
+        if ssh_log and not self.log_file:  # no run log: ssh's own words stay in the result, as before
+            result["output"] = ssh_log + (result.get("output") or "")
         token = getattr(proc, "_hermes_run_token", None)
         output = result.get("output") or ""
         finished = self._cwd_marker in output or self._cwd_marker in result.get("control_lines", {})
         if (result.get("returncode") != 255 or not token or finished
                 or result.get("hermes_interrupted") or result.get("hermes_timed_out")):
+            return result
+        if _MUX_NOT_STARTED in ssh_log:
+            result["output"] = (f"[the command never started: ssh could not pass it to its open connection to "
+                                f"{self.user}@{self.host} (exit 255): {' / '.join(ssh_log.split(chr(10))).strip(' /')}]")
+            result["ssh_not_started"] = True
             return result
         killed = self._remote_group_kill(token, grace=True)
         if killed is False:

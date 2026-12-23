@@ -93,14 +93,14 @@ _AUTH_HEADER_RE = re.compile(
 _AUTH_GATE_RE = re.compile(r"uthorization", re.IGNORECASE)
 
 
-def redact_authorization_headers(text: str, mask) -> str:
-    """Mask Authorization credentials with ``mask``; references and placeholders stay."""
+def redact_authorization_headers(text: str, mask, spare=lambda m: False) -> str:
+    """Mask Authorization credentials with ``mask``; references, placeholders and what ``spare(match)`` names stay."""
     if not _AUTH_GATE_RE.search(text):  # cheapest gate over every casing
         return text
 
     def sub(m: re.Match) -> str:
         # The value class stops at a space, so ``$(gh auth token)`` is judged on the whole text.
-        if is_reference_value(m.group(3)) or (m.group(3).startswith("$(") and _reference_at(text, m.start(3))):
+        if spare(m) or is_reference_value(m.group(3)) or (m.group(3).startswith("$(") and _reference_at(text, m.start(3))):
             return m.group(0)
         return m.group(1) + (m.group(2) or "") + mask(m.group(3))
 

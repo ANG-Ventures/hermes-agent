@@ -1369,7 +1369,7 @@ class GatewaySessionCommandsMixin:
         self._release_running_agent_state(session_key)
         with self._telegram_topic_publication(source):
             new_entry = await self.async_session_store.switch_session(
-                session_key, target_id, preserve_prompt_pin=False,
+                session_key, target_id, preserve_prompt_pin=False, preserve_route_preferences=False,
             )
             if not new_entry:
                 return t("gateway.resume.switch_failed")
@@ -1538,7 +1538,8 @@ class GatewaySessionCommandsMixin:
             # chat) is never touched, so the original conversation stays live here.
             await self.async_session_store.get_or_create_session(dest_source)
         with self._telegram_topic_publication(dest_source):
-            new_entry = await self.async_session_store.switch_session(dest_key, new_session_id)
+            new_entry = await self.async_session_store.switch_session(
+                dest_key, new_session_id, preserve_route_preferences=False)
             try:
                 if new_entry and in_place:
                     await self._follow_telegram_topic_switch(dest_source, new_entry, reason="branch-command",

@@ -11,6 +11,7 @@ import errno
 import fnmatch
 import hashlib
 import itertools
+import inspect
 import json
 import logging
 import os
@@ -476,8 +477,8 @@ _STATUS_CACHE: dict = {}
 
 def _status_records(repo):
     """The one `git status` the residue proof reads (porcelain v1, every untracked + ignored entry,
-    submodules not ignored). Memoised per repo path for ONE preserve / remove_workspace_dir call
-    (cleared at their entry; a cache that outlived a completion would judge a later tree on stale
+    submodules not ignored). Memoised per repo path for ONE preserve call
+    (cleared at its entry; a cache that outlived a completion would judge a later tree on stale
     records): the per-repo completion path reads it for the dirty check, `_residue_only` and
     `_residue_nested_repo`, and one extra spawn per repo pushed `complete_task` past the spawn
     ceiling the ref-cost test pins (test_complete_is_not_starved_by_ref_count: < 45 for 60 heads)."""
@@ -487,26 +488,7 @@ def _status_records(repo):
         out = _git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored",
                    "--ignore-submodules=none").stdout.decode("utf-8", "surrogateescape")
         hit = _STATUS_CACHE[key] = [rec for rec in out.split("\0") if rec]
-        _STAT_CACHE[key] = _status_fingerprint(repo, hit)
     return hit
-
-
-_STAT_CACHE: dict = {}
-
-
-def _status_fingerprint(repo, recs):
-    """{path: (mtime_ns, size)} of every status entry, read with lstat (no spawn). A tracked file that was
-    already dirty and is edited AGAIN after the proof keeps its status line (` M x`) but not its mtime/size
-    (Prism 1717131e9d0a); the pre-rmtree re-check compares this alongside the records."""
-    out = {}
-    for rec in recs:
-        rel = rec[3:].rstrip("/")
-        try:
-            st = os.lstat(os.path.join(repo, rel))
-            out[rel] = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            out[rel] = None
-    return out
 
 
 def _residue_only(repo):
@@ -3490,7 +3472,6 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
     from hermes_cli.kanban_delegations_board import conn_is_delegations
 
     _STATUS_CACHE.clear()   # the residue status read lives for ONE preserve call, never across completions
-    _STAT_CACHE.clear()
     if conn_is_delegations(conn) and not cleanup:
         # A background unit's card works IN the session's cwd (a user's tree, often a home dir);
         # its output is the delegation registry record, never the directory's bytes.
@@ -4016,9 +3997,8 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
         raise _refusal(reason) from exc
 
 
-# "Does this clone hold commits no remote has?" (t_19c48fb7). ONE source, exec'd here for local callers
-# (kanban_reclaim) and spliced into _REMOTE_PROOF for the ssh probe. Unpushed BRANCH commits (plus any
-# `extra` revs, e.g. HEAD) are stranded. A tag is stranded only when its commit is off every remote AND
+# "Does this clone hold commits no remote has?" (t_19c48fb7), spliced into _REMOTE_PROOF for the ssh probe.
+# Unpushed BRANCH commits (plus any `extra` revs, e.g. HEAD) are stranded. A tag is stranded only when its commit is off every remote AND
 # the remote does not advertise that same tag: `rev-list --tags --not --remotes` alone read a clean
 # clone as stranded whenever origin carries a tag on no branch (courierwatch-v1, port_stranded on
 # t_6e7909d1/t_a982e7eb). `git(d,*args)->str` must raise on failure: unreadable remote tags = unknown,
@@ -4029,20 +4009,18 @@ def stranded(git,d,extra=()):
  if not git(d,'rev-list','--tags','--not','--remotes').strip(): return ''
  seen=set()
  for r in git(d,'remote').split():
-  try: seen|={tuple(l.split('\t')) for l in git(d,'ls-remote','--tags',r).splitlines()}
+  try: seen|={tuple(l.split('\t')) for l in git(d,'ls-remote','--tags','--',r).splitlines()}
   except Exception: raise RuntimeError('remote tags unreadable: stranded work unknown')
  own=[n for s,n in (l.split(' ',1) for l in git(d,'for-each-ref','--format=%(objectname) %(refname)','refs/tags').splitlines()) if (s,n) not in seen]
  if own and git(d,'rev-list',*own,'--not','--remotes').strip(): return 'local commits not on any remote'
  return ''
 '''
-exec(_STRANDED_SRC)
 
-
-# The remote deleter's proof, shipped as ONE argv over ssh. Linux caps one argv string at MAX_ARG_STRLEN
+# The hand-over probe's proof (kanban_worktree_port.probe_clone), shipped as ONE argv over ssh. It answers, it
+# never removes: removal goes by git_hold below. Linux caps one argv string at MAX_ARG_STRLEN
 # (128 KiB); the test pins it < 8 KB so it stays reviewable (t_f47e4e3f: a 64 KB argv ran on ace-media, ci-box and
 # fleet-nas; the fleet-nas seccomp note is middlewared's cron exec filter, not an argv length limit).
-# Only independently durable CLEAN repositories (or an empty dir) may be removed remotely. Untracked
-# scratch/dirty work is held, never mistaken for the Studio's empty copy of the same path. Dirt that is
+# Only independently durable CLEAN repositories (or an empty dir) pass. Dirt that is
 # all residue (R/F == _RESIDUE_DIRS/_RESIDUE_FILES, untracked or ignored, no hidden-edit flag) is clean.
 # HEAD durability (t_3af8cae9, t_f47e4e3f): the clone must have no alternates, grafts, refs/replace, shallow file
 # or partial-clone setting, and EVERY remote's effective url must be GitHub (G; never shallow, cannot borrow this
@@ -4054,14 +4032,11 @@ exec(_STRANDED_SRC)
 # (hermes-home advertises ~1,200; fetching them all cost 6 s of 12).
 # Refuse, don't model: those shapes change what rev-list calls an ancestor (Prism 4ad6b4e63f59, 051b2f1f71e3).
 # A refs/replace ref holds even at an exact tip: its target may live only here (Prism b6d2f9d152e3).
-# Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists; before the delete, a process
-# whose cwd is in the tree (/proc, else lsof; one another account owns is not visible; no cwd read at all = held).
+# Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists.
 # Also held (t_e115e535): a rebase, am or autostash merge in progress (no ref names its autostash); a core.worktree
 # that points elsewhere (status then never looks at this tree); a ref to a blob or tree (N: rev-list skips it) that no
-# remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
-# /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
-# caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
-_REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
+# remote advertises.
+_REMOTE_PROOF = r'''import os,sys,subprocess,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
 from pathlib import Path
@@ -4081,12 +4056,12 @@ def git(repo,*args,i=None):
   if t:raise E('unsupported:'+k)
  n=git(d,'remote').split();w=''
  for r in n:
-  if not git(d,'ls-remote','--get-url',r).startswith(G):raise E('unsupported:remote_not_github')
+  if not git(d,'ls-remote','--get-url','--',r).startswith(G):raise E('unsupported:remote_not_github')
  T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
  N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
  for r in n:
   try:
-   a=[l.split('\t')for l in git(d,'ls-remote',r).splitlines()]
+   a=[l.split('\t')for l in git(d,'ls-remote','--',r).splitlines()]
    K|=T&{s for s,_ in a};N-={s for s,_ in a}
    if not N and T<=K:return 1
    m=[s for s,x in a if x.startswith('refs/heads/')]
@@ -4094,7 +4069,7 @@ def git(repo,*args,i=None):
    c=0
    for t in([],[s for s,x in a if x=='HEAD'],m):
     t=sorted(set(t)-k)
-    if t:git(d,'fetch','-q','--no-tags','--no-write-fetch-head',r,*t);k|=set(t)
+    if t:git(d,'fetch','-q','--no-tags','--no-write-fetch-head','--',r,*t);k|=set(t)
     elif c:continue
     c=1;K|=k
     if K and git(d,'rev-list','--count','--stdin',i=''.join(s+'\n'for s in[*T,*('^'+s for s in K)]))=='0\n'and not N:return 1
@@ -4139,69 +4114,110 @@ def prove(d):
  for f in d.iterdir():
   if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
   prove(f)
-def unq(l):
- if l[:1]!=b'"':return l
- try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
- except Exception:return l.strip(b'"')
-def lent(p):
- for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
-  for s in('*/','*/*/','*/*/*/'):
-   A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
-   for g in w.glob(s+'.git'):
-    if not g.is_file():continue
-    try:
-     D=g.parent/os.fsdecode(g.read_bytes())[8:].rstrip('\r\n')
-     if os.path.isfile(D/'commondir'):D/=os.fsdecode((D/'commondir').read_bytes()).rstrip('\r\n')
-    except FileNotFoundError:continue
-    a=D/'objects/info/alternates'
-    if os.path.exists(a):A.append(a)
-   for a in A:
-    try:L=[os.fsdecode(unq(l))for l in a.read_bytes().split(b'\n')]
-    except FileNotFoundError:continue
-    if any((os.path.realpath(a.parents[1]/l)+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
-def busy(p):
- c=[]
- if os.path.isdir('/proc/self'):
-  for x in os.listdir('/proc'):
-   try:
-    if x.isdigit():c.append(os.readlink('/proc/'+x+'/cwd'))
-   except OSError:pass
- else:c=[l[1:] for l in os.fsdecode(subprocess.run(['lsof','-w','-d','cwd','-Fn'],capture_output=True,timeout=12).stdout).splitlines() if l[:2]=='n/']
- if not c:raise E('live process check failed')
- if any((x+'/').startswith(str(p)+'/') for x in c):raise E('a live process works in this tree')
 try:
  prove(p)
- if sys.argv[2:]==['check']:
-  print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
-  sys.exit(0)
- lent(p)
- busy(p)
- shutil.rmtree(p)
- print('removed')
+ print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
 except Exception as e:
  print(str(e),file=sys.stderr); sys.exit(13)
 '''
 
 
-def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False, remote_host=None,
-                         remote_root=None, reclaimed=None):
+def git_hold(root):
+    """Why ``root`` holds git data (or cannot be read to tell), else None. Reads file names only.
+
+    The rule for every removal (operator ruling on t_75cd16e1): a tree with any git data stays,
+    pushed or not, and no git command runs in it to decide that. A proof built on git both missed work (side
+    branches, tags, stashes) and ran programs the checkout names (fsmonitor, a filter, a remote called
+    ``--upload-pack=...``). Same rule as hermes-home scripts/worker-host-scratch-retention.py. Pool hosts
+    run this function's source: use nothing but os and builtins."""
+    def fail(exc):
+        raise exc
+
+    try:
+        for here, dirs, files in os.walk(root, onerror=fail):
+            dot = os.path.join(here, ".git")
+            rel = os.path.relpath(here, root)
+            # uv drops an EMPTY .git file in its cache dirs: no git data.
+            if os.path.lexists(dot) and (".git" in dirs or os.path.islink(dot) or os.lstat(dot).st_size):
+                return f"git checkout: {rel}"
+            if "objects" in dirs and ("refs" in dirs or "HEAD" in files or "packed-refs" in files):
+                return f"bare git repository: {rel}"
+            store = next((f for f in files if f.endswith((".bundle", ".pack"))), None)
+            if store:
+                return f"git objects: {os.path.join(rel, store)}"
+    except OSError as exc:
+        return f"unreadable: {exc}"
+    return None
+
+
+# The pool-host deleter, one argv over ssh: the same git_hold, then empty directories only. Any file, link or
+# socket holds the tree (nothing on that host has saved it), and rmdir cannot remove what it did not expect.
+_REMOTE_REMOVE = "import os, subprocess, sys\n" + inspect.getsource(git_hold) + r'''
+def busy(p):
+    cwds = []
+    if os.path.isdir('/proc/self'):
+        for x in os.listdir('/proc'):
+            try:
+                if x.isdigit():
+                    cwds.append(os.readlink('/proc/' + x + '/cwd'))
+            except OSError:
+                pass
+    else:
+        out = subprocess.run(['lsof', '-w', '-d', 'cwd', '-Fn'], capture_output=True, timeout=12).stdout
+        cwds = [l[1:] for l in os.fsdecode(out).splitlines() if l[:2] == 'n/']
+    if not cwds:
+        return 'live process check failed'
+    if any((c + '/').startswith(p + '/') for c in cwds):
+        return 'a live process works in this tree'
+
+p = sys.argv[1]
+if not os.path.isabs(p) or os.path.realpath(p) != p:
+    sys.exit(12)
+if not os.path.lexists(p):
+    sys.exit(0)
+try:
+    held = git_hold(p)
+    if not held and any(files or any(os.path.islink(os.path.join(d, x)) for x in dirs) for d, dirs, files in os.walk(p)):
+        held = 'unpreserved scratch files'
+    held = held or busy(p)
+    if not held:
+        for _d, dirs, _files, fd in os.fwalk(p, topdown=False):  # by handle: a parent swapped for a link leads nowhere
+            for x in dirs:
+                os.rmdir(x, dir_fd=fd)
+        os.rmdir(p)
+except Exception as exc:
+    held = f'removal failed: {exc}'
+if held:
+    print(held, file=sys.stderr)
+    sys.exit(13)
+'''
+
+
+def local_hold(workspace):
+    """:func:`git_hold`, plus files here that a repository ABOVE the tree tracks. Only that second question asks
+    git, in a tree already known to hold no git data, so git reads nothing the workspace supplies."""
+    return git_hold(workspace) or (
+        "an enclosing repository tracks files here" if _repos(workspace) else None)
+
+
+def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, reclaimed=None):
     """The only Kanban directory deleter: inspect the exact target, then remove.
 
+    A tree that holds any git data is kept, here (:func:`local_hold`) and on a pool host (``_REMOTE_REMOVE``);
+    an operator removes it by hand.
     Board hard-delete may remove only empty workspace/attachment storage. Archive
     a board with retained work instead: deleting its recovery artifacts would
-    defeat survivorship. Linked worktrees retain Git's no-force dirty check.
+    defeat survivorship.
 
     ``reclaimed`` (t_83c38f7b) is a capture :mod:`hermes_cli.kanban_reclaim` stored and verified as
     attachments on a done card. It stands in for the survivor proof: the tree is re-planned and must
     still match the capture's fingerprint, the survivor row records ``reclaimed:<attachment id>``,
     and one ``workspace_reclaimed`` event names the attachments and the bytes freed.
     """
-    _STATUS_CACHE.clear()   # fresh status for this deletion decision (see _status_records)
-    _STAT_CACHE.clear()
     try:
         if reclaimed is not None:
             from hermes_cli import kanban_reclaim
-            if conn is None or remote_host is not None or worktree_root is not None or board:
+            if conn is None or remote_host is not None or board:
                 raise SurvivorUnavailable("survivor_unavailable: reclaim held (needs a local scratch tree "
                                           "and a task connection)")
             workspace = Path(path).expanduser().resolve(strict=True)
@@ -4215,8 +4231,7 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
             import shlex
             from hermes_cli.kanban_worker_pool import _ssh_argv
             proc = subprocess.run(
-                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))
-                          + (' ' + shlex.quote(remote_root) if remote_root else '')),
+                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_REMOVE) + ' ' + shlex.quote(str(path))),
                 capture_output=True, text=True, encoding="utf-8", timeout=60, stdin=subprocess.DEVNULL,
                 cwd=_ext.neutral_cwd(),
             )
@@ -4228,7 +4243,7 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
         workspace = Path(path).expanduser().resolve(strict=True)
         if not workspace.is_dir():
             raise SurvivorUnavailable("survivor_unavailable: deletion target is not a directory")
-        if (not board and worktree_root is None and conn is not None
+        if (not board and conn is not None
                 and next(workspace.iterdir(), None) is None and _no_repository_recorded(conn, task_id)):
             # An EMPTY tree that never recorded a repository (bases {}) holds
             # no bytes a survivor could vouch for, so no survivor claim is
@@ -4247,51 +4262,35 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
                     raise
         if board:
             if any(p.exists() and any(p.iterdir()) for p in
-                   (workspace / "workspaces", workspace / "attachments")) or _repos(workspace):
+                   (workspace / "workspaces", workspace / "attachments")) or local_hold(workspace):
                 raise SurvivorUnavailable("survivor_unavailable: board has retained work; archive instead")
         elif conn is None:
-            # Legacy direct worktree callers have no task connection. Never
-            # capture to an invented task: allow only independently durable refs.
-            repos = _repos(workspace)
-            if not repos or any(
-                (_git(repo, "status", "--porcelain", "--untracked-files=all").stdout
-                 and not _residue_only(repo))
-                or not _remote_survivor(repo, _git(repo, "rev-parse", "HEAD").stdout.decode().strip(),
-                                        list(_published_refs(repo, workspace)))
-                for repo in repos
-            ):
-                raise SurvivorUnavailable("survivor_unavailable: no task connection or durable ref")
+            # Never capture to an invented task.
+            raise SurvivorUnavailable("survivor_unavailable: no task connection")
         else:
             if _attachment_dir(conn, task_id).resolve().is_relative_to(workspace):  # noqa: root-equality -- equality refuses deletion too
                 raise SurvivorUnavailable("survivor_unavailable: recovery storage inside deletion target")
-            preserve(conn, task_id, cleanup=True, workspace=workspace)
-            push_unpushed_survivor(conn, task_id, workspace)
-            # Prism 1ad439690afa: the capture + push took time after the proof's status read. Re-read
-            # every repository ONCE more, uncached, right before the bytes go, and compare it to what
-            # the capture saw: a NEW or CHANGED entry is work that landed after the proof (the captured
-            # dirt itself is covered by the patch just preserved, so equality is the test, not residue).
-            before = {k: list(v) for k, v in _STATUS_CACHE.items()}
-            before_fp = dict(_STAT_CACHE)
-            _STATUS_CACHE.clear()
-            _STAT_CACHE.clear()
-            for repo in _repos(workspace):
-                k = os.fspath(repo)
-                seen = before.get(k)
-                if seen is not None and (_status_records(repo) != seen or _STAT_CACHE.get(k) != before_fp.get(k)):
-                    raise SurvivorUnavailable(
-                        "survivor_unavailable: workspace changed after its proof "
-                        f"({str(repo.relative_to(workspace)) or '.'})")
-        if worktree_root is not None:
-            # Preserve upstream's handle-release retry, still without --force.
-            result = _git(worktree_root, "worktree", "remove", str(workspace), check=False)
-            if result.returncode:
-                import time
-                time.sleep(0.1)
-                result = _git(worktree_root, "worktree", "remove", str(workspace), check=False)
-            if result.returncode:
-                raise SurvivorUnavailable("survivor_unavailable: git refused workspace removal")
-        else:
-            shutil.rmtree(workspace)  # noqa: gate-dominance -- caller gates liveness; branches above refuse missing survivor proof
+            held = git_hold(workspace)
+            if held:
+                task = kb.get_task(conn, task_id)
+                if task is not None and task.status != "done":
+                    # The tree stays whatever this finds. A card that leaves the board without completing had
+                    # no capture yet, so save and push its unpublished work once (t_dadfedb2).
+                    try:
+                        preserve(conn, task_id, cleanup=True, workspace=workspace)
+                        push_unpushed_survivor(conn, task_id, workspace)
+                    except SurvivorUnavailable as exc:
+                        _log.info("kanban survivor: held workspace of %s not captured: %s", task_id, exc)
+            else:
+                preserve(conn, task_id, cleanup=True, workspace=workspace)
+                held = local_hold(workspace)   # read last: a clone made while the capture ran counts
+            if held:
+                try:
+                    stored = _state(conn, task_id)[1]   # an earlier, more specific hold stays the reason
+                except ValueError:   # malformed row
+                    stored = None
+                raise SurvivorUnavailable(stored or f"survivor_unavailable: workspace held: {held}")
+        shutil.rmtree(workspace)  # noqa: gate-dominance -- caller gates liveness; branches above refuse missing survivor proof
         return True
     except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
         reason = str(exc) if isinstance(exc, SurvivorUnavailable) else "survivor_unavailable: removal failed"

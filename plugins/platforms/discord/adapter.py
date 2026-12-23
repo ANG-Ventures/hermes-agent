@@ -1176,6 +1176,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in {"true", "1", "yes", "on"}
 
 
+from plugins.platforms.discord import ask_buttons
 from plugins.platforms.discord.adapter_media import DiscordMediaMixin, files_not_the_senders, replied_files_for_turn
 from plugins.platforms.discord.standalone_rest import (
     ERROR_BODY_LIMIT_BYTES as _DISCORD_STANDALONE_ERROR_BODY_LIMIT_BYTES, api_url as _rest_url,
@@ -1378,6 +1379,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from hermes_constants import get_hermes_home
         from plugins.platforms.discord.recovery import DiscordRecoveryStore
         self._discord_recovery_store = DiscordRecoveryStore(get_hermes_home())
+        self._asks_dir = get_hermes_home() / "gateway" / "asks"  # ask_buttons.py: one file per open question message
         # Dedup cache: Discord RESUME replays events after reconnects.
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
@@ -1635,6 +1637,10 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             @self._client.event
             async def on_message_delete(message: DiscordMessage):
                 await adapter_self._on_platform_message_delete(message)
+
+            @self._client.event
+            async def on_interaction(interaction):
+                await ask_buttons.handle_interaction(adapter_self, interaction)
 
             @self._client.event
             async def on_thread_create(thread):
@@ -6984,6 +6990,27 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return send_kwargs, view
         return await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
 
+    async def send_ask(
+        self, chat_id: str, questions: List[dict], *, source, session_key: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        """``clarify(wait=false)``: buttons that never expire (``ask_buttons.py``). Irreversible
+        questions, and every question when buttons cannot be used, get the typed form."""
+        typed = [q for q in questions if q["irreversible"]]
+        tappable = [q for q in questions if not q["irreversible"]]
+        result = SendResult(success=True)
+        if tappable:
+            sent = await ask_buttons.send(
+                self, chat_id, tappable, source=source, session_key=session_key, metadata=metadata)
+            if sent is None:
+                typed = questions
+            else:
+                result = sent
+        if typed:
+            result = await super().send_ask(
+                chat_id, typed, source=source, session_key=session_key, metadata=metadata)
+        return result
+
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
         metadata: Optional[dict[str, Any]] = None,
@@ -8452,8 +8479,9 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
             _env_default(env_key, str(discord_cfg[key]).lower())
     # discord.slash_commands (all | none | list) is per profile: seed extra,
     # never process-global env, so a multiplexed profile keeps its own scope.
-    if "slash_commands" in discord_cfg:
-        seeded_extra["slash_commands"] = discord_cfg["slash_commands"]
+    for key in ("slash_commands", "ask_buttons", "ask_owner_id"):
+        if key in discord_cfg:
+            seeded_extra[key] = discord_cfg[key]
     backfill_cfg = discord_cfg.get("missed_message_backfill")
     if isinstance(backfill_cfg, dict):
         seeded_extra["missed_message_backfill"] = dict(backfill_cfg)

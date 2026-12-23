@@ -54,3 +54,52 @@ def test_reset_session_still_drops_persisted_model_override(store):
     assert fresh is not None and fresh.is_fresh_reset
     assert fresh.model_override is None
     assert store.get_model_override(key) is None
+
+
+IDENTITY = {"model": "nous/hermes-4", "provider": "nous", "api_mode": "chat_completions"}
+REASONING = {"enabled": True, "effort": "high"}
+
+
+def _stateful_key(store):
+    from datetime import datetime
+    key = _pinned_key(store)
+    entry = store._entries[key]
+    entry.model_override_identity = dict(IDENTITY)
+    entry.reasoning_override = dict(REASONING)
+    entry.metadata["slack_watermark"] = "17.5"
+    entry.had_any_turn = True
+    entry.last_served_identity = {"model": "nous/hermes-4", "provider": "nous"}
+    entry.user_stopped_at, entry.user_stopped_boot_id = datetime(2026, 1, 1), "boot"
+    entry.user_stopped_message_id = 7
+    entry.last_prompt_tokens = 9000
+    entry.route_known = {"intended": {}}
+    return key
+
+
+def test_repoint_keeps_chat_state_and_drops_transcript_state(store):
+    key = _stateful_key(store)
+    before = store._entries[key]
+    after = store.switch_session(key, "other_session_id")
+    for name in ("model_override_identity", "reasoning_override", "metadata", "had_any_turn",
+                 "last_served_identity", "user_stopped_at", "user_stopped_boot_id",
+                 "user_stopped_message_id"):
+        assert getattr(after, name) == getattr(before, name), name
+    # These describe the outgoing transcript, not the chat.
+    assert after.last_prompt_tokens == 0
+    assert after.route_known is None
+
+
+def test_handoff_keeps_preferences_but_not_the_stop_marker(store):
+    after = store.switch_session(_stateful_key(store), "cli_session", preserve_prompt_pin=False)
+    assert after.model_override_identity == IDENTITY
+    assert after.reasoning_override == REASONING
+    assert after.user_stopped_at is None
+    assert after.metadata == {}
+
+
+def test_resume_boundary_keeps_neither(store):
+    after = store.switch_session(_stateful_key(store), "resumed", preserve_prompt_pin=False,
+                                 preserve_route_preferences=False)
+    assert after.model_override_identity is None
+    assert after.reasoning_override is None
+    assert after.user_stopped_at is None

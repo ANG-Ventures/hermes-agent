@@ -133,7 +133,7 @@ def _browser_test_leaves_no_process(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_agent_browser(request):
+def _no_real_agent_browser(request, monkeypatch):
     """A unit test must never spawn the host's real agent-browser.
 
     The real-profile session drops the daemon idle timeout on purpose, so a test that reaches
@@ -141,14 +141,16 @@ def _no_real_agent_browser(request):
     never exits (t_6bf3a00e). Discovery raises FileNotFoundError, which every caller already
     treats as "not installed"; tests that patch ``_find_agent_browser`` themselves still win,
     and tests of discovery itself opt in with ``@pytest.mark.real_agent_browser``.
+
+    Patched through the test's own ``monkeypatch``: it is set up before this fixture, so a separate
+    patch is lifted first and a test's own ``_find_agent_browser`` patch then restores ``_refuse``
+    for the rest of the process (t_5c132fd9).
     """
     if request.node.get_closest_marker("real_agent_browser"):
-        yield
         return
     try:
         from tools import browser_tool_install as bt_install
     except Exception:
-        yield
         return
 
     def _refuse(*_a, **_kw):
@@ -157,8 +159,7 @@ def _no_real_agent_browser(request):
             "patch _find_agent_browser or mark the test real_agent_browser"
         )
 
-    with patch.object(bt_install, "_find_agent_browser", _refuse):
-        yield
+    monkeypatch.setattr(bt_install, "_find_agent_browser", _refuse)
 
 
 @pytest.fixture(autouse=True)

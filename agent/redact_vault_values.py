@@ -92,7 +92,9 @@ def register_credential_redaction_value(name: str, value) -> None:
             _vault_bucket_add_locked(scope, _redaction_forms(displaced))
 
 
-_EXACT_OFF = contextvars.ContextVar("redact_exact_off", default=False)  # set only by egress_rules (t_a8b33652)
+# Set only by agent.redact.egress_rules, which decides and never masks: the exact-value masks are off (t_a8b33652) and a
+# match of a harmless shape is spared (t_9ab6df44, "harmless shapes" in agent.redact). Everywhere else every match is masked.
+_JUDGING = contextvars.ContextVar("redact_judging", default=False)
 
 
 def vault_values(scope: str, min_fill: int = 0) -> tuple[str, ...]:
@@ -109,7 +111,7 @@ def redact_registered_vault_values(text: str) -> str:
     """Exact-substring scrub of every vault secret / configured credential registered for the current profile,
     every value served this session, and every never-print op-cache value (t_68a28e58). Valid JSON in stays
     valid JSON out, and a value written with JSON escapes is still found (``_exact_json_guard``)."""
-    if not isinstance(text, str) or not text or _EXACT_OFF.get():
+    if not isinstance(text, str) or not text or _JUDGING.get():
         return text
     return _exact_json_guard(text)
 

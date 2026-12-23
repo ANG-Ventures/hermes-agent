@@ -822,18 +822,7 @@ def _gc_remove_workspaces(rows, scratch_root: Path, remote_hosts: dict) -> int:
                 ):
                     removed_ws += 1
         if row["workspace_kind"] == "worktree":
-            # Backstop for worktrees that escaped the completion/archive hook.
-            # Same safety predicate: only clean, fully-pushed worktrees go;
-            # liveness + audit run inside the worktree lane too (t_63fb42f9).
-            wt_path = row["workspace_path"]
-            if wt_path and Path(wt_path).is_dir():
-                with kbc.connect_closing() as conn:
-                    kbw._cleanup_worktree_workspace(
-                        row["id"], wt_path, row["branch_name"], conn=conn, reason="gc_archived",
-                    )
-                if not Path(wt_path).is_dir():
-                    removed_ws += 1
-            continue
+            continue   # git data: never removed automatically (t_75cd16e1)
         if row["workspace_kind"] != "scratch":
             continue
         path = Path(row["workspace_path"] or (scratch_root / row["id"]))

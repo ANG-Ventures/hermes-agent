@@ -636,6 +636,8 @@ _SPECS = [
     ], aliases=["ls"], help="List tasks"),
     _cmd("show", [_TASK_ID, _json_flag(), *_run_state_args("filter listed runs by task_runs column")],
          help="Show a task with comments + events"),
+    _cmd("cost", [_TASK_ID],
+         help="Read-only: tokens and list-price dollars per run of a card, from the Blackbox records"),
     _cmd("locate", [_TASK_ID],
          help="Print the board holding a card: '<slug>\\t<db_path>' (rc 2 + CARD_NOT_FOUND / "
               "CARD_AMBIGUOUS / BOARD_UNREADABLE on stderr; never guesses)"),
@@ -1082,7 +1084,12 @@ _SPECS = [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",
              help="Permanently delete already-archived task ids from the board"),
-    ], help="Archive one or more tasks"),
+        _arg("--reparent", metavar="CARD",
+             help="Cards waiting on an archived card wait on this open card instead"),
+        _arg("--release-children", action="store_true",
+             help="Let cards waiting on an archived card stop waiting for it (they may dispatch at once)"),
+    ], help="Archive one or more tasks (refused while an open card waits on one, unless "
+            "--reparent or --release-children)"),
     _cmd("tail", [_TASK_ID, _arg("--interval", type=float, default=1.0)], help="Follow a task's event stream"),
     _cmd("dispatch", [
         _arg("--dry-run", action="store_true", help="Don't actually spawn processes; just print what would happen"),

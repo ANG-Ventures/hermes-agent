@@ -355,7 +355,7 @@ class TestRekeyProfileState:
             stale = restore_policy(receipt["policy"])
             adapter = SimpleNamespace(policies={"local-a": stale})
             runner = SimpleNamespace(
-                session_store=SimpleNamespace(_routing_persistence=None, _routing_home=root,
+                session_store=SimpleNamespace(_routing_persistence=None, _routing_home=root, _ensure_loaded=lambda: None,
                                               rekey_profile_routing=lambda o, n: 0),
                 _profile_adapters={new_name: {Platform.LOCAL: adapter}},
                 adapters={},
@@ -414,3 +414,20 @@ class TestRekeyProfileState:
                 loop.close()
         finally:
             be.close()
+
+
+def test_profile_named_main_leaves_default_routes_alone(store, db):
+    """``main`` owns ``agent:main~:``; ``agent:main:`` is the default profile's live conversations."""
+    for key in ("agent:main:feishu:dm:a", "agent:main~:feishu:dm:b"):
+        db._write_sql("INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
+                      "VALUES ('s', ?, '{}', 0)", (key,))
+
+    def keys():
+        return {r[0] for r in db._read_all("SELECT session_key FROM gateway_routing")}
+
+    assert _rekey(store, "main", "x")["gateway_routing"] == 1
+    assert keys() == {"agent:main:feishu:dm:a", "agent:x:feishu:dm:b"}
+    _rekey(store, "x", "main")
+    assert keys() == {"agent:main:feishu:dm:a", "agent:main~:feishu:dm:b"}
+    assert store.profile_identity.purge_profile("main").as_dict()["gateway_routing"] == 1
+    assert keys() == {"agent:main:feishu:dm:a"}

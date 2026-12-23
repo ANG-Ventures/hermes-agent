@@ -45,6 +45,8 @@ from typing import Any, Callable, Optional
 
 import psutil
 
+from hermes_cli._startup_fast import project_root_str
+
 _log = logging.getLogger(__name__)
 
 #: Fraction of the inherited RLIMIT_NPROC soft limit a worker tree may use.
@@ -193,6 +195,9 @@ def chain_preexec(*fns: Optional[Callable[[], None]]) -> Optional[Callable[[], N
 # tools.spawn_nofork fall back to _posixsubprocess.fork_exec, a real fork of the
 # multi-GB gateway on macOS (incident 2026-11-11 19:16 PST). Every step is
 # best-effort, as in the preexec it replaces. argv: <nproc|-> <nice> -- <cmd...>
+# Before it lowers itself it starts agent/shell_hook_spawner.py, still at the dispatcher's
+# priority, so the worker's hook servers do not inherit the nice (t_132b3fdd).
+_HOOK_SPAWNER = os.path.join(project_root_str(), "agent", "shell_hook_spawner.py")
 _WORKER_LIMITS_LAUNCHER = (
     "import os,sys\n"
     "n,nice=sys.argv[1],int(sys.argv[2]);cmd=sys.argv[4:]\n"
@@ -203,6 +208,12 @@ _WORKER_LIMITS_LAUNCHER = (
     "  resource.setrlimit(R,(min(L,h),h))\n"
     " except Exception:pass\n"
     "if nice>0:\n"
+    " try:\n"
+    "  import socket;a,b=socket.socketpair();b.set_inheritable(True)\n"
+    f"  os.posix_spawn(sys.executable,[sys.executable,'-I','-S',{_HOOK_SPAWNER!r},str(b.fileno())],os.environ)\n"
+    "  b.close();a.set_inheritable(True)\n"
+    "  os.environ['HERMES_HOOK_SPAWNER']=f'{os.getpid()}:{a.fileno()}'\n"
+    " except Exception:pass\n"
     " try:os.setpriority(os.PRIO_PROCESS,0,nice)\n"
     " except Exception:pass\n"
     " try:os.sched_setscheduler(0,os.SCHED_IDLE,os.sched_param(0))\n"

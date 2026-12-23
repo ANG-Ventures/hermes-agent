@@ -302,6 +302,8 @@ def _format_batch_delegation(evt: dict, deleg_id: str, completed_at: float) -> s
         "moved on since dispatching — act on these or re-dispatch if things have changed. If you are still waiting "
         "on siblings, end your turn after acting on this one.",
         completed_at, with_goal=False)
+    if evt.get("placement_warning"):
+        lines.insert(1, str(evt["placement_warning"]))
     lines[-1] += f"   Total duration: {evt.get('total_duration_seconds', evt.get('duration_seconds', '?'))}s"
     lines += _recovery_lines(evt)
     if evt.get("stalled_after_quiet_seconds") is not None and any(r.get("status") in _STOPPED for r in results):

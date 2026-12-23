@@ -46,7 +46,7 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
-from agent.relay_lanes import is_relay_backed
+from agent.relay_lanes import SEAT_PIN_RE as _PINNED_CLAUDE_PROVIDER_RE, is_relay_backed
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
@@ -173,12 +173,6 @@ _PINNED_PROVIDER_KEYS = {
 
 
 XAI_SUB_PREFIX_LEN = 8  # usage meter key = OIDC sub[:8] lowercase (registry.xai_key)
-
-
-# Lane-grammar PINNED face x (plugins/model-providers/lane-names.json): one sub per N.
-# Mirrors hermes-home scripts/subs_data/registry.py _PINNED_LANE_RE (t_f2fc31f6:
-# claude-dtlx-N went live 2026-10-02 and recorded NULL under the old [ab]px form).
-_PINNED_CLAUDE_PROVIDER_RE = re.compile(r"^claude-(?:a|b[thsa]?|d[ths]?)[pl]x[fs]?-\d+$")
 
 
 _POOL_SUB_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -4492,7 +4486,7 @@ def _announce_fallback_switch(
         # Same-error re-failover backoff (t_7f2ced0d): reads the pending
         # error before build_row consumes it. A return that re-failed with
         # the identical error benches the primary for the doubled window.
-        _same_err = _fw.same_error_on_failover(agent, failing=(old_provider, old_model))
+        _same_err = _fw.same_error_on_failover(agent, failing=(old_provider, old_model), cls=_plan.cls)
         if _same_err.get("same_err_backoff_s"):
             agent._rate_limited_until = max(
                 getattr(agent, "_rate_limited_until", 0) or 0,

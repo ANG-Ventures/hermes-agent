@@ -5728,11 +5728,6 @@ def mint_cap_applies(created_by: Optional[str]) -> bool:
     return not any(by.lower().startswith(p) for p in AUTOMATED_CREATOR_HUMAN_PREFIXES)
 
 
-def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: Optional[int] = None) -> None:
-    """Retired no-op (the per-creator mint cap was removed 2026-11-09). Kept for API compatibility only."""
-    return
-
-
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
 # the creators on a DENY LIST mint no NEW card. Narrowed from "every automated creator" on Ace's ruling 2026-12-21
 # (Discord msg 1584577169643012249, t_74e34bfc): the stop was meant for the sources that filed cards in mass;
@@ -11928,6 +11923,10 @@ def _assignee_gh_env(worker: str) -> tuple:
 
 _UNRESOLVED = object()
 
+# All the PRs of one handoff share this budget. It was 180 s for EACH PR, one after another, so two slow checks
+# took 360 s of the 420 s tool deadline and the worker got a bare "timed out" (15 calls, t_a930ac05).
+_PRE_PR_BUDGET_S = 180.0
+
 
 def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> list:
     """Forge L0 section 2.3 (a), card PRE t_7ff229a7: run hermes-home ``scripts/lib/landable.py check`` on each
@@ -11936,10 +11935,11 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
 
     The policy lives in hermes-home (one copy, the lander's own predicates); this only calls it. Kill switch:
     ``<hermes root>/config/landing-policy.json`` ``"pre_pr": "on"|"off"`` (missing = off): off = no subprocess,
-    the handoff proceeds as today. Fail-open on everything else (script absent, timeout, rc 3 unreadable): the
-    land-time copy of every gate stays as the backstop. ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests);
-    inside pytest with no override nothing runs. ``--draft-ok`` is always passed: drafts stay with the freshness
-    gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
+    the handoff proceeds as today. A PR whose check did not finish (it could not start, the shared limit ran out before
+    or during it, or it was killed) is refused as "not checked", so the worker retries. Fail-open on the rest (script
+    absent, a crash, rc 3 unreadable): the land-time copy of every gate stays as the backstop.
+    ``KANBAN_PRE_PR_SCRIPT`` overrides the path (tests); inside pytest with no override nothing runs.
+    ``--draft-ok`` is always passed: drafts stay with the freshness gate that runs next (``DraftPrError``, ``completion_blocked_draft_pr`` and the audited ``draft_ok`` override,
     t_f38605be), so this gate never pre-empts them. It has no stale/behind check either, so nothing the freshness
     update would fix is refused here (Prism b1fdf6186eca).
     """
@@ -11972,25 +11972,45 @@ def _pre_pr_refusals(refs, *, task_id: str, worker: str, ident=_UNRESOLVED) -> l
         _log.warning("pre-PR verifier did not run for %s: profile env for %r unresolvable: %s",
                      task_id, worker, env)
         return []
+    from agent import shell_hook_spawner
     out = []
+
+    def not_checked(ref, why):
+        _log.warning("pre-PR verifier %s#%s not checked: %s", ref.repo, ref.number, why)
+        out.append((f"{ref.repo}#{ref.number}", f"pre-PR verifier {ref.repo}#{ref.number}: not checked: {why}. "
+                                                "Nothing to fix in this PR: hand back again to retry."))
+
+    out_of_time = f"time limit ({_PRE_PR_BUDGET_S:.0f} s for all PRs of a handoff)"
+    deadline = time.monotonic() + _PRE_PR_BUDGET_S
     for ref in refs:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            not_checked(ref, out_of_time)
+            continue
         argv = [sys.executable, script, "check", "--repo", ref.repo, "--pr", str(ref.number),
                 "--card", task_id, "--worker", worker or "worker", "--draft-ok"]
         try:
-            proc = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
-                                  stdin=subprocess.DEVNULL, check=False, env=env)
-        except (OSError, subprocess.SubprocessError) as exc:
-            _log.warning("pre-PR verifier %s#%s did not run: %s", ref.repo, ref.number, exc)
+            # At normal priority even when this worker is deprioritised (t_c8c14453).
+            proc = shell_hook_spawner.run(argv, left, env)
+        except subprocess.TimeoutExpired:
+            not_checked(ref, out_of_time)
             continue
-        if proc.returncode != 1:
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            not_checked(ref, f"the check could not start ({exc})")
             continue
-        # rc 1 is a refusal ONLY when the last stdout line is the verdict JSON ({"landable": false, ...}).
+        if proc.returncode != 1 and proc.returncode >= 0:
+            continue
+        # rc 1 is a refusal ONLY when the last stdout line is the verdict JSON ({"landable": false, ...}). A check
+        # whose exit status was lost (rc < 0) may still have printed its refusal: the worker needs that text.
         # CPython also exits 1 on an uncaught exception; a crashing verifier must fail OPEN (Prism 0b37fb2ab9a0).
         try:
             verdict = json.loads((proc.stdout or "").strip().splitlines()[-1])
         except (ValueError, IndexError):
             verdict = None
         if not isinstance(verdict, dict) or verdict.get("landable") is not False:
+            if proc.returncode < 0:
+                not_checked(ref, f"the check was killed (signal {-proc.returncode})")
+                continue
             _log.warning("pre-PR verifier %s#%s did not run (rc 1, no verdict line): %s", ref.repo, ref.number,
                          (proc.stderr or proc.stdout or "").strip()[-400:])
             continue
@@ -14525,7 +14545,7 @@ def safe_remove_workspace_dir(
         from hermes_cli.kanban_survivor import remove_workspace_dir
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason, outcome=AUDIT_ATTEMPT,
                                   detail='remote=' + remote_host.name)
-        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host, remote_root=remote_root)
+        removed = remove_workspace_dir(conn, task_id, path, remote_host=remote_host)
         _audit_workspace_deletion(Path(path), task_id=task_id, reason=reason,
                                   outcome=AUDIT_DELETE if removed else AUDIT_FAILED,
                                   detail='remote=' + remote_host.name)
@@ -17791,10 +17811,90 @@ def _archive_closed_pr_gate(conn: sqlite3.Connection, task_id: str, query_fn=Non
         raise
 
 
+class WaitingChildrenError(ValueError):
+    """Archive refused: open cards wait on the target (t_6b639ece). A ValueError, so the dashboard answers 409.
+
+    An archived parent satisfies a gating edge like a done one, so archiving an UNFINISHED card released its
+    children at once: on 2026-12-22 two children of a dropped step went ready ahead of its open predecessor."""
+
+
+def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Row]:
+    """``(id, status, title, kind)`` of every card a gating edge from the unfinished ``task_id`` still holds."""
+    return conn.execute(
+        "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
+        "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
+        "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        "AND p.status NOT IN ('done', 'archived') "
+        "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
+        (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
+    ).fetchall()
+
+
+def _check_child_home(conn: sqlite3.Connection, child_id: str) -> Optional[MutationActor]:
+    """The guard ``link`` applies to its child, for an edge :func:`archive_task` writes. The archive's own wrapper
+    has cleared the bound actor by now and keeps it in the pending check."""
+    pending = _PENDING_HOME_CHECK.get()
+    token = _MUTATION_ACTOR.set(pending["actor"] if pending else None)
+    try:
+        return check_home_session(conn, child_id, "link")
+    finally:
+        _MUTATION_ACTOR.reset(token)
+
+
+def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) -> None:
+    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind (a gating edge the child already
+    has there stays as it is). Runs in the archive's write txn, so a refused edge leaves the graph as it was. The
+    old edge goes: an ``after-merge`` one outlives an archive."""
+    from hermes_cli import kanban_after_merge as am
+    target = get_task(conn, new_parent)
+    if target is None or target.status in ("done", "archived") or new_parent == task_id:
+        state = "unknown" if target is None else target.status
+        raise WaitingChildrenError(
+            f"--reparent {new_parent} ({state}) would hold nothing; name another card that is still open")
+    for child in _waiting_children(conn, task_id):
+        cid, kind = child["id"], child["kind"]
+        if child["status"] == "running":
+            raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
+        override = _check_child_home(conn, cid)
+        existing = dict(parent_links(conn, cid)).get(new_parent)
+        if existing in GATING_LINK_KINDS:
+            kind = existing
+        conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
+        if cid == new_parent or _would_cycle(conn, new_parent, cid):
+            raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
+        if kind == LINK_KIND_BLOCKS:
+            am.refuse_close_condition_deadlock(conn, new_parent, cid)
+        conn.execute(
+            "INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) "
+            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind", (new_parent, cid, kind))
+        _append_event(conn, cid, "unlinked", {"parent": task_id, "child": cid})
+        _append_event(conn, cid, "linked", {"parent": new_parent, "child": cid, "kind": kind})
+        _inherit_notify_subs(conn, cid, (new_parent,))
+        if override is not None:
+            record_foreign_action(conn, cid, "link", override, subscribe=False)
+
+
+def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
+    """Raise :class:`WaitingChildrenError` naming each child the archive would release. Runs in its write txn."""
+    held = _waiting_children(conn, task_id)
+    if not held:
+        return
+    names = "; ".join(f"{c['id']} [{c['status']}] {c['title']}" for c in held)
+    open_parents = [pid for pid, kind in parent_links(conn, task_id)
+                    if kind in GATING_LINK_KINDS and get_task(conn, pid).status not in ("done", "archived")]
+    hint = f"--reparent {open_parents[0]}" if open_parents else "--reparent <open card>"
+    raise WaitingChildrenError(
+        f"{len(held)} card(s) wait on it and would stop waiting: {names}. "
+        f"Use {hint} to make them wait on that card instead, or --release-children to let them go")
+
+
 @_home_session_guarded("archive")
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
+                 release_children: bool = False, reparent: Optional[str] = None) -> bool:
     """Archive ``task_id``. Raises :class:`kanban_open_pr.ClosedUnmergedPrError` (no state change) when
-    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189).
+    the card's own PR is closed-unmerged with no recorded superseder or close decision (t_a1550189), and
+    :class:`WaitingChildrenError` when open cards wait on it and neither
+    ``release_children`` nor ``reparent`` (an open card they wait on instead) was given (t_6b639ece).
 
     A *running* task's host-local worker is terminated after commit (#76196):
     the kill is contingent on THIS caller winning the archive transition, and
@@ -17815,6 +17915,10 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
     with write_txn(conn):
+        if reparent:
+            _reparent_children(conn, task_id, reparent)
+        elif not release_children:
+            _refuse_if_waiting(conn, task_id)
         prior = conn.execute(
             "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
@@ -24303,6 +24407,15 @@ def list_runs(
     q += " ORDER BY started_at ASC, id ASC"
     rows = conn.execute(q, params).fetchall()
     return [Run.from_row(r) for r in rows]
+
+
+def read_card_runs(task_id: str) -> Optional[tuple[list[Run], set[int]]]:
+    """A card's runs and the ids of those that spawned a worker; None for no such card. Opens its own handle."""
+    with connect_closing() as conn:
+        if get_task(conn, task_id) is None:
+            return None
+        spawned = {e.run_id for e in list_events(conn, task_id) if e.kind == "spawned"}
+        return list_runs(conn, task_id), spawned
 
 
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:

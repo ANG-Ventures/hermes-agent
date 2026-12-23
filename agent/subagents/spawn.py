@@ -1454,11 +1454,14 @@ def _apply_output_schema(
                 retry_result = run_turn(retry_prompt, history)
             else:
                 # Same identity as the main child turn: an unmarked turn is misread as the
-                # dispatcher-owned worker by every HERMES_KANBAN_* gate.
+                # dispatcher-owned worker by every HERMES_KANBAN_* gate. The lease is bound per turn
+                # too: without it a placed child's commands run on this host.
                 from agent.delegation_context import delegated_child_context
+                from tools.delegate_pool_placement import bound
+
                 with _inline_turn(child), child_profile_scope(child), delegated_child_context(
                     str(getattr(child, "session_id", "") or ""), delegation_id=_kernel_owner_session_id(child),
-                ):
+                ), bound(getattr(child, "_pool_lease", None)):
                     retry_result = child.run_conversation(
                         user_message=retry_prompt,
                         task_id=child_task_id,
@@ -2932,15 +2935,20 @@ def _run_single_child(
         except Exception as e:
             logger.debug("Child cwd seed failed: %s", e)
 
-        # Opt-in pool placement (delegation.pool_placement + task placement="pool", t_30537365): lease a
-        # fleet pool host for this child's terminal/file commands. Fails open to local with a loud goal line.
+        # Pool placement (delegation.pool_placement + the task's placement, t_30537365, t_4b6e6c7a): lease a
+        # fleet pool host for this child's terminal/file commands. No lease: opt_in runs it here with a loud goal
+        # line, default mode fails the child.
         from tools import delegate_pool_placement as _dpp
 
         _pool_lease, _pool_note, _pool_outcome = _dpp.acquire(
             child_task_id, getattr(child, "_delegate_placement", None),
             cancelled=lambda: getattr(child, "_interrupt_requested", False) is True,
-            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report))
+            on_wait=lambda text, report: _note_placement_wait(child, child_progress_cb, text, report),
+            studio_reason=getattr(child, "_delegate_studio_reason", None))
         child._placement_label = _pool_outcome.label
+        child._placement_outcome = _pool_outcome
+        if _pool_outcome.host == _dpp.NOT_STARTED:
+            raise RuntimeError(_pool_note)
         if _pool_lease is not None:
             child._pool_lease = _pool_lease
             child._delegate_resume = None  # its workspace is on the leased host: nothing here to continue from
@@ -4429,10 +4437,11 @@ def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) 
 
 
 def _attach_placement(child: Any, task: Any) -> None:
-    """Carry the task's ``placement`` (delegation.pool_placement) onto the built child for _run_single_child."""
+    """Carry the task's ``placement`` and ``studio_reason`` (delegation.pool_placement) onto the built child for _run_single_child."""
     if isinstance(task, dict) and task.get("placement") is not None:
         with _quiet("Could not attach placement to child"):
             child._delegate_placement = task.get("placement")
+            child._delegate_studio_reason = task.get("studio_reason")
 
 
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
@@ -4451,7 +4460,7 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
 
 # Per-task fields the fork's delegate_task owns beside upstream's RESERVED_TASK_PARAMETERS: core reads them, so a
 # delegation provider never sees them (and never refuses the task as carrying an undeclared parameter).
-_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "sign_grant"})
+_FORK_TASK_FIELDS = frozenset({"inherit_context", "inherit_mode", "skills", "placement", "studio_reason", "sign_grant"})
 
 
 def _hot_path_routes(task_list: list[dict[str, Any]], cfg: dict[str, Any], routing_cfg: dict[str, Any],
@@ -4532,6 +4541,9 @@ def _delegate_task_impl(
     # receipt instead of spawning again (dispatch_receipts). ``_admission`` is delegate_task's held claim on it.
     request_id: Optional[str] = None,
     _admission: Any = None,
+    # Internal callers only (t_4b6e6c7a): why the children of this call can only run on this host. Read when
+    # delegation.pool_placement is ``default``, for tasks without a placement of their own.
+    studio_reason: Optional[str] = None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks, or control
@@ -4838,6 +4850,12 @@ def _delegate_task_impl(
             )
         if not task.get("goal", "").strip():
             return tool_error(f"Task {i} is missing a 'goal'.")
+    if not _recovery_spec:  # a recovered unit was settled at its dispatch
+        from tools.delegate_pool_placement import settle_tasks
+
+        task_list, _placement_err = settle_tasks(task_list, studio_reason)
+        if _placement_err:
+            return tool_error(_placement_err)
 
     # Batch-only quality gate: catch malformed fan-outs (placeholder goals,
     # unexpanded multi-word template markers, 1-task batches) before any
@@ -5465,10 +5483,16 @@ def _delegate_task_impl(
             update_manifest_statuses(live_deleg_id, results, home=_live_home)
         finish_delegation_unit(task_list, results, background=not honor_parent_interrupt)
 
+        from tools.delegate_pool_placement import batch_summary
+
+        _local_fallbacks, _fallback_line = batch_summary([getattr(_c, "_placement_outcome", None) for _, _, _c in children])
         combined: dict[str, Any] = {
+            **({"placement_warning": _fallback_line} if _fallback_line else {}),
             "results": results,
             "total_duration_seconds": total_duration,
         }
+        if _local_fallbacks is not None:
+            combined["local_fallbacks"] = _local_fallbacks
         if live_paths and _show_paths:
             combined["live_transcripts"] = list(live_paths)
         return combined
@@ -5803,12 +5827,16 @@ def _delegate_task_impl(
                 # back in-process (t_7e0f9dab).
                 _runtime = kanban_launch_runtime(dispatch["delegation_id"], _KANBAN_LAUNCH_WAIT_SECONDS)
                 payload["runtime"] = _runtime or "kanban (spawn pending)"
-            from tools.delegate_pool_placement import dispatch_label
+            from tools.delegate_pool_placement import dispatch_label, dispatch_warning
 
             # Index-aligned with goals: where each child's terminal/file commands run.
+            _not_started = str(_runtime or "").startswith("none")
             payload["placement"] = [
-                "none (not started)" if str(_runtime or "").startswith("none") else dispatch_label(t.get("placement"))
+                "none (not started)" if _not_started else dispatch_label(t.get("placement"), t.get("studio_reason"))
                 for t in task_list]
+            _pool_warning = None if _not_started else dispatch_warning([t.get("placement") for t in task_list])
+            if _pool_warning:  # first key: the reply's first line
+                payload = {"placement_warning": _pool_warning, **payload}
             if _kanban is not None and (_runtime in (None, KANBAN_SPAWNED_RUNTIME)
                                         or str(_runtime).startswith("detached")):
                 payload["control_hint"] = (

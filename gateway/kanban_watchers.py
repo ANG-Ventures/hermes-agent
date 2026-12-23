@@ -467,6 +467,13 @@ def _held_by_requires(res) -> int:
                if a.get("host") == "none" and str(waits.get(tid, "")).startswith("requires_unsatisfied"))
 
 
+def _held_by_start_line(res) -> bool:
+    """The agent start line held a ready card this tick (t_5cacdb6f): nothing starts on purpose, so a tick without a
+    spawn is neither starvation nor a stuck dispatcher."""
+    from hermes_cli.studio_agent_pause import is_load_wait
+    return any(is_load_wait(why) for why in (getattr(res, "placement_waits", None) or {}).values())
+
+
 def _dispatch_starvation_reasons(res) -> str:
     """Render the actual refusals, not inferred placement failures."""
     reasons = {}
@@ -534,8 +541,9 @@ def _resolve_dispatch_starvation(slug: str) -> bool:
 class _BoardStarvation:
     """Zero-spawn episodes per board. Only a spawn, or no ready card, ends one (t_2ce8f50b).
 
-    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause, an
-    unreadable board or only ``requires:``-held ready cards neither advances nor resets it. The marker file
+    ``seconds`` counts time between consecutive starved ticks only: a tick with no allowance, a spawn pause, a hold
+    of the agent start line, an unreadable board or only ``requires:``-held ready cards neither advances nor resets
+    it. The marker file
     outlives the gateway, so a restart that cures the starvation still resolves the inbox item the old process opened.
     """
 
@@ -745,6 +753,10 @@ def _release_refusal_pages(board: str, event_ids) -> None:
         kb.release_workspace_refusal_pages(conn, event_ids)
 
 
+# Sender name of the dispatcher's own pages in notify.py's send ledger.
+_DISPATCHER_PRODUCER = "kanban-dispatcher"
+
+
 def _alert_notify_script() -> Optional[Path]:
     """notify.py under the RUNNING Hermes root (same resolver as the kanban
     CLI's alerts), never a hardcoded ``~/.hermes``: a redirected/sandboxed
@@ -778,6 +790,7 @@ def _send_workspace_refusal_alert(board: str, summary: str) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -826,6 +839,7 @@ def _send_proc_slot_alert(gate) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -977,17 +991,6 @@ class _GuardStuckNotifier:
             # later streak reset on the same PR still finds it (Prism #1530 r2).
             # observe() persists it (the ledger differs from its snapshot).
             last = self._sent[key] = legacy_at
-        return last
-        legacy = key.split("|pr=", 1)[0] + f"|{item['guarded_since']}"
-        # Consume it: the legacy key names no PR, so it may silence only the
-        # first PR observed for this streak; a PR the card acquires later in
-        # the SAME streak (same guarded_since) still pages (Prism #1530).
-        last = self._sent.pop(legacy, None)
-        if last is not None:
-            # Migrate: the canonical per-PR key now carries the page time, so a
-            # later streak reset on the same PR still finds it (Prism #1530 r2).
-            # observe() persists it (the ledger differs from its snapshot).
-            self._sent[key] = last
         return last
 
     def _load(self) -> dict[str, float]:
@@ -1222,6 +1225,7 @@ def _send_guard_stuck_alert(board: str, item: dict) -> bool:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", "default", "--sev", "error"],
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
         )
@@ -1488,14 +1492,15 @@ _NEEDS_INPUT_PRODUCER = "kanban-needs-ruling"
 
 
 def _notify_send(script: Path, message: str, extra: list, *, profile: str = "default",
-                 producer: Optional[str] = None) -> bool:
+                 producer: str = "gateway") -> bool:
+    """``producer`` is the sender name notify.py books; the default covers callers outside the kanban watchers."""
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", profile, *extra],
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
-            env=dict(os.environ, NOTIFY_PRODUCER=producer) if producer else None,
+            env=dict(os.environ, NOTIFY_PRODUCER=producer),
         )
     except Exception:
         logger.exception("kanban dispatcher: needs-input page failed")
@@ -1640,6 +1645,8 @@ def _stall_streak_is_bad(ready_pending, any_spawned, results, *, guard_stuck=Fal
         for name in _BENIGN_DECLINE_FIELDS:
             if getattr(res, name, None):
                 declined_benign = True
+        if _held_by_start_line(res):
+            declined_benign = True
     return fault_seen or not declined_benign
 
 
@@ -2026,8 +2033,10 @@ class GatewayKanbanWatchersMixin:
             source, identity = self._build_wake_source(
                 plat, adapter, sub, profile=profile or None,
             )
+            from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
             text, wake_metadata = obligation_wake(text)
+            wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
             # text's own bracket tag), optional ``wake_kind`` from the vocabulary (default
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
@@ -4783,7 +4792,7 @@ class GatewayKanbanWatchersMixin:
                 _now = time.time()
                 if _total > 0 or (slug in _demand_read and _ready == 0):
                     _starvation.ended(slug)
-                elif _ready > _held_by_requires(res) and _allowance:
+                elif _ready > _held_by_requires(res) and _allowance and not _held_by_start_line(res):
                     _starvation.starved(slug, _now, (
                         f"allowance={_allowance}, quota={_quota}, ready={_ready}. Refusals: {reasons}"))
                 else:

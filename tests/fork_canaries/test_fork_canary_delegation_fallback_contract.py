@@ -17,6 +17,7 @@ an in-repo fixture shaped like the root config; no live config is read (D9).
   D4 ``[]`` -> None, pinned or not.
   D5 pinned child + ``auto`` -> parent lanes re-aimed at the child's model: same-vendor rungs only,
      cross-vendor terminal rung untouched, the child's own route dropped, order kept, deduped.
+     A slot name (``opus``) on either side counts as the id it resolves to.
   D6 unpinned child + ``auto`` -> parent chain verbatim.
   D7 ``auto`` with an empty parent chain -> None + exactly one WARNING.
   D8 config validator: null / list / [] / 'auto' / ' AUTO ' accepted; 'inherit' / 'parent' / 1 /
@@ -38,6 +39,7 @@ import pytest
 from tests.tools.test_delegate import _make_mock_parent
 from agent.subagents.spawn import _build_child_agent
 from hermes_cli.config import validate_config_structure
+from hermes_cli.fallback_config import remodel_chain_for_child
 
 PARENT_PROVIDER, PARENT_MODEL = "claude-alr", "claude-fable-5-1"
 CHILD_MODEL = "claude-opus-5-5"
@@ -111,6 +113,20 @@ def test_d5_pinned_auto_reaims_parent_lanes_at_child_model(spelling):
     # The lane (endpoint, credential pointer) survives the remodel; only the model moves.
     assert chain[1] == {"provider": "claude-btpr", "model": CHILD_MODEL,
                         "base_url": "http://btpr.example/v1", "key_env": "BTPR_KEY"}
+
+
+@pytest.mark.parametrize("child,rung", [("opus", "fable"), ("opus", "claude-fable-5-1"), (CHILD_MODEL, "fable")])
+def test_d5_pinned_auto_reads_a_slot_name_like_its_full_id(monkeypatch, child, rung):
+    """t_fdefac57: a slot name on either side ("opus", "fable") had no vendor, so an Opus child fell back to Fable."""
+    from hermes_cli import model_registry
+
+    monkeypatch.setattr(model_registry, "slot_view", lambda: {
+        "opus": CHILD_MODEL, "fable": "claude-fable-5-1", "sol": "gpt-6.1-sol"})
+    chain = remodel_chain_for_child(
+        [{"provider": "claude-dtlr", "model": rung}, {"provider": "claude-alr", "model": rung},
+         {"provider": "cpa", "model": "sol"}],
+        child_provider="claude-alr", child_model=child, owner="delegation")
+    assert _routes(chain) == [("claude-dtlr", child), ("cpa", "sol")]
 
 
 def test_d6_unpinned_auto_inherits_parent_chain_verbatim():

@@ -1,11 +1,11 @@
 """Fork canary: a card that is archived undone leaves its work on a git ref (canary round 2, item A3).
 
-``kanban_survivor.remove_checked`` calls ``push_unpushed_survivor`` before it deletes a workspace: unpublished work
-goes to ``kanban-survivor/<card>`` on the repository's remote.
+``kanban_survivor.remove_workspace_dir`` keeps a tree with git data and calls ``push_unpushed_survivor`` for a card that
+is not done: unpublished work goes to ``kanban-survivor/<card>`` on the repository's remote.
 ``tests/hermes_cli/test_kanban_survivor_push_not_pushed.py`` covers the function through ``kb.archive_task``; none of
 it runs the operator's command. This does, through the real parser, with a local bare repository as the remote.
 
-RED: delete the ``push_unpushed_survivor(conn, task_id, workspace)`` call in ``remove_checked``.
+RED: delete the ``push_unpushed_survivor(conn, task_id, workspace)`` call in ``remove_workspace_dir``.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def _git(cwd: Path, *args: str) -> str:
                           stdin=subprocess.DEVNULL).stdout.strip()
 
 
-def test_archive_command_pushes_unpublished_work_before_deleting_it(home, tmp_path, monkeypatch, capsys):  # noqa: F811
+def test_archive_command_pushes_unpublished_work_and_keeps_the_tree(home, tmp_path, monkeypatch, capsys):  # noqa: F811
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for who in ("AUTHOR", "COMMITTER"):
@@ -46,7 +46,7 @@ def test_archive_command_pushes_unpublished_work_before_deleting_it(home, tmp_pa
     (ws / "code.py").write_text("value = 2  # the only copy\n", encoding="utf-8")
 
     assert _cli("archive", card) == 0, capsys.readouterr()
-    assert not ws.exists()
+    assert (ws / "code.py").exists()
     refs = _git(remote, "for-each-ref", "--format=%(refname:short)").splitlines()
-    assert f"kanban-survivor/{card}" in refs, f"the workspace was deleted and its work is on no git ref: {refs}"
+    assert f"kanban-survivor/{card}" in refs, f"the archived card's work is on no git ref: {refs}"
     assert _git(remote, "show", f"kanban-survivor/{card}:code.py") == "value = 2  # the only copy"

@@ -2569,6 +2569,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
             "is_batch": True, "results": children,
             "live_transcripts": result.get("live_transcripts"), "error": result.get("error"),
             "total_duration_seconds": result.get("total_duration_seconds"),
+            **{k: result[k] for k in _store.PLACEMENT_KEYS if k in result},
             **({"group": result["group"]} if result.get("group") is not None else {})}
     else:
         # A runner with no measured count (a cron run without a session) omits api_calls: never a fake 0.

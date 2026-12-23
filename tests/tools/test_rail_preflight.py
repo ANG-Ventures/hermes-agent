@@ -284,6 +284,7 @@ def test_background_cleanup_failure_never_queues_a_rail(monkeypatch):
     closed = []
     real = bts._run_browser_command
     monkeypatch.setattr(bts, "_run_browser_command", lambda *a, **k: closed.append(real(*a, **k)) or closed[-1])
+    monkeypatch.setattr(bts, "_browser_daemon_absent", lambda info: False)  # a daemon-less close skips the preflight
     monkeypatch.setitem(bt._active_sessions, "rail-janitor", {"session_name": "rail-janitor", "features": {}})
     _cleanup_single_browser_session("rail-janitor")
     assert closed and closed[0]["error"] == EXPECTED_PUBLIC_XVNC.format(host="ace-media")

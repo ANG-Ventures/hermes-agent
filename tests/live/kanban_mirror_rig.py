@@ -641,7 +641,7 @@ class Rig:
         # the same states, written directly on a card that carries no audit comment
         d = self.mk("alpha india")
         self.converge("direct_state_setup")
-        for status in ("blocked", "scheduled", "ready"):
+        for status in ("backlog", "blocked", "scheduled", "ready"):
             wake = int(time.time()) + 3600 if status == "scheduled" else None
             self.write("UPDATE tasks SET status = ?, next_eligible_at = ? WHERE id = ?", (status, wake, d))
             self.converge(f"direct_{status}")

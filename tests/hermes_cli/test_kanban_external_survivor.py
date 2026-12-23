@@ -160,7 +160,7 @@ def test_explicit_pr_keeps_dirty_workspace_capture(board, remote, tmp_path):
     saved = kb.latest_run(board, tid).metadata["survivor"]
     assert saved["kind"] == "bundle"
     assert Path(saved["bundles"][0]["path"]).is_file()
-    assert not ws.exists()
+    assert ws.exists()  # git data keeps the tree (t_75cd16e1)
 
 
 def test_merged_pr_close_does_not_bundle_checkout_history(board, remote, monkeypatch):

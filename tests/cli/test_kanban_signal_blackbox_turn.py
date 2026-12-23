@@ -35,7 +35,7 @@ def _worker_cli(session_id, turn_id):
     agent = SimpleNamespace(
         session_id=session_id, _current_turn_id=turn_id, _current_task_id="",
         _current_api_request_id="", model="claude-opus-5-5", provider="claude-bpr",
-        platform="cli", interrupt=lambda *_a, **_k: None,
+        platform="cli", interrupt=lambda *_a, **_k: None, _chat_id="t_0000cafe", _chat_name="kanban / t_0000cafe",
     )
     return SimpleNamespace(agent=agent, session_id=session_id)
 
@@ -83,8 +83,8 @@ def test_signaled_worker_turn_gets_a_turns_row(ledger, monkeypatch):
         # ledger rows rather than recorded as a 0-token turn.
         assert conn.execute(
             "SELECT interrupted, terminal_error, api_calls, input_tokens, output_tokens, "
-            "provider, lane_family FROM turns WHERE turn_id = ?", (turn_id,),
-        ).fetchone() == (1, "signal_15", 1, 10, 5, "claude-bpr", "bpx/bpr")
+            "provider, lane_family, chat_id FROM turns WHERE turn_id = ?", (turn_id,),
+        ).fetchone() == (1, "signal_15", 1, 10, 5, "claude-bpr", "bpx/bpr", "t_0000cafe")
 
 
 def test_signal_stands_down_while_the_finalizer_holds_the_emit_lock(ledger, monkeypatch):

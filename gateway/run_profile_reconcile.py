@@ -855,6 +855,8 @@ def migrate_profile_identity_verb(runner):
         old, new = str(params.get("old") or "").strip(), str(params.get("new") or "").strip()
         if not old or not new or old == new:
             return {"ok": False, "error": "old/new required and must differ"}
+        if "default" in (old, new):  # refused before the DB rekey, not after it by the live index
+            return {"ok": False, "error": "profile identity rekey applies to named profiles only"}
         store = getattr(runner, "session_store", None)
         if store is None:
             return {"ok": False, "error": "live gateway has no session store"}
@@ -862,6 +864,9 @@ def migrate_profile_identity_verb(runner):
         try:
             from persistence_assembly import open_persistence, profile_scope, store_exists
             db_counts: dict[str, dict[str, int]] = {}
+            # Before the DB rekey: a first load after it would import the old keys from the legacy
+            # sessions.json next to the new ones and refuse the in-memory rekey as a collision.
+            store._ensure_loaded()
             if (routing := getattr(store, "_routing_persistence", None)) is not None:
                 db_counts["routing"] = routing.profile_identity.rekey_profile(old, new).as_dict()
             routing_home = getattr(store, "_routing_home", None)
@@ -902,6 +907,8 @@ def purge_profile_identity_verb(runner):
         name = str(params.get("name") or "").strip()
         if not name:
             return {"ok": False, "error": "name required"}
+        if name == "default":  # refused before the DB purge, not after it by the live index
+            return {"ok": False, "error": "profile identity purge applies to named profiles only"}
         store = getattr(runner, "session_store", None)
         if store is None:
             return {"ok": False, "error": "live gateway has no session store"}

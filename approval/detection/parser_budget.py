@@ -80,6 +80,11 @@ def charge(units: int) -> None:
         budget.spend(units)
 
 
+def charge_runs(chars: int) -> None:
+    """Charge for *chars* read by a compiled pattern a run at a time: over 16 times as fast as a lexer step."""
+    charge(1 + chars // 16)
+
+
 def memo(fn, *args):
     """``fn(*args)`` for a pure *fn*, memoized for the active detection call (a plain call outside
     one). A repeat costs one unit; the work of a fresh call is charged by the scanners it runs."""
@@ -275,6 +280,39 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
         i = j
 
 
+# Word and substitution ends are looked up from thousands of positions in a long inline script, so they
+# jump over runs of plain text instead of taking _scan_shell's one step per character (t_c8c14453).
+_DOUBLE_QUOTED_REST_RE = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
+_PAREN_BODY_RUN_RE = re.compile(r"[^)'\"\\$]*+")
+_BACKTICK_BODY_RE = re.compile(r"(?:\\.|[^`\\])*`", re.DOTALL)
+
+
+def _next_unquoted_stop(text: str, i: int, run_re: re.Pattern) -> int:
+    """Index of the next character *run_re* stops at that is neither quoted nor escaped, else ``len(text)``.
+    Same quote and escape rules as ``_scan_shell``; *run_re* must stop at both quotes and the backslash."""
+    n = len(text)
+    while True:
+        start = i
+        i = run_re.match(text, i).end()
+        if i >= n:
+            charge_runs(n - start)
+            return n
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == "'":
+            i = text.find("'", i + 1) + 1 or n
+        elif ch == '"':
+            closed = _DOUBLE_QUOTED_REST_RE.match(text, i + 1)
+            i = closed.end() if closed else n
+        else:
+            charge_runs(i - start)
+            return i
+        charge_runs(min(i, n) - start)
+        if i >= n:
+            return n
+
+
 def _scan_dollar_paren_end(command: str, start: int) -> int | None:
     """Return the offset after a balanced ``$(...)`` command substitution."""
     return memo(_dollar_paren_end, command, start)
@@ -282,11 +320,12 @@ def _scan_dollar_paren_end(command: str, start: int) -> int | None:
 
 def _dollar_paren_end(command: str, start: int) -> int | None:
     depth = 1
-    for kind, i, _, quote in _scan_shell(command, start + 2):
-        if kind == "char" and not quote:
-            depth += command.startswith("$(", i) - (command[i] == ")")
-            if depth == 0:
-                return i + 1
+    i = start + 2
+    while (i := _next_unquoted_stop(command, i, _PAREN_BODY_RUN_RE)) < len(command):
+        depth += command.startswith("$(", i) - (command[i] == ")")
+        i += 1
+        if depth == 0:
+            return i
     return None
 
 
@@ -296,6 +335,6 @@ def _scan_backtick_end(command: str, start: int) -> int | None:
 
 def _backtick_end(command: str, start: int) -> int | None:
     # Backticks have no quote awareness: only a backslash escapes the next char.
-    match = re.compile(r"(?:\\.|[^`\\])*`", re.DOTALL).match(command, start + 1)
-    charge((match.end() if match else len(command)) - start)
+    match = _BACKTICK_BODY_RE.match(command, start + 1)
+    charge_runs((match.end() if match else len(command)) - start)
     return match.end() if match else None

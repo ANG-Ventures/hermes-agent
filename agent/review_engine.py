@@ -175,7 +175,8 @@ def start_review(parent_agent, messages: list[dict[str, Any]], user_prompt: str 
 
     from agent.subagents.spawn import delegate_task
     raw = delegate_task(goal=goal, context=context, background=True, parent_agent=parent_agent, credentials_cfg=credentials_cfg,
-                        images=list(images) if images else None)
+                        images=list(images) if images else None,
+                        studio_reason="/review reads the parent session's checkout and files, which exist only here")
     try:
         result = json.loads(raw)
     except Exception:

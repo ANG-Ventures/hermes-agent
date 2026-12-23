@@ -127,7 +127,7 @@ class _Agent:
     def close(self):
         pass
 
-    def run_conversation(self, user_message, task_id=None, stream_callback=None):
+    def run_conversation(self, user_message, task_id=None, stream_callback=None, **_kw):
         self.calls.append(user_message)
         return self._behavior(self)
 

@@ -21,6 +21,7 @@ from hermes_cli import goals
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.goals import kanban_loop as kanban_goal_loop
+from hermes_cli.goals import manager as goal_manager
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -445,6 +446,51 @@ def test_cli_owned_worker_judge_500_retries_then_blocks_transient(kanban_home, m
         assert task.block_kind == "transient"
         events = conn.execute("SELECT kind FROM task_events WHERE task_id = ?", (tid,)).fetchall()
         assert any(e["kind"] == "judge_error" for e in events)
+
+
+@pytest.mark.parametrize("second_pass_wins", [False, True])
+def test_handoff_judge_passes_fit_under_the_tool_deadline(kanban_home, monkeypatch, second_pass_wins):
+    """The live chain (75+45+45+45 s) timing out on every route, twice, is 420 s: the tool deadline. Both
+    passes share one budget, and the second still gets its full primary-route attempt."""
+    import time as real_time
+    from hermes_cli import goal_judge_chain as chain
+
+    class Clock:
+        now = 1000.0
+
+        def monotonic(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+    clock = Clock()
+    monkeypatch.setattr(goal_manager, "time", clock)
+    monkeypatch.setattr(chain, "time", clock)
+    routes = [{"provider": f"p{i}", "model": "m", "timeout": t} for i, t in enumerate((75, 45, 45, 45))]
+    monkeypatch.setattr(chain, "chain_config", lambda timeout: (routes, 240))
+    attempts = []
+
+    def run_attempt(route, messages, max_tokens, deadline, cancel_check=None, **kw):
+        attempts.append((route["provider"], deadline - clock.now))
+        if second_pass_wins and len(attempts) == 5:
+            return {"category": "ok", "content": '{"verdict": "done", "reason": "verified"}'}
+        clock.now = deadline
+        return {"category": "timeout"}
+
+    monkeypatch.setattr(chain, "run_attempt", run_attempt)
+    with kb.connect() as conn:
+        tid, run_id = _cli_goal_card(conn, title="Verified artifact")
+        rejection = goals.kanban_handoff_rejection(
+            kb.get_task(conn, tid), "artifact and test passed", conn=conn, task_id=tid,
+            worker_run_id_for=lambda _tid: run_id, judge_available=lambda: True)
+        status = kb.get_task(conn, tid).status
+    assert attempts[:5] == [("p0", 75), ("p1", 45), ("p2", 45), ("p3", 45), ("p0", 75)]
+    if second_pass_wins:
+        assert rejection is None and status == "running"
+    else:
+        assert clock.now - 1000.0 <= 300
+        assert "goal judge chain failed: total_timeout" in rejection and status == "blocked"
 
 
 def test_cli_request_review_uses_shared_gate(kanban_home, monkeypatch):

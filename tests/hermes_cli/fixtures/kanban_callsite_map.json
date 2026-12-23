@@ -27,6 +27,7 @@
    "hermes_cli.kanban_linear_out.reconcile_status_requests",
    "hermes_cli.kanban_linear_out.refresh_excluded",
    "hermes_cli.kanban_linear_out.sendable",
+   "hermes_cli.kanban_linear_out.unrecoverable_cards",
    "hermes_cli.kanban_linear_rebuild.unconfirmed",
    "hermes_cli.kanban_linear_rebuild.unenrol",
    "hermes_cli.kanban_linear_secret_release.release",
@@ -338,6 +339,7 @@
   "hermes_cli.kanban_linear_out.reconcile_status_requests": "admin",
   "hermes_cli.kanban_linear_out.refresh_excluded": "admin",
   "hermes_cli.kanban_linear_out.sendable": "admin",
+  "hermes_cli.kanban_linear_out.unrecoverable_cards": "admin",
   "hermes_cli.kanban_linear_rebuild.unconfirmed": "admin",
   "hermes_cli.kanban_linear_rebuild.unenrol": "admin",
   "hermes_cli.kanban_linear_secret_release.release": "admin",
@@ -399,7 +401,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 2,
+     "count": 3,
      "kind": "handle",
      "mode": "positional"
     },
@@ -414,7 +416,25 @@
      "kind": "store"
     },
     {
+     "callee": "hermes_cli.kanban_db.child_ids",
+     "count": 1,
+     "kind": "store"
+    },
+    {
      "callee": "hermes_cli.kanban_db.delete_archived_task",
+     "count": 1,
+     "kind": "store"
+    }
+   ],
+   "_cmd_archive.archive_one": [
+    {
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.archive_task",
      "count": 1,
      "kind": "store"
     }
@@ -2293,6 +2313,12 @@
     },
     {
      "callee": "hermes_cli.kanban_linear_out.sendable",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_linear_out.unrecoverable_cards",
      "count": 1,
      "kind": "handle",
      "mode": "positional"
