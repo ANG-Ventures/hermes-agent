@@ -387,13 +387,14 @@ def _is_skill_disabled(*names: str, platform: str | None = None) -> bool:
 def skill_search_dirs() -> tuple[list[tuple[int, Path]], Path]:
     """(``(tier, dir)`` roots in precedence order, active_skills_dir) — the shared
     ``agent.skill_utils.get_skill_search_roots`` order with the live profile dir (dropped if absent)."""
-    from agent.skill_utils import TIER_EXTERNAL, TIER_LOCAL, get_external_skills_dirs, get_skill_search_roots
+    from agent.skill_utils import TIER_EXTERNAL, TIER_LOCAL, get_skill_search_roots
     active_skills_dir = _skills_dir()
     roots = [(t, d) for t, d in get_skill_search_roots(active_skills_dir)
              if t != TIER_LOCAL or d.exists()]
     # Fork: groups this session pulled in join as external roots.
     known = {d for _t, d in roots}
-    roots += [(TIER_EXTERNAL, d) for d in _session_skill_group_dirs(get_external_skills_dirs()) if d not in known]
+    external = [d for t, d in roots if t == TIER_EXTERNAL]
+    roots += [(TIER_EXTERNAL, d) for d in _session_skill_group_dirs(external) if d not in known]
     return roots, active_skills_dir
 
 

@@ -177,7 +177,7 @@ def test_notify_false_keeps_the_silent_background_hint_unchanged(tmp_path, monke
     assert result["hint"] == _SILENT_BACKGROUND_HINT
     # The terminal description says not to use notify=true for bounded jobs; the hint must not ask for it.
     assert "notify" not in result["hint"]
-    assert "process(action='wait'" in result["hint"]
+    assert "process_manage(action='wait'" in result["hint"]
 
 
 def test_pattern_list_notify_gets_no_empty_success_hint(tmp_path, monkeypatch):

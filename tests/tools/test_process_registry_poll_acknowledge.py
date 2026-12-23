@@ -40,7 +40,8 @@ def _watcher_turns(session_id: str) -> list:
     runner._load_background_notifications_mode = lambda *_a, **_k: "off"
     runner.adapters = {}
     watcher = {"session_id": session_id, "check_interval": 0.01, "platform": "telegram", "chat_id": "1",
-               "session_key": "agent:main:telegram:dm:1", "notify_on_complete": True}
+               "session_key": "agent:main:telegram:dm:1", "notify_on_complete": True,
+               "agent_notify_mode": "on"}  # the fork default is off: no agent turn at all
     asyncio.run(asyncio.wait_for(runner._run_process_watcher(watcher), 10))
     return turns
 

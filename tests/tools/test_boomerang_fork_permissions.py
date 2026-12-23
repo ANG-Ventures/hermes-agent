@@ -230,11 +230,13 @@ def test_repair_never_lands_a_denied_name_on_an_allowed_neighbour():
 
 
 def test_repair_outside_a_fork_is_unchanged():
-    """No denied set (a plain agent): case/fuzzy repair still lands on the valid tool."""
+    """No denied set (a plain agent): another spelling of the same name still lands on the valid tool. A merely
+    similar name is not repaired any more (upstream: it can be a different tool); the model gets a hint instead."""
     agent = SimpleNamespace(valid_tool_names={"read_file", "terminal"})
     from agent.agent_runtime_helpers import repair_tool_call
     assert repair_tool_call(agent, "Read_File") == "read_file"
-    assert repair_tool_call(agent, "termnal") == "terminal"
+    assert repair_tool_call(agent, "terminal_tool") == "terminal"
+    assert repair_tool_call(agent, "termnal") is None
 
 
 # ── source contract: the executable set comes from the child's policy, not copied schemas ──

@@ -74,7 +74,7 @@ ROUTE_MUTANTS = (
      "tid, summary=summary + \".\", metadata=metadata, reviewer=reviewer,", "tool_request_review_stale_refused"),
     ("tid, reason=reason, expected_run_id=worker_run,", "tid, reason=reason, expected_run_id=None,",
      "tool_request_changes_no_coverage_refused"),
-    ("title=str(title).strip(), body=args.get(\"body\")", "title=str(title).strip() + \"!\", body=args.get(\"body\")",
+    ("title=_redact(str(title).strip()), body=", "title=_redact(str(title).strip()) + \"!\", body=",
      "tool_create"),
     ("wait = [e for e in store.list_events(new_tid)", "wait = [e for e in store.list_events(self_tid or new_tid)",
      "tool_create"),

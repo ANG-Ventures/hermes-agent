@@ -33,7 +33,9 @@ def test_reload_of_absent_named_daemon_never_aliases_to_default(tmp_path, monkey
     monkeypatch.setattr(bu, "_find_cli", bu._find_cli_unpatched)
     for key in ("BU_CDP_URL", "BU_CDP_WS", "BH_REQUIRE_EXISTING_DAEMON", "BH_NAMED_LOCAL_DAEMON"):
         monkeypatch.delenv(key, raising=False)
-    env = {"BH_RUNTIME_DIR": str(tmp_path), "BH_TMP_DIR": str(tmp_path), "BU_NAME": "work"}
+    env = {"BH_RUNTIME_DIR": str(tmp_path), "BH_TMP_DIR": str(tmp_path), "BU_NAME": "work",
+           # as namespace_harness_dirs sets them; the fork's pinned harness names files by BU_NAME only then
+           "BH_RUNTIME_DIR_SHARED": "1", "BH_TMP_DIR_SHARED": "1"}
     named = tmp_path / "bu-work.pid"
     default = tmp_path / "bu-default.pid"
     for path in (named, default):

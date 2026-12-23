@@ -102,11 +102,11 @@ def test_remote_per_call_identity_matches_the_local_kernel():
 def test_kernel_cell_applies_the_current_turns_identity(monkeypatch):
     """A kernel outlives its first turn: each cell carries the CURRENT identity and the runner
     applies it before exec (Prism r1 on #1818). Drives the real runner cell source."""
-    import contextlib, io, json, os, traceback  # noqa: E401 — the runner source's own imports
+    import contextlib, io, json, os, sys, traceback  # noqa: E401 — the runner source's own imports
     from tools.code_execution_env import _session_identity_env
     from tools.code_kernel import RUNNER_CELL_SOURCE
     ns = {"_CAPTURE_LIMIT": 100_000, "os": os, "io": io, "contextlib": contextlib,
-          "traceback": traceback, "json": json}
+          "traceback": traceback, "json": json, "sys": sys}
     exec(RUNNER_CELL_SOURCE, ns)
     probe = "import os; print(os.environ.get('HERMES_SESSION_USER_ID', '<unset>'))"
     monkeypatch.setenv("HERMES_SESSION_USER_ID", "first-turn-user")  # what the kernel spawned with

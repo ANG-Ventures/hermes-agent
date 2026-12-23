@@ -416,17 +416,17 @@ def test_a_result_published_between_probe_checks_is_never_read_as_dead(tmp_path,
 def test_reconstructed_parent_runs_its_children_on_the_profiles_session_db(monkeypatch):
     import types
 
-    import hermes_state_registry
+    import persistence_assembly
     from agent.subagents import spawn as dt
 
     class _Agent:
         def __init__(self, **kwargs):
             self._session_db = None
 
-    sentinel, released, seen = object(), [], {}
+    released, seen = [], {}
+    sentinel = types.SimpleNamespace(close=lambda: released.append(sentinel))
     monkeypatch.setitem(sys.modules, "run_agent", types.SimpleNamespace(AIAgent=_Agent))
-    monkeypatch.setattr(hermes_state_registry, "acquire", lambda *a, **k: sentinel)
-    monkeypatch.setattr(hermes_state_registry, "release_or_close", released.append)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", lambda *a, **k: sentinel)
     monkeypatch.setattr(dt, "build_recovered_delegation_runner",
                         lambda record, continuation, parent, source: lambda: seen.update(db=parent._session_db) or {})
 
@@ -626,8 +626,9 @@ def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_pat
     import weakref
 
     from agent.subagents.spawn import _register_subagent, _unregister_subagent
+    from tools.process_manage_tool import _handle_process
 
-    monkeypatch.setattr(pr, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    monkeypatch.setattr("gateway.systemd_scope._SYSTEMD_SCOPE_AVAILABLE", False)
     class _Agent:
         pass
 
@@ -640,8 +641,8 @@ def test_the_detached_worker_refuses_a_process_handoff_it_cannot_deliver(tmp_pat
                         "started_at": time.time(), "status": "running", "tool_count": 0, "agent": child})
     proc = pr.process_registry.spawn_local("sleep 30", task_id=sid, owner_task_id=sid)
     try:
-        out = json.loads(pr._handle_process({"action": "handoff", "session_id": proc.id, "data": "collect it"},
-                                            task_id=sid))
+        out = json.loads(_handle_process({"action": "handoff", "session_id": proc.id, "data": "collect it"},
+                                        task_id=sid))
         assert out.get("status") != "handed_off", "a handoff the gateway can never receive was reported done"
         assert "detached" in out.get("error", "")
         assert proc.owner_task_id == sid, "ownership moved to a parent that exits with this worker"

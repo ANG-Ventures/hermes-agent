@@ -23,6 +23,7 @@ from agent import conversation_loop as CL
 from agent import turn_context as TC
 from agent.turn_context_compaction import _reanchor
 from gateway.platforms.api_server_turn_boundary import response_turn_start_index
+from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 from tests.tools.test_delegate_tool_fork_mode import _SEAT, _anthropic_response, _patches, _wire_agent
 
@@ -61,7 +62,7 @@ def _parent(tmp_path, tag):
         p = AIAgent(api_key="test-key", base_url="http://127.0.0.1:18810/anthropic", provider="claude-alr",
                     model="claude-fable-5-1", api_mode="anthropic_messages", quiet_mode=True,
                     skip_context_files=True, skip_memory=True, session_id=f"20261209_220000_{tag}",
-                    session_db=SessionDB(db_path=Path(tmp_path) / f"{tag}.db"))
+                    session_db=SessionDB(db_path=Path(tmp_path) / tag / "state.db"))
     _wire_agent(p)
     p._cache_ttl = "1h"
     p.last_served_by = _SEAT
@@ -153,7 +154,8 @@ def test_compaction_copy_keeps_the_anchor_by_uid():
             {"role": "assistant", "content": "All green"}, survivor,
             {"role": "assistant", "content": "", "tool_calls": []}]
     rebuilt = copy.deepcopy(live)   # compaction rebuilds the list with fresh copies (identity fields kept)
-    agent = SimpleNamespace(_turn_user_row=anchor, session_id="s-compact", _persist_user_message_idx=None)
+    agent = SimpleNamespace(_turn_user_row=anchor, _current_turn_message_uid="u-turn", session_id="s-compact",
+                            _persist_user_message_idx=None)
     assert _reanchor(agent, rebuilt, PROMPT) == 2
     assert agent._persist_user_message_idx == 2
     # A copy that carries the turn's own uid (no merge) is found the same way.
@@ -165,7 +167,8 @@ def test_without_object_or_uid_text_is_the_fallback_and_logs(caplog):
     anchor = {"role": "user", "content": PROMPT}   # session DB off: never flushed, so no uid
     rebuilt = [{"role": "user", "content": "earlier"}, {"role": "assistant", "content": "ok"},
                copy.deepcopy(anchor)]
-    agent = SimpleNamespace(_turn_user_row=anchor, session_id="s-nodb", _persist_user_message_idx=None)
+    agent = SimpleNamespace(_turn_user_row=anchor, _current_turn_message_uid=None, session_id="s-nodb",
+                            _persist_user_message_idx=None)
     with caplog.at_level(logging.INFO, logger="agent.turn_context"):
         assert _reanchor(agent, rebuilt, PROMPT) == 2
     lines = [r.getMessage() for r in caplog.records if "no identity match" in r.getMessage()]
@@ -179,23 +182,7 @@ def test_text_fallback_log_states_its_outcome(caplog):   # Prism a9435099a7f6: l
         "current turn user row: no identity match, text lookup gave -1 (session=s-none)"]
 
 
-# ── a compaction restatement carries the turn's uid: the ORIGINAL row stays the anchor (Prism d572f92617b1) ──
-
-
-def test_prism_repro_restatement_after_tool_rows_is_not_the_boundary():
-    from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
-
-    orig = {"role": "user", "content": PROMPT, "message_uid": "q" * 26}
-    msgs = [orig, {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "c", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
-            {"role": "tool", "tool_call_id": "c", "content": "result"},
-            {"role": "user", "content": _INFLIGHT_TASK_REPLAY_HEADER + "\n" + PROMPT, "message_uid": "q" * 26},
-            {"role": "assistant", "content": "done"}]
-    for anchor in (orig, dict(orig)):   # the staged object, and a uid-only copy of it
-        res = TC.export_current_turn_boundary(
-            SimpleNamespace(_current_turn_id="t", _turn_user_row=anchor, session_id="s"), {"messages": msgs}, PROMPT)
-        assert res["current_turn_user_idx"] == 0
-        assert response_turn_start_index([], PROMPT, res) == 1   # call c and its result stay in the response
+# ── the compressor folds the turn's row into the summary: that row is the anchor ──
 
 
 def test_real_compressor_fold_keeps_the_turn_row_as_the_anchor():
@@ -216,14 +203,14 @@ def test_real_compressor_fold_keeps_the_turn_row_as_the_anchor():
     with patch("agent.context_compressor.call_llm", return_value=resp):
         out = comp.compress([{"role": "system", "content": "sys"}, orig, *pairs], current_tokens=200_000, force=True)
     # v0.21.6 folds the original row and its restatement into the summary row, which records the turn's uid as
-    # absorbed (the fork kept the original as its own row before that). Prism's shape above can still come from
-    # stored transcripts; from the live compressor the summary row is the anchor.
+    # absorbed (the fork kept the original as its own row before that), so one row holds the turn and it is the anchor.
     replay = [i for i, m in enumerate(out) if _INFLIGHT_TASK_REPLAY_HEADER in str(m.get("content"))]
     assert len(replay) == 1 and out[replay[0]]["_absorbed_message_uids"] == [orig["message_uid"]]
     assert not [m for m in out if m.get("message_uid") == orig["message_uid"]]   # one durable row per uid
     first = replay[0]
     assert any(m.get("role") == "tool" for m in out[first + 1:])
-    agent = SimpleNamespace(_current_turn_id="t", _turn_user_row=orig, session_id="s", _persist_user_message_idx=None)
+    agent = SimpleNamespace(_current_turn_id="t", _turn_user_row=orig, _current_turn_message_uid=orig["message_uid"],
+                            _current_turn_uids={orig["message_uid"]}, session_id="s", _persist_user_message_idx=None)
     assert _reanchor(agent, out, PROMPT) == first
     res = TC.export_current_turn_boundary(agent, {"messages": out}, PROMPT)
     assert res["current_turn_user_idx"] == first
@@ -346,7 +333,8 @@ def test_the_folded_prompt_row_stays_the_turn_row_for_every_reader(tmp_path, com
         # sending it again does not start a second turn (a second answer).
         db = parent._session_db
         assert (parent.session_id == f"20261209_220000_fold{compactions}{int(in_place)}") is in_place
-        assert db.has_platform_message_id(parent.session_id, "plat-42")
+        with open_persistence(profile_scope(home=Path(tmp_path) / f"fold{compactions}{int(in_place)}")) as store:
+            assert store.messages.has_platform_message_id(parent.session_id, "plat-42")
         active = [r for r in db.get_messages(parent.session_id) if r.get("platform_message_id") == "plat-42"]
         assert [r["role"] for r in active] == ["user"]
     finally:

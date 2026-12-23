@@ -89,7 +89,7 @@ _EMPTY = SimpleNamespace(content=[], stop_reason="end_turn", stop_sequence=None,
 
 def _parent(tmp_path, case, db=True):
     from hermes_state import SessionDB
-    session_db = SessionDB(db_path=Path(tmp_path) / f"{case}.db") if db else None
+    session_db = SessionDB(db_path=Path(tmp_path) / case / "state.db") if db else None
     with ExitStack() as st:
         _patches(st)
         parent = AIAgent(api_key="test-key", base_url="http://127.0.0.1:18810/anthropic", provider="claude-alr",
@@ -230,10 +230,13 @@ def test_forks_after_an_empty_retry_never_take_the_turn_in_flight(tmp_path, case
     wake view) holds finished turns only: no current-turn row, no synthetic "(empty)" row, and it equals the
     parent's own request prefix. revert-fails: round 3 on main hands over the turn in flight (the published
     list was rebound at the end of round 2 and holds "(empty)"; the role scan cuts there)."""
+    from agent.conversation_loop import _EMPTY_TOOL_RESPONSE_NUDGE
+
     parent = _parent(tmp_path, f"retry_{case}")
     rec = _drive(parent, HIST[case], SEQ_RETRY)
     try:
-        assert len(rec["rounds"]) == 3 and "(empty)" in json.dumps(rec["sent"])   # the retry really happened
+        # the retry really happened: the nudge rides the request only, no "(empty)" row is stored (upstream 8edd3120da8)
+        assert len(rec["rounds"]) == 3 and _EMPTY_TOOL_RESPONSE_NUDGE in json.dumps(rec["sent"], ensure_ascii=False)
         for rnd in rec["rounds"]:
             prefix, _ = _child_prefix(rnd["child"])
             blob = json.dumps(prefix)
@@ -767,9 +770,9 @@ def test_first_compaction_split_without_the_original_prompt_forks_as_main(tmp_pa
     restatement (replay header, appended after the retained tool pair) carries the turn. Compaction runs
     after tool round 10; forks are cut in rounds 10, 11 and 12. In every round the fork takes exactly what
     main's path takes from the same parent: the same prefix bytes, or the same refusal.
-    Measured (head and main 39415164cb): protect_first_n=3 -> 4 rows before, 2 rows ([older user, older
-    answer]) after; protect_first_n=1 -> 2 rows before, REFUSED (turn_complete) after, on both paths: the
-    repair folds the summary row into the retained tool-call row, so no finished assistant row is left."""
+    Measured on the parity slice 3 tree: the compressor keeps the last finished answer in front of the
+    restatement, so the fork holds finished rows after the compaction too (4 rows before and 6 after with
+    protect_first_n=3, 2 and 4 with protect_first_n=1; before the slice it was cut to 2 rows, or refused)."""
     from agent.context_compressor import _INFLIGHT_TASK_REPLAY_HEADER
 
     first = (_PROMPT if arm == "repeated_text" else "Earlier question",
@@ -805,7 +808,7 @@ def test_first_compaction_split_without_the_original_prompt_forks_as_main(tmp_pa
         assert [m["content"] for m in after if m["role"] == "user"].count(_PROMPT) == int(arm == "repeated_text")
         restated = [i for i, m in enumerate(after) if m["role"] == "user"
                     and _INFLIGHT_TASK_REPLAY_HEADER in str(m["content"])]
-        assert len(restated) == 1 and after[restated[0] - 1]["role"] == "tool"   # standalone, after the tool pair
+        assert len(restated) == 1 and after[restated[0] - 1]["role"] != "user"   # standalone, after the retained rows
         shapes = []
         for rnd, main in zip(rec["rounds"][9:], mains[9:]):
             mine = rnd["child"]
@@ -816,7 +819,7 @@ def test_first_compaction_split_without_the_original_prompt_forks_as_main(tmp_pa
             prefix = _child_prefix(mine)[0]
             assert prefix == _child_prefix(main)[0], rnd["round"]
             shapes.append(len(prefix))
-        expected = {3: [4, 2, 2], 1: [2, "refused", "refused"]}[protect_first_n]
+        expected = {3: [4, 6, 6], 1: [2, 4, 4]}[protect_first_n]
         assert shapes == expected
     finally:
         for c in mains:

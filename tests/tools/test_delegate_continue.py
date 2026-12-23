@@ -68,6 +68,8 @@ def _parent(session_id="parent-sess", db=None):
     parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
     parent.api_mode, parent.model, parent.platform = "chat_completions", "parent-model", "cli"
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
+    # The child's durable route deep-copies these (fork); a MagicMock attribute cannot be copied.
+    parent.provider_require_parameters = parent.provider_data_collection = parent._fallback_chain = None
     parent.session_id, parent._delegate_depth, parent._interrupt_requested = session_id, 0, False
     parent.enabled_toolsets, parent.disabled_toolsets = ["terminal", "file", "web"], []
     # One storage handle as the store and its interface: the children's stores open its scope, and the

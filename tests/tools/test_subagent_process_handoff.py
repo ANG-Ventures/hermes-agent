@@ -19,6 +19,7 @@ from agent.subagents.spawn import _register_subagent, _unregister_subagent
 from tools.process_manage_tool import _handle_process
 from terminal_backends.process_registry import ProcessRegistry, process_registry
 from agent.completion_notices.rendering import _process_accounting_lines, format_process_notification
+from tests.fixtures.storage_seed import seed_session
 
 
 class _Parent:
@@ -152,7 +153,6 @@ async def test_child_spawn_gateway_handoff_and_unread_accounting(tmp_path, monke
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
     from gateway.session_context import set_session_vars, clear_session_vars
-    from hermes_state import SessionDB, AsyncSessionDB
     from agent.subagents.child_run import _ChildRun
     from tools.terminal_tool_background import spawn_background_process
 
@@ -162,9 +162,7 @@ async def test_child_spawn_gateway_handoff_and_unread_accounting(tmp_path, monke
     runner = GatewayRunner(GatewayConfig())
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="42")
     entry = runner.session_store.get_or_create_session(source)
-    db = SessionDB(db_path=tmp_path / "fixture.db")
-    db.create_session(entry.session_id, source="telegram")
-    runner._session_db = AsyncSessionDB(db)
+    seed_session(runner.persistence, entry.session_id, "telegram")  # the gateway proves the owner session there
     runner._running = True
     runner._gateway_loop = asyncio.get_running_loop()
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: runner)
@@ -249,4 +247,3 @@ async def test_child_spawn_gateway_handoff_and_unread_accounting(tmp_path, monke
         reg.kill_all(source="test")
         _unregister_subagent(sid)
         clear_session_vars(tokens)
-        db.close()

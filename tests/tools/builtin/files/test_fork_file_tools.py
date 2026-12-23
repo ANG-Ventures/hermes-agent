@@ -123,7 +123,10 @@ def test_write_in_another_live_process_is_refused_until_it_exits(shared, monkeyp
     assert file_state.sibling_write_conflict("never-read", path) is None, "a finished process is not a sibling"
 
 
-def test_cross_process_layer_is_off_by_default_and_forget_unpublishes(shared, monkeypatch):
+def test_cross_process_layer_is_off_for_in_process_units_and_forget_unpublishes(shared, monkeypatch):
+    # Both knobs off by name: the fork's default runtime is "kanban", which turns the layer on.
+    monkeypatch.setattr("agent.subagents.config._load_config",
+                        lambda: {"detached_background": False, "background_runtime": "in_process"})
     path = os.path.realpath(shared)
     shared.write_text("seed\n")
     monkeypatch.setattr(file_state, "FORCE_CROSS_PROCESS", False)
