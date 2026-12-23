@@ -29,6 +29,8 @@ def generate(monkeypatch, capsys, tmp_path, count=None, scope="full", weights=(0
     if count is not None:
         args += [f"--arm-hosted-slices={count}"]
     monkeypatch.setattr(sys, "argv", args)
+    # The test environment lease lives in the real home (pm.operations.hold_generation); planning slices needs none.
+    monkeypatch.setattr(mod, "_prepare_process", lambda: None)
     assert mod.main() == 0
     return json.loads(capsys.readouterr().out)
 
@@ -92,6 +94,8 @@ def generate_floor(monkeypatch, capsys, slots, arm="3", x64_min="2", weights=WEI
     if x64_min is not None:
         args.append(f"--x64-hosted-min={x64_min}")
     monkeypatch.setattr(sys, "argv", args)
+    # The test environment lease lives in the real home (pm.operations.hold_generation); planning slices needs none.
+    monkeypatch.setattr(mod, "_prepare_process", lambda: None)
     assert mod.main() == 0
     return [s["runs_on"] for s in json.loads(capsys.readouterr().out)["slice"]]
 
