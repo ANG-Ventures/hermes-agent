@@ -48,7 +48,10 @@ def test_a_held_message_is_live_once_after_compaction_and_resume(tmp_path, in_pl
     try:
         agent.compression_in_place = in_place
         agent.context_compressor._generate_summary = lambda *a, **k: "summary of the older turns"
-        held = db.get_messages_as_conversation("old", include_timestamp=include_timestamp)
+        held = db.get_messages_as_conversation("old")
+        if not include_timestamp:  # what a caller holds after the runtime store's include_timestamp=False read
+            for message in held:
+                message.pop("timestamp")
         assert all(bool(m.get("message_uid")) is backfilled and ("timestamp" in m) is include_timestamp for m in held)
         compacted, _prompt = agent._compress_context(held, "system prompt", approx_tokens=50_000, force=True)
         session_id = agent.session_id
@@ -57,11 +60,12 @@ def test_a_held_message_is_live_once_after_compaction_and_resume(tmp_path, in_pl
         db.close()
     assert len(compacted) < len(held) and (session_id == "old") is in_place, "precondition: it compacted"
 
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        assert store.lineage.resolve_resume_target("old") == session_id
+        model = [m.as_openai_message() for m in store.messages.read_resume_conversations(session_id).model]
     db = SessionDB(tmp_path / "state.db")
     try:
-        assert db.resolve_resume_session_id("old") == session_id
         live = db.get_messages_as_conversation(session_id)
-        model, _display = db.get_resume_conversations(session_id)
         shown = db.get_messages_as_conversation(session_id, include_ancestors=True, include_compacted=True)
     finally:
         db.close()

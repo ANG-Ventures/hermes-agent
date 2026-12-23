@@ -502,43 +502,13 @@ class _SessionDB:
     def get_messages_as_conversation(
         self, session_id: "str", include_ancestors: "bool" = False, include_inactive: "bool" = False,
         repair_alternation: "bool" = False, include_row_ids: "bool" = False, include_compacted: "bool" = False,
-        include_timestamp: "bool" = True,
     ) -> "list[dict[str, Any]]":
         from persistence.conversation.messages import ConversationRequest
 
         request = ConversationRequest(view=_transcript_view(include_inactive, include_compacted),
                                       include_lineage=include_ancestors, repair_alternation=repair_alternation,
                                       include_row_ids=include_row_ids)
-        rows = [message.as_openai_message() for message in self._store.messages.read_conversation(session_id, request)]
-        if not include_timestamp:  # fork keyword: the stored times stay on unless a caller opts out
-            for row in rows:
-                row.pop("timestamp", None)
-        return rows
-
-    # Fork: the resume reads a kanban worker's CLI makes on its own store (cli.py ``_init_session_store``). Not
-    # plugin API. Without them a resumed worker reads the emptied head of a compacted session.
-    @_held
-    def resolve_resume_session_id(self, session_id: "str") -> "str":
-        return self._store.lineage.resolve_resume_target(session_id)
-
-    @_held
-    def get_compression_tip(self, session_id: "str") -> "Optional[str]":
-        return self._store.lineage.tip(session_id)
-
-    @_held
-    def assert_resume_safe(self, session_id: "str", max_messages: "Optional[int]" = None, *,
-                           tip_only: "bool" = False) -> "int":
-        if max_messages is None:
-            from storage_limits import resolved_max_resume_messages
-
-            max_messages = resolved_max_resume_messages()
-        return self._store.messages.assert_resume_safe(session_id, max_messages=max_messages, tip_only=tip_only)
-
-    @_held
-    def get_resume_conversations(self, session_id: "str") -> "tuple[list[dict[str, Any]], list[dict[str, Any]]]":
-        resume = self._store.messages.read_resume_conversations(session_id)
-        return ([message.as_openai_message() for message in resume.model],
-                [message.as_openai_message() for message in resume.display])
+        return [message.as_openai_message() for message in self._store.messages.read_conversation(session_id, request)]
 
     @_held
     def clear_messages(self, session_id: "str") -> None:

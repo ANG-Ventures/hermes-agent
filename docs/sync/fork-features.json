@@ -7393,28 +7393,6 @@
     "proposed_canary": "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py (RED-proof: see card t_b61ffeec)"
   },
   {
-    "feature": "A kanban worker's CLI resumes a compacted session at its tip, with stored times and the resume limit (hermes_state.SessionDB fork reads)",
-    "tests": [
-      "tests/state/test_worker_cli_resume_reads.py"
-    ],
-    "paths": [
-      "hermes_state.py",
-      "hermes_state_*.py",
-      "hermes_state_registry.py",
-      "cli.py",
-      "hermes_cli/cli_agent_setup_mixin.py"
-    ],
-    "why": "cli.py _init_session_store gives a kanban worker its own store through hermes_state_registry.acquire. Parity slice 3 replaced that class with a stand-in holding the plugin guide's methods only: chat --resume in a worker raised TypeError on include_timestamp, and the missing resolve_resume_session_id is swallowed by _compression_descendant, so the worker would read the emptied head of a compacted session.",
-    "lifecycle": "fork-permanent",
-    "upstream_ref": null,
-    "absorbed_date": null,
-    "surfaces": [
-      "cli",
-      "kanban"
-    ],
-    "proposed_canary": "tests/state/test_worker_cli_resume_reads.py (RED-proof: see card t_b61ffeec)"
-  },
-  {
     "feature": "google-ai-ultra provider from the vendored google plugin: registration, its own client, refresh before expiry, rotated refresh token stored",
     "tests": [
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",
