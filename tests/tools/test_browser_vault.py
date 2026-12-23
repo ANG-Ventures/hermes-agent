@@ -274,14 +274,14 @@ class TestBrowserVaultTools:
 
         empty = VaultStore(base_dir=tmp_path / "empty-vault")
         with patch("agent.vault_store.get_vault_store", return_value=empty), \
-             patch("tools.browser_session_cdp.get_cdp_override_raw", return_value=""):
-            with patch("tools.browser_use_cli.browser_exec_available", return_value=True):
+             patch("tools.browser_use_cli.is_browser_use_cli_mode", return_value=False):
+            with patch("tools.browser_tool_install.check_browser_requirements", return_value=True):
                 assert browser_vault_tool._check_vault_available() is True
-            with patch("tools.browser_use_cli.browser_exec_available", return_value=False):
+            with patch("tools.browser_tool_install.check_browser_requirements", return_value=False):
                 assert browser_vault_tool._check_vault_available() is False
-        # A configured CDP endpoint is a browser too: the vault rides along even without browser-harness
-        with patch("tools.browser_use_cli.browser_exec_available", return_value=False), \
-             patch("tools.browser_session_cdp.get_cdp_override_raw", return_value="ws://127.0.0.1:9222/devtools/browser/x"):
+        # Browser Use mode: check_browser_requirements() is False by design, the vault must still ride along
+        with patch("tools.browser_use_cli.is_browser_use_cli_mode", return_value=True), \
+             patch("tools.browser_tool_install.check_browser_requirements", return_value=False):
             assert browser_vault_tool._check_vault_available() is True
 
     def test_list_returns_identifier_never_password(self, store):

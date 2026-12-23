@@ -245,12 +245,12 @@ argv = sys.argv[1:]
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "op.log"), "a") as log:
     log.write(json.dumps(argv) + "\n")
 if argv[:2] == ["item", "list"]:
-    print(json.dumps([{"id": i, "title": i, "vault": {"id": "vault-" + i[-1]},
-                       "urls": [{"href": "https://example.com/login"}]} for i in ("item-a", "item-b", "item-c")])); sys.exit(0)
+    print(json.dumps([{"id": i, "title": i, "vault": {"id": "vault" + i[-1]}, "category": "LOGIN",
+                       "urls": [{"href": "https://example.com/login"}]} for i in ("itema", "itemb", "itemc")])); sys.exit(0)
 if argv[:2] == ["item", "get"]:
     if os.environ.get("OP_SERVICE_ACCOUNT_TOKEN") and "--vault" not in argv:
         sys.stderr.write("a vault query must be provided when this command is called by a service account\n"); sys.exit(1)
-    if "item-c" in argv:  # a revoked/garbled token: op's own wording mentions a session
+    if "itemc" in argv:  # a revoked/garbled token: op's own wording mentions a session
         sys.stderr.write("error initializing client: Validation: (failed to session.DecodeSACredentials)\n"); sys.exit(1)
     print("123456" if "--otp" in argv else "dummy-password"); sys.exit(0)
 sys.exit(2)
@@ -274,22 +274,22 @@ def test_onepassword_service_account_reads_name_the_items_own_vault(fake_op_serv
     """#108335: a service account can list logins but every fill/OTP read failed because
     `op item get` never named a vault. Each read now carries the vault its listing reported."""
     new_backend, log = fake_op_service_account
-    fill = new_backend()  # a fill: get_meta proves handle + origin, then the read reuses that listing
-    assert fill.get_meta("op:item-b") is not None
-    assert fill.resolve_password("op:item-b") == "dummy-password"
-    assert new_backend().resolve_otp("op:item-a") == "123456"  # a code read on a fresh backend lists once
+    fill = new_backend()  # a fill: get_meta proves handle + origin; the fork's secret read lists fresh, never reuses it
+    assert fill.get_meta("op:itemb") is not None
+    assert fill.resolve_password("op:itemb") == "dummy-password"
+    assert new_backend().resolve_otp("op:itema") == "123456"  # a code read on a fresh backend lists once
     calls = [a[:2] if a[:2] == ["item", "list"] else a for a in map(json.loads, log.read_text(encoding="utf-8-sig").splitlines())]
-    assert calls == [["item", "list"], ["item", "get", "item-b", "--vault", "vault-b", "--fields", "label=password", "--reveal"],
-                     ["item", "list"], ["item", "get", "item-a", "--vault", "vault-a", "--otp"]]
+    assert calls == [["item", "list"], ["item", "list"], ["item", "get", "itemb", "--vault", "vaultb", "--fields", "label=password", "--reveal"],
+                     ["item", "list"], ["item", "get", "itema", "--vault", "vaulta", "--otp"]]
 
 
 def test_onepassword_service_account_refusals_name_the_real_cause(fake_op_service_account):
     """A handle no listing returned is refused before any secret read, and a token op rejects
     surfaces op's error rather than an unlock prompt a service account can never satisfy."""
     new_backend, log = fake_op_service_account
-    with pytest.raises(RuntimeError, match="not found"):
+    with pytest.raises(RuntimeError, match="not listed"):
         new_backend().resolve_password("op:--help")
     assert new_backend().resolve_otp("op:ghost") is None
     assert all(json.loads(a)[:2] != ["item", "get"] for a in log.read_text(encoding="utf-8-sig").splitlines())
     with pytest.raises(RuntimeError, match="DecodeSACredentials"):
-        new_backend().resolve_password("op:item-c")
+        new_backend().resolve_password("op:itemc")
