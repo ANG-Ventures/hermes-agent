@@ -1487,6 +1487,7 @@ def set_thread_tool_whitelist(
     token = _tool_whitelist_var.set((frozen, deny_msg_fmt))
     _tool_whitelist_tokens.set(_tool_whitelist_tokens.get() + (token,))
 
+
 def clear_thread_tool_whitelist() -> None:
     """Disarm the most recent whitelist scope for the current task context.
 

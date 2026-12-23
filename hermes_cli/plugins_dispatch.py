@@ -261,8 +261,6 @@ class _HookSkipped:
         self.block = block
 
 
-
-
 def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional[str]:
     """Identity of the call this callback fires for, or ``None`` when the event has none.
 
