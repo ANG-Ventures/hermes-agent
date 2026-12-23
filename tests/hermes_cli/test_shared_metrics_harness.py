@@ -162,6 +162,12 @@ def test_loop_guards_count_once_per_turn_per_signal_and_detector(direct_runtime,
     ])
 
 
+def test_a_denied_call_counts_as_a_detected_loop(direct_runtime, tmp_path):
+    """Fork: ``deny`` is a verdict upstream's harness does not know."""
+    harness.record_guardrail_decision(_agent(), "deny", "loop_web_search_cap")
+    assert _rows(tmp_path, contract.LOOP_GUARD_METRIC, "signal") == [("loop_detected", 1)]
+
+
 def test_real_guardrail_halt_reaches_the_metric(direct_runtime, tmp_path):
     from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
     from run_agent import AIAgent
