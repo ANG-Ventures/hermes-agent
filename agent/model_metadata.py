@@ -1482,6 +1482,7 @@ def _context_cache_key(model: str, base_url: str) -> str:
     return f"{model}@{(base_url or '').rstrip('/')}"
 
 
+@model_metadata_http.offline_skip()
 @locked_context_cache
 def save_context_length(model: str, base_url: str, length: int, *, source: str = "") -> None:
     """Persist a discovered context length under ``model@base_url`` (same model, different providers, different limits)."""
@@ -2998,7 +2999,7 @@ def get_model_context_length(
                 "Resolved context length %s for %r via cross-provider models.dev lookup (aggregator provider %r not in PROVIDER_TO_MODELS_DEV)",
                 f"{agg_ctx:,}", model, effective_provider,
             )
-            if base_url and not model_metadata_http.is_offline() and not _skip_persistent_context_cache(base_url, provider):
+            if base_url and not _skip_persistent_context_cache(base_url, provider):
                 save_context_length(model, base_url, agg_ctx)
             return agg_ctx
     ctx = registry_context_length(model) if lane_window else None

@@ -79,6 +79,23 @@ def test_offline_cross_provider_lookup_never_fetches(monkeypatch):
     assert calls == [{"allow_network": False}]
 
 
+@pytest.mark.parametrize("cached,answer", [(200_000, M), (0, None)])
+def test_an_offline_read_never_rewrites_a_cached_window(monkeypatch, cached, answer):
+    """The status bar resolves offline. A stale aggregator row is answered from the registry, an invalid one is
+    refused, and the cache file stays as it was until a live turn resolves the model."""
+    from agent import model_metadata_http, models_dev
+    url = "https://aggregator.example/v1"
+    monkeypatch.setattr(models_dev, "lookup_models_dev_context_any_provider", lambda _model: M)
+    path = mm._get_context_cache_path()
+    mm._write_context_cache({mm._context_cache_key("some-model", url): cached}, {})
+    before = path.read_bytes()
+    with model_metadata_http.offline():
+        assert mm._validate_cached_context_length("some-model", url, cached, provider="some-aggregator") == answer
+    assert path.read_bytes() == before
+    assert mm._validate_cached_context_length("some-model", url, cached, provider="some-aggregator") == answer
+    assert path.read_bytes() != before
+
+
 def test_family_rows_survive_the_anthropic_catalog_sync(monkeypatch):
     from agent import anthropic_limits
     monkeypatch.setattr(anthropic_limits, "load_catalog", lambda: {"probe": 1})
