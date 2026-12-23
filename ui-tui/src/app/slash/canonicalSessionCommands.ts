@@ -15,7 +15,7 @@ import { asRpcResult } from '../../lib/rpc.js'
 import type { SessionInfo } from '../../types.js'
 import { getUiState, patchUiState } from '../uiStore.js'
 
-import { mutateCanonical, type MutationSnapshot } from './canonicalSessionControls.js'
+import { mutateCanonical, type MutationSnapshot, undoneOperations } from './canonicalSessionControls.js'
 import type { SlashRunCtx } from './types.js'
 import { planUsageLines, usageTotalsSections } from './usagePanel.js'
 
@@ -141,16 +141,14 @@ export function canonicalReasoning(payload: { scope?: string; value: string }, c
   return true
 }
 
-// sid → the `rewound_ids` of each /undo made here, newest last: what /redo puts back.
-const undone = new Map<string, number[][]>()
-
 /** The `[N]` of `/undo` and `/redo` (default 1); null for anything but a positive whole number. */
 const stepCount = (arg: string) => (/^\d*$/.test(arg.trim()) ? Number(arg.trim() || 1) : 0) || null
 
-/** Repaint the transcript from the owner's rows after an /undo or /redo. */
+/** Repaint the transcript from the owner's rows after an /undo or /redo. Those are committed by now, so a
+ * failed read leaves the old picture and never hides their report. */
 async function repaint(sid: string, ctx: SlashRunCtx) {
   const snapshot = asRpcResult<{ info?: SessionInfo; messages?: unknown[] }>(
-    await ctx.gateway.gw.request('session.resume', { session_id: sid })
+    await ctx.gateway.gw.request('session.resume', { session_id: sid }).catch(() => null)
   )
 
   if (!ctx.stale() && Array.isArray(snapshot?.messages)) {
@@ -175,7 +173,6 @@ export async function canonicalUndo(arg: string, ctx: SlashRunCtx) {
     const ids = (mutation?.result?.rewound_ids ?? []) as number[]
 
     if (ids.length) {
-      undone.set(sid, [...(undone.get(sid) ?? []), ids])
       await repaint(sid, ctx)
     }
 
@@ -191,12 +188,12 @@ export async function canonicalUndo(arg: string, ctx: SlashRunCtx) {
   }
 }
 
-/** `/redo [N]` (fork): put back what the last N /undo took. One `restore` each, newest first: the owner
+/** `/redo [N]` (fork): put back what the last N rewinds took. One `restore` each, newest first: the owner
  * restores nothing once a newer turn replaced an operation, and nothing older can come back past it. */
 export async function canonicalRedo(arg: string, ctx: SlashRunCtx) {
   const sid = ctx.sid!
   const count = stepCount(arg)
-  const operations = undone.get(sid) ?? []
+  const operations = undoneOperations.get(sid) ?? []
   let redone = 0
   let restored = 0
   let failure: unknown
