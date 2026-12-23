@@ -311,7 +311,7 @@ def test_schema_covers_every_key_the_shipped_example_config_uses():
     example = {"destructive_tools_enabled": True, "host": "https://mem0.ace", "admin_api_key": "k",
                "ca_bundle": "/c", "pin_user_id": True, "user_id": "ace", "capture": "auto",
                "retrieval_kill": {"rerank": False}, "graph": {"ssh_host": "local", "container": "c"},
-               "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1, "min_cosine": 0.1},
+               "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1},
                "prefetch_rerank_gate": {"enabled": True, "min_rerank": 0.0, "min_rerank_specific": -0.75,
                                         "specific_min_content_tokens": 3},
                "prefetch_rerank_gap": {"enabled": False, "max_gap": 6.0},

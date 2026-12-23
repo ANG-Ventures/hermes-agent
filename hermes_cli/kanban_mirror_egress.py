@@ -80,8 +80,23 @@ REJECTION_CODES: tuple[str, ...] = (
     LINK_OUTSIDE_GRAPH, SOURCE_UNREADABLE, WIRE_SHAPE, SINK_FAILED,
 )
 
-STATUSES = frozenset({"triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done", "archived"})
+# Every status a card may leave with: the kernel's ``kanban_db.VALID_STATUSES`` plus ``backlog``, which no kernel verb
+# writes but stored cards hold (the column takes any text; t_2a323da2). Each goes out as the team workflow state of
+# the same name; ``Backlog`` is Linear's own default state, of type ``backlog``.
+STATUSES = frozenset({"backlog", "triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done",
+                      "archived"})
+# Stored on old cards too, and refused by name: a closed card is left out of an enrollment
+# (``kanban_db_capture._LINEAR_INACTIVE``), so one gets here only as a sent card or a required parent.
+REFUSED_STATUSES = frozenset({"cancelled"})
 LINK_KINDS = frozenset({"blocks", "derived-from", "after-merge"})
+
+
+def status_refusal(status: Any) -> str:
+    """'' when ``status`` may leave, else the refusal: a known one is named, any other text is never repeated."""
+    if status in STATUSES:
+        return ""
+    return f"egress:{STATUS_UNAPPROVED}:{status if status in REFUSED_STATUSES else 'status'}"
+
 
 MAX_CARDS = 200
 MAX_COMMENTS = 200

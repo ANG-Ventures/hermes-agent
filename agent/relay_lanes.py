@@ -16,9 +16,14 @@ relay door (no ``-N``); an ``x`` face with ``-N`` is a pin onto one seat.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Optional, Tuple
 
 _LANE_RE = re.compile(r"^claude-([abcd])([thsa]?)([pl])([xr])([fs]?)(?:-(\d+))?$")
+# The pins whose -N names the sub that serves them, so the name alone attributes a call (modes per
+# family). Family c (the CLI front) names no sub by its N. Mirrors hermes-home
+# scripts/subs_data/registry.py _PINNED_LANE_RE (t_f2fc31f6: claude-dtlx-N went live 2026-10-02
+# and recorded NULL under the old [ab]px form).
+SEAT_PIN_RE = re.compile(r"^claude-(?:a|b[thsa]?|d[ths]?)[pl]x[fs]?-\d+$")
 # Pooled faces whose spelling predates the grammar.
 _LEGACY_POOLED = frozenset({"claude-bpr-tui"})
 
@@ -40,6 +45,15 @@ def is_relay_pinned(provider: Optional[str]) -> bool:
     """A pin onto one seat of the relay's pool (``claude-apx-7``, ``claude-bpx-12``)."""
     m = _parse(provider)
     return bool(m) and m.group(4) == "x" and m.group(6) is not None
+
+
+def box_pin(provider: Optional[str]) -> Optional[Tuple[str, int]]:
+    """``("b", 16)`` for ``claude-bpx-16``: a plain apx / bpx / cpx pin, served by box N itself.
+    None for every other pin (``claude-alx-26``, ``claude-dtlx-7``) and for pooled doors."""
+    m = _parse(provider)
+    if not m or m.group(6) is None or m.group(1) not in "abc" or m.group(2, 3, 4, 5) != ("", "p", "x", ""):
+        return None
+    return m.group(1), int(m.group(6))
 
 
 def is_relay_backed(provider: Optional[str]) -> bool:

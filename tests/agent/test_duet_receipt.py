@@ -113,6 +113,33 @@ def test_a_turn_with_any_native_amount_is_never_actual():
         assert compute_turn_cost("opus-t", "claude-duet", None, [_call(r) for r in receipts])[1] == status
 
 
+# t_dc7b6a1d: a step whose Duet turn is still open has no amount yet (x-duet-spent-basis: turn); the turn's final
+# receipt has it all.
+def _step(n, spent="", basis="turn", **kw):
+    msg = "%032x" % n
+    return dr.parse(dict(_headers(spent=spent, channel=kw.pop("channel", NCHAN), message=msg, **kw),
+                         **({dr.BASIS: basis} if basis else {})), _rid(msg))
+
+
+def test_steps_carried_by_the_turns_final_receipt_leave_it_estimated():
+    def cost(*receipts):
+        return compute_turn_cost("opus-t", "claude-duet", None, [_call(r) for r in receipts])[:2]
+
+    steps, final = [_step(n) for n in range(10)], _step(99, "9.3027", "session")
+    assert {(r["ok"], r["reason"], r["spent_usd"]) for r in steps} == {(False, dr.CARRIED, None)} and final["ok"]
+    assert cost(*steps, final) == (pytest.approx(9.3027), "estimated")
+    assert cost(*steps) == (None, "unknown")
+    # only a later receipt of the same seat and channel carries them
+    assert cost(*steps, _step(99, "9.3027", "session", seat="sub-vps-2")) == (pytest.approx(9.3027), "partial")
+    assert cost(*steps, _step(99, "9.3027", "session", channel=CHAN2)) == (pytest.approx(9.3027), "partial")
+    assert cost(*steps, final, _step(100)) == (pytest.approx(9.3027), "partial")   # the next Duet turn, cut off
+    # a final without a valid amount carries nothing; one from a shim without the header is read as before
+    assert cost(*steps, _step(99, "", "unknown")) == cost(*steps, _step(99, "0.0", "session")) == (None, "unknown")
+    assert cost(*steps, final, _step(99, "1.5", "session")) == (None, "unknown")   # disputed
+    assert _step(1, basis=None)["reason"] == _step(1, basis="unknown")["reason"] == "spent_missing"
+    assert cost(_step(1, basis=None), final) == (pytest.approx(9.3027), "partial")
+
+
 def _duet_turn(store, tid, receipts, cost, status, **kw):
     _seed(store, tid, "claude-duet", "opus-t", platform="discord", chat_id="c1", cost_usd=cost, cost_status=status,
           cost_receipts=receipts, **kw)
@@ -520,6 +547,7 @@ LATE = _headers(spent="0.0567", channel=NCHAN, message=NMSG2)
     ([LATE], NCHAN, "0.0567", None),
     ([LATE, dict(LATE, **{dr.SPENT: "9"})], NCHAN, "0.0567", None),        # one receipt per answer: the first
     ([dict(LATE, **{dr.SPENT: ""})], NCHAN, None, "spent_missing"),        # the shim could not tell the spend
+    ([dict(LATE, **{dr.SPENT: "", dr.BASIS: "turn"})], NCHAN, None, dr.CARRIED),   # t_dc7b6a1d: text, then a tool call
     ([LATE], CHAN, None, "identity_invalid"),                              # another room's receipt
     ([None], NCHAN, None, "identity_invalid"),                             # a shim from before the closing receipt
 ])

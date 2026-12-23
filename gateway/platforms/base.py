@@ -3750,6 +3750,20 @@ class BasePlatformAdapter(ABC):
             text = t("gateway.clarify.question", question=question)
         return await self.send(chat_id=chat_id, content=text, metadata=metadata)
 
+    async def send_ask(
+        self, chat_id: str, questions: List[dict], *, source: "SessionSource", session_key: str,
+        metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        """Questions nobody waits for (``clarify(wait=false)``): each has ``question``, ``choices``,
+        ``irreversible`` and ``prefix`` (``"2. "`` when there are several). The answer is the user's
+        next ordinary message. Default: numbered text; adapters with lasting buttons override."""
+        lines: List[str] = []
+        for q in questions:
+            lines += [t("gateway.clarify.question", question=f"{q['prefix']}{q['question']}"),
+                      *(t("gateway.clarify.option_line", index=i, choice=choice)
+                        for i, choice in enumerate(q["choices"], start=1)), ""]
+        return await self.send(
+            chat_id=chat_id, content="\n".join([*lines, t("gateway.clarify.hint_single")]), metadata=metadata)
+
     async def send_private_notice(
         self, chat_id: str, user_id: Optional[str], content: str, reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None) -> SendResult:

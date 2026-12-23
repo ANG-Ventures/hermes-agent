@@ -5546,6 +5546,7 @@
       "tests/gateway/test_kanban_notifier_wake_load_gate.py",
       "tests/gateway/test_kanban_wake_child_hook_pass.py",
       "tests/gateway/test_kanban_wake_child_route.py",
+      "tests/tools/test_cold_wake_opus_slot.py",
       "tests/gateway/test_kanban_wake_defer.py",
       "tests/gateway/test_kanban_wake_disposition.py",
       "tests/hermes_cli/test_kanban_failure_ownership.py",
@@ -7172,6 +7173,33 @@
     "surfaces": [
       "gateway",
       "cli"
+    ]
+  },
+  {
+    "feature": "clarify(wait=false) posts a question nobody waits for; on Discord its answer buttons survive a restart, never expire, take one tap from one owner, and are left out for irreversible questions; discord.ask_buttons: false turns them off",
+    "tests": [
+      "tests/gateway/test_discord_ask_buttons.py",
+      "tests/gateway/test_ask_callback_nonblocking.py",
+      "tests/gateway/test_discord_connect.py::test_connect_registers_the_answer_button_listener",
+      "tests/tools/test_clarify_tool.py::TestAskWithoutWaiting"
+    ],
+    "paths": [
+      "plugins/platforms/discord/ask_buttons.py",
+      "plugins/platforms/discord/adapter.py",
+      "plugins/platforms/discord/adapter_*.py",
+      "gateway/run_turn_runner.py",
+      "gateway/run_turn_runner_*.py",
+      "gateway/platforms/base.py",
+      "gateway/platforms/base_*.py",
+      "agent/inline_tool_executors.py",
+      "tools/clarify_tool.py"
+    ],
+    "why": "The owner's median answer time is about 20 minutes; the blocking prompt's Discord buttons die at 5 and hold the agent, so agents asked in prose (about 30 questions a day). On a parity merge keep the on_interaction listener in connect(), agent.ask_callback in _wire_turn_agent_callbacks and wait/ask_callback in the clarify executor. Card t_24f6c92f.",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
     ]
   }
 ]

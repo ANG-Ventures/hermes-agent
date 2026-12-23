@@ -12,6 +12,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -218,7 +219,7 @@ def test_files_an_enclosing_repository_tracks_are_kept(board):
     assert (ws / "notes.md").exists()
 
 
-# ------------------------------------------------------------------ remote proof (python -c over ssh)
+# ------------------------------------------------------------------ pool hosts (python -c over ssh)
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
@@ -234,11 +235,7 @@ def db(tmp_path, monkeypatch):
     # text copy of the proof also accepts that prefix. The shipped proof has no hook that widens G.
     g = "G=('https://github.com/',"
     assert ks._REMOTE_PROOF.count(g) == 1
-    # The lender scan's second root is a real directory on fleet hosts; point it into tmp_path.
-    scratch = "Path('/srv/ci/scratch')"
-    assert ks._REMOTE_PROOF.count(scratch) == 1
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, g + repr(str(tmp_path) + "/") + ",")
-                        .replace(scratch, f"Path({str(tmp_path / 'ci-scratch')!r})"))
+    monkeypatch.setattr(ks, "_REMOTE_PROOF", ks._REMOTE_PROOF.replace(g, g + repr(str(tmp_path) + "/") + ","))
     yield c
     c.close()
 
@@ -252,7 +249,119 @@ def remote_ws(tmp_path):
     return ws
 
 
-def test_remote_residue_only_tree_is_deleted(db, tmp_path):
+def _probe(db, ws):
+    """The hand-over probe's verdict on ``ws``; a refusal is recorded so ``_held`` can read it."""
+    proc = _RUN([sys.executable, "-c", ks._REMOTE_PROOF, str(ws)], capture_output=True, text=True, timeout=60)
+    if proc.returncode:
+        ks._hold(db, "t_11111111", proc.stderr)
+    return proc.returncode == 0
+
+
+def _held(db):
+    return db.execute("SELECT held_reason FROM task_workspace_survivors").fetchone()[0]
+
+
+def _hook(tmp_path):
+    hook = tmp_path / "hook.sh"
+    hook.write_text(f"#!/bin/sh\ntouch {tmp_path / 'ran'}\n")
+    hook.chmod(0o755)
+    return hook
+
+
+# --- removal on a pool host: the same file rule, then rmdir (t_75cd16e1)
+
+@pytest.mark.parametrize("shape,why", [
+    ("clean", "git checkout: ."), ("nested", "git checkout: a/b"), ("bare", "bare git repository: a/b"),
+    ("bundle", "git objects: a/b/x.bundle"), ("file", "unpreserved scratch files"),
+    ("link", "unpreserved scratch files"), ("process", "a live process works"), ("empty", "")])
+def test_pool_host_removes_only_empty_directories(db, tmp_path, shape, why):
+    """A clean pushed checkout stays too, and no git runs there: a remote NAMED as an ``--upload-pack`` option and
+    a configured fsmonitor both start nothing."""
+    ws, proc = tmp_path / "pool" / "ws", None
+    inner = ws / "a" / "b"
+    if shape == "clean":
+        make_repo(ws, tmp_path / "origin.git")
+        hook = _hook(tmp_path)
+        git(ws, "config", f"remote.--upload-pack={hook}.url", str(tmp_path / "origin.git"))
+        git(ws, "config", "core.fsmonitor", str(hook))
+    else:
+        inner.mkdir(parents=True)
+    if shape == "nested":
+        git(inner, "init", "-q")
+    elif shape == "bare":
+        git(inner, "init", "-q", "--bare")
+    elif shape == "bundle":
+        (inner / "x.bundle").touch()
+    elif shape == "file":
+        (inner / "only.txt").write_text("ONLY COPY\n")
+    elif shape == "link":
+        (inner / "out").symlink_to(tmp_path)
+    elif shape == "process":
+        proc = subprocess.Popen(["sleep", "60"], cwd=inner)
+    try:
+        removed = ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    finally:
+        if proc:
+            proc.kill()
+            proc.wait()
+    assert removed is (shape == "empty") and ws.exists() is not removed
+    assert not (tmp_path / "ran").exists()
+    assert removed or why in _held(db), _held(db)
+
+
+def test_pool_host_keeps_a_file_that_lands_after_the_check(db, tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    (ws / "a").mkdir(parents=True)
+    anchor = "    if not held:\n"
+    assert ks._REMOTE_REMOVE.count(anchor) == 1
+    monkeypatch.setattr(ks, "_REMOTE_REMOVE", ks._REMOTE_REMOVE.replace(
+        anchor, anchor + "        open(p + '/a/late', 'w').close()\n"))
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (ws / "a" / "late").exists() and "removal failed" in _held(db)
+
+
+def test_pool_host_removal_stays_inside_the_tree_when_a_parent_becomes_a_link(db, tmp_path, monkeypatch):
+    ws, other = tmp_path / "ws", tmp_path / "other"
+    (ws / "a" / "b").mkdir(parents=True)
+    (other / "b").mkdir(parents=True)
+    anchor = "    if not held:\n"
+    assert ks._REMOTE_REMOVE.count(anchor) == 1
+    monkeypatch.setattr(ks, "_REMOTE_REMOVE", ks._REMOTE_REMOVE.replace(anchor, anchor + f'''\
+        real = os.rmdir
+        def rmdir(*a, **k):
+            os.rmdir = real
+            os.rename(p + '/a', p + '/moved')
+            os.symlink({str(other)!r}, p + '/a')
+            real(*a, **k)
+        os.rmdir = rmdir
+'''))
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert (other / "b").is_dir() and "removal failed" in _held(db)
+
+
+@pytest.mark.parametrize("old,new", [("os.listdir('/proc')", "['self']"), ("'/proc/self'", "'/nonexistent'")])
+def test_pool_host_without_a_process_answer_keeps_the_tree(db, tmp_path, monkeypatch, old, new):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    broken = ks._REMOTE_REMOVE.replace(old, new).replace("'lsof'", "'no-such-lsof'")
+    assert broken.count(new) == 1
+    monkeypatch.setattr(ks, "_REMOTE_REMOVE", broken)
+    if "listdir" in old:  # /proc is there, but nothing in it could be read
+        monkeypatch.setattr(ks, "_REMOTE_REMOVE", broken.replace("'/proc/' + x + '/cwd'", "'/nonexistent'").replace("['self']", "['1']"))
+    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST) and ws.is_dir()
+
+
+# --- the hand-over probe (kanban_worktree_port.probe_clone): it answers, it never removes
+
+def test_probe_does_not_read_a_remote_name_as_an_option(db, tmp_path):
+    ws, hook = remote_ws(tmp_path), _hook(tmp_path)
+    git(ws, "tag", "t", git(ws, "commit-tree", "HEAD^{tree}", "-m", "off every branch"))
+    git(ws, "config", f"remote.--upload-pack={hook}.url", str(tmp_path / "origin.git"))
+    assert not _probe(db, ws)
+    assert not (tmp_path / "ran").exists()
+
+
+def test_probe_passes_a_residue_only_tree(db, tmp_path):
     ws = remote_ws(tmp_path)
     residue(ws)
     (ws / ".gitignore").write_text("node_modules/\n")  # ignored residue (!!) also counts
@@ -261,8 +370,8 @@ def test_remote_residue_only_tree_is_deleted(db, tmp_path):
     git(ws, "push", "-q", "origin", "HEAD:main")
     (ws / "node_modules" / "x").mkdir(parents=True)
     (ws / "node_modules" / "x" / "index.js").write_text("1\n")
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert not ws.exists()
+    assert _probe(db, ws)
+    assert ws.exists()  # it answers, it removes nothing
 
 
 @pytest.mark.parametrize("dirt", ["tracked", "untracked_py", "ignored_env", "skip_worktree", "stash"])
@@ -282,7 +391,7 @@ def test_remote_real_dirt_beside_residue_holds(db, tmp_path, dirt):
     else:
         (ws / "code.py").write_text("stashed = 1\n")
         git(ws, "stash", "-q")
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").exists()
 
 
@@ -329,13 +438,13 @@ def test_remote_only_copy_of_a_commit_holds(db, tmp_path, shape, why):
         git(ws, "commit", "-qm", "sub")
         git(ws, "push", "-q", "origin", "HEAD:main")
     assert git(ws, "status", "--porcelain").strip() == ""
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").exists()
     held = db.execute("SELECT held_reason FROM task_workspace_survivors").fetchone()[0]
     assert why in held, held
 
 
-def test_remote_clean_side_refs_and_gone_worktree_are_deleted(db, tmp_path):
+def test_probe_passes_clean_side_refs_and_a_gone_worktree(db, tmp_path):
     """Control for the keep rule: live side branch, tag, pruned worktree and a reflog-only commit do not hold."""
     ws = remote_ws(tmp_path)
     _commit(ws)
@@ -347,45 +456,8 @@ def test_remote_clean_side_refs_and_gone_worktree_are_deleted(db, tmp_path):
     git(ws, "checkout", "-q", "main")
     git(ws, "worktree", "add", "-q", "--detach", str(tmp_path / "elsewhere"))
     shutil.rmtree(tmp_path / "elsewhere")
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert not ws.exists()
-
-
-def test_remote_live_process_in_the_tree_holds(db, tmp_path, monkeypatch):
-    """t_343105f1: a clean pushed tree a process still works in is kept; so is one whose check cannot run."""
-    ws = remote_ws(tmp_path)
-    (ws / "__pycache__").mkdir()
-    proc = subprocess.Popen(["sleep", "60"], cwd=ws / "__pycache__")
-    try:
-        assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    finally:
-        proc.kill()
-        proc.wait()
-    assert (ws / "code.py").exists()
-    shipped = ks._REMOTE_PROOF
-    broken = shipped.replace("'/proc/self'", "'/nonexistent'").replace("'lsof'", "'no-such-lsof'")
-    assert broken != shipped
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", broken)
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", shipped)
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-
-
-def _held(db):
-    return db.execute("SELECT held_reason FROM task_workspace_survivors").fetchone()[0]
-
-
-def test_remote_no_readable_cwd_holds(db, tmp_path, monkeypatch):
-    """t_e115e535: /proc is there but no process's cwd could be read: the live-process check saw nothing, keep."""
-    ws = remote_ws(tmp_path)
-    shipped = ks._REMOTE_PROOF
-    blind = shipped.replace("'/proc/self'", repr(str(tmp_path))).replace("os.listdir('/proc')", "['self']")
-    assert blind.count("['self']") == 1 and repr(str(tmp_path)) in blind
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", blind)
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert (ws / "code.py").exists() and "live process check failed" in _held(db)
-    monkeypatch.setattr(ks, "_REMOTE_PROOF", shipped)
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert _probe(db, ws)
+    assert ws.exists()  # it answers, it removes nothing
 
 
 @pytest.mark.parametrize("state", ["rebase", "am", "merge_autostash"])
@@ -405,7 +477,7 @@ def test_remote_operation_in_progress_holds(db, tmp_path, state):
     else:
         (ws / ".git" / "MERGE_AUTOSTASH").write_text(git(ws, "rev-parse", "HEAD") + "\n")
     assert git(ws, "status", "--porcelain") == ""
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").exists() and "is in progress" in _held(db)
 
 
@@ -417,11 +489,11 @@ def test_remote_core_worktree_elsewhere_holds(db, tmp_path):
     (ws / "only.txt").write_text("ONLY COPY\n")
     git(ws, "config", "core.worktree", str(other))
     assert git(ws, "status", "--porcelain") == ""
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "only.txt").exists() and "unsupported:core_worktree" in _held(db)
     (ws / "only.txt").unlink()
     git(ws, "config", "core.worktree", str(ws))  # control: names this very tree
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert _probe(db, ws)
 
 
 @pytest.mark.parametrize("shape", ["blob", "tree", "annotated_blob", "odd_name"])
@@ -437,39 +509,10 @@ def test_remote_tag_on_unpushed_object_holds_until_pushed(db, tmp_path, shape):
     git(ws, "remote", "add", "two", str(tmp_path / "two.git"))
     git(ws, "init", "-q", "--bare", str(tmp_path / "two.git"))
     assert git(ws, "status", "--porcelain") == ""
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").exists() and "a branch, tag or stash has none" in _held(db)
     git(ws, "push", "-q", "two", f"refs/tags/{name}")  # control: any one remote advertising it is enough
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-
-
-@pytest.mark.parametrize("where", ["t_2/repo", "t_2", "ci-scratch/t_2/repo", "relative", "bare", "separate", "linked", "quoted"])
-def test_remote_lender_is_kept_while_a_borrower_exists(db, tmp_path, where):
-    """t_e115e535: a `--shared` clone reads this tree's objects; nothing in the lender itself records that."""
-    ws, bare = tmp_path / "boards" / "default" / "t_11111111", tmp_path / "origin.git"
-    make_repo(ws, bare)
-    near = ws.parent / "t_2" / "repo"
-    borrower = {"t_2/repo": near, "t_2": near.parent, "relative": near, "bare": near, "separate": near,
-                "quoted": near,
-                "linked": tmp_path / "far"}.get(where, tmp_path / where)
-    borrower.parent.mkdir(parents=True, exist_ok=True)
-    out = tmp_path / "out.git"  # Prism d4450c00bea9: the checkout is in the scanned place, its git directory is not
-    git(ws, "clone", "-q", "--shared", *{"bare": ["--bare"], "separate": [f"--separate-git-dir={out}"]}.get(where, []),
-        str(ws), str(borrower))
-    link = {"bare": borrower, "separate": out}.get(where, borrower / ".git") / "objects" / "info" / "alternates"
-    if where == "linked":
-        near.parent.mkdir()
-        git(borrower, "worktree", "add", "-q", "--detach", str(near))
-    if where == "relative":
-        link.write_text(os.path.relpath(ws / ".git" / "objects", link.parents[1]) + "\n")
-    if where == "quoted":  # Prism fd8311bbbae7: git decodes C-style escapes in a quoted line
-        link.write_text('"' + "".join(f"\\{b:03o}" for b in os.fsencode(ws / ".git" / "objects")) + '"\n')
-    assert git(borrower, "cat-file", "-t", "HEAD") == "commit"
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert (ws / "code.py").exists() and "another clone borrows objects" in _held(db)
-    link.write_text(str(ws) + "-other/.git/objects\n")  # control: a neighbour with a longer name is not this tree
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert not ws.exists()
+    assert _probe(db, ws)
 
 
 def test_remote_timeout_is_recorded_as_unknown(db, tmp_path, monkeypatch):
@@ -488,7 +531,7 @@ def test_remote_skip_worktree_edit_with_clean_status_holds(db, tmp_path):
     git(ws, "update-index", "--skip-worktree", "code.py")
     (ws / "code.py").write_text("hidden = 1\n")
     assert git(ws, "status", "--porcelain").strip() == ""
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").read_text() == "hidden = 1\n"
 
 
@@ -500,10 +543,10 @@ def test_remote_dot_git_symlink_holds(db, tmp_path):
     moved = tmp_path / "moved-gitdir"
     real.rename(moved)
     real.symlink_to(moved)
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert ws.exists() and (ws / "code.py").exists()
     moved.rename(tmp_path / "gone-gitdir")          # now dangling: still not a deletable tree
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert ws.exists()
 
 
@@ -515,7 +558,7 @@ def test_remote_mutation_without_residue_branch_holds(db, tmp_path, monkeypatch)
     monkeypatch.setattr(ks, "_REMOTE_PROOF", mutant)
     ws = remote_ws(tmp_path)
     residue(ws)
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert ws.exists()
 
 
@@ -560,18 +603,18 @@ def test_remote_residue_dir_holding_a_nested_repo_is_held(db, tmp_path, ignored)
     if ignored:  # `!! .venv/` is reported collapsed; the walk must still find the nested .git
         (ws / ".git" / "info" / "exclude").write_text(".venv/\n")
     inner = nested_repo(ws, tmp_path, unpushed=True)
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (inner / ".git").exists()
 
 
-def test_remote_residue_without_nested_repo_is_deleted(db, tmp_path):
+def test_probe_passes_residue_without_a_nested_repo(db, tmp_path):
     ws = remote_ws(tmp_path)
     residue(ws)
     (ws / ".git" / "info" / "exclude").write_text(".venv/\n")
     (ws / ".venv" / "src" / "vendored").mkdir(parents=True)
     (ws / ".venv" / "src" / "vendored" / "code.py").write_text("plain file, no .git\n")
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert not ws.exists()
+    assert _probe(db, ws)
+    assert ws.exists()  # it answers, it removes nothing
 
 
 # ------------------------------------------------------------------ follow-up safety regressions
@@ -607,17 +650,17 @@ def test_remote_bare_repository_under_residue_is_held(db, tmp_path, ignored):
         (ws / ".git" / "info" / "exclude").write_text(".venv/\n")
     inner = ws / ".venv" / "bare.git"
     git(ws, "clone", "-q", "--bare", str(ws), str(inner))
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (inner / "HEAD").exists()
 
 
-def test_remote_carriage_return_in_plain_residue_is_deleted(db, tmp_path):
+def test_probe_passes_a_carriage_return_in_plain_residue(db, tmp_path):
     ws = remote_ws(tmp_path)
     cache = ws / "parent\rdir" / "__pycache__"
     cache.mkdir(parents=True)
     (cache / "code.pyc").write_bytes(b"cache")
-    assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
-    assert not ws.exists()
+    assert _probe(db, ws)
+    assert ws.exists()  # it answers, it removes nothing
 
 
 def test_remote_carriage_return_in_residue_path_cannot_hide_repository(db, tmp_path):
@@ -626,7 +669,7 @@ def test_remote_carriage_return_in_residue_path_cannot_hide_repository(db, tmp_p
     make_repo(inner, tmp_path / "inner.git")
     (inner / "code.py").write_text("unpushed = 1\n")
     git(inner, "commit", "-qam", "unpushed")
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (inner / ".git").exists()
 
 
@@ -644,7 +687,7 @@ def test_remote_proof_holds_a_local_path_remote(db, tmp_path, monkeypatch):
     monkeypatch.setattr(ks, "_REMOTE_PROOF", _SHIPPED)
     ws = remote_ws(tmp_path)
     assert git(ws, "rev-parse", "HEAD") in git(ws, "ls-remote", "origin")
-    assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
+    assert not _probe(db, ws)
     assert (ws / "code.py").exists()
 
 

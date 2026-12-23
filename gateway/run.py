@@ -2129,6 +2129,7 @@ from gateway.session import (
 # send (via DeliveryRouter) and the media send agree.
 from gateway.delivery import DeliveryRouter
 from gateway.turn_lease import SessionTurnLeaseRegistry
+from gateway.session_room_shape import _matrix_ids
 from gateway.session_state import SessionState, legacy_dict_property, legacy_lease_token_property
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
@@ -3176,6 +3177,12 @@ def _parse_session_key(session_key: str) -> "dict | None":
     shape exactly (no ``profile`` key) so equality assertions on parsed dicts stay stable.
     """
     parts = session_key.split(":")
+    is_matrix = parts[2:3] == [Platform.MATRIX.value]
+    if is_matrix and len(parts) > 5:
+        # ``!room:server`` holds a colon of its own. Ids are typed, so a ``$event`` is the thread in
+        # any chat type (threaded messages keep the room's ``group``) and an ``@user`` never is.
+        room, *rest = _matrix_ids(":".join(parts[4:]))
+        parts[4:] = [room, *(i for i in rest if i.startswith("$"))]
     if (
         len(parts) >= 5
         and parts[0] == "agent"
@@ -3184,7 +3191,7 @@ def _parse_session_key(session_key: str) -> "dict | None":
         result = {"platform": parts[2], "chat_type": parts[3], "chat_id": parts[4]}
         if parts[1] != "main":
             result["profile"] = profile_from_session_key_namespace(parts[1])
-        if len(parts) > 5 and parts[3] in {"dm", "thread"}:
+        if len(parts) > 5 and (is_matrix or parts[3] in {"dm", "thread"}):
             result["thread_id"] = parts[5]
         return result
     return None

@@ -218,20 +218,21 @@ def detect_hardline_command(command: str) -> tuple:
         return (True, _MALFORMED_EXEC_DESCRIPTION)
     for command_variant in _command_detection_variants(command):
         variant_lower = command_variant.lower()
-        masked_lower: str | None = None
         for pattern_re, description, quote_masked in HARDLINE_PATTERNS_COMPILED:
-            if quote_masked and masked_lower is None:
-                # Positionless rules see quoted prose as DATA, except under shell carriers
-                # (sh -c, eval, source) whose quoted argument is code — those scan raw. bash -c
-                # payloads also surface as their own raw variants via _execution_flag_findings.
-                masked_lower = (
-                    variant_lower if _contains_shell_carrier(command_variant)
-                    else _mask_quoted_prose(command_variant).lower()
-                )
-            if pattern_re.search(masked_lower if quote_masked else variant_lower):
-                if allow_reboot and description in _REBOOT_HARDLINE_DESCS:
-                    continue  # fork opt-in: handled by the DANGEROUS_PATTERNS layer instead
-                return (True, description)
+            if not pattern_re.search(variant_lower):
+                continue
+            # Positionless rules see quoted prose as DATA, except under shell carriers
+            # (sh -c, eval, source) whose quoted argument is code — those scan raw. bash -c
+            # payloads also surface as their own raw variants via _execution_flag_findings.
+            # Asked only after a raw match: masking keeps the quotes and `$(`/`)`/backticks around what
+            # it blanks, and no rule can match across those, so it never adds a match. The carrier
+            # lookup reads every command word and was 96% of a 26 s scan (t_c8c14453).
+            if (quote_masked and not _contains_shell_carrier(command_variant)
+                    and not pattern_re.search(_mask_quoted_prose(command_variant).lower())):
+                continue
+            if allow_reboot and description in _REBOOT_HARDLINE_DESCS:
+                continue  # fork opt-in: handled by the DANGEROUS_PATTERNS layer instead
+            return (True, description)
     return (False, None)
 
 
@@ -1079,30 +1080,65 @@ def _scan_shell(text: str, start: int = 0, end: int | None = None, *, subst: str
         i = j
 
 
+# Word and substitution ends are looked up from thousands of positions in a long inline script, so they
+# jump over runs of plain text instead of taking _scan_shell's one step per character (t_c8c14453).
+_DOUBLE_QUOTED_REST_RE = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
+_WORD_RUN_RE = re.compile(r"[^\s;&|<>()'\"\\$`]*+")
+_PAREN_BODY_RUN_RE = re.compile(r"[^)'\"\\$]*+")
+_BACKTICK_BODY_RE = re.compile(r"(?:\\.|[^`\\])*`", re.DOTALL)
+
+
+def _next_unquoted_stop(text: str, i: int, run_re: re.Pattern) -> int:
+    """Index of the next character *run_re* stops at that is neither quoted nor escaped, else ``len(text)``.
+    Same quote and escape rules as ``_scan_shell``; *run_re* must stop at both quotes and the backslash."""
+    n = len(text)
+    while (i := run_re.match(text, i).end()) < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+        elif ch == "'":
+            i = text.find("'", i + 1) + 1 or n
+        elif ch == '"':
+            closed = _DOUBLE_QUOTED_REST_RE.match(text, i + 1)
+            i = closed.end() if closed else n
+        else:
+            return i
+    return n
+
+
 def _scan_dollar_paren_end(command: str, start: int) -> int | None:
     """Return the offset after a balanced ``$(...)`` command substitution."""
     depth = 1
-    for kind, i, _, quote in _scan_shell(command, start + 2):
-        if kind == "char" and not quote:
-            depth += command.startswith("$(", i) - (command[i] == ")")
-            if depth == 0:
-                return i + 1
+    i = start + 2
+    while (i := _next_unquoted_stop(command, i, _PAREN_BODY_RUN_RE)) < len(command):
+        depth += command.startswith("$(", i) - (command[i] == ")")
+        i += 1
+        if depth == 0:
+            return i
     return None
 
 
 def _scan_backtick_end(command: str, start: int) -> int | None:
     # Backticks have no quote awareness: only a backslash escapes the next char.
-    match = re.compile(r"(?:\\.|[^`\\])*`", re.DOTALL).match(command, start + 1)
+    match = _BACKTICK_BODY_RE.match(command, start + 1)
     return match.end() if match else None
 
 
 def _read_shell_word(command: str, pos: int) -> tuple[int, int, str]:
     """Read one shell word without executing expansions."""
     start = end = _skip_shell_whitespace(command, pos)
-    for kind, i, j, quote in _scan_shell(command, start, subst="u", brace=True):
-        if kind == "char" and quote is None and (command[i].isspace() or command[i] in ";&|<>()"):
+    while (end := _next_unquoted_stop(command, end, _WORD_RUN_RE)) < len(command):
+        if command[end] == "`":
+            close = _scan_backtick_end(command, end)
+        elif command.startswith("$(", end):
+            close = _scan_dollar_paren_end(command, end)
+        elif command.startswith("${", end):
+            close = command.find("}", end + 2) + 1
+        elif command[end] == "$":
+            close = None
+        else:
             break
-        end = j
+        end = close or end + 1  # an unterminated substitution is plain text
     return (start, end, command[start:end])
 
 
@@ -1127,18 +1163,29 @@ def _literal_command_substitution_output(script: str) -> str | None:
     return None
 
 
+# The only substitutions _literal_command_substitution_output resolves: their first word is echo or printf,
+# perhaps spelled with quotes or backslashes in it. Checked at the opener, before the body is scanned or split:
+# a long inline script is often read as ONE word holding hundreds of backticks (t_c8c14453).
+_LITERAL_SUBSTITUTION_RE = re.compile(
+    r"(?:\$\(|`)[\s'\"\\]*(?:" + "|".join(r"['\"\\]*".join(name) for name in ("echo", "printf")) + ")", re.IGNORECASE)
+
+
 def _replace_simple_command_substitutions(word: str) -> str:
-    chars: list[str] = []
-    i = 0
-    while i < len(word):
-        opener = 2 if word.startswith("$(", i) else 1 if word[i] == "`" else 0
-        end = (_scan_dollar_paren_end if opener == 2 else _scan_backtick_end)(word, i) if opener else None
+    parts: list[str] = []
+    done = 0
+    match = _LITERAL_SUBSTITUTION_RE.search(word)
+    while match:
+        i = match.start()
+        opener = 1 if word[i] == "`" else 2
+        end = (_scan_dollar_paren_end if opener == 2 else _scan_backtick_end)(word, i)
         replacement = _literal_command_substitution_output(word[i + opener:end - 1]) if end is not None else None
         if replacement is None:
-            replacement, end = word[i], i + 1
-        chars.append(replacement)
-        i = end
-    return "".join(chars)
+            end = i + 1
+        else:
+            parts += [word[done:i], replacement]
+            done = end
+        match = _LITERAL_SUBSTITUTION_RE.search(word, end)
+    return "".join(parts) + word[done:]
 
 
 def _replace_simple_shell_expansions(word: str) -> str:
@@ -1147,11 +1194,27 @@ def _replace_simple_shell_expansions(word: str) -> str:
     return _PARAM_DEFAULT_RE.sub(lambda match: match.group("default"), word)
 
 
+# Text up to the next character that means something in each quote state of _scan_shell.
+_PLAIN_RUN_RES = {None: re.compile(r"[^'\"\\]*"), "'": re.compile(r"[^']*"), '"': re.compile(r'[^"\\]*')}
+
+
 def _strip_shell_word_syntax(word: str) -> str:
-    return "".join(
-        word[i + 1] if kind == "esc" else word[i]
-        for kind, i, _, _ in _scan_shell(word) if kind != "quote"
-    )
+    """Drop quote characters and the backslash of each escape: _scan_shell's rules, a run at a time."""
+    parts: list[str] = []
+    quote: str | None = None
+    i = 0
+    while True:
+        run = _PLAIN_RUN_RES[quote].match(word, i)
+        parts.append(run.group())
+        i = run.end()
+        if i >= len(word):
+            return "".join(parts)
+        if word[i] == "\\":
+            parts.append(word[i + 1:i + 2] or "\\")
+            i += 2
+        else:
+            quote = None if quote else word[i]
+            i += 1
 
 
 def _deobfuscate_shell_word_for_detection(word: str) -> str:
@@ -1601,9 +1664,11 @@ def detect_dangerous_command(command: str) -> tuple:
         for pattern_re, description in DANGEROUS_PATTERNS_COMPILED:
             if description in _QUOTE_MASKED_DANGEROUS_DESCRIPTIONS:
                 if masked_lower is None:
-                    masked_lower = _lower_preserving_flags(
+                    # Masked prose is a long run of spaces, on which these rules backtrack for seconds.
+                    # They only ever ask for "some whitespace", so one space answers the same (t_c8c14453).
+                    masked_lower = re.sub(r" {2,}", " ", _lower_preserving_flags(
                         _mask_quoted_prose(command_variant)
-                    )
+                    ))
                 if pattern_re.search(masked_lower):
                     return (True, description, description)
             elif pattern_re.search(command_lower):
