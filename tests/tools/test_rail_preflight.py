@@ -412,6 +412,7 @@ def test_tool_round_breaks_on_rail_absent_instead_of_retrying(monkeypatch):
     agent = SimpleNamespace(
         quiet_mode=True, verbose_logging=False, valid_tool_names={"browser_navigate"},
         _deduplicate_tool_calls=lambda c: c, _cap_delegate_task_calls=lambda c: c,
+        _uniquify_tool_call_ids=lambda *a, **k: None,
         _flush_messages_to_session_db=lambda *a: True, _emit_interim_assistant_message=lambda m: None,
         stream_delta_callback=None, _execute_tool_calls=execute, _incremental_persistence_failed=False,
         _tool_guardrail_halt_decision=None,

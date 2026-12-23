@@ -712,8 +712,8 @@ def test_placeholder_on_the_parent_url_fails_closed(unit, monkeypatch):
 
 def test_custom_base_url_env_on_the_parent_url_never_sends_the_config_endpoints_key(unit, home, monkeypatch):
     """Prism 77e50d54c51e: model.base_url is endpoint A with A's model.api_key, CUSTOM_BASE_URL points at
-    the parent's endpoint B. The URL-less lookup answers base_url B but still binds model.api_key (A's key),
-    so a resolved-URL check alone forwards A's key. The fallback must also require model.base_url == B."""
+    the parent's endpoint B. The URL-less lookup answers base_url B; when it also bound model.api_key (A's key),
+    a resolved-URL check alone forwarded A's key. The fallback must also require model.base_url == B."""
     import hermes_cli.runtime_provider as rp
 
     other_url, other_key = "http://127.0.0.1:9/other/v1", "sk-oth...9c1d"
@@ -722,9 +722,9 @@ def test_custom_base_url_env_on_the_parent_url_never_sends_the_config_endpoints_
             f"model:\n  provider: custom\n  default: m\n  base_url: {other_url}\n  api_key: {other_key}\n"),
             cfg_url=other_url, env={"CUSTOM_BASE_URL": _PARENT_URL})
     assert unit.did in str(err.value) and "delegation.api_key" in str(err.value)
-    # The premise: the resolver itself binds A's key to B's URL (else this test proves nothing).
+    # The resolver itself does not bind A's key to B's URL either (upstream; the fork's old one did).
     bare = rp.resolve_runtime_provider(requested="custom", target_model="m")
-    assert bare["base_url"].rstrip("/") == _PARENT_URL and bare["api_key"] == other_key
+    assert bare["base_url"].rstrip("/") == _PARENT_URL and bare["api_key"] == "no-key-required"
 
 
 def test_unit_records_the_host_each_child_ran_on(unit, monkeypatch):

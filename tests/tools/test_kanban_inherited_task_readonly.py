@@ -94,7 +94,8 @@ def test_cron_run_does_not_borrow_worker_identity(worker_board, monkeypatch):
     assert row[0] is None
 
 
-def test_cron_run_may_still_touch_other_cards(worker_board):
+def test_cron_run_may_comment_on_other_cards_but_not_change_their_state(worker_board):
+    """Fork: only the dispatcher's own process holds worker authority, so an inherited environment changes no card."""
     from agent.delegation_context import non_dispatcher_owned_context
     from tools import kanban_tools as kt
 
@@ -105,14 +106,15 @@ def test_cron_run_may_still_touch_other_cards(worker_board):
     assert len(_comments(other_tid)) == 1
     with non_dispatcher_owned_context():
         out = json.loads(kt._handle_block({"task_id": other_tid, "reason": "cron found a blocker"}))
-    assert out.get("ok") is True, out
-    assert _status(other_tid) == "blocked"
+    assert "does not own it" in out.get("error", ""), out
+    assert _status(other_tid) == "ready" and len(_comments(other_tid)) == 1
 
 
 def test_dispatcher_worker_still_completes_own_card(worker_board):
     from tools import kanban_tools as kt
 
     worker_tid, _ = worker_board
-    out = json.loads(kt._handle_complete({"task_id": worker_tid, "summary": "done"}))
+    out = json.loads(kt._handle_complete({"task_id": worker_tid, "summary": "done",
+                                          "metadata": {"tests_run": 1}}))
     assert out.get("ok") is True, out
     assert _status(worker_tid) == "done"
