@@ -335,8 +335,11 @@ def _lexical_path(path: Path | str) -> Path:
     return Path(_path_key(os.path.abspath(path)))
 
 
-def _managed_scratch_roots() -> list[tuple[Path, Optional[str], Path]]:
-    """Every kanban-managed ``workspaces/`` root: (resolved, board, as spelled)."""
+def _managed_scratch_roots(host_root: Optional[str] = None) -> list[tuple[Path, Optional[str], Path]]:
+    """Every kanban-managed ``workspaces/`` root: (resolved, board, as spelled).
+
+    *host_root* stands in for ``kanban.workspaces_root`` when this process's
+    config does not set it."""
     roots: list[tuple[Path, Optional[str], Path]] = []
     override = _kb._kanban_path_override("HERMES_KANBAN_WORKSPACES_ROOT")
     if override:
@@ -358,6 +361,8 @@ def _managed_scratch_roots() -> list[tuple[Path, Optional[str], Path]]:
         configured, _require_mount = configured_root()
     except Exception:
         configured = None
+    if configured is None and host_root and Path(host_root).expanduser().is_absolute():
+        configured = Path(host_root).expanduser()
     if home is not None:
         try:
             roots.append(((home / "kanban" / "workspaces").resolve(strict=False), _kb.DEFAULT_BOARD,
@@ -406,9 +411,16 @@ def _remote_scratch_root(conn: sqlite3.Connection, path: Path | str) -> Optional
     refused: the caller reads liveness and owners from *conn* only. Roots can nest
     (``kanban.workspaces_root`` set to the legacy root), so the most specific one
     owns *path*, and a path that is or contains any root is refused. The remote
-    deleter itself refuses a symlinked or non-canonical path."""
+    deleter itself refuses a symlinked or non-canonical path.
+
+    A named worker completes its own card under its profile's config, which does
+    not carry ``kanban.workspaces_root``: the host's root config does."""
+    from hermes_cli.config import read_host_root_config
+    host_kanban = read_host_root_config().get("kanban")
+    host_root = host_kanban.get("workspaces_root") if isinstance(host_kanban, dict) else None
     p = os.path.normpath(str(path))
-    roots = [(os.path.normpath(str(spelled)), board) for _resolved, board, spelled in _managed_scratch_roots()]
+    roots = [(os.path.normpath(str(spelled)), board) for _resolved, board, spelled
+             in _managed_scratch_roots(host_root if isinstance(host_root, str) else None)]
     if any((r + os.sep).startswith(p + os.sep) for r, _board in roots):
         return None
     root, board = max(((r, b) for r, b in roots if b and p.startswith(r + os.sep)),

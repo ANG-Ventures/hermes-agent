@@ -484,6 +484,28 @@ def test_remote_removal_uses_the_most_specific_root(pool_host, monkeypatch):
         assert kb._remote_scratch_root(busy, ws) == str(ws.parent)
 
 
+def test_a_named_workers_completion_removes_its_remote_tree(home, pool_host, tmp_path, monkeypatch):
+    """Prism c3bae016c477 at 59d6aa15: only the host's root config sets
+    ``kanban.workspaces_root``; a worker runs under its profile's config plus the
+    dispatcher's board-qualified pin."""
+    root = tmp_path / "configured"
+    (home / "config.yaml").write_text(f"kanban:\n  workspaces_root: {root}\n", encoding="utf-8")
+    kb.create_board(slug="busy", name="Busy")
+    monkeypatch.setenv("HERMES_HOME", str(home / "profiles" / "alpha"))
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(root / "default"))
+    assert kb.kanban_home() == home
+    removed = []
+    monkeypatch.setattr("hermes_cli.kanban_survivor.remove_workspace_dir",
+                        lambda conn, task, path, **kw: removed.append((str(path), kw.get("remote_host"))) or True)
+    with kb.connect_closing() as conn:
+        tid, _ = _stranded(conn, pool_host, on_disk=False)
+        ws = root / "default" / tid
+        _set(conn, tid, workspace_path=str(ws))
+        assert _rm(conn, pool_host, tid, root / "busy" / tid) is False and removed == []
+        kbw._cleanup_workspace(conn, tid)
+    assert removed == [(str(ws), pool_host.host)]
+
+
 def test_gc_reclaims_stranded_remote_trees_and_asks_each_host_once(pool_host, capsys):
     import argparse
     from hermes_cli import kanban_ops
