@@ -381,7 +381,7 @@ class GatewayPluginInjectionMixin:
         identity = json.dumps(["plugin", plugin_id, session_key, uuid.uuid4().hex], separators=(",", ":"))
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
-            allow_gateway_control=False, message_id=identity,
+            allow_gateway_control=False, wake_kind="plugin", message_id=identity,
             metadata={"gateway_session_key": session_key, "gateway_session_id": session_id},
         )
         try:

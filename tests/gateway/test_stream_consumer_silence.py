@@ -286,7 +286,7 @@ async def test_promoted_reply_cannot_silently_disappear():
     runner._clear_restart_failure_count = AsyncMock()
     result = {"final_response": "NO_REPLY", "effective_display_kind": None, "messages": []}
     response, silent, _ = await runner._hmwa_shape_agent_response(
-        result, SimpleNamespace(chat_id="test", platform=Platform.TELEGRAM), [],
+        result, SimpleNamespace(chat_id="test", platform=Platform.TELEGRAM, profile=None), [],
         SimpleNamespace(session_id="test"), None, None, 0, "test", "telegram", 0,
         persist_user_display_kind="internal_notification", reply_expected=True)
     assert not silent

@@ -591,6 +591,7 @@ def restore_local_automation(authority, ref, row):
     from gateway.session_detached import route_entry
     entry = route_entry(authority, live.route)
     event = MessageEvent(text=row['payload']['text'], source=live.source, internal=True,
+        wake_kind='heartbeat' if descriptor.get('heartbeat') else None,
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
             'gateway_session_id': entry.session_id})
     event.metadata.update(automation_notification_metadata(descriptor))
@@ -827,6 +828,8 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
     from gateway.session_detached import detached_live, detached_route_of, route_entry
+    from gateway.wake_kind import ROUTE_PRODUCER_KINDS
+    kind = ROUTE_PRODUCER_KINDS.get(producer)
     authority = active_authority(runner)
     key = runner._session_key_for_source(source)
     restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
@@ -843,7 +846,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
         live = found[1] if found is not None else authority.sessions.get(source.chat_id)
         if live is None or live.route != key:
             return False
-        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=live.source, internal=True,
+        event = MessageEvent(text=text, message_type=MessageType.TEXT, source=live.source, internal=True, wake_kind=kind,
                              message_id=identity, metadata={'gateway_session_key': key,
                                                             'gateway_session_id': entry.session_id,
                                                             **(metadata or {})})
@@ -856,7 +859,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     # The route's committed source, which ``snapshot_automation`` re-derives and compares.
     restored = restore_native({'text': text, 'native_text_v1': {
         k: v for k, v in envelope.items() if k != 'media'}}, runner)
-    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=restored.source, internal=True,
+    event = MessageEvent(text=text, message_type=MessageType.TEXT, source=restored.source, internal=True, wake_kind=kind,
                          message_id=identity, metadata={'gateway_session_key': key,
                                                         'gateway_session_id': entry.session_id,
                                                         **(metadata or {})})

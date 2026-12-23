@@ -120,7 +120,7 @@ def test_one_shot_past_grace_skips_by_default_and_fires_once_when_opted_in(home)
     skipped = jobs.create_job(prompt="stale reminder", schedule=run_at, deliver="local")
     kept = jobs.create_job(prompt="late reminder", schedule=run_at, deliver="local", catch_up=True)
     for job in (skipped, kept):
-        _park(job["id"], 3600)
+        _park(job["id"], 8 * 3600)  # past the fork's 6 h cron.oneshot_catchup_s
 
     assert [j["id"] for j in jobs.get_due_jobs()] == [kept["id"]]
     assert jobs.get_job(skipped["id"]) is None

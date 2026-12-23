@@ -610,7 +610,7 @@ async def _maybe_retry(authority, home, path, record):
         record['retry'] = {'identity': identity, 'refused': exc.reason}
         await write_receipt(home, record)
         return
-    event = MessageEvent(text=record['message'], source=live.source, internal=True,
+    event = MessageEvent(text=record['message'], source=live.source, internal=True, wake_kind='bot',
         message_id=identity, metadata={'gateway_session_key': live.route, 'gateway_session_id': entry.session_id})
     from gateway.session_automation import automation_notification_metadata
     event.metadata.update(automation_notification_metadata(record))
@@ -956,7 +956,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
     from gateway.session_automation import automation_notification_metadata
     notification = automation_notification_metadata({'notification_category': notification_category})
     path = root / f'{key}.json'
-    event = MessageEvent(text=message, source=live.source, internal=True,
+    event = MessageEvent(text=message, source=live.source, internal=True, wake_kind='bot',
         message_id='bot:' + key, metadata={'gateway_session_key': live.route,
                                          'gateway_session_id': entry.session_id})
     event.metadata.update(notification)

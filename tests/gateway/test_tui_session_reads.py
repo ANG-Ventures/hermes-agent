@@ -110,7 +110,7 @@ async def test_tui_cron_is_the_classic_overview_with_the_profile_jobs(owner):
     sid = (await owner.call('session.create', request_id='t', source='tui', cwd=str(owner.workdir)))['session_id']
     out = await _exec(owner, sid, 'cron')
     assert '(^_^) Scheduled Tasks' in out and '/cron list' in out, out
-    assert '0 9 * * *' in out and 'Summarize the news' in out, out
+    assert 'At 9:00 AM, every day' in out and 'Summarize the news' in out, out
     listed = await _exec(owner, sid, 'cron list')
     assert 'Scheduled Jobs:' in listed and 'daily-digest' in listed, listed
 
@@ -185,6 +185,7 @@ async def test_concurrent_cron_runs_never_wait_on_the_pool_their_jobs_need(owner
     runner = owner.authority.runner
     runner._get_executor = MethodType(GatewayRunner._get_executor, runner)
     runner._run_in_executor_with_context = MethodType(GatewayRunner._run_in_executor_with_context, runner)
+    runner._submit_with_context = MethodType(GatewayRunner._submit_with_context, runner)
     submit = cron.scheduler.run_job  # outside the owner's execution: submit the fire and wait for it
 
     def run_job(job, **kwargs):

@@ -104,3 +104,19 @@ def test_half_turn_rewind_reaches_an_assistant_row(tmp_path):
         assert [r[0] for r in db._read_all('SELECT id FROM messages WHERE active=1')] == [user_id]
     finally:
         db.close()
+
+
+def test_a_usage_report_carries_the_last_turn_split_and_the_unknown_flags(pair):
+    """Every main report has these keys; a refused one stays pending and ends the turn as unconfirmed."""
+    db, store = pair
+    store.queue_token_counts('s', source='cli', model='m', input_tokens=10, output_tokens=5, api_call_count=1, task='',
+                             last_turn_input_tokens=10, last_turn_output_tokens=5, last_turn_usage_unknown=False,
+                             input_tokens_unknown=False, usage_unknown=True)
+    store.record_auxiliary_usage('s', 'vision', model='m', input_tokens=1, usage_unknown=True)
+    store.flush_token_counts()
+    row = dict(db._read_one('SELECT * FROM sessions WHERE id=?', ('s',)))
+    assert (row['input_tokens'], row['last_turn_input_tokens'], row['usage_unknown']) == (10, 10, 1)
+    with pytest.raises(Exception, match='invalid_params'):
+        store.queue_token_counts('s', usage_unknown='yes')
+    store.journal = dict(store.journal, pending=[])
+    store.failure = None

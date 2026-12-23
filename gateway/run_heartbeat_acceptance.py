@@ -67,7 +67,7 @@ async def admit_heartbeat(runner, adapter, source, session_id, route):
         return
     state = manager.state
     identity = json.dumps(['heartbeat', session_id, state.created_at, state.fire_count], separators=(',', ':'))
-    event = MessageEvent(text=prompt, source=source, internal=True, message_id=identity,
+    event = MessageEvent(text=prompt, source=source, internal=True, wake_kind='heartbeat', message_id=identity,
         metadata={'gateway_session_key': route, 'gateway_session_id': session_id})
     event._heartbeat_session_id = session_id
     try:

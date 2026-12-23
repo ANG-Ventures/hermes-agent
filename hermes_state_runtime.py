@@ -873,7 +873,8 @@ def _worker_turn(db, conn, session_id, payload, operation):
 
 
 def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
-    from hermes_state_usage import _MODEL_USAGE_FIELDS, _TOKEN_COUNTERS
+    from hermes_state_usage import (
+        _LAST_TURN_COUNTERS, _LAST_TURN_FLAGS, _MODEL_USAGE_FIELDS, _TOKEN_COUNTERS, _USAGE_UNKNOWN_FLAGS)
     source = None
     if not auxiliary:
         # ``source`` is the worker platform (turn_usage._agent_session_source). A Desktop
@@ -884,12 +885,20 @@ def _worker_usage(db, conn, session_id, payload, *, auxiliary=False):
         raw = payload.get('source')
         source = raw if isinstance(raw, str) else None
         payload = {k: v for k, v in payload.items() if k != 'source'}
-    allowed = (_MODEL_USAGE_FIELDS - {'billing_mode', 'actual_cost_usd', 'cost_status', 'cost_source'} | {'task'}) if auxiliary else (_MODEL_USAGE_FIELDS | {'pricing_version', 'absolute', 'task'})
+    allowed = (_MODEL_USAGE_FIELDS - {'billing_mode', 'actual_cost_usd', 'cost_status', 'cost_source'} | {'task'}) if auxiliary else (
+        # Fork: the last-turn split and the UNKNOWN != 0 flags ride every main report.
+        _MODEL_USAGE_FIELDS | {'pricing_version', 'absolute', 'task', *_LAST_TURN_COUNTERS, *_LAST_TURN_FLAGS})
     if set(payload) - allowed:
         raise RuntimeStoreError('invalid_params')
     for key, value in payload.items():
         if key in (*_TOKEN_COUNTERS, 'api_call_count'):
             valid = type(value) is int and 0 <= value <= 2**53
+        elif key in _LAST_TURN_COUNTERS:
+            valid = value is None or (type(value) is int and 0 <= value <= 2**53)
+        elif key in _USAGE_UNKNOWN_FLAGS:
+            valid = type(value) is bool
+        elif key in _LAST_TURN_FLAGS:
+            valid = value is None or type(value) is bool
         elif key in ('estimated_cost_usd', 'actual_cost_usd'):
             valid = value is None or (type(value) in (int, float) and 0 <= value <= 1e12)
         elif key == 'absolute':
