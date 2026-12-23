@@ -1401,7 +1401,8 @@ hermes kanban complete <id>... [--result "..."] [--force]
 hermes kanban block <id> "<reason>" [--ids <id>...] [--kind KIND] [--until <ISO|+6h>]
                                     # --kind deferred --until T: park until T, wake to ready, no page
 hermes kanban unblock <id>...
-hermes kanban archive <id>...
+hermes kanban archive <id>... [--reparent CARD | --release-children]
+                                    # refused while an open card waits on <id>: move it to CARD, or let it go
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
 hermes kanban request-changes <id> "<required changes>"               # active reviewer -> implementer

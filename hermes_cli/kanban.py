@@ -4771,6 +4771,22 @@ def _cmd_triage_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _children_first(children: dict[str, list[str]]) -> list[str]:
+    """The keys, each after its own descendants among them, so a whole chain archives in one command."""
+    order: list[str] = []
+
+    def visit(tid: str) -> None:
+        for child in children[tid]:
+            if child in children and child not in order:
+                visit(child)
+        if tid not in order:
+            order.append(tid)
+
+    for tid in children:
+        visit(tid)
+    return order
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -4786,10 +4802,27 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             return _bulk_apply(purge_ids, lambda tid: kb.SqliteRecordStore(conn).delete_archived_task(tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
 
+        if len(ids) > 1:
+            ids = _children_first({tid: kb.SqliteRecordStore(conn).child_ids(tid) for tid in ids})
+        waiting = {"reparent": getattr(args, "reparent", None),
+                   "release_children": getattr(args, "release_children", False)}
+        if any(waiting.values()):
+            def archive_one(tid: str) -> bool:
+                try:
+                    return kb.SqliteRecordStore(conn).archive_task(tid, **waiting)
+                except ValueError as refusal:  # closed-unmerged PR, or a --reparent that cannot hold the child
+                    print(f"{tid}: {refusal}", file=sys.stderr)
+                    return False
+            return _bulk_apply(ids, archive_one, lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+
         failed = False
         for tid in ids:
             try:
                 archived = kb.SqliteRecordStore(conn).archive_task(tid)
+            except kb.WaitingChildrenError as held:
+                failed = True
+                print(f"cannot archive {tid}: {held}", file=sys.stderr)
+                continue
             except ClosedUnmergedPrError as closed_err:
                 failed = True
                 print(f"cannot archive {tid}: {closed_err}", file=sys.stderr)
