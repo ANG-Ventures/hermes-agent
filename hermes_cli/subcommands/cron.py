@@ -26,6 +26,20 @@ def _add_catch_up(parser) -> None:
              "cron.catch_up_missed for recurring jobs; one-shots skip.")
 
 
+def _add_wrap_response(parser, *, allow_inherit: bool = False) -> None:
+    parser.add_argument(
+        "--wrap-response", dest="wrap_response", action="store_const", const=True, default=None,
+        help="Wrap this job's output in the cron header/footer ('Cronjob Response: ...' / "
+             "'To stop or manage this job...'), overriding the global cron.wrap_response.")
+    parser.add_argument(
+        "--no-wrap-response", dest="wrap_response", action="store_const", const=False,
+        help="Deliver this job's output raw, without the cron header/footer.")
+    if allow_inherit:
+        parser.add_argument(
+            "--inherit-wrap-response", dest="wrap_response", action="store_const", const="inherit",
+            help="Remove this job's override so it follows the global cron.wrap_response again.")
+
+
 def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     """Attach the ``cron`` subcommand (and its sub-actions) to ``subparsers``."""
     cron_parser = subparsers.add_parser(
@@ -54,6 +68,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "follow --deliver.")
     cron_create.add_argument("--repeat", type=int, help="Optional repeat count")
     _add_catch_up(cron_create)
+    _add_wrap_response(cron_create)
     cron_create.add_argument("--skill", dest="skills", action="append",
         help="Attach a skill. Repeat to add multiple skills.")
     cron_create.add_argument("--script",
@@ -112,6 +127,9 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Catch-up window override in minutes (0-1440) for a cron schedule. "
             "Default: half the period, clamped to 2-120 minutes. 0 = never catch up "
             "(a missed occurrence is skipped, not run late).")
+    cron_create.add_argument("--jitter-seconds", dest="jitter_seconds",
+        help="Start each cron slot a fixed 0..N seconds late (max 3600), so jobs sharing a "
+            "schedule don't all fire at once. Never early; one-shots and manual runs are exact.")
     cron_create.add_argument(
         "--continuity", dest="continuity", action="store_const", const=True, default=None,
         help="Each run wakes up with the job's own previous output injected "
@@ -134,6 +152,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
             "'local' suppresses; '' clears the override)")
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
+    _add_wrap_response(cron_edit, allow_inherit=True)
     cron_edit.add_argument("--skill", dest="skills", action="append",
         help="Replace the job's skills with this set. Repeat to attach multiple skills.")
     cron_edit.add_argument("--add-skill", dest="add_skills", action="append",
@@ -194,6 +213,8 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--grace-minutes", dest="grace_minutes",
         help="Catch-up window override in minutes (0-1440). 0 = never catch up. "
             "Pass empty string to restore the computed window.")
+    cron_edit.add_argument("--jitter-seconds", dest="jitter_seconds",
+        help="Fixed late start of 0..N seconds (max 3600) for each cron slot. 0 clears.")
 
     # lifecycle actions
     cron_pause = cron_subparsers.add_parser("pause", help="Pause a scheduled job")
@@ -207,7 +228,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     _flag(cron_resume, "--run-now", help="Re-arm to run now")
 
     cron_run = cron_subparsers.add_parser(
-        "run", help="Run a job on the next scheduler tick (or now with --wait)")
+        "run", help="Request a real run now, including delivery (--wait runs it in the foreground)")
     cron_run.add_argument("job_id", help="Job ID to trigger")
     _flag(cron_run, "--wait",
         help="Run the job synchronously NOW and stream until it completes, "
