@@ -195,6 +195,8 @@ async def handle_interaction(adapter, interaction) -> None:
     event = adapter._build_slash_event(interaction, f"> {quoted}\n\n{question['choices'][c]}")
     # Admitted above; the runner cannot look a Discord role up itself (as in _discord_message_admission).
     event.source.role_authorized = bool(adapter._allowed_role_ids)
+    # This answers its own question only, never a newer prompt the session is waiting on.
+    event.allow_gateway_control = False
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
     try:
