@@ -414,7 +414,7 @@ registry.register(
     # Reject undeclared args (e.g. an imaginary per-call `model=`): the handler below
     # reads args by name, so anything not in the schema would be silently dropped
     # and the children would run on the config default (2026-09-09).
-    strict_args=True,
+    refuse_undeclared_args=True,
     handler=lambda args, **kw: delegate_task(
         goal=args.get("goal"), context=args.get("context"), tasks=_strip_model_hidden_task_fields(args.get("tasks")),
         max_iterations=args.get("max_iterations"), role=args.get("role"),

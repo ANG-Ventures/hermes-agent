@@ -186,11 +186,12 @@ class ToolEntry:
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
     search_hint: str = ""
-    # When True, dispatch() refuses arguments the schema does not declare (``compat_args`` count as
+    strict_args: bool = False  # stricter coercion and a typed refusal of bad arguments (SDK plugin tools)
+    # Fork: when True, dispatch() refuses arguments the schema does not declare (``compat_args`` count as
     # declared) instead of only logging them. Opt-in per tool: right for a handler that reads args by
     # name and would silently drop an intent (delegate_task's imaginary `model=`); wrong for one that
     # inspects stray keys to give a better error (execute_code's `command`).
-    strict_args: bool = False
+    refuse_undeclared_args: bool = False
     validate_args: Callable[[dict], None] | None = None
 
 
@@ -811,7 +812,8 @@ class ToolRegistry:
         scope: Optional[str] = None, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
         deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
-        search_hint: str = "", strict_args: bool = False, validate_args: Callable[[dict], None] | None = None):
+        search_hint: str = "", strict_args: bool = False, refuse_undeclared_args: bool = False,
+        validate_args: Callable[[dict], None] | None = None):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -879,7 +881,7 @@ class ToolRegistry:
                 dynamic_schema_overrides=dynamic_schema_overrides, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
                 search_hint=search_hint, deadline_floor=deadline_floor, strict_args=strict_args,
-                validate_args=validate_args,
+                refuse_undeclared_args=refuse_undeclared_args, validate_args=validate_args,
                 default_platforms=frozenset(map(str, default_platforms)))
             self._generation += 1
 
@@ -1058,13 +1060,13 @@ class ToolRegistry:
             return refusal
         # Handlers read args.get(...) by name, so an undeclared one is dropped and the call "succeeds" doing
         # something else (2026-09-09: delegate_task(model={...}) ran both children on the capped config
-        # default). Every tool, third-party ones included, gets the log line; only strict_args refuses.
+        # default). Every tool, third-party ones included, gets the log line; only refuse_undeclared_args refuses.
         undeclared, accepted = _undeclared_args(entry, args)
         if undeclared:
             logger.warning(
                 "Tool %s called with argument(s) %s not in its schema (accepted: %s) — "
                 "the handler will ignore them unless it checks explicitly", name, undeclared, accepted)
-            if entry.strict_args:
+            if entry.refuse_undeclared_args:
                 return tool_error(
                     f"{name}: unknown argument(s) {undeclared} — not in the tool schema, "
                     f"so they would be silently ignored. Accepted: {accepted}")
