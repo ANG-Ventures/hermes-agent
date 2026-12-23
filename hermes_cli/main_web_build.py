@@ -10,6 +10,8 @@ import sys
 
 from pathlib import Path
 
+from hermes_cli.checkout_bytecode import _clear_bytecode_cache, _read_git_revision_fingerprint
+
 # Log-record parity with the origin module.
 logger = logging.getLogger("hermes_cli.main")
 
@@ -19,14 +21,15 @@ logger = logging.getLogger("hermes_cli.main")
 _BYTECODE_FINGERPRINT_FILE = ".bytecode-fingerprint"
 
 
-def _record_bytecode_fingerprint() -> None:
+def _record_bytecode_fingerprint(root: Path | None = None) -> None:
     """Persist the current checkout fingerprint after a bytecode sweep. Never raises."""
-    from hermes_cli.main import PROJECT_ROOT, _read_git_revision_fingerprint
+    if root is None:
+        from hermes_cli.main import PROJECT_ROOT as root
     try:
-        fingerprint = _read_git_revision_fingerprint(PROJECT_ROOT)
+        fingerprint = _read_git_revision_fingerprint(root)
         if not fingerprint:
             return
-        stamp_path = PROJECT_ROOT / _BYTECODE_FINGERPRINT_FILE
+        stamp_path = root / _BYTECODE_FINGERPRINT_FILE
         tmp_path = stamp_path.with_name(stamp_path.name + ".tmp")
         tmp_path.write_text(fingerprint, encoding="utf-8")
         tmp_path.replace(stamp_path)
@@ -34,7 +37,7 @@ def _record_bytecode_fingerprint() -> None:
         logger.debug("Could not record bytecode fingerprint: %s", exc)
 
 
-def _sweep_stale_bytecode_if_checkout_changed() -> None:
+def _sweep_stale_bytecode_if_checkout_changed(root: Path | None = None) -> None:
     """Clear ``__pycache__`` at launch when the checkout fingerprint changed since the last sweep.
 
     Update-time clears can't close the stale-bytecode class: ``hermes update`` runs
@@ -46,26 +49,29 @@ def _sweep_stale_bytecode_if_checkout_changed() -> None:
     pull inside ``hermes update``, a manual ``git pull``, a ZIP update, a file-sync restore) while
     ``__pycache__`` retains bytecode from the previous revision, and a later process trusts the stale
     ``.pyc`` instead of the fresh source.
+
+    With *root* given, ``hermes_cli.main`` is not imported (its import can rewrite the checkout).
     """
-    from hermes_cli.main import PROJECT_ROOT, _clear_bytecode_cache, _read_git_revision_fingerprint
+    if root is None:
+        from hermes_cli.main import PROJECT_ROOT as root
     try:
-        fingerprint = _read_git_revision_fingerprint(PROJECT_ROOT)
+        fingerprint = _read_git_revision_fingerprint(root)
         if not fingerprint:
             return  # non-git install — the ZIP update path clears explicitly
-        stamp_path = PROJECT_ROOT / _BYTECODE_FINGERPRINT_FILE
+        stamp_path = root / _BYTECODE_FINGERPRINT_FILE
         try:
             recorded = stamp_path.read_text(encoding="utf-8-sig").strip()
         except OSError:
             recorded = ""
         if recorded == fingerprint:
             return
-        removed = _clear_bytecode_cache(PROJECT_ROOT)
+        removed = _clear_bytecode_cache(root)
         if removed:
             logger.info(
                 "Checkout changed since last launch (%s -> %s): cleared %d stale __pycache__ director%s",
                 recorded or "unknown", fingerprint, removed, "y" if removed == 1 else "ies",
             )
-        _record_bytecode_fingerprint()
+        _record_bytecode_fingerprint(root)
     except Exception as exc:
         logger.debug("Stale-bytecode launch sweep failed: %s", exc)
 

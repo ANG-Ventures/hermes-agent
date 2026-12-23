@@ -4073,7 +4073,8 @@
     "tests": [
       "tests/gateway/test_completion_silence_hint.py",
       "tests/tools/test_watch_patterns.py::TestPerSessionRateLimit::test_strike_limit_disable_requires_the_exit_notice",
-      "tests/tools/test_watch_patterns.py::TestLifetimeCap::test_sparse_matches_disable_after_lifetime_cap"
+      "tests/tools/test_watch_patterns.py::TestLifetimeCap::test_sparse_matches_disable_after_lifetime_cap",
+      "tests/fork_canaries/test_fork_canary_bot_dm_completion.py::test_a_bot_dm_is_sent_and_its_reply_reaches_the_sender"
     ],
     "paths": [
       "gateway/run.py",
@@ -4091,8 +4092,7 @@
     "surfaces": [
       "gateway",
       "cli"
-    ],
-    "coverage_gap": "Broken on main, so no test can be registered yet: tools/terminal_tool.py passes completion_required to tools/terminal_tool_background.py::spawn_background_process, which has no such parameter, so a bot DM delivery in tools/bot_mode_dm.py that starts a runner is not sent: terminal_tool catches the TypeError and message_agent returns \"Delivery to X failed to start\" (run on main by the outside read of t_db9527c4, 2026-12-22). The fix is on branch parity/s2/lane-08. ACTION: land it with a test and register that."
+    ]
   },
   {
     "feature": "Voice notes: transient STT retried, terminal failure visible, a note cut by /stop is carried",
