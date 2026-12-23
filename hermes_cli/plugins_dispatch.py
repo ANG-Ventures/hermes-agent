@@ -295,7 +295,7 @@ current_hook_invocation: "contextvars.ContextVar[Optional[HookInvocation]]" = co
 
 def _fails_closed(hook_name: str, callback: Callable) -> bool:
     """Whether a skipped, timed out or raising *callback* vetoes: never for an SDK observer. Fork: shell hooks
-    (agent/shell_hooks.py) carry their own setting; everything else follows the hook's default."""
+    (agent/shell_hooks/) carry their own setting; everything else follows the hook's default."""
     if isinstance(callback, SdkCallback) and callback.hook.phase == "observe":
         return False
     return bool(getattr(callback, "_hermes_timeout_fail_closed", hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS))
