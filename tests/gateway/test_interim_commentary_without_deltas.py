@@ -150,3 +150,11 @@ def test_streamed_commentary_on_a_local_route_is_only_a_segment_break():
 
     assert consumer.commentary == []
     assert consumer.segment_breaks == 1
+
+
+def test_a_turn_whose_interim_messages_are_muted_relays_no_commentary():
+    """Fork: a quiet turn (assembly ledger line [09]) wants no interim text although the chat's setting is on."""
+    turn = _turn_runner(streaming_enabled=False, supports_editing=True)
+    turn._ctx.mute_interim_messages = True
+    consumer, _delta_cb, _interim_cb_, want_interim = turn._setup_stream_consumer("telegram")
+    assert not want_interim and consumer is None
