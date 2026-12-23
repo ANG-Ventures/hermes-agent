@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 
 
