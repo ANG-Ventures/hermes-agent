@@ -488,6 +488,14 @@ class HandoffProperties:
         o = fleet
         if not X.restarts_when_idle(o.column):
             pytest.skip(f"the {o.column} gateway predates restart-when-idle (#155532): its own cap stops the wait")
+        if o.column == "head":
+            # Fork launch (parity ruling R3-6): the dispatcher runs each worker as its own process, never
+            # as a managed session of the gateway. The update has nothing to wait on, so the gateway may
+            # relaunch at once, and the worker outlives it and finishes in the run it started.
+            self._relaunched(o)
+            assert [r["outcome"] for r in o.runs[o.card1]] == ["completed"], (
+                f"the held worker did not survive the gateway's relaunch: runs {o.runs[o.card1]}\n{o.diag}")
+            return
         assert o.held_session, f"premise: no owner_admitted session for the held card {o.card1}\n{o.diag}"
         assert o.old_alive_after_update, (f"the update stopped gateway PID {o.old_pid} while its kanban worker was "
                                           f"still mid-turn\n{o.diag}")
