@@ -1,0 +1,34 @@
+{
+  "lane": "08",
+  "card": "t_3fb9a858",
+  "resolved": [
+    "agent/process_bootstrap.py",
+    "tests/tools/test_file_tools_live.py",
+    "tools/code_kernel_remote.py",
+    "tools/environments/base_output.py",
+    "tools/environments/ssh.py",
+    "tools/terminal_hints.py",
+    "tests/tools/test_ssh_environment.py",
+    "tools/approval.py",
+    "tools/code_execution_tool.py",
+    "tools/environments/local.py",
+    "tools/memory_tool_store.py",
+    "tools/terminal_tool_backends.py",
+    "tools/terminal_tool_guards.py",
+    "tools/terminal_tool_lifecycle.py",
+    "tools/environments/base.py",
+    "tools/terminal_tool_background.py",
+    "tools/environments/base_session_env.py",
+    "tools/code_kernel.py",
+    "tools/file_operations_search.py",
+    "tools/terminal_tool.py"
+  ],
+  "deleted": [],
+  "extra_edits": [],
+  "followups": [
+    "FOLLOWUP 1: tools/process_registry.py (lane 15) needs `spawn_local` to accept BOTH `durable_output` (fork) and `restore_login_path` (upstream), and must keep the fork names `_EXECUTOR_DEADLINE_MARGIN_S`, `wait_max_timeout`, `resolve_agent_notify_mode` and `ProcessSession.completion_required`. If either argument is missing, every local background command fails.",
+    "FOLLOWUP 2: names this lane imports that exist on one side only. agent/tool_dispatch_helpers.py (lane 01) keeps fork `EXECUTE_CODE_UNTRUSTED_KEY`; cron/lifecycle_guard.py (lane 22) keeps fork `GATEWAY_LIFECYCLE_BLOCK_MARKER` and `scan_gateway_lifecycle_detail`; agent/redact.py (lane 23) takes upstream `redact_approval_display`.",
+    "FOLLOWUP 3: tests/hermes_cli/test_terminal_limits_config.py needs the `_disk_warning_gb` / `DISK_USAGE_WARNING_THRESHOLD_GB` / `disk_warning_gb` assertions removed. hermes_cli/config.py and hermes_cli/config_defaults.py (lane 12) should drop `disk_warning_gb`, which now does nothing; if lane 12 keeps the key, keep the two config-map assertions.",
+    "FOLLOWUP 4: tests/gateway/test_completion_silence_hint.py line 169 needs `\"process(action\"` changed to `\"process_manage(action\"`. The rule it pins is kept; only the tool name changed."
+  ]
+}

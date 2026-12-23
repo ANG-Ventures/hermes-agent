@@ -9,6 +9,7 @@ runs sync httpx connects through the process-wide Happy Eyeballs racer
 
 from __future__ import annotations
 
+import functools
 import socket
 import sys
 import threading
@@ -17,6 +18,7 @@ from typing import Any, Optional
 from hermes_bootstrap import _happy_eyeballs_create_connection
 from utils import base_url_hostname, normalize_proxy_url
 from agent.proxy_bypass import first_proxy_env_value, should_bypass_proxy
+from agent.thread_scoped_output import _ThreadRoutingStream, iter_wrapped_streams
 
 
 _OPENAI_CLS_CACHE = None
@@ -55,7 +57,7 @@ class _HappyEyeballsSyncBackend:
         try:
             sock = _happy_eyeballs_create_connection((host, port), timeout, source_address=source_address,
                                                      socket_options=socket_options or ())
-        except socket.timeout as exc:
+        except TimeoutError as exc:
             raise ConnectTimeout(str(exc)) from exc
         except OSError as exc:
             raise ConnectError(str(exc)) from exc
@@ -207,7 +209,7 @@ def _shared_transport_cls():
         See #10933.
         """
 
-        __slots__ = ("_inner", "_closed")
+        __slots__ = ("_closed", "_inner")
 
         def __init__(self, inner: Any) -> None:
             self._inner = inner
@@ -298,6 +300,11 @@ def build_keepalive_http_client(
         transport_cls = httpx.AsyncHTTPTransport if async_mode else httpx.HTTPTransport
         client_cls = httpx.AsyncClient if async_mode else httpx.Client
         mounts = None
+        # Official Codex backend only: zstd request bodies when the stdlib codec exists (None otherwise).
+        from agent.codex_headers import codex_request_compression_hooks
+        hooks = codex_request_compression_hooks(base_url, async_mode=async_mode)
+        if hooks:
+            client_cls = functools.partial(client_cls, event_hooks=hooks)
         if proxy is None:
             happy_eyeballs = not async_mode and _uses_codex_cloud_transport(base_url)
             # One pool serves every agent in the process, so its ceiling must cover a whole
@@ -345,11 +352,12 @@ def _install_safe_stdio() -> None:
     earlier ``_SafeWriter``, and wrapping again on every fresh agent build grew
     the chain two layers at a time until attribute lookups hit ``RecursionError``.
     """
-    from agent.thread_scoped_output import iter_wrapped_streams
-
     for stream_name in ("stdout", "stderr"):
         stream = getattr(sys, stream_name, None)
         if stream is None:
+            continue
+        # The routing proxy already absorbs these errors; wrapping it stacks a new proxy per build (#139687).
+        if isinstance(stream, _ThreadRoutingStream):
             continue
         if any(isinstance(layer, _SafeWriter) for layer in iter_wrapped_streams(stream)):
             continue
@@ -361,7 +369,14 @@ OpenAI = _OpenAIProxy()
 
 
 __all__ = [
-    "OpenAI", "_OpenAIProxy", "_load_openai_cls", "_SafeWriter", "_install_safe_stdio", "_get_proxy_from_env",
-    "_get_proxy_for_base_url", "build_keepalive_http_client", "close_shared_transports",
+    "OpenAI",
+    "_OpenAIProxy",
+    "_SafeWriter",
+    "_get_proxy_for_base_url",
+    "_get_proxy_from_env",
+    "_install_safe_stdio",
+    "_load_openai_cls",
+    "build_keepalive_http_client",
+    "close_shared_transports",
     "enable_happy_eyeballs_on_client",
 ]
