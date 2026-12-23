@@ -77,7 +77,6 @@ def hermetic_http_runtime(monkeypatch):
     """Remove unrelated boot/probes and shorten the actual retry sleep, not failover."""
     import hermes_cli.plugins as plugins
     import agent.model_metadata as metadata
-    import agent.turn_recovery as recovery
     import agent.relay_runtime as relay
     import socket
     connect = socket.socket.connect
@@ -95,9 +94,10 @@ def hermetic_http_runtime(monkeypatch):
     monkeypatch.setattr(relay._ProcessRelayPluginConfiguration, "_activate",
                         lambda *a, **kw: relay._RelayPluginConfigurationState.DISABLED)
     import agent.turn_api_error as api_error
-    sleep = recovery.interruptible_backoff_sleep
+    import agent.turn_empty_response as empty_response
+    sleep = api_error.interruptible_backoff_sleep
     short_sleep = lambda agent, wait_time, *a, **kw: sleep(agent, min(wait_time, 0.001), *a, **kw)
-    monkeypatch.setattr(recovery, "interruptible_backoff_sleep", short_sleep)
+    monkeypatch.setattr(empty_response, "interruptible_backoff_sleep", short_sleep)
     monkeypatch.setattr(api_error, "interruptible_backoff_sleep", short_sleep)
 
 
