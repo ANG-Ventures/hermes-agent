@@ -705,7 +705,7 @@
     "feature": "No canary reaches the host's tmux server",
     "nodeids": [],
     "consumers": [],
-    "not_covered": [],
+    "not_covered": ["No test of its own: a conftest.py fixture of the canary directory, measured by hand (see note)."],
     "note": "tests/fork_canaries/conftest.py::_no_host_tmux makes tmux \"not installed\" for every canary. Measured with a fake tmux first on PATH that answers \"dead pane\": before, test_fork_canary_kanban_card_ownership.py ran \"list-panes -t swarm-worker\" and \"kill-session -t swarm-worker\"; after, no call."
   },
   {
@@ -713,7 +713,7 @@
     "feature": "No canary leaks process-wide state into the next",
     "nodeids": [],
     "consumers": [],
-    "not_covered": [],
+    "not_covered": ["No test of its own: a conftest.py fixture of the canary directory, measured by hand (see note)."],
     "note": "tests/fork_canaries/conftest.py::_restore_process_state restores os.environ, the kanban worker tables, the delegation completion queue and the logging set-up. Measured with a test that dirties all four directly and four that look: 4 failed without the conftest, 5 passed with it. Directory runs, one process each, on ACE-MEDIA: 540 passed, 0 skipped forward, reversed and shuffled (seed 20261222). By design, logging set up before the first canary is dropped and not rebuilt: every test in a directory run or a one-file process is a canary, so nothing is left to miss it. A worker table that a merge renames is skipped: with _worker_processes renamed throughout the product, 1 failed, 539 passed. With HERMES_HOME set to a pool worker's home: 540 passed. With any other custom HERMES_HOME, five canaries of earlier lanes still stop on the real-home guard (four in test_fork_canary_service_tier_contracts.py, one in test_fork_canary_stage_timing_logs.py); none is new in this lane."
   },
   {
