@@ -1801,9 +1801,7 @@
     "paths": [
       "gateway/pairing.py",
       "plugins/platforms/discord/adapter.py",
-      "plugins/platforms/discord/adapter_*.py",
-      "plugins/platforms/yuanbao/adapter.py",
-      "plugins/platforms/yuanbao/*.py"
+      "plugins/platforms/discord/adapter_*.py"
     ],
     "why": "2026-10-26 23:54 Apollo gateway (pid 95445) PHASE=event_loop_blocked 10 s: Discord on_message -> _discord_message_admission -> _is_pairing_approved_user -> PairingStore().__init__ -> _migrate_split_pairing_dirs (resolve/exists/mkdir/glob/json) on the loop for every admitted message. Fixed by hermes-agent#2368 (merge 6212a72bc961, 2026-10-27): migration latched per (home, active) only after success, new shared_pairing_store() keyed on the freshly resolved pairing dir, Discord admission + component auth and Yuanbao DM pairing switched to it; fail-closed unchanged. Upstream has gateway/pairing.py without shared_pairing_store (0 hits): PR shape is the pairing.py latch + shared store and the two adapter call sites; repro = 20 admission checks -> 1 migration.",
     "lifecycle": "upstream-intended",
@@ -3254,13 +3252,17 @@
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_dedupe_keeps_a_full_output_whose_newer_copy_replays_truncated",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_persisted_corruption_marker_clears_the_stored_sidecar",
       "tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_corruption_marker_is_not_hidden_by_a_stale_tool_sidecar",
-      "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill"
+      "tests/tools/test_tool_result_storage.py::TestSpillover::test_a_reused_call_id_keeps_the_earlier_spill",
+      "tests/fork_canaries/test_fork_canary_spilled_result_replay.py::test_a_spilled_result_is_byte_stable_over_two_reloads",
+      "tests/fork_canaries/test_fork_canary_spilled_result_replay.py::test_a_row_the_earlier_release_stamped_still_replays_the_reference"
     ],
     "paths": [
       "agent/agent_runtime_helpers.py",
       "agent/agent_runtime_helpers_*.py",
       "agent/session_persistence.py",
-      "tools/tool_result_storage.py"
+      "tools/results.py",
+      "agent/tool_executor.py",
+      "session_rules/tool_outcomes.py"
     ],
     "why": "A batch with one invalid call sent its results out of call order (relay 400), and steered or tool turns were stored with different bytes than were sent, so each next turn lost the prompt cache. Audit t_11272f83, id A35.",
     "lifecycle": "upstream-intended",
@@ -4476,11 +4478,9 @@
     "tests": [
       "tests/gateway/test_unavailable_skill_index.py",
       "tests/gateway/test_sessions_json_write_off_loop.py",
-      "tests/gateway/test_no_sync_fs_walk_on_loop.py",
-      "tests/gateway/test_weixin_state_write_off_loop.py"
+      "tests/gateway/test_no_sync_fs_walk_on_loop.py"
     ],
     "paths": [
-      "plugins/platforms/weixin/adapter.py",
       "gateway/run.py",
       "gateway/run_*.py",
       "gateway/session.py",
@@ -4695,9 +4695,6 @@
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_chat_turn]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_subagent]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_send_reaches_the_originating_chat[_in_background_subagent]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_chat_turn]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_subagent]",
-      "tests/fork_canaries/test_fork_canary_send_origin.py::test_bare_reaction_reaches_the_originating_chat[_in_background_subagent]",
       "tests/fork_canaries/test_fork_canary_send_origin.py::test_no_origin_still_goes_home_and_a_lost_origin_is_logged",
       "tests/gateway/test_plugin_command_channel_context.py::test_plugin_command_sees_channel_context"
     ],
@@ -4808,9 +4805,7 @@
       "tests/gateway/test_discord_format.py",
       "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_backticked_angle_url_is_unwrapped",
       "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_backticked_url_without_angles_is_unwrapped_and_angled",
-      "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_real_inline_code_is_preserved",
-      "tests/gateway/test_discord_split_cap.py::TestCapSplitChunks::test_over_cap_keeps_head_and_tail",
-      "tests/gateway/test_discord_split_cap.py::TestSendCap::test_send_caps_split_flood_and_keeps_conclusion"
+      "tests/gateway/test_discord_format.py::TestBacktickedAngleLinks::test_real_inline_code_is_preserved"
     ],
     "paths": [
       "gateway/platforms/base.py",
@@ -4844,7 +4839,7 @@
       "gateway/platforms/base_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "plugins/platforms/discord/standalone_rate_limit.py"
+      "plugins/platforms/discord/standalone_rest.py"
     ],
     "why": "Native slash commands answered twice, and the standalone sender dropped a message on a 429. Audit t_11272f83, id D06.",
     "lifecycle": "upstream-intended",
@@ -5506,7 +5501,6 @@
       "tests/hermes_cli/test_kanban_cohort_death.py",
       "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_pinned_worker_that_refused_failover_is_requeued_not_failed",
       "tests/fork_canaries/test_fork_canary_kanban_worker_identity.py::test_specifier_does_not_sign_as_an_operator_it_cannot_prove",
-      "tests/hermes_cli/test_oneshot_chat_identity.py::test_oneshot_forwards_kanban_chat_identity",
       "tests/plugins/test_kanban_comment_provenance_api.py::test_dashboard_post_comment_stamps_its_own_session"
     ],
     "paths": [
@@ -7336,7 +7330,6 @@
       "tests/agent/test_commit_memory_session_context_engine.py::test_commit_memory_session_notifies_context_engine",
       "tests/gateway/test_undo_redo_half_turn.py::test_cached_agent_evicted_after_undo_and_after_redo",
       "tests/gateway/test_api_delegation_delivery_contract.py::test_detached_dispatch_requires_a_declared_consumer",
-      "tests/acp_adapter/test_session.py::TestPersistence::test_assistant_reasoning_fields_persisted",
       "tests/agent/test_compression_boundary_hook.py::TestCompressionBoundaryHook::test_on_session_start_called_with_compression_boundary",
       "tests/agent/test_api_content_midturn_lcm_compaction.py::test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent[live-shape]",
       "tests/agent/test_fallback_unclassified_dead_letter.py::test_body_scrub_drops_leak_corpus",
@@ -7468,7 +7461,6 @@
       "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar",
       "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite",
       "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped",
-      "tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar",
       "tests/gateway/test_api_server_responses_history_cap.py::test_cap_also_holds_for_the_bytes_replayed_from_a_sidecar",
       "tests/gateway/test_api_server_responses_history_cap.py::test_cap_keeps_the_path_of_a_spilled_output",
       "tests/gateway/test_api_server_responses_history_cap.py::test_no_cap_leaves_a_wrong_spill_path",
@@ -7485,8 +7477,6 @@
       "agent/conversation_compression.py",
       "agent/conversation_compression_*.py",
       "gateway/platforms/api_server_openai_routes.py",
-      "plugins/platforms/yuanbao/adapter.py",
-      "plugins/platforms/yuanbao/*.py",
       "plugins/context_engine/lcm/bypass.py",
       "plugins/context_engine/lcm/compaction.py",
       "plugins/context_engine/lcm/engine.py",
