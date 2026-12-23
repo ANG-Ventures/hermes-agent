@@ -93,11 +93,8 @@ tests/tools/test_spawn_nofork.py::test_setup_failure_falls_back_for_the_life_of_
 tests/tools/test_spawn_nofork.py::test_symlinked_cwd_matches_plain_popen | macos | the fork-free posix_spawn path exists only on macOS
 tests/tools/test_spawn_nofork.py::test_timeout_returns_124_and_reaps_the_group | macos | the fork-free posix_spawn path exists only on macOS
 tests/tools/test_spawn_nofork.py::test_wrapped_execute_child_signature | macos | the fork-free posix_spawn path exists only on macOS
-tests/gateway/test_stop_marker_slow_write_attribution.py::test_slow_marker_write_is_attributed_and_still_durable_before_return | sqlite-wal | 'wait_s') | the pool hosts' Python links SQLite 3.46.1 (WAL-reset bug), so Hermes uses journal_mode=DELETE and the lock wait is not booked in the wait_s field this test reads
 tests/cron/test_cron_script.py::TestRunJobScript::test_windows_uv_venv_python_script_bypasses_launcher | windows | no fleet gateway runs on Windows, so this runs nowhere: the uv venv launcher shim exists only there
 tests/hermes_cli/test_kanban_db.py::test_cross_process_init_lock_uses_windows_byte_range_lock | windows | no fleet gateway runs on Windows, so this runs nowhere: the lock is msvcrt byte-range locking
 tests/hermes_cli/test_post_update_expose_cli.py::test_windows_converges_on_the_installer_user_bin[False] | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows installer's user bin directory
 tests/hermes_cli/test_post_update_expose_cli.py::test_windows_converges_on_the_installer_user_bin[True] | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows installer's user bin directory
 tests/tools/test_delegate_detached_safety.py::test_windows_runs_detached_units_in_process | windows | no fleet gateway runs on Windows, so this runs nowhere: the Windows fallback of detached units
-tests/hermes_cli/test_kanban_proc_bounds.py::test_drill_fork_bomb_stops_at_the_cap | load-dependent | load-dependent, being removed from the registry (t_db9527c4)
-tests/hermes_cli/test_kanban_proc_bounds.py::test_drill_worker_chrome_is_reaped_with_the_card | load-dependent | load-dependent, being removed from the registry (t_db9527c4)

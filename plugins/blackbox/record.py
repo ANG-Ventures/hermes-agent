@@ -101,7 +101,7 @@ class TurnRecord:
     # finished/unfinished output can be derived without a schema migration.
     comp_calls_json: Optional[str] = None
     cost_usd: Optional[float] = None
-    cost_status: str = "unknown"                   # estimated|included|unknown|partial
+    cost_status: str = "unknown"                   # actual|estimated|included|unknown|partial
     # Per-class cost breakdown (SPEC-C). Sum to cost_usd for a cleanly-priced
     # turn; all None for partial/unknown (the split is withheld, D-9). Persisted
     # as REAL columns so tokens.ace can show WHY a turn cost what it did.

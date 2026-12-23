@@ -12,6 +12,8 @@ Surfaces: ``tui_gateway/methods_config.py::_cfg_get_fast`` and
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -55,6 +57,8 @@ async def _post(runtime, model, tier) -> dict:
         return agent
 
     with (
+        # bound at import to the launch home, whose .env the real-home guard refuses to read
+        patch("gateway.run._hermes_home", Path(os.environ["HERMES_HOME"])),
         patch("gateway.run._resolve_runtime_agent_kwargs", side_effect=lambda *a, **k: dict(runtime)),
         patch("gateway.run._resolve_gateway_model", return_value=model),
         patch("run_agent.AIAgent", side_effect=build),
