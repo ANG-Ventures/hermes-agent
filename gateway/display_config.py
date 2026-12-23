@@ -95,10 +95,12 @@ def resolve_display_setting(
     gateway/run.py). ``chat_id``/``thread_id``/``parent_id`` select the channel tier; omitted, the
     channel tier is skipped. Returns *fallback* when nothing is configured.
     """
-    configured = _configured_display_value(
-        user_config, platform_key, setting, chat_id=chat_id, thread_id=thread_id, parent_id=parent_id)
-    if configured is not None:
-        return _normalise(setting, configured)
+    for configured in _configured_display_values(
+            user_config, platform_key, setting, chat_id=chat_id, thread_id=thread_id, parent_id=parent_id):
+        value = _normalise(setting, configured)
+        if value is not None:
+            return value
+        _warn_unsupported_value(platform_key, setting, configured)
     val = _platform_defaults(platform_key).get(setting)
     if val is None:
         val = _GLOBAL_DEFAULTS.get(setting)
@@ -119,11 +121,13 @@ def display_scope(source: Any) -> dict:
 _warned_channel_keys: set = set()
 
 
-def _channel_display_value(display_cfg: dict, platform_key: str, setting: str, ids: tuple) -> Any:
+def _channel_display_values(display_cfg: dict, platform_key: str, setting: str, ids: tuple) -> list[Any]:
+    """The ``display.channels`` values for *setting*, nearest id first (nulls omitted)."""
+    values: list[Any] = []
     channels = display_cfg.get("channels")
     plat_channels = channels.get(platform_key) if isinstance(channels, dict) else None
     if not isinstance(plat_channels, dict):
-        return None
+        return values
     plat_channels = {str(k): v for k, v in plat_channels.items()}  # unquoted YAML ids load as int
     for key in dict.fromkeys(str(i) for i in ids if i):
         overrides = plat_channels.get(key)
@@ -136,32 +140,34 @@ def _channel_display_value(display_cfg: dict, platform_key: str, setting: str, i
                 logger.warning("display.channels.%s.%s.%s is not a per-channel display key; ignored",
                                platform_key, key, unknown)
         if setting in OVERRIDEABLE_KEYS and overrides.get(setting) is not None:
-            return overrides[setting]
-    return None
+            values.append(overrides[setting])
+    return values
 
 
-def _configured_display_value(
+def _configured_display_values(
     user_config: dict, platform_key: str, setting: str, *,
     chat_id: Any = None, thread_id: Any = None, parent_id: Any = None,
-) -> Any:
-    """First non-None operator value, without introducing tier defaults."""
+) -> list[Any]:
+    """Every operator value for *setting*, highest precedence first (nulls omitted).
+
+    The list — not just the winner — lets resolution skip an unsupported value and still honour a
+    valid lower-precedence one (#142368).
+    """
     display_cfg = user_config.get("display")
     if not isinstance(display_cfg, dict):
-        return None
-    channel_value = _channel_display_value(display_cfg, platform_key, setting, (chat_id, thread_id, parent_id))
-    if channel_value is not None:
-        return channel_value
+        return []
+    values: list[Any] = _channel_display_values(display_cfg, platform_key, setting, (chat_id, thread_id, parent_id))
     platforms = display_cfg.get("platforms")
     plat_overrides = platforms.get(platform_key) if isinstance(platforms, dict) else None
     if isinstance(plat_overrides, dict) and plat_overrides.get(setting) is not None:
-        return plat_overrides[setting]
+        values.append(plat_overrides[setting])
     if setting == "tool_progress":
         legacy = display_cfg.get("tool_progress_overrides")
         if isinstance(legacy, dict) and legacy.get(platform_key) is not None:
-            return legacy[platform_key]
-    if setting != "streaming":  # display.streaming is CLI-only
-        return display_cfg.get(setting)
-    return None
+            values.append(legacy[platform_key])
+    if setting != "streaming" and display_cfg.get(setting) is not None:  # display.streaming is CLI-only
+        values.append(display_cfg[setting])
+    return values
 
 
 def resolve_tool_progress(
@@ -171,14 +177,20 @@ def resolve_tool_progress(
     """Return (mode, explicit intent) from the same winning source.
 
     Non-None YAML wins over the legacy env bridge. Null inherits through to env,
-    then tier defaults. A tier's off is not an operator request to disable cards.
+    then tier defaults. A tier's off is not an operator request to disable cards, and neither is an
+    unsupported value: it is logged once and skipped, so a typo cannot turn a quiet chat verbose.
     """
     scope = {"chat_id": chat_id, "thread_id": thread_id, "parent_id": parent_id}
-    configured = _configured_display_value(user_config, platform_key, "tool_progress", **scope)
-    if configured is not None:
-        return _normalise("tool_progress", configured), True
+    for configured in _configured_display_values(user_config, platform_key, "tool_progress", **scope):
+        mode = _normalise("tool_progress", configured)
+        if mode is not None:
+            return mode, True
+        _warn_unsupported_value(platform_key, "tool_progress", configured)
     if env_mode:
-        return _normalise("tool_progress", env_mode), True
+        mode = _normalise("tool_progress", env_mode)
+        if mode is not None:
+            return mode, True
+        _warn_unsupported_value(platform_key, "tool_progress", env_mode)
     return resolve_display_setting(user_config, platform_key, "tool_progress", **scope), False
 
 
@@ -189,8 +201,9 @@ _FALSY = {"false", "0", "no"}
 
 
 def _norm_tristate(on: str, off: str, choices: set, extra_truthy: set = frozenset()):
-    """Normaliser for bool-or-keyword settings: bools/truthy tokens → *on*, falsy → *off*, else a known choice or *on*."""
-    def norm(value: Any) -> str:
+    """Normaliser for bool-or-keyword settings: bools/truthy tokens → *on*, falsy → *off*, a known
+    choice → itself. An unrecognised value → ``None``: a typo must not fail open into *on* (#142368)."""
+    def norm(value: Any) -> str | None:
         if isinstance(value, bool):
             return on if value else off
         val = str(value).strip().lower()
@@ -198,7 +211,7 @@ def _norm_tristate(on: str, off: str, choices: set, extra_truthy: set = frozense
             return off
         if val in _TRUTHY | extra_truthy:
             return on
-        return val if val in choices else on
+        return val if val in choices else None
     return norm
 
 
@@ -258,9 +271,29 @@ _NORMALISERS: dict[str, Any] = {
 
 
 def _normalise(setting: str, value: Any) -> Any:
-    """Normalise a user-supplied value for *setting*; unknown settings pass through."""
+    """Normalise a user-supplied value for *setting*; unknown settings pass through. ``None`` means
+    an unsupported value for a choice-bearing setting (see ``_norm_tristate``)."""
     norm = _NORMALISERS.get(setting)
     return norm(value) if norm else value
+
+
+# (platform, setting, value) triples already reported: a turn resolves display settings per message,
+# so one typo would otherwise fill the log with the same line.
+_UNSUPPORTED_DISPLAY_WARNED: set[tuple[str, str, str]] = set()
+
+
+def _warn_unsupported_value(platform_key: str, setting: str, value: Any) -> None:
+    """Name an unsupported display value once. Resolution then treats it as unset (#142368)."""
+    key = (platform_key, setting, str(value).strip().lower())
+    if key in _UNSUPPORTED_DISPLAY_WARNED:
+        return
+    _UNSUPPORTED_DISPLAY_WARNED.add(key)
+    logger.warning(
+        "display.%s for platform %r is set to unsupported value %r; ignoring it and inheriting the "
+        "platform default (accepted values are listed in "
+        "apps/docs/content/en/user-guide/messaging/index.md)",
+        setting, platform_key, value,
+    )
 
 
 # LOCAL's per-platform config key (``_platform_config_key(Platform.LOCAL)``): where a local session's

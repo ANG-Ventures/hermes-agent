@@ -10,17 +10,22 @@ import logging
 import threading
 import time
 from contextlib import nullcontext, suppress
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
 from gateway.config import Platform
+from gateway.run_shutdown import _log_suppressed
+from gateway.run_turn_setup_guard import (
+    DurableCleanupKey, await_bounded_durable_cleanup, cancel_preagent_setup,
+    drop_turn_marker_attrs, schedule_durable_cleanup, signal_turn_marker_cancel,
+)
 from gateway.session import (
     BRANCH_INHERITED_PIN_KEY, SessionSource, branch_pin_routing_matches, branch_thread_context_note,
     build_session_context_prompt,
 )
 from gateway.session_prompt_pin import PROMPT_PIN_VERSION, sanitize_prompt_pin
-from gateway.run_shutdown import _log_suppressed
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
 from hermes_cli.observability.shared_metrics_busy import observe_running_chats
@@ -79,6 +84,10 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+_defer_stop_durable_cleanups: ContextVar[Optional[list[tuple[Any, list[bool]]]]] = ContextVar(
+    "_defer_stop_durable_cleanups", default=None,
+)
 
 # Override fields layered onto runtime kwargs when non-None (partial overrides don't clobber defaults).
 _OVERRIDE_APPLY_KEYS = (
@@ -210,7 +219,8 @@ class GatewayAgentCacheMixin:
         unresolvable one is recorded in ``_session_model_override_unavailable`` so the turn resolver
         fails closed; UNAVAILABLE (unreadable/malformed store) raises before any provider work.
         Only when no identity is persisted does the legacy override below apply."""
-        from gateway.run import SessionRouteUnavailableError, _resolve_runtime_agent_kwargs_for_provider
+        from gateway.run import SessionRouteUnavailableError
+        from gateway.run_turn_prepare import resolve_override_runtime_kwargs
         store = getattr(self, "session_store", None)
         if self._session_model_override(session_key) is not None or store is None:
             return
@@ -263,7 +273,7 @@ class GatewayAgentCacheMixin:
             # since the switch) keep the credential-less override — _resolve_session_agent_runtime
             # retries the resolution for that provider on each turn (default route + notice meanwhile).
             try:
-                runtime = _resolve_runtime_agent_kwargs_for_provider(provider, target_model=persisted.get("model") or None)
+                runtime = resolve_override_runtime_kwargs(provider, persisted.get("model"), override.get("base_url"))
                 for k in ("api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens"):
                     override[k] = runtime.get(k)
                 override["request_overrides"] = dict(runtime.get("request_overrides") or {})
@@ -311,7 +321,8 @@ class GatewayAgentCacheMixin:
             and runtime_kwargs.get("credential_pool") is None
             and override.get("provider")
         ):
-            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(override.get("provider"))
+            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(
+                override.get("provider"), model, base_url=override.get("base_url"))
         return model, runtime_kwargs
 
     def _snapshot_session_model_override(self, session_key: str) -> dict:
@@ -373,6 +384,7 @@ class GatewayAgentCacheMixin:
                 source.platform, str(source.chat_id) if source.chat_id else "",
                 thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
                 parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
+                source=source,
             )
         else:
             model = _resolve_gateway_model()
@@ -566,8 +578,8 @@ class GatewayAgentCacheMixin:
     def _clear_conversation_scope(self, session_key: str, *, reason: str) -> None:
         """THE single conversation-boundary funnel (/new, /resume, suspension replacement,
         compression-exhausted reset). New conversation-scoped dicts go in _CONVERSATION_SCOPED_STATE
-        so every boundary picks them up. Turn-scoped state (_running_agents/_ts, slot leases, turn-
-        lease tokens) is owned by _release_running_agent_state and NOT cleared. Idle agent-cache
+        so every boundary picks them up. Turn-scoped state (_running_agents/turn.started_ts, slot leases,
+        turn-lease tokens) is owned by _release_running_agent_state and NOT cleared. Idle agent-cache
         eviction is NOT a boundary (a resumed turn rebuilds from these). getattr-guarded.
 
         Why a funnel: these boundaries used to each carry a hand-copied pop-list of the per-session dicts,
@@ -616,7 +628,7 @@ class GatewayAgentCacheMixin:
             state.persistent.approvals = None
             state.persistent.update_prompt_pending = False
         for mod, attr, what in (
-            ("tools.slash_confirm", "clear", "slash-confirm"), ("tools.approval", "clear_session", "approval"),
+            ("approval.slash_confirm", "clear", "slash-confirm"), ("approval.gate", "clear_session", "approval"),
         ):
             try:
                 clear = getattr(importlib.import_module(mod), attr)
@@ -767,6 +779,67 @@ class GatewayAgentCacheMixin:
             ).start()
         return _generation_at_interrupt
 
+    def _snapshot_stop_durable_targets(
+        self, *session_keys: str, running_event: Any = None,
+    ) -> list[Any]:
+        """Synchronously snapshot durable recovery markers via the store API before awaits."""
+        store = getattr(self, "session_store", None)
+        if store is None:
+            return []
+        marker_key = getattr(running_event, "_gateway_active_turn_session_key", None)
+        marker_token = getattr(running_event, "_gateway_active_turn_token", None)
+        return store.snapshot_stop_targets(
+            session_keys, marker_key=marker_key, marker_token=marker_token,
+        )
+
+    def _schedule_stop_durable_targets(
+        self, targets: list[Any], running_event: Any = None,
+    ) -> list[tuple[Any, list[bool]]]:
+        """Synchronously register tracked 3-attempt CAS cleanup tasks for *targets*."""
+        scheduled: list[tuple[Any, list[bool]]] = []
+        for target in targets:
+            dedup_key = DurableCleanupKey(
+                kind="stop",
+                session_key=target.session_key,
+                expected_token=target.expected_token,
+                stop_target=target,
+            )
+
+            async def _clear_one(item: Any = target) -> bool:
+                cleared_token, _ = await self.async_session_store.clear_stopped_turn_state(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    item.session_key,
+                    expected_session_id=item.session_id,
+                    expected_token=item.expected_token,
+                    clear_resume=item.clear_resume,
+                    expected_resume_marked_at=item.expected_resume_marked_at,
+                )
+                if (
+                    cleared_token and item.expected_token and running_event is not None
+                    and getattr(running_event, "_gateway_active_turn_token", None) == item.expected_token
+                ):
+                    drop_turn_marker_attrs(running_event)
+                return bool(cleared_token)
+
+            scheduled.append(schedule_durable_cleanup(self, dedup_key, _clear_one, label="stopped turn state"))
+        return scheduled
+
+    async def _await_stop_durable_targets(
+        self, scheduled: list[tuple[Any, list[bool]]],
+    ) -> None:
+        """Bounded-await pre-scheduled stop durable cleanup tasks."""
+        for task, wedged in scheduled:
+            await await_bounded_durable_cleanup(task, wedged)
+
+    def _schedule_chat_process_stop(self, processes: Any) -> Optional[asyncio.Task[int]]:
+        """Start snapshotted chat process termination in a tracked background task so cancelling
+        /stop during an adapter or durable-cleanup await still kills those processes."""
+        if not processes:
+            return None
+        from gateway.stop_processes import stop_chat_processes
+        task = asyncio.create_task(stop_chat_processes(processes))
+        self._retain_background_task(task)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return task
+
     async def _interrupt_and_clear_session(
         self, session_key: str, source: SessionSource, *, interrupt_reason: str,
         invalidation_reason: str, release_running_state: bool = True,
@@ -785,6 +858,9 @@ class GatewayAgentCacheMixin:
             getattr(store, "_entries", {}).get(session_key), "session_id", None)
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
+        running_event = state.turn.event if state else None
+        from gateway.run_plugin_injection import person_input_joined_turn
+        person_input_joined_turn(self, session_key)  # /stop, /new: a plugin turn's wait ends at once
         # PR-B (t_1eb0a176): take the agent's unread steer BEFORE the interrupt (the abort path wipes
         # the buffer) and close steering; it is put down in the finally below, with no await between.
         _take_reason = str(invalidation_reason or "")
@@ -876,144 +952,166 @@ class GatewayAgentCacheMixin:
                                  exc_info=True)
         _stop_clock.mark("hold")
         from gateway.run import _AGENT_PENDING_SENTINEL
-        # The turn's hard interrupt reaches only its in-turn children. Background delegations were
-        # detached at dispatch and belong to the async registry: /stop (and /queue run) end the
-        # parent's TURN only, so those units keep running and deliver through the outbox (Ace
-        # 2026-11-08, t_8c4608e6; delegate_task action='stop' ends one). A session reset (/new)
-        # leaves them no return address, so it still cancels them.
-        # That cancel runs off the loop and fails open (#134): it takes a cross-process file lock (5 s
-        # timeout), and on 2026-11-08 15:38 a TimeoutError there escaped before the slot release.
-        if not (_reason.startswith("stop_command") or _reason == "queue_run"):
-            try:
-                from tools.async_delegation import interrupt_for_session
-                await asyncio.to_thread(
-                    interrupt_for_session,
-                    session_key=session_key, reason=invalidation_reason,
-                    parent_session_id=str(getattr(running_agent, "session_id", "") or ""))
-            except Exception:
-                logger.warning("async delegation cancel skipped on %s for %s", invalidation_reason, session_key,
-                               exc_info=True)
-        _stop_clock.mark("deleg")
-        if running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
-            # Superseded-turn write gate (agent/session_persistence.py): the displaced turn's late
-            # tool results must not land in the transcript the successor turn now owns.
-            try:
-                running_agent._persist_superseded = True
-            except Exception:
-                logger.debug("persist-superseded flag set skipped for %s", session_key, exc_info=True)
-            # Plugins holding a per-turn external resource (an outbound RPC blocked on a tool result
-            # the loop will never consume) learn the turn is gone. Fires for /stop and the /new
-            # running-agent fast path; the pending-sentinel /stop has no in-flight work, so it stays
-            # silent. Dispatch failures are swallowed so a misbehaving plugin cannot break an interrupt.
-            try:
-                from hermes_cli.plugins import invoke_hook as _invoke_hook
-
-                _invoke_hook(
-                    "agent_loop_stopped",
-                    session_key=session_key,
-                    platform=source.platform.value if source.platform else "",
-                    reason=interrupt_reason,
-                    invalidation_reason=invalidation_reason,
-                )
-            except Exception:
-                logger.debug("agent_loop_stopped hook dispatch failed", exc_info=True)
-        _stop_clock.mark("hook")
-        if str(invalidation_reason or "").startswith("stop_command"):
-            # Durable /stop marker: the boot gate must never re-prompt a turn the user ended.
-            # The marker is on disk before /stop acks; its sub-stages go on the stage line
-            # (t_41843f70) so a slow write names its wait.
-            try:
-                _marker = self._mark_user_stopped_staged
-                _binding = {}
-                if stopped_session_id and _accepts_keyword(_marker, "expected_session_id"):
-                    _binding["expected_session_id"] = stopped_session_id
-                _stop_clock.note(await _marker(session_key, **_binding))
-            except Exception:
-                logger.warning("Failed to persist user_stopped marker for stopped session %s",
-                               session_key, exc_info=True)
-        _stop_clock.mark("marker")
+        signal_turn_marker_cancel(running_event)
+        if running_agent is _AGENT_PENDING_SENTINEL:
+            # No agent to interrupt yet: end the setup itself, or the turn keeps its FIFO claim (#138358).
+            cancel_preagent_setup(self, session_key)
+        # Snapshot durable recovery state and schedule tracked CAS tasks synchronously BEFORE
+        # any await: adapter interruption runs immediately (no stall on a wedged writer) while
+        # durable cleanup still completes if /stop or /new is cancelled mid-await.
+        durable_targets = self._snapshot_stop_durable_targets(session_key, running_event=running_event)
+        scheduled_cleanups = (
+            self._schedule_stop_durable_targets(durable_targets, running_event) if durable_targets else []
+        )
         try:
-            from tools.clarify_gateway import clear_session as _clear_clarify
-            _cancelled = _clear_clarify(session_key)
-            if _cancelled:
-                logger.info("Cancelled %d pending clarify prompt(s) for %s on %s",
-                            _cancelled, session_key, interrupt_reason)
-        except Exception:
-            logger.debug("clarify cancel skipped for %s", session_key, exc_info=True)
-        adapter = self._delivery_adapter_for(source)
-        interrupt_session_activity = getattr(type(adapter), "interrupt_session_activity", None)
-        if adapter and callable(interrupt_session_activity):
-            metadata = self._thread_metadata_for_source(source)
-            if _accepts_keyword(interrupt_session_activity, "metadata"):
-                await adapter.interrupt_session_activity(session_key, source.chat_id, metadata=metadata)
-            else:
-                await adapter.interrupt_session_activity(session_key, source.chat_id)
-        _stop_clock.mark("adapter")
-        if (adapter and _reason.startswith("stop_command")
-                and self._session_state(session_key).persistent.run_generation == _generation_at_interrupt):
-            # Catch arrivals during the interrupt awaits; no runnable wake survives /stop.
-            from gateway import queue_mgmt
-            queue_mgmt.hold_user_items(self, session_key, adapter)
-        elif adapter and not _reason.startswith("stop_command") and hasattr(adapter, "get_pending_message"):
-            # Discard a stale human follow-up (the slot held only user text when /stop started doing
-            # this, 59575d6a917) — but an internal wake (async-delegation completion, notify+wake)
-            # shares the slot now and was claim-settled on admission, so dropping it loses it for
-            # good and the session idles until the next user message (#114456). Leave it parked for
-            # the adapter's post-command drain; a wake queued behind a discarded human head is
-            # promoted out of the overflow FIFO for the same reason. Whether a wake may still run
-            # against a session /new just closed is decided where it is processed
-            # (_resolve_async_delegation_session fails closed), not here.
-            parked = adapter.get_pending_message(session_key)
-            _reseated = False
-            _is_user_item = parked is not None and not getattr(parked, "internal", False) \
-                and not self._is_goal_continuation_event(parked)
-            if _is_user_item and (_reason.startswith("stop_command") or _reason == "queue_run"):
-                # The hold above should have moved it; if it did not (hold failed), never drop it:
-                # put it back so it still runs (spec D5: queued prompts are never dropped by /stop).
-                # Re-seat via the overflow HEAD (not the slot): the wake promotion below may claim the
-                # slot, and a direct slot write here would be overwritten by it.
-                logger.warning("queue item still in slot after /stop hold for %s; re-seating it", session_key)
-                self._session_state(session_key).conversation.queued_events.insert(0, parked)
-                parked = None
-                _reseated = True
-            elif _is_user_item:
-                # /new | /reset drop it with the conversation; count it for the reply (spec D21/I8).
+            # The turn's hard interrupt reaches only its in-turn children. Background delegations were
+            # detached at dispatch and belong to the async registry: /stop (and /queue run) end the
+            # parent's TURN only, so those units keep running and deliver through the outbox (Ace
+            # 2026-11-08, t_8c4608e6; delegate_task action='stop' ends one). A session reset (/new)
+            # leaves them no return address, so it still cancels them.
+            # That cancel runs off the loop and fails open (#134): it takes a cross-process file lock (5 s
+            # timeout), and on 2026-11-08 15:38 a TimeoutError there escaped before the slot release.
+            if not (_reason.startswith("stop_command") or _reason == "queue_run"):
                 try:
-                    from gateway import queue_mgmt as _qm
-                    _qm.note_reset_drop(self, session_key, 1)
-                    _qm.log_items(self, "reset_drop", session_key, [parked])
+                    from agent.subagents.background import interrupt_for_session
+                    await asyncio.to_thread(
+                        interrupt_for_session,
+                        session_key=session_key, reason=invalidation_reason,
+                        parent_session_id=str(getattr(running_agent, "session_id", "") or ""))
                 except Exception:
-                    logger.warning("reset-drop count skipped for %s", session_key, exc_info=True)
-            wake = parked if getattr(parked, "internal", False) else None
-            if wake is None:
-                overflow = self._overflow_queue(session_key) or []
-                wake = next((e for e in overflow if getattr(e, "internal", False)), None)
-                if wake is not None:
-                    overflow.remove(wake)
-            if wake is not None:
-                adapter._pending_messages[session_key] = wake
-            elif _reseated and session_key not in adapter._pending_messages:
-                # Hold-failure fallback only: keep slot = item 1 for the re-seated user item.
-                _ov = self._overflow_queue(session_key) or []
-                if _ov:
-                    adapter._pending_messages[session_key] = _ov.pop(0)
-        if state is not None:
-            state.persistent.pending_command_text = None
-        if release_running_state:
-            # The stopped turn's task keeps draining after the slot is released; /undo and /redo
-            # consult ``_draining_turns`` so they never rewind under a still-writing turn.
+                    logger.warning("async delegation cancel skipped on %s for %s", invalidation_reason, session_key,
+                                   exc_info=True)
+            _stop_clock.mark("deleg")
+            if running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
+                # Superseded-turn write gate (agent/session_persistence.py): the displaced turn's late
+                # tool results must not land in the transcript the successor turn now owns.
+                try:
+                    running_agent._persist_superseded = True
+                except Exception:
+                    logger.debug("persist-superseded flag set skipped for %s", session_key, exc_info=True)
+                # Plugins holding a per-turn external resource (an outbound RPC blocked on a tool result
+                # the loop will never consume) learn the turn is gone. Fires for /stop and the /new
+                # running-agent fast path; the pending-sentinel /stop has no in-flight work, so it stays
+                # silent. Dispatch failures are swallowed so a misbehaving plugin cannot break an interrupt.
+                try:
+                    from hermes_cli.plugins import invoke_hook as _invoke_hook
+
+                    _invoke_hook(
+                        "agent_loop_stopped",
+                        session_key=session_key,
+                        platform=source.platform.value if source.platform else "",
+                        reason=interrupt_reason,
+                        invalidation_reason=invalidation_reason,
+                    )
+                except Exception:
+                    logger.debug("agent_loop_stopped hook dispatch failed", exc_info=True)
+            _stop_clock.mark("hook")
+            if str(invalidation_reason or "").startswith("stop_command"):
+                # Durable /stop marker: the boot gate must never re-prompt a turn the user ended.
+                # The marker is on disk before /stop acks; its sub-stages go on the stage line
+                # (t_41843f70) so a slow write names its wait.
+                try:
+                    _marker = self._mark_user_stopped_staged
+                    _binding = {}
+                    if stopped_session_id and _accepts_keyword(_marker, "expected_session_id"):
+                        _binding["expected_session_id"] = stopped_session_id
+                    _stop_clock.note(await _marker(session_key, **_binding))
+                except Exception:
+                    logger.warning("Failed to persist user_stopped marker for stopped session %s",
+                                   session_key, exc_info=True)
+            _stop_clock.mark("marker")
             try:
-                _task = getattr(self, "_running_agent_tasks", {}).get(session_key)
-                if _task is not None and not _task.done():
-                    draining = getattr(self, "_draining_turns", None)
-                    if draining is None:
-                        draining = self._draining_turns = {}
-                    draining[session_key] = _task
+                from approval.clarify_gateway import clear_session as _clear_clarify
+                _cancelled = _clear_clarify(session_key)
+                if _cancelled:
+                    logger.info("Cancelled %d pending clarify prompt(s) for %s on %s",
+                                _cancelled, session_key, interrupt_reason)
             except Exception:
-                logger.debug("draining-turn capture skipped for %s", session_key, exc_info=True)
-            # Guarded release: a message that arrived during the awaits above may already run as
-            # the successor generation — the displaced /stop tail must not wipe its slot.
-            self._drop_turn_slot(session_key, run_generation=_generation_at_interrupt)
+                logger.debug("clarify cancel skipped for %s", session_key, exc_info=True)
+            adapter = self._delivery_adapter_for(source)
+            interrupt_session_activity = getattr(type(adapter), "interrupt_session_activity", None)
+            if adapter and callable(interrupt_session_activity):
+                metadata = self._thread_metadata_for_source(source)
+                if _accepts_keyword(interrupt_session_activity, "metadata"):
+                    await adapter.interrupt_session_activity(session_key, source.chat_id, metadata=metadata)
+                else:
+                    await adapter.interrupt_session_activity(session_key, source.chat_id)
+            _stop_clock.mark("adapter")
+            if (adapter and _reason.startswith("stop_command")
+                    and self._session_state(session_key).persistent.run_generation == _generation_at_interrupt):
+                # Catch arrivals during the interrupt awaits; no runnable wake survives /stop.
+                from gateway import queue_mgmt
+                queue_mgmt.hold_user_items(self, session_key, adapter)
+            elif adapter and not _reason.startswith("stop_command") and hasattr(adapter, "get_pending_message"):
+                # Discard a stale human follow-up (the slot held only user text when /stop started doing
+                # this, 59575d6a917) — but an internal wake (async-delegation completion, notify+wake)
+                # shares the slot now and was claim-settled on admission, so dropping it loses it for
+                # good and the session idles until the next user message (#114456). Leave it parked for
+                # the adapter's post-command drain; a wake queued behind a discarded human head is
+                # promoted out of the overflow FIFO for the same reason. Whether a wake may still run
+                # against a session /new just closed is decided where it is processed
+                # (_resolve_async_delegation_session fails closed), not here.
+                parked = adapter.get_pending_message(session_key)
+                _reseated = False
+                _is_user_item = parked is not None and not getattr(parked, "internal", False) \
+                    and not self._is_goal_continuation_event(parked)
+                if _is_user_item and (_reason.startswith("stop_command") or _reason == "queue_run"):
+                    # The hold above should have moved it; if it did not (hold failed), never drop it:
+                    # put it back so it still runs (spec D5: queued prompts are never dropped by /stop).
+                    # Re-seat via the overflow HEAD (not the slot): the wake promotion below may claim the
+                    # slot, and a direct slot write here would be overwritten by it.
+                    logger.warning("queue item still in slot after /stop hold for %s; re-seating it", session_key)
+                    self._session_state(session_key).conversation.queued_events.insert(0, parked)
+                    parked = None
+                    _reseated = True
+                elif _is_user_item:
+                    # /new | /reset drop it with the conversation; count it for the reply (spec D21/I8).
+                    try:
+                        from gateway import queue_mgmt as _qm
+                        _qm.note_reset_drop(self, session_key, 1)
+                        _qm.log_items(self, "reset_drop", session_key, [parked])
+                    except Exception:
+                        logger.warning("reset-drop count skipped for %s", session_key, exc_info=True)
+                wake = parked if getattr(parked, "internal", False) else None
+                if wake is None:
+                    overflow = self._overflow_queue(session_key) or []
+                    wake = next((e for e in overflow if getattr(e, "internal", False)), None)
+                    if wake is not None:
+                        overflow.remove(wake)
+                if wake is not None:
+                    adapter._pending_messages[session_key] = wake
+                elif _reseated and session_key not in adapter._pending_messages:
+                    # Hold-failure fallback only: keep slot = item 1 for the re-seated user item.
+                    _ov = self._overflow_queue(session_key) or []
+                    if _ov:
+                        adapter._pending_messages[session_key] = _ov.pop(0)
+            # Bounded-await pre-scheduled durable cleanup AFTER stale pending-message discard so
+            # a new human follow-up queued while waiting on a stalled SQLite writer is preserved.
+            # Multi-run fallback /stop defers this wait until all live fallback keys are interrupted.
+            deferred = _defer_stop_durable_cleanups.get()
+            if deferred is not None:
+                deferred.extend(scheduled_cleanups)
+            else:
+                await self._await_stop_durable_targets(scheduled_cleanups)
+        finally:
+            if state is not None:
+                state.persistent.pending_command_text = None
+            if release_running_state:
+                # The stopped turn's task keeps draining after the slot is released; /undo and /redo
+                # consult ``_draining_turns`` so they never rewind under a still-writing turn.
+                try:
+                    _task = getattr(self, "_running_agent_tasks", {}).get(session_key)
+                    if _task is not None and not _task.done():
+                        draining = getattr(self, "_draining_turns", None)
+                        if draining is None:
+                            draining = self._draining_turns = {}
+                        draining[session_key] = _task
+                except Exception:
+                    logger.debug("draining-turn capture skipped for %s", session_key, exc_info=True)
+                # Guarded release: runs even if /stop or /new itself is cancelled during the awaits
+                # above so an invalidated generation's slot is never stranded, while still
+                # protecting any successor generation installed concurrently.
+                self._drop_turn_slot(session_key, run_generation=_generation_at_interrupt)
         _stop_clock.mark("release")
         logger.info("PHASE=stop_stages key=%s reason=%s %s", session_key, _reason, _stop_clock.render())
 
@@ -1029,11 +1127,12 @@ class GatewayAgentCacheMixin:
         from gateway.run import _AGENT_PENDING_SENTINEL
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
-        if self._session_db is None or not session_id or not _cache_lock or _cache is None:
+        store = self.persistence
+        if store is None or not session_id or not _cache_lock or _cache is None:
             return
         try:
-            _sess_row = await self._session_db.get_session(session_id)
-            _live = _sess_row.get("message_count", 0) if _sess_row else None
+            _sess_row = await store.aio.sessions.get(session_id)
+            _live = _sess_row.message_count if _sess_row else None
         except Exception:
             return
         if _live is None:
@@ -1070,7 +1169,7 @@ class GatewayAgentCacheMixin:
         if source.platform != Platform.DISCORD:
             return None
         adapter = self._delivery_adapter_for(source)
-        guild_id = self._get_guild_id(event)
+        guild_id = self._voice_call_guild_for(event, source, adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if not (guild_id and adapter and hasattr(adapter, "get_voice_channel_context")):
             return None
         try:
@@ -1402,8 +1501,15 @@ class GatewayAgentCacheMixin:
                 except Exception:
                     logger.warning("Could not resolve the owning profile for %s; releasing under the default profile",
                                    session_key, exc_info=True)
+                else:
+                    named_for = getattr(store, "_named_profile_for_key", None)
+                    named = named_for(session_key) if owner is None and named_for is not None else None
+                    if named:  # a profile whose home is gone: the memory guard refuses its hooks under root
+                        logger.warning("Profile %r owning %s has no home; releasing under the default profile, "
+                                       "so its end-of-session memory is not saved", named, session_key)
             owner_home = Path(owner) if owner else get_default_hermes_root()
-            if current_secret_scope() is None or hermes_home_key(get_hermes_home()) != hermes_home_key(owner_home):
+            # No key names no owner: an in-turn caller's own scope is the owner's, never swap it for the default.
+            if current_secret_scope() is None or (session_key and hermes_home_key(get_hermes_home()) != hermes_home_key(owner_home)):
                 scope = _profile_runtime_scope(owner_home)
         with scope:
             target(*args)
@@ -1605,7 +1711,7 @@ class GatewayAgentCacheMixin:
             )
         for key, agent in evict_plan:
             logger.info("Agent cache at cap; evicting LRU session=%s (cache_size=%d)", key, len(_cache))
-            if agent is not None:
+            if agent is not None and not self._compact_then_release(key, agent):
                 # Commit end-of-session memory, then soft-release, both on the daemon thread so the
                 # (possibly network-bound) provider call never blocks the held cache lock.
                 self._spawn_release_thread(self._commit_then_release_soft, (agent, key), f"agent-cache-evict-{key[:24]}",
@@ -1635,6 +1741,8 @@ class GatewayAgentCacheMixin:
                 _cache.pop(key, None)
         for key, agent in to_evict:
             logger.info("Agent cache idle-TTL evict: session=%s (idle=%.0fs)", key, now - getattr(agent, "_last_activity_ts", now))
+            if self._compact_then_release(key, agent):
+                continue  # step 2 at release: compacted first, released by that job
             self._spawn_release_thread(self._commit_then_release_soft, (agent, key), f"agent-cache-idle-{key[:24]}",
                                        inline_fallback=False, session_key=key)
         return len(to_evict)
