@@ -646,6 +646,28 @@ async def test_startup_auto_resume_skips_unauthorized_owner():
 
 
 @pytest.mark.asyncio
+async def test_a_resume_reason_boot_does_not_know_is_named_in_the_log_and_left_pending(caplog):
+    """Fork: a marker whose reason is outside the boot list is never dropped in silence: no turn runs, the
+    session stays pending for its next message, and the log names the session and the reason."""
+    runner, adapter = make_restart_runner()
+    now = datetime.now()
+    entry = SessionEntry(
+        session_key="agent:main:telegram:dm:odd", session_id="sid", created_at=now, updated_at=now,
+        origin=make_restart_source(chat_id="odd"), platform=Platform.TELEGRAM, chat_type="dm",
+        resume_pending=True, resume_reason="reason_from_a_newer_release", last_resume_marked_at=now)
+    runner.session_store._entries = {entry.session_key: entry}
+    adapter.handle_message = AsyncMock()
+
+    assert runner._schedule_resume_pending_sessions() == 0
+    await asyncio.sleep(0)
+
+    adapter.handle_message.assert_not_called()
+    assert entry.resume_pending is True
+    warned = [r.getMessage() for r in caplog.records if "Auto-resume skipped session" in r.getMessage()]
+    assert len(warned) == 1 and entry.session_key in warned[0] and "reason_from_a_newer_release" in warned[0]
+
+
+@pytest.mark.asyncio
 async def test_reconnect_reschedule_is_platform_scoped():
     """The platform filter limits the pass to that platform's sessions, so
     reconnecting one platform never resumes another's pending session."""

@@ -138,7 +138,7 @@ def test_valid_unchanged_scope_decodes_nothing_under_the_writer(db, monkeypatch)
     assert counter.locked == 0, f"{counter.locked} JSON decodes ran inside BEGIN IMMEDIATE"
     assert counter.unlocked >= 51  # the authoritative check still ran, on the snapshot
     assert timings["route_check_mode"] == "snapshot"
-    assert timings["route_precheck_s"] >= 0 and timings["route_check_s"] >= 0
+    assert all(timings[stage] >= 0 for stage in ("route_precheck_s", "route_check_s", "route_sql_s"))
     assert json.loads(_rows(db)[key])["total_tokens"] == 5
 
 
