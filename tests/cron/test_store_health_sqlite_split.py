@@ -108,3 +108,61 @@ def test_correcting_a_counted_run_clears_the_failure_it_stamped(store):
 
     assert jobs.correct_counted_run_outcome(job_id, True, None, last_run_at=failed["last_run_at"])
     assert jobs.get_job(job_id)["last_failure"] is None
+
+
+def _past_due_oneshot(jobs, due):
+    job = jobs.create_job(prompt="once", schedule=(jobs._hermes_now() + timedelta(hours=1)).isoformat(), name="once")
+    records = jobs.load_jobs()
+    for record in records:
+        if record["id"] == job["id"]:
+            record["next_run_at"] = record["schedule"]["run_at"] = due.isoformat()
+    with jobs._jobs_lock():
+        jobs.save_jobs(records)
+    return job["id"]
+
+
+def _scan(jobs):
+    with jobs._jobs_lock():
+        return [job["id"] for job in jobs._get_due_jobs_locked()]
+
+
+def test_the_missed_notice_goes_out_once_when_the_retirement_is_on_disk(store, monkeypatch):
+    """The retirement cannot be saved on a full disk, so every tick finds the same miss again: the loud notice
+    waits for the save instead of going out once a minute (edit 4)."""
+    jobs, _health, _dir = store
+    # Beyond the 6 h restart catch-up, and before the outage began: really missed.
+    job_id = _past_due_oneshot(jobs, jobs._hermes_now() - timedelta(hours=9))
+    jobs.drain_missed_oneshot_notices()
+    real = jobs._stage_jobs_payload
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(jobs, "_stage_jobs_payload", full)
+    for _tick in range(3):
+        assert job_id not in _scan(jobs)
+        assert jobs.drain_missed_oneshot_notices() == []
+    assert jobs.get_job(job_id) is not None
+
+    monkeypatch.setattr(jobs, "_stage_jobs_payload", real)
+    _scan(jobs)
+    assert [n["job"]["id"] for n in jobs.drain_missed_oneshot_notices()] == [job_id]
+    assert jobs.get_job(job_id) is None
+    _scan(jobs)
+    assert jobs.drain_missed_oneshot_notices() == []
+
+
+def test_a_restart_catch_up_that_did_not_start_still_expires_with_its_window(store, monkeypatch):
+    """Only a real store outage lifts the one-shot's time limit (edit 5). A restart catch-up claim is also past the
+    grace; marked as an outage it would stay due for ever and fire hours after its catch-up window closed."""
+    jobs, _health, _dir = store
+    now = jobs._hermes_now()
+    job_id = _past_due_oneshot(jobs, now - timedelta(seconds=jobs._oneshot_catchup_seconds() - 300))
+    assert _scan(jobs) == [job_id]                      # inside the window: fires late
+    assert jobs.clear_run_claim(job_id)                 # the dispatch failed before the run started
+    assert jobs.get_job(job_id)["run_claim"] is None
+
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=3))
+    jobs.drain_missed_oneshot_notices()
+    assert job_id not in _scan(jobs)
+    assert [n["job"]["id"] for n in jobs.drain_missed_oneshot_notices()] == [job_id]
