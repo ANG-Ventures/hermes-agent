@@ -35,6 +35,7 @@ _READS = frozenset({
     "get_handoff_state", "get_meta", "get_compression_tip", "resolve_session_by_title",
     "session_count", "sanitize_title", "session_yolo_enabled",
     "get_session_model_config_value",
+    "most_recent_interrupt_close_session",  # fork: the launch banner's resume nudge
 })
 # Writes the gateway already performs itself (persistence, accounting, maintenance).
 _GATEWAY_OWNED = frozenset({
@@ -494,6 +495,11 @@ class SurfaceLabelReader:
             return self._wrapped.session_count(source=source, sources=sources, **kw)
         live, surfaces = expanded
         return self._wrapped.session_count(sources=live, local_created_sources=surfaces, **kw)
+
+    def most_recent_interrupt_close_session(self, *, source="cli", **kw):
+        expanded = self._expand(source)
+        return self._wrapped.most_recent_interrupt_close_session(
+            source=source, local_created_sources=expanded and expanded[1], **kw)
 
 
 _CANONICAL_LOCAL_ID = re.compile(r"^local-([0-9a-f]{8})[0-9a-f]{56}$")

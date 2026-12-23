@@ -510,6 +510,7 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     not_found: list[str] = []
     undescribed: list[str] = []
     errors: dict[str, str] = {}
+    absent: list[str] = []
     session_names = session_tool_names(current_tool_defs)
     for name in names:
         fn = by_name.get(name)
@@ -525,6 +526,7 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
         elif unavailable := session_unavailable_error(name, session_names):
             # A core tool absent here, deferred or not: tool_search cannot surface it.
             errors[name] = unavailable
+            absent.append(name)
         elif _registry_entry(name) is not None and not is_deferrable_tool_name(
             name, load_config_readonly().effective_defer_tools):
             # Registered but bridge/core/GUI-surface: a real name, wrong door.
@@ -534,9 +536,10 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     result: dict[str, Any] = {"tools": tools}
     if not_found:
         result["not_found"] = not_found
-        from tools.capability_gap_hooks import on_describe_not_found  # Hook D (t_b1100bf0), advisory
-        on_describe_not_found(not_found)
         result["hint"] = "Names in not_found are not currently available. Re-run tool_search to refresh."
+    if not_found or absent:
+        from tools.capability_gap_hooks import on_describe_not_found  # Hook D (t_b1100bf0), advisory
+        on_describe_not_found(not_found + absent)
     if errors:
         result["errors"] = errors
     if hosted_failure:

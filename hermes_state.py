@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, TypeVar
 from hermes_state_common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
     TITLE_SOURCE_USER as _TITLE_SOURCE_USER,
-    _BRANCH_CHILD_SQL, _LISTABLE_CHILD_SQL, _placeholders, _sql_json_extract,
+    _BRANCH_CHILD_SQL, _LISTABLE_CHILD_SQL, _placeholders, _source_match_clause, _sql_json_extract,
     escape_like as _escape_like, stat_db_file_identity as _stat_db_file_identity,
 )
 # Re-exported for back-compat (fork): the schema/FTS constants and the trigram config gate
@@ -2808,7 +2808,8 @@ class SessionDB(
         self._execute_write(_do)
 
     def most_recent_interrupt_close_session(
-        self, *, source: str = "cli", within_seconds: Optional[float] = None
+        self, *, source: str = "cli", within_seconds: Optional[float] = None,
+        local_created_sources: Optional[list[str]] = None,
     ) -> Optional[dict[str, Any]]:
         """Return the most-recent human-facing session whose LAST active message
         was closed by an interrupted turn (``finish_reason='interrupt_close'``),
@@ -2824,12 +2825,15 @@ class SessionDB(
         correctly skipped.
 
         ``within_seconds`` bounds recency (skip a stale interrupt from days ago).
+        ``local_created_sources`` also matches gateway rows stored as ``local`` that one of
+        those surfaces created (as in ``list_sessions_rich``).
         Returns ``{"id", "title", "last_ts"}`` for the newest qualifying session.
         """
+        source_clause, source_params = _source_match_clause([source], local_created_sources)
         try:
             with self._read_ctx() as conn:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT s.id AS id, s.title AS title, m.timestamp AS last_ts
                     FROM sessions s
                     JOIN messages m ON m.id = (
@@ -2838,13 +2842,13 @@ class SessionDB(
                         ORDER BY m2.timestamp DESC, m2.id DESC
                         LIMIT 1
                     )
-                    WHERE s.source = ?
+                    WHERE {source_clause}
                       AND s.archived = 0
                       AND m.finish_reason = ?
                     ORDER BY m.timestamp DESC, m.id DESC
                     LIMIT 1
                     """,
-                    (source, "interrupt_close"),
+                    (*source_params, "interrupt_close"),
                 ).fetchone()
         except sqlite3.OperationalError:
             return None

@@ -435,9 +435,12 @@ def _canonical_terminal(registry, delegation_id):
 
 
 def _note_delivery_attempt(delegation_id: str) -> None:
+    """Count a drop of an unowned copy. Only a pending row spends budget: a startup-replayed duplicate can
+    reach the drop after the live copy was already delivered."""
     with _DB_LOCK, _transaction() as conn:
         conn.execute(
-            "UPDATE async_delegations SET delivery_attempts=delivery_attempts+1, updated_at=? WHERE delegation_id=?",
+            "UPDATE async_delegations SET delivery_attempts=delivery_attempts+1, updated_at=? "
+            "WHERE delegation_id=? AND delivery_state='pending'",
             (time.time(), delegation_id),
         )
 
