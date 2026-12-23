@@ -360,6 +360,10 @@ def _mask_quoted_prose(command: str) -> str:
     text inside single or double quotes is data the shell passes as an argument, so `echo "cat f >
     /dev/sda"` must not trip the unconditional floor (#93392). Unquoted text is untouched.
     """
+    return _parser_budget.memo(_mask_quoted, command)
+
+
+def _mask_quoted(command: str) -> str:
     return "".join(
         command[i:j] if quote is None or kind in ("quote", "subst") else " " * (j - i)
         for kind, i, j, quote in _scan_shell(command, subst="q", naive_backtick=True)
@@ -1580,6 +1584,15 @@ def _mask_data_heredoc_bodies(command: str) -> str:
 
 
 def _iter_shell_command_starts(command: str):
+    """Offsets of the command words of *command*. Every reader of one variant shares one scan (t_c8c14453)."""
+    return iter(_parser_budget.memo(_shell_command_starts, command))
+
+
+def _shell_command_starts(command: str) -> tuple[int, ...]:
+    return tuple(_scan_command_starts(command))
+
+
+def _scan_command_starts(command: str):
     starts = [0]
 
     def scan(start: int, end: int) -> None:

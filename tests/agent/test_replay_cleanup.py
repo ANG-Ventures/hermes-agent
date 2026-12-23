@@ -659,7 +659,7 @@ async def test_gateway_branch_never_persists_projected_orphan(tmp_path, monkeypa
             async_session_store = SimpleNamespace(
                 get_or_create_session=lambda src: _async_return(entry),
                 load_transcript=lambda sid: _async_return(store.load_transcript(sid)),
-                switch_session=lambda key, sid: _async_return(switched.append(sid) or SimpleNamespace(session_id=sid)),
+                switch_session=lambda key, sid, **_kw: _async_return(switched.append(sid) or SimpleNamespace(session_id=sid)),
             )
 
             def _session_key_for_source(self, _src):

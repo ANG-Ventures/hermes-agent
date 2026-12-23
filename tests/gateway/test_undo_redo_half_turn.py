@@ -268,7 +268,7 @@ def test_tail_preview_read_failure_omits_suffix_not_empty(store, monkeypatch):
     info = hermes_undo.tail_preview(entry.session_id)
     assert info["error"] is True
     assert info["empty"] is False
-    monkeypatch.setattr(GatewayRunner, "persistence", property(boom))  # the handle the suffix reads through
+    monkeypatch.setattr(store, "_persistence_for_session_id", boom)  # the handle the suffix reads through
     suffix = runner._undo_tail_suffix(entry.session_id)
     assert suffix == ""
     assert "start of the thread" not in suffix

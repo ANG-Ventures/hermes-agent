@@ -674,6 +674,15 @@ def _assert_failed_recovery_save_retried(tmp_path, monkeypatch, *, locked: bool)
 
 
 
+@pytest.fixture
+def default_is_movable(monkeypatch):
+    """Rekey and purge refuse ``default`` (fd3430acb0a). These tests time the lock on this file's default-profile
+    route, so they lift that refusal; test_rekey_profile_routing.py and test_purge_profile_routing.py cover it."""
+    from gateway import session
+    monkeypatch.setattr(session, "named_profile_key_prefix", lambda p: session._session_key_namespace(p) + ":")
+
+
+@pytest.mark.usefixtures("default_is_movable")
 def test_route_mutations_do_no_storage_io_under_the_session_store_lock(tmp_path, monkeypatch):
     """Each route mutation holds ``SessionStore._lock`` for in-memory work only: with nothing
     allowlisted, any state.db read or write under it raises (``persistence.core.io_guard``)."""
@@ -792,6 +801,7 @@ class _SignallingLock:
         self._inner.release()
 
 
+@pytest.mark.usefixtures("default_is_movable")
 @pytest.mark.parametrize("name", sorted(_ROUTE_MUTATIONS))
 def test_route_mutation_waits_for_an_in_flight_upsert_off_the_lock_and_wins(name, tmp_path, monkeypatch):
     """A fast UPSERT of the old route is mid-write when the mutation runs: the mutation waits for
@@ -825,6 +835,7 @@ def test_route_mutation_waits_for_an_in_flight_upsert_off_the_lock_and_wins(name
     check(routing.rows, store)
 
 
+@pytest.mark.usefixtures("default_is_movable")
 @pytest.mark.parametrize("name", sorted(_ROUTE_MUTATIONS))
 def test_a_fast_save_numbered_before_a_route_mutation_never_lands_over_it(name, tmp_path, monkeypatch):
     """A fast save of the old route took its revision before the mutation and reaches storage only

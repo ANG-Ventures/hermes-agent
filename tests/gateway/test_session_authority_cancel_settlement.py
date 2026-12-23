@@ -218,7 +218,7 @@ def _wire_turn_agent(authority, generation, agent):
         _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),
         _merge_turn_request_overrides=TurnRunner._merge_turn_request_overrides,
         _flush_route_notice_outbox=lambda: 0,
-        _clarify_callback_sync=lambda *a, **k: None, _notice_callback_sync=lambda *a, **k: None,
+        _clarify_callback_sync=lambda *a, **k: None, _ask_callback=None, _notice_callback_sync=lambda *a, **k: None,
         _attach_session_title_callback=lambda agent, ctx: None,
         combined_tool_start_callback=None, combined_tool_complete_callback=None)
     TurnRunner._wire_turn_agent_callbacks(holder, agent, {}, None, None, None, False)
