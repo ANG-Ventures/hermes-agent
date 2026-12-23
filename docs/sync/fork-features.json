@@ -4786,6 +4786,7 @@
       "gateway/session.py",
       "gateway/session_*.py",
       "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py"
     ],
@@ -6639,6 +6640,7 @@
       "persistence/sqlite/gateway/*.py",
       "persistence/sqlite/_state/*.py",
       "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "persistence/sqlite/conversation/_store/portability.py",
       "persistence/sqlite/_state/repair.py",
       "persistence/sqlite/_schema*.py",
@@ -7372,9 +7374,13 @@
     ],
     "paths": [
       "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
       "persistence/sqlite/_schema.py",
+      "persistence/sqlite/_schema_*.py",
       "agent/conversation_compression.py",
-      "hermes_state.py"
+      "agent/conversation_compression_*.py",
+      "hermes_state.py",
+      "hermes_state_*.py"
     ],
     "why": "Operator ruling for parity slice 3 (lane 23 decision 1, 2026-12-23): upstream's compactor matches a held message to its stored row by message_uid only, and the fork's match by unique text was not carried. Rows written before the column have no uid until the bounded backfill reaches them, so the case that match served is pinned: compaction in place and into a new segment, uids minted or still missing, held with the stored time and with include_timestamp=False.",
     "lifecycle": "fork-permanent",
@@ -7393,6 +7399,7 @@
     ],
     "paths": [
       "hermes_state.py",
+      "hermes_state_*.py",
       "hermes_state_registry.py",
       "cli.py",
       "hermes_cli/cli_agent_setup_mixin.py"
