@@ -3164,6 +3164,8 @@ def _resolve_hermes_bin() -> Optional[list[str]]:
 
 
 _PROFILE_ID_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+# Platforms whose chat ids are ``<tag>:<id>``: the tag is part of the id, not a key slot of its own.
+_TAGGED_CHAT_ID_PREFIXES = {"signal": ("group",), "simplex": ("group",), "yuanbao": ("group", "direct")}
 
 
 def _parse_session_key(session_key: str) -> "dict | None":
@@ -3183,6 +3185,12 @@ def _parse_session_key(session_key: str) -> "dict | None":
         # any chat type (threaded messages keep the room's ``group``) and an ``@user`` never is.
         room, *rest = _matrix_ids(":".join(parts[4:]))
         parts[4:] = [room, *(i for i in rest if i.startswith("$"))]
+    elif parts[2:3] == [Platform.SLACK.value] and len(parts) > 5 and parts[4][:1] in ("T", "E"):
+        # ``build_session_key`` puts the workspace before the chat id. Slack ids are typed: a workspace
+        # (``T``) or Enterprise org (``E``) id is never a conversation (``C``/``D``/``G``) or user id.
+        del parts[4]
+    elif len(parts) > 5 and parts[4] in _TAGGED_CHAT_ID_PREFIXES.get(parts[2], ()):
+        parts[4:6] = [f"{parts[4]}:{parts[5]}"]
     if (
         len(parts) >= 5
         and parts[0] == "agent"

@@ -174,7 +174,7 @@ def _interactive_origin(platform_name):
         if parsed and (parsed.get("platform") or "").strip().lower() == want:
             chat_id = (parsed.get("chat_id") or "").strip()
             if chat_id:
-                thread_id = (parsed.get("session_id") or "").strip() or None
+                thread_id = (parsed.get("thread_id") or "").strip() or None
                 return (chat_id, thread_id)
     except Exception:
         pass

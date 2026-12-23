@@ -609,6 +609,45 @@ def test_parse_session_key_keeps_whole_matrix_room_id(chat_type, room, thread):
     assert (result["chat_id"], result.get("thread_id")) == (room, thread), key
 
 
+@pytest.mark.parametrize("platform,chat_type,chat_id", [
+    ("signal", "group", "group:8fKd0Zq3mW1n+Yx/7sVbTgR2uLpEoAcH5iJ9kNwQeXs="),
+    ("simplex", "group", "group:7"),
+    ("yuanbao", "group", "group:328306697"),
+    ("yuanbao", "dm", "direct:bot_4f2a91"),
+])
+@pytest.mark.parametrize("user_id", [None, "user-1"])
+def test_parse_session_key_keeps_tagged_chat_id(platform, chat_type, chat_id, user_id):
+    """These adapters address a chat as ``<tag>:<id>``; the tag alone names no chat, and the id
+    after it is never a thread."""
+    from gateway.session import SessionSource, build_session_key
+
+    key = build_session_key(SessionSource(
+        platform=Platform(platform), chat_id=chat_id, chat_type=chat_type, user_id=user_id))
+    assert _parse_session_key(key) == {
+        "platform": platform, "chat_type": chat_type, "chat_id": chat_id}, key
+
+
+@pytest.mark.parametrize("scope_id", [None, "T0AB12CD3", "E0AB12CD3"])
+@pytest.mark.parametrize("chat_type,chat_id,thread_id,parsed_thread", [
+    ("group", "C0123ABCD", None, None),
+    # A group key's suffix may be a user id, so its thread stays unreported, scoped or not.
+    ("group", "C0123ABCD", "1700000000.000001", None),
+    ("dm", "D0123ABCD", None, None),
+    ("dm", "D0123ABCD", "1700000000.000001", "1700000000.000001"),
+])
+def test_parse_session_key_skips_slack_workspace_slot(
+        scope_id, chat_type, chat_id, thread_id, parsed_thread):
+    """A Slack key may carry the workspace before the chat id; it is not the chat."""
+    from gateway.session import SessionSource, build_session_key
+
+    key = build_session_key(SessionSource(
+        platform=Platform.SLACK, chat_id=chat_id, chat_type=chat_type,
+        user_id="U0123ABCD", thread_id=thread_id, scope_id=scope_id))
+    result = _parse_session_key(key)
+    assert result is not None
+    assert (result["chat_id"], result.get("thread_id")) == (chat_id, parsed_thread), key
+
+
 def test_parse_session_key_rejects_invalid_namespace():
     """A namespace slot that cannot be a profile id still parses to None."""
     assert _parse_session_key("agent:Bad_NS:telegram:dm:123") is None

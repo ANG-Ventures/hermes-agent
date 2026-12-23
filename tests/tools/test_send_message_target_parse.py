@@ -582,3 +582,32 @@ def test_plugin_parser_stays_authoritative_despite_fallback() -> None:
 
     assert chat_id is None
     assert error is not None
+
+
+def test_bare_send_from_a_threaded_session_key_keeps_the_thread(monkeypatch) -> None:
+    """With no chat id bound for the turn, the session key supplies the origin, thread included."""
+    from gateway.session import SessionSource, build_session_key
+    from gateway.session_context import clear_session_vars, set_session_vars
+
+    monkeypatch.delenv("HERMES_CRON_SESSION", raising=False)
+    config = SimpleNamespace(
+        platforms={Platform.TELEGRAM: SimpleNamespace(enabled=True, token="***", extra={})},
+        get_home_channel=lambda _platform: SimpleNamespace(chat_id="home", name="Home"),
+    )
+    key = build_session_key(SessionSource(
+        platform=Platform.TELEGRAM, chat_id="-100123", chat_type="thread", thread_id="42"))
+    tokens = set_session_vars(platform="telegram", chat_id="", session_key=key)
+    try:
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform",
+                   new=AsyncMock(return_value={"success": True})) as send, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+            result = json.loads(send_message_tool(
+                {"action": "send", "target": "telegram", "message": "hi"}))
+    finally:
+        clear_session_vars(tokens)
+
+    assert result["success"] is True
+    assert (send.await_args.args[2], send.await_args.kwargs.get("thread_id")) == ("-100123", "42")
