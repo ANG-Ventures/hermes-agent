@@ -2587,8 +2587,12 @@ def _run_single_child(
     child_pool = getattr(child, "_credential_pool", None)
     leased_cred_id = None
     if child_pool is not None:
-        with child_profile_scope(child):  # a lease may refresh that profile's OAuth entries
-            leased_cred_id = child_pool.acquire_lease()
+        try:
+            with child_profile_scope(child):  # a lease may refresh that profile's OAuth entries
+                leased_cred_id = child_pool.acquire_lease()
+        except BaseException:
+            _teardown(child, "lease_failed")  # it never ran: close it and hand a continue's claim back
+            raise
         if leased_cred_id is not None:
             _lease_scope = contextlib.ExitStack()
             try:
