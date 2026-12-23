@@ -547,6 +547,7 @@ LATE = _headers(spent="0.0567", channel=NCHAN, message=NMSG2)
     ([LATE], NCHAN, "0.0567", None),
     ([LATE, dict(LATE, **{dr.SPENT: "9"})], NCHAN, "0.0567", None),        # one receipt per answer: the first
     ([dict(LATE, **{dr.SPENT: ""})], NCHAN, None, "spent_missing"),        # the shim could not tell the spend
+    ([dict(LATE, **{dr.SPENT: "", dr.BASIS: "turn"})], NCHAN, None, dr.CARRIED),   # t_dc7b6a1d: text, then a tool call
     ([LATE], CHAN, None, "identity_invalid"),                              # another room's receipt
     ([None], NCHAN, None, "identity_invalid"),                             # a shim from before the closing receipt
 ])
