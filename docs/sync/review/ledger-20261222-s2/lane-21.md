@@ -27,11 +27,11 @@ Extra edits: `hermes_cli/backup_cron_prompts.py` publishes through the fork's `s
 
 ## Registry features
 
-- row 3 (chat model pins): `_seed_chat_model_pins_locked` is still called in `_ensure_loaded_locked`. The rest is in `gateway/session.py`, not this lane.
+- row 3 (chat model pins): `_seed_chat_model_pins_locked` is still called in `_ensure_loaded_locked` (`gateway/session_persistence.py` line 383). The rest is in `gateway/session.py`, not this lane.
 - row 41 (delegation fallback_providers): `config_backups.py` holds none of its code. Nothing to carry.
-- row 55 (WAL checkpoint on its own connection): `_kick_wal_checkpoint`, `_checkpoint_conn_locked` and `_try_wal_checkpoint` kept in `hermes_state.py`. Read, not exercised.
+- row 55 (WAL checkpoint on its own connection): `_kick_wal_checkpoint`, `_checkpoint_conn_locked` and `_try_wal_checkpoint` kept in `hermes_state.py` (lines 1839, 1849, 1864). Read, not exercised.
 - row 68 (reply before post-turn hooks): the state files hold no code I could tie to it. Nothing was removed for it.
-- row 72 (`mark_user_stopped` single-row write): `_save_entry` is unchanged. The probe read the stop marker back from `gateway_routing` right after the call.
+- row 72 (`mark_user_stopped` single-row write): `_save_entry` (`gateway/session_persistence.py` line 800) keeps the fork body. The probe read the stop marker back from `gateway_routing` right after the call.
 
 ## Follow-ups
 
@@ -41,6 +41,10 @@ Extra edits: `hermes_cli/backup_cron_prompts.py` publishes through the fork's `s
 - FOLLOWUP: tests/cron/test_store_pair.py (no lane) lines 989-1001 patch and call `backup._load_cron_jobs_doc` and `backup.restore_cron_prompt_fields_if_degraded`. Both moved: use `hermes_cli.backup_cron_prompts` (same names).
 - FOLLOWUP: tests/test_hermes_state_core.py (no lane) `TestListCronJobRuns._seed_run` (line 2754) needs upstream's id shape `cron_{job_id}_20261011_{idx:06d}`, and the two asserts on `cron_alpha_00000000` need `cron_alpha_20261011_000000`. The run lookup now matches only the scheduler's date_time shape; the probe confirmed the old id is not listed.
 - FOLLOWUP: tests/test_hermes_state_search.py (no lane) line 1788 `test_optimize_settle_refuses_pending_backfill` should be deleted. Upstream moved it to tests/hermes_state/test_fts_layout_drift.py and changed it, because a fresh store is now stamped at creation.
+
+## For the operator
+
+No OPERATOR-DECISION lines. I saw no config default changed in these files.
 
 ## Old fork faults found, not fixed here
 
@@ -56,6 +60,13 @@ Both exist at 387f58d33d and are carried unchanged.
     ruff 0.15.22, upstream's ruff.toml: All checks passed
     names on one side and missing from the result: only _pin_read_snapshot, _TEST_RUNNER_SCRIPT and the two moved tests
 
-Test files: NOT RUN (card rule, and `tests/conftest.py` still has another lane's markers).
+    duplicate function, class or test names inside a file: 0
+    json manifest: parses
+
+The name comparison (functions, classes, methods, module-level names, against base, ours and theirs) ran on all 27 files, so it covers every file that was lint-normalised. The SQL I merged by hand (child session insert, row insert, archive, content updates, reconcile) was executed by the probe below, not only counted.
+
+The three extra edits and the clean-merged code they touch were read once as merged: the mixins are bound in `SessionDB`, `append_delegation_delivery` and the two sidecar writers exist once, and `rewind_in_transaction` and the worker store facade gave the first three FOLLOWUPs.
+
+Test files, all five resolved ones: NOT RUN (card rule, and `tests/conftest.py` still has another lane's markers).
 
 A throwaway probe script (not committed) ran the merged modules: 15 groups, 15 passed on the last run. Files of other lanes that still had markers were replaced by upstream's text, and seven of them by a mechanical mix of both sides, so this is not proof of the assembled tree. SQLite there was 3.46.1, which makes `state.db` use journal_mode=DELETE, so SessionDB was not exercised in WAL mode. Three probe expectations were changed after they failed: the two old faults above, and one that was wrong (a re-handed tool result whose text was edited is inserted as a new row, by upstream's design). It covered session create, append, archive, compaction, rewind, list parity, token accounting, delegation delivery, agent flush, database copy (WAL and rollback), cron pair snapshot and import, prompt repair, and retired routes in the mirror.
