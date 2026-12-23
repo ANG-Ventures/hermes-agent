@@ -259,6 +259,8 @@ class _SessionOriginReader:
 
         self._lock = threading.Lock()
         self._dbs: dict[str, Any] = {}
+        # The file each handle was opened on: the handle itself no longer carries its identity.
+        self._identities: dict[str, Any] = {}
         # Prism c1643c48add2: set by close(). A ``_collect`` worker that is still running when the
         # watcher's ``finally`` closes the reader must not park a fresh registry reference here
         # where nothing would release it; after close, get_session() takes and returns one per call.
@@ -269,9 +271,10 @@ class _SessionOriginReader:
         reference the caller must release (``owned`` True)."""
         from persistence.sqlite._state.common import stat_db_file_identity
 
+        identity = stat_db_file_identity(Path(key))
         with self._lock:
-            db = self._dbs.get(key)
-        if db is not None and getattr(db, "_db_file_identity", None) == stat_db_file_identity(Path(key)):
+            db, opened_on = self._dbs.get(key), self._identities.get(key)
+        if db is not None and opened_on == identity:
             return db, False
         if db is not None:
             self._drop(key, db)
@@ -280,6 +283,8 @@ class _SessionOriginReader:
         db = acquire(Path(key))
         with self._lock:
             other = None if self._closed else self._dbs.setdefault(key, db)
+            if other is db:
+                self._identities[key] = identity
         if other is None:  # closed: the caller owns this reference and releases it itself
             return db, True
         if other is not db:
