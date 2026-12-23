@@ -2652,8 +2652,8 @@ class GoalManager:
 
         ``real_event``: the turn was NOT started by the goal loop (user message, worker/process result);
         it re-arms the idle check-ins, and the reports unless ``quiet_reports()`` ran after that event's
-        turn began (``turn_started_at``; 0 = unknown, re-arm). ``made_tool_calls``: whether the turn called any tool (None =
-        unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
+        turn began (``turn_started_at``; 0 = unknown, re-arm).
+        ``made_tool_calls``: whether the turn called any tool (None = unknown, not counted); ``no_progress_turns`` judged-continue turns in a row without one pause
         the goal (0 disables).
 
         ``turn_effect`` (``hermes_cli.goal_turn_effects``: write | read | none; None = unknown): a
