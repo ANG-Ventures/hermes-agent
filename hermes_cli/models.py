@@ -1832,6 +1832,26 @@ def resolve_fast_mode_capability_for_configured_route(
     )
 
 
+def fast_route_overrides(
+    model: Optional[str], *, provider: Optional[str] = None, base_url: Optional[str] = None,
+    api_mode: Optional[str] = None, tier: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """The route contract's request overrides for a caller that knows its route by provider id and endpoint
+    (gateway sessions, managed workers, delegate children, ACP), or None when the route has no such tier.
+
+    The api_mode defaults to the provider's own. Same verdict as :func:`resolve_fast_mode_capability`, so
+    these surfaces offer and send a tier exactly where the CLI and the request builders do."""
+    from hermes_cli.providers import infer_api_mode_from_provider
+
+    if (str(provider or "").strip().lower() in _UNRESOLVED_PROVIDERS and base_url
+            and not _fast_mode_route_supported(model, None, base_url)):
+        return None  # unpinned provider on a proxy: the model's native route is not this one
+    capability = resolve_fast_mode_capability_for_configured_route(
+        model=model, provider=provider, api_mode=api_mode or infer_api_mode_from_provider(provider),
+        tier=tier, base_url=base_url)
+    return dict(capability.request_overrides) if capability.supported else None
+
+
 def model_supports_fast_mode(model_id: Optional[str]) -> bool:
     """Return whether Hermes should expose the /fast toggle for this model."""
     from agent.model_metadata import is_grok_46_family

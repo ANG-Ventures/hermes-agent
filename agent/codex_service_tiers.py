@@ -170,8 +170,8 @@ def ultrafast_offered(model: Any, *, provider: Any = None, base_url: Any = None,
     blocks (request-time negotiation still clamps per credential)."""
     from urllib.parse import urlparse
 
-    from hermes_cli.models import normalize_provider, resolve_fast_mode_overrides
-    if resolve_fast_mode_overrides(model, provider=provider, base_url=base_url, tier="ultrafast") is None:
+    from hermes_cli.models import fast_route_overrides, normalize_provider
+    if fast_route_overrides(model, provider=provider, base_url=base_url, tier="ultrafast") is None:
         return False
     on_codex_sub = (provider and normalize_provider(provider) == "openai-codex") or (
         (urlparse(str(base_url or "")).hostname or "").lower() == "chatgpt.com")

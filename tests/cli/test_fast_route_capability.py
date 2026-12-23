@@ -237,3 +237,20 @@ def test_request_enforcement_call_sites_do_not_use_model_only_wrapper():
         source = path.read_text(encoding="utf-8")
         assert "resolve_fast_mode_overrides(" not in source, path
         assert "model_supports_fast_mode(" not in source, path
+
+
+def test_session_surfaces_offer_a_tier_only_where_the_route_contract_does(monkeypatch):
+    """``fast_route_overrides`` (gateway sessions, managed workers, delegate children, ACP) gives the resolver's
+    verdict: the cpa lane carries the Codex tiers, a proxy and an undocumented API model carry none."""
+    from hermes_cli import models
+
+    monkeypatch.setattr(models, "_is_trusted_cpa_route", lambda provider, mode, url=None: provider == "cpa")
+    offered = models.fast_route_overrides
+    assert offered("gpt-6.1-sol", provider="cpa", base_url="http://127.0.0.1:1/v1") == {"service_tier": "priority"}
+    assert offered("gpt-6.1-sol", provider="cpa", tier="ultrafast") == {"service_tier": "ultrafast"}
+    assert offered("gpt-5.4", provider="openai", base_url="https://api.openai.com/v1") == {"service_tier": "priority"}
+    assert offered("gpt-6.1-sol", provider="openai", base_url="https://api.openai.com/v1") is None
+    assert offered("gpt-5.4", provider="openai", base_url="https://proxy.test/v1") is None
+    assert offered("gpt-5.4", base_url="https://proxy.test/v1") is None
+    assert offered("gpt-5.4") == {"service_tier": "priority"}
+    assert offered("claude-opus-5-5", provider="claude-bpr") is None

@@ -19,8 +19,8 @@ def _tier(result):
 
 @pytest.mark.platforms('linux')
 @pytest.mark.asyncio
-@pytest.mark.parametrize('daemon', [{
-    'model': {'provider': 'openai', 'default': 'gpt-6.1-sol', 'base_url': 'https://api.openai.com/v1'},
+@pytest.mark.parametrize('daemon', [{  # a model the fork's contract table lists for Priority on the OpenAI API
+    'model': {'provider': 'openai', 'default': 'gpt-5.4', 'base_url': 'https://api.openai.com/v1'},
 }], indirect=True)
 async def test_tier_picker_changes_only_its_session_and_tracks_other_viewers(daemon, tmp_path, model_peer):
     home = daemon[0]
@@ -32,29 +32,29 @@ async def test_tier_picker_changes_only_its_session_and_tracks_other_viewers(dae
         sibling = (await acp.rpc('session/new', cwd=str(tmp_path), mcpServers=[]))['result']['sessionId']
         option = _tier(created)
         assert option['currentValue'] == 'normal'
-        assert {'normal', 'fast', 'ultrafast', 'auto', 'cold'} <= {row['value'] for row in option['options']}
-        for selected in ('ultrafast', 'auto', 'cold', 'normal'):
+        assert {'normal', 'fast', 'auto', 'cold'} == {row['value'] for row in option['options']}
+        for selected in ('fast', 'auto', 'cold', 'normal'):
             changed = await acp.rpc('session/set_config_option', sessionId=sid,
                                     configId='service_tier', value=selected)
             assert _tier(changed['result'])['currentValue'] == selected, changed
             assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == selected
             assert (await ws.rpc('config.get', session_id=sibling, key='service_tier'))['value'] == 'normal'
         changed = await acp.rpc('session/set_config_option', sessionId=sid,
-                                configId='service_tier', value='ultrafast')
-        assert _tier(changed['result'])['currentValue'] == 'ultrafast'
+                                configId='service_tier', value='fast')
+        assert _tier(changed['result'])['currentValue'] == 'fast'
         invalid = await acp.rpc('session/set_config_option', sessionId=sid,
                                 configId='service_tier', value='warp')
         assert 'error' in invalid, invalid
-        assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == 'ultrafast'
+        assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == 'fast'
         loaded = await acp.rpc('session/load', sessionId=sid, cwd=str(tmp_path), mcpServers=[])
-        assert _tier(loaded['result'])['currentValue'] == 'ultrafast'
+        assert _tier(loaded['result'])['currentValue'] == 'fast'
         start = len(acp.frames)
-        await ws.rpc('config.set', session_id=sid, key='fast', value='fast')
+        await ws.rpc('config.set', session_id=sid, key='fast', value='auto')
         await async_wait_until(
-            lambda: any(_tier(update)['currentValue'] == 'fast'
+            lambda: any(_tier(update)['currentValue'] == 'auto'
                         for update in _updates(acp, sid, 'config_option_update', start)),
             timeout=10, what='the other viewer’s service-tier selection')
-        assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == 'fast'
+        assert (await ws.rpc('config.get', session_id=sid, key='service_tier'))['value'] == 'auto'
     assert (home / 'config.yaml').read_bytes() == original_config
     assert not model_peer.requests
 
