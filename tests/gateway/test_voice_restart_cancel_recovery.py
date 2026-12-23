@@ -23,7 +23,7 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner, _build_gateway_agent_history
 from gateway.session import SessionSource, SessionStore
-from hermes_state import SessionDB
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
 _STT = "speech.transcription.transcriber.transcribe_audio"
 _MID = "m-voice"
@@ -40,7 +40,7 @@ def _runner(tmp_path):
     )
     runner.adapters = {}
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / "state.db")
+    store._db = storage_handle(tmp_path)
     runner.session_store = store
     runner._session_db = store._db
     runner._has_setup_skill = lambda: False
@@ -175,7 +175,8 @@ async def test_replay_persists_one_answerable_row_and_the_next_boot_skips(tmp_pa
     rows = boot2.session_store.load_transcript_rows(boot2.sid)
     answerable = [r for r in rows if (r.get("platform_message_id") or r.get("message_id")) == _MID
                   and not (r.get("display_metadata") or {}).get(UNANSWERED_VOICE_NOTE_KEY)]
-    assert [r["content"] for r in answerable] == ['"the words"']  # one answerable row
+    assert [r["content"] for r in answerable] == [
+        '"the words"\n[User sent audio: /cache/audio/note.ogg]']  # one answerable row
 
     boot3 = _runner(tmp_path)
     assert boot3.sid == boot2.sid
