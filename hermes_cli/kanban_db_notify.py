@@ -218,11 +218,12 @@ def card_home_chat(
 
 
 def _sub_matches_chat(sub: Mapping[str, Any], chat: Optional[tuple[str, str]]) -> bool:
+    """A topic's row is the topic, not its parent chat, as in :func:`card_home_chat`."""
     if not chat:
         return False
     platform, chat_id = chat
     return (str(sub.get("platform") or "").lower() == platform
-            and chat_id in {str(sub.get("chat_id") or ""), str(sub.get("thread_id") or "")})
+            and chat_id == str(sub.get("thread_id") or sub.get("chat_id") or ""))
 
 
 def _notify_sub_admission(
