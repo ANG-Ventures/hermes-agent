@@ -205,10 +205,17 @@ def test_old_rg_exit2_keeps_status_and_tags_stderr(tmp_path, old_rg, monkeypatch
     diagnostics, payload = _split_tool_diagnostics(raw.stdout)
     assert payload == "app.log:1:needle"
     assert diagnostics == f"rg: {line}"
+    # Upstream 2a8640174f/bf04f868d4: an unreadable path alone is a skip the result names; any other
+    # exit 2 without matches still fails closed.
+    unexplained = "app.log-2-backup: Input/output error (os error 5)"
     failing = tmp_path / "failing-rg"
-    failing.write_text(f"#!/bin/sh\nprintf '%s\\n' '{line}' >&2\nexit 2\n")
-    failing.chmod(0o755)
-    res = ops._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1,
-                              rg_executable=str(failing))
-    assert res.error is not None and line in res.error
-    assert not res.matches
+    results = {}
+    for message in (line, unexplained):
+        failing.write_text(f"#!/bin/sh\nprintf '%s\\n' '{message}' >&2\nexit 2\n")
+        failing.chmod(0o755)
+        results[message] = ops._search_with_rg("needle", str(tmp_path), None, 50, 0, "content", 1,
+                                               rg_executable=str(failing))
+        assert not results[message].matches
+    assert results[line].error is None and results[line].skipped_paths == ["app.log-2-backup"]
+    assert "app.log-2-backup" in (results[line].warning or "")
+    assert results[unexplained].error is not None and unexplained in results[unexplained].error
