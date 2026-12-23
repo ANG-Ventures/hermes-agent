@@ -37,7 +37,8 @@ collected = RED ("repoint or record coverage_gap"). Skipped = RED unless
 `docs/sync/fork-canary-skip-allow.txt` names that exact test with a known platform
 and a reason. An input that names no test is RED too: an empty or unreadable
 registry or lane manifest, a row without ids, or a lane manifest that is missing
-from the tree or from `docs/sync/fork-canary-manifests.txt` (add a new one there).
+from the tree or from `docs/sync/fork-canary-manifests.txt`. Every new lane manifest
+needs its own line there, in the same change, or the lane is red.
 Two shapes: `tests/fork_canaries` as one pytest process
 (`--group dir`: a canary that only passes or fails beside its neighbours shows up
 there), every other id one process per file (`--group files`, which CI splits with
@@ -45,6 +46,24 @@ there), every other id one process per file (`--group files`, which CI splits wi
 Files that need a real python-telegram-bot run under `--ptb-python` (`--group ptb`
 when the current interpreter has it). The last lines are a JSON record and
 GREEN/RED; exit 1 on RED.
+
+Where each registered id runs, by the platform word of its line in the skip list:
+
+| Platform | Runs | When |
+|---|---|---|
+| none (no line) | Linux CI, `fork-canary-lane.yml` | every pull request and push to `main`, `sync/**`, `parity/**` |
+| `sqlite-wal` | Linux CI (its Python has a safe SQLite) | the same |
+| `macos` | the Mac Studio's deploy gate, hermes-home `fleet/continuity-regression.sh` | every deploy and every night |
+| `fleet-host` | the same Studio step, with files of hermes-home and the fleet skills | every deploy and every night |
+| `windows` | nowhere: no fleet gateway runs on Windows | never |
+| `load-dependent` | Linux CI when the runner is quiet; not a canary, on its way out of the registry | sometimes |
+
+The Studio step is `canary-lane --only-platform macos --only-platform fleet-host
+--home-checkout <hermes-home repository>`. It runs exactly those entries under a
+throwaway `HOME`, reads hermes-home from its commits (the vendored files at the commit
+`VENDORED.json` pins), and a skip there is RED. A package or tool the Linux runner can
+have is installed in the workflow, never listed.
+
 With `--changed-from`/`--changed-file-list` it prints `not affected` and exits 0
 when the change touches no registry input, canary, registered test file or
 registered `paths` glob.

@@ -494,6 +494,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="dir = tests/fork_canaries in one process; files = the other ids, one process per file; "
                            "ptb = ids that need real python-telegram-bot (run under that env)")
     lane.add_argument("--part", type=_part, metavar="K/N", help="with --group files: run part K of N (about equal time each)")
+    lane.add_argument("--only-platform", action="append", metavar="PLATFORM",
+                      choices=("macos", canary_lane.FLEET_HOST),
+                      help="run only the skip-allow entries of this platform (repeatable); a skip is then RED")
+    lane.add_argument("--home-checkout", type=Path, help="hermes-home git repository for the fleet-host entries")
     lane.add_argument("--json", help="also write the JSON record to this file")
     lane.add_argument("--jobs", type=int, default=4, help="test files run in parallel, one pytest process each")
     lane.add_argument("--timeout", type=int, default=600, help="per-file pytest timeout, seconds")
