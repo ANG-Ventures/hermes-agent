@@ -25,6 +25,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import hermes_time
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from agent import fallback_policy as fp
@@ -346,7 +347,7 @@ def restore_allowed(agent: Any, *, probe: bool, now: Optional[float] = None) -> 
     refresh); ``probe=True`` adds ``warm_seat`` (turn boundary). The only
     reader of ``_rate_limited_until`` outside its writer."""
     rl_until = getattr(agent, "_rate_limited_until", 0) or 0
-    if rl_until > time.monotonic():
+    if rl_until > hermes_time.deadline_clock():  # the clock agent/fallback_cooldown.py arms it on
         return fp.Decision(False, None, "cooldown")
     if probe:
         # Whatever ended the primary's last turn (a stall cut, a quota refusal, no
