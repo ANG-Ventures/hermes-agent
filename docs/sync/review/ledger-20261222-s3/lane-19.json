@@ -1,0 +1,56 @@
+{
+ "lane": "19",
+ "card": "t_2f5d4cfa",
+ "resolved": [
+  "cron/lifecycle_guard.py",
+  "cron/jobs.py",
+  "tests/cron/test_jobs.py",
+  "tests/cron/test_cleanup_timeout.py",
+  "cron/scheduler_script.py",
+  "tests/cron/test_cron_script.py",
+  "cron/executions.py",
+  "cron/scheduler_authority.py",
+  "tests/cron/test_cron_kanban_env_isolation.py",
+  "tests/cron/test_cron_no_agent.py",
+  "tests/hermes_cli/test_desktop_cron_ticker_profiles.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "cron/extra_fire.py",
+  "cron/script_findings.py",
+  "tests/cron/test_lifecycle_guard_interpreter_mentions.py",
+  "tests/cron/test_lifecycle_guard_reader_process.py"
+ ],
+ "followups": [
+  {
+   "lane": "13",
+   "file": "tests/cron/test_lifecycle_guard_heredoc_data.py",
+   "function": "test_mutation_without_masking_the_prose_case_would_block",
+   "change": "the strip_inert_heredoc_bodies stand-in becomes `lambda text, **_kwargs: text`"
+  },
+  {
+   "lane": "06, 08",
+   "file": "persistence/sqlite/_backend.py",
+   "function": "(whole file)",
+   "change": "both lanes edit it: apply a three-way merge of the two copies on the base, not one copy"
+  },
+  {
+   "lane": "30",
+   "file": "cron/scheduler.py",
+   "function": "_summarize_cron_failure_for_delivery",
+   "change": "cron/scheduler.py, _summarize_cron_failure_for_delivery: directly above if (notice := source_failure_notice(job_name, job_id, text)) is not None: add if job.get(\"no_agent\") and (shaped := _script_exit_page(job_name, text)): return shaped. Tried: the 5 red cases in the three script-page test files pass, test_scheduler.py 262 passed"
+  },
+  {
+   "lane": "operator",
+   "file": "cron/runtime_state.py",
+   "function": "RUNTIME_FIELDS",
+   "change": "NOT at assembly: first a hermes-home PR adds last_run_silent to scripts/lib/cron_runtime_fields.py, then add it here and update HOME_PIN and HOME_REF in tests/cron/test_runtime_fields_home_pin.py"
+  },
+  {
+   "lane": "operator",
+   "file": "tests/cron/test_cron_jobs_error_redaction.py",
+   "function": "test_run_scrubs_preupgrade_stamps_on_other_job",
+   "change": "OPERATOR-DECISION 1: pin the case to json mode and scrub the store once at rollout"
+  }
+ ]
+}
