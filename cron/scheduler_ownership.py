@@ -68,11 +68,12 @@ def cron_tick_profile_homes(config: object) -> list[tuple[str, Path]]:
     profile: ``profiles_to_serve`` lists default + every live named profile, but a ``--profile
     <name>`` gateway's own profile may sit outside ``profiles/`` (custom HERMES_HOME). One host
     process ticks all of them regardless of ``gateway.multiplex_profiles``. Adapter startup
-    already skips ``active``. Moved from ``gateway/run.py`` (``_cron_tick_profile_homes``) for the
-    script runner; ``config`` is unused, as before."""
+    already skips ``active``. A gateway that reserved its homes at boot (``config._runtime_profile_homes``)
+    ticks those, not every profile on disk; the script runner passes None and gets the full set."""
     from hermes_cli.profiles import get_active_profile_name, get_profile_dir, profiles_to_serve
 
-    homes = list(profiles_to_serve(multiplex=True))
+    reserved = getattr(config, "_runtime_profile_homes", None)
+    homes = list(profiles_to_serve(multiplex=True) if reserved is None else reserved)
     active = get_active_profile_name() or "default"  # launch profile, pre-identity (ticker boot)
     if any(name == active for name, _home in homes):
         return homes
