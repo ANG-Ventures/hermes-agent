@@ -2,7 +2,7 @@
 
 A  rails           ``kanban_worker_exit.block_on_rail_absent`` after ``block_task`` committed -> ``rail_absent``
 B  toolset scope   the ``'<tool>' is not available in this session`` branches (``agent/tool_executor.py``
-                   tool_call unwrap, ``model_tools`` bridge dispatch) -> ``profile_toolset`` when the profile's
+                   tool_call unwrap, ``tools.calls`` bridge dispatch) -> ``profile_toolset`` when the profile's
                    toolsets do not select the tool, ``check_fn_unavailable`` when they do and its check_fn fails
 C  terminal        ``<name>: command not found`` for a ``TOOL_REQUIREMENTS`` command -> ``cmd_not_found``
 D  tool_describe   ``not_found`` names that are ``TOOL_REQUIREMENTS`` keys -> ``profile_toolset`` (advisory)
@@ -129,9 +129,9 @@ def on_rail_absent(message: str) -> bool:
 def _classify_scope(tool: str, enabled_toolsets, disabled_toolsets) -> Optional[str]:
     """``profile_toolset`` when the session's toolsets do not select ``tool``; ``check_fn_unavailable`` when
     they do and its registry check_fn fails; None otherwise (selected, available, just not reachable here)."""
-    import model_tools
+    from tools import toolsets as tool_toolsets
     from tools.registry import _check_fn_cached, registry
-    selected = model_tools._select_tool_names(
+    selected = tool_toolsets._select_tool_names(
         list(enabled_toolsets) if enabled_toolsets is not None else None,
         list(disabled_toolsets) if disabled_toolsets else None, True)
     if tool not in selected:

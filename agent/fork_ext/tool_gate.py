@@ -8,8 +8,8 @@ from typing import Any
 
 def tool_search_scoped_names(agent) -> frozenset:
     try:
-        import model_tools
-        from tools import tool_search as _ts
+        from tools import schemas as tool_schemas
+        from tools import deferral as _ts
         from tools.registry import registry as _registry
     except Exception:  # pragma: no cover - import failure is a fail-closed safety net
         return frozenset()
@@ -25,7 +25,7 @@ def tool_search_scoped_names(agent) -> frozenset:
     if cached is not None and cached[0] == cache_key:
         return cached[1]
     try:
-        scoped_defs = model_tools.get_tool_definitions(
+        scoped_defs = tool_schemas.get_tool_definitions(
             enabled_toolsets=enabled,
             disabled_toolsets=disabled,
             quiet_mode=True,
@@ -54,7 +54,7 @@ def tool_scope_block_result(tool_name: str) -> str:
 
 def resolve_tool_search_unwrap(agent, function_name: str, function_args: dict[str, Any]):
     try:
-        from tools import tool_search as _ts
+        from tools import deferral as _ts
 
         if function_name == _ts.TOOL_CALL_NAME:
             underlying, underlying_args, err = _ts.resolve_underlying_call(function_args)
@@ -99,7 +99,7 @@ def strip_blocked_delegate_toolsets(
     delegate_blocked_tools=frozenset(_DEFAULT_DELEGATE_BLOCKED_TOOLS),
 ) -> list[str]:
     if toolset_definitions is None:
-        from toolsets import TOOLSETS
+        from tools.toolsets import TOOLSETS
 
         toolset_definitions = TOOLSETS
     blocked_toolset_names = {"delegation"}

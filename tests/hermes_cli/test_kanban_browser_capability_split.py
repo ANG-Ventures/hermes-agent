@@ -228,7 +228,7 @@ def test_no_gate_reads_the_static_host_rows_directly():
 def test_public_page_call_on_a_host_without_browser_public_is_not_the_rail(board, monkeypatch):
     from tools import rail_preflight as rp
     from tools.registry import registry
-    import model_tools  # noqa: F401
+    import tools.schemas  # noqa: F401
     tid = _card()
     _placed(monkeypatch, board, tid, 1, "ci-box")
     out = json.loads(registry.dispatch("browser_navigate", {"url": "https://example.com"}, task_id="t"))
@@ -291,7 +291,7 @@ def test_public_absent_reroutes_to_a_pool_host_never_the_studio(board, monkeypat
 
 def test_sandbox_failure_of_the_agents_own_browser_names_browser_public(board, monkeypatch):
     from tools import browser_tool_session as bts
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
     tid = _card("open https://example.com and summarize it\n\nrequires: browser-public")
     _placed(monkeypatch, board, tid, 1, "ace-media")
 
@@ -314,7 +314,7 @@ def test_declared_public_miss_keeps_the_swallowed_cause_on_the_card(board, monke
     # beside the token line (parse_absent still reads line one).
     from tools import browser_tool_session as bts
     from tools import rail_preflight as rp
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
     tid, run = _claimed_card("open https://example.com and summarize it\n\nrequires: browser-public")
     _placed(monkeypatch, board, tid, run, "ace-ai")
 
@@ -341,7 +341,7 @@ def test_undeclared_public_miss_is_a_plain_tool_error_and_never_ends_the_run(boa
     # around; nothing is recorded, so the turn loop does not park or re-route it.
     from tools import browser_tool_session as bts
     from tools import rail_preflight as rp
-    from tools.bot_desktop import runtime as bd
+    from bots.desktop import runtime as bd
     tid, run = _claimed_card()
     _placed(monkeypatch, board, tid, run, "ace-ai")
 

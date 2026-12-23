@@ -7,7 +7,7 @@ ran until its tools timed out and only then unwound — holding the per-session
 turn lease for ~30 minutes and silently blocking the user's next message.
 
 The mechanism that MUST work for ``/stop`` to be honest: ``AIAgent.interrupt``
-fans ``tools.interrupt.set_interrupt(True, tid)`` out to every tool-worker
+fans ``tools.context.set_interrupt(True, tid)`` out to every tool-worker
 thread, and the foreground execution wait loop
 (``BaseEnvironment._wait_for_process``, the local backend's shared path for
 ``env.execute``) polls ``is_interrupted()``, kills the child process group,
@@ -24,8 +24,8 @@ import time
 
 import pytest
 
-from tools.environments.local import LocalEnvironment
-from tools.interrupt import set_interrupt
+from terminal_backends.local import LocalEnvironment
+from tools.context import set_interrupt
 
 
 # The environment pays a one-time login-shell snapshot cost on its first

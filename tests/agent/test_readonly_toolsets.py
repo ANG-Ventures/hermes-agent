@@ -7,7 +7,7 @@ skill_view while dropping write_file / patch / skill_manage.
 
 import pytest
 
-from toolsets import TOOLSETS, resolve_toolset
+from tools.toolsets import TOOLSETS, resolve_toolset
 from hermes_cli.tools_config import (
     CONFIGURABLE_TOOLSETS,
     _DEFAULT_OFF_TOOLSETS,
@@ -37,7 +37,7 @@ def test_readonly_toolsets_are_configurable_and_opt_in():
 
 
 def test_explicit_readonly_platform_config_exposes_no_write_tool():
-    from model_tools import get_tool_definitions
+    from tools.schemas import get_tool_definitions
 
     cfg = {"platform_toolsets": {"cli": ["file_read", "skills_read", "todo"]}}
     enabled = _get_platform_tools(cfg, "cli", include_default_mcp_servers=False)
