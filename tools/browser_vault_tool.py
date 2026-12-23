@@ -32,7 +32,10 @@ import logging
 from contextvars import ContextVar
 from functools import wraps
 from inspect import signature
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
+
+from tools.browser_vault_context import (plugin_errors_as_refusal, saved_origins, snapshot_refusal,
+                                         write_backend_code)
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +46,7 @@ _PAGE_BINDING: ContextVar[Any] = ContextVar("vault_page_binding", default=None)
 
 class _Binding(NamedTuple):
     task_id: str
-    key: Any        # agent-browser session key, the Browser Use route dict, or the leased VaultTransaction
+    key: Any        # agent-browser session key, Browser Use route dict, leased VaultTransaction or plugin page backend
     session: Any    # agent-browser session record (None on Browser Use)
     witness: str
     driver: str = "agent-browser"
@@ -57,6 +60,11 @@ def _pin_page(task_id):
     )
     from tools.browser_tool_session import _run_browser_command
 
+    page = _page_backend(task_id)
+    if page is not None:
+        witness = secrets.token_hex(24)
+        seen = _page_eval(page, task_id, f"(window[{json.dumps(witness)}] = true, window.location.href)", secret=False)
+        return _Binding(task_id, page, None, witness, "page-backend") if seen.get("success") else None
     # Camofox has no CDP target API: fail closed. Never reuse a stale built-in session
     # while another backend owns navigation.
     if _is_camofox_mode():
@@ -98,7 +106,7 @@ def _pin_browser_use_page(task_id):
                     (seen["target_id"], seen["session_id"], seen.get("pid")))
 
 
-def _selected_target_eval(task_id, expression: str) -> Dict[str, Any]:
+def _selected_target_eval(task_id, expression: str) -> dict[str, Any]:
     """Evaluate on the Browser Use target the daemon selection lease pins (validated per call)."""
     try:
         supervisor = _ensure_supervisor(task_id)
@@ -153,7 +161,9 @@ def _binding_is_current(binding):
     from tools.browser_tool import (
         _active_sessions, _last_session_key, _is_camofox_mode, _is_browser_use_cli_mode,
     )
-    if _is_camofox_mode():
+    if binding.driver == "page-backend":
+        return _page_backend(binding.task_id) is binding.key
+    if _is_camofox_mode() or _page_backend(binding.task_id) is not None:
         return False
     if binding.driver == "browser-use-lease":
         from tools import browser_use_target as target
@@ -169,10 +179,12 @@ def _binding_is_current(binding):
             and _active_sessions.get(binding.key) is binding.session)
 
 
-def _driver_eval_bound(binding, expression: str) -> Dict[str, Any]:
+def _driver_eval_bound(binding, expression: str) -> dict[str, Any]:
     """Evaluate in the navigation driver's CURRENT page, only while it is still the pinned document."""
     witness = json.dumps(binding.witness)
     guarded = f"window[{witness}] === true ? ({expression}) : null"
+    if binding.driver == "page-backend":
+        return _page_eval(binding.key, binding.task_id, guarded, secret=False)
     if binding.driver == "browser-use-lease":
         return _selected_target_eval(binding.task_id, guarded)
     if binding.driver == "browser-use":
@@ -195,18 +207,47 @@ def _check_vault_available() -> bool:
     """Schema-gate: the vault tools ride with the browser. An empty vault still needs
     browser_vault_save_login so the agent can offer to remember a login the first time it meets a
     form; hiding the tools until an item exists meant nobody ever discovered the feature."""
+    from agent.browser_page_registry import list_providers
     from tools.browser_tool_install import check_browser_requirements
     from tools.browser_use_cli import is_browser_use_cli_mode
     # check_browser_requirements() is False by design in Browser Use mode (browser_exec replaces the
     # built-in surface); the vault serves both stacks.
-    return bool(is_browser_use_cli_mode() or check_browser_requirements())
+    return bool(is_browser_use_cli_mode() or check_browser_requirements() or list_providers())
 
 
 # ---------------------------------------------------------------------------
 # JS evaluation plumbing (server-side; results never carry secret values)
 # ---------------------------------------------------------------------------
 
-def _eval_js(task_id: str, expression: str) -> Dict[str, Any]:
+# A secret-bearing script runs inside this wrapper on a page backend, so a page exception is answered
+# in-page and its message (which may quote the script) never reaches the backend's error path or logs.
+_PAGE_FILL_FAILED = {"hermes_vault_eval_failed": True}
+
+
+def _page_backend(task_id: str):
+    """The plugin browser holding this task's live page (``agent.browser_page_registry``), or None."""
+    from agent.browser_page_registry import backend_for_task
+    return backend_for_task(task_id)
+
+
+def _page_eval(backend: Any, task_id: str, expression: str, *, secret: bool) -> dict[str, Any]:
+    """Evaluate on a plugin page backend. On the secret path every failure gets fixed text."""
+    if secret:
+        expression = ("(() => { try { return (" + expression + "); } catch (_) { return "
+                      + json.dumps(_PAGE_FILL_FAILED) + "; } })()")
+    try:
+        result = backend.evaluate(task_id, expression, secret=secret)
+    except Exception as exc:  # health: allow BLE001 -- plugin failure becomes a typed refusal
+        detail = "" if secret else f": {str(exc)[:200]}"
+        return {"success": False, "error_type": "eval_failed",
+                "error": f"The {backend.name} browser could not run the vault script{detail}"}
+    if secret and _parse_json_result(result) == _PAGE_FILL_FAILED:
+        return {"success": False, "error_type": "eval_failed",
+                "error": f"The {backend.name} browser could not run the vault script"}
+    return {"success": True, "result": result}
+
+
+def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
     """Evaluate NON-SECRET JS on the current page (inspection, origin reads).
 
     During a vault operation, use the navigation driver's current document,
@@ -220,6 +261,9 @@ def _eval_js(task_id: str, expression: str) -> Dict[str, Any]:
         if not _binding_is_current(binding):
             return {"success": False, "error": "Browser session changed"}
         return _driver_eval_bound(binding, expression)
+    page = _page_backend(task_id)
+    if page is not None:
+        return _page_eval(page, task_id, expression, secret=False)
     from tools.browser_use_target import browser_use_owns
     if browser_use_owns(task_id):
         return _selected_target_eval(task_id, expression)
@@ -282,7 +326,7 @@ def _ensure_supervisor(task_id: str):
         return None
 
 
-def _eval_js_secret(task_id: str, expression: str) -> Dict[str, Any]:
+def _eval_js_secret(task_id: str, expression: str) -> dict[str, Any]:
     """Evaluate a SECRET-BEARING JS expression. Supervisor CDP-WS only.
 
     Fails closed: there is deliberately NO fallback to the agent-browser CLI
@@ -290,18 +334,23 @@ def _eval_js_secret(task_id: str, expression: str) -> Dict[str, Any]:
     credential bytes — in subprocess argv, visible to any process listing.
     When no supervisor session is available the caller gets a typed refusal
     (``error_type='supervisor_required'``) and nothing is written.
+    A plugin browser holding the bound page (no CDP endpoint) carries the script over its own transport.
     """
     binding = _PAGE_BINDING.get()
+    page = binding.key if binding is not None and binding.driver == "page-backend" else None
+    if page is None and _page_backend(task_id) is not None:
+        return {"success": False, "error_type": "page_changed", "error": "Browser session changed"}
     try:
         # Browser Use: only the supervisor browser_exec attached for this route; never start a
         # built-in browser to find one.
-        supervisor = (binding.key["supervisor"] if binding is not None and binding.driver == "browser-use"
+        supervisor = (None if page is not None
+                      else binding.key["supervisor"] if binding is not None and binding.driver == "browser-use"
                       else _ensure_supervisor(task_id))
     except Exception as exc:
         logger.debug("vault fill: supervisor unavailable (%s)", exc)
         supervisor = None
 
-    if supervisor is None:
+    if supervisor is None and page is None:
         return {
             "success": False,
             "error_type": "supervisor_required",
@@ -335,7 +384,7 @@ def _eval_js_secret(task_id: str, expression: str) -> Dict[str, Any]:
         witness = json.dumps(binding.witness)
         # Under a daemon selection lease the write is already pinned to the leased target
         # (supervisor_for_task); otherwise the supervisor selects the bound document here.
-        if binding.driver != "browser-use-lease":
+        if binding.driver not in ("browser-use-lease", "page-backend"):
             focused = supervisor.focus_page("", accept=f"window[{witness}] === true")
             if not focused.get("ok"):
                 return {"success": False, "error_type": "page_changed", "error": "Bound document no longer exists"}
@@ -346,6 +395,8 @@ def _eval_js_secret(task_id: str, expression: str) -> Dict[str, Any]:
                 return {"success": False, "error_type": "page_changed", "error": "Browser page changed during target selection"}
         expression = (f"window[{witness}] === true ? ({expression}) : "
                       "JSON.stringify({refused: 'origin_changed'})")
+    if page is not None:
+        return _page_eval(page, task_id, expression, secret=True)
     sup = supervisor.evaluate_runtime(expression)
     if sup.get("ok"):
         return {"success": True, "result": sup.get("result")}
@@ -381,6 +432,36 @@ def _current_page_origin(task_id: str) -> Optional[str]:
         return normalize_origin(href)
     except Exception:
         return None
+
+
+def _bound_page_origin(task_id: str, meta: Any, path: str = "bound") -> str | dict[str, Any]:
+    """The origin guard every fill of a stored secret (password, one-time code, card, address) passes
+    BEFORE the backend resolves any value: the page origin when it is one of the item's saved origins,
+    else the refusal to return. Manager items may bind several websites (amazon.co.uk +
+    www.amazon.co.uk); matching is exact and nothing wildcard or parent-domain is inferred.
+    ``approved_page`` (a payment card with no saved website) accepts the current https page: the user
+    approves that page for the one fill. The caller hands the returned origin to ``build_fill_js``, which
+    re-asserts it inside the page immediately before the write (navigation between check and fill)."""
+    allowed = saved_origins(meta)
+    if path != "approved_page" and not allowed:
+        return {"success": False, "error_type": "no_origin",
+                "error": f"Vault item {meta.id!r} has no bound origin; {meta.kind} items are filled only on "
+                         "the site they were saved for."}
+    page_origin = _current_page_origin(task_id)
+    if not page_origin:
+        return {"success": False,
+                "error": "Could not determine the current page origin. Navigate to the login page first."}
+    if path == "approved_page":
+        if not page_origin.startswith("https://"):
+            return {"success": False, "error_type": "origin_mismatch",
+                    "error": f"Refused: {page_origin} is not an https page. A card is filled only on https checkouts."}
+        return page_origin
+    if page_origin not in allowed:
+        return {"success": False, "error_type": "origin_mismatch",
+                "error": (f"Refused: current page origin ({page_origin}) does not match the vault item's bound "
+                          f"origin(s) ({', '.join(allowed)}). Vault fills only run on the exact origin(s) the "
+                          "credential was saved for.")}
+    return page_origin
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +506,7 @@ def browser_vault_list() -> str:
                 entry["identifier"] = meta.identifier
                 entry["identifier_type"] = meta.identifier_type
             items.append(entry)
-    out: Dict[str, Any] = {"success": True, "items": items}
+    out: dict[str, Any] = {"success": True, "items": items}
     if not items:
         out["hint"] = ("No saved logins. On a login page, call browser_vault_save_login to ask the user to save one. "
                        "Never type a password yourself or ask for one in chat, even if it is shown on the page.")
@@ -503,21 +584,47 @@ def browser_vault_save_login(label: str = "", task_id: Optional[str] = None) -> 
                       ensure_ascii=False)
 
 
+def _saved_login(handle: str) -> tuple[Any, Any]:
+    """(backend, meta) for a vault handle, or (None, None) when nothing is saved under it (or its manager is
+    locked): enter_code then asks the user instead of minting a code."""
+    from agent.vault_backends import UnlockRequired, backend_for_handle
+
+    backend = backend_for_handle(handle) if handle else None
+    if backend is None:
+        return None, None
+    try:
+        return backend, backend.get_meta(handle)
+    except UnlockRequired:
+        return backend, None
+
+
 @_bound_page
+@plugin_errors_as_refusal
 def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) -> str:
     """Second factor: fill the one-time code the CURRENT page asks for. If the saved login (``handle``) has an
     authenticator seed, the code is minted server-side and nobody is asked; otherwise the user is prompted on
     their surface for the code their phone/email/app shows. The code goes into the page over the supervisor
-    socket and never enters the conversation."""
+    socket and never enters the conversation. A saved login's code is only minted on its saved origin(s)."""
     from agent.redact import register_vault_redaction_value
-    from agent.vault_backends import backend_for_handle
     from agent.vault_backends.unlock import can_prompt_here, get_code_prompt_callback
     from agent.vault_login_classifier import LoginControl, build_fill_js, build_inspection_js, build_otp_fills, classify_otp_controls
 
     effective_task_id = task_id or "default"
-    origin = _current_page_origin(effective_task_id)
-    if not origin:
-        return json.dumps({"success": False, "error": "No page with a code field is open."})
+    backend, meta = _saved_login(handle)
+    if meta is not None and _fill_path(meta) != "bound":
+        backend = meta = None  # a card or reference item holds no login code: ask the user
+    if meta is not None:
+        bound = _bound_page_origin(effective_task_id, meta)
+        if isinstance(bound, dict):
+            if bound.get("error_type") == "origin_mismatch":
+                bound["next"] = ("If this page asks for the code of a different account, call browser_vault_enter_code "
+                                 "without a handle so the user is asked.")
+            return json.dumps(bound)
+        origin = bound
+    else:
+        origin = _current_page_origin(effective_task_id)
+        if not origin:
+            return json.dumps({"success": False, "error": "No page with a code field is open."})
     site = origin.split("://", 1)[-1]
 
     nonce = secrets.token_hex(8)
@@ -531,45 +638,41 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None) ->
                            "error": ("No one-time-code field on the current page. If the site wants a passkey, hardware key or "
                                      "an approval tap in an app, tell the user to complete it on their device and wait for the page to move on.")})
 
-    code: Optional[str] = None
-    source = "user"
-    backend = backend_for_handle(handle) if handle else None
-    if backend is not None:
-        try:
-            code = backend.resolve_otp(handle)
-        except Exception:
-            code = None
-        if code:
-            source = backend.name
-    if not code:
-        prompt = get_code_prompt_callback()
-        if prompt is None or not can_prompt_here():
-            return json.dumps({"success": False, "error_type": "prompt_unavailable",
-                               "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
-                                         "Save an authenticator key for this login so codes can be generated automatically.")})
-        code = (prompt(site, "") or "").strip().replace(" ", "").replace("-", "")
-        if not code:
-            return json.dumps({"success": False, "error_type": "code_declined",
-                               "error": "The user did not enter a code. Do not ask again this turn."})
+    def write(code: str, source: str) -> str:
+        register_vault_redaction_value(code)
+        fills = build_otp_fills(otp_controls, code)
+        result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
+        del code
+        if not result.get("success"):
+            return json.dumps({"success": False, "outcome": result.get("outcome", "unknown"),
+                               "error": str(result.get("error") or "fill failed")[:200]})
+        parsed = _parse_json_result(result.get("result"))
+        if isinstance(parsed, str):
+            parsed = _parse_json_result(parsed)
+        if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
+            return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
+        filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
+        return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
+                           "next": "Submit the form (many sites auto-submit when the last digit lands)."})
 
-    register_vault_redaction_value(code)
-    fills = build_otp_fills(otp_controls, code)
-    result = _eval_js_secret(effective_task_id, build_fill_js(fills, expected_origin=origin, nonce=nonce))
-    del code
-    if not result.get("success"):
-        return json.dumps({"success": False, "outcome": result.get("outcome", "unknown"),
-                           "error": str(result.get("error") or "fill failed")[:200]})
-    parsed = _parse_json_result(result.get("result"))
-    if isinstance(parsed, str):
-        parsed = _parse_json_result(parsed)
-    if isinstance(parsed, dict) and parsed.get("refused") == "origin_changed":
-        return json.dumps({"success": False, "error_type": "origin_changed", "error": "The page navigated before the code could be entered. Nothing was written."})
-    filled = int(parsed.get("filled", 0)) if isinstance(parsed, dict) else 0
-    return json.dumps({"success": bool(filled), "filled_fields": filled, "origin": origin, "source": source,
-                       "next": "Submit the form (many sites auto-submit when the last digit lands)."})
+    if meta is not None:  # a saved login on its bound origin: mint + write inside the backend's fill_context
+        written = write_backend_code(backend, handle, meta, origin, lambda code: write(code, backend.name))
+        if written is not None:
+            return written
+    prompt = get_code_prompt_callback()
+    if prompt is None or not can_prompt_here():
+        return json.dumps({"success": False, "error_type": "prompt_unavailable",
+                           "error": (f"{site} asks for a one-time code and this session cannot ask the user (headless/cron/API). "
+                                     "Save an authenticator key for this login so codes can be generated automatically.")})
+    code = (prompt(site, "") or "").strip().replace(" ", "").replace("-", "")
+    if not code:
+        return json.dumps({"success": False, "error_type": "code_declined",
+                           "error": "The user did not enter a code. Do not ask again this turn."})
+    return write(code, "user")
 
 
 @_bound_page
+@plugin_errors_as_refusal
 def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     """Fill the current page from a vault handle: the password of a login, card fields of a payment
     item (one human approval per fill, naming the page), address fields of a local address item.
@@ -579,20 +682,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     The password is resolved server-side and injected via in-page JS over
     the supervisor CDP WebSocket; the result reports only counts/metadata.
     """
-    from agent.redact import register_vault_redaction_value
-    from agent.vault_login_classifier import (
-        ClassifiedLoginControl,
-        LoginControl,
-        build_fill_js,
-        build_inspection_js,
-        classify_checkout_control,
-        classify_login_control,
-        select_checkout_fills,
-        select_password_fill,
-    )
     from agent.vault_backends import UnlockRequired, backend_for_handle
-    from agent.vault_backends.base import VaultAccessDenied
-    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
     effective_task_id = task_id or "default"
     backend = backend_for_handle(handle)
@@ -628,35 +718,11 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
                            "error": (f"Vault item {handle!r} ({meta.category or meta.kind}) is listed for reference "
                                      "only; only logins and payment cards (and local address items) can be filled.")})
 
-    # ── Origin binding pre-check (cheap early exit; the authoritative check
-    # runs synchronously inside the fill script itself) ──────────────────────
-    # Manager items can bind several websites (e.g. amazon.co.uk + www.amazon.co.uk);
-    # every saved origin is a valid fill target. Matching stays exact-origin —
-    # nothing wildcard/parent-domain is ever inferred. A payment card with no saved
-    # website has no allowed list: the user approves the one https page it may fill.
-    allowed = list(meta.allowed_origins) or ([str(meta.origin)] if meta.origin else [])
-    page_origin = _current_page_origin(effective_task_id)
-    if not page_origin:
-        return json.dumps(
-            {"success": False, "error": "Could not determine the current page origin. Navigate to the login page first."}
-        )
-    if path == "approved_page":
-        if not page_origin.startswith("https://"):
-            return json.dumps({"success": False, "error_type": "origin_mismatch",
-                               "error": f"Refused: {page_origin} is not an https page. A card is filled only on https checkouts."})
-        allowed = [page_origin]
-    if page_origin not in allowed:
-        return json.dumps(
-            {
-                "success": False,
-                "error_type": "origin_mismatch",
-                "error": (
-                    f"Refused: current page origin ({page_origin}) does not match "
-                    f"the vault item's bound origin(s) ({', '.join(allowed)}). Vault fills "
-                    "only run on the exact origin(s) the credential was saved for."
-                ),
-            }
-        )
+    # Origin binding pre-check (the authoritative re-check runs inside the fill script), before the user is
+    # asked to confirm a card, before the backend's fill_context is entered and before any value is resolved.
+    page_origin = _bound_page_origin(effective_task_id, meta, path)
+    if isinstance(page_origin, dict):
+        return json.dumps(page_origin)
     if meta.kind == "payment":
         # One approval per fill, naming the page that will receive the card. Nothing is resolved before it,
         # and the page is re-read afterwards: a navigation while the prompt was open refuses here, and one
@@ -668,6 +734,33 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
         if _current_page_origin(effective_task_id) != page_origin:
             return json.dumps({"success": False, "error_type": "origin_changed",
                                "error": f"Refused: the page left {page_origin} while the approval was open. Nothing was written."})
+
+    with backend.fill_context():
+        # An approved_page card binds no saved origin to re-check: the user approved the page itself.
+        refusal = None if path == "approved_page" else snapshot_refusal(backend, handle, meta, page_origin)
+        if refusal is not None:
+            return json.dumps(refusal)
+        return _fill_bound_page(backend, handle, meta, page_origin, effective_task_id)
+
+
+def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, effective_task_id: str) -> str:
+    """Inspect the page, resolve the item's secret and write it; runs inside the backend's fill_context
+    after the origin guard passed."""
+    from agent.redact import register_vault_redaction_value
+    from agent.vault_login_classifier import (
+        ClassifiedLoginControl,
+        LoginControl,
+        build_fill_js,
+        build_inspection_js,
+        classify_checkout_control,
+        classify_login_control,
+        select_checkout_fills,
+        select_password_fill,
+    )
+    from agent.vault_backends import UnlockRequired
+    from agent.vault_backends.base import VaultAccessDenied
+    from agent.vault_backends.plugin import PluginBackendError
+    from agent.vault_store import ADDRESS_FIELDS, PAYMENT_FIELDS, scrub_secret_from_text
 
     # ── Inspect + classify page controls ────────────────────────────────────
     nonce = secrets.token_hex(8)  # binds this fill to THIS inspection's stamps
@@ -707,6 +800,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None) -> str:
     except VaultAccessDenied:
         return json.dumps({"success": False, "error_type": "vault_access_denied",
                            "error": f"{backend.display_name} does not let this agent read that item's vault. Nothing was filled."})
+    except PluginBackendError:
+        raise  # plugin_errors_as_refusal answers with its fixed text
     except Exception as exc:  # backend messages name fields, never values; nothing was written
         logger.info("vault fill: resolving %s failed (%s)", handle, type(exc).__name__)
         return json.dumps({"success": False, "error_type": "resolve_failed",
@@ -957,7 +1052,7 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     from tools.browser_use_target import begin, browser_use_owns, end, route_for_task
 
     tid = task_id or "default"
-    owned = browser_use_owns(tid)
+    owned = _page_backend(tid) is None and browser_use_owns(tid)  # a plugin page has no Browser Use target to pin
     route = route_for_task(tid) if owned else None
     session = ({"features": {"local": route.local}} if route is not None else
                _active_sessions.get(_last_session_key(tid)) or {})
@@ -988,30 +1083,30 @@ def _fenced_page_op(task_id: Optional[str], fn) -> str:
     return res["raw"] if "raw" in res else json.dumps(res)
 
 
-def _handle_vault_enter_code(args: Dict[str, Any], **kwargs) -> str:
+def _handle_vault_enter_code(args: dict[str, Any], **kwargs) -> str:
     tid = kwargs.get("task_id")
     return _fenced_page_op(tid, lambda: browser_vault_enter_code(handle=str(args.get("handle") or ""), task_id=tid))
 
 
-def _handle_vault_save_login(args: Dict[str, Any], **kwargs) -> str:
+def _handle_vault_save_login(args: dict[str, Any], **kwargs) -> str:
     tid = kwargs.get("task_id")
     return _fenced_page_op(tid, lambda: browser_vault_save_login(label=str(args.get("label") or ""), task_id=tid))
 
 
-def _handle_vault_list(args: Dict[str, Any], **kwargs) -> str:
+def _handle_vault_list(args: dict[str, Any], **kwargs) -> str:
     return browser_vault_list()
 
 
-def _handle_vault_unlock(args: Dict[str, Any], **kwargs) -> str:
+def _handle_vault_unlock(args: dict[str, Any], **kwargs) -> str:
     return browser_vault_unlock(str(args.get("backend") or ""))
 
 
-def _handle_vault_fill(args: Dict[str, Any], **kwargs) -> str:
+def _handle_vault_fill(args: dict[str, Any], **kwargs) -> str:
     tid = kwargs.get("task_id")
     return _fenced_page_op(tid, lambda: browser_vault_fill(handle=str(args.get("handle") or ""), task_id=tid))
 
 
-from tools.registry import no_cache_check_fn, registry  # noqa: E402
+from tools.registry import no_cache_check_fn, registry
 
 _check_vault_available = no_cache_check_fn(_check_vault_available)
 
