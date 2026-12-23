@@ -3594,6 +3594,55 @@ def test_review_handoff_off_switch_restores_the_session_wake(env):
     assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
 
 
+READ_REQUIRED = "Fix it.\noperator-read: required\n"
+READ_NOT_NEEDED = "Fix it.\noperator-read: not-needed -- docs only\n"
+
+
+@pytest.mark.parametrize("health", [_green, _red])
+def test_operator_read_card_wakes_the_session_at_the_handoff_with_no_child(env, health):
+    """t_e5ac47cf: the operator must read it anyway, so no child reads first; one turn, also on a red PR."""
+    health(env, 3211)
+    tid = _card(env, body=READ_REQUIRED)
+    _sub(tid)
+    _human_handback(tid, 3211)
+    turns = _tick(env)
+    assert env["dispatched"] == [] and _claims() == {}
+    assert _turn_kinds(turns) == ["notifier"] and tid in turns[0].text
+
+
+def test_operator_read_not_needed_card_keeps_the_child(env):
+    _green(env, 3212)
+    tid = _card(env, body=READ_NOT_NEEDED)
+    _sub(tid)
+    _human_handback(tid, 3212)
+    assert _tick(env) == []
+    assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
+
+
+def test_operator_read_off_switch_restores_the_child(env):
+    stop = ah.operator_read_stop_file_path()
+    assert stop.name == "boomerang-wake-operator-read.disabled"
+    stop.parent.mkdir(parents=True, exist_ok=True)
+    stop.write_text("", encoding="utf-8")
+    _green(env, 3213)
+    tid = _card(env, body=READ_REQUIRED)
+    _sub(tid)
+    _human_handback(tid, 3213)
+    assert _tick(env) == []
+    assert [e["row"] for e in env["dispatched"]] == ["own_repo_review_human"]
+
+
+def test_owner_wake_path_takes_no_child_for_an_operator_read_card(env):
+    """The second wake path classifies a red handback itself; it must reach the same answer."""
+    out = {}
+    for body in (READ_REQUIRED, READ_NOT_NEEDED):
+        tid = _card(env, body=body)
+        cands = ah._owner_candidates("default", tid, [
+            {"event_id": 7, "kind": "review_requested", "payload": {"reviewer": "human:apollo"}, "pr_state": "red"}])
+        out[body] = [d.row for k, d in cands.items() if k != "task"]
+    assert out == {READ_REQUIRED: [], READ_NOT_NEEDED: ["own_repo_review_human"]}
+
+
 def _human_handback_again(tid, pr):
     with kb.connect_closing() as conn, kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status = 'running', assignee = 'worker' WHERE id = ?", (tid,))
