@@ -59,9 +59,9 @@ def _turn_route(cfg, runtime, surface):
                                 acp_command=None, acp_args=[], _credential_pool=None, service_tier=tier)
         return HermesCLI._resolve_turn_agent_config(shell, "hello")
     runner = object.__new__(GatewayRunner)
-    runner._service_tier = tier
     runtime = {**runtime, "command": None, "args": [], "credential_pool": None, "max_tokens": None}
-    return runner._resolve_turn_agent_config("hello", model, runtime)
+    # The fork's caller passes the session's tier; the runner's shared ``_service_tier`` slot is never read.
+    return runner._resolve_turn_agent_config("hello", model, runtime, service_tier=tier)
 
 
 @pytest.mark.parametrize("surface", ["cli", "gateway"])

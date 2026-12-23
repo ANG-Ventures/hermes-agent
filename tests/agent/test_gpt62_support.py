@@ -27,20 +27,23 @@ def test_first_party_model_routes_keep_capabilities_and_reasoning(monkeypatch, m
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
 
     assert models.provider_model_ids("openai-api", force_refresh=True) == [model]
-    # Offline hints and stale catalogs aren't proof that the account offers GPT-6.2.
-    assert model not in get_codex_model_ids()
+    # Offline hints and stale catalogs aren't proof that the account offers GPT-6.2. The fork curates gpt-6.2-sol
+    # (DEFAULT_CODEX_MODELS, slice 3 lane 29), so that one row is listed offline; Astra waits for discovery.
+    curated = model == "gpt-6.2-sol"
+    assert (model in get_codex_model_ids()) is curated
     monkeypatch.setattr("hermes_cli.codex_models._read_cache_models", lambda *a: [model, "gpt-6-sol"])
     monkeypatch.setattr("hermes_cli.codex_models._read_default_model", lambda *a: model)
-    assert model not in get_codex_model_ids()
+    assert (model in get_codex_model_ids()) is curated
     monkeypatch.setattr("hermes_cli.codex_models._fetch_models_from_api", lambda *a, **k: [model])
     assert model in get_codex_model_ids(access_token="test-token")
-    assert not is_astra_model(model)  # GPT-6 Astra's preview entitlement gate must not hide 6.2.
+    assert is_astra_model(model) is (model == "gpt-6.2-astra")  # fork: every Astra shares one contract (t_eb830c20)
     assert has_codex_context_variant(model)  # 860K input accepted live; the base keeps its advertised window.
     assert _resolve_codex_oauth_context_length_with_source(model) == (codex_window, "fallback")
     assert _resolve_codex_oauth_context_length_with_source(f"{model}-900k") == (900_000, "fallback")
     # Offline, every -900k base resolves inside the verified cap, never the 1.05M direct-API window.
+    # Fork: a base with its own measured ceiling keeps it (gpt-6-sol 872K).
     from agent.model_metadata import _CODEX_900K_ELIGIBLE_BASES
-    assert all(_resolve_codex_oauth_context_length_with_source(f"{b}-900k")[0] == 900_000 for b in _CODEX_900K_ELIGIBLE_BASES)
+    assert all(272_000 < _resolve_codex_oauth_context_length_with_source(f"{b}-900k")[0] <= 900_000 for b in _CODEX_900K_ELIGIBLE_BASES)
     info = models_dev.get_model_info("openai", model)
     assert info is not None
     assert (info.context_window, info.max_input, info.max_output) == (1_050_000, 922_000, 128_000)

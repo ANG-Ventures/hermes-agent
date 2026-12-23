@@ -59,7 +59,7 @@ class _SendAgent:
 def _main_path(history):
     request, _ = build_api_messages(
         _SendAgent(), history, current_turn_user_idx=len(history) - 1,
-        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="SYS",
+        ext_prefetch_cache="", plugin_user_context="", active_system_prompt="SYS",
     )
     return request
 

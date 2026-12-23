@@ -69,8 +69,8 @@ def test_fable_5_2_turn_prices(provider):
 def test_model_lists_carry_fable_5_2():
     from hermes_cli.models import OPENROUTER_MODELS, _PROVIDER_MODELS
 
-    assert "claude-fable-5.2" in _PROVIDER_MODELS["anthropic"]
-    assert "claude-fable-5.1" in _PROVIDER_MODELS["anthropic"]  # ADD-KEEP
+    assert "claude-fable-5-2" in _PROVIDER_MODELS["anthropic"]  # the native API spells ids with dashes
+    assert "claude-fable-5-1" in _PROVIDER_MODELS["anthropic"]  # ADD-KEEP
     or_ids = [mid for mid, _ in OPENROUTER_MODELS]
     assert "anthropic/claude-fable-5.2" in or_ids
     assert "anthropic/claude-fable-5.1" in or_ids  # ADD-KEEP

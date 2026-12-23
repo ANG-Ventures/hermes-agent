@@ -16,6 +16,8 @@ from unittest.mock import MagicMock, patch
 from tests.agent.test_api_content_sidecar import (  # noqa: F401  (wire_env is a fixture)
     _chat_requests, _tc_resp, _text_resp, wire_env,
 )
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 SENT = "[Mon 2026-12-14 05:51:35 PST] [ASYNC DELEGATION BATCH COMPLETE - deleg_x] notice body"
 CLEAN = "[ASYNC DELEGATION BATCH COMPLETE - deleg_x] notice body"
@@ -68,12 +70,9 @@ import pytest
 def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
         wire_env, tmp_path, monkeypatch, caplog, engine, trigger, times):
     make_agent, handler, db, sid = wire_env
-    db.create_session(sid, source="discord")
-    history = _history()
-    for m in history:
-        db.append_message(sid, m["role"], content=m.get("content"), tool_calls=m.get("tool_calls"),
-                          tool_call_id=m.get("tool_call_id"))
-    history = db.get_messages_as_conversation(sid)
+    seed_session(db, sid, "discord")
+    seed_messages(db, sid, *_history())
+    history = conversation(db, sid)
 
     # ── Turn N: a notice turn; one tool round, then a mid-turn compaction, then the answer ──
     agent = make_agent()
@@ -145,7 +144,7 @@ def test_midturn_lcm_compaction_next_turn_replays_the_bytes_sent(
     handler.response_queue[:] = [_text_resp("second")]
     agent2 = make_agent()
     agent2.compression_enabled = False
-    agent2.run_conversation("next question", conversation_history=db.get_messages_as_conversation(sid),
+    agent2.run_conversation("next question", conversation_history=conversation(db, sid),
                             task_id="n1")
     replayed = _sent_copy(_chat_requests(handler)[0])
     assert replayed == sent_n, f"next turn resent {len(replayed)} B, the turn sent {len(sent_n)} B"

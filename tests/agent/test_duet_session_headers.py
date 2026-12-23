@@ -78,7 +78,7 @@ def test_a_rotated_compaction_records_child_and_parent(tmp_path):
         db.append_message("parent", "user", "hello")
         agent = _agent(session_id="parent")
         agent.__dict__.update(
-            _session_db=db, model="m", _session_init_model_config=None, working_directory=None, _memory_manager=None,
+            _session_db=db, persistence=db._store, model="m", _session_init_model_config=None, working_directory=None, _memory_manager=None,
             context_compressor=types.SimpleNamespace(), _flush_messages_to_session_db=lambda *a, **k: None,
             _persist_user_message_idx=None, _session_messages=None, _gateway_session_key=None,
             _cached_system_prompt="sys")
@@ -98,7 +98,7 @@ def _rotated(db, parent="parent"):
     db.append_message(parent, "user", "hello")
     agent = _agent(session_id=parent)
     agent.__dict__.update(
-        _session_db=db, model="m", _session_init_model_config=None, working_directory=None, _memory_manager=None,
+        _session_db=db, persistence=db._store, model="m", _session_init_model_config=None, working_directory=None, _memory_manager=None,
         context_compressor=types.SimpleNamespace(), _flush_messages_to_session_db=lambda *a, **k: None,
         _persist_user_message_idx=None, _session_messages=None, _gateway_session_key=None,
         _cached_system_prompt="sys")

@@ -186,7 +186,7 @@ def test_cache_prefix_byte_identical_across_all_injection_channels():
 
 # Two injection shapes: appending text into an existing message's ``content`` (the run-budget
 # notice) and inserting the standalone steer row (``steer_user_row``) after a tool result.
-_INJECTED_NAMES = {"format_steer_marker", "RUN_BUDGET_WRAPUP_NOTICE", "steer_user_row"}
+_INJECTED_NAMES = {"format_steer_marker", "RUN_BUDGET_WRAPUP_NOTICE", "steer_user_row", "spoken_steer_row"}
 
 
 def _functions_injecting(tree):
@@ -209,7 +209,7 @@ def _functions_injecting(tree):
             and any(
                 isinstance(arg, ast.Call)
                 and isinstance(arg.func, ast.Name)
-                and arg.func.id == "steer_user_row"
+                and arg.func.id in {"steer_user_row", "spoken_steer_row"}
                 for arg in c.args
             )
             for c in ast.walk(node)

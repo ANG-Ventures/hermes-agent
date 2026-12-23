@@ -95,7 +95,7 @@ def test_cpa_aliases_resolve_the_same(large, provider):
 
 
 def test_cpa_codex_slug_uses_advertised_window_under_advertised(advertised):
-    assert _ctx("gpt-6.1-sol") == 272_000
+    assert _ctx("gpt-6.1-sol") == 500_000  # offline table: upstream #155735, slice 3 lane 36
     assert _ctx("gpt-6.1-sol-900k") == 900_000
 
 

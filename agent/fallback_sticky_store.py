@@ -320,9 +320,10 @@ def lineage_root_for_agent(agent: Any) -> str:
     if not sid:
         return ""
     try:
+        from agent.agent_init_session import agent_interface
         from agent.prompt_cache_scope import _lineage_root
 
-        return _lineage_root(sid, getattr(agent, "_session_db", None)) or sid
+        return _lineage_root(sid, getattr(agent, "_session_db", None), persistence=agent_interface(agent)) or sid
     except Exception:  # noqa: BLE001
         return sid
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import types
 from unittest.mock import patch
 
+from agent.conversation_compression_archive import commit_compaction
 from agent.turn_context import substitute_api_content
 from hermes_state import SessionDB
 from tests.agent.test_api_content_sidecar import _FakeAgent, _build
@@ -24,7 +25,7 @@ CLEAN = "[Continuing toward your standing goal]\nGoal: x"
 def _in_place_preflight_agent(db, sid):
     agent = _FakeAgent()
     agent.session_id = sid
-    agent._session_db = db
+    agent._session_db, agent.persistence = db, db._store
     agent.compression_enabled = True
     calls = {"n": 0}
 
@@ -43,10 +44,10 @@ def _in_place_preflight_agent(db, sid):
         lambda _tokens=None: agent.context_compressor.should_compress(_tokens))
 
     def _compress(messages, _system, approx_tokens=None, task_id=None, **_kwargs):
-        # compress_context in in_place mode: archive_and_compact inserts the compacted set,
+        # compress_context in in_place mode: commit_compaction inserts the compacted set,
         # including the surviving copy of this turn's LIVE user dict, before the stamp.
         compacted = [{"role": "assistant", "content": "compaction summary"}, dict(messages[-1])]
-        db.archive_and_compact(sid, compacted)
+        commit_compaction(db, db._store, sid, compacted)
         agent._last_compaction_in_place = True
         return compacted, "SYSTEM"
 
@@ -97,7 +98,8 @@ def test_inplace_preflight_positional_branch_replays_sent_bytes(tmp_path):
 
         agent._compress_context = _compress_no_row_id
         with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]), \
-                patch.object(db, "set_latest_user_api_content", wraps=db.set_latest_user_api_content) as spy:
+                patch.object(type(db._store.messages), "set_latest_user_api_content", autospec=True,
+                             side_effect=type(db._store.messages).set_latest_user_api_content) as spy:
             ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
                          conversation_history=history)
         assert spy.call_count == 1, "positional branch was not exercised"
@@ -203,9 +205,10 @@ def test_no_compaction_turn_start_is_unchanged(tmp_path):
         before = db.get_messages(sid)
         agent = _FakeAgent()
         agent.session_id = sid
-        agent._session_db = db
+        agent._session_db, agent.persistence = db, db._store
         with patch("hermes_cli.plugins.invoke_hook", return_value=[{"context": "PLUGIN-CTX"}]), \
-                patch.object(db, "set_latest_user_api_content", wraps=db.set_latest_user_api_content) as spy:
+                patch.object(type(db._store.messages), "set_latest_user_api_content", autospec=True,
+                             side_effect=type(db._store.messages).set_latest_user_api_content) as spy:
             ctx = _build(agent, user_message=SENT, persist_user_message=CLEAN,
                          conversation_history=history)
         sent = ctx.messages[ctx.current_turn_user_idx]
@@ -220,7 +223,7 @@ def test_no_compaction_turn_start_is_unchanged(tmp_path):
 
 def _stamp_agent(db, sid, *, in_place):
     return types.SimpleNamespace(
-        session_id=sid, _session_db=db, _persist_user_message_override=CLEAN,
+        session_id=sid, _session_db=db, persistence=db._store, _persist_user_message_override=CLEAN,
         _last_compaction_in_place=in_place,
     )
 
