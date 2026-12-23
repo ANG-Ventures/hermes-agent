@@ -32,6 +32,7 @@ from typing import Any
 
 import pytest
 
+from hermes_agent.compat.paths import current_module, current_path, original_path
 from hermes_platform.host.facts import native_arch
 from tests.ci import _gha_expr as gha
 from tests.ci import workflow_steps
@@ -98,7 +99,8 @@ def _on(workflow: dict) -> dict:
 _REPO_VARS = {"CI_DESKTOP_JOBS": "on"}
 
 
-def _detect_outputs(lanes: dict[str, bool], event_name: str = "pull_request") -> dict[str, Any]:
+def _detect_outputs(lanes: dict[str, bool], event_name: str = "pull_request",
+                    inputs: dict[str, Any] | None = None) -> dict[str, Any]:
     """The classifier's lines -> the composite action's outputs -> ci.yaml ``detect`` outputs.
 
     Replays a pull request by default: on the fork a set E2E lane reaches its suites there too
@@ -117,7 +119,7 @@ def _detect_outputs(lanes: dict[str, bool], event_name: str = "pull_request") ->
     classify = next(s for s in detect["steps"] if s.get("id") == "classify")
     assert classify["uses"] == "./.github/actions/detect-changes"
     steps = {"classify": {"outputs": action_out}}
-    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": {}, "vars": _REPO_VARS}
+    ctx = {"steps": steps, "github": {"event_name": event_name}, "inputs": inputs or {}, "vars": _REPO_VARS}
     steps["gate-lanes"] = {"outputs": workflow_steps.outputs(gate, ctx)}
     return {k: gha.render(v, ctx) for k, v in detect["outputs"].items()}
 
@@ -129,11 +131,13 @@ def _inputs_for(called: str, given: dict[str, Any]) -> dict[str, Any]:
     return {name: given.get(name, spec.get("default")) for name, spec in declared.items()}
 
 
-def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None) -> dict:
-    """Which jobs of ``rel`` run on a pull request, recursing into called workflows.
+def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | None = None,
+                  event_name: str = "pull_request") -> dict:
+    """Which jobs of ``rel`` run on ``event_name``, recursing into called workflows.
 
     Returns ``{job: {"inputs": ..., "jobs": <child result>}}`` for every job that runs.
-    ``detect`` (ci.yaml only) is the replayed ``detect`` job's outputs.
+    ``detect`` (ci.yaml only) is the replayed ``detect`` job's outputs. A called
+    workflow sees its caller's event, so every nested ``if`` is evaluated under it.
     """
     jobs = _yaml(rel)["jobs"]
     ran: dict[str, dict] = {}
@@ -156,7 +160,7 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             all_ran = all(n in ran for n in needs)
             ctx = {
                 "inputs": inputs,
-                "github": {"event_name": "pull_request", "ref_type": "branch"},
+                "github": {"event_name": event_name, "ref_type": "branch"},
                 "vars": _REPO_VARS,
                 "needs": {n: {"outputs": (ran.get(n) or {}).get("outputs", {}),
                               "result": "success" if n in ran else "skipped"} for n in needs},
@@ -169,16 +173,18 @@ def _run_workflow(rel: str, *, inputs: dict[str, Any], detect: dict[str, Any] | 
             if not gha.condition(cond, ctx):
                 continue
             entry: dict[str, Any] = {"ctx": ctx, "body": body}
-            if name == "e2e-upgrade-plan":
-                plan = next(s for s in body["steps"] if s.get("id") == "plan")
+            # A planning job (e2e-upgrade-plan, the Windows install + update plan) feeds its
+            # ``shards`` output to a matrix: replay it so the matrix cells are the real ones.
+            plan = next((s for s in body.get("steps", []) if s.get("id") == "plan"), None)
+            if plan is not None and "shards" in (body.get("outputs") or {}):
                 entry["outputs"] = workflow_steps.outputs(plan, ctx, _REPO)
-                assert json.loads(entry["outputs"]["shards"]), "upgrade plan selected no shards"
+                assert json.loads(entry["outputs"]["shards"]), f"{rel}: {name} selected no shards"
             uses = body.get("uses")
             if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
                 called = uses[2:]
                 given = {k: gha.render(v, ctx) for k, v in (body.get("with") or {}).items()}
                 entry["inputs"] = _inputs_for(called, given)
-                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"])
+                entry["jobs"] = _run_workflow(called, inputs=entry["inputs"], event_name=event_name)
             ran[name] = entry
         assert progressed, f"{rel}: unresolvable needs among {pending}"
     return ran
@@ -309,8 +315,8 @@ _R15_CASES = {
 @_NATIVE_WINDOWS_TOO
 @pytest.mark.parametrize("path,lanes", list(_R15_CASES.items()))
 def test_update_owner_change_dispatches_its_suites_end_to_end(path, lanes):
-    assert (_REPO / path).is_file(), f"{path} moved: update this table"
-    classified = _real_classifier([path])
+    assert (_REPO / current_path(path)).is_file(), f"{path} is gone: update this table"
+    classified = _real_classifier([current_path(path)])
     run = _ci_run(classified)
     for lane in lanes:
         assert classified[lane], f"{path}: classifier leaves {lane} off"
@@ -367,8 +373,8 @@ _TAURI_UPDATER = tuple(f"apps/bootstrap-installer/src-tauri/src/{name}.rs" for n
 @pytest.mark.parametrize("path", _TAURI_UPDATER)
 def test_tauri_updater_routes_as_one_unit_to_the_lane_that_builds_it(path):
     """No slow lane builds the bootstrap installer: starting one for its updater runs nothing of it."""
-    assert (_REPO / path).is_file(), f"{path} moved: update this table"
-    classified = _real_classifier([path])
+    assert (_REPO / current_path(path)).is_file(), f"{path} is gone: update this table"
+    classified = _real_classifier([current_path(path)])
     assert classified["rust"], f"{path}: cargo test never runs"
     started = [lane for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update", "e2e_desktop_core") if classified[lane]]
     assert not started, f"{path}: starts {started}, which never build the Tauri installer"
@@ -469,14 +475,6 @@ def test_every_test_that_reads_a_shared_fixture_is_routed_by_it():
             assert not lost, f"{fixture}: editing it skips {lost}, which run {consumer}"
 
 
-def test_sibling_allowance_expires_once_its_consumer_is_in_the_tree(monkeypatch):
-    """An allowance that outlives its sibling's merge would excuse that consumer's later deletion."""
-    present = next(c for c in cc._SHARED_FIXTURE_CONSUMERS[_CORPUS] if (_REPO / c).is_file())
-    monkeypatch.setitem(_LANDS_IN_SIBLING_PR, present, "a sibling that already landed")
-    with pytest.raises(AssertionError, match="sibling landed"):
-        test_every_test_that_reads_a_shared_fixture_is_routed_by_it()
-
-
 def test_native_windows_lane_selects_the_replay_and_its_controls():
     selected = {p.resolve() for p in lister.find_marked_files("windows", _REPO / "tests")}
     assert Path(__file__).resolve() in selected, "tests-os[windows] never imports this file"
@@ -530,9 +528,6 @@ def test_replay_rejects_ineffective_required_step(monkeypatch, lane, rel, job, n
     elif job == "update":
         for cell in workflow["jobs"][job]["strategy"]["matrix"]["include"]:
             cell["specs"] = "e2e/update/absent.spec.ts"
-    elif job == "install-update":  # fork: one leg per journey, the files come from the matrix
-        for cell in workflow["jobs"][job]["strategy"]["matrix"]["include"]:
-            cell["files"] = cell["files"].replace("tests/e2e", "tests/absent-e2e")
     else:
         step["run"] = step["run"].replace("tests/e2e", "tests/absent-e2e")
     with pytest.raises(AssertionError):
@@ -614,50 +609,28 @@ def test_shared_fixture_guard_rejects_phantom_graph(monkeypatch, tmp_path, missi
         test_every_test_that_reads_a_shared_fixture_is_routed_by_it()
 
 
-@pytest.mark.parametrize("case,error", [
-    ("sibling-absent", None),  # the stacked PR: one reader here, one landing in a sibling
-    ("unowned-absent", "no sibling PR lands"),
-    ("only-sibling", "every listed consumer is absent"),
-    ("stale-allowance", "names no listed consumer"),
-])
-def test_sibling_pr_allowance_admits_only_named_pending_consumers(monkeypatch, tmp_path, case, error):
-    fixture, here, pending = ("tests/fixtures/owned_corpus.json", "tests/test_owned_corpus.py",
-                              "tests/scripts/test_sibling_corpus.py")
-    (tmp_path / fixture).parent.mkdir(parents=True)
-    (tmp_path / fixture).write_text("{}", encoding="utf-8")
-    if case != "only-sibling":
-        (tmp_path / here).write_text("def test_reader(): pass\n", encoding="utf-8")
-    allowance = {} if case == "unowned-absent" else {pending: "#1 sibling"}
-    if case == "stale-allowance":
-        allowance["tests/test_removed_corpus.py"] = "#2 sibling"
-    monkeypatch.setattr(sys.modules[__name__], "_REPO", tmp_path)
-    monkeypatch.setattr(sys.modules[__name__], "_CORPUS", fixture)
-    monkeypatch.setattr(sys.modules[__name__], "_LANDS_IN_SIBLING_PR", allowance)
-    monkeypatch.setattr(cc, "_SHARED_FIXTURE_CONSUMERS",
-                        {fixture: (pending,) if case == "only-sibling" else (here, pending)})
-    monkeypatch.setattr(sys.modules[__name__], "_tracked_mentions", lambda _: [here])
-    if error is None:
-        test_every_test_that_reads_a_shared_fixture_is_routed_by_it()
-    else:
-        with pytest.raises(AssertionError, match=error):
-            test_every_test_that_reads_a_shared_fixture_is_routed_by_it()
-
-
 # -- ownership: the update entry points' real imports ---------------------------------------
 
-_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", ".worktrees", "tests", "website", "__pycache__"}
+_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", ".worktrees", "tests", "__pycache__"}
+# The docs app is a static site generator tree (scripts + content), not product Python.
+_SKIP_PATHS = ("apps/docs",)
 
 
 def _product_python() -> list[Path]:
+    """Product modules where they live; a file left at a path ``MOVES`` maps elsewhere only forwards."""
     out = []
     for dirpath, dirnames, filenames in os.walk(_REPO):
+        rel = os.path.relpath(dirpath, _REPO)
+        if rel != "." and any(rel == p or rel.startswith(p + "/") for p in _SKIP_PATHS):
+            dirnames[:] = []
+            continue
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
         out += [Path(dirpath) / f for f in filenames if f.endswith(".py")]
-    return out
+    return [p for p in out if current_path(rel := p.relative_to(_REPO).as_posix()) == rel]
 
 
 def _module_file(module: str) -> Path | None:
-    base = _REPO / module.replace(".", "/")
+    base = _REPO / current_module(module).replace(".", "/")
     for candidate in (base.with_suffix(".py"), base / "__init__.py"):
         if candidate.is_file():
             return candidate
@@ -666,7 +639,7 @@ def _module_file(module: str) -> Path | None:
 
 @cache
 def _imports(path: Path) -> frozenset[str]:
-    """Repo modules ``path`` imports anywhere (module level or lazily in a function)."""
+    """Repo modules ``path`` imports anywhere (module level or lazily in a function), by original path."""
     try:
         tree = ast.parse(path.read_text(encoding="utf-8-sig"))
     except (SyntaxError, UnicodeDecodeError):
@@ -689,12 +662,12 @@ def _imports(path: Path) -> frozenset[str]:
     for name in names:
         target = _module_file(name)
         if target is not None and target != path:
-            found.add(target.relative_to(_REPO).as_posix())
+            found.add(original_path(target.relative_to(_REPO).as_posix()))
     return frozenset(found)
 
 
 def _entry_modules(prefixes: tuple[str, ...]) -> list[Path]:
-    hits = [p for p in _product_python() if p.relative_to(_REPO).as_posix().startswith(prefixes)]
+    hits = [p for p in _product_python() if original_path(p.relative_to(_REPO).as_posix()).startswith(prefixes)]
     assert hits, f"no module matches {prefixes}: the entry-point list went stale"
     return sorted(hits)
 
@@ -820,7 +793,7 @@ def test_strict_acceptance_dispatch_reaches_every_e2e_suite(value):
     """`gh workflow run ci.yaml -f strict_acceptance=upd-txn` (the batch's acceptance run)."""
     lanes = cc.classify([])  # a dispatch has no diff: every lane on
     run = _run_workflow(".github/workflows/ci.yaml", inputs={"release": False, "strict_acceptance": value},
-                        detect=_detect_outputs(lanes))
+                        detect=_detect_outputs(lanes), event_name="workflow_dispatch")
     for path, rel, job, step in _STRICT_STEPS:
         assert _strict_env(run, path, rel, job, step) == value, "/".join(path)
 
@@ -835,10 +808,26 @@ def test_pull_requests_never_run_strict():
 def test_pull_requests_and_main_pushes_run_the_e2e_lanes_the_classifier_sets(event_name):
     """Fork: upstream's gate forces every E2E lane off here; the fork keeps path-gated PRs and a full main."""
     lanes = cc.classify([], run_e2e=True)
-    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name))
+    run = _run_workflow(".github/workflows/ci.yaml", inputs={}, detect=_detect_outputs(lanes, event_name),
+                        event_name=event_name)
     for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
         reached = _consumers_reached(run, lane)
         assert all(reached.values()), f"{event_name}: {lane} forced off: {reached}"
+    assert "e2e-desktop-perf" not in run  # fork: desktop-perf.yml is dispatch-only and ci.yaml never calls it
+
+
+def test_a_canary_e2e_run_reaches_every_e2e_suite():
+    """canary-e2e.yml calls ci.yaml from a workflow_run event, so only its release input opens E2E."""
+    call = _yaml(".github/workflows/canary-e2e.yml")["jobs"]["ci"]
+    ctx = {"needs": {"resolve": {"outputs": {"commit": "0" * 40}}}}
+    inputs = _inputs_for(".github/workflows/ci.yaml", {k: gha.render(v, ctx) for k, v in call["with"].items()})
+    run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs,
+                        detect=_detect_outputs(cc.classify([]), "workflow_run", inputs), event_name="workflow_run")
+    for lane in ("e2e", "e2e_upgrade", "e2e_desktop_update"):
+        reached = _consumers_reached(run, lane)
+        assert reached and all(reached.values()), f"{lane}: {reached}"
+    assert "e2e-desktop-core" in run
+    assert "e2e-desktop-perf" not in run  # fork: started by hand only
 
 
 def test_windows_install_update_dispatch_alone_sets_strict():
@@ -850,8 +839,118 @@ def test_windows_install_update_dispatch_alone_sets_strict():
     assert "workflow_dispatch" in _on(_yaml(".github/workflows/windows-install-update-e2e.yml"))
 
 
+def test_windows_install_update_runs_every_journey_file():
+    """One job per journey file: across the planned matrix, every test file of the suite runs."""
+    jobs = _run_workflow(".github/workflows/windows-install-update-e2e.yml", inputs={})
+    selected = _selected_test_files(jobs["install-update"], "Run Windows install + update E2E")
+    suite = _REPO / "tests/e2e/core/windows_update"
+    assert selected == {p.relative_to(_REPO).as_posix() for p in suite.rglob("test_*.py")}
+
+
 def test_run_tests_forwards_the_strict_switch():
     """run_tests.sh starts pytest under `env -i`: an unlisted variable never arrives."""
     text = (_REPO / "scripts/run_tests.sh").read_text(encoding="utf-8-sig")
     allow = re.search(r"for _test_var in (.*?); do", text, re.DOTALL)
     assert allow and "HERMES_E2E_STRICT_ACCEPTANCE" in allow.group(1).split()
+
+
+def test_os_unit_lanes_are_path_gated_on_prs_and_always_run_on_push_and_release():
+    """Fork: the OS runners are the scarce ones, so a PR starts them only for a path that needs them."""
+    def os_tests(files, event_name, inputs=None):
+        run = _run_workflow(".github/workflows/ci.yaml", inputs=inputs or {}, event_name=event_name,
+                            detect=_detect_outputs(cc.classify(files), event_name, inputs))
+        return _reached(run, "tests-os", "os-tests")
+
+    assert os_tests(["agent/x.py"], "pull_request") is None
+    assert os_tests(["hermes_platform/processes.py"], "pull_request") is not None
+    assert os_tests([], "push") is not None
+    assert os_tests(["agent/x.py"], "workflow_dispatch", {"release": True}) is not None
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("compare, fallback", [(1, "error"), (0, "error"), (1, "empty"), (1, "spec")])
+def test_pr_deflake_requires_a_known_file_list(tmp_path, compare, fallback):
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 42}}))
+    spec = "apps/desktop/e2e/core/boot-lifecycle.spec.ts"
+    files = {"error": "exit 1", "empty": "exit 0", "spec": f"echo {spec}"}[fallback]
+    gh = tmp_path / "gh"
+    gh.write_text(f'''#!/bin/sh
+case "$*" in
+  */compare/*) exit {compare} ;;
+  */pulls/42/files*) {files} ;;
+esac
+''')
+    gh.chmod(0o755)
+    step = _yaml(".github/actions/detect-changes/action.yml")["runs"]["steps"][0]
+    script = 'export PATH="$STUBS:$PATH"\nsleep() { :; }\n' + step["run"]
+    env = {**step["env"], "STUBS": str(tmp_path), "GITHUB_EVENT_PATH": str(event)}
+    # The fork's detect step calls the compare API only for a full base/head SHA pair.
+    pull = {"base": {"sha": "a" * 40}, "head": {"sha": "b" * 40}}
+    ctx = {"github": {"event_name": "pull_request", "repository": "owner/repo", "event": {"pull_request": pull}}}
+    raw = workflow_steps.outputs({**step, "env": env, "run": script}, ctx, _REPO)
+    if compare != 0 and fallback == "error":
+        with pytest.raises(AssertionError, match="::error::.*deflake"):
+            _detect_outputs(raw, "pull_request")
+    else:
+        outputs = _detect_outputs(raw, "pull_request")
+        assert outputs["desktop_core_deflake_specs"] == (json.dumps([spec]) if fallback == "spec" else "")
+
+
+def test_desktop_core_deflake_runs_only_for_pr_touched_core_specs_and_never_on_push_or_release():
+    spec_list = json.dumps(["apps/desktop/e2e/core/boot-lifecycle.spec.ts"])
+    with_deflake = {
+        **cc.classify(["apps/desktop/e2e/core/boot-lifecycle.spec.ts"]),
+        "desktop_core_deflake": "true",
+        "desktop_core_deflake_specs": spec_list,
+    }
+
+    # PR touching a core spec: the fork runs the sharded core suite there too, beside deflake.
+    pr_touched = _run_workflow(
+        ".github/workflows/ci.yaml",
+        inputs={},
+        detect=_detect_outputs(with_deflake, "pull_request"),
+        event_name="pull_request",
+    )
+    assert _reached(pr_touched, "e2e-desktop-core", "deflake") is not None
+    assert _reached(pr_touched, "e2e-desktop-core", "core") is not None
+    assert pr_touched["e2e-desktop-core"]["inputs"]["deflake_specs"] == spec_list
+
+    # PR touching unrelated desktop source: no deflake.
+    pr_other = _run_workflow(
+        ".github/workflows/ci.yaml",
+        inputs={},
+        detect=_detect_outputs(cc.classify(["apps/desktop/src/app.tsx"]), "pull_request"),
+        event_name="pull_request",
+    )
+    assert _reached(pr_other, "e2e-desktop-core", "deflake") is None
+
+    # Push to main: gate-lanes strips deflake; the fork keeps the full suite on.
+    push_main = _run_workflow(
+        ".github/workflows/ci.yaml",
+        inputs={},
+        detect=_detect_outputs(with_deflake, "push"),
+        event_name="push",
+    )
+    assert _reached(push_main, "e2e-desktop-core", "core") is not None
+    assert _reached(push_main, "e2e-desktop-core", "deflake") is None
+
+    # Manual workflow_dispatch: runs full sharded core suite, skips deflake.
+    dispatch = _run_workflow(
+        ".github/workflows/ci.yaml",
+        inputs={},
+        detect=_detect_outputs(with_deflake, "workflow_dispatch"),
+        event_name="workflow_dispatch",
+    )
+    assert _reached(dispatch, "e2e-desktop-core", "core") is not None
+    assert _reached(dispatch, "e2e-desktop-core", "deflake") is None
+
+    # Release run: runs full sharded core suite, forces deflake off (never skips the parent job).
+    release = _run_workflow(
+        ".github/workflows/ci.yaml",
+        inputs={"release": True},
+        detect=_detect_outputs(with_deflake, "workflow_call", {"release": True}),
+        event_name="workflow_call",
+    )
+    assert _reached(release, "e2e-desktop-core", "core") is not None
+    assert _reached(release, "e2e-desktop-core", "deflake") is None

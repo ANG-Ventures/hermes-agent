@@ -1,0 +1,60 @@
+{
+ "lane": "46",
+ "card": "t_f2ea1fa0",
+ "resolved": [
+  ".github/workflows/docker.yml",
+  ".github/workflows/desktop-bundled-release.yml",
+  ".github/workflows/stable-release.yml",
+  ".github/workflows/sandbox-image.yml",
+  ".github/workflows/windows-install-update-e2e.yml",
+  ".github/workflows/install-e2e.yml",
+  "tests/ci/test_update_ci_routing.py",
+  ".github/workflows/install-e2e-macos-run.yml",
+  "tests/ci/test_stable_release_commit_threading.py",
+  ".github/workflows/bootstrap-installer-build.yml",
+  ".github/workflows/desktop-bundle-smoke.yml",
+  ".github/workflows/install-e2e-windows-run.yml",
+  ".github/workflows/stable-release-publication.yml",
+  "tests/ci/test_stable_release_graph.py",
+  "tests/ci/test_windows_update_crash_oracles.py",
+  ".github/workflows/canary-release.yml",
+  ".github/workflows/deploy-site.yml",
+  ".github/workflows/install-e2e-red.yml",
+  ".github/workflows/pm-bundle.yml",
+  ".github/workflows/windows-bundle-sdk.yml"
+ ],
+ "deleted": [
+  "tests/ci/test_windows_install_update_legs.py"
+ ],
+ "extra_edits": [
+  ".github/workflows/canary-e2e.yml",
+  ".github/workflows/deploy-docs-vercel.yml",
+  ".github/workflows/desktop-deps-warm.yml",
+  ".github/workflows/desktop-perf.yml",
+  ".github/workflows/desktop-release-linux.yml",
+  ".github/workflows/desktop-release-publish.yml",
+  ".github/workflows/desktop-release-win32-bundle.yml",
+  ".github/workflows/docker-preview.yml",
+  ".github/workflows/install-e2e-macos-bundled.yml",
+  ".github/workflows/install-e2e-run.yml",
+  ".github/workflows/install-e2e-windows-bundled.yml",
+  ".github/workflows/sign-pm-inputs.yml",
+  "tests/ci/test_termux_input_archive.py",
+  "tests/ci/test_cache_write_scopes.py",
+  "tests/ci/docker_preview/test_preview_workflow.py"
+ ],
+ "followups": [
+  {
+   "file": ".github/workflows/tests.yml",
+   "where": "job e2e-upgrade, step \"Fetch upstream release tags\"",
+   "lane": "47",
+   "change": "replace '+refs/tags/v20*:refs/tags/v20*' with '+refs/tags/v*:refs/tags/v*'. Upstream's release tags are now vX.Y.Z, so v20* stops at the last dated tag. Still v20* in lane 47's final branch 3a6ebb5f1f22 (line 952)."
+  },
+  {
+   "file": ".github/workflows/README.md",
+   "where": "job tree (line 43), lane table (line 254), checks table (line 287), workflow table (line 870)",
+   "lane": "47",
+   "change": "optional: these four lines still say ci.yaml calls desktop-perf.yml. The fork note at the top of the file already corrects it."
+  }
+ ]
+}
