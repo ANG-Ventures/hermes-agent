@@ -6141,11 +6141,6 @@ def mint_cap_applies(created_by: Optional[str]) -> bool:
     return not any(by.lower().startswith(p) for p in AUTOMATED_CREATOR_HUMAN_PREFIXES)
 
 
-def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: Optional[int] = None) -> None:
-    """Retired no-op (the per-creator mint cap was removed 2026-11-09). Kept for API compatibility only."""
-    return None
-
-
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
 # the creators on a DENY LIST mint no NEW card. Narrowed from "every automated creator" on Ace's ruling 2026-12-21
 # (Discord msg 1584577169643012249, t_74e34bfc): the stop was meant for the sources that filed cards in mass;
@@ -25113,6 +25108,15 @@ def list_runs(
     q += " ORDER BY started_at ASC, id ASC"
     rows = conn.execute(q, params).fetchall()
     return [Run.from_row(r) for r in rows]
+
+
+def read_card_runs(task_id: str) -> Optional[tuple[list[Run], set[int]]]:
+    """A card's runs and the ids of those that spawned a worker; None for no such card. Opens its own handle."""
+    with connect_closing() as conn:
+        if get_task(conn, task_id) is None:
+            return None
+        spawned = {e.run_id for e in list_events(conn, task_id) if e.kind == "spawned"}
+        return list_runs(conn, task_id), spawned
 
 
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:

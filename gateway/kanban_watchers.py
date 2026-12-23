@@ -734,6 +734,10 @@ def _release_refusal_pages(board: str, event_ids) -> None:
         kb.release_workspace_refusal_pages(conn, event_ids)
 
 
+# Sender name of the dispatcher's own pages in notify.py's send ledger.
+_DISPATCHER_PRODUCER = "kanban-dispatcher"
+
+
 def _alert_notify_script() -> Optional[Path]:
     """notify.py under the RUNNING Hermes root (same resolver as the kanban
     CLI's alerts), never a hardcoded ``~/.hermes``: a redirected/sandboxed
@@ -767,6 +771,7 @@ def _send_workspace_refusal_alert(board: str, summary: str) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -815,6 +820,7 @@ def _send_proc_slot_alert(gate) -> bool:
                 "--channel", "discord", "--profile", "default", "--sev", "error",
             ],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -966,17 +972,6 @@ class _GuardStuckNotifier:
             # later streak reset on the same PR still finds it (Prism #1530 r2).
             # observe() persists it (the ledger differs from its snapshot).
             last = self._sent[key] = legacy_at
-        return last
-        legacy = key.split("|pr=", 1)[0] + f"|{item['guarded_since']}"
-        # Consume it: the legacy key names no PR, so it may silence only the
-        # first PR observed for this streak; a PR the card acquires later in
-        # the SAME streak (same guarded_since) still pages (Prism #1530).
-        last = self._sent.pop(legacy, None)
-        if last is not None:
-            # Migrate: the canonical per-PR key now carries the page time, so a
-            # later streak reset on the same PR still finds it (Prism #1530 r2).
-            # observe() persists it (the ledger differs from its snapshot).
-            self._sent[key] = last
         return last
 
     def _load(self) -> dict[str, float]:
@@ -1211,6 +1206,7 @@ def _send_guard_stuck_alert(board: str, item: dict) -> bool:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", "default", "--sev", "error"],
+            env=dict(os.environ, NOTIFY_PRODUCER=_DISPATCHER_PRODUCER),
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
         )
@@ -1477,14 +1473,15 @@ _NEEDS_INPUT_PRODUCER = "kanban-needs-ruling"
 
 
 def _notify_send(script: Path, message: str, extra: list, *, profile: str = "default",
-                 producer: Optional[str] = None) -> bool:
+                 producer: str = "gateway") -> bool:
+    """``producer`` is the sender name notify.py books; the default covers callers outside the kanban watchers."""
     try:
         proc = subprocess.run(
             [sys.executable, str(script), "--send", message, "--channel", "discord",
              "--profile", profile, *extra],
             check=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=30,
-            env=dict(os.environ, NOTIFY_PRODUCER=producer) if producer else None,
+            env=dict(os.environ, NOTIFY_PRODUCER=producer),
         )
     except Exception:
         logger.exception("kanban dispatcher: needs-input page failed")

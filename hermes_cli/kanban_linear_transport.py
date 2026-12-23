@@ -2366,6 +2366,12 @@ class DryRunTransport(LinearTransport):
         super().__init__(*args, **kwargs)
         self._collect = []   # never sent: the copy is the whole effect of a dry run
 
+    def prefetch(self, revs: list, attempt: int = 0) -> None:
+        """One provider read per batch. The read-back asks Linear nothing: no write left, so the batch's own pre-read
+        still stands, and what the batch would have written answers from the copy first (t_28ad7ee6)."""
+        if self._pre is None:
+            super().prefetch(revs, attempt)
+
     def _send_card(self, rev: lo.Revision) -> None:
         super()._send_card(rev)
         self.counts["card"] += 1

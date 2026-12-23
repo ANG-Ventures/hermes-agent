@@ -227,6 +227,7 @@ def test_p3_dry_run_requests_nothing_changes_nothing_and_counts_what_the_real_ru
     step = cli("linear-sync", "--dry-run")
     assert step["exit"] == 3, step
     assert not set(_ops(fake)) & set(MUTATING)                         # reads only: not one mutating request
+    assert fake.http.count("ReadBatch") == 1                           # one batch, one read: nothing sent to read back
     assert fake.issues == {} and fake.comments == {}
     with contextlib.closing(kb.connect()) as conn:
         assert _dump(conn) == before                                   # nothing local a real run trips over
