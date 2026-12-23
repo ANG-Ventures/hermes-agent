@@ -206,13 +206,10 @@ async def test_genuine_stuck_loop_suspends_through_teardown(teardown_runner):
     )
 
     # Now the startup-side suspend must fire for it.
-    mock_entry = MagicMock()
-    mock_entry.suspended = False
-    runner.session_store._entries = {sk: mock_entry}
-    runner.session_store._save = MagicMock()
+    # The strike binds to the conversation it hit, so this reads the route's real entry.
     suspended = runner._suspend_stuck_loop_sessions()
     assert suspended == 1
-    assert mock_entry.suspended is True
+    assert runner.session_store._entries[sk].suspended is True
 
 
 @pytest.mark.asyncio

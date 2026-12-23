@@ -359,7 +359,7 @@ class TestSlashOwnerScope:
         adapter.config.extra["group_sessions_per_user"] = False
         turn_ctx._cleanup_adapter, turn_ctx._cleanup_msg_ids, turn_ctx._cleanup_progress = None, [], False
 
-        async def prepare(*, event, source, history, session_key):
+        async def prepare(*, event, source, history, session_key, session_id=None):
             await adapter.send(source.chat_id, "refused @ reference" if row != "transcript" else "transcript")
             return "the follow-up" if row == "transcript" else None
         runner._prepare_profile_scoped_inbound_message_text = prepare
@@ -419,6 +419,7 @@ class TestSlashOwnerScope:
             turn_ctx.source = event.source
             opened.set()
             await steered.wait()
+            del runner._peek_session_state  # the opener's turn holds the slot again
             pending = _dequeue_pending_event(adapter, turn_ctx.session_key)  # the runner's drain
 
             async def first_reply(*_args):
@@ -810,7 +811,8 @@ class TestSlashOwnerScope:
             first = {"interrupted": True, "messages": [], **(
                 {"pending_steer": "late text"} if row == "leftover-steer" else {"interrupt_message": "late text"})}
             event, text = await runner._run_agent_drain_pending(first, adapter, opening.source, turn_ctx.session_key)
-            assert event is None and text == "late text"
+            # The fork queues a leftover steer as an item of its own; interrupt text still has none.
+            assert (event is None) is (row == "interrupt-text") and text == "late text"
             merged = await _follow_up(
                 runner_type, runner, turn_ctx, adapter, text, event, "", first, None)
             return merged["final_response"]
@@ -872,8 +874,8 @@ class TestSlashOwnerScope:
 
     @pytest.mark.asyncio
     async def test_stop_leaves_the_parked_wake_it_inspects_as_it_was(self, adapter):
-        """/stop only inspects a parked internal wake and leaves it for the post-command drain:
-        the event stays exactly as it was parked, with no reply owner or raw message added."""
+        """/stop only inspects a parked internal wake and holds it (the fork's /stop hold): the event
+        stays exactly as it was parked, with no reply owner or raw message added."""
         from gateway.config import GatewayConfig, Platform
         from gateway.platforms.event import MessageType
         from gateway.run import _INTERRUPT_REASON_STOP, GatewayRunner
@@ -887,7 +889,8 @@ class TestSlashOwnerScope:
         adapter._pending_messages[key] = wake
         await runner._interrupt_and_clear_session(
             key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command")
-        assert adapter._pending_messages[key] is wake
+        assert runner._session_state(key).conversation.held_queue == [wake]
+        assert key not in adapter._pending_messages
         assert wake.raw_message is None
 
     @pytest.mark.asyncio
@@ -1663,7 +1666,7 @@ class TestSlashInBandTurnRecovery:
             runner._run_agent = in_band_turn
             first = {"pending_steer": "late steer text", "interrupted": True, "messages": []}
             event, text = await runner._run_agent_drain_pending(first, adapter, opener.source, ctx.session_key)
-            assert event is None and text == "late steer text"
+            assert event._leftover_steer and text == "late steer text"
             merged.append(await _follow_up(
                 runner_type, runner, ctx, adapter, text, event, "", first, None))
             await adapter.send("C1", merged[0]["final_response"], metadata={"slack_team_id": "T1"})

@@ -162,10 +162,10 @@ async def test_voice_delivery(two_homes, flow, monkeypatch):
                 assert 'native-inputs' in event.media_urls[0]
         if flow in ('steer', 'decline', 'failed_steer'):
             agent = MagicMock()
-            agent.steer.return_value = flow != 'decline'
+            steer = agent.steer = MagicMock(return_value=flow != 'decline')  # the gateway wraps agent.steer
             outcome = await runner._resolve_busy_steer_or_redirect(event, 'key', 'steer', agent)
             assert outcome.steered == (flow != 'decline')
-            text = agent.steer.call_args.args[0]
+            text = steer.call_args.args[0]
             if flow == 'failed_steer':
                 assert 'summary' in text and 'unavailable in this sandbox' in text
                 assert path.name not in text and 'saved at:' not in text and stt.call_count == 2
