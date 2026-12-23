@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from gateway import job_wake_read as jobs
 from gateway import kanban_wake_freshness as fresh
 from gateway.run import GatewayRunner
 from tests.gateway.test_control_socket_wake import (  # noqa: F401
@@ -50,7 +51,7 @@ def _tool(store, sid, command, output, at, call="c1"):  # noqa: F811
 
 
 def _dropped(event, sid):
-    return asyncio.run(fresh.drop_handled_job(event, sid))
+    return asyncio.run(jobs.drop_handled_job(event, sid))
 
 
 READ = f"tail -n 5 ~/.hermes/var/detached/{NAME}/log"
@@ -88,7 +89,7 @@ def test_a_failed_job_always_wakes(rig, rc):
     store, sid = rig  # noqa: F811
     event = _wake(store, rc=rc)
     _tool(store, sid, READ, LAST, ENDED + 30)
-    assert fresh.JOB_META_KEY not in event.metadata
+    assert jobs.JOB_META_KEY not in event.metadata
     assert _dropped(event, sid) is False
 
 
@@ -141,7 +142,7 @@ def test_kill_switch_delivers_and_still_logs(rig):
     store, sid = rig  # noqa: F811
     event = _wake(store)
     _tool(store, sid, READ, LAST, ENDED + 30)
-    off = get_default_hermes_root().joinpath(*fresh.JOB_DROPS_OFF)
+    off = get_default_hermes_root().joinpath(*jobs.JOB_DROPS_OFF)
     off.parent.mkdir(parents=True, exist_ok=True)
     off.touch()
     assert _dropped(event, sid) is False
