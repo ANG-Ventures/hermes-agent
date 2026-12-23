@@ -186,11 +186,11 @@ def test_reconnect_cannot_cross_orphan_interrupt_claim(monkeypatch, path, claim)
     monkeypatch.setattr(server, "_session_resume_lock", ResumeLock())
     # ``params``: the eager build reads the client's declared ``source`` from the request (fork:
     # never silently relabel a desktop/dashboard session to "tui" on resume).
-    ctx = SimpleNamespace(rid=1, params={}, owns_db=False, db=None, cols=80, omit_messages=True,
+    ctx = SimpleNamespace(rid=1, params={}, owns_db=False, db=None, persistence=None, cols=80, omit_messages=True,
                           defer_history=False, target="stored", profile=None,
                           profile_home=None, profile_resume_cwd=None, found={},
                           messages=lambda history: [], mint=lambda: ("unused", "tui", "."),
-                          restore=lambda: ([], [], []), display_prefix=list,
+                          restore=lambda: ([], [], [], []),
                           inline_images=True)
     if path == "eager":
         monkeypatch.setattr(server, "_profile_build_scope", lambda *a: nullcontext())
@@ -253,11 +253,11 @@ def test_late_rpc_from_closed_socket_keeps_orphan_reap_armed(monkeypatch, path, 
     monkeypatch.setattr(server, "_sess", lambda *a: (session, None))
     # ``params``: the eager build reads the client's declared ``source`` from the request (fork:
     # never silently relabel a desktop/dashboard session to "tui" on resume).
-    ctx = SimpleNamespace(rid=1, params={}, owns_db=False, db=None, cols=80, omit_messages=True,
+    ctx = SimpleNamespace(rid=1, params={}, owns_db=False, db=None, persistence=None, cols=80, omit_messages=True,
                           defer_history=False, target="stored", profile=None,
                           profile_home=None, profile_resume_cwd=None, found={},
                           messages=lambda history: [], mint=lambda: ("unused", "tui", "."),
-                          restore=lambda: ([], [], []), display_prefix=list,
+                          restore=lambda: ([], [], [], []),
                           inline_images=True)
     if path == "unpersisted":
         response = server._resume_live_unpersisted(ctx, sid, session)
