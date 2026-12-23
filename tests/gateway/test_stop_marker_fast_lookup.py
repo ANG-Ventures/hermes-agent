@@ -18,6 +18,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
+from persistence.conversation.messages import TranscriptRow
+from persistence.core.conventions import RowVisibility
 
 
 class _FakeAdapter:
@@ -33,18 +35,18 @@ class _FakeAdapter:
 
 
 class _SpyDB:
-    """Stands in for AsyncSessionDB: answers get_messages like SessionDB does for these kwargs."""
+    """Stands in for the storage handle's awaitable view: answers read_transcript for these pages."""
 
     def __init__(self, ids):
         self.ids = ids
         self.calls = []
+        self.aio = self.messages = self
 
-    async def get_messages(self, session_id, **kwargs):
-        self.calls.append(kwargs)
-        rows = [{"id": i, "role": "user", "content": "x"} for i in self.ids]
-        if kwargs.get("latest") and kwargs.get("limit"):
-            rows = rows[-kwargs["limit"]:]
-        return rows
+    async def read_transcript(self, session_id, request):
+        self.calls.append(request)
+        ids = self.ids[-request.limit:] if request.latest and request.limit else self.ids
+        return tuple(TranscriptRow(id=i, session_id=session_id, role="user", content="x", timestamp=float(i),
+                                   visibility=RowVisibility.ACTIVE) for i in ids)
 
 
 def _runner(db, key):
@@ -85,7 +87,7 @@ async def test_marker_reads_only_the_newest_row():
 
     assert await runner._mark_user_stopped(key)
 
-    assert db.calls and db.calls[0].get("latest") is True and db.calls[0].get("limit") == 1, db.calls
+    assert db.calls and db.calls[0].latest is True and db.calls[0].limit == 1, db.calls
     assert runner._test_marks and runner._test_marks[-1]["last_message_id"] == 40_000
 
 

@@ -38,7 +38,7 @@ import hermes_state
 from gateway.auto_resume import AutoResumeAttemptStore
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource, SessionStore
-from hermes_state import AsyncSessionDB, SessionDB
+from hermes_state import SessionDB
 from tests.gateway.restart_test_helpers import make_restart_runner
 
 
@@ -64,7 +64,7 @@ def _runner(tmp_path: Path, monkeypatch):
         config=GatewayConfig(),
     )
     db = SessionDB(db_path=tmp_path / "state.db")  # the file the store opens
-    runner._session_db = AsyncSessionDB(db)
+    runner._session_db = runner.session_store.persistence
     runner.adapters = {Platform.TELEGRAM: adapter}
 
     adapter.handle_message = AsyncMock()

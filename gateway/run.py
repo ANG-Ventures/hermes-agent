@@ -3541,11 +3541,9 @@ async def _resolve_footer_message_stats(
     count: Optional[int] = None
     if session_db is not None and session_id:
         try:
-            row = await session_db.get_session(session_id)
-            if row is not None:
-                _raw = row.get("message_count")
-                if _raw is not None:
-                    count = int(_raw)
+            row = await session_db.aio.sessions.get(session_id)
+            if row is not None and row.message_count is not None:
+                count = int(row.message_count)
         except Exception:
             count = None
 
@@ -6086,6 +6084,14 @@ class GatewayRunner(
         background.add(task)
         task.add_done_callback(background.discard)
 
+    async def _stored_message_rows(self, session_id: str, **page: Any) -> list[dict[str, Any]]:
+        """A session's active stored rows as wire dicts, read off the loop. Damaged ``tool_calls`` text reads
+        ``{"unparseable": True}`` so the resume gates can fail closed; *page* is ``TranscriptRead`` paging."""
+        from persistence.conversation.messages import TranscriptRead
+        rows = await self._session_db.aio.messages.read_transcript(
+            session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **page))
+        return [row.as_wire_row() for row in rows]
+
     async def _prepare_boot_resume_work_check(self, platform=None) -> int:
         """Record which resume-pending sessions still have UNFINISHED work.
 
@@ -6151,10 +6157,7 @@ class GatewayRunner(
                 _stop_session_id = getattr(entry, "session_id", None)
                 if self._session_db is not None and _stop_session_id:
                     try:
-                        _stop_rows = await self._session_db.get_messages(
-                            _stop_session_id,
-                            preserve_unparseable_tool_calls=True,
-                        )
+                        _stop_rows = await self._stored_message_rows(_stop_session_id)
                     except Exception as exc:
                         logger.warning(
                             "user_stopped supersession check failed for %s; "
@@ -6185,10 +6188,7 @@ class GatewayRunner(
             if self._session_db is None or not session_id:
                 continue
             try:
-                messages = await self._session_db.get_messages(
-                    session_id,
-                    preserve_unparseable_tool_calls=True,
-                )
+                messages = await self._stored_message_rows(session_id)
                 decisions[entry.session_key] = has_resumable_work(messages)
             except Exception as exc:
                 logger.warning(
@@ -6797,10 +6797,7 @@ class GatewayRunner(
                 )
             else:
                 try:
-                    messages = await self._session_db.get_messages(
-                        entry.session_id,
-                        preserve_unparseable_tool_calls=True,
-                    )
+                    messages = await self._stored_message_rows(entry.session_id)
                     assessment = assess_interrupted_turn(messages)
                 except Exception as exc:
                     logger.warning(
@@ -7367,12 +7364,7 @@ class GatewayRunner(
             try:
                 # Newest row only (same filter, ORDER BY id DESC LIMIT 1 on the session index): the
                 # full transcript load this replaced scaled with session size on the /stop path.
-                rows = await self._session_db.get_messages(
-                    session_id,
-                    preserve_unparseable_tool_calls=True,
-                    latest=True,
-                    limit=1,
-                )
+                rows = await self._stored_message_rows(session_id, latest=True, limit=1)
                 for row in reversed(rows or []):
                     if not isinstance(row, dict):
                         continue

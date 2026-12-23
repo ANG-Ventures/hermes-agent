@@ -64,10 +64,10 @@ def _runner(message_count=42, derived_key=_SOURCE_DERIVED_KEY):
     runner = object.__new__(gw_run.GatewayRunner)
 
     class _DB:
-        async def get_session(self, session_id):
-            return {"message_count": message_count} if session_id == "sess-1" else None
+        async def get(self, session_id):
+            return SimpleNamespace(message_count=message_count) if session_id == "sess-1" else None
 
-    runner._session_db = _DB()
+    runner._session_db = SimpleNamespace(aio=SimpleNamespace(sessions=_DB()))
     runner._session_key_for_source = lambda source: derived_key
     return runner
 

@@ -26,7 +26,6 @@ import gateway.run as gateway_run
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore, build_session_key
-from hermes_state import AsyncSessionDB, SessionDB
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite.conversation._store.sessions import create_session
 from tests.fixtures.storage_holder import raw_holder
@@ -44,7 +43,7 @@ def _runner(tmp_path: Path, monkeypatch):
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")})
     runner.session_store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
     db = raw_holder(runner.session_store.persistence)
-    runner._session_db = AsyncSessionDB(SessionDB(tmp_path / "state.db"))
+    runner._session_db = runner.session_store.persistence
     return runner, db
 
 
@@ -219,9 +218,9 @@ async def test_idle_stop_does_not_mark_replacement_after_transcript_read(tmp_pat
     async def read(*args, **kwargs):
         entered.set()
         await release.wait()
-        return [{"id": 42}]
+        return []
 
-    monkeypatch.setattr(runner._session_db, "get_messages", read)
+    runner._session_db = SimpleNamespace(aio=SimpleNamespace(messages=SimpleNamespace(read_transcript=read)))
     task = asyncio.create_task(runner._mark_user_stopped(entry.session_key))
     await entered.wait()
     entry.session_id = "replacement-session"
