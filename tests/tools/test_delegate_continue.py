@@ -68,8 +68,6 @@ def _parent(session_id="parent-sess", db=None):
     parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
     parent.api_mode, parent.model, parent.platform = "chat_completions", "parent-model", "cli"
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
-    # The child's durable route deep-copies these (fork); a MagicMock attribute cannot be copied.
-    parent.provider_require_parameters = parent.provider_data_collection = parent._fallback_chain = None
     parent.session_id, parent._delegate_depth, parent._interrupt_requested = session_id, 0, False
     parent.enabled_toolsets, parent.disabled_toolsets = ["terminal", "file", "web"], []
     # One storage handle as the store and its interface: the children's stores open its scope, and the
@@ -77,6 +75,7 @@ def _parent(session_id="parent-sess", db=None):
     parent._session_db = parent.persistence = db if db is not None else open_persistence(profile_scope())
     seed_session(parent.persistence, session_id, "cli")
     parent._active_children, parent._active_children_lock = [], threading.Lock()
+    parent._fallback_chain = parent.provider_require_parameters = parent.provider_data_collection = None
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
 
@@ -259,7 +258,8 @@ def test_one_shot_sessions_are_not_offered_continue():
     assert "continue" in full["parameters"]["properties"]["action"]["enum"]
     oneshot = oneshot_delegate_function(full)
     assert "action" not in oneshot["parameters"]["properties"]
-    assert "continue" not in json.dumps(oneshot["parameters"])
+    # The verb, not the word: the fork's inherit_context text says a fork "continues" the conversation.
+    assert "'continue'" not in json.dumps(oneshot["parameters"])
 
 
 def test_one_shot_sessions_refuse_continue_without_consuming_it(monkeypatch):
@@ -322,7 +322,8 @@ def test_joined_result_handle_can_continue_the_same_child(background):
     registry = delegate_task_tool.registry
     model, parent = _ScriptedModel(), _parent()
     with patch("run_agent.AIAgent", side_effect=model), \
-            patch("agent.subagents.batch._resolve_async_wake_sid", return_value=None):
+            patch("agent.subagents.batch._resolve_async_wake_sid", return_value=None), \
+            patch("agent.subagents.spawn._resolve_async_wake_sid", return_value=None):  # a continue / a spawn
         out = json.loads(registry.dispatch("delegate_task", {"goal": "write parser", "background": background},
                                            parent_agent=parent))
         if background:

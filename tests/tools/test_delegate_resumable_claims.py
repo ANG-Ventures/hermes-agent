@@ -11,7 +11,7 @@ import os
 import sqlite3
 import subprocess
 import time
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -118,7 +118,8 @@ def test_a_resumable_isolated_child_keeps_its_worktree_and_continues_in_it(tmp_p
     (repo / "a.txt").write_text("a")
     _git("add", "a.txt", cwd=repo)
     _git("commit", "-qm", "init", cwd=repo)
-    (get_hermes_home() / "config.yaml").write_text(json.dumps({"delegation": {"worktree_isolation": True}}))
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(
+        {"delegation": {"worktree_isolation": True}, "worktrees": {"archive_dirty": True}}))  # fork default: off (R6)
 
     cwds, trees = [], []
     model = _FailingModel(resets_at=time.time() + 3600) if reason else _FailingModel(reason="", resets_at=None)
@@ -196,22 +197,22 @@ def test_a_continue_that_fails_before_its_run_records_itself_hands_the_claim_bac
 
     parent = _parent()
     model = _ScriptedModel()
-    real_lease = dt._lease_child_credential
+    gone_pool = MagicMock()
+    gone_pool.acquire_lease.side_effect = RuntimeError("pool gone")
     with patch("run_agent.AIAgent", side_effect=model):
         sid, _ = _spawn(parent, "write the parser")
         _forget_process_state()
-        with patch.object(dt, "_lease_child_credential", side_effect=RuntimeError("pool gone")):
+        with patch.object(dt, "_resolve_child_credential_pool", return_value=gone_pool):
             cont = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
                                             parent_agent=parent))
             assert cont.get("status") == "dispatched", cont
             _completion(cont["delegation_id"])
         assert _db_rows(parent)[sid][0] == "completed"  # not left `claimed` by this live process
 
-        with patch.object(dt, "_lease_child_credential", side_effect=real_lease):
-            again = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
-                                             parent_agent=parent))
-            assert again.get("status") == "dispatched", again
-            _completion(again["delegation_id"])
+        again = json.loads(delegate_task(action="continue", subagent_id=sid, message="go on", background=True,
+                                         parent_agent=parent))
+        assert again.get("status") == "dispatched", again
+        _completion(again["delegation_id"])
     assert len(model.turns) == 2
 
 
