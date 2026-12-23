@@ -122,6 +122,19 @@ def test_allow_entry_does_not_excuse_a_skip_on_the_platform_it_names(tmp_path):
     assert _run(repo).failed_ids == {f"{f}::test_skipped_here"}
 
 
+@pytest.mark.parametrize("node", ["tests/test_mod.py", "tests/test_mod.py::test_a"])
+def test_allowed_module_level_skip_is_green_and_an_unlisted_one_is_red(tmp_path, node):
+    # Prism dfa607475e20: pytest exits 5/4 when the skip leaves nothing collected
+    repo = _lane_repo(tmp_path, [node])
+    (repo / "tests/test_mod.py").write_text(
+        "import pytest\npytest.skip('x', allow_module_level=True)\ndef test_a():\n    pass\n", encoding="utf-8")
+    assert node in _run(repo).failed_ids
+    _allow(repo, "".join(f"{i} | nonexistent-os | y\n" for i in ("tests/test_mod.py", "tests/test_mod.py::test_a")))
+    result = _run(repo)
+    assert result.ok, result.failures
+    assert node in result.skipped_allowed
+
+
 def test_allow_entry_without_a_reason_is_refused(tmp_path):
     repo = _lane_repo(tmp_path, [])
     _allow(repo, "tests/test_canary_x.py::test_a | windows\n")
@@ -187,7 +200,8 @@ def test_renamed_or_deleted_nodeid_is_red_with_repoint_remedy(tmp_path):
 def test_red_canary_is_red(tmp_path):
     f = "tests/test_canary_x.py"
     result = _run(_lane_repo(tmp_path, [f"{f}::test_red"]))
-    assert result.failures == [f"RED {f}::test_red: failed"]
+    assert len(result.failures) == 1
+    assert result.failures[0].startswith(f"RED {f}::test_red: failed: ") and "the fork behavior is gone" in result.failures[0]
 
 
 def test_xfail_run_false_never_executes_so_it_is_not_coverage(tmp_path):
@@ -258,7 +272,7 @@ def test_inherited_pytest_addopts_cannot_deselect_registered_members(tmp_path, m
     f = "tests/test_canary_x.py"
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k test_holds")
     result = _run(_lane_repo(tmp_path, [f]))
-    assert f"RED {f}::test_red: failed" in result.failures
+    assert f"{f}::test_red" in result.failed_ids
 
 
 def test_changed_from_returns_non_ascii_paths_unquoted(tmp_path):

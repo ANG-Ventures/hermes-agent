@@ -38,13 +38,13 @@ def pytest_runtest_logreport(report):
     if report.skipped:
         reason = _skip_reason(report)
     elif report.failed:
-        reason = str(report.longrepr)[-600:]
+        reason = str(report.longrepr)[-3000:]
     _STATE["reports"].append({
         "nodeid": report.nodeid,
         "when": report.when,
         "outcome": report.outcome,
         "xfail": hasattr(report, "wasxfail"),
-        "reason": str(reason)[-600:],
+        "reason": reason,
     })
 
 

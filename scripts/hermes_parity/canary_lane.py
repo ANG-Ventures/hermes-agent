@@ -189,7 +189,10 @@ def _classify_checked(label: str, nodes: Sequence[str], data: dict, result: Lane
     (interrupted teardown, a session hook setting exitstatus, pytest.exit()) is RED, never coverage."""
     before = len(result.failures)
     classify(nodes, data, result)
-    if data.get("rc", 0) != 0 and len(result.failures) == before:
+    # pytest exits 5 (file) or 4 (node id) when a module-level skip leaves nothing to collect; classify has
+    # already judged every id of that file against the allow list, so that exit is explained
+    all_skipped = data.get("rc") in (4, 5) and not data.get("collected") and data.get("collect_skips")
+    if data.get("rc", 0) != 0 and len(result.failures) == before and not all_skipped:
         result.fail(f"PYTEST EXIT {label}: rc {data['rc']} with no failing item (session failed or was "
                     "interrupted; its item outcomes are not trusted)", label)
 
@@ -261,7 +264,13 @@ def classify(nodeids: Sequence[str], data: dict, result: LaneResult) -> None:
             elif state == "not run":
                 result.fail(f"NOT RUN {item} (collected but no outcome; did the session crash?)", item)
             else:
-                result.fail(f"RED {item}: {state}", item)
+                result.fail(f"RED {item}: {state}: {_error(reason)}", item)
+
+
+def _error(longrepr: str) -> str:
+    """The assertion lines of a pytest traceback (its tail when there are none)."""
+    lines = [line[1:].strip() for line in longrepr.splitlines() if line.startswith("E ")]
+    return " / ".join(lines)[:500] or longrepr.strip()[-300:]
 
 
 def _last_line(text: str) -> str:
