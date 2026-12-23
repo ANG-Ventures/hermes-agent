@@ -46,3 +46,83 @@ uv: ~/.hermes-worker/tools/uv-*/uv. Gate: test-gate --local, limited to 16 cores
 - lane 06 KANBAN_OWNER_PID_ENV/_PENDING; lane 11 INSTALL_DISABLED_ENV; lane 34 is_cron_session and
   resolve_current_session_id; lane 35 _POOL_EXHAUSTED_PATTERNS; lane 13 redact_sensitive_json;
   lane 39 goal_judge_available and kanban_handoff_rejection. My files or their callers import these.
+
+## Run 2 (msa2-4, 2026-12-23, parked by the operator)
+Files done: the same 17 plus kanban_db_respawn_guard.py; no resolved file changed in run 2. Files left: none.
+Still left: class the reds, brief checks 2 to 6, the ledger and manifest, the final single commit.
+
+- Staged merge reproduced again; fingerprint cfc9b604... matches.
+- Better test tree than run 1's stand-ins: overlay the other lanes' pushed branches (676 files came from them) and
+  use upstream's side only for the rest. This replaces the "Test setup used" section above. Script below. It wants
+  ref/lanes.json, ref/unmerged.txt (`git ls-files -u` of the staged merge), the s3 branches fetched as
+  refs/remotes/s3/*, and is run in the root of the staged merge. It overlays THIS branch for lane 26.
+- hermes_state_guard: upstream moved it to persistence/sqlite/_state/guard.py. Lane 21's wip kanban_db.py and
+  tests/conftest.py already import it from there, so nothing in the new tree uses the old name.
+- uv 0.13.5 sync --locked --extra all --group dev --python 3.14 works in that tree (seconds on msa2-4).
+
+Tests run in run 2: one file, tests/hermes_cli/test_kanban_per_profile_cap.py: 0 passed, 2 errors at fixture setup.
+Class: BLOCKED-BY lane 35 (agent/error_classifier.py is on upstream's side and lacks is_relay_same_route_wait, which
+agent/auxiliary_error_policy.py imports). The failing fixture is in tests/conftest.py (_moa_caches_isolated), so
+expect the other lane files to stop at the same place. No lane 35 branch existed when I fetched: fetch again, or
+append the fork's names for the test tree only. The other 8 files were not run in run 2. The one call took
+5 min 03 s of wall time for 0.89 s of tests, so use background calls.
+
+### build.py
+```python
+"""Fill the staged merge for lane 26: my files from wip/final copy, siblings' wips, else upstream side. Never commit."""
+import json,os,subprocess,re,sys
+def g(*a): return subprocess.run(["git",*a],check=True,capture_output=True).stdout
+P="s3/lane-00-prepass"; B="3307790714c3"
+m=json.load(open("../ref/lanes.json")); pre=m["lane_00"]
+stages={}
+for row in open("../ref/unmerged.txt"):
+    meta,path=row.rstrip("\n").split("\t",1); stages.setdefault(path,{})[meta.split()[2]]=meta.split()[1]
+MARK=re.compile(rb"^(<{7} |\|{7} |>{7} )",re.M)
+sib={}; src={}
+for l in m["lanes"]:
+    n=l["lane"]; 
+    for suf in ("","-wip"):
+        ref=f"s3/lane-{n}{suf}"
+        if subprocess.run(["git","rev-parse","-q","--verify",ref],capture_output=True).returncode: continue
+        for r in g("diff","--name-status","--no-renames",B,ref).decode().splitlines():
+            st,p=r.split("\t",1); sib.setdefault(p,(st,ref,n))
+        break
+owner={f:l["lane"] for l in m["lanes"] for f in l["files"]}
+owner.update({f:l["lane"] for l in m["lanes"] for f in l.get("extra_edits",[])})
+def put(p,b):
+    os.makedirs(os.path.dirname(p) or ".",exist_ok=True); open(p,"wb").write(b)
+for path,st in stages.items():
+    if path in pre["resolved"]: b=g("show",f"{P}:{path}"); src[path]="prepass"
+    elif "2" in st and "3" in st: b=g("cat-file","blob",st["3"]); src[path]="upstream"
+    elif set(st)=={"2"}: b=g("cat-file","blob",st["2"]); src[path]="fork"
+    else:
+        if os.path.exists(path): os.remove(path)
+        src[path]="deleted"; continue
+    put(path,b)
+for p,(s,ref,n) in sib.items():
+    if n=="00" or p.startswith("docs/sync/review") or "NOTES" in p: continue
+    if s=="D":
+        if os.path.exists(p): os.remove(p)
+        src[p]=f"lane{n}:deleted"; continue
+    b=g("show",f"{ref}:{p}")
+    if MARK.search(b): src[p]=src.get(p,"?")+f"(lane{n} has markers)"; continue
+    put(p,b); src[p]=f"lane{n}"
+json.dump(src,open("../ref/src.json","w"),indent=0)
+json.dump(owner,open("../ref/owner.json","w"),indent=0)
+from collections import Counter
+print(Counter(re.sub(r"\d+","N",v) for v in src.values()))
+print([ (p,v) for p,v in src.items() if "markers" in v][:40])
+```
+
+### t.sh <tree> <test file>
+```bash
+#!/bin/bash
+# usage: t.sh <treedir> <files...>; one gated invocation, sandbox HOME, 16 cores
+T=$1; shift; cd $T
+S=$(mktemp -d /Volumes/fleet-scratch/workspaces/default/t_f79c617d/home.XXXX); trap 'rm -rf -- "$S"' EXIT
+export TEST_GATE_NO_CACHE=1
+unset HERMES_HOME
+for v in $(env | grep -oE '^HERMES_[A-Z_]+' ); do unset $v; done
+~/.hermes/scripts/test-gate --local env HOME="$S" taskset -c 0-15 "$T/.venv/bin/python" -m pytest -q -p no:cacheprovider --tb=short -rfE "$@"
+echo rc=$?
+```
