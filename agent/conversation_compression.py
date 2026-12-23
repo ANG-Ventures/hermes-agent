@@ -3854,8 +3854,9 @@ def _in_place_originals_still_active(agent) -> bool:
     there is nothing to duplicate, so the compacted transcript stays in use.
     Unknown (read failed) is treated as active: rolling back is the safe side.
     """
+    from agent.agent_init_session import agent_interface
     try:
-        return agent._session_db.get_active_message_watermark(agent.session_id) > 0
+        return _active_watermark(agent_interface(agent), agent._session_db, agent.session_id) > 0
     except Exception:
         return True
 
