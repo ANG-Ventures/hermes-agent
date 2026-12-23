@@ -157,7 +157,7 @@ def _snapshot_skills(dirs, snap_root, create_targets):
         if snap is not None:
             try:
                 shutil.copytree(pre_dir, snap, symlinks=True)
-            except Exception as exc:  # noqa: BLE001 — no snapshot, no atomicity
+            except Exception as exc:
                 return None, f"Could not snapshot '{nm}' for atomic batch: {exc}"
         target = create_targets.get(nm) if pre_dir is None else None
         snapshots[nm] = (pre_dir, snap, target is not None and target.is_dir())
@@ -227,7 +227,7 @@ def _rollback(snapshots, results, create_targets=None):
             else:
                 continue  # no skill before, none created: nothing of this batch's to undo
             _restore_snapshot(pre_dir, snap, post_dir, dir_pre_existed, written)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             notes.append(f"ROLLBACK FAILED for '{nm}' ({exc})"
                          + (f"; snapshot preserved at '{snap}'" if snap is not None else ""))
     return ("; ".join(notes) if notes else "all touched skills rolled back"), bool(notes)
@@ -236,8 +236,8 @@ def _rollback(snapshots, results, create_targets=None):
 _ADVISORY_KEYS = ("lint_warnings", "lint_hint")
 
 
-def _skill_manage_batch(operations, default_name: str = None, task_id: str = None,
-                        session_id: str = None) -> str:
+def _skill_manage_batch(operations, default_name: str | None = None, task_id: str | None = None,
+                        session_id: str | None = None) -> str:
     """Apply operations atomically: every touched skill is snapshotted first and any
     failure rolls ALL of them back (batch-created skills are removed). ``delete`` is
     only legal as the SOLE op (its recoverable-archive path doesn't compose with
@@ -307,11 +307,11 @@ def _skill_manage_batch(operations, default_name: str = None, task_id: str = Non
                 try:
                     raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
                                                   task_id=task_id, session_id=session_id)
-                except Exception as exc:  # noqa: BLE001 — an op that raises is an op that failed
+                except Exception as exc:
                     raw = json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})
                 try:
                     parsed = json.loads(raw)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     parsed = {"success": False, "error": "unparseable op result"}
                 if not parsed.get("success"):
                     note, rollback_failed = _rollback(snapshots, results, create_targets)
