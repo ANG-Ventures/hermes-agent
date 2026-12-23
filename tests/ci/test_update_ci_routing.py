@@ -707,6 +707,7 @@ def test_entry_points_themselves_start_their_suites():
         assert cc.classify([rel])["e2e_desktop_update"], rel
 
 
+@pytest.mark.slow_test(150, reason="walks the repo's import graph; ran past 60 s with 12 workers on ci-box")
 def test_shared_hubs_are_real_hubs_still_on_the_update_path():
     """The hub exemption cannot hide an update-specific module: each hub must be
     imported by many product modules, and still be imported by an entry point."""

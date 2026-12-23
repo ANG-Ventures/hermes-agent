@@ -7861,7 +7861,9 @@
     ],
     "paths": [
       "hermes_cli/gateway_launchd.py",
-      "hermes_cli/gateway_migrate.py"
+      "hermes_cli/gateway_launchd_*.py",
+      "hermes_cli/gateway_migrate.py",
+      "hermes_cli/gateway_migrate_*.py"
     ],
     "why": "Re-applied by hand in parity slice 3 lane 11 with no test naming them (t_4ef80608).",
     "lifecycle": "upstream-intended",

@@ -86,6 +86,7 @@ def home_with_meta_plugin(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("registry", [_CATALOG, {}], ids=["catalog", "offline"])
+@pytest.mark.slow_test(160, reason="scans every provider catalog; 78 s measured on ci-box")
 def test_home_plugin_claiming_the_alias_wins_over_the_bundled_one(monkeypatch, home_with_meta_plugin, registry):
     """The registry picks the home's plugin for an alias it declares; resolution must agree."""
     from providers import get_provider_profile

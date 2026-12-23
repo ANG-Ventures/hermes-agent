@@ -626,6 +626,7 @@ def _run_scenario(sc: Scenario, soak_env) -> dict[str, int]:
 
 
 @pytest.mark.parametrize("sc", [pytest.param(s, id=s.id) for s in SCENARIOS])
+@pytest.mark.slow_test(200, reason="days of cron ticks on a virtual clock; 97 s measured on ci-box")
 def test_cron_virtual_clock_soak(sc, soak_env):
     stats, gap_hits = _run_scenario(sc, soak_env)
     print(f"C13 {sc.id}: {stats}")

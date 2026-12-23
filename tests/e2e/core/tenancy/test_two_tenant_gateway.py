@@ -178,6 +178,7 @@ def _await_cron(tenants: dict[str, H.Tenant], at_least: int) -> None:
            f"cron fire #{at_least} in every profile")
 
 
+@pytest.mark.slow_test(240, reason="boots real gateways, each with the fork's boot preload (7.5 s); 113 s measured on ci-box")
 def test_multiplexed_gateway_never_crosses_tenants(fleet, request: pytest.FixtureRequest) -> None:
     root, tenants, gw = fleet
     home = root / "home"
