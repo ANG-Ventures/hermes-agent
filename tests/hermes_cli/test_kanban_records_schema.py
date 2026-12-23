@@ -241,3 +241,27 @@ def test_cli_lists_switches_and_boards_without_the_tables(home, capsys):
     rec.make_legacy(kb.kanban_db_path("old"))
     assert '"old"' in run_slash("--board default records check")
     assert sqlite3.connect(db).execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+
+
+def test_cli_check_reports_the_selected_board_and_does_not_migrate_it(home):
+    import json
+
+    from tests.hermes_cli.test_kanban_linear_w5 import cli
+    from hermes_cli.kanban_records_schema import CARD_TABLES
+
+    db = kb.init_db()
+    with kb.connect_closing() as conn:
+        kb.create_task(conn, title="card")
+    rec.make_legacy(db)
+    kb._INITIALIZED_PATHS.discard(str(db.resolve()))
+
+    def schema():
+        conn = sqlite3.connect(db)
+        try:
+            return conn.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+        finally:
+            conn.close()
+    before = schema()
+    got = cli("records", "check")
+    assert got["exit"] == 1 and json.loads(got["stdout"]) == {"default": sorted(CARD_TABLES)}
+    assert schema() == before
