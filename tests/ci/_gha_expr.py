@@ -220,8 +220,6 @@ class _Parser:
             return fn
         if self.dead and name in ("toJSON", "fromJSON", "contains", "format", "join"):
             return None
-        if name == "format":
-            return re.sub(r"\{(\d+)\}", lambda m: to_string(args[int(m.group(1)) + 1]), args[0])
         if name == "toJSON":
             return json.dumps(args[0])
         if name == "join":

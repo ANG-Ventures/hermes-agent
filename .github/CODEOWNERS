@@ -11,3 +11,4 @@
 /scripts/run_tests.sh           @Kyzcreig
 /scripts/run_tests_parallel.py  @Kyzcreig
 /.gitleaks.toml                 @Kyzcreig
+/pm/signed-artifacts.json       @Kyzcreig

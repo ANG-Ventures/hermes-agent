@@ -86,7 +86,6 @@ jobs:
             Fleet SAST (semgrep)
             Fleet Secret Scan (gitleaks)
             OSV-Scanner
-            Supply Chain Audit
             Nix flake check
             Flake quarantine digest
             Install & Update E2E
