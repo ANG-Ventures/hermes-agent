@@ -1,16 +1,16 @@
-"""SessionDB.__del__ must not run close() while the interpreter finalizes.
+"""StoreHolder.__del__ must not run close() while the interpreter finalizes.
 
-close() lazily imports hermes_state_registry; during finalization that import
+close() imports lazily; during finalization that import
 blocks forever on the import lock, so a gateway process that dropped a shared
-SessionDB without closing it hung at exit instead of exiting (t_a29b8266, the
+store handle without closing it hung at exit instead of exiting (t_a29b8266, the
 cell-5 delivery-outbox conformance boots).
 """
 
-from hermes_state import SessionDB
+from persistence.sqlite._holder import StoreHolder
 
 
 def _orphan_handle(calls):
-    db = object.__new__(SessionDB)
+    db = object.__new__(StoreHolder)
     db.__dict__["_conn"] = object()  # an open handle the caller forgot to close
     db.close = lambda: calls.append("close")
     return db
