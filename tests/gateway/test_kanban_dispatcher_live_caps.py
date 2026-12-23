@@ -12,11 +12,13 @@ import logging
 import os
 from unittest.mock import MagicMock
 
-from gateway import kanban_watchers as kw
+import pytest
+
 from gateway import kanban_watchers_dispatcher as kwd
-from gateway.run import GatewayRunner
 from hermes_cli import kanban_db as kb
 from hermes_cli.config import load_config
+
+from tests.gateway.test_kanban_dispatcher_standby import cancel, harness, runner  # noqa: F401  (fixture)
 
 
 def _write(cfg_path, text):
@@ -96,48 +98,35 @@ def test_a_paused_board_stays_paused_through_a_half_saved_or_typod_config(tmp_pa
     assert caps() == (2, 4, None)
 
 
-def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(tmp_path, monkeypatch, caplog):
-    """Drives the real watcher loop; a method the loop never calls would fail here."""
-    cfg_path = _home(tmp_path, monkeypatch, "kanban:\n  max_in_progress: 3\n")
-    kanban_cfg = load_config().get("kanban", {})
-    seen: dict = {"caps": []}
+@pytest.mark.asyncio
+async def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(harness, monkeypatch, caplog):
+    """Drives the real watcher loop against a real config.yaml: the caps each tick hands ``dispatch_once``."""
+    h = harness
+    monkeypatch.setattr("hermes_cli.config.load_config", load_config)  # the real loader, not the harness's dict
+    base = "kanban:\n  dispatch_interval_seconds: 1\n  auto_decompose: false\n  max_in_progress: "
+    cfg_path = kb.kanban_home() / "config.yaml"
+    _write(cfg_path, base + "3\n")
+    caps = []
 
-    class _RecordingDispatcher(kwd._KanbanDispatcher):
-        def auto_decompose_tick(self, auto_decompose_per_tick):
-            return 0
+    def dispatch(*_args, **kwargs):
+        caps.append(kwargs["max_in_progress"])
+        if len(caps) == 1:
+            _write(cfg_path, base + "9\n")
 
-        def ready_nonempty(self):
-            return False
-
-        def tick_once(self):
-            seen["caps"].append(self.settings.max_in_progress)
-            if len(seen["caps"]) == 1:
-                _write(cfg_path, "kanban:\n  max_in_progress: 9\n")
-            if len(seen["caps"]) >= 3:
-                runner._running = False
-            return []
-
-    monkeypatch.setattr(kw, "_KanbanDispatcher", _RecordingDispatcher)
-    monkeypatch.setattr(kw, "_kanban_dispatch_allowed", lambda: True)
-    monkeypatch.setattr(kw, "_resolve_auto_decompose_settings", lambda _lc: (False, 3))
-    monkeypatch.setattr(kw, "_log_spawn_results", lambda _results: True)
-    real_sleep = asyncio.sleep
-    monkeypatch.setattr(kw.asyncio, "sleep", lambda _s: real_sleep(0))
-
-    runner = GatewayRunner.__new__(GatewayRunner)
-    runner._running = True
-    runner._kanban_dispatcher_boot = lambda: (load_config, kb, kanban_cfg)
-    runner._release_kanban_dispatcher_lock = lambda: None
-
-    async def _no_wait(interval):
-        return None
-
-    runner._sleep_between_ticks = _no_wait
+    h.dispatch.side_effect = dispatch
     caplog.set_level(logging.INFO, logger=kwd.logger.name)
+    watcher = runner()
+    task = asyncio.create_task(watcher._kanban_dispatcher_watcher())
+    try:
+        for _ in range(20):
+            _, resume = await h.clock.paused(task)
+            if len(caps) >= 3:
+                break
+            resume.set_result(None)
+    finally:
+        await cancel(task, watcher)
 
-    asyncio.run(runner._kanban_dispatcher_watcher())
-
-    assert seen["caps"] == [3, 9, 9]
+    assert caps == [3, 9, 9]
     cap_lines = [r.getMessage() for r in caplog.records if "max_in_progress" in r.getMessage()]
     # One boot line and one change line; unchanged ticks log nothing.
     assert cap_lines == [

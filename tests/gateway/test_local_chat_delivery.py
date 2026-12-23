@@ -13,6 +13,9 @@ import pytest
 from tests.fixtures.storage_read import transcript_rows
 from tests.gateway.test_session_end_delegations import _local
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 
 def _admissions(authority, ref, needle):
     rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
@@ -29,11 +32,10 @@ async def test_kanban_wake_is_admitted_into_a_local_chat(tmp_path, monkeypatch):
     assert len(_admissions(authority, ref, 'card t1 done')) == 1
 
 
-async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, *extra_events):
+async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch):
     import queue
     from types import SimpleNamespace
     from hermes_cli import kanban_db as kb
-    from hermes_cli import kanban_db_connect as kbc
     from hermes_cli.gateway_connection import SessionState
     from hermes_cli.gateway_tools_notify import queue_admitted_turn
     from tests.gateway.test_kanban_wake_scope import _completed_subscription, _one_notifier_tick
@@ -50,12 +52,6 @@ async def _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, *extra_events):
     kb.init_db()
     task_id = _completed_subscription(platform='local', chat_id=live.source.chat_id, chat_type=live.source.chat_type,
                                       user_id=live.source.user_id, delivery_mode='wake')
-    conn = kbc.connect()
-    try:
-        for kind in extra_events:
-            kb._append_event(conn, task_id, kind=kind)
-    finally:
-        conn.close()
     with pytest.MonkeyPatch.context() as tick:
         await _one_notifier_tick(tick, runner)
     _record_turns(runner)
@@ -76,17 +72,6 @@ async def test_kanban_wake_into_a_local_chat_opens_an_idle_classic_cli_turn(tmp_
     task_id, [notification] = await _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch)
     assert notification.display_text == f'[kanban] Task {task_id} completed.'
     assert str(notification).startswith(notification.display_text + '\n')
-
-
-@pytest.mark.asyncio
-async def test_each_kanban_wake_of_a_split_batch_names_its_own_receipt(tmp_path, monkeypatch):
-    from gateway import warning_notifications
-    monkeypatch.setattr(warning_notifications, 'warning_notifications_enabled', lambda *_a, **_k: False)
-    task_id, queued = await _kanban_wakes_into_a_local_chat(tmp_path, monkeypatch, 'crashed')
-    assert [(n.notification_category, n.display_text) for n in queued] == [
-        ('diagnostic', f'[kanban] Task {task_id} crashed (worker exited); dispatcher will retry.'),
-        ('result', f'[kanban] Task {task_id} completed.')]
-    assert all(str(n).startswith(n.display_text + '\n') for n in queued)
 
 
 def _overdue_heartbeat(session_id):

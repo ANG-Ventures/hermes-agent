@@ -234,11 +234,14 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
         # what that drops (progress header kind and card id, card freshness, obligations, digest and
         # coalescing keys), and a deleted home must still reach the adapter's diversion, so only a bare
         # wake takes the FIFO; the others keep the adapter path, which queues behind a running turn.
+        # A LOCAL chat's adapter has no message handler: its FIFO is the only way in, labels or not.
+        from gateway.config import Platform
+        local = getattr(source, "platform", None) == Platform.LOCAL
         from gateway.dead_home_wake import dead_home_of
         runner = getattr(adapter, "gateway_runner", None)
         is_dead = getattr(adapter, "_is_dead_channel", None)
         from gateway.run_busy import chat_queue_in_process
-        if (runner is not None and wake_kind is None and not metadata
+        if (runner is not None and (local or (wake_kind is None and not metadata))
                 and not chat_queue_in_process(runner, source)
                 and not (callable(is_dead) and dead_home_of(source, is_dead))):
             from gateway.session_automation import admit_route_wake

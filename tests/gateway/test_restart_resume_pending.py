@@ -31,6 +31,7 @@ import os
 import time
 from contextlib import suppress
 from datetime import datetime, UTC
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -363,7 +364,7 @@ class TestResumePendingSystemNote:
                 ctx.history[0]['message_uid'] = 'different-user'
             turn = TurnRunner(runner, ctx)
             cached = case in ('cached', 'cached_dangling')
-            agent = None
+            agent = SimpleNamespace()  # a fresh agent: nothing cached on it
             if cached:
                 live = reopened.load_transcript(sid, repair_alternation=False)
                 if case == 'cached':

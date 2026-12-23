@@ -28,6 +28,9 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+# Upstream's durable queue: a chat turn is an admission of the session authority.
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 PLUGIN = "wisdom"
 PROMPT = "Collective Wisdom: my skill may be worth sharing"
 

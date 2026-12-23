@@ -272,6 +272,7 @@ async def test_replayed_event_is_the_event_that_was_parked(home, case, carrier):
         else:
             runner._enqueue_fifo(key, _event(parked.source.chat_id, "head"), adapter)
             runner._enqueue_fifo(key, parked, adapter)
+            expected["_mute_exempt"] = parked._mute_exempt  # accepted into the queue: /mute never drops it
 
     events: list = []
     await _restart_and_boot(home, park, events)

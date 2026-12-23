@@ -43,6 +43,7 @@ def _owner_for(runner):
     owner._agent_config_signature.return_value = ("sig",)
     owner._extract_cache_busting_config.return_value = {}
     owner._refresh_fallback_model.return_value = None
+    owner._idle_compact_after_for_source.return_value = 0
     owner._consume_pending_native_image_paths.return_value = []
     owner._consume_pending_turn_sidecar_notes.return_value = []
     for lane in ("_is_telegram_topic_lane", "_is_discord_auto_thread_lane", "_is_relay_discord_channel_lane"):
@@ -63,7 +64,7 @@ def _ctx(runner, src, key, message, loop, user_config):
     return TurnContext(
         source=src, message=message, history=[], session_id=f"sid-{key[-6:]}", session_key=key, user_config=user_config,
         AIAgent=run_agent.AIAgent, resolve_display_setting=lambda *_a: False, _run_still_current=lambda: True,
-        _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter=adapter, _status_chat_id=src.chat_id,
+        _hooks_ref=SimpleNamespace(loaded_hooks=False), _status_adapter_pinned=adapter, _status_chat_id=src.chat_id,
         _loop_for_step=loop,
     )
 

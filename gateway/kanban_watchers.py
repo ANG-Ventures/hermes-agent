@@ -44,6 +44,7 @@ from gateway.kanban_watchers_dispatcher import (
     _KanbanDispatcher,
 )
 from gateway.kanban_watchers_notifier import (
+    diagnostic_event,
     _adapter_for_subscription,
     _safe_review_reason,
     _refused_subscriber,
@@ -3770,6 +3771,11 @@ class GatewayKanbanWatchersMixin:
                                     max((ev.created_at for ev in d["events"]), default=None),
                                     _synth,
                                 )]},
+                                # The receipt an idle classic CLI needs to open the turn (LOCAL only).
+                                display_text=_synth.partition("\n")[0],
+                                notification_category="diagnostic" if plat == _Platform.LOCAL and all(
+                                    diagnostic_event(ev) for ev in d["events"] if ev.kind in _wake_kinds
+                                ) else "result",
                             )
                             _mark_red_carried()
                             logger.info(

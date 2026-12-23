@@ -1,7 +1,8 @@
 """A /steer the gateway acknowledged and the agent handed back (``pending_steer``) or still holds
 (buffered on the agent) runs once, as the person's literal text, on every gateway host path:
 the post-turn busy drain, the content-policy rewind and compression-exhausted reset that evict the
-agent, and the kanban card loop. Text starting with ``/`` is still text, never a command."""
+agent, and the kanban card loop. Fork: a leftover steer that names a gateway command is discarded, like
+queued command text."""
 import asyncio
 import threading
 
@@ -64,11 +65,12 @@ async def _drain_all(runner, adapter, source, key, result):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("steer", ["/help", "!ls"])
-async def test_lone_leftover_steer_is_delivered_as_literal_text(steer):
+@pytest.mark.parametrize("steer, expected", [("!ls", ["!ls"]), ("/usr/bin/env is missing", ["/usr/bin/env is missing"]),
+                                             ("/help", [])], ids=["text", "path", "command"])
+async def test_lone_leftover_steer_is_literal_text_unless_it_names_a_command(steer, expected):
     runner, adapter, source, key = _drain_runner()
     delivered = await _drain_all(runner, adapter, source, key, {"final_response": "ok", "pending_steer": steer})
-    assert [text for _, text in delivered] == [steer]
+    assert [text for _, text in delivered] == expected
 
 
 @pytest.mark.asyncio
@@ -77,9 +79,9 @@ async def test_leftover_steer_behind_interrupt_stays_literal_through_the_fifo():
     text (never a command, never a prompt reply) and is delivered, not discarded."""
     runner, adapter, source, key = _drain_runner()
     result = {"final_response": "x", "interrupted": True, "interrupt_message": "replacement",
-              "pending_steer": "/help"}
+              "pending_steer": "!ls"}
     delivered = await _drain_all(runner, adapter, source, key, result)
-    assert [text for _, text in delivered] == ["replacement", "/help"]
+    assert [text for _, text in delivered] == ["replacement", "!ls"]
     event = delivered[1][0]
     assert event is not None and event.get_command() is None and not event.allow_gateway_control
 
@@ -97,10 +99,10 @@ async def test_lone_steer_after_exhaustion_waits_for_the_reset():
     """A compression-exhausted turn's leftover steer must not run on the exhausted session: it waits in
     the head slot for the adapter's drain after the reset, like a queued event does."""
     runner, adapter, source, key = _drain_runner()
-    result = {"failed": True, "compression_exhausted": True, "messages": [], "pending_steer": "/help"}
+    result = {"failed": True, "compression_exhausted": True, "messages": [], "pending_steer": "!ls"}
     assert await runner._run_agent_drain_pending(result, adapter, source, key) == (None, None)
     parked = adapter._pending_messages.get(key)
-    assert parked is not None and parked.text == "/help" and parked.get_command() is None
+    assert parked is not None and parked.text == "!ls" and parked.get_command() is None
     assert runner._queue_depth(key, adapter=adapter) == 1
 
 
@@ -313,6 +315,10 @@ def test_refusal_defers_queued_follow_up_past_its_rewind(tmp_path, handed_back):
         agent = SteerAgent()
         if not handed_back:
             assert agent.steer("accepted steer")
+        else:
+            # The fork's queue keeps arrival order: this steer was accepted before the request was queued.
+            from gateway.queue_mgmt import record_steer_place
+            record_steer_place(runner, key, adapter, MessageEvent(text="accepted steer", source=source))
         runner._agent_cache[key] = (agent, "sig")
         runner._enqueue_fifo(key, MessageEvent(text="queued request", source=source, message_id="q1"), adapter)
         refused = {"failed": True, "failure_reason": "content_policy_blocked", "failure_retryable": False,

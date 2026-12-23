@@ -32,14 +32,15 @@ def _source(user_id="u1", chat_id="c1"):
 
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
-    def _no_db():
-        raise RuntimeError("SQLite disabled in focused routing test")
+def store(tmp_path):
+    return _file_store(tmp_path / "sessions")
 
-    import hermes_state
 
-    monkeypatch.setattr(hermes_state, "SessionDB", _no_db)
-    return SessionStore(tmp_path / "sessions", GatewayConfig())
+def _file_store(sessions_dir):
+    """A store with no state.db: sessions.json is the routing index these cases read and tamper with."""
+    session_store = SessionStore(sessions_dir, GatewayConfig())
+    session_store._db = None
+    return session_store
 
 
 def _seed_preferences(store, source=None):
@@ -100,15 +101,14 @@ def test_automatic_reset_default_still_clears_route_preferences(store):
 
 
 def test_real_sqlite_transcript_stays_on_old_session(tmp_path, monkeypatch):
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages
 
-    db = SessionDB(tmp_path / "state.db")
-    # The store resolves its handle through hermes_state_registry.acquire() (not SessionDB()),
-    # so pin the test handle through the documented ``store._db`` door.
+    db = open_persistence(profile_scope(home=tmp_path))
     session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
     session_store._db = db
     old = session_store.get_or_create_session(_source())
-    db.append_message(old.session_id, "user", "old transcript sentinel")
+    seed_messages(db, old.session_id, {"role": "user", "content": "old transcript sentinel"})
     old.model_override_identity = dict(MODEL_IDENTITY)
     old.reasoning_override = dict(REASONING_NONE)
     session_store.persist()
@@ -222,7 +222,7 @@ def test_manual_reset_preserves_malformed_identity_fail_closed_across_restart(st
         json.dumps(payload), encoding="utf-8"
     )
 
-    reloaded = SessionStore(store.sessions_dir, GatewayConfig())
+    reloaded = _file_store(store.sessions_dir)
     reloaded._ensure_loaded()
     malformed = reloaded.entry_for(old.session_key)
     assert malformed._model_override_identity_invalid is True
@@ -234,7 +234,7 @@ def test_manual_reset_preserves_malformed_identity_fail_closed_across_restart(st
     persisted = json.loads((store.sessions_dir / "sessions.json").read_text())
     assert persisted[old.session_key]["model_override_identity"] == {}
 
-    restarted = SessionStore(store.sessions_dir, GatewayConfig())
+    restarted = _file_store(store.sessions_dir)
     restarted._ensure_loaded()
     lookup_runner = object.__new__(gateway_run.GatewayRunner)
     lookup_runner.session_store = restarted
@@ -259,7 +259,7 @@ def test_manual_reset_migrates_legacy_only_identity_without_secrets(store):
         json.dumps(payload), encoding="utf-8"
     )
 
-    reloaded = SessionStore(store.sessions_dir, GatewayConfig())
+    reloaded = _file_store(store.sessions_dir)
     reloaded._ensure_loaded()
     reset = reloaded.reset_session(
         old.session_key, preserve_route_preferences=True
@@ -278,7 +278,7 @@ def test_manual_reset_migrates_legacy_only_identity_without_secrets(store):
     assert "oauth-must-not-survive" not in raw
     assert "user:password" not in raw
 
-    restarted = SessionStore(store.sessions_dir, GatewayConfig())
+    restarted = _file_store(store.sessions_dir)
     restarted._ensure_loaded()
     durable = restarted.entry_for(old.session_key)
     assert durable.model_override_identity == expected

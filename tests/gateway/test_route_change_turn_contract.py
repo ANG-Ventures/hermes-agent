@@ -143,7 +143,7 @@ async def bind_delivery(agent, adapter):
         source=source,
         _run_still_current=lambda: True,
         _loop_for_step=asyncio.get_running_loop(),
-        _live_status_adapter=lambda: adapter,
+        _status_adapter_resolver=lambda: adapter,
         _status_chat_id=source.chat_id,
         _status_thread_metadata={"thread_id": "test-thread"},
     )
@@ -373,6 +373,7 @@ def make_turn_owner(agent, prior, *, cached=True, effort="medium"):
     owner._agent_config_signature.return_value = ("test-signature",)
     owner._extract_cache_busting_config.return_value = {}
     owner._refresh_fallback_model.return_value = None
+    owner._idle_compact_after_for_source.return_value = 0
     owner._consume_pending_native_image_paths.return_value = []
     owner._consume_pending_turn_sidecar_notes.return_value = []
     owner._is_telegram_topic_lane.return_value = False
@@ -402,7 +403,7 @@ async def run_turn(owner, agent, adapter, user_config=None):
         resolve_display_setting=lambda *a: False,
         _run_still_current=lambda: True,
         _hooks_ref=SimpleNamespace(loaded_hooks=False),
-        _live_status_adapter=lambda: adapter,
+        _status_adapter_resolver=lambda: adapter,
         _status_chat_id="test-chat",
         _loop_for_step=asyncio.get_running_loop(),
     )

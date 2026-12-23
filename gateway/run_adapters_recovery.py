@@ -585,7 +585,9 @@ class GatewaySecondaryReconnectMixin:
         """``startup_should_abort`` holds only because of a pending, still-cancellable restart."""
         shutdown = getattr(self, "_shutdown_event", None)
         return bool(getattr(self, "_restart_requested", False)) and not (
-            getattr(self, "_stop_task", None) is not None or getattr(self, "_draining", False)
+            # Fork: a pending restart refuses new turns, so ``_draining`` is set while it can still be cancelled;
+            # ``_restart_committed`` says the wait is over (gateway/restart_when_idle.py).
+            getattr(self, "_stop_task", None) is not None or getattr(self, "_restart_committed", False)
             or getattr(self, "_stop_requested_by_signal", False) or getattr(self, "_planned_takeover_shutdown", False)
             or (isinstance(shutdown, asyncio.Event) and shutdown.is_set()))
 

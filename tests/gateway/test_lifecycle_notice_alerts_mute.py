@@ -99,8 +99,8 @@ def _drive_status(chat_id, message):
         loop = asyncio.get_running_loop()
         source = SimpleNamespace(platform=Platform.DISCORD, chat_id=chat_id)
         ctx = TurnContext(source=source, user_config={}, _run_still_current=lambda: True,
-                          _loop_for_step=loop, _status_adapter=adapter,
-                          _current_status_adapter=lambda: adapter, _status_chat_id=chat_id,
+                          _loop_for_step=loop, _status_adapter_pinned=adapter,
+                          _status_adapter_resolver=lambda: adapter, _status_chat_id=chat_id,
                           _status_thread_metadata=None)
         turn = TurnRunner(SimpleNamespace(), ctx)  # type: ignore[arg-type]
         result = await asyncio.to_thread(turn._status_callback_sync, "lifecycle", message)

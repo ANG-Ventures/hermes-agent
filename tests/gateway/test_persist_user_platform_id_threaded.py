@@ -99,7 +99,7 @@ def _persisting_agent_cls(real_agent):
 async def test_gateway_turn_row_carries_platform_message_id(
     monkeypatch, tmp_path, real_agent_db
 ):
-    agent, db = real_agent_db
+    agent, _db = real_agent_db
     fake_dotenv = types.ModuleType("dotenv")
     fake_dotenv.load_dotenv = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "dotenv", fake_dotenv)
@@ -124,8 +124,10 @@ async def test_gateway_turn_row_carries_platform_message_id(
     )
     assert result["final_response"] == "ack"
 
-    assert db.has_platform_message_id(SID, MSG_ID) is True
-    assert db.has_platform_message_id(SID, "999") is False
+    from persistence_assembly import open_persistence, profile_scope
+    messages = open_persistence(profile_scope(home=tmp_path)).messages
+    assert messages.has_platform_message_id(SID, MSG_ID) is True
+    assert messages.has_platform_message_id(SID, "999") is False
 
 
 def test_every_run_agent_call_site_passes_the_event_platform_id():

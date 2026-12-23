@@ -207,15 +207,15 @@ def test_transcript_mutation_serializes_pending_queue_drain(
             )
 
     else:
-        messages = store.persistence.messages
-        original_mutation = messages.rewind_user_turn
+        # /undo's half-turn core owns the mutation; ``rewind_session`` holds the drain lock around it.
+        original_mutation = store._rewind_via_undo_core
 
         def gated_mutation(*args, **kwargs):
             mutation_entered.set()
             assert release_mutation.wait(timeout=5)
             return original_mutation(*args, **kwargs)
 
-        monkeypatch.setattr(messages, "rewind_user_turn", gated_mutation)
+        monkeypatch.setattr(store, "_rewind_via_undo_core", gated_mutation)
 
         def mutate():
             assert store.rewind_session(session_id) is not None

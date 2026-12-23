@@ -220,6 +220,10 @@ async def test_compression_exhaustion_defers_queued_event_for_fresh_session(
         source=pending_source,
         message_id="queued-second",
     )
+    if leftover_steer is not None:
+        # Accepted before anything was queued: the fork's queue keeps arrival order.
+        from gateway.queue_mgmt import record_steer_place
+        record_steer_place(runner, session_key, adapter, MessageEvent(text=leftover_steer, source=source))
     runner._enqueue_fifo(session_key, pending_event, adapter)
     runner._enqueue_fifo(session_key, overflow_event, adapter)
 
@@ -244,7 +248,7 @@ async def test_compression_exhaustion_defers_queued_event_for_fresh_session(
             "deferral must not promote or reorder later FIFO events"
         )
     else:
-        # The agent already took the accepted /steer out of its buffer: it keeps its usual place
+        # The agent already took the accepted /steer out of its buffer: it keeps its place
         # ahead of the queued event instead of vanishing with the exhausted turn.
         head = adapter._pending_messages[session_key]
         assert head.text == leftover_steer

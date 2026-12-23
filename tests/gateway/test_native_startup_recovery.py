@@ -9,6 +9,7 @@ import threading
 import time
 
 import aiohttp
+import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon
 from tests.gateway.fixtures.webhook_route_authority import standard_webhook_headers
@@ -16,6 +17,7 @@ from tests.loopback_ports import listen_port
 from tests.waiting import async_wait_until
 
 
+@pytest.mark.slow_test(180, reason="boots four real gateways; the fork's boot preload adds seconds to each")
 def test_native_queue_recovers_only_after_current_adapter_publication(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
@@ -28,7 +30,7 @@ def test_native_queue_recovers_only_after_current_adapter_publication(tmp_path):
     port = listen_port()
     base = f'http://127.0.0.1:{peer.server_port}/v1'
     cfg = {'model': {'provider': 'custom', 'default': 'local-wire-stub', 'base_url': base},
-           'gateway': {'multiplex_profiles': False},
+           'gateway': {'multiplex_profiles': False, 'chat_queue_in_process': False},  # the durable queue under test
            'platforms': {'webhook': {'enabled': True, 'extra': {'host': '127.0.0.1', 'port': port,
                'secret': 'owned-secret', 'routes': {'fixture': {'prompt': '{text}', 'deliver': 'log'}}}}},
            'auxiliary': {'title_generation': {'enabled': False}}, 'terminal': {'cwd': str(home)}}
