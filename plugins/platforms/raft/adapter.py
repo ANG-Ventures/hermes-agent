@@ -42,6 +42,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult, merge_pending_message_event
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms._shared import coerce_port, profile_scoped as _profile_scoped, secrets_match
+from gateway.wake_kind import WEBHOOK
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 
 logger = logging.getLogger(__name__)
@@ -469,7 +470,7 @@ class RaftAdapter(BasePlatformAdapter):
         source = self.build_source(chat_id=self._runtime_session, chat_name="Raft channel", chat_type="dm",
                                    user_id="raft-bridge", user_name="Raft Bridge")
         event = MessageEvent(text=_WAKE_PROMPT, message_type=MessageType.TEXT, source=source,
-                             raw_message=payload, message_id=delivery_id, internal=True)
+                             raw_message=payload, message_id=delivery_id, internal=True, wake_kind=WEBHOOK)
         try:
             await self.handle_message(event)
         except Exception:
