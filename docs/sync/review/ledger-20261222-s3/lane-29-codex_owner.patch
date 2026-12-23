@@ -1,0 +1,24 @@
+--- a/agent/codex_owner.py
++++ b/agent/codex_owner.py
+@@ -142,12 +142,15 @@
+             until = _exhausted_until(entry)
+             if until is not None and until > time.time():
+                 if not pool._codex_quota_restored_upstream(entry):
+-                    blocked = auth.AuthError(
+-                        "Codex credential is in cooldown.",
+-                        provider=PROVIDER,
+-                        code=auth.CODEX_RATE_LIMITED_CODE,
+-                        relogin_required=False,
+-                    )
++                    # The probe may have renewed the grant: judge the bearer the row holds now. A rejected one
++                    # needs a login; anything else is the quota wall, with the time left.
++                    from hermes_cli.auth_codex import _check_codex_mirrored_probe, _codex_quota_exhausted_error
++                    current = pool._find(lambda e, _id=entry.id: e.id == _id) or entry
++                    try:
++                        _check_codex_mirrored_probe(current.access_token)
++                        blocked = _codex_quota_exhausted_error(max(1, int(until - time.time())))
++                    except auth.AuthError as exc:
++                        blocked = exc
+                     continue
+                 # The probe refreshes an expired stored token first (#89415) and adopts the
+                 # rotated pair into the pool; clear the cooldown on THAT row, not the stale
