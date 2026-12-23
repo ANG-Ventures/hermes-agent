@@ -10,6 +10,8 @@ from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority, initialize_session_authority
 from hermes_state_runtime import list_session_admissions
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 CHAT = '15551234567@s.whatsapp.net'
 
 

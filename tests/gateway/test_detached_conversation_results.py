@@ -15,6 +15,8 @@ from tests.gateway.test_authority_lane_moves_on import _app_turn, _chat
 from tests.gateway.test_detached_conversation_lifecycle import _moved_on
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 def _noted(authority, session_id, text):
     return any(text in str(message.get('content')) for message in authority.db.get_messages(session_id))

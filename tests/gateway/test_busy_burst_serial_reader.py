@@ -23,6 +23,8 @@ from gateway.session_results import execution_result
 from hermes_state_runtime import list_session_admissions
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 def _rows(authority):
     return [row for sid in list(authority.sessions)

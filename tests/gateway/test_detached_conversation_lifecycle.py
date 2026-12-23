@@ -13,6 +13,8 @@ import pytest
 from tests.gateway.test_authority_lane_moves_on import _app, _app_turn, _chat, _gateway
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 async def _moved_on(monkeypatch):
     """Chat 42 talked in A (open in an app), then ``/new`` and a message in B."""

@@ -3,6 +3,8 @@ import json
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('platform', ['telegram', 'discord'])

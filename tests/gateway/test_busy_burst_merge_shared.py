@@ -11,6 +11,8 @@ import pytest
 
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 PNG = b'\x89PNG\r\n\x1a\n' + b'\x00' * 24
 
 # (case, follow-ups as (sender, text, photo?), expected admitted (text, media count) after 'A')

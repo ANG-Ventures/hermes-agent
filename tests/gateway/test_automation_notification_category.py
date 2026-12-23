@@ -10,6 +10,8 @@ from gateway.session_authority import SessionAuthority, initialize_session_autho
 from gateway.session_contract import SessionActor
 from hermes_state_runtime import RuntimeStoreError, get_session_admission, list_session_admissions
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # upstream's durable chat queue: the fork's default is in-process
+
 
 async def _authority(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -246,6 +248,7 @@ async def test_refused_watch_wake_logs_the_refusal_code(tmp_path, monkeypatch, c
                 await runner._inject_watch_notification('[done]', evt, raise_not_accepted=True)
         assert [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
                 and 'not admitted' in r.getMessage()] == [
-            'Watch notification not admitted for discord chat=42: admission_conflict']
+            # Fork: a Discord thread is addressed by its own id.
+            'Watch notification not admitted for discord chat=7: admission_conflict']
     finally:
         authority.db.close()
