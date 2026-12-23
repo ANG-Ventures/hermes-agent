@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "e2e"))
 
 
@@ -81,13 +83,13 @@ def _build(tmp_path):
     from tests.e2e.conftest import _make_discord_adapter_wired
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 
     adapter, runner = _make_discord_adapter_wired()
     adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     config = GatewayConfig()
     with patch("gateway.session.SessionStore._ensure_loaded"):
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=config)
@@ -140,7 +142,7 @@ async def test_variantA_incident_recovers_exactly_once(_tmp_home):
                 user_id=str(message.author.id), guild_id=str(channel.guild.id),
             )
             key = store._generate_session_key(src)
-            db.create_session(session_id="sessA", source="discord")
+            seed_session(db, "sessA", "discord")
             from gateway.session import SessionEntry
             from gateway.config import Platform
             import datetime as _dt
@@ -151,8 +153,7 @@ async def test_variantA_incident_recovers_exactly_once(_tmp_home):
                 platform=Platform.DISCORD, chat_type="group",
             )
             sid = "sessA"
-        db.append_message(session_id=sid, role="user", content=message.content,
-                          platform_message_id=str(message.id))
+        seed_messages(db, sid, {"role": "user", "content": message.content, "platform_message_id": str(message.id)})
 
     adapter._handle_message = _handle
     adapter._dispatch_incoming_message = DiscordAdapter._dispatch_incoming_message.__get__(adapter)

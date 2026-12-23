@@ -14,6 +14,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from tests.fixtures.storage_seed import seed_messages, seed_session
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "e2e"))
 
 
@@ -77,18 +79,22 @@ def _tmp_home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def append_row(db, session_id, **message):
+    seed_messages(db, session_id, message)
+
+
 def _build_adapter_with_store(tmp_path):
-    """Adapter wired to a REAL SessionStore + SessionDB on a temp path."""
+    """Adapter wired to a REAL SessionStore + profile store on a temp path."""
     from tests.e2e.conftest import _make_discord_adapter_wired
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from plugins.platforms.discord.adapter import _DiscordRestartRecoveryState
 
     adapter, runner = _make_discord_adapter_wired()
     adapter._restart_recovery = _DiscordRestartRecoveryState(persist_interval_s=0.0)
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     config = GatewayConfig()
     with patch("gateway.session.SessionStore._ensure_loaded"):
         store = SessionStore(sessions_dir=tmp_path / "sessions", config=config)
@@ -120,7 +126,7 @@ def _seed_session_for_channel(adapter, store, db, channel, author):
     )
     session_key = store._generate_session_key(source)
     session_id = f"sess-{channel.id}"
-    db.create_session(session_id=session_id, source="discord")
+    seed_session(db, session_id, "discord")
     from gateway.session import SessionEntry
     from gateway.config import Platform
     store._entries[session_key] = SessionEntry(
@@ -163,7 +169,7 @@ async def test_normal_turn_persisted_id_makes_backfill_skip_it(_tmp_home):
     # the NORMAL path (no _persist_user_message_* override attrs set → the
     # override arm is a no-op; the id rides on the dict itself).
     class _StubAgent:
-        _session_db = db
+        _session_db = persistence = db
         _session_db_created = True
         _last_flushed_db_idx = 0
         _flushed_db_message_session_id = None
@@ -186,7 +192,7 @@ async def test_normal_turn_persisted_id_makes_backfill_skip_it(_tmp_home):
     stub._flush_messages_to_session_db(normal_turn, conversation_history=[])
 
     # Row carries the id (not NULL) — the authority answers True.
-    assert db.has_platform_message_id(session_id, "70500") is True
+    assert db.messages.has_platform_message_id(session_id, "70500") is True
 
     # (b) Backfill over the same channel must SKIP it — recovered nothing.
     adapter._restart_recovery.mark_channel_active(str(channel.id))
@@ -235,7 +241,7 @@ async def test_backfill_skips_message_already_in_transcript(_tmp_home):
     session_id = _seed_session_for_channel(adapter, store, db, channel, author)
 
     # Persist the message into the transcript WITH its platform_message_id.
-    db.append_message(
+    append_row(db,
         session_id=session_id, role="user", content="hi",
         platform_message_id="70002",
     )
@@ -252,7 +258,7 @@ async def test_backfill_skips_message_already_in_transcript(_tmp_home):
 
 
 @pytest.mark.asyncio
-async def test_backfill_when_transcript_authority_unavailable_does_not_double_inject(_tmp_home):
+async def test_backfill_when_transcript_authority_unavailable_does_not_double_inject(_tmp_home, monkeypatch):
     """AC-15 / INV-9: when the authority cannot answer (lookup raises), the
     channel's recovery is skipped — never recover on 'don't know'."""
     adapter, store, db = _build_adapter_with_store(_tmp_home)
@@ -264,7 +270,8 @@ async def test_backfill_when_transcript_authority_unavailable_does_not_double_in
     # Make the authority UNANSWERABLE: the DB lookup raises.
     def _boom(*a, **k):
         raise RuntimeError("db down")
-    db.has_platform_message_id = _boom
+    monkeypatch.setattr(type(db.messages), "has_platform_message_id", _boom)
+    assert store.has_platform_message_id_answerable("sess-987003", "70003") == (False, False)
 
     adapter._restart_recovery.mark_channel_active(str(channel.id))
     adapter._client = SimpleNamespace(
@@ -413,7 +420,7 @@ async def test_backfill_idempotent_across_double_reconnect(_tmp_home):
     async def _dispatch(msg):
         real_dispatched.append(msg.id)
         # Simulate downstream persistence: mark in transcript.
-        db.append_message(
+        append_row(db,
             session_id=f"sess-{channel.id}", role="user",
             content="x", platform_message_id=str(msg.id),
         )
