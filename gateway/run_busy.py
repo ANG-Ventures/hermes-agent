@@ -2661,6 +2661,7 @@ class GatewayBusySessionMixin:
         is_redirect_mode = effective_mode == "interrupt" and redirected
         if (
             effective_mode == "interrupt" and not redirected
+            and event._gateway_accepted  # refused by a full queue: nothing to interrupt the turn for
             and running_agent and running_agent is not _AGENT_PENDING_SENTINEL
         ):
             await self._interrupt_running_agent_for_busy_event(event, adapter, running_agent)

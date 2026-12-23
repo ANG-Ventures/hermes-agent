@@ -141,19 +141,24 @@ def _busy(adapter, monkeypatch, *, mode="interrupt", text_mode="interrupt", agen
 async def test_tap_refused_by_a_full_queue_can_be_tapped_again(monkeypatch):
     adapter = _adapter()
     buttons = await _ask(adapter, _question())
-    runner, key = _busy(adapter, monkeypatch)
+    agent = MagicMock()
+    runner, key = _busy(adapter, monkeypatch, agent=agent)
+    runner._resolve_busy_steer_or_redirect = AsyncMock(
+        return_value=SimpleNamespace(effective_mode="interrupt", steered=False, redirected=False))
     runner._BUSY_QUEUE_MAX_PENDING = 0
     refused = _tap(buttons[0])
     await ask_buttons.handle_interaction(adapter, refused)
     refused.message.edit.assert_not_awaited()
     refused.followup.send.assert_awaited_once()
     assert refused.followup.send.await_args.kwargs["ephemeral"] is True
+    agent.interrupt.assert_not_called()
 
     del runner._BUSY_QUEUE_MAX_PENDING  # room again
     again = _tap(buttons[0])
     await ask_buttons.handle_interaction(adapter, again)
     again.message.edit.assert_awaited_once()
     assert adapter._pending_messages[key].text.endswith("Yes, ship it")
+    agent.interrupt.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -170,6 +175,37 @@ async def test_tap_while_paused_can_be_tapped_again_after_the_resume(monkeypatch
     monkeypatch.setattr("agent.estop.paused_reply", lambda: None)
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tap_checks_the_pause_of_the_profile_the_channel_is_routed_to():
+    from gateway.profile_routing import parse_profile_routes
+    from gateway.run import GatewayRunner
+    from hermes_constants import get_hermes_home
+
+    work = get_hermes_home() / "profiles" / "work"
+    work.mkdir(parents=True)
+    (work / "config.yaml").touch()
+    adapter = _adapter()
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(multiplex_profiles=True, profile_routes=parse_profile_routes(
+        [{"name": "work", "platform": "discord", "chat_id": str(THREAD), "profile": "work"}]))
+    runner.adapters, runner._profile_adapters = {Platform.DISCORD: adapter}, {}
+    runner._primary_profile_name = "default"
+    adapter.gateway_runner = runner
+    buttons = await _ask(adapter, _question())
+
+    (work / "ESTOP").touch()  # `hermes -p work pause`; the bot's own home is not paused
+    paused = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, paused)
+    adapter.handle_message.assert_not_awaited()
+    paused.message.edit.assert_not_awaited()
+    paused.followup.send.assert_awaited_once()
+
+    (work / "ESTOP").unlink()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+    assert adapter.handle_message.await_args.args[0].source.profile == "work"
 
 
 @pytest.mark.asyncio

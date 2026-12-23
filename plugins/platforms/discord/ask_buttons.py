@@ -165,9 +165,25 @@ async def _tell(interaction, text: str) -> None:
         logger.info("ask notice not shown: %s", exc)
 
 
+def _paused_notice(source) -> Optional[str]:
+    """The pause notice of the profile that will run this turn: a shared bot's channel can be routed
+    to a profile that is paused on its own, and the runner checks the pause in that profile's home."""
+    from agent.estop import paused_reply
+    from gateway.session_identity import identity_of
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    identity = identity_of(source)
+    if identity is None:
+        return paused_reply()
+    token = set_hermes_home_override(identity.runtime_home)
+    try:
+        return paused_reply()
+    finally:
+        reset_hermes_home_override(token)
+
+
 async def handle_interaction(adapter, interaction) -> None:
     """``on_interaction`` listener: every interaction arrives here, only ``ask:`` buttons are ours."""
-    from agent.estop import paused_reply
     from plugins.platforms.discord.adapter import _unauthorized
 
     match = _CUSTOM_ID.fullmatch(str((interaction.data or {}).get("custom_id") or ""))
@@ -201,7 +217,7 @@ async def handle_interaction(adapter, interaction) -> None:
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
     # While paused the runner refuses a new turn only after the adapter accepted it: ask first.
-    undelivered = paused_reply()
+    undelivered = _paused_notice(event.source)  # the key above pinned its identity
     if undelivered is None:
         try:
             await adapter.handle_message(event)
