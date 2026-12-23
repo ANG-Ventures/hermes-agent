@@ -250,7 +250,8 @@ def remodel_chain_for_child(
     """The parent's chain re-aimed at the child's model (``fallback_providers: auto``).
 
     Each rung keeps its lane (provider, endpoint, credentials) and takes the child's model, when
-    the rung's model is from the child's model vendor. A rung from another vendor (a cross-vendor
+    the rung's model is from the child's model vendor (a slot name such as ``fable`` counts as the id
+    it resolves to). A rung from another vendor (a cross-vendor
     terminal rung such as ``cpa/gpt-6.1-sol``) is kept as-is, so the chain can still leave the
     vendor; so is any rung whose vendor or the child's vendor is unknown. A rung whose full route
     (provider, model, endpoint) is the child's own primary is dropped; ``child_base_url`` is the
@@ -258,6 +259,7 @@ def remodel_chain_for_child(
     same-provider rung on a backup endpoint survives. Order is kept and routes are de-duplicated.
     """
     from hermes_cli.model_normalize import detect_vendor
+    from hermes_cli.model_registry import slot_resolve
 
     rungs = _iter_fallback_entries(list(inherited or []))
     if not rungs:
@@ -265,12 +267,12 @@ def remodel_chain_for_child(
                        "the child runs without fallback", owner)
         return None
     model = str(child_model or "").strip()
-    child_vendor = detect_vendor(model) if model else None
+    child_vendor = detect_vendor(slot_resolve(model)[0]) if model else None
     primary = _entry_identity({"provider": child_provider, "model": model, "base_url": child_base_url})
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for rung in rungs:
-        if child_vendor and detect_vendor(rung["model"]) == child_vendor:
+        if child_vendor and detect_vendor(slot_resolve(rung["model"])[0]) == child_vendor:
             rung = {**rung, "model": model}
         identity = _entry_identity(rung)
         if identity == primary or identity in seen:
