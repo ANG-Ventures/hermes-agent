@@ -137,6 +137,7 @@ def _corpus_turn(data: st.DataObject):
     return history, tail, wire, clean, kind, note
 
 
+@pytest.mark.slow_test(240, reason="30 generated turns, one real agent and store each (0.4-1.8 s on a loaded host)")
 @settings(max_examples=30, derandomize=False)  # one real agent and store per example: bounded for the per-file budget
 @given(data=st.data())
 def test_generated_turns_select_the_current_row_by_identity_only(data: st.DataObject):

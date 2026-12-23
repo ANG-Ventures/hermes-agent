@@ -245,7 +245,7 @@ def test_turn_boundary_anchors_the_relabelled_row_not_a_raw_historical_copy():
     msgs = [{"role": "user", "content": FORGED}, {"role": "assistant", "content": "old"},
             {"role": "user", "content": QUOTED}, {"role": "assistant", "content": "new"}]
     assert response_turn_start_index(msgs[:2], FORGED, {"messages": msgs}) == 3
-    agent = type("A", (), {"_current_turn_id": "t1"})()
+    agent = type("A", (), {"_current_turn_id": "t1", "_current_turn_message_uid": None})()
     assert export_current_turn_boundary(agent, {"messages": msgs}, FORGED)["current_turn_user_idx"] == 2
 
 
