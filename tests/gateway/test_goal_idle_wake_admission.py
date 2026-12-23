@@ -10,7 +10,7 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig
 from gateway.run import GatewayRunner
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
 
@@ -31,7 +31,7 @@ async def test_failed_post_save_reload_refunds_the_recorded_wake(rig):
     await asyncio.to_thread(_quiet_due_goal)
     real_hop = runner._run_in_executor_with_context
     db = await asyncio.to_thread(goals._get_session_db)
-    real_get = db.get_meta_committed
+    real_get = db.state_meta.get_committed
     hops = []
 
     def _locked(*a, **k):
@@ -40,7 +40,7 @@ async def test_failed_post_save_reload_refunds_the_recorded_wake(rig):
     async def hop_then_read_fails(fn, *args):
         result = await real_hop(fn, *args)
         hops.append(fn)
-        db.get_meta_committed = _locked if len(hops) == 1 else real_get   # only the reload's read fails
+        db.state_meta.get_committed = _locked if len(hops) == 1 else real_get   # only the reload's read fails
         return result
 
     runner._run_in_executor_with_context = hop_then_read_fails
@@ -48,7 +48,7 @@ async def test_failed_post_save_reload_refunds_the_recorded_wake(rig):
     try:
         await runner._goal_idle_wake_one(entry, 30, 1)
     finally:
-        db.get_meta_committed = real_get
+        db.state_meta.get_committed = real_get
     await _drain(adapter)
     assert received == []
     state = await asyncio.to_thread(goals.load_goal, "goal-sess")
@@ -175,6 +175,7 @@ async def test_loop_tick_refused_by_a_stop_landing_during_adapter_preparation(ri
     runner._build_process_event_source = lambda evt: rig_source(runner)
     runner._session_key_for_source = lambda source: key
     runner._stop_latched = lambda k: False
+    runner._is_user_authorized_for_source = lambda source: True  # the loop's sender is still allowed
 
     def _arm():
         mgr = loops.LoopManager(session_id=sid)

@@ -314,7 +314,7 @@ def _raising_judge(**_kw):
 
 
 def _gate(task_id):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     task = SimpleNamespace(goal_mode=True, title="goal card", body="")
     return goals.kanban_handoff_rejection(

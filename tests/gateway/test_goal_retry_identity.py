@@ -1,5 +1,5 @@
 """Process incarnation fencing for retry claims."""
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 def test_reused_pid_is_not_live_claimant(monkeypatch):
