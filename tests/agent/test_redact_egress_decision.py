@@ -33,6 +33,7 @@ HARMLESS = {
     "inbox episode in a line": f"key inbox-ack:0a8699e709a9:1798008374:{SHA}, seen twice",
     "pass count": "every sim verdict PASS. SUMMARY calls=12 sim_pass=12 human/live=3/3 ivr/live=0/3",
     "pass count of": "SUMMARY calls=6 sim_pass=3/6.",
+    "pass count, quoted": "the run printed `sim_pass=12` and stopped",
     "lone PASS count": "hooks suite PASS=174, nothing else ran",
     "verdict": "Rerun the 30-min read. PASS = slot was the cause, leave it at Gen4. FAIL means the riser.",
     "verdict quoted": "result lines such as 'PASS = x' and 'calls=12' (13)",
@@ -143,9 +144,17 @@ def _pieces(*sizes: int) -> str:
     # a key cut into pieces after its prefix, the first ones short
     *(f"`{_PREFIX}` {_pieces(*sizes)}" for sizes in ((4,), (3, 5), (8, 8, 8), (4,) * 20)),
     f"`{_PREFIX}` then `abcd` then `{_BODY}`", f"{_PREFIX}\u200b {_BODY}", f"sk-ant-\u200bapi03- {_BODY}",
+    # the same with pieces that could each be a word
+    f"`{_PREFIX}` " + "`abcdefghijklmno` " * 6 + "`pqr` `AA`", f"`{_PREFIX}` " + "`abcdefghijk` " * 8 + "`pqr` `AA`",
+    f"`{_PREFIX}` then `abcd` and `efgh`", f"{_PREFIX} abcdefghijklmno", f"{_PREFIX} abc-def_ghi-jkl",
+    f"{_PREFIX} AbCd eFgH iJkL",
     # a short number or a verdict word under a key that is not a test result's, or beside a login
     "DB_PASS=123", "smtp_pass=12", "DOOR_PASS=3/3", "db_pass = 123", "SIM_PASS=12", "MY_PASS = slot",
     "login bob, PASS=123", "ssh root@box PASS=12",
+    # the same behind a namespace
+    "db.PASS=123", "DB-PASS=123", "db.sim_pass=12", "db-sim_pass=3/3", "db:PASS=12", "db/PASS=12", "$PASS=12",
+    "db.PASS = slot", "set db.PASS=123 on it", "`DB-PASS=123`",
+    "in DB-PASS-API_KEY=local-test-key", "in password-api_key=local-test-key",
     # punctuation that is the value's own
     *(f'{{"{key}": "{_STARS}{tail}"}}' for key in ("password", "api_key") for tail in (":;)", "`", ".", ")")),
     f'DB_PASSWORD="{_STARS}:;)"', f'X_API_KEY="{_STARS})"', f"DB_PASSWORD={_STARS}:;)", f"DB_PASSWORD={_STARS})",

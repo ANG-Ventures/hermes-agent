@@ -1720,11 +1720,14 @@ _VERDICT_WORD_RE = re.compile(rf"[A-Za-z]{{1,5}}{_CLOSERS}")
 _LOGIN_WORD_RE = re.compile(r"(?<![a-z])(?:user(?:name)?|log[io]n|log in|ssh|root|toor|admin|guest|passwd|password)(?![a-z])",
                             re.IGNORECASE)
 _VALUE_ENDS_RE = re.compile(rf"{_CLOSERS}(?:\s|\Z)")
+# What is attached to the left of the name an assignment rule matched: ``db.`` of ``db.PASS=1``, ``DB-`` of ``DB-PASS=1``.
+_KEY_HEAD_RE = re.compile(r"[^\s`'\"(]*\Z")
 _AUTH_SCHEME_RE = re.compile(r"(?:bearer|basic|token|digest)\s+", re.IGNORECASE)
 _VENDOR_PREFIX_ONLY_RE = re.compile(r"sk-ant-[a-z]{2,6}\d{2}-")   # the public prefix with no key after it
-# What reads as prose after it. A key wrapped, spaced or quoted away from its prefix, in however many pieces, has a piece
-# that does not: digits beside letters, or capitals inside a word.
-_PROSE_WORD_RE = re.compile(r"[A-Z]?[a-z]{1,15}|[A-Z]{1,5}|\d{1,3}")
+# What reads as prose after it: no run of 12 key characters, no quoted run of any length, and no word with digits beside
+# letters or capitals inside it. A key wrapped, spaced or quoted away from its prefix, in however many pieces, has one.
+_KEY_RUN_RE = re.compile(r"[A-Za-z0-9_-]{12}|[`'\"][A-Za-z0-9_-]+[`'\"]")
+_PROSE_WORD_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]{1,5}|\d{1,3}")
 _FAKE_VENDOR_KEY_RE = re.compile(rf"sk-ant-(?:{'|'.join(sorted(_PLACEHOLDER_MARKERS))})(\d*)")
 
 
@@ -1736,17 +1739,22 @@ def _is_no_credential(value: str) -> bool:
         m is not None and _PLACEHOLDER_WORDS.issuperset(words) and not _PLACEHOLDER_MARKERS.isdisjoint(words))
 
 
+def _key_head(m) -> str:
+    return _KEY_HEAD_RE.search(m.string, max(0, m.start(1) - 120), m.start(1)).group(0)
+
+
 def _is_no_secret_assignment(m) -> bool:
     """Never under a password's key: people do pick such words, and such punctuation, for one."""
-    return not m.group(2) and not _has_word_bounded_keyword(m.group(1), _PASSWORD_KEY_RE) and _is_no_credential(m.group(3))
+    return (not m.group(2) and _is_no_credential(m.group(3))
+            and not _has_word_bounded_keyword(_key_head(m) + m.group(1), _PASSWORD_KEY_RE))
 
 
 def _is_pass_result(m) -> bool:
     """A test result, not a password, with no login word near it: a count of at most three digits (a PIN has four) under
-    ``PASS`` or ``sim_pass``, the two keys the board writes counts under (``sim_pass=12``, ``3/3``), or ``PASS = slot``, the
-    meaning of a verdict in prose: spaces around the ``=`` and a word of at most five letters."""
+    ``PASS`` or ``sim_pass`` as the whole key, the two the board writes counts under (``sim_pass=12``, ``3/3``), or
+    ``PASS = slot``, the meaning of a verdict in prose: spaces around the ``=`` and a word of at most five letters."""
     name, quote, value = m.group(1), m.group(2), m.group(3)
-    if quote or name not in ("PASS", "sim_pass"):
+    if quote or name not in ("PASS", "sim_pass") or _key_head(m):
         return False
     verdict = re.match(r"PASS\s+=\s", m.group(0)) is not None and _VERDICT_WORD_RE.fullmatch(value) is not None
     return ((verdict or _COUNT_RE.fullmatch(value) is not None)
@@ -1763,8 +1771,9 @@ def _is_inbox_episode(m) -> bool:
 def _is_fake_vendor_key(token: str, text: str) -> bool:
     """A placeholder with the vendor's prefix (``sk-`` + ``ant-fixture123456``), or the prefix alone and only prose after it."""
     if _VENDOR_PREFIX_ONLY_RE.fullmatch(token):
-        return all(_PROSE_WORD_RE.fullmatch(piece) for m in re.finditer(re.escape(token), text)
-                   for piece in re.findall(r"[A-Za-z0-9]+", text[m.end():m.end() + 120]))
+        after = [text[m.end():m.end() + 120] for m in re.finditer(re.escape(token), text)]
+        return not any(_KEY_RUN_RE.search(a) for a in after) and all(
+            _PROSE_WORD_RE.fullmatch(word) for a in after for word in re.findall(r"[A-Za-z0-9]+", a))
     m = _FAKE_VENDOR_KEY_RE.fullmatch(token)
     return m is not None and "1234567890".startswith(m.group(1))
 
