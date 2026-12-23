@@ -4058,7 +4058,8 @@ exec(_STRANDED_SRC)
 # Also held (t_e115e535): a rebase, am or autostash merge in progress (no ref names its autostash); a core.worktree
 # that points elsewhere (status then never looks at this tree); a ref to a blob or tree (N: rev-list skips it) that no
 # remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
-# /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen).
+# /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
+# caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
 _REMOTE_PROOF = r'''import os,sys,subprocess,shutil,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
@@ -4081,7 +4082,7 @@ def git(repo,*args,i=None):
  for r in n:
   if not git(d,'ls-remote','--get-url',r).startswith(G):raise E('unsupported:remote_not_github')
  T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
- N={l.split()[0]for l in git(d,'for-each-ref','--format=%(objectname) %(refname) %(objecttype) %(*objecttype)').splitlines()if' refs/remotes/'not in l and'commit'not in l.split()[2:]}
+ N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
  for r in n:
   try:
    a=[l.split('\t')for l in git(d,'ls-remote',r).splitlines()]
@@ -4138,10 +4139,10 @@ def prove(d):
   if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
   prove(f)
 def lent(p):
- for w in(p.parent.parent,Path('/srv/ci/scratch')):
+ for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
   for s in('*/','*/*/','*/*/*/'):
    for a in(*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')):
-    try:L=os.fsdecode(a.read_bytes()).splitlines()
+    try:L=os.fsdecode(a.read_bytes()).split('\n')
     except FileNotFoundError:continue
     if any((os.path.realpath(a.parents[1]/l.strip('"'))+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
 def busy(p):
@@ -4169,7 +4170,7 @@ except Exception as e:
 
 
 def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False, remote_host=None,
-                         reclaimed=None):
+                         remote_root=None, reclaimed=None):
     """The only Kanban directory deleter: inspect the exact target, then remove.
 
     Board hard-delete may remove only empty workspace/attachment storage. Archive
@@ -4200,7 +4201,8 @@ def remove_workspace_dir(conn, task_id, path, *, worktree_root=None, board=False
             import shlex
             from hermes_cli.kanban_worker_pool import _ssh_argv
             proc = subprocess.run(
-                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))),
+                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))
+                          + (' ' + shlex.quote(remote_root) if remote_root else '')),
                 capture_output=True, text=True, encoding="utf-8", timeout=60, stdin=subprocess.DEVNULL,
                 cwd=_ext.neutral_cwd(),
             )

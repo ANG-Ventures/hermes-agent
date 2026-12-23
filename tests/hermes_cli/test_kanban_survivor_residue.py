@@ -358,21 +358,22 @@ def test_remote_core_worktree_elsewhere_holds(db, tmp_path):
     assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
 
 
-@pytest.mark.parametrize("shape", ["blob", "tree", "annotated_blob"])
+@pytest.mark.parametrize("shape", ["blob", "tree", "annotated_blob", "odd_name"])
 def test_remote_tag_on_unpushed_object_holds_until_pushed(db, tmp_path, shape):
     """t_e115e535: rev-list skips a ref that names no commit, so the commit rule never saw such a tag."""
     ws = remote_ws(tmp_path)
     (ws / "only.txt").write_text("ONLY COPY\n")
     git(ws, "add", "only.txt")
+    name = "x\u00a0commit" if shape == "odd_name" else "keep"  # Prism ace0d9b7823b: str.split() cuts here
     sha = git(ws, "write-tree") if shape == "tree" else git(ws, "rev-parse", ":only.txt")
     git(ws, "rm", "-qf", "only.txt")
-    git(ws, "tag", *(["-a", "-m", "x"] if shape == "annotated_blob" else []), "keep", sha)
+    git(ws, "tag", *(["-a", "-m", "x"] if shape == "annotated_blob" else []), name, sha)
     git(ws, "remote", "add", "two", str(tmp_path / "two.git"))
     git(ws, "init", "-q", "--bare", str(tmp_path / "two.git"))
     assert git(ws, "status", "--porcelain") == ""
     assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
     assert (ws / "code.py").exists() and "a branch, tag or stash has none" in _held(db)
-    git(ws, "push", "-q", "two", "keep")  # control: any one remote advertising it is enough
+    git(ws, "push", "-q", "two", f"refs/tags/{name}")  # control: any one remote advertising it is enough
     assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
 
 
