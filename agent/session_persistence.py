@@ -254,7 +254,7 @@ def _persisted_content_projection(msg: Dict[str, Any], content: Any) -> Any:
     from agent.tool_dispatch_helpers import _multimodal_message_text_projection
 
     _multimodal_projection = _multimodal_message_text_projection(
-        {**msg, "content": content}
+        {**msg, "content": content}  # sidecar-exempt: input of a text projection, never sent
     )
     if _multimodal_projection is not None:
         return _multimodal_projection
@@ -582,7 +582,7 @@ def _db_flush_collect(agent, messages: List[Dict], conversation_history: Optiona
         row = _db_flush_row(agent, msg, ov_idx == msg_idx or msg is pending_cli_message)
         if rewrite_append is not None:
             # The deferred rewrite's row is gone: store exactly the content it would have written.
-            row["content"] = rewrite_append
+            row["content"] = rewrite_append  # sidecar-exempt: deferred rewrite of a user row
         batch_rows.append(row)
         batch_msgs.append(msg)
     if suppressed_superseded_rows:
@@ -768,7 +768,7 @@ class SessionPersistenceMixin:
         if not (isinstance(msg, dict) and msg.get("role") == "user"):
             return
         if _override_replaces_content(msg, msg.get("content"), override):
-            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)
+            msg["content"] = _content_with_turn_override(msg, msg.get("content"), override)  # sidecar-exempt: user row (checked above)
         if timestamp is not None:
             msg["timestamp"] = timestamp
         if platform_id is not None:  # load-bearing for restart drain-window recovery dedup (has_platform_message_id)

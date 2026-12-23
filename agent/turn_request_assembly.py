@@ -184,7 +184,7 @@ def assemble_api_request(
     # (KV-cache reuse on local servers, better cloud cache hits); API copy only.
     for am in api_messages:
         if isinstance(am.get("content"), str):
-            am["content"] = am["content"].strip()
+            am["content"] = am["content"].strip()  # sidecar-exempt: wire copy, the sidecar was substituted before
     _canonicalize_api_tool_calls(api_messages, _tool_args_sort_keys(agent))
 
     # Strip lone surrogates (U+D800-U+DFFF) that some Ollama-served models emit;

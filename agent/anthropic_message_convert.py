@@ -16,6 +16,8 @@ from agent.anthropic_endpoints import (
     _is_third_party_anthropic_endpoint, _model_name_is_deepseek_thinking,
 )
 
+# sidecar-exempt-module: wire conversion of request copies, the sidecar was substituted before
+
 logger = logging.getLogger(__name__)
 
 _THINKING_TYPES = frozenset(("thinking", "redacted_thinking"))

@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 from .dag import SummaryNode
 from .message_content import text_content_for_pattern_matching
 from .sanitize import _contains_sensitive_redaction
-from .tokens import count_message_tokens, count_messages_tokens, count_tokens
+from .tokens import count_messages_tokens, count_stored_message_tokens, count_stored_messages_tokens, count_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +328,11 @@ class CompactionMixin:
             )
         return False
 
+    def is_ingest_cleanup(self, before: List[Dict[str, Any]], after: List[Dict[str, Any]]) -> bool:
+        """True when ``after`` holds the same rows with a secret redacted or a payload replaced by its placeholder.
+        The host then takes it even when it is larger."""
+        return len(before) == len(after) and self._replay_diff_requests_ingest_cleanup(before, after)
+
     def _replay_diff_requests_ingest_cleanup(
         self,
         original_messages: List[Dict[str, Any]],
@@ -353,6 +358,11 @@ class CompactionMixin:
                     return True
             if original_msg.get("content") != replay_msg.get("content") and _contains_sensitive_redaction(
                 replay_msg.get("content")
+            ):
+                return True
+            # The sidecar is what replay sends: a secret can sit in it alone.
+            if original_msg.get("api_content") != replay_msg.get("api_content") and _contains_sensitive_redaction(
+                replay_msg.get("api_content")
             ):
                 return True
             if original_msg.get("tool_calls") != replay_msg.get("tool_calls") and _contains_sensitive_redaction(
@@ -397,7 +407,10 @@ class CompactionMixin:
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 if original_text == replay_text:
-                    continue
+                    # A change in the sidecar alone: the gate above lets only a redaction through.
+                    original_text, replay_text = original_msg.get("api_content"), replay_msg.get("api_content")
+                    if original_text == replay_text or not isinstance(replay_text, str):
+                        continue
                 for marker, label in self._INGEST_CLEANUP_REASON_MARKERS:
                     if marker in replay_text:
                         size = self._describe_externalized_size(replay_text)
@@ -528,7 +541,7 @@ class CompactionMixin:
         selected: list[Dict[str, Any]] = []
         used = 0
         for msg in candidate_raw:
-            msg_tokens = count_message_tokens(msg)
+            msg_tokens = count_stored_message_tokens(msg)  # the summarizer reads the stored content
             if used + msg_tokens > working_leaf_chunk_tokens and selected:
                 break
             selected.append(msg)
@@ -956,7 +969,7 @@ class CompactionMixin:
             source_lookup_chunk = selected_raw_chunk[: last_consumed_raw_pos + 1]
             selected_raw_len = len(source_lookup_chunk)
             remaining_messages = working_messages[leading_anchor_count + selected_raw_len:]
-            source_tokens = count_messages_tokens(source_lookup_chunk)
+            sent_tokens = count_messages_tokens(source_lookup_chunk)  # what leaves the request, not what was summarized
 
             source_lineage_chunk = [
                 message for message in source_lookup_chunk if id(message) not in dependent_reply_message_ids
@@ -973,7 +986,7 @@ class CompactionMixin:
                 depth=0,
                 summary=summary_text,
                 token_count=summary_tokens,
-                source_token_count=source_tokens,
+                source_token_count=count_stored_messages_tokens(source_lookup_chunk),
                 source_ids=source_store_ids,
                 source_type="messages",
                 created_at=time.time(),
@@ -992,7 +1005,7 @@ class CompactionMixin:
             pressure_messages = pressure_messages[:leading_anchor_count] + pressure_remaining_messages
             leaf_compacted_this_turn = True
             leaf_passes += 1
-            estimated_active_tokens = max(0, estimated_active_tokens - source_tokens + summary_tokens)
+            estimated_active_tokens = max(0, estimated_active_tokens - sent_tokens + summary_tokens)
 
             if threshold_full_sweep_active:
                 leading_anchor_count = self._leading_anchor_count(working_messages)

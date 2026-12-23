@@ -45,7 +45,7 @@ def merge_same_role_messages(messages: list[dict[str, Any]]) -> list[dict[str, A
         if content is _UNMERGEABLE:
             merged.append(message)
             continue
-        merged[-1] = {**prev, "content": content}
+        merged[-1] = {**prev, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
         changed = True
     return merged if changed else messages
 

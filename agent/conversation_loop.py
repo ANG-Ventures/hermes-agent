@@ -34,7 +34,7 @@ from agent.surface_switch import (
     identity_line_value, note_inert_pinned_tools, rewrite_identity_line, runtime_host_value,
     stage_surface_switch_note,
 )
-from agent.turn_context import PreflightCompressionTimedOut, build_turn_context
+from agent.turn_context import PreflightCompressionTimedOut, build_turn_context, drop_stale_api_content
 from hermes_cli.observability.shared_metrics_efficiency import record_cache_break, record_prompt_rebuild
 from agent.turn_retry_state import TurnRetryState
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
@@ -164,6 +164,7 @@ def _maybe_inject_run_budget_wrapup(
             msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
         except Exception:
             return False
+    drop_stale_api_content(msg)
     agent._run_budget_wrapup_injected = True
     logger.info(
         "Run budget wrap-up notice injected (budget=%.0fs, elapsed=%.0fs)",

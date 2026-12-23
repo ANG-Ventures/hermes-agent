@@ -443,13 +443,13 @@ def _merge_assistant_into(prev: Dict, msg: Dict) -> bool:
     if isinstance(prev_content, str) and isinstance(new_content, str):
         text_kept = True
         joined = "\n".join(p for p in (prev_content.strip(), new_content.strip()) if p)
-        prev["content"] = joined
+        prev["content"] = joined  # sidecar-exempt: dropped below when the text changed
         # A falsy new_content leaves ``joined`` == prev_content; that is not a rewrite.
         # "") strips to nothing and ``joined`` collapses back to ``prev_content`` unchanged -- that must NOT
         # count as a rewrite (wz-heng, #78063 review).
         content_rewritten = joined != prev_content
     elif not prev_content and new_content is not None:
-        prev["content"] = new_content
+        prev["content"] = new_content  # sidecar-exempt: dropped below when the text changed
         content_rewritten = new_content != prev_content
         text_kept = True
     # Carry reasoning_content from the later turn only if the earlier lacks it (strict thinking
@@ -1320,7 +1320,7 @@ def drop_thinking_only_and_merge_users(
             # alternation, but is safer than raising in a hot path).
             merged.append(m)
         else:
-            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated
+            merged[-1] = {**prev, "content": content}  # copy so caller dicts are never mutated  # sidecar-exempt: wire copy, the sidecar was substituted before
             merges += 1
     if dropped == 0 and merges == 0:
         return messages
@@ -3021,7 +3021,7 @@ def fill_empty_non_final_wire_payload(msg: Dict[str, Any], *, is_final: bool) ->
         return False
     if _msg_has_payload(msg):
         return False
-    msg["content"] = _INTERRUPTED_PLACEHOLDER
+    msg["content"] = _INTERRUPTED_PLACEHOLDER  # sidecar-exempt: wire copy, the sidecar was substituted before
     return True
 
 
@@ -3130,7 +3130,7 @@ def repair_empty_non_final_messages(messages: List[Dict[str, Any]]) -> List[Dict
         # Tool results are checked by their own pairing pass; empty ones are a separate concern.
         if idx != last_idx and isinstance(msg, dict) and msg.get("role") in ("assistant", "user") and not _msg_has_payload(msg):
             # Shallow-copy so stored history / prompt caching stays byte-stable.
-            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})
+            repaired.append({**msg, "content": _INTERRUPTED_PLACEHOLDER})  # sidecar-exempt: wire copy, the sidecar was substituted before
             healed += 1
         else:
             repaired.append(msg)

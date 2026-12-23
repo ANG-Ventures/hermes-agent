@@ -1352,7 +1352,7 @@ def _persist_multimodal_text_parts(result: dict, tool_name: str, tool_call_id: s
         bounded_parts.append(part)
     if not changed:
         return result
-    bounded = {**result, "content": bounded_parts}
+    bounded = {**result, "content": bounded_parts}  # sidecar-exempt: tool-result envelope, not a message
     summary = bounded.get("text_summary")
     # The summary is a subset of the (already spilled) part text: reuse that bounded reference instead
     # of a second persist under the same id, which would overwrite the spill file with the summary.
