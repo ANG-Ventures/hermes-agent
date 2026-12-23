@@ -5,12 +5,27 @@ Standard library and the sibling ``session_rules`` modules only.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from session_rules.turns import (
     ABSORBED_MESSAGE_UIDS, MERGED_TURN_SPANS, STEER_DISPLAY_KIND, TURN_TOKEN,
     message_uid_or_none, turn_row_index, uid_list, user_originated_turn_view,
 )
+
+
+# Fork rule E11 (agent/route_note_ingest.py): a typed ``[Route note:`` is stored relabelled, so the raw prompt a caller
+# passes is relabelled the same way before it is compared with a stored row.
+_ROUTE_NOTE_RE = re.compile(r"\[Route note:", re.IGNORECASE)
+
+
+def _as_stored(content: Any) -> Any:
+    if isinstance(content, str):
+        return _ROUTE_NOTE_RE.sub("[quoted route note:", content)
+    if isinstance(content, list):
+        return [{**part, "text": _as_stored(part["text"])} if isinstance(part, dict) and isinstance(part.get("text"), str)
+                else part for part in content]
+    return content
 
 
 def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> int:
@@ -29,6 +44,7 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any) -> in
     Compaction handoffs must never become the fallback anchor (#80622) — they are reference-only
     scaffolding, not the active ask.
     """
+    user_message = _as_stored(user_message)
     fallback = -1
     for i in range(len(messages) - 1, -1, -1):
         msg = messages[i]
