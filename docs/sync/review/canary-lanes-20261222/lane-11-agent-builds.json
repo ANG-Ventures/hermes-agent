@@ -1,0 +1,76 @@
+[
+  {
+    "id": "BUILDLOOP",
+    "feature": "API-server runs and manual /compress build their agent off the gateway event loop",
+    "nodeids": [
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_an_api_run_builds_its_agent", "existing": false},
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_compress_builds_its_agent", "existing": false},
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_api_run_ended_during_the_build_starts_no_turn", "existing": false},
+      {"id": "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def", "existing": true}
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/platforms/api_server_runs.py::_execute_run",
+        "removed": "the off-loop build: self._create_agent(...) called directly (main before this change)",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_an_api_run_builds_its_agent",
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_api_run_ended_during_the_build_starts_no_turn",
+          "tests/gateway/test_no_agent_construction_on_event_loop.py::test_no_blocking_construction_directly_in_async_def[platforms/api_server_runs.py]"
+        ],
+        "failure": "AssertionError: api_server_runs.py: heavy sync call(s) directly on the event loop"
+      },
+      {
+        "consumer": "gateway/slash_commands_session.py::GatewaySessionCommandsMixin._build_manual_compression_agent",
+        "removed": "the off-loop build: _build_tmp_agent() called directly",
+        "red": true,
+        "red_by": [
+          "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_event_loop_keeps_turning_while_compress_builds_its_agent"
+        ],
+        "failure": "AssertionError: the event loop stood still while /compress built its agent"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "BUILDCANCEL",
+    "feature": "An agent whose build outlives a cancelled hygiene or /compress turn is closed once; the session row stays open",
+    "nodeids": [
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open", "existing": false}
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._build_agent_off_loop",
+        "removed": "the _close_abandoned task",
+        "red": true,
+        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open"],
+        "failure": "Failed: the agent finished after the cancel and was never closed"
+      },
+      {
+        "consumer": "gateway/run_shutdown.py::GatewayShutdownMixin._build_agent_off_loop",
+        "removed": "agent._end_session_on_close = False",
+        "red": true,
+        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_agent_whose_build_was_cancelled_is_closed_once_and_the_session_stays_open"],
+        "failure": "AssertionError: the live session row was ended"
+      }
+    ],
+    "not_covered": []
+  },
+  {
+    "id": "HYGMOVED",
+    "feature": "Session hygiene leaves a session alone when the live entry moved during the build or the summary",
+    "nodeids": [
+      {"id": "tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_hygiene_leaves_a_session_that_moved_alone", "existing": false}
+    ],
+    "consumers": [
+      {
+        "consumer": "gateway/run_turn.py::GatewayTurnMixin._hmwa_hygiene_adopt_transcript",
+        "removed": "the attempt.session_id check",
+        "red": true,
+        "red_by": ["tests/fork_canaries/test_fork_canary_agent_builds_off_loop.py::test_hygiene_leaves_a_session_that_moved_alone[summary]"],
+        "failure": "AssertionError: hygiene pointed the live entry back at the superseded session"
+      }
+    ],
+    "not_covered": []
+  }
+]

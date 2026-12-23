@@ -1414,6 +1414,35 @@ class GatewayShutdownMixin:
             tasks = self._deferred_agent_cleanup_tasks = set()
         self._track_task_in(tasks, asyncio.create_task(_cleanup_when_done()))
 
+    async def _build_agent_off_loop(self, build: Callable[[], Any], *, context: str) -> Any:
+        """Run a throwaway-agent constructor in a worker thread, inside the caller's contextvars.
+
+        The build is visible to the shutdown drain. When the awaiting turn is cancelled mid-build the
+        thread still finishes an agent nobody owns: close it then, never ending the live session row
+        it was bound to."""
+        future = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, build)
+        self._track_deferred_agent_worker(future, None)
+
+        async def _close_abandoned() -> None:
+            try:
+                agent = await asyncio.shield(future)
+            except asyncio.CancelledError:
+                return  # loop shutdown; the build may still be running
+            except Exception as exc:
+                logger.debug("Abandoned agent build (%s) failed: %s", context, exc)
+                return
+            agent._end_session_on_close = False
+            await self._cleanup_agent_resources_off_loop(agent, context=context)
+
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            tasks = getattr(self, "_deferred_agent_cleanup_tasks", None)
+            if tasks is None:
+                tasks = self._deferred_agent_cleanup_tasks = set()
+            self._track_task_in(tasks, asyncio.create_task(_close_abandoned()))
+            raise
+
     async def _finalize_session_off_loop(
         self, *, session_id: Any, platform: str, reason: str, session_key: Optional[str] = None, **extra: Any,
     ) -> None:
