@@ -90,3 +90,13 @@ def test_retarget_moves_a_subscription_and_the_owners_own_row_wins(home):
         rows = sorted((s["task_id"], s["platform"], s["chat_id"])
                       for tid in (moved, kept) for s in kbn.list_notify_subs(conn, tid))
     assert rows == sorted([(moved, "tui", "new"), (moved, "discord", "old"), (kept, "tui", "new")])
+
+
+def test_the_live_board_root_is_the_accounts_native_root(tmp_path, monkeypatch):
+    """Read through the shared deny-list, whose first entry it is; a deployed root must not take its place."""
+    from persistence.sqlite._state import guard
+
+    monkeypatch.setattr(kb, "_LIVE_KANBAN_ROOT_MEMO", None)
+    monkeypatch.setattr("hermes_state._os_account_home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))  # container shape: the deployed root is on the list too
+    assert kb._live_kanban_root() == guard._real_platform_state_root() == (tmp_path / ".hermes").resolve()

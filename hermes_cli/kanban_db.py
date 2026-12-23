@@ -1271,8 +1271,9 @@ def _live_kanban_root() -> Optional[Path]:
     """
     global _LIVE_KANBAN_ROOT_MEMO
     if _LIVE_KANBAN_ROOT_MEMO is None:
-        from persistence.sqlite._state.guard import _real_platform_state_root
-        _LIVE_KANBAN_ROOT_MEMO = (_real_platform_state_root(),)
+        # The shared deny-list names the account's native root first; the storage backend is not imported here.
+        from hermes_state import _production_state_roots
+        _LIVE_KANBAN_ROOT_MEMO = (next(iter(_production_state_roots()), None),)
     return _LIVE_KANBAN_ROOT_MEMO[0]
 
 
