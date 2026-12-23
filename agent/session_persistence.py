@@ -570,8 +570,14 @@ def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any
             else:
                 assert callable(rewrite)
                 written = rewrite(session_id, rows, **lease)
-    except (PruneRowUnresolved, TurnLeaseLost) as exc:  # another writer owns the row or turn
+    except TurnLeaseLost as exc:  # another writer owns the turn
         logger.info("Tool-result rewrite not persisted; the stored row keeps the full body: %s", exc)
+        return 0
+    except PruneRowUnresolved as exc:  # archived, or another writer's row: replay will not send these bytes
+        logger.warning("Tool-result rewrite not persisted; no live row holds the replaced body: %s", exc)
+        content_refs = _db_flush_fork_state(agent)[1]
+        if len(changed) == 1 and (row_id := changed[0][0].get("_db_persisted_row_id")) in content_refs:
+            content_refs[row_id] = changed[0][0].get("content")  # a retry on every later flush would match nothing either
         return 0
     except Exception as exc:  # health: allow BLE001 -- a store failure must not fail the turn; the row keeps its body
         logger.warning("Tool-result rewrite not persisted: %s", exc)

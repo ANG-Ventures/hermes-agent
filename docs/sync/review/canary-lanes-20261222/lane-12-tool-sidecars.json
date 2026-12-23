@@ -122,8 +122,8 @@
     ],
     "consumers": [
       {
-        "consumer": "agent/session_persistence.py::_db_flush_repersist_in_place",
-        "removed": "the 'matched no active row' warning",
+        "consumer": "agent/session_persistence.py::sync_rewritten_tool_rows",
+        "removed": "the 'no live row holds the replaced body' warning",
         "red": true,
         "red_by": ["tests/run_agent/test_steer_persist_cross_turn_prefix.py::test_a_replacement_that_reaches_no_row_is_logged_once"],
         "failure": "AssertionError: a lost sidecar must be visible, and only once"
