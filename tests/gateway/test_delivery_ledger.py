@@ -19,9 +19,8 @@ from pathlib import Path
 
 from gateway import delivery_ledger as dl
 from gateway.run import GatewayRunner
-from persistence.authority.coordination import (
-    OBLIGATION_MAX_ROWS, OBLIGATION_MAX_UNDELIVERED_ROWS, OBLIGATION_RETENTION_SECONDS,
-)
+from persistence.authority.coordination import OBLIGATION_MAX_ROWS, OBLIGATION_RETENTION_SECONDS
+from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS
 from persistence.sqlite.gateway._delivery_ledger import _prune_unlocked
 from persistence_assembly import profile_scope
 from tests.fixtures.storage_holder import raw_holder

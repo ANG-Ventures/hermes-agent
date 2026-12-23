@@ -10,7 +10,7 @@ import pytest
 
 from gateway.config import Platform, PlatformConfig
 from gateway.run import GatewayRunner
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
 

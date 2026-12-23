@@ -13,11 +13,11 @@ from collections.abc import Sequence
 from typing import Any, Callable, Optional, TypeVar
 
 from persistence.authority.coordination import (
-    OBLIGATION_FLOOD_MARKER, OBLIGATION_MAX_ATTEMPTS, OBLIGATION_MAX_ROWS, OBLIGATION_MAX_UNDELIVERED_ROWS,
-    OBLIGATION_RECONNECTED_MARKER, OBLIGATION_RETENTION_SECONDS, OBLIGATION_STALE_AFTER_SECONDS, ClaimedObligation,
-    FailedObligationRow, OwnerStamp, RecordedOwner, RetryCandidate, RetryDue, UndeliveredChat, flood_not_before,
-    is_flood_error, is_unresendable_obligation,
+    OBLIGATION_FLOOD_MARKER, OBLIGATION_MAX_ATTEMPTS, OBLIGATION_MAX_ROWS, OBLIGATION_RECONNECTED_MARKER,
+    OBLIGATION_RETENTION_SECONDS, OBLIGATION_STALE_AFTER_SECONDS, ClaimedObligation, FailedObligationRow, OwnerStamp,
+    RecordedOwner, RetryCandidate, RetryDue, flood_not_before, is_flood_error,
 )
+from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS, UndeliveredChat, is_unresendable
 from sqlite_support import add_column_if_missing
 
 from .._backend import translated
@@ -77,7 +77,7 @@ def _prune_unlocked(conn, now: float) -> None:
         """SELECT obligation_id, state, platform, last_error, attempts FROM delivery_obligations
            WHERE state IN ('failed', 'abandoned')
            ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC""").fetchall()
-        if state == "abandoned" or is_unresendable_obligation(platform, err, attempts)]
+        if state == "abandoned" or is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS)]
     excess = len(terminal) - OBLIGATION_MAX_UNDELIVERED_ROWS
     if excess > 0:
         conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?", [(oid,) for oid in terminal[:excess]])
@@ -87,7 +87,8 @@ def _prune_unlocked(conn, now: float) -> None:
         def _rank(state, platform, err, attempts):
             if state in ("delivered", "abandoned"):
                 return 0 if state == "delivered" else 1
-            return 2 if state == "failed" and is_unresendable_obligation(platform, err, attempts) else 3
+            dead = state == "failed" and is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS)
+            return 2 if dead else 3
         rows = sorted(conn.execute(
             "SELECT obligation_id, state, platform, last_error, attempts, updated_at FROM delivery_obligations"
         ).fetchall(), key=lambda r: (_rank(r[1], r[2], r[3], r[4]), r[5]))

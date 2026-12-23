@@ -7,7 +7,7 @@ from unittest import mock
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 @pytest.fixture

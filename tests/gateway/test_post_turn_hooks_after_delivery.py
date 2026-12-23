@@ -12,7 +12,7 @@ import pytest
 import gateway.platforms.base as base
 from gateway.turn_lease import TurnLeaseTimeoutError
 from tests.gateway.test_turn_lease_flush_window import KEY, _msg, _Rig, _wait_for
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 def _timed_sends(rig):

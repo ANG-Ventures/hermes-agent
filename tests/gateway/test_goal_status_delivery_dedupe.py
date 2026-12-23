@@ -86,7 +86,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     goals._DB_CACHE.clear()
     goals._get_session_db()
@@ -139,7 +139,7 @@ async def test_routine_continuation_notice_is_not_sent_but_continuation_still_qu
     from hermes_cli.goals import GoalManager
 
     GoalManager(entry.session_id).set("finish the lab window")
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "ports not moved yet", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "ports not moved yet", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=_recap(91))
         await _drain(lambda: adapter._pending_messages)
         await asyncio.sleep(0.05)
@@ -153,7 +153,7 @@ async def test_continuation_notice_can_be_turned_back_on(hermes_home):
     from hermes_cli.goals import GoalManager
 
     GoalManager(entry.session_id).set("finish the lab window")
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "ports not moved yet", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "ports not moved yet", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response=_recap(91))
         await _drain(lambda: adapter.sends and adapter._pending_messages)
     assert any("Continuing toward goal" in s["content"] for s in adapter.sends)
@@ -166,7 +166,7 @@ async def test_non_routine_goal_notices_still_sent(hermes_home, verdict, expect)
     from hermes_cli.goals import GoalManager
 
     GoalManager(entry.session_id).set("finish the lab window")
-    with patch("hermes_cli.goals.judge_goal", return_value=(verdict, "acceptance passed", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=(verdict, "acceptance passed", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="all done")
         await _drain(lambda: adapter.sends)
     assert any(expect in s["content"] for s in adapter.sends)
@@ -181,7 +181,7 @@ async def test_budget_pause_notice_still_sent(hermes_home):
     state = mgr.set("tiny goal", max_turns=2)
     state.turns_used = 2
     save_goal(entry.session_id, state)
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "keep going", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "keep going", False, None, False)):
         await runner._post_turn_goal_continuation(session_entry=entry, source=src, final_response="partial")
         await _drain(lambda: adapter.sends)
     assert adapter.sends and "paused" in adapter.sends[0]["content"].lower()

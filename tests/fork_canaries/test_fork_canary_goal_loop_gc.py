@@ -31,7 +31,7 @@ import pytest
 from gateway.config import GatewayConfig, Platform
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
-from hermes_cli import goals, loops
+from hermes_cli.goals.manager import manager as goals, loops
 from hermes_state import SessionDB
 
 FEATURE = "goal-loop-orphan-gc"

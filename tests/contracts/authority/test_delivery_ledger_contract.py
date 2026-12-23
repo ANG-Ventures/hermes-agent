@@ -9,7 +9,6 @@ import pytest
 
 from persistence.authority.coordination import (
     OBLIGATION_FLOOD_MARKER,
-    OBLIGATION_MAX_UNDELIVERED_ROWS,
     OBLIGATION_RECONNECTED_MARKER,
     ClaimedObligation,
     FailedObligationRow,
@@ -17,11 +16,10 @@ from persistence.authority.coordination import (
     RecordedOwner,
     RetryCandidate,
     RetryDue,
-    UndeliveredChat,
     flood_not_before,
     is_flood_error,
-    is_unresendable_obligation,
 )
+from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS, UndeliveredChat, is_unresendable
 
 NOW = 1_800_000_000.0
 OLD = OwnerStamp(pid=11, started_at=111)
@@ -71,9 +69,9 @@ DEAD_CHANNEL = "Unknown Channel 1566981483095261244 (deleted; cached 404 10003)"
 
 
 def test_unresendable_policy():
-    assert is_unresendable_obligation("discord", DEAD_CHANNEL, 0) and is_unresendable_obligation("telegram", "HTTP 500", 3)
-    assert not is_unresendable_obligation("ntfy", DEAD_CHANNEL, 0)
-    assert not is_unresendable_obligation("discord", "HTTP 503: upstream said (deleted; cached 404 10003)", 2)
+    assert is_unresendable("discord", DEAD_CHANNEL, 0, max_attempts=3) and is_unresendable("telegram", "HTTP 500", 3, max_attempts=3)
+    assert not is_unresendable("ntfy", DEAD_CHANNEL, 0, max_attempts=3)
+    assert not is_unresendable("discord", "HTTP 503: upstream said (deleted; cached 404 10003)", 2, max_attempts=3)
 
 
 def test_undelivered_chats_count_failed_and_abandoned_rows_since(backend, scope_a, clock):

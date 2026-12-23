@@ -200,7 +200,7 @@ def test_require_completion_marks_by_session_id_and_pid():
 
 
 def test_goal_wait_barriers_mark_the_process(monkeypatch):
-    import hermes_cli.goals as goals
+    import hermes_cli.goals.manager as goals
     import tools.process_registry as pr_module
 
     calls = []

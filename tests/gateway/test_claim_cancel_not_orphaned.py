@@ -17,7 +17,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from hermes_cli import goals, loops
+from hermes_cli.goals.manager import manager as goals, loops
 from hermes_cli.heartbeat import HeartbeatManager, load_heartbeat
 
 

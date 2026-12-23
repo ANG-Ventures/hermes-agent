@@ -11,7 +11,7 @@ import time
 import pytest
 
 from tests.gateway.test_turn_lease_flush_window import KEY, SESSION_ID, _msg, _Rig, _wait_for
-from hermes_cli import goals, loops
+from hermes_cli.goals.manager import manager as goals, loops
 
 
 @pytest.fixture

@@ -1,0 +1,12 @@
+hermes_cli/goals/manager.py
+gateway/run_notifications.py
+gateway/run_goals.py
+gateway/delivery_ledger.py
+hermes_cli/loops.py
+gateway/run_notifications_ownership.py
+gateway/run_notifications_update.py
+tests/gateway/test_update_command.py
+tests/gateway/test_delivery_ledger.py
+tests/gateway/test_update_streaming.py
+tests/hermes_cli/test_goal_dispatch.py
+tests/hermes_cli/test_load_progress.py

@@ -13,7 +13,6 @@ from persistence.authority.coordination import (
     OBLIGATION_FLOOD_MARKER,
     OBLIGATION_MAX_ATTEMPTS,
     OBLIGATION_MAX_ROWS,
-    OBLIGATION_MAX_UNDELIVERED_ROWS,
     OBLIGATION_RECONNECTED_MARKER,
     OBLIGATION_RETENTION_SECONDS,
     OBLIGATION_STALE_AFTER_SECONDS,
@@ -23,18 +22,18 @@ from persistence.authority.coordination import (
     RecordedOwner,
     RetryCandidate,
     RetryDue,
-    UndeliveredChat,
     flood_not_before,
     is_flood_error,
-    is_unresendable_obligation,
 )
+from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS, UndeliveredChat, is_unresendable
 
 __all__ = ["ObligationLedger"]
 
 
 def _unresendable(row: dict[str, Any]) -> bool:
     return row["state"] == "abandoned" or (
-        row["state"] == "failed" and is_unresendable_obligation(row["platform"], row["last_error"], row["attempts"]))
+        row["state"] == "failed" and is_unresendable(
+            row["platform"], row["last_error"], row["attempts"], max_attempts=OBLIGATION_MAX_ATTEMPTS))
 
 
 def _prune_rank(row: dict[str, Any]) -> int:

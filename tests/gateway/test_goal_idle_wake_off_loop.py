@@ -14,7 +14,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 
 class _Adapter(BasePlatformAdapter):

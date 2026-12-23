@@ -22,7 +22,7 @@ from gateway.session import SessionSource
 
 from tests.gateway.test_discord_dead_channel_cache import _ensure_discord_mock
 from tests.gateway.test_goal_idle_wake_gateway import _Adapter, _drain, rig  # noqa: F401  (fixture)
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 
 _ensure_discord_mock()
 
