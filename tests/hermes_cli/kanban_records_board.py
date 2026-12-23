@@ -51,7 +51,7 @@ def isolate(tmp_path: Path, monkeypatch) -> Path:
 
 
 def switch(home: Path, **modes: str) -> None:
-    lines = "".join(f"  {name}: {mode}\n" for name, mode in modes.items())
+    lines = "".join(f"  {name}: '{mode}'\n" for name, mode in modes.items())
     (home / "config.yaml").write_text(f"records:\n{lines}", encoding="utf-8")
 
 

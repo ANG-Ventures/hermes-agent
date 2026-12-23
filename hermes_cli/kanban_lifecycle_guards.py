@@ -1,7 +1,6 @@
 """Persistent entry guards for lifecycle states with mandatory exit data."""
 from __future__ import annotations
 
-import contextlib
 import re
 import sqlite3
 
@@ -15,28 +14,33 @@ def install(conn: sqlite3.Connection) -> None:
 
 
 def sync_wait_triggers(conn: sqlite3.Connection, enabled: bool) -> None:
-    """Install or drop the ``task_waits`` triggers (``records.waits``; ontology D2).
+    """Install or drop the ``task_waits`` triggers (``records.waits``; ontology D2). Off means absent, not idle.
 
     They cover the writers that bypass the kernel verbs (dashboard, repair, import, an older process): a card that
-    enters ``blocked`` or ``scheduled`` with no open park wait gets an ``unknown`` one, and a card that leaves those
-    statuses has its park waits released. They cannot fail a status write: the insert can violate no constraint.
-    Off means absent, not idle. A receipt that was current stays current across the change."""
-    # Checked on this connection already, and no connection changed the schema since: skip the lookup.
-    state = (enabled, conn.execute("PRAGMA schema_version").fetchone()[0])
-    if getattr(conn, "_hermes_wait_triggers", None) == state:
-        return
-    wanted = _wait_trigger_definitions() if enabled else {}
-    have = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' "
-                             "AND substr(name, 1, 11) = 'tasks_wait_'"))
+    enters ``blocked`` or ``scheduled`` with no open park wait gets an ``unknown`` one, a card that leaves those
+    statuses has its park waits released, and a deleted card's waits go with it. They cannot fail a status write: the
+    insert can violate no constraint. Installing them releases the park waits of cards that left while they were
+    absent; a card parked meanwhile gets its row from slice W1's backfill. A current receipt stays current."""
+    have, tables = {}, set()
+    for kind, name, sql in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE (type = 'trigger' AND substr(name, 1, 11) = 'tasks_wait_') "
+            "OR (type = 'table' AND name IN ('tasks', 'task_waits'))"):
+        if kind == "table":
+            tables.add(name)
+        else:
+            have[name] = sql
+    # A file without the tables is not a migrated board yet: a trigger there would fail every status write.
+    wanted = _wait_trigger_definitions() if enabled and len(tables) == 2 else {}
     if have == wanted:
-        # Remembered only when nothing was changed: the caller can still roll a change back.
-        with contextlib.suppress(AttributeError):
-            conn._hermes_wait_triggers = state  # type: ignore[attr-defined]
         return
     from hermes_cli import kanban_db_connect as kbc
 
     current = kbc._initialization_is_current(conn)
-    _apply(conn, wanted or dict.fromkeys(have))
+    _apply(conn, {**dict.fromkeys(have), **wanted})
+    if wanted:
+        conn.execute("UPDATE task_waits SET state='released', closed_at=CAST(strftime('%s','now') AS INTEGER), "
+                     "evidence='not parked when the triggers were installed' WHERE scope='park' AND state='open' "
+                     f"AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_waits.task_id AND status IN {_PARKED})")
     if current:
         kbc._record_initialization(conn)
 
@@ -62,15 +66,17 @@ def _apply(conn: sqlite3.Connection, definitions: dict) -> None:
     conn.execute("RELEASE lifecycle_guards_install")
 
 
+_PARKED = "('blocked','scheduled')"
+
+
 def _wait_trigger_definitions() -> dict[str, str]:
     now = "CAST(strftime('%s','now') AS INTEGER)"
-    parked = "('blocked','scheduled')"
     definitions = {}
     for name, when in (("insert", "AFTER INSERT ON tasks WHEN "),
                        ("enter", "AFTER UPDATE OF status ON tasks WHEN NEW.status != OLD.status AND ")):
         definitions[f"tasks_wait_{name}"] = f"""
         CREATE TRIGGER tasks_wait_{name}
-        {when}NEW.status IN {parked}
+        {when}NEW.status IN {_PARKED}
           AND NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=NEW.id AND scope='park' AND state='open')
         BEGIN
             INSERT INTO task_waits(task_id, scope, kind, release_by, source, opened_at)
@@ -79,10 +85,17 @@ def _wait_trigger_definitions() -> dict[str, str]:
         """.strip()
     definitions["tasks_wait_leave"] = f"""
         CREATE TRIGGER tasks_wait_leave
-        AFTER UPDATE OF status ON tasks WHEN OLD.status IN {parked} AND NEW.status NOT IN {parked}
+        AFTER UPDATE OF status ON tasks WHEN OLD.status IN {_PARKED} AND NEW.status NOT IN {_PARKED}
         BEGIN
             UPDATE task_waits SET state='released', closed_at={now}, evidence='status:' || NEW.status
             WHERE task_id=NEW.id AND scope='park' AND state='open';
+        END
+        """.strip()
+    definitions["tasks_wait_delete"] = """
+        CREATE TRIGGER tasks_wait_delete
+        AFTER DELETE ON tasks
+        BEGIN
+            DELETE FROM task_waits WHERE task_id=OLD.id;
         END
         """.strip()
     return definitions

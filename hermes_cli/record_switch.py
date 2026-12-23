@@ -8,13 +8,11 @@ shadow   yes                  the old path, and compare
 on       yes                  the rows
 ======== ==================== =============================================
 
-Each name has ONE owner, and only that file is read, as written:
+Read from the board owner's ``config.yaml`` (``kanban_home()``) only, as written: a board is shared by every profile,
+so two profiles must never write one board under different modes.
 
-* :data:`NAMES` (board records) from the board owner's ``config.yaml`` (``kanban_home()``): a board is shared by every
-  profile, so two profiles must never write one board under different modes.
-* :data:`PROFILE_NAMES` (agent-core records, ontology A1) from the ACTIVE profile's ``config.yaml``, resolved per call.
-
-An absent, unreadable or unknown value is ``off``. Re-read when the file changes: no restart needed.
+An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
+1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed.
 """
 from __future__ import annotations
 
@@ -26,19 +24,13 @@ from typing import Any, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-NAMES = (
-    # D1
-    "prs", "reviews", "holds", "decisions", "changes", "close", "links",
-    # D2 (placement: the dispatcher reads task_attrs instead of the card body)
-    "waits", "attrs", "placement", "actors", "landing",
-    # D3
-    "run_workers", "run_claims", "workspaces", "conversations", "card_homes", "owed_wakes",
-    "delegation_units", "executions", "board_refs",
-)
-PROFILE_NAMES = ("lane_facts", "message_origin", "cron_outcome", "cron_occurrences")   # A1
+# The switches the hook tables in kanban_records.py consult. A slice with a new record adds its name here, and its
+# default row in config_defaults.py when its writer lands.
+NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
+         "waits", "attrs", "actors", "landing")                                 # D2
 
 _log = logging.getLogger(__name__)
-_OFF: Mapping[str, Mode] = {name: "off" for name in (*NAMES, *PROFILE_NAMES)}
+_OFF: Mapping[str, Mode] = {name: "off" for name in NAMES}
 _CACHE: dict[str, tuple[Any, Mapping[str, Mode]]] = {}
 
 
@@ -50,10 +42,12 @@ def _parse(section: Any) -> Mapping[str, Mode]:
         return _OFF
     out = dict(_OFF)
     for name, value in section.items():
-        if isinstance(value, bool):   # YAML 1.1 reads a bare on / off as a boolean
-            value = "on" if value else "off"
+        if value is False:   # a bare off
+            value = "off"
         if name in out and value in MODES:
             out[name] = value
+        elif name in out and value is True:
+            _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)
         else:
             _log.warning("records.%s: %r is not a known switch and value; ignored (reads off)", name, value)
     return out
@@ -80,18 +74,13 @@ def _read(path: Path) -> Mapping[str, Mode]:
 
 
 def modes() -> Mapping[str, Mode]:
-    """The board records' switches, from one ``stat`` of the board owner's config."""
+    """Every switch, from one ``stat`` of the board owner's config."""
     from hermes_cli import kanban_db as kb
 
-    found = _read(kb.kanban_home() / "config.yaml")
-    return {name: found[name] for name in NAMES}
+    return _read(kb.kanban_home() / "config.yaml")
 
 
 def mode(name: str) -> Mode:
-    if name in PROFILE_NAMES:
-        from hermes_cli.config import get_config_path
-
-        return _read(get_config_path())[name]
     if name not in NAMES:
         raise KeyError(f"unknown record switch {name!r}")
     return modes()[name]

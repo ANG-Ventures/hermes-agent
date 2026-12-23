@@ -1,4 +1,4 @@
-"""D2 records (slice S01): waits, attributes, actors, landing; and boards shared with code that predates them."""
+"""D2 records (slice S01): the wait triggers and their switch; and boards shared with code that predates them."""
 from __future__ import annotations
 
 import sqlite3
@@ -68,57 +68,51 @@ def test_the_triggers_follow_the_switch_on_a_live_board(home):
         assert _waits(conn, fourth) == []
 
 
-def test_open_close_and_read_waits(home):
-    from hermes_cli import kanban_db_waits as kw
+OPEN, RELEASED = ("park", "unknown", "trigger", "open"), ("park", "unknown", "trigger", "released")
 
+
+@pytest.mark.parametrize("nested", [False, True], ids=["write_txn", "inside a caller's transaction"])
+@pytest.mark.parametrize("before, after, rows", [("off", "shadow", [OPEN]), ("shadow", "off", [])])
+def test_the_first_kernel_write_after_a_switch_change_already_follows_it(home, before, after, rows, nested):
+    rec.switch(home, waits=before)
     kb.init_db()
     with kb.connect_closing() as conn:
-        pr = kw.open_wait(conn, "t_1", scope="park", kind="pr_merged", target="O/R#1")
-        turn = kw.open_wait(conn, "t_1", scope="review", kind="verdict", target="o/r#1", on_actor="apollo")
-        assert [w.target for w in kw.open_waits(conn, "t_1")] == ["o/r#1", "o/r#1"]
-        assert kw.card_turn(conn, "t_1").id == turn and kw.find_open(conn, kind="pr_merged")[0].id == pr
-        assert kw.close_waits(conn, "t_1", state="satisfied", scope="review") == 1
-        assert kw.card_turn(conn, "t_1") is None and [w.id for w in kw.open_waits(conn, "t_1")] == [pr]
-        for bad in (dict(scope="park", kind="verdict", target="o/r#1"), dict(scope="park", kind="time"),
-                    dict(scope="park", kind="nope")):
-            with pytest.raises(kw.WaitRefused):
-                kw.open_wait(conn, "t_1", **bad)
+        tid = kb.create_task(conn, title="ready before the change")
+        rec.switch(home, waits=after)
+        if nested:
+            conn.execute("BEGIN IMMEDIATE")
+            tid = kb.create_task(conn, title="t", initial_status="blocked")
+            conn.execute("COMMIT")
+        else:
+            assert kb.block_task(conn, tid, kind="needs_input", reason="r")
+        assert kb.get_task(conn, tid).status == "blocked" and _waits(conn, tid) == rows
 
 
-def test_attributes_and_requirements(home):
-    from hermes_cli import kanban_db_attrs as ka
-
-    kb.init_db()
-    with kb.connect_closing() as conn:
-        ka.set_attr(conn, "t_1", "requires", "docker", source="flag")
-        ka.set_attr(conn, "t_1", "requires", "gpu", source="skill", strength="soft")
-        ka.set_attr(conn, "t_1", "requires", "docker", source="operator", reason="again")
-        ka.set_attr(conn, "t_1", "host", "ci-box", source="flag")
-        assert ka.requirements(conn, "t_1") == ka.Requirements(("docker",), ("gpu",), "ci-box", (), False)
-        assert ka.read_attrs(conn, "t_1", "requires")[0].source == "operator"
-        assert ka.remove_attr(conn, "t_1", "requires", "docker") == 1
-        assert ka.requirements(conn, "t_1").hard == ()
-
-
-def test_a_d2_read_without_its_table_raises(home):
-    from hermes_cli import kanban_db_attrs as ka
-    from hermes_cli import kanban_db_waits as kw
-    from hermes_cli.kanban_records import RecordsAbsent
-
+def test_waits_of_cards_that_left_or_were_deleted_do_not_stay_open(home):
+    rec.switch(home, waits="shadow")
     db = kb.init_db()
-    rec.make_legacy(db)
-    conn = sqlite3.connect(db)
-    for read in (lambda: kw.open_waits(conn, "t_1"), lambda: kw.find_open(conn), lambda: kw.card_turn(conn, "t_1"),
-                 lambda: ka.read_attrs(conn, "t_1"), lambda: ka.requirements(conn, "t_1")):
-        with pytest.raises(RecordsAbsent):
-            read()
+    with kb.connect_closing() as conn:
+        left, stays, gone = (kb.create_task(conn, title=t, initial_status="blocked") for t in "abc")
+        raw = sqlite3.connect(db)
+        raw.execute("DELETE FROM tasks WHERE id = ?", (gone,))
+        raw.commit()
+        raw.close()
+        assert _waits(conn, gone) == []
+        rec.switch(home, waits="off")
+        assert kb.unblock_task(conn, left)
+        assert _waits(conn, left) == [OPEN]             # off: nobody records it
+        rec.switch(home, waits="shadow")
+        assert kb.block_task(conn, left, kind="needs_input", reason="again")
+        assert _waits(conn, left) == [RELEASED, OPEN] and _waits(conn, stays) == [OPEN]
 
 
-def test_only_a_proof_lets_an_operator_rule():
-    from hermes_cli.kanban_actors import may_rule, resolve
+def test_a_file_without_the_table_gets_no_trigger(home):
+    from hermes_cli.kanban_lifecycle_guards import sync_wait_triggers
 
-    assert may_rule(resolve("apollo"), "token") and not may_rule(resolve("apollo"), "none")
-    assert not may_rule(resolve("unverified:apollo"), "token") and resolve(None).kind == "unknown"
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.execute("CREATE TABLE tasks (id TEXT, status TEXT)")
+    sync_wait_triggers(conn, True)
+    conn.execute("INSERT INTO tasks VALUES ('t', 'blocked')")
 
 
 # --- code that knows nothing of the records ------------------------------------------------------

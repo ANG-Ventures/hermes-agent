@@ -15,7 +15,6 @@ nullable, and two tables that older code reads or writes by position are NOT wid
 One vocabulary for the three designs (the design notes differ; this is what is built):
 
 * switch: ``records.<name>`` = ``off | shadow | on`` (:mod:`hermes_cli.record_switch`)
-* failed read: :class:`RecordsUnreadable`; a missing table: :class:`RecordsAbsent`. Never an empty answer.
 * a card's own PR: ``card_prs.role = 'implements'``; merged is ``end_reason = 'merged'`` at ``ended_at``
 * ``tasks.card_kind`` (``card | delegation_unit``) is D3's; ``work_kind`` is D2's attribute (``code``, ...)
 """
@@ -24,15 +23,7 @@ from __future__ import annotations
 import secrets
 import sqlite3
 import time
-from typing import Any, Optional, TypeVar
-
-
-class RecordsUnreadable(RuntimeError):
-    """The store could not be read (locked, corrupt, cannot be opened). Never reported as an empty answer."""
-
-
-class RecordsAbsent(RecordsUnreadable):
-    """The table, or the row every board must have, does not exist on this board yet."""
+from typing import Optional
 
 
 D1_SQL = """
@@ -129,7 +120,8 @@ CREATE TABLE IF NOT EXISTS close_conditions (
     comment_id  INTEGER
 );
 
--- D1, rows about a PR alone: written and read on the default board only.
+-- D1, rows about a PR alone: written and read on the default board only. A pr_holds row that names a card is that
+-- card's: it is on the card's board and goes where the card goes.
 CREATE TABLE IF NOT EXISTS pr_holds (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     repo         TEXT,              -- a PR hold sets repo and number
@@ -188,7 +180,7 @@ CREATE TABLE IF NOT EXISTS task_waits (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id         TEXT NOT NULL,
     scope           TEXT NOT NULL,   -- park | review | spawn
-    kind            TEXT NOT NULL,   -- kanban_db_waits.KINDS
+    kind            TEXT NOT NULL,   -- pr_merged | ruling | ... | unknown; the list is slice W1's
     target          TEXT,
     on_actor        TEXT,            -- actor id that must act; NULL = clears without a person
     release_by      TEXT NOT NULL,   -- auto | operator | opener
@@ -212,7 +204,7 @@ CREATE INDEX IF NOT EXISTS idx_waits_kind ON task_waits(kind, target) WHERE stat
 CREATE TABLE IF NOT EXISTS task_attrs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id    TEXT NOT NULL,
-    name       TEXT NOT NULL,        -- kanban_db_attrs.NAMES
+    name       TEXT NOT NULL,        -- requires | host | ...; the list is slice P1's
     value      TEXT NOT NULL,
     strength   TEXT NOT NULL DEFAULT 'hard',  -- hard | soft
     source     TEXT NOT NULL,        -- flag | body | inherited | skill | reroute | operator | backfill
@@ -332,7 +324,7 @@ COLUMNS = (
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
-CARD_TABLES = ("card_prs", "review_cycles", "pr_verdicts", "decisions", "close_conditions",
+CARD_TABLES = ("card_prs", "review_cycles", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
                "task_waits", "task_attrs", "run_workers", "owed_wakes")
 
 
@@ -369,9 +361,11 @@ def scrub_local(conn: sqlite3.Connection) -> None:
     """Board export and import: drop what names this machine, its chats or its sessions. An exported board may
     predate the tables."""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    for table in ("run_workers", "workspaces", "owed_wakes", "pr_holds", "pr_changes", "pr_links"):
+    for table in ("run_workers", "workspaces", "owed_wakes", "pr_changes", "pr_links"):
         if table in tables:   # the pr_* rows belong to a default board; an import never lands as one
             conn.execute(f"DELETE FROM {table}")
+    if "pr_holds" in tables:   # a card's hold stays with its card
+        conn.execute("DELETE FROM pr_holds WHERE task_id IS NULL")
     if "home_conversation_id" in _columns(conn, "tasks"):
         conn.execute("UPDATE tasks SET home_kind = NULL, home_conversation_id = NULL, home_actor_id = NULL, "
                      "creator_session_id = NULL")
@@ -381,6 +375,7 @@ def mark_imported(conn: sqlite3.Connection, slug: str) -> None:
     """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board."""
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
+    conn.execute("UPDATE pr_holds SET set_proof = 'imported'")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     source = conn.execute("SELECT board_id FROM board_identity").fetchone()
@@ -388,24 +383,3 @@ def mark_imported(conn: sqlite3.Connection, slug: str) -> None:
     ensure_identity(conn, slug)
     if source is not None:
         conn.execute("UPDATE board_identity SET source_board_id = ?", (source[0],))
-
-
-T = TypeVar("T")
-
-
-def read(conn: sqlite3.Connection, cls: type[T], table: str, tail: str = "", args: tuple = (), **extra: Any) -> list[T]:
-    """``SELECT <fields of cls> FROM table <tail>`` as ``cls`` rows. Columns are named, so a later column is ignored.
-    Raises :class:`RecordsAbsent` / :class:`RecordsUnreadable`; ``[]`` means the table was read and nothing matched."""
-    names = [f for f in cls.__dataclass_fields__ if f not in extra]  # type: ignore[attr-defined]
-    sql = f"SELECT {', '.join(f'{table}.{n}' for n in names)} FROM {table} {tail}"
-    return [cls(**dict(zip(names, tuple(r))), **extra) for r in query(conn, sql, args)]
-
-
-def query(conn: sqlite3.Connection, sql: str, args: tuple = ()) -> list:
-    try:
-        return conn.execute(sql, args).fetchall()
-    except sqlite3.Error as exc:
-        text = str(exc)
-        if "no such table" in text or "no such column" in text:
-            raise RecordsAbsent(f"kanban records: {text} on this board; open it once with current code") from exc
-        raise RecordsUnreadable(f"kanban records: {type(exc).__name__}: {text}") from exc

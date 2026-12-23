@@ -1377,10 +1377,8 @@ def connect(
                 _kb._ensure_status_audit(conn)
                 from hermes_cli.kanban_failure_ownership import migrate
                 migrate(conn)
-                from hermes_cli import record_switch
-                from hermes_cli.kanban_lifecycle_guards import install, sync_wait_triggers
+                from hermes_cli.kanban_lifecycle_guards import install
                 install(conn)
-                sync_wait_triggers(conn, record_switch.mode("waits") != "off")
                 _record_initialization(conn)
             _INITIALIZED_PATHS.add(resolved)
             _kb._install_status_audit_marker(conn)
@@ -2183,6 +2181,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
         conn.execute(f"SAVEPOINT {savepoint}")
         mark = _post_commit_mark(conn)
         try:
+            _kb._krec.before_write(conn)
             yield conn
         except Exception as exc:
             with contextlib.suppress(sqlite3.OperationalError):
@@ -2200,6 +2199,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     try:
         _kb._recheck_pending_operator_gate(conn)
         guarded_before = _kb._recheck_pending_home_session(conn)
+        _kb._krec.before_write(conn)
         yield conn
         if guarded_before is not None:
             _kb._record_pending_foreign_action(conn, guarded_before)

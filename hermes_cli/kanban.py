@@ -5764,12 +5764,6 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
     return cmd_obligation(args)
 
 
-def _cmd_records(args: argparse.Namespace) -> int:
-    from hermes_cli.kanban_records import cmd_records
-
-    return cmd_records(args)
-
-
 def _linear_recover(board: str, *, post=None, token_source=None) -> int:
     import sqlite3
 
@@ -6280,7 +6274,6 @@ _HANDLERS = {
     "notify-repair": _cmd_notify_repair,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
     "gc": _cmd_gc, "home-lint": _cmd_home_lint, "obligation": _cmd_obligation,
-    "records": _cmd_records,
     "reclaim-workspaces": _cmd_reclaim_workspaces, "linear-sync": _cmd_linear_sync,
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,

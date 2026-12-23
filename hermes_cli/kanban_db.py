@@ -2999,7 +2999,7 @@ CREATE TABLE IF NOT EXISTS task_comments (
     cron_job            TEXT,
     cron_execution_id   TEXT,
     cron_receipt_sha256 TEXT,
-    -- Who the author is and how that was proven (kanban_actors); NULL = not recorded.
+    -- Who the author is and how that was proven (slice C1); NULL = not recorded.
     actor_id            TEXT,
     actor_kind          TEXT,
     actor_proof         TEXT,
@@ -6858,14 +6858,10 @@ def create_task(
     no_worker: bool = False,
     signature: Optional[str] = None,
     signature_reuse: bool = True,
-    attrs: Iterable[tuple[str, str]] = (),
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
-
-    ``attrs``: declared card attributes, ``(name, value)`` pairs (``kanban_db_attrs.NAMES``), carried on the
-    ``created`` event for the attribute writer.
 
     ``_fixed_id`` (PRIVATE, internal minters only, see :class:`_FixedTaskId`): mint exactly that id through the
     same policy and transaction, or raise :class:`FixedTaskIdOccupiedError` (nothing written, no random retry).
@@ -7084,9 +7080,6 @@ def create_task(
             print(_notice, file=sys.stderr)
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
-
-    from hermes_cli.kanban_db_attrs import specs as _attr_specs
-    declared_attrs = _attr_specs(attrs)
 
     # Home-session stamp at birth -- the ONE choke point every create path
     # (CLI, kanban tool, swarm, dashboard, library callers) flows through, so
@@ -7578,7 +7571,6 @@ def create_task(
                         **({"pin_sub_reason": pin_sub_reason,
                             "pin_sub_fallback": bool(pin_sub_fallback)}
                            if pin_sub_reason else {}),
-                        **declared_attrs,
                     },
                 )
                 if pin_sub_reason:
@@ -15159,12 +15151,8 @@ def block_task(
     until: Optional[int] = None,
     require_unclaimed_ready: bool = False,
     loop_breaker: bool = True,
-    waits: Iterable[str] = (),
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
-
-    ``waits``: what the card waits for, ``kind:target`` specs (``kanban_db_waits.parse_spec``), carried on the
-    event for the wait writer. A spec that does not parse refuses the block.
 
     ``loop_breaker=False``: the caller already decided this block from its own
     ledger (the placement re-route, t_ecfd5591 F1), so a recurrence never
@@ -15237,8 +15225,6 @@ def block_task(
             until = validate_wake_at(until)
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
-    from hermes_cli.kanban_db_waits import specs as _wait_specs
-    declared_waits = _wait_specs(waits)
     recurrences = 0
     with write_txn(conn):
         cur_row = conn.execute(
@@ -15284,7 +15270,7 @@ def block_task(
             )
             _append_event(conn, task_id, "scheduled", {
                 "reason": reason, "kind": "deferred", "until": int(until),
-                "source_status": parked_from, **declared_waits,
+                "source_status": parked_from,
             }, run_id=run_id)
             return True
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
@@ -15315,7 +15301,7 @@ def block_task(
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True, **declared_waits,
+                "kind": kind, "reason": reason, "classified_in_place": True,
             })
             return True
         source_status = (
@@ -15369,7 +15355,6 @@ def block_task(
                     "reason": reason,
                     "kind": kind,
                     "source_status": source_status,
-                    **declared_waits,
                 },
                 run_id=run_id,
             )
@@ -15518,7 +15503,6 @@ def block_task(
                     "kind": kind,
                     "recurrences": recurrences,
                     "source_status": source_status,
-                    **declared_waits,
                 },
                 run_id=run_id,
             )
@@ -19548,11 +19532,8 @@ def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None,
     wake_at: Optional[int] = None,
-    waits: Iterable[str] = (),
 ) -> bool:
-    """Park until a validated wake time, atomically with ending the run. ``waits``: as :func:`block_task`."""
-    from hermes_cli.kanban_db_waits import specs as _wait_specs
-    declared_waits = _wait_specs(waits)
+    """Park until a validated wake time, atomically with ending the run."""
     if wake_at is not None:
         wake_at = validate_wake_at(wake_at)
     with write_txn(conn):
@@ -19581,8 +19562,7 @@ def schedule_task(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
         _append_event(conn, task_id, "scheduled",
-                      {"reason": reason, "source_status": parked_from, "until": wake_at, **declared_waits},
-                      run_id=run_id)
+                      {"reason": reason, "source_status": parked_from, "until": wake_at}, run_id=run_id)
         return True
 
 # Scheduled cards with no timed wake (``next_eligible_at IS NULL``) wait on a

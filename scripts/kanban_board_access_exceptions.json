@@ -55,64 +55,12 @@
    "reason": "the SQLite store, split out of kanban_db.py",
    "approved": "legacy-baseline"
   },
-  "hermes_cli/kanban_actors.py": {
-   "reason": "the SQLite store: comment actor columns",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_board_ref.py": {
-   "reason": "the SQLite store: board identity",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_card_state.py": {
-   "reason": "the SQLite store: close kind and landing",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_db_attrs.py": {
-   "reason": "the SQLite store: task_attrs",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_db_waits.py": {
-   "reason": "the SQLite store: task_waits",
-   "approved": "t_f9dcfae5"
-  },
   "hermes_cli/kanban_records.py": {
-   "reason": "the SQLite store: record read functions and the kernel hook fan-out",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_records_close.py": {
-   "reason": "the SQLite store: close_conditions",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_records_decisions.py": {
-   "reason": "the SQLite store: decisions",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_records_pr_state.py": {
-   "reason": "the SQLite store: pr_holds, pr_changes, pr_links",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_records_prs.py": {
-   "reason": "the SQLite store: card_prs",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_records_reviews.py": {
-   "reason": "the SQLite store: review_cycles, pr_verdicts",
+   "reason": "the SQLite store: the kernel hook fan-out and its savepoint",
    "approved": "t_f9dcfae5"
   },
   "hermes_cli/kanban_records_schema.py": {
    "reason": "the SQLite store: schema of the typed card records",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_run_workers.py": {
-   "reason": "the SQLite store: run_workers",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_wakes.py": {
-   "reason": "the SQLite store: owed_wakes",
-   "approved": "t_f9dcfae5"
-  },
-  "hermes_cli/kanban_workspaces.py": {
-   "reason": "the SQLite store: workspaces",
    "approved": "t_f9dcfae5"
   }
  },
