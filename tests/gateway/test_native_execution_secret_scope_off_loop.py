@@ -10,6 +10,8 @@ from gateway.session_authority import initialize_session_authority
 from gateway.session_results import execution_result
 from tests.waiting import async_wait_until
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # about upstream's durable chat FIFO
+
 CHAT = '15551234567@s.whatsapp.net'
 
 

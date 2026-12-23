@@ -16,6 +16,7 @@ _FRAME = {"type": "passthrough_forward", "bufferId": "b1", "forward": {
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_relayed_modal_admitted_only_with_reader_proof(tmp_path, monkeypatch):
     import gateway.run as gr
     from gateway.config import GatewayConfig, Platform, PlatformConfig

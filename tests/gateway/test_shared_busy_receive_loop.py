@@ -12,6 +12,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent
 
+pytestmark = pytest.mark.usefixtures('durable_chat_queue')  # about upstream's durable chat FIFO
+
 
 class Adapter(BasePlatformAdapter):
     def __init__(self):
