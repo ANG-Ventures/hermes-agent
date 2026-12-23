@@ -1105,3 +1105,31 @@ def test_t9q_terminal_consumed_file_is_deleted_without_reprocess(tmp_path: Path)
         signal_restart=lambda: pytest.fail("terminal request signaled"),
     ) == 0
     assert not any(coordinator.requests_dir.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_reports", [False, True])
+async def test_leader_wait_for_a_peer_is_bounded(tmp_path: Path, monkeypatch, peer_reports: bool) -> None:
+    """A peer armed on disk whose owning task died never reports delivery. The leader waits its
+    window out and still restarts; a peer that does report releases it at once."""
+    import gateway.deferred_restart as module
+
+    monkeypatch.setattr(module, "PEER_DELIVERY_TIMEOUT_S", 60.0 if peer_reports else 0.2, raising=False)
+    keys = ("agent:main:telegram:dm:1", "agent:main:telegram:dm:2")
+    coordinator = DeferredRestartCoordinator(tmp_path, boot_id="11:22")
+    for index, key in enumerate(keys):
+        submit_deferred_restart(tmp_path, session_key=key, handoff="h", boot_id="11:22",
+                                intent_ts=10.0, request_id=f"req-{index}")
+        assert coordinator.arm_for_session(key, consume_breadcrumb=lambda _k: True) == "armed"
+    signals: list[str] = []
+    task = coordinator.schedule_armed(
+        keys[0], delivery_event=asyncio.Event(), delivery_timeout=0.0,
+        record_replay=lambda req: None, mark_self=lambda req: None,
+        signal_restart=lambda: signals.append("signal"),
+    )
+    if peer_reports:
+        await asyncio.sleep(0.2)
+        assert signals == []
+        coordinator._delivery_ready.add("req-1")
+    assert await asyncio.wait_for(task, timeout=10.0) == "signaled"
+    assert signals == ["signal"]
