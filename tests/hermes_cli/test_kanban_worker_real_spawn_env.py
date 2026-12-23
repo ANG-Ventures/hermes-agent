@@ -8,6 +8,7 @@ is a real process started by the real ``_default_spawn``; only its program is a 
 import json
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -17,8 +18,11 @@ from hermes_cli import kanban_host_capabilities as khc
 from hermes_cli import kanban_worker_hosts as kwh
 from hermes_cli.kanban_worker_pool import PoolHost
 
+REPO = Path(__file__).resolve().parents[2]
+
 _STUB = """
 import json, os, sys
+sys.path.insert(0, @REPO@)  # the pinned test environment has no installed hermes_cli
 from hermes_cli.cli_agent_setup_mixin import kanban_worker_in_process
 out = sys.argv[1]
 with open(out + ".tmp", "w", encoding="utf-8") as f:
@@ -30,7 +34,7 @@ os.replace(out + ".tmp", out)
 @pytest.mark.platforms("linux", "macos")
 def test_the_real_spawn_carries_placement_lease_and_capabilities(tmp_path, monkeypatch):
     stub, out = tmp_path / "stub.py", tmp_path / "seen.json"
-    stub.write_text(_STUB, encoding="utf-8")
+    stub.write_text(_STUB.replace("@REPO@", repr(str(REPO))), encoding="utf-8")
     workspace = tmp_path / "ws"
     workspace.mkdir()
     monkeypatch.setattr(kbd, "_resolve_hermes_argv", lambda: [sys.executable, str(stub), str(out)])
