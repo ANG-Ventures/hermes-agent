@@ -4294,7 +4294,8 @@
       "agent/turn_interrupt_exit.py",
       "gateway/queue_mgmt.py",
       "gateway/run_agent_cache.py",
-      "gateway/run_turn.py"
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py"
     ],
     "why": "Upstream moved the interrupt exit and the steer drain in parity slice 3 (lane 35). A steer dropped, doubled beside a queued copy, or handed back after a Stop shows only in chat. Stop also leaves background units and processes running (ruling R3-5).",
     "lifecycle": "fork-permanent",
