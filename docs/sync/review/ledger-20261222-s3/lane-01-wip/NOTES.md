@@ -39,5 +39,5 @@ cli_target 6/2, cards 11 failed/21 passed. Cause unknown; compare against a base
 
 ## Helpers here
 standins.py.txt (scaffold stand-ins, never commit), t.sh.txt, all.sh.txt (test runners; paths are ci-box's),
-other-tests.patch (apply with -p1 after s#repo/## and s#scaf/##).
+other-tests.patch (git apply on the staged merge).
 Prepass tip read: 8bab25f6073c (only the brief's scaffold paragraph changed).
