@@ -179,3 +179,34 @@ Also run after the rerun: test_skill_parse_cache.py 7 passed, test_background_re
 1 tests/agent/test_compaction_voice_transcript.py 2 failed, 1 warning in 2.62s
 0 tests/agent/test_compression_busy_steer_anchor.py 5 passed in 0.82s
 ```
+
+## Run 2 (msa2-4), parked on the operator's order (Studio overloaded)
+
+Files done: all 24, unchanged since run 1. Files left to resolve: none.
+Done in this run: staged the merge again (fingerprint cfc9b604f4d8 matches), copied this branch's files in, ran the
+scaffold (823 files filled) and `uv sync` with uv 0.13.5. Read the diff from the conflicted text to the resolved text
+for the product and test files (part of tools/skills_tool.py and tools/skill_usage.py was cut from the output and not
+read). Found nothing to change.
+Tests run in this run: tests/agent/test_memory_provider.py, rc 0, 67 passed. Nothing else.
+
+Left:
+1. Test files that name the lane's modules: 418 by a search for the dotted module names, plus 12 that only run 1's list
+   had. Run 1 has a result for 116 files. The other files have not run and the reds in "rest" are not triaged.
+2. For each red, compare with the same file on the base 3307790714c3 and with the other lanes' branches laid over the scaffold.
+3. The pre-push checks pasted in the ledger, then lane-22.md and lane-22.json, then ONE commit on 3307790714c3 as parity/s3/lane-22.
+
+Host note: on msa2-4 the test gate waited its full 300 s (admission saturated on memory) before a 4 s test. At that rate
+the remaining files do not fit in a run; use a host with free memory.
+
+Runner used (tree, test file, log folder):
+
+```
+#!/bin/bash
+# one.sh <tree> <testfile> : one gated, hermetic single-file run
+T="$1"; F="$2"; H=$(mktemp -d /Volumes/fleet-scratch/workspaces/default/t_7d0240b4/w/home.XXXXXX)
+cd "$T" || exit 9
+O=$(TEST_GATE_NO_CACHE=1 timeout 600 /home/ace/.hermes/scripts/test-gate --local env -u HERMES_HOME -u HERMES_KANBAN_TASK -u HERMES_KANBAN_DB -u HERMES_KANBAN_WORKSPACE -u HERMES_KANBAN_BOARD -u HERMES_KANBAN_RUN_ID -u HERMES_KANBAN_EXIT_FILE HOME="$H" TZ=UTC "$T/.venv/bin/python" -m pytest -q -p no:cacheprovider --tb=short "$F" 2>&1); rc=$?
+N=$(echo "$F" | tr '/' '_'); mkdir -p "$3"; printf '%s\n' "$O" > "$3/$N.log"
+echo "$rc $F $(printf '%s\n' "$O" | grep -E '^(=+ )?[0-9]+ (passed|failed|skipped|error|xfailed|deselected)|no tests ran' | tail -1)"
+rm -rf -- "$H"
+```
