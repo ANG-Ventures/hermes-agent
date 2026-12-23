@@ -31,13 +31,18 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore
-from hermes_state import SessionDB
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401
 
 _STT = "speech.transcription.transcriber.transcribe_audio"
 _LOCAL = "speech.transcription.transcriber.transcribe_audio_local_fallback"
 _NO_LOCAL = {"success": False, "transcript": "", "error": "No installed local STT backend is available."}
 _PLACEHOLDER = "(The user sent a message with no text content)"
 _NOT_READY = {"success": False, "transcript": "", "error": "Connection error: Connection refused"}
+
+
+def _heard(words, clip):
+    """The model's text for a transcribed clip: the words, then the clip's path (upstream 82d8fa1fee2)."""
+    return f'"{words}"\n[User sent audio: /cache/audio/{clip}.ogg]'
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +96,7 @@ async def test_not_ready_service_is_retried_and_transcript_reaches_model_once():
         text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, ["/cache/audio/a.ogg"])
     assert stt.calls == ["/cache/audio/a.ogg"] * 2
     assert transcripts == ["turn on the porch light"]
-    assert text == '"turn on the porch light"'
+    assert text == _heard("turn on the porch light", "a")
     assert "could not be transcribed" not in text
 
 
@@ -113,7 +118,7 @@ async def test_successful_retry_records_and_echoes_exactly_once():
                 event, _Adapter(), event.source, event.text, log_context="t", metadata=None,
             )
     assert stt.calls == ["/cache/audio/a.ogg"] * 3
-    assert tx == ["hello"] and text == '"hello"'
+    assert tx == ["hello"] and text == _heard("hello", "a")
     assert len(sent) == 1 and "hello" in sent[0]
 
 
@@ -256,7 +261,7 @@ async def test_order_and_dedupe_preserved_across_a_retry():
         text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, paths)
     assert stt.calls == ["/cache/audio/a.ogg", "/cache/audio/a.ogg", "/cache/audio/b.ogg"]
     assert transcripts == ["first", "second"]
-    assert text == '"first"\n\n"second"'
+    assert text == _heard("first", "a") + "\n\n" + _heard("second", "b")
 
 
 @pytest.mark.asyncio
@@ -270,8 +275,8 @@ async def test_concurrent_events_retry_independently():
     with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=_NO_LOCAL):
         (tx, txs), (ty, tys) = await asyncio.gather(
             runner._transcribe_pending_audio_event_once(ex), runner._transcribe_pending_audio_event_once(ey))
-    assert (tx, txs) == ('"from x"', ["from x"])
-    assert (ty, tys) == ('"from y"', ["from y"])
+    assert (tx, txs) == (_heard("from x", "x"), ["from x"])
+    assert (ty, tys) == (_heard("from y", "y"), ["from y"])
     assert stt.calls.count("/cache/audio/x.ogg") == 2 and stt.calls.count("/cache/audio/y.ogg") == 3
 
 
@@ -358,7 +363,7 @@ async def test_restart_replayed_textless_voice_reaches_model_input_after_retry(t
                                   stt_enabled=True)
     runner.adapters = {}
     store = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    store._db = SessionDB(db_path=tmp_path / "state.db")
+    store._db = storage_handle(tmp_path)
     runner.session_store = store
     runner._has_setup_skill = lambda: False
     runner._should_echo_stt_transcripts = lambda: False
@@ -397,7 +402,7 @@ async def test_urllib_5xx_and_model_still_loading_are_retried(error):
     with patch(_STT, side_effect=stt), patch(_LOCAL, return_value=_NO_LOCAL):
         text, transcripts = await runner._enrich_message_with_transcription(_PLACEHOLDER, ["/cache/audio/a.ogg"])
     assert stt.calls == ["/cache/audio/a.ogg"] * 2
-    assert transcripts == ["open the garage"] and text == '"open the garage"'
+    assert transcripts == ["open the garage"] and text == _heard("open the garage", "a")
 
 
 @pytest.mark.asyncio

@@ -40,7 +40,7 @@ class Peer(BaseHTTPRequestHandler):
         elif SUBAGENT in system:
             reply = ('LEAF_FINAL', None) if answered else (None, ('terminal', {'command': self.server.command}))
         else:
-            reply = ('PARENT_DONE', None) if answered else (None, ('delegate_task', {'tasks': [{'goal': 'CHILD_GOAL'}]}))
+            reply = ('PARENT_DONE', None) if answered else (None, ('delegate_task', {'tasks': [{'goal': 'CHILD_GOAL', 'role': 'orchestrator'}]}))
         content, call = reply
         message = {'role': 'assistant', 'content': content}
         if call:

@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from gateway.run_turn_prepare import RouteOrigin
+
 LAUNCH = {'model': 'm', 'provider': 'custom', 'base_url': 'http://127.0.0.1:9/v1'}
 
 
@@ -55,9 +57,11 @@ def test_overlapping_turns_each_build_their_agent_with_their_own_service_tier(tm
     }
     monkeypatch.setattr(session_policy, 'policy_for_source', lambda runner, source: policies[source.chat_id])
     runner = SimpleNamespace(
-        _provider_routing={}, _peek_session_state=lambda key: None, _prefill_messages=None, _session_db=None,
+        _provider_routing={}, _peek_session_state=lambda key: None,
+        _resolve_session_key_or_none=lambda source, key: key, _prefill_messages=None, _session_db=None,
         _refresh_fallback_model=lambda: None, session_authority=SimpleNamespace(profile_id=str(tmp_path)),
-        _resolve_session_agent_runtime=lambda **kw: ('m', {'provider': 'custom'}))
+        _resolve_session_agent_runtime=lambda **kw: ('m', {'provider': 'custom'}, RouteOrigin()))
+    runner._switch_announce_enabled = lambda config: False
     runner._resolve_turn_agent_config = lambda *a, **k: GatewayRunner._resolve_turn_agent_config(runner, *a, **k)
     built, resolved, release = {}, threading.Event(), threading.Event()
 
@@ -86,7 +90,7 @@ def test_overlapping_turns_each_build_their_agent_with_their_own_service_tier(tm
             errors.append(exc)
     worker = threading.Thread(target=run_fast)
     worker.start()
-    assert resolved.wait(10)
+    assert resolved.wait(10), errors
     with pytest.raises(_Built):
         make('normal', False)._run_sync_scoped()
     release.set()

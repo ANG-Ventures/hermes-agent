@@ -476,11 +476,12 @@ async def test_wedged_marker_writer_unblocks_stop_and_finalizer_and_reconciles(
 
     adapter_saw_scheduled_before_wait: list[bool] = []
     new_followup = MessageEvent(text="follow-up during wait", source=source)
-    discard_ran = asyncio.Event()
+    interrupted = asyncio.Event()
+    stale = MessageEvent(text="stale", source=source)
 
     class _FastAdapter:
         def __init__(self) -> None:
-            self._pending_messages: dict[str, Any] = {key: MessageEvent(text="stale", source=source)}
+            self._pending_messages: dict[str, Any] = {key: stale}
 
         async def interrupt_session_activity(self, session_key, chat_id):
             pending_now = cast(Any, runner)._pending_durable_cleanups
@@ -491,13 +492,16 @@ async def test_wedged_marker_writer_unblocks_stop_and_finalizer_and_reconciles(
                 and not release_save.is_set()
                 and not any(w[0] for _, w in pending_now.values())
             )
+            # No await runs between here and the bounded wait, so the waiter below resumes inside it.
+            interrupted.set()
 
         def get_pending_message(self, session_key):
-            discard_ran.set()
             return self._pending_messages.pop(session_key, None)
 
     fast_adapter = _FastAdapter()
     runner.adapters[source.platform] = cast(Any, fast_adapter)
+    # The fork's deferred self-restart also leaves a task behind a released slot; not under test here.
+    runner._arm_deferred_restart_after_release = lambda *a, **k: None  # type: ignore[method-assign]
     runner._turn_leases = SessionTurnLeaseRegistry()
     event1 = MessageEvent(text="wedged", source=source)
     state = runner._session_state(key)
@@ -514,7 +518,7 @@ async def test_wedged_marker_writer_unblocks_stop_and_finalizer_and_reconciles(
         assert entered_save.is_set()
 
         async def _queue_followup_during_wait() -> None:
-            await asyncio.wait_for(discard_ran.wait(), timeout=2.5)
+            await asyncio.wait_for(interrupted.wait(), timeout=2.5)
             # Proves /stop is still inside await_bounded_durable_cleanup (not already done)
             # when the new human follow-up arrives, so reverting the ordering fails RED.
             assert not stop_task.done()
@@ -532,6 +536,8 @@ async def test_wedged_marker_writer_unblocks_stop_and_finalizer_and_reconciles(
         await asyncio.wait_for(followup_task, timeout=2.5)
         assert adapter_saw_scheduled_before_wait == [True]
         assert fast_adapter._pending_messages.get(key) is new_followup
+        # The fork's /stop holds what was queued before it instead of dropping it (R3-5, spec D14).
+        assert state.conversation.held_queue == [stale]
         assert runner._running_agents.get(key) is None
         assert len(runner._background_tasks) == 1
         pending = cast(Any, runner)._pending_durable_cleanups

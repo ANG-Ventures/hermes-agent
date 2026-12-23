@@ -96,7 +96,8 @@ async def test_setup_stream_consumer_gates_on_reasoning(monkeypatch, show_reason
     ctx = SimpleNamespace(
         mute_notification_reply=False, streaming_tts_consumer_holder=[None], user_config={},
         resolve_display_setting=lambda *_a: None, scheduled_heartbeat=False,
-        interim_assistant_messages_enabled=False,
+        interim_assistant_messages_enabled=False, mute_interim_messages=False, human_engaged=False,
+        persist_user_display_kind=None,
         source=SessionSource(platform=platform, chat_id="42", chat_type="dm"),
         _status_thread_metadata=None, progress_queue=None, event_message_id=None,
         _run_still_current=lambda: True, stream_consumer_holder=[None],

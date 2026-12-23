@@ -195,15 +195,15 @@ class TestInvalidSignatureWarningThrottle:
             with caplog.at_level(_logging.WARNING, logger=_wh.logger.name):
                 for _ in range(8):
                     resp = await _bad_post(cli)
-                    assert resp.status == 401
+                    assert resp.status == 404  # as an unknown route: no route-name enumeration
                 assert _warn_count() == 1, 'burst must warn exactly once'
 
                 fake['t'] += 1800
                 resp = await _bad_post(cli)
-                assert resp.status == 401
+                assert resp.status == 404  # as an unknown route: no route-name enumeration
                 assert _warn_count() == 1, 'within interval must not re-warn'
 
                 fake['t'] += 1801
                 resp = await _bad_post(cli)
-                assert resp.status == 401
+                assert resp.status == 404  # as an unknown route: no route-name enumeration
                 assert _warn_count() == 2, 'after interval must re-warn once'

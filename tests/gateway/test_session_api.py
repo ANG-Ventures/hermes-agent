@@ -1505,7 +1505,7 @@ async def test_session_sse_keeps_a_thread_event_whose_put_lands_after_the_run_re
             self.loop = _LateLoop(self.loop)
 
     monkeypatch.setattr(api_mod, "_SessionEventQueue", _LateQueue)
-    session_id = session_db.create_session("late-put-session", "api_server")
+    session_id = seed_session(session_db, "late-put-session", "api_server")
 
     def fake_create_agent(**kwargs):
         interim = kwargs["interim_assistant_callback"]
@@ -1559,7 +1559,7 @@ async def test_session_sse_disconnect_during_flush_keeps_the_completed_reply(ada
             await super().flush()
 
     monkeypatch.setattr(api_mod, "_SessionEventQueue", _LateQueue)
-    session_id = session_db.create_session("flush-disconnect-session", "api_server")
+    session_id = seed_session(session_db, "flush-disconnect-session", "api_server")
     go = threading.Event()
     writes = {"count": 0}
 

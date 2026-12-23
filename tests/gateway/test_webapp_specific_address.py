@@ -64,6 +64,7 @@ def _this_machines_address():
     return lan_address()
 
 
+@pytest.mark.real_connect_ok(reason="lan_address() connects a UDP socket to learn this host's address; no packet is sent")
 def test_a_gateway_bound_to_its_own_address_serves_it_behind_sign_in_and_native_clients_over_loopback(tmp_path):
     from hermes_cli.gateway_runtime import _endpoint
 
@@ -123,6 +124,7 @@ def test_an_interface_broadcast_is_not_served_as_a_machine_address(tmp_path):
     assert report["native_session_list"] is True
 
 
+@pytest.mark.real_connect_ok(reason="lan_address() connects a UDP socket to learn this host's address; no packet is sent")
 def test_a_busy_loopback_port_refuses_the_address_too_and_leaves_nothing_listening_there(tmp_path):
     address = _this_machines_address()
     if address is None:
@@ -137,6 +139,7 @@ def test_a_busy_loopback_port_refuses_the_address_too_and_leaves_nothing_listeni
     assert report["native_session_list"] is True
 
 
+@pytest.mark.real_connect_ok(reason="lan_address() connects a UDP socket to learn this host's address; no packet is sent")
 def test_without_a_sign_in_provider_the_address_is_refused_like_a_wildcard_and_both_sockets_closed(tmp_path):
     address = _this_machines_address()
     if address is None:

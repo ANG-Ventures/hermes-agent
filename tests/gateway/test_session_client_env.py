@@ -464,6 +464,9 @@ def idle_owner(monkeypatch):
         def _running_agent_count(self):
             return 0
 
+        def _active_compaction_count(self):
+            return 0
+
     runner = Runner()
     monkeypatch.setattr(runner, '_active_cron_job_count', lambda: 0)
     monkeypatch.setattr(runner, '_active_api_run_count', lambda: 0)

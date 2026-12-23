@@ -99,6 +99,7 @@ def test_a_row_restores_the_origin_its_identity_names():
         assert read(other) is None, other
 
 
+@pytest.mark.usefixtures("durable_chat_queue")
 @pytest.mark.asyncio
 async def test_a_pre_upgrade_watch_notification_retry_is_acknowledged(tmp_path, monkeypatch):
     """A watch notification an older build admitted (its producer named no origin) and retried after
@@ -188,10 +189,11 @@ async def test_a_follow_up_after_a_wake_reads_its_own_origin(monkeypatch, tmp_pa
         after = turn_origin()
     finally:
         runner._clear_session_env(tokens)
-    # The steer runs first; the queued message keeps its place right behind it (_merge_leftover_steer).
-    expected = [("[process done]", "process_notification"), ("typed after last tool", None)]
-    if queued is not None:
-        expected.append(("queued " + queued, "delegation_result" if queued == "wake" else None))
+    # Person-first order (slice 2 ruling): the steer runs before a queued wake, behind a person's message.
+    steer = ("typed after last tool", None)
+    follow_ups = {None: [steer], "person": [("queued person", None), steer],
+                  "wake": [steer, ("queued wake", "delegation_result")]}
+    expected = [("[process done]", "process_notification"), *follow_ups[queued]]
     assert _SteeredAgent.calls == expected
     assert after == "process_notification"  # the wake's own binding is back once its follow-ups ran
 
@@ -285,7 +287,7 @@ async def _busy_redirect(runner, person, receiver):
 
 
 async def _priority_steer(runner, person, receiver):
-    runner._hm_busy_steer(person, receiver, 'key')
+    await runner._hm_busy_steer(person, receiver, 'key')
 
 
 async def _priority_redirect(runner, person, receiver):

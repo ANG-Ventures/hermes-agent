@@ -20,6 +20,9 @@ from gateway.session_results import execution_result
 from persistence_assembly import close_stores_under
 from tests.waiting import async_wait_until
 
+# The durable queue is upstream's; the fork's chats default to the in-process one (slice 2 ruling, lane 11).
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 GUILD, CHANNEL = 111, '123'
 
 

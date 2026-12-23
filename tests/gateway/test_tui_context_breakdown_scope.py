@@ -198,7 +198,9 @@ async def test_idle_meter_follows_checkpoint_replay_and_the_owners_live_opt_out(
     from gateway.session_tui_reads import _model_history
 
     route = {'model': 'gpt-5.6', 'provider': 'openai-codex', 'base_url': 'https://chatgpt.com/backend-api/codex'}
-    config = {'model': {'default': route['model'], 'provider': route['provider'], 'context_length': 32000}}
+    # Native compaction is off unless set (fork default, R6); this chat's owner runs it.
+    config = {'model': {'default': route['model'], 'provider': route['provider'], 'context_length': 32000},
+              'compression': {'codex_responses_native': 'auto'}}
     profile = owner.home / 'config.yaml'
     profile.write_text(json.dumps(config))
     sid, stored = await _agentless_session(owner, 'checkpoint', {'version': 'v', 'tools': []}, follow_profile_config=True)
@@ -231,7 +233,7 @@ async def test_idle_meter_follows_checkpoint_replay_and_the_owners_live_opt_out(
     profile.write_text(json.dumps(config))
     assert (await owner.call('session.context_breakdown', session_id=sid))['estimated_total'] == compact['estimated_total']
 
-    profile.write_text(json.dumps({'model': {**config['model'], 'base_url': 'https://other.example/v1'}}))
+    profile.write_text(json.dumps({**config, 'model': {**config['model'], 'base_url': 'https://other.example/v1'}}))
     moved = await owner.call('session.context_breakdown', session_id=sid)
     assert moved['estimated_total'] == full['estimated_total']
     profile.write_text(json.dumps(config))
@@ -275,6 +277,7 @@ async def test_resident_meter_refreshes_the_owners_policy_without_mutating_the_a
     from agent.context_compressor import ContextCompressor
     from gateway.session_usage import tui_usage, usage_stats
 
+    (owner.home / 'config.yaml').write_text('compression:\n  codex_responses_native: auto\n')
     sid, stored = await _agentless_session(owner, 'resident', {'version': 'v', 'tools': []})
     seed_messages(owner.authority.persistence, stored,
                   {'role': 'assistant', 'content': 'old output ' * 24000},

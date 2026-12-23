@@ -7,6 +7,8 @@ import sqlite3
 import threading
 import time
 
+import pytest
+
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 
 
@@ -39,6 +41,7 @@ class RoomModel(BaseHTTPRequestHandler):
             pass
 
 
+@pytest.mark.slow_test(120, reason="boots four real daemons: 40-42 s alone, 60.4 s beside eight workers")
 def test_native_room_service_local_member_and_restart(tmp_path):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'

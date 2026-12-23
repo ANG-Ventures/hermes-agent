@@ -377,8 +377,8 @@ def bridge_session_env(env: dict) -> dict:
     is last-writer-wins on a concurrent multi-session host, so once the session context is
     engaged ContextVars are authoritative: a bound value (incl. ``""``) wins and an ``_UNSET``
     var is STRIPPED, not inherited. An unengaged CLI keeps whatever *env* already carries."""
-    for var_name, var in _VAR_MAP.items():
-        value = var.get()
+    for var_name in _VAR_MAP:
+        value = _bound_session_value(var_name)  # "" for the actor of a turn another sender joined
         if value is not _UNSET:
             env[var_name] = "" if value is None else str(value)
         elif _session_context_engaged:

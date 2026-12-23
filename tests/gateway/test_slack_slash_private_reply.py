@@ -38,6 +38,15 @@ def _redirect_cache(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.platforms.base.VIDEO_CACHE_DIR", tmp_path / "video_cache")
 
 
+async def _follow_up(runner_type, runner, ctx, adapter, text, event, *rest):
+    """``_run_agent_queued_followup`` as the drain calls it: the popped event is in flight."""
+    from gateway.queue_mgmt import mark_inflight
+
+    if event is not None:
+        mark_inflight(runner, ctx.session_key, event)
+    return await runner_type._run_agent_queued_followup(runner, ctx, adapter, text, event, *rest)
+
+
 class _SlashWire:
     """Slack's HTTP faked under the real slash ingress, base dispatch/drain/retry and send():
     ``out`` records the lane each output took: ``url`` (the invocation's response_url, by command
@@ -324,8 +333,8 @@ class TestSlashOwnerScope:
             async def first_reply(*_args):
                 await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
             runner._run_agent_deliver_first_response = first_reply
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
             return merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -350,7 +359,7 @@ class TestSlashOwnerScope:
         adapter.config.extra["group_sessions_per_user"] = False
         turn_ctx._cleanup_adapter, turn_ctx._cleanup_msg_ids, turn_ctx._cleanup_progress = None, [], False
 
-        async def prepare(*, event, source, history, session_key):
+        async def prepare(*, event, source, history, session_key, session_id=None):
             await adapter.send(source.chat_id, "refused @ reference" if row != "transcript" else "transcript")
             return "the follow-up" if row == "transcript" else None
         runner._prepare_profile_scoped_inbound_message_text = prepare
@@ -368,8 +377,8 @@ class TestSlashOwnerScope:
                     await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
                     first["already_sent"] = True
             runner._run_agent_deliver_first_response = first_reply
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, pending.text, pending, "reply to U1", first, None)
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, pending.text, pending, "reply to U1", first, None)
             return None if merged.get("already_sent") else merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -410,13 +419,14 @@ class TestSlashOwnerScope:
             turn_ctx.source = event.source
             opened.set()
             await steered.wait()
+            del runner._peek_session_state  # the opener's turn holds the slot again
             pending = _dequeue_pending_event(adapter, turn_ctx.session_key)  # the runner's drain
 
             async def first_reply(*_args):
                 await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
             runner._run_agent_deliver_first_response = first_reply
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
             return merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -459,6 +469,7 @@ class TestSlashOwnerScope:
         await asyncio.create_task(deliver(), context=contextvars.Context())
         assert wire.out == [("public", "goal reply")]
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     @pytest.mark.parametrize("row", ["two-members", "same-user", "plain-message", "cancelled"])
     async def test_each_row_the_session_drain_runs_uses_its_own_lane(self, adapter, monkeypatch, row):
@@ -531,6 +542,7 @@ class TestSlashOwnerScope:
             ("url", "queue A", "working on A"), *expected]
         assert authority.admission_raw == {}
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     async def test_a_row_the_drain_delivers_runs_its_post_delivery_text_in_its_own_lane(self, adapter, monkeypatch):
         """A row with no live waiter (one whose waiter a pause released, or recovered) is answered by
@@ -588,6 +600,7 @@ class TestSlashOwnerScope:
         assert [lane for lane in wire.out if lane[-1].endswith(" R")] == [
             ("public", "answer R"), ("public", "goal notice R")]
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     async def test_a_row_run_before_its_admitter_resumes_answers_its_own_invocation(self, adapter, monkeypatch):
         """A running drain may claim a queued command's row as soon as it is committed, before the
@@ -625,6 +638,7 @@ class TestSlashOwnerScope:
             ("url", "queue B", "working on B"), ("url", "queue B", "answer B")]
         assert authority.admission_raw == {}
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["run", "cancelled"])
     async def test_a_row_ended_before_its_entry_is_recorded_keeps_none(self, adapter, monkeypatch, path):
@@ -674,6 +688,7 @@ class TestSlashOwnerScope:
         assert authority.admission_raw == {}
         assert (authority._raw_publishing, authority._raw_taken) == (0, set())
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     @pytest.mark.parametrize("path", ["fails-before-run", "cancelled-before-run", "turn-fails", "retired"])
     async def test_no_row_data_is_kept_once_the_row_leaves_this_owner(self, adapter, monkeypatch, path):
@@ -764,8 +779,8 @@ class TestSlashOwnerScope:
             async def first_reply(*_args):
                 await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
             runner._run_agent_deliver_first_response = first_reply
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
             return merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -796,9 +811,10 @@ class TestSlashOwnerScope:
             first = {"interrupted": True, "messages": [], **(
                 {"pending_steer": "late text"} if row == "leftover-steer" else {"interrupt_message": "late text"})}
             event, text = await runner._run_agent_drain_pending(first, adapter, opening.source, turn_ctx.session_key)
-            assert event is None and text == "late text"
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, text, event, "", first, None)
+            # The fork queues a leftover steer as an item of its own; interrupt text still has none.
+            assert (event is None) is (row == "interrupt-text") and text == "late text"
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, text, event, "", first, None)
             return merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -847,8 +863,8 @@ class TestSlashOwnerScope:
             event, pending = await runner._run_agent_drain_pending(
                 first, adapter, opening.source, turn_ctx.session_key)
             assert event is not None and pending == text
-            merged = await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, pending, event, "", first, None)
+            merged = await _follow_up(
+                runner_type, runner, turn_ctx, adapter, pending, event, "", first, None)
             return merged["final_response"]
 
         adapter._message_handler = dispatch
@@ -858,8 +874,8 @@ class TestSlashOwnerScope:
 
     @pytest.mark.asyncio
     async def test_stop_leaves_the_parked_wake_it_inspects_as_it_was(self, adapter):
-        """/stop only inspects a parked internal wake and leaves it for the post-command drain:
-        the event stays exactly as it was parked, with no reply owner or raw message added."""
+        """/stop only inspects a parked internal wake and holds it (the fork's /stop hold): the event
+        stays exactly as it was parked, with no reply owner or raw message added."""
         from gateway.config import GatewayConfig, Platform
         from gateway.platforms.event import MessageType
         from gateway.run import _INTERRUPT_REASON_STOP, GatewayRunner
@@ -873,7 +889,8 @@ class TestSlashOwnerScope:
         adapter._pending_messages[key] = wake
         await runner._interrupt_and_clear_session(
             key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command")
-        assert adapter._pending_messages[key] is wake
+        assert runner._session_state(key).conversation.held_queue == [wake]
+        assert key not in adapter._pending_messages
         assert wake.raw_message is None
 
     @pytest.mark.asyncio
@@ -981,6 +998,7 @@ class TestSlashRestartRecovery:
 
         assert marks == ([] if row == "channel-slash" else ["active", "shutdown", "ledger"])
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     @pytest.mark.parametrize("second", ["queued-command", "unwaited-command", "queued-message"])
     async def test_a_queued_command_the_session_drain_runs_is_not_recovered(self, adapter, monkeypatch, second):
@@ -1084,6 +1102,7 @@ class TestSlashRestartRecovery:
         assert marks == [keys["working hook"]]
         assert wire.out == [("public", "final")]
 
+    @pytest.mark.usefixtures("durable_chat_queue")
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("command", "channel", "private"), [
         ("/queue hello there", "C1", True), ("/plan write a launch plan", "C1", True),
@@ -1233,8 +1252,8 @@ class TestSlashInBandTurnRecovery:
         runner._run_agent = shutdown if at == "agent" else AsyncMock(return_value={"final_response": "done", "messages": []})
         try:
             await runner._mark_durable_active_turn(opener, entry.session_key)
-            await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
         finally:
             _close_store_handles(store)
         keys = [entry.session_key] if marked else []
@@ -1273,8 +1292,8 @@ class TestSlashInBandTurnRecovery:
         follow_up._admitted_before_drain = True
         try:
             await runner._mark_durable_active_turn(opener, entry.session_key)
-            await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
         finally:
             _close_store_handles(store)
         assert ran == ([True] if runs else [])
@@ -1303,8 +1322,8 @@ class TestSlashInBandTurnRecovery:
 
         async def turn(**_kwargs):
             if runner._session_state(entry.session_key).turn.running_event() is follow_up_b:  # B drains C in-band
-                return await runner_type._run_agent_queued_followup(
-                    runner, ctx, adapter, follow_up_c.text, follow_up_c, "", {"interrupted": True, "messages": []}, None)
+                return await _follow_up(
+                    runner_type, runner, ctx, adapter, follow_up_c.text, follow_up_c, "", {"interrupted": True, "messages": []}, None)
             observed.append("C ran")
             return {"final_response": "done", "messages": []}
 
@@ -1312,8 +1331,8 @@ class TestSlashInBandTurnRecovery:
         runner._run_agent = turn
         try:
             assert await runner._mark_durable_active_turn(opener, entry.session_key)
-            await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, follow_up_b.text, follow_up_b, "", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, ctx, adapter, follow_up_b.text, follow_up_b, "", {"interrupted": True, "messages": []}, None)
         finally:
             _close_store_handles(store)
         assert observed == [[], "C ran"], observed
@@ -1368,7 +1387,7 @@ class TestSlashInBandTurnRecovery:
         async def drain(result):
             event, text = await runner._run_agent_drain_pending(
                 result, adapter, ctx.source, key, run_generation=ctx.run_generation)
-            return await runner_type._run_agent_queued_followup(runner, ctx, adapter, text, event, "", result, None)
+            return await _follow_up(runner_type, runner, ctx, adapter, text, event, "", result, None)
 
         async def turn(**_kwargs):
             nonlocal third
@@ -1429,8 +1448,8 @@ class TestSlashInBandTurnRecovery:
             if event is opener:
                 assert await runner._mark_durable_active_turn(event, key)
                 event._turn_marker_handoff = True
-                await runner_type._run_agent_queued_followup(
-                    runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
+                await _follow_up(
+                    runner_type, runner, ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
                 return None
             reply, _ = await runner._hmwa_prepare_turn(event, event.source, entry, key, key, 1)
             return reply
@@ -1502,8 +1521,8 @@ class TestSlashInBandTurnRecovery:
         try:
             runner._session_state(entry.session_key).turn.event = opener
             await runner._mark_durable_active_turn(opener, entry.session_key)
-            await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, follow_up.text, follow_up, "first", {"messages": []}, None)
+            await _follow_up(
+                runner_type, runner, turn_ctx, adapter, follow_up.text, follow_up, "first", {"messages": []}, None)
         finally:
             _close_store_handles(store)
         assert recovered[0][0] == resumed, recovered
@@ -1540,8 +1559,8 @@ class TestSlashInBandTurnRecovery:
             store.append_to_transcript(entry.session_id, {"role": "user", "content": "opener prompt"})
             runner._refresh_agent_cache_message_count = process_dies_at_the_cache_rebaseline
             runner._run_agent = AsyncMock(return_value={"final_response": "done", "messages": []})
-            await runner_type._run_agent_queued_followup(
-                runner, turn_ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, turn_ctx, adapter, follow_up.text, follow_up, "", {"interrupted": True, "messages": []}, None)
         finally:
             _close_store_handles(store)
         assert recovered == [(0 if private_opener else 1, 0)], recovered
@@ -1569,8 +1588,8 @@ class TestSlashInBandTurnRecovery:
         turn_ctx.source = opener.source
         adapter._pending_messages[turn_ctx.session_key] = terminal
         pending = _dequeue_pending_event(adapter, turn_ctx.session_key)
-        merged = await runner_type._run_agent_queued_followup(
-            chain, turn_ctx, adapter, pending.text, pending, "first", {"messages": []}, None)
+        merged = await _follow_up(
+            runner_type, chain, turn_ctx, adapter, pending.text, pending, "first", {"messages": []}, None)
 
         outer = _runner(monkeypatch, tmp_path)
         outer.adapters = {}
@@ -1647,9 +1666,9 @@ class TestSlashInBandTurnRecovery:
             runner._run_agent = in_band_turn
             first = {"pending_steer": "late steer text", "interrupted": True, "messages": []}
             event, text = await runner._run_agent_drain_pending(first, adapter, opener.source, ctx.session_key)
-            assert event is None and text == "late steer text"
-            merged.append(await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, text, event, "", first, None))
+            assert event._leftover_steer and text == "late steer text"
+            merged.append(await _follow_up(
+                runner_type, runner, ctx, adapter, text, event, "", first, None))
             await adapter.send("C1", merged[0]["final_response"], metadata={"slack_team_id": "T1"})
 
         adapter._message_handler = dispatch
@@ -1681,8 +1700,8 @@ class TestSlashInBandTurnRecovery:
             if clear == "store-error":
                 failed = AsyncMock(side_effect=OSError("clear write failed"))
                 monkeypatch.setattr(runner.async_session_store, "clear_turn_active", failed)
-            await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, follow_up.text, follow_up, "first", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, ctx, adapter, follow_up.text, follow_up, "first", {"interrupted": True, "messages": []}, None)
             stored = store.lookup_by_session_key(entry.session_key).active_turn_token
         finally:
             _close_store_handles(store)
@@ -1731,8 +1750,8 @@ class TestSlashInBandTurnRecovery:
                 monkeypatch.setattr(runner.async_session_store, "clear_turn_active", failed)
             else:
                 assert store.mark_turn_active(entry.session_key)  # a newer turn's marker
-            await runner_type._run_agent_queued_followup(
-                runner, ctx, adapter, follow_up.text, follow_up, "first", {"interrupted": True, "messages": []}, None)
+            await _follow_up(
+                runner_type, runner, ctx, adapter, follow_up.text, follow_up, "first", {"interrupted": True, "messages": []}, None)
         finally:
             _close_store_handles(store)
         if clear == "store-error":  # the public opener still runs: shutdown still marks it for resume

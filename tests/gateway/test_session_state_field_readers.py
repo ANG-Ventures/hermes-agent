@@ -57,7 +57,7 @@ async def test_agents_elapsed_comes_from_turn_started_ts():
 
 
 @pytest.mark.asyncio
-async def test_stop_flushes_only_nonempty_overflow_and_resets_turn_timestamps():
+async def test_stop_spools_only_nonempty_overflow_and_resets_turn_timestamps():
     runner, _adapter = make_restart_runner()
     runner._restart_drain_timeout = 0.0
     first, second = _event("first"), _event("second")
@@ -65,7 +65,12 @@ async def test_stop_flushes_only_nonempty_overflow_and_resets_turn_timestamps():
     runner._session_state("a").turn.busy_ack_ts = 6.0
     runner._session_state("b").conversation.queued_events = [first, second]
     runner._session_state("c")
-    flushed = []
+    flushed, spooled = [], []
+
+    async def spool(key, event, pending, source=None, *, reason=None):
+        spooled.append((key, event))
+        return True
+    runner._preserve_followup_across_restart = spool
 
     with (
         patch("gateway.status.remove_pid_file"),
@@ -76,6 +81,8 @@ async def test_stop_flushes_only_nonempty_overflow_and_resets_turn_timestamps():
     ):
         await runner.stop()
 
-    assert flushed == [{"b": [first, second]}]
+    # The fork's restart spool takes the FIFO tail (the next boot runs it); nothing is left to flush twice.
+    assert spooled == [("b", first), ("b", second)]
+    assert flushed == [{}]
     state = runner._sessions_map()["a"]
     assert (state.turn.started_ts, state.turn.busy_ack_ts) == (0.0, 0.0)

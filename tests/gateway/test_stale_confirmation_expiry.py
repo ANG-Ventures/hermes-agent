@@ -255,7 +255,7 @@ def test_split_confirmation_expires_after_session_db_round_trip(tmp_path, age, e
     db.close()
     reloaded = SessionDB(db_path=tmp_path / "state.db")
     try:
-        rows = reloaded.get_messages_as_conversation("s-split", include_timestamp=True)
+        rows = reloaded.get_messages_as_conversation("s-split")
     finally:
         reloaded.close()
     user = next(r for r in rows if r.get("role") == "user")

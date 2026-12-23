@@ -728,16 +728,25 @@ async def test_private_account_usage_withholds_on_a_non_boolean_value(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_store_answers_the_last_turn_read_the_usage_command_makes(tmp_path):
+async def test_usage_reads_the_last_turn_from_a_real_store(monkeypatch, tmp_path):
     """The tests above mock this read, so a move of the verb would only empty the card (its error is swallowed)."""
-    import inspect
-
-    from gateway.slash_commands import GatewaySlashCommandsMixin
+    from persistence.conversation.usage import UsageDelta
     from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_session
 
-    assert "store.aio.fork.get_last_turn_usage(" in inspect.getsource(GatewaySlashCommandsMixin._handle_usage_command)
+    runner, event, _, _ = _private_usage_runner(monkeypatch, tmp_path, "dm")
+    runner._agent_cache.clear()
+    runner.session_store.get_or_create_session.return_value = SimpleNamespace(session_id="s1")
+    runner.session_store.load_transcript.return_value = []
+    seen = []
+    monkeypatch.setattr(runner, "_render_last_turn_card", lambda source, snap: seen.append(snap) or [])
     store = open_persistence(profile_scope(home=tmp_path))
     try:
-        assert await store.aio.fork.get_last_turn_usage("no-such-session") is None
+        seed_session(store, "s1", "telegram")
+        store.usage.queue_usage("s1", UsageDelta(last_turn_input_tokens=10, last_turn_output_tokens=5))
+        assert store.usage.flush_usage()
+        monkeypatch.setattr(type(runner), "persistence", store)
+        await runner._handle_usage_command(event())
     finally:
         store.close()
+    assert [(s["input_tokens"], s["output_tokens"]) for s in seen] == [(10, 5)]

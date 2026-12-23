@@ -72,6 +72,7 @@ class OverflowModel(BaseHTTPRequestHandler):
 
 
 @pytest.mark.parametrize('ending', ['finish', 'kill'])
+@pytest.mark.slow_test(240, reason="each turn is a fresh managed worker: 46-49 s on a quiet host, 64-77 s at load 20-28")
 def test_automatic_worker_rotation_retains_retry_identity_and_fifo(tmp_path, ending):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'

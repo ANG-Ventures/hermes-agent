@@ -76,6 +76,7 @@ def recording_gateway(tmp_path, request):
         'model': {'provider': 'custom', 'default': 'local-wire-stub', 'base_url': base},
         'auxiliary': {'title_generation': {'enabled': False}},
         'platform_toolsets': {'gui': []}, 'terminal': {'cwd': str(home)},
+        'voice': {'concise_responses': True},  # off by default in the fork
     }))
     env = child_env() | dict(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home),
         PYTHONPATH=str(root), OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=base, PYTHONUNBUFFERED='1')

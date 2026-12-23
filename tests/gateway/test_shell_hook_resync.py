@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import shell_hooks
+from agent.shell_hooks.runner import hook_display_name
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def _wired(event="pre_tool_call"):
 
 def _name(command):
     # Fork: the callback carries the secret-free label, never the raw command.
-    return f"shell_hook[pre_tool_call:{shell_hooks.hook_display_name(command)}]"
+    return f"shell_hook[pre_tool_call:{hook_display_name(command)}]"
 
 
 def test_gateway_resync_follows_config_and_allowlist_without_prompting(home, tmp_path, monkeypatch):

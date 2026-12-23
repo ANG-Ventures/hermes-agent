@@ -92,8 +92,10 @@ async def test_adapter_shutdown_flush_replays_into_the_routed_session(home, rout
 
 
 @pytest.mark.asyncio
-async def test_runner_shutdown_flush_replays_queue_head_and_fifo_tail(home):
-    """``runner.stop()`` flushes the adapter-keyed queue head and FIFO tail; both replay in order."""
+async def test_runner_shutdown_flush_replays_queue_head_and_spools_the_fifo_tail(home):
+    """``runner.stop()`` flushes the adapter-keyed queue head, which replays into the routed session. The
+    fork's in-process FIFO tail goes to the restart spool instead, once: the next boot runs it as a turn."""
+    from gateway.fork_ext.restart_followups import take_followups
     runner, _adapter, _store = _wire(home, STORE_KEY)
     runner._pending_messages[ADAPTER_KEY] = _event("head")
     runner._session_state(ADAPTER_KEY).conversation.queued_events.append(_event("tail"))
@@ -101,7 +103,9 @@ async def test_runner_shutdown_flush_replays_queue_head_and_fifo_tail(home):
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
         await runner.stop()
 
-    assert _next_boot(home, STORE_KEY) == (2, ["head", "tail"])
+    assert _next_boot(home, STORE_KEY) == (1, ["head"])
+    records, stale = take_followups(home)
+    assert ([record["text"] for record in records], stale) == (["tail"], 0)
     assert not list(home.glob("pending_messages/*.json"))
 
 

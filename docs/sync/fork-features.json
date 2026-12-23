@@ -4293,6 +4293,29 @@
     ]
   },
   {
+    "feature": "A steer nobody read in a cut turn: next turn exactly once after a new message, a restart or a timeout; dropped and logged on the person's Stop",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_steer_cut_turn.py",
+      "tests/gateway/test_stop_keeps_background_processes.py",
+      "tests/gateway/test_stop_keeps_background_delegations.py"
+    ],
+    "paths": [
+      "agent/interrupt_control.py",
+      "agent/turn_interrupt_exit.py",
+      "gateway/queue_mgmt.py",
+      "gateway/run_agent_cache.py",
+      "gateway/run_turn.py",
+      "gateway/run_turn_*.py"
+    ],
+    "why": "Upstream moved the interrupt exit and the steer drain in parity slice 3 (lane 35). A steer dropped, doubled beside a queued copy, or handed back after a Stop shows only in chat. Stop also leaves background units and processes running (ruling R3-5).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
     "feature": "A person's messages run before internal wakes; an unread steer is held, pictures steer like text, wake text is never a command",
     "tests": [
       "tests/gateway/test_busy_redirect_anchor.py",
