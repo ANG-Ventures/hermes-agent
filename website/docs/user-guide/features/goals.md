@@ -185,7 +185,7 @@ A goal can carry its own interval (`GoalManager.set_checkin_minutes(n)`; `0` = o
 
 ### Recurring report
 
-`GoalManager.set_report_minutes(n)` makes the goal ask for a report to its owner every `n` minutes (`0` = off, the default). When one is due, the next goal prompt says to write it first; an idle session gets a turn for it, also while the goal is parked or its check-ins are spent. That turn does not lift the park and does not count as a check-in. `quiet_reports()` stops the asking until the next real event. A paused goal does not report. The classic CLI only sees the line on continuations: its idle hook starts no report turn.
+`GoalManager.set_report_minutes(n)` makes the goal ask for a report to its owner every `n` minutes (`0` = off, the default). When one is due, the next queued continuation says to write it first; an idle session gets a turn of its own for it, which the goal judge does not read, also while the goal is parked or its check-ins are spent. That turn does not lift the park and does not count as a check-in. `quiet_reports()` stops the asking until the next real event. A paused goal does not report. The classic CLI only sees the line on continuations: its idle hook starts no report turn.
 
 ### Continuations follow changes, not turns (gateway)
 

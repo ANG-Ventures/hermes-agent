@@ -64,10 +64,32 @@ def test_spent_checkins_do_not_silence_the_report(mgr):
     assert mgr.idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
 
 
-def test_a_checkin_that_is_due_anyway_carries_the_report_line(mgr):
+def test_a_checkin_due_at_the_same_time_gets_its_own_later_turn(mgr):
+    """The judge skips a report turn; a check-in turn is judged, and a report in it could pause the goal."""
     mgr.clock["t"] += 3600
+    assert mgr.idle_wake_prompt().startswith(goals.GOAL_REPORT_PREFIX)
     prompt = mgr.idle_wake_prompt()
-    assert prompt.startswith(goals.GOAL_CHECKIN_PREFIX + " 1/3") and LINE in prompt
+    assert prompt.startswith(goals.GOAL_CHECKIN_PREFIX + " 1/3") and LINE not in prompt
+
+
+def test_a_person_in_the_classic_cli_ends_the_quiet(mgr, monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    from hermes_cli import cli_loops_mixin
+
+    monkeypatch.setattr(cli_loops_mixin, "_print_decision_message", lambda d: True)
+    history = [{"role": "user", "content": mgr.next_continuation_prompt()}, {"role": "assistant", "content": "ok"}]
+    cli = SimpleNamespace(
+        _get_goal_manager=lambda: mgr, _pending_input=queue.Queue(), session_id="sess", agent=None,
+        conversation_history=history, _last_assistant_response_text=lambda: "ok")
+    turn = lambda: cli_loops_mixin.CLILoopsMixin._maybe_continue_goal_after_turn(cli)  # noqa: E731
+    mgr.quiet_reports()
+    turn()
+    assert goals.load_goal("sess").report_quiet            # the loop's own continuation is not an event
+    cli._pending_input.get_nowait()
+    history[0]["content"] = "please also fix the docs"
+    turn()
+    assert not goals.load_goal("sess").report_quiet
 
 
 def test_quiet_stops_reports_until_a_real_event(mgr):

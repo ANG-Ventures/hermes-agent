@@ -113,8 +113,8 @@ GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE = (
     "next concrete step toward the goal. After check-in {max}, check-ins pause until a new event arrives."
 )
 
-# Recurring owner report (GoalState.report_minutes). The line rides on whatever goal prompt is going out;
-# an idle session with none gets the wake below. GOAL_CHECKIN_PREFIX keeps it a goal-synthetic turn.
+# Recurring owner report (GoalState.report_minutes). The line rides on a queued continuation; an idle
+# session gets the wake below, a turn of its own that the goal judge does not read. GOAL_CHECKIN_PREFIX keeps it a goal-synthetic turn.
 GOAL_REPORT_LINE = (
     "The recurring report is due: load skill report-loop and write the hourly report first. Your final message this "
     "turn opens with it; text written before a later tool call is not delivered."
@@ -1601,6 +1601,13 @@ def last_user_message_content(history: Any) -> Any:
     return ""
 
 
+def turn_was_real_event(history: Any) -> bool:
+    """True when the turn that just ended was opened by something other than the goal loop (CLI and TUI, which
+    hold a history instead of the gateway's event)."""
+    text = last_user_message_content(history)
+    return bool(text) and not is_goal_synthetic_text(text)
+
+
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
     """Newest user message of ``session_id`` from the SessionDB (gateway/TUI surfaces have no live
     history object at slash-command time); ``""`` on any error."""
@@ -2484,25 +2491,18 @@ class GoalManager:
         self, now: Optional[float] = None, *, checkin_minutes: float = DEFAULT_CHECKIN_MINUTES,
         max_checkins: int = DEFAULT_MAX_IDLE_CHECKINS,
     ) -> Optional[str]:
-        """The wake ``_checkin_wake_prompt`` picks, with the recurring report folded in when it is due. A
-        report due with no other wake starts its own turn: a park stays in place, no check-in is spent, and
-        the spent-check-in cap does not apply. Failed-turn retries are left alone."""
+        """A due recurring report first, in its own turn, else the wake ``_checkin_wake_prompt`` picks. The
+        report leaves everything else as it was: a park stays in place, no check-in is spent, and a check-in
+        or an expired park that is also due fires on a later poll. Failed-turn retries go before it."""
         now = time.time() if now is None else now
         s = self._state
         idle_since = max(s.last_turn_at, s.last_idle_wake_at, s.waiting_since, s.last_report_at, s.created_at) if s else 0.0
-        prompt = self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
-        s = self._state
         if (not self._report_due(now) or s.incomplete_retry_wait or not _within_idle_horizon(now, idle_since)
                 or (s.idle_wake_attempt or "").startswith("retry:")):
-            return prompt
-        if prompt:
-            prompt = f"{prompt}\n\n{GOAL_REPORT_LINE}"
-        else:
-            prompt = GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal)
-            s.idle_wake_attempt = "idle:" + uuid4().hex
-        s.last_report_at = now
+            return self._checkin_wake_prompt(now, checkin_minutes=checkin_minutes, max_checkins=max_checkins)
+        s.idle_wake_attempt, s.last_report_at = "idle:" + uuid4().hex, now
         self._save()
-        return prompt
+        return GOAL_REPORT_PROMPT_TEMPLATE.format(goal=s.goal)
 
     def _checkin_wake_prompt(self, now: float, *, checkin_minutes: float, max_checkins: int) -> Optional[str]:
         """Prompt for a turn the gateway should start in an IDLE session for this goal, or None.
