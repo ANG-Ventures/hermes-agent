@@ -2129,6 +2129,7 @@ from gateway.session import (
 # send (via DeliveryRouter) and the media send agree.
 from gateway.delivery import DeliveryRouter
 from gateway.turn_lease import SessionTurnLeaseRegistry
+from gateway.session_room_shape import _matrix_ids
 from gateway.session_state import SessionState, legacy_dict_property, legacy_lease_token_property
 from gateway.authz_mixin import GatewayAuthorizationMixin
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
@@ -3176,6 +3177,8 @@ def _parse_session_key(session_key: str) -> "dict | None":
     shape exactly (no ``profile`` key) so equality assertions on parsed dicts stay stable.
     """
     parts = session_key.split(":")
+    if len(parts) > 5 and parts[2] == Platform.MATRIX.value:
+        parts[4:] = _matrix_ids(":".join(parts[4:]))  # ``!room:server`` holds a colon of its own
     if (
         len(parts) >= 5
         and parts[0] == "agent"

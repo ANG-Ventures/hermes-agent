@@ -177,6 +177,29 @@ def test_pin_quota_episode_returns_after_cooldown(cls):
         {"return_branch": fp.PIN_COOLDOWN_BRANCH, "trigger_class": cls})
 
 
+def test_lane_pin_capacity_episode_returns_after_cooldown(tmp_path):
+    """t_50251747: fallback_events 78148 ff. claude-dtlx-0 answered 503 ``pinned sub unavailable:
+    capacity`` (pool_pressure, cooldown <= 5 min) and the session stayed on claude-dtlr for
+    11394 s, refused at every turn start with ``/eligibility unreachable or stale``."""
+    from agent.fallback_sticky_store import StickyKey, StickyStore
+
+    now = 1_800_000_000.0
+    store = StickyStore(str(tmp_path / "sticky.db"))
+    key = StickyKey("root", "claude-dtlx-0", "claude-opus-5-5")
+    armed = fp.arm_sticky(store, key, cls="pool_pressure", now=now,
+                          failing=("claude-dtlx-0", "claude-opus-5-5"),
+                          fallback=("claude-dtlr", "claude-opus-5-5"))
+    fp.note_fallback_success(store, key, now + 30, "s1")
+
+    held = fp.decide_rebuild(store, key, armed.until_epoch - 1, live_session_id="s1")
+    assert held.action == "resume", held
+    back = fp.decide_rebuild(store, key, armed.until_epoch + 1, live_session_id="s1")
+    assert (back.action, back.decision.branch) == ("return", fp.PIN_COOLDOWN_BRANCH), back
+    rider = fp.format_recovery_rider({"return_branch": fp.PIN_COOLDOWN_BRANCH,
+                                      "trigger_class": "pool_pressure"})
+    assert "capacity cooldown passed" in rider and "quota" not in rider
+
+
 # ── Prism round 2 on #697 (dfe854f8a1f9) ─────────────────────────────────────
 
 SAFETY_MESSAGE = ("This request was blocked by our safety systems. "

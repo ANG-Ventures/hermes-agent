@@ -588,6 +588,25 @@ def test_parse_session_key_main_shape_unchanged():
     }
 
 
+@pytest.mark.parametrize("chat_type,room,thread", [
+    ("dm", "!room:example.org", None),
+    ("dm", "!room:example.org:8448", "$event"),
+    ("dm", "!room:example.org", "$event:example.org"),
+    ("group", "!room:example.org", None),
+])
+def test_parse_session_key_keeps_whole_matrix_room_id(chat_type, room, thread):
+    """A Matrix id holds colons of its own: the room id is not cut at the first one, and its
+    server name is never reported as a thread."""
+    from gateway.session import SessionSource, build_session_key
+
+    key = build_session_key(SessionSource(
+        platform=Platform.MATRIX, chat_id=room, chat_type=chat_type,
+        user_id="@ace:example.org", thread_id=thread))
+    result = _parse_session_key(key)
+    assert result is not None
+    assert (result["chat_id"], result.get("thread_id")) == (room, thread), key
+
+
 def test_parse_session_key_rejects_invalid_namespace():
     """A namespace slot that cannot be a profile id still parses to None."""
     assert _parse_session_key("agent:Bad_NS:telegram:dm:123") is None
