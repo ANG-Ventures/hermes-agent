@@ -431,3 +431,47 @@ def test_a_person_message_is_never_removed_or_reordered(self_chain):
         runner._enqueue_fifo(key, ev, adapter)
     order = [adapter._pending_messages[key]] + runner._session_state(key).conversation.queued_events
     assert order == items
+
+
+@pytest.mark.asyncio
+async def test_quiet_reports_survives_the_gateway_turn_that_called_it(hermes_home):
+    """Prism ae20b454afb9: the post-turn hook undid it for the event that had opened the turn."""
+    from hermes_cli.goals import GoalManager, load_goal
+
+    runner, adapter, entry, src = _runner()
+    await asyncio.to_thread(_set_goal, entry.session_id, report_minutes=60)
+    event = _event("stop the reports until there is new work", internal=False, src=src)
+    event._goal_event_started_at = time.time() - 5
+    await asyncio.to_thread(lambda: GoalManager(entry.session_id).quiet_reports())
+    await _turn(runner, adapter, entry, src, event)
+    assert (await asyncio.to_thread(load_goal, entry.session_id)).report_quiet
+    event._goal_event_started_at = time.time() + 5       # a later event ends it
+    await _turn(runner, adapter, entry, src, event)
+    assert not (await asyncio.to_thread(load_goal, entry.session_id)).report_quiet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("own, deeper", [(False, None), (False, 9e9), (True, None)])
+async def test_the_chain_carries_the_start_of_its_newest_real_event(own, deeper):
+    """A quiet made in the opener's turn is older than a worker result drained behind it, so that result ends it."""
+    from tests.gateway.test_queued_final_ledger import _chain_runner_and_ctx
+    from gateway.queue_mgmt import mark_inflight
+    from gateway.run_turn import GatewayTurnMixin
+
+    followup = {"final_response": "ok", "messages": [], **({"goal_event_started_at": deeper} if deeper else {})}
+    GatewayRunner, runner, turn_ctx, pending_event = _chain_runner_and_ctx(followup)
+    pending_event.internal, pending_event._goal_self_continuation = True, own
+    turn_ctx.channel_prompt = None
+    mark_inflight(runner, turn_ctx.session_key, pending_event)
+    before = time.time()
+    merged = await GatewayRunner._run_agent_queued_followup(
+        runner, turn_ctx, adapter=None, pending="next", pending_event=pending_event,
+        response="resp", result={"interrupted": True, "messages": []}, stream_task=None)
+    at = merged.get("goal_event_started_at")
+    assert at is None if own else at == deeper if deeper else before <= at <= time.time()
+
+    opener = _event("hi")
+    opener._goal_event_started_at = 1.0
+    opener._notification_reply_muted = True              # returns right after the stamps
+    await GatewayTurnMixin()._hmwa_deliver_turn_response(opener, None, None, "k", 1, merged, [], "ok", "", False)
+    assert opener._goal_event_started_at == (at or 1.0)

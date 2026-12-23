@@ -557,7 +557,7 @@ class GatewayGoalsMixin:
                     nudge_on_read_only_turns=_nudge_read_only, checkin_minutes=_checkin, max_checkins=_max_checkins,
                     turn_completed=turn_completed, human_message=_user_spoke,
                     max_incomplete_turns=self._goal_int_setting("max_incomplete_turns", DEFAULT_MAX_INCOMPLETE_TURNS),
-                    goal_self_turn=_self_turn,
+                    goal_self_turn=_self_turn, turn_started_at=getattr(event, "_goal_event_started_at", 0.0),
                 )
                 if mgr.superseded:
                     return mgr.continue_after_edit(result) or result

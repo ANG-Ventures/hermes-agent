@@ -313,6 +313,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             event._heartbeat_execution_started = True
             _turn_channel_prompt, _turn_source = channel
             event._goal_execution_started = True
+            event._goal_event_started_at = time.time()
             inbox_log.log_disposition("became-next-turn", session_key, event, path="turn_start",
                                       entered_at=_msg_start_time)
             agent_result = await self._run_agent(
@@ -2293,6 +2294,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # A /stop or other invalidation put it back into held meanwhile: never run it twice.
                 return await _close_superseded_followup(_hook_adapter, _turn_event, result)
             inbox_log.log_disposition("became-next-turn", next_session_key, pending_event, path="followup")
+            _followup_started_at = time.time()
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
                 # A late /steer shares the admission. The first reply can keep streaming after
@@ -2345,7 +2347,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # did not queue itself makes the chain not the loop's own (t_1e82dd00).
         if isinstance(merged, dict) and (not getattr(pending_event, "_goal_self_continuation", False)
                                          or getattr(pending_event, "_absorbed_person_input", False)):
-            merged = {**merged, "goal_chain_not_self": True}
+            # A deeper drained event is newer: its start time wins.
+            merged = {"goal_event_started_at": _followup_started_at, **merged, "goal_chain_not_self": True}
         # ...and whether a person's input was among the drained turns: a wake drained behind the
         # loop's own continuation is judged as a wake, not as the person the chain never had.
         if isinstance(merged, dict) and (pending_event is None or queue_mgmt.is_person_item(self, pending_event)):
