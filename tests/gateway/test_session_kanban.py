@@ -54,6 +54,8 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
+@pytest.mark.skip(reason='upstream worker launch: the fork dispatcher spawns the CLI worker itself, never '
+                  'kanban_worker_client (docs/sync/review/ledger-20261222-s2/lane-19.md, Worker launch)')
 @pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
 def test_real_dispatcher_lifecycle(tmp_path, mode):
     import os

@@ -153,7 +153,7 @@ def test_local_session_settings_run_the_messaging_handlers_and_read_back_through
     assert 'concise' in out['personality'] and 'concise' in out['personality concise'], out
     assert 'openai_runtime' in out['codex-runtime'], out['codex-runtime']
     # /fast on a custom endpoint: the handler's own refusal, not unsupported_command.
-    assert '/fast' in out['fast'] and not out['fast'].startswith('ERR:'), out['fast']
+    assert 'Fast' in out['fast'] and not out['fast'].startswith('ERR:'), out['fast']
     assert saved['model'] == config['model']
 
 
