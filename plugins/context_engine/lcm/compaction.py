@@ -328,6 +328,11 @@ class CompactionMixin:
             )
         return False
 
+    def is_ingest_cleanup(self, before: List[Dict[str, Any]], after: List[Dict[str, Any]]) -> bool:
+        """True when ``after`` holds the same rows with a secret redacted or a payload replaced by its placeholder.
+        The host then takes it even when it is larger."""
+        return len(before) == len(after) and self._replay_diff_requests_ingest_cleanup(before, after)
+
     def _replay_diff_requests_ingest_cleanup(
         self,
         original_messages: List[Dict[str, Any]],
@@ -353,6 +358,11 @@ class CompactionMixin:
                     return True
             if original_msg.get("content") != replay_msg.get("content") and _contains_sensitive_redaction(
                 replay_msg.get("content")
+            ):
+                return True
+            # The sidecar is what replay sends: a secret can sit in it alone.
+            if original_msg.get("api_content") != replay_msg.get("api_content") and _contains_sensitive_redaction(
+                replay_msg.get("api_content")
             ):
                 return True
             if original_msg.get("tool_calls") != replay_msg.get("tool_calls") and _contains_sensitive_redaction(
@@ -397,7 +407,10 @@ class CompactionMixin:
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 if original_text == replay_text:
-                    continue
+                    # A change in the sidecar alone: the gate above lets only a redaction through.
+                    original_text, replay_text = original_msg.get("api_content"), replay_msg.get("api_content")
+                    if original_text == replay_text or not isinstance(replay_text, str):
+                        continue
                 for marker, label in self._INGEST_CLEANUP_REASON_MARKERS:
                     if marker in replay_text:
                         size = self._describe_externalized_size(replay_text)

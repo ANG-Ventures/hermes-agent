@@ -321,7 +321,8 @@ def _build_persisted_message(preview: str, has_more: bool, original_size: int,
         + f"\n{PERSISTED_OUTPUT_CLOSING_TAG}")
 
 
-_PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.+)$", re.MULTILINE)
+# Tool output can hold such a line too: one longer than a path can be, or already cut by a cap, names no file.
+_PERSISTED_PATH_RE = re.compile(r"^Full output saved to: (.{1,4096})(?<! more chars\])$", re.MULTILINE)
 
 
 def persisted_path_line(text: str) -> "re.Match[str] | None":

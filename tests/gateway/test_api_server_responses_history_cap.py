@@ -110,3 +110,18 @@ def test_no_cap_leaves_a_wrong_spill_path():
                 paths = [row for row in replayed.splitlines() if row.startswith("Full output")]
                 assert paths == [line], (cap, paths)
                 assert len(replayed) < cap + 150
+
+
+def test_a_long_line_that_looks_like_a_spill_path_is_still_capped():
+    """Any tool output can hold a "Full output saved to:" line of any length (t_f8274214)."""
+    from gateway.platforms.api_server_openai_routes import _cap_history_tool_outputs
+
+    fake = "Full output saved to: " + "x" * 1_000_000
+    real = "Full output saved to: /cache/spillover/c.txt"
+    for text, path_lines in ((fake, []), (f"{fake}\n{real}", [real])):
+        history = [{"role": "tool", "tool_call_id": "c", "content": text, "api_content": text}]
+        for _ in range(3):  # the stored history is capped again on every chained turn
+            history = _cap_history_tool_outputs(history, 1000)
+            for key in ("content", "api_content"):
+                assert len(history[0][key]) < 1100
+                assert [row for row in history[0][key].splitlines() if row == real] == path_lines

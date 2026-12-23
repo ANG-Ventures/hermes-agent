@@ -4,7 +4,9 @@
     "feature": "Whoever rewrites a tool message's content drops or rewrites its api_content sidecar",
     "nodeids": [
       {"id": "tests/agent/test_tool_row_sidecar_hygiene.py::test_every_rewrite_of_a_message_handles_its_sidecar", "existing": false},
-      {"id": "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite", "existing": false}
+      {"id": "tests/agent/test_tool_row_sidecar_hygiene.py::test_the_scan_goes_red_on_a_planted_rewrite", "existing": false},
+      {"id": "tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped", "existing": false},
+      {"id": "tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar", "existing": false}
     ],
     "consumers": [
       {
@@ -23,6 +25,20 @@
         "red": true,
         "red_by": ["tests/gateway/test_api_server_responses_history_cap.py::test_no_cap_leaves_a_wrong_spill_path"],
         "failure": "AssertionError: the capped row has no path line, or half of one"
+      },
+      {
+        "consumer": "tools/tool_result_storage.py::persisted_path_line",
+        "removed": "the length bound, or the rule that skips an already cut line",
+        "red": true,
+        "red_by": ["tests/gateway/test_api_server_responses_history_cap.py::test_a_long_line_that_looks_like_a_spill_path_is_still_capped"],
+        "failure": "AssertionError: assert 1000046 < 1100"
+      },
+      {
+        "consumer": "gateway/platforms/yuanbao.py::RecallGuardMiddleware._redact",
+        "removed": "drop_stale_api_content(entry)",
+        "red": true,
+        "red_by": ["tests/gateway/platforms/test_yuanbao_recall_db_only.py::test_a_recalled_message_is_not_replayed_from_its_sidecar"],
+        "failure": "AssertionError: the recalled text is replayed"
       }
     ],
     "not_covered": ["User and assistant rows under a role check: the scan reads only rewrites that can touch a tool row."]
@@ -32,6 +48,7 @@
     "feature": "LCM active-replay rewrites (redaction, stub, placeholders, bypass truncation) reach the wire; its token counter prices what is sent",
     "nodeids": [
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_row_sends_no_unredacted_text", "existing": false},
+      {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_token_is_in_no_request_after_a_reload", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_stubbed_tool_result_sends_the_stub", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_ignored_row_sends_its_placeholder", "existing": false},
       {"id": "tests/context_engine/test_lcm_api_content_sidecar.py::test_an_externalized_raw_payload_sends_its_placeholder", "existing": false},
@@ -67,6 +84,20 @@
         "red": true,
         "red_by": ["tests/context_engine/test_lcm_api_content_sidecar.py::test_bypass_truncation_never_leaves_half_a_spill_path"],
         "failure": "AssertionError: half a path line is left"
+      },
+      {
+        "consumer": "agent/conversation_compression.py::_salvage_or_refuse_grown_transcript",
+        "removed": "the is_ingest_cleanup exception",
+        "red": true,
+        "red_by": ["tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_token_is_in_no_request_after_a_reload"],
+        "failure": "AssertionError: turn 0 sent the token"
+      },
+      {
+        "consumer": "plugins/context_engine/lcm/compaction.py::CompactionMixin._replay_diff_requests_ingest_cleanup",
+        "removed": "the api_content comparison",
+        "red": true,
+        "red_by": ["tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_token_is_in_no_request_after_a_reload[tool-sidecar-only]", "tests/context_engine/test_lcm_api_content_sidecar.py::test_a_redacted_token_is_in_no_request_after_a_reload[user-sidecar-only]"],
+        "failure": "AssertionError: turn 0 sent the token"
       }
     ],
     "not_covered": [

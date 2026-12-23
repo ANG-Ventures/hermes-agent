@@ -58,3 +58,29 @@ def test_recall_branch_a1_exact_id_match_round_trips_through_db(tmp_path, monkey
     assert target["content"] == "sensitive content"
 
 
+
+def test_a_recalled_message_is_not_replayed_from_its_sidecar(tmp_path, monkeypatch):
+    """Replay sends ``api_content`` in place of ``content``: the recall must clear both (t_f8274214)."""
+    from types import SimpleNamespace
+
+    from agent.turn_context import substitute_api_content
+    from gateway.platforms.yuanbao import RecallGuardMiddleware
+
+    _pin_db(monkeypatch, tmp_path)
+    store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
+    adapter = SimpleNamespace(name="yuanbao", _session_store=store)
+    sid = "test-yuanbao-recall-sidecar"
+    monkeypatch.setattr(RecallGuardMiddleware, "_resolve_sid", lambda *_args: sid)
+    store._db.create_session(session_id=sid, source="yuanbao:group:G")
+    store.append_to_transcript(sid, {
+        "role": "user", "content": "sensitive content", "api_content": "[10:00] sensitive content",
+        "message_id": "platform-msg-abc"})
+    store.append_to_transcript(sid, {"role": "assistant", "content": "ack"})
+    assert store.load_transcript(sid)[0]["api_content"] == "[10:00] sensitive content"
+
+    RecallGuardMiddleware._patch_transcript(adapter, "platform-msg-abc", "G", "someone")
+
+    replayed = store.load_transcript(sid)
+    for row in replayed:
+        substitute_api_content(row)
+    assert [row["content"] for row in replayed] == [RecallGuardMiddleware._REDACTED, "ack"]

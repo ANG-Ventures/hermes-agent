@@ -11,6 +11,7 @@ from agent.turn_context import substitute_api_content
 from plugins.context_engine.lcm.config import LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.tokens import count_message_tokens, count_stored_message_tokens
+from tests.agent.test_api_content_sidecar import _chat_requests, _text_resp, wire_env  # noqa: F401 (a fixture)
 from tests.context_engine.test_lcm_redaction_corpus import _secret_corpus
 
 CALL = {"role": "assistant", "content": "", "tool_calls": [
@@ -45,6 +46,44 @@ def test_a_redacted_row_sends_no_unredacted_text(tmp_path, role):
     # Redacted, not dropped: the rest of the bytes sent live still replays.
     assert sent.startswith("sent live: token ")
     assert row["api_content"].endswith(secret), "the caller's row was mutated"
+
+
+@pytest.mark.parametrize("content, sidecar", [
+    ("token {}", "sent live: token {}"), ("clean", "sent live: token {}"), ("token {}", None)],
+    ids=["both", "sidecar-only", "content-only"])
+@pytest.mark.parametrize("role", ["tool", "user"])
+def test_a_redacted_token_is_in_no_request_after_a_reload(wire_env, tmp_path, caplog, role, content, sidecar):  # noqa: F811
+    """The whole way: stored rows, reload, preflight, the request. The redaction marker is longer than the token,
+    so the host must not refuse the redacted transcript for having grown."""
+    make_agent, handler, db, sid = wire_env
+    secret = _secret_corpus()["github_token"]
+    assert len(secret) == 40
+    db.create_session(sid, source="discord")
+    row = {**_tool(content.format(secret), sidecar and sidecar.format(secret)), "role": role}
+    if role == "user":
+        del row["tool_call_id"]
+    head = [{"role": "user", "content": "go"}, CALL] if role == "tool" else []
+    filler = [{"role": "assistant" if i % 2 == 0 else "user", "content": f"filler {i}"} for i in range(121)]
+    for message in [*head, row, *filler]:
+        db.append_message(sid, **message)
+
+    for turn in range(2):  # a fresh agent on the reloaded rows each time, as after a restart
+        agent = make_agent()
+        engine = LCMEngine(config=LCMConfig(
+            database_path=str(tmp_path / "lcm.db"), sensitive_patterns_enabled=True, sensitive_patterns=["all"],
+        ), hermes_home=str(tmp_path))
+        engine.on_session_start(sid, platform="cli", context_length=200_000)
+        agent.context_compressor, agent.compression_enabled = engine, True
+        handler.captured_requests, handler.response_queue = [], [_text_resp("ok")]
+        agent.run_conversation(f"question {turn}", conversation_history=db.get_messages_as_conversation(sid))
+        [request] = _chat_requests(handler)
+        assert "filler 7" in str(request), "the rows were folded away: nothing is proved"
+        assert not str(request).count(secret), f"turn {turn} sent the token"
+        assert "[LCM sensitive redaction:" in str(request)
+        if turn == 0:
+            assert engine.last_preflight_reason == "a secret was redacted from the transcript"
+        assert not str(db.get_messages_as_conversation(sid)).count(secret), "the token is still in the live rows"
+    assert "Compression refused" not in caplog.text
 
 
 def test_a_stubbed_tool_result_sends_the_stub(tmp_path):
