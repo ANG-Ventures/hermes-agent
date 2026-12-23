@@ -427,13 +427,15 @@ def test_darwin_prefix_degrades_when_taskpolicy_missing(monkeypatch):
     [("background", True), ("idle", True), ("normal", False)],
 )
 def test_spawn_argv_carries_the_darwin_prefix(fresh_home, monkeypatch, mode, expect_prefix):
-    """The prefix must reach Popen, ahead of the unchanged worker argv."""
+    """The prefix must reach Popen, between the limits launcher and the unchanged worker argv."""
     monkeypatch.setattr(kb.sys, "platform", "darwin")  # os-marker: ok — fork test pins the darwin branch as data so it runs on every lane
     monkeypatch.setattr(kb.os, "access", lambda path, flag: True)
     nice = 0 if mode == "normal" else 19
     monkeypatch.setattr(kb, "worker_cpu_priority_config", lambda cfg=None: (mode, nice))
     cmd = _spawn_and_capture_kwargs(fresh_home, monkeypatch, f"t_{mode}")["cmd"]
     prefix = kb.worker_darwin_qos_prefix(mode) if expect_prefix else []
+    if "--" in cmd:  # the launcher comes first: its hook spawner must start unclamped (t_132b3fdd)
+        cmd = cmd[cmd.index("--") + 1:]
     assert cmd[: len(prefix)] == prefix
     assert "-p" in cmd[len(prefix):] and cmd[len(prefix)] != "/usr/sbin/taskpolicy"
 
