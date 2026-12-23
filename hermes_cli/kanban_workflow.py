@@ -111,6 +111,9 @@ def _frozen_manual(table: Mapping[str, tuple[str, ...]]) -> Mapping[str, frozens
 # mirrors the desktop's LOCKED_COLUMNS (review needs a reviewer, scheduled a wake time,
 # running is kernel-only). The manual table is the measured PATCH /tasks/{id} matrix on
 # a parentless task; ``test_kanban_workflow_matrix.py`` re-measures it against the live API.
+# This fork's server refuses more than upstream's, and the table follows the server: no move to
+# ``scheduled`` (a park needs a wake time or event), a running card leaves only by an outcome
+# (block, review, done), and a card in review leaves by a verdict (blocked, done).
 DEFAULT_WORKFLOW = Workflow(
     columns=(
         Column("triage", "Triage", "◇"),
@@ -124,14 +127,12 @@ DEFAULT_WORKFLOW = Workflow(
     ),
     manual=_frozen_manual({
         "triage": ("todo", "ready"),
-        "todo": ("triage", "scheduled", "ready"),
+        "todo": ("triage", "ready"),
         "scheduled": ("triage", "todo", "ready"),
-        "ready": ("triage", "todo", "scheduled", "blocked", "review", "done"),
-        "running": ("triage", "todo", "scheduled", "ready", "blocked", "review", "done"),
-        "blocked": ("triage", "todo", "scheduled", "ready", "done"),
-        # Known quirk kept for zero behavior change: review -> todo lands in ``ready``
-        # (reopen_review_task ignores the requested target). Phase 1 fixes it.
-        "review": ("triage", "todo", "ready", "done"),
+        "ready": ("triage", "todo", "blocked", "review", "done"),
+        "running": ("blocked", "review", "done"),
+        "blocked": ("triage", "todo", "ready", "done"),
+        "review": ("blocked", "done"),
         "done": ("triage", "todo", "ready"),
         ARCHIVED: ("triage", "todo", "ready"),  # restore from the archive filter
     }),

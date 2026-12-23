@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,10 +21,6 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_workflow as kw
 
 W = kw.DEFAULT_WORKFLOW
-
-# Accepted moves whose card lands somewhere other than the requested column.
-# review -> todo goes through reopen_review_task, which re-gates to ``ready``.
-_KNOWN_REDIRECTS = {("review", "todo"): "ready"}
 
 
 def _load_plugin_router():
@@ -55,9 +52,9 @@ def _task_in(client, src: str) -> str:
         elif src == "running":
             assert kb.claim_task(conn, tid) is not None
         elif src == "blocked":
-            assert kb.block_task(conn, tid, reason="x")
+            assert kb.block_task(conn, tid, reason="x", kind="needs_input")
         elif src == "scheduled":
-            assert kb.schedule_task(conn, tid, reason="x")
+            assert kb.schedule_task(conn, tid, reason="x", wake_at=int(time.time()) + 3600)
         elif src == "review":
             assert kb.request_review(conn, tid, summary="s", force=True)
         elif src == "done":
@@ -87,8 +84,8 @@ def test_manual_moves_match_server(client, src):
             continue
         accepted = r.status_code == 200
         if accepted != W.can_move(src, dst):
-            mismatches.append(f"{src}->{dst}: server {r.status_code}, workflow can_move={W.can_move(src, dst)}")
-        elif accepted and landed != _KNOWN_REDIRECTS.get((src, dst), dst):
+            mismatches.append(f"{src}->{dst}: server {r.status_code}, workflow can_move={W.can_move(src, dst)}: {r.text[:160]}")
+        elif accepted and landed != dst:
             mismatches.append(f"{src}->{dst}: landed in {landed}")
     assert not mismatches, "\n".join(mismatches)
 
