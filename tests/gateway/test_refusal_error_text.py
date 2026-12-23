@@ -85,6 +85,9 @@ async def test_turn_failure_notice():
         async def send(self, chat_id, content, metadata=None):
             sent.append(content)
 
+        def _page_turn_error(self, _event, _exc):
+            """The fork's #alerts page: its own test is test_turn_error_pager.py."""
+
     event = SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id="c1", thread_id=None),
                             raw_message=None, internal=False, metadata=None)
     await BasePlatformAdapter._notify_turn_error(_Adapter(), event, CASES[0][0])

@@ -363,6 +363,9 @@ class TestResumePendingSystemNote:
             if case == 'mismatched':
                 ctx.history[0]['message_uid'] = 'different-user'
             turn = TurnRunner(runner, ctx)
+            # The evidence record belongs to the unattended note: a chat gets the fork's own note, whose
+            # in-flight line (gateway/auto_resume.py) names the calls in its own words.
+            turn._resume_note_interactive = lambda: False
             cached = case in ('cached', 'cached_dangling')
             agent = SimpleNamespace()  # a fresh agent: nothing cached on it
             if cached:
