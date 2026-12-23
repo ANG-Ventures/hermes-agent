@@ -475,6 +475,39 @@ def _browser_daemon_responsive(task_socket_dir: str, probe_timeout_s: float = 1.
     return False
 
 
+def _host_daemon_absent(session_name: str) -> bool:
+    """t_f4bb5b6b: True when no agent-browser daemon runs on this host for the session (never opened, or idled out),
+    so there is nothing to ``close``. The CLI has no flag for this: with no daemon it starts one, and a browser, to
+    close it. Same test as the CLI: connect to the control socket in the session's own socket dir."""
+    if os.name == "nt":  # named pipe: not probeable, so never claim absence
+        return False
+    return not _browser_daemon_responsive(os.path.join(_bt._socket_safe_tmpdir(), f"agent-browser-{session_name}"))
+
+
+def _browser_daemon_absent(session_info: Dict[str, Any]) -> bool:
+    """``_host_daemon_absent`` wherever this session's commands run (here or in the sandbox). False when unknown."""
+    name = str(session_info.get("session_name") or "")
+    if _browser_in_sandbox():
+        from tools.bot_desktop import runtime as _bd_runtime
+        env = _bd_runtime._sandbox_env(create=False)
+        cdp_url = str(session_info.get("cdp_url") or "")
+        return env is None or _sandbox_daemon_absent(
+            env, _sandbox_socket_dir(env, name if _is_lease_cdp(cdp_url) else ""), "default" if cdp_url else name)
+    return _host_daemon_absent(name)
+
+
+def _sandbox_daemon_absent(env, sock_dir: str, daemon_name: str) -> bool:
+    """``_browser_daemon_absent`` for the terminal backend's sandbox, by the daemon's pid file there."""
+    from tools.bot_desktop import sandbox_host
+    from tools.environments import streams
+    pid_file = shlex.quote(f"{sock_dir}/{daemon_name}.pid")
+    try:
+        return streams.run_in(env, ["bash", "-c", f"p=$(cat {pid_file} 2>/dev/null) && kill -0 \"$p\" 2>/dev/null || exit 3"],
+                              user=sandbox_host._user_for(env), timeout=15).returncode == 3
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _handle_browser_command_timeout(task_id: str, session_info: Dict[str, Any], task_socket_dir: str) -> None:
     """Recover session state after a command timeout.
 
@@ -535,7 +568,7 @@ def _sandbox_close_daemon(session_name: str) -> None:
     from tools.bot_desktop import runtime as _bd_runtime, sandbox_host
     from tools.environments import streams
     env = _bd_runtime._sandbox_env(create=False)
-    if env is None or not session_name:
+    if env is None or not session_name or _sandbox_daemon_absent(env, _sandbox_socket_dir(env), session_name):
         return
     try:
         streams.run_in(env, [_SANDBOX_AGENT_BROWSER, "--session", session_name, "close"],
@@ -965,6 +998,8 @@ def _run_browser_command(
             return {"success": True, "data": {"skipped": "lease ended"}}
         return {"success": False, "error": "BROWSER_LEASE_ENDED: this browser session was on an identity lease that "
                 "has ended; call browser_navigate with lease_identity=<id> to lease it again"}
+    if command == "close" and (current is None or _browser_daemon_absent(current)):
+        return {"success": True, "data": {"skipped": "no browser daemon"}}
 
     preflight = _browser_command_preflight()
     if "browser_cmd" not in preflight:
