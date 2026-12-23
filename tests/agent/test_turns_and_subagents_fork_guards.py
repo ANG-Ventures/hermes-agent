@@ -125,3 +125,22 @@ def test_features_the_fork_ships_off_stay_off_when_the_config_has_no_key(feature
             assert prompt_suggestion.enabled() is False
         else:
             assert voice_turn_route.VOICE_TURN_NOTE not in voice_turn_route._spoken_reply_note()
+
+
+@pytest.mark.parametrize("name", ["FAILED_TURN_NOTICE", "PARTIAL_FAILED_TURN_NOTICE", "AUTOMATION_INTERRUPTED_NOTICE",
+                                  "LOST_CHAT_TURN_NOTICE"])
+def test_every_failed_turn_notice_has_a_wire_marker(name):
+    """A stored notice with no marker failed the chat's next turn before the model call."""
+    from agent import turn_failure_copy as copy
+    row = {"role": "assistant", "content": getattr(copy, name)}
+    assert copy.untyped_failed_turn_display_kind(**row) == copy.FAILED_TURN_DISPLAY_KIND
+    expected = copy.FAILED_TURN_WIRE_MARKER if name == "FAILED_TURN_NOTICE" else copy.PARTIAL_FAILED_TURN_WIRE_MARKER
+    assert copy.failed_turn_wire_marker(row) == expected
+
+
+def test_a_refused_config_read_keeps_card_masking_on():
+    from agent.redact_cards import mask_reply_text
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    refused = ConfigBackendUnavailable.__new__(ConfigBackendUnavailable)
+    with patch("hermes_cli.config.load_config_readonly", side_effect=refused):
+        assert "4532 0151 1283 0366" not in mask_reply_text("card 4532 0151 1283 0366 ok")
