@@ -217,7 +217,7 @@ def _reload_certifi_bundle() -> Optional[str]:
     importlib.invalidate_caches()
     dropped = {
         name: sys.modules.pop(name)
-        for name in [n for n in sys.modules if n == "certifi" or n.startswith("certifi.")]
+        for name in [n for n in list(sys.modules) if n == "certifi" or n.startswith("certifi.")]
     }
     try:
         path = importlib.import_module("certifi").where()

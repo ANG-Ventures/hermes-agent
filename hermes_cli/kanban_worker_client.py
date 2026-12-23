@@ -174,9 +174,11 @@ def main():
 
 def _submit():
     try:
-        params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
-            'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
+        # Fork (S7): the DB pin names the board; there is no board slug in the environment.
+        from hermes_cli.kanban_db import get_current_board
+        params = {'board': get_current_board(), 'task_id': os.environ['HERMES_KANBAN_TASK'],
+            'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.

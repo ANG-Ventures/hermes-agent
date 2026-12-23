@@ -1309,6 +1309,9 @@ class SessionAuthority:
     async def _drain(self, ref):
         from gateway.session_managed_worker import ManagedExecutionUnknown
         live = self.sessions[ref.session_id]
+        from gateway.boot_preload import wait_for_turns
+        if await wait_for_turns() and self._drain_stopping(ref, live):
+            return  # the gateway stopped during its boot preload; the rows stay queued
         while True:
             claimed = await self._claim_with_retry(ref, live)
             if claimed is None:
