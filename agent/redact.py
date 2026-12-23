@@ -1744,9 +1744,10 @@ def _key_head(m) -> str:
 
 
 def _is_no_secret_assignment(m) -> bool:
-    """Never under a password's key: people do pick such words, and such punctuation, for one."""
+    """Never under a password's key, wherever in the key the word stands: people do pick such words, and such
+    punctuation, for one."""
     return (not m.group(2) and _is_no_credential(m.group(3))
-            and not _has_word_bounded_keyword(_key_head(m) + m.group(1), _PASSWORD_KEY_RE))
+            and not _PASSWORD_KEY_RE.search(_key_head(m) + m.group(1)))
 
 
 def _is_pass_result(m) -> bool:

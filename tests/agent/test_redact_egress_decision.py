@@ -155,6 +155,9 @@ def _pieces(*sizes: int) -> str:
     "db.PASS=123", "DB-PASS=123", "db.sim_pass=12", "db-sim_pass=3/3", "db:PASS=12", "db/PASS=12", "$PASS=12",
     "db.PASS = slot", "set db.PASS=123 on it", "`DB-PASS=123`",
     "in DB-PASS-API_KEY=local-test-key", "in password-api_key=local-test-key",
+    # the same with the password's word glued to a letter the rule does not take, or to another word
+    "caf\u00e9password_api_key=local-test-key", "Xpassword_api_key=local-test-key",
+    "password\u00e9api_key=local-test-key", "mypassword_api_key=local-test-key",
     # punctuation that is the value's own
     *(f'{{"{key}": "{_STARS}{tail}"}}' for key in ("password", "api_key") for tail in (":;)", "`", ".", ")")),
     f'DB_PASSWORD="{_STARS}:;)"', f'X_API_KEY="{_STARS})"', f"DB_PASSWORD={_STARS}:;)", f"DB_PASSWORD={_STARS})",
