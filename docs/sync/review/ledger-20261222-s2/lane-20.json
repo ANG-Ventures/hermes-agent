@@ -37,6 +37,7 @@
     "agent/primary_runtime_snapshot.py"
   ],
   "followups": [
+    "agent/credential_auth_recovery.py needs both `agent._swap_credential(...) is False` checks replaced with `not _swap_installed(agent, ...)`, imported from `agent.agent_runtime_helpers` inside the function. No lane owns this file, so the assembler must do it. The fork returned through `_recovered_after_swap`; without it a refresh that installs no usable key counts as recovered and the turn retries without a credential.",
     "agent/message_sanitization.py needs `close_interrupted_tool_sequence` to accept BOTH `interrupted_assistant_tail` and `stopped` and keep both behaviors (lane 23). Taking one side raises TypeError on every interrupted turn.",
     "agent/prompt_builder.py needs to keep the fork's `steer_user_row(steer_text, *, agent)` (lane 23). `agent_runtime_helpers.py` passes `agent=`.",
     "tools/delegate_tool.py needs the `child.steer` wrapper (line 361 in the staged tree) to accept and forward `ticket=None` (lane 15). `gateway/session_queued_controls.py` can pass a ticket.",
