@@ -3,7 +3,8 @@
 """Rehearse a whole Linear enrolment of COPIED boards against an in-process fake provider: nothing leaves the machine.
 
 HOME is a throwaway ``HERMES_HOME``: copied board files that were never enrolled, a ``config.yaml`` that routes them to
-``linear`` (each with ``recovery_checkpoint: true``), and the host's secret stores (``secrets/op-cache``,
+``linear`` (each with ``recovery_checkpoint: true``, and ``withheld_texts: true`` where the real board will have it: without
+it one refused text fails the rehearsal), and the host's secret stores (``secrets/op-cache``,
 ``state/secret-served``, ``config/secret-classes.json``; links are fine, they are only read). The copies are enrolled
 and written to. Refused: a home that is live or that the shell itself uses (``HERMES_HOME``, ``HERMES_KANBAN_HOME``, the
 directory of ``HERMES_KANBAN_DB``), a board file that lies outside HOME, a linked ``kanban.db*`` file, and a report path

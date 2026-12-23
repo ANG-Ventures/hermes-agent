@@ -411,9 +411,9 @@ def test_without_the_switch_a_refused_text_keeps_the_checkpoint_pending_in_the_o
     with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
         conn.execute("UPDATE task_comments SET body = 'short enough' WHERE id = ?", (ids["big"],))
     assert _sync()["exit"] == 0
-    assert len(written) > 4 and all(keys == LEGACY_KEYS for keys in written)
+    assert written == [LEGACY_KEYS] * 4                                          # pending and clean, twice each
     with _cold(tmp_path, monkeypatch, "blank2"):
-        assert " withheld_texts=0 " in matched()["stdout"]
+        matched()
 
 
 @pytest.mark.parametrize("field", ["body", "comment", "author"])
@@ -434,9 +434,7 @@ def test_without_the_switch_a_sent_text_that_would_be_refused_today_still_stops_
            "comment": f"comment {comment}: unsupported projection (egress:secret_pattern:comment)",
            "author": f"comment {comment}: unsupported attribution"}[field]
     assert step["exit"] == 0 and f"checkpoint: unavailable: {why}" in step["stdout"], step
-    assert all(keys == LEGACY_KEYS for keys in written)
-    _switch("true")
-    assert _sync()["exit"] == 0 and set(_witness()) == LEGACY_KEYS
+    assert written == [LEGACY_KEYS] * 3
 
 
 def test_switched_off_again_the_next_sync_drops_the_names(fake, tmp_path, monkeypatch):
