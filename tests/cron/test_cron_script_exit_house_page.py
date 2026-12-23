@@ -3,18 +3,23 @@
 Before (09-29, 9 pages in 6 h): "⚠️ Cronjob Failed: X / 🪪 Job ID / ------ / ⚠️ Cron 'X' failed:
 Script exited with code 1 stdout: <177 whitespace-collapsed chars>..." -- the subject said twice,
 no rc in the subject, the cause truncated mid-word.
-After: subject = job + rc, cause = the script's first stdout line, ask = its own next action,
-the rest counted; findings (exit 1) optionally re-route via cron.findings_deliver_map.
+After: subject = job + rc, then the script and where its output is saved. No line of the output is
+quoted (operator ruling 5, t_03e5947d; upstream 6b6db4ae759: a monitor's ``curl -u user:token`` line
+reached chat). Findings (exit 1) optionally re-route via cron.findings_deliver_map.
 """
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
 import cron.scheduler as sched
 from cron.scheduler import (
+    _compose_run_delivery,
     _deliver_result,
     _findings_deliver_job,
     _repeated_script_error_page,
     _summarize_cron_failure_for_delivery,
 )
+from hermes_constants import display_hermes_home
 
 ERR = (
     "Script exited with code 1\n"
@@ -26,40 +31,52 @@ ERR = (
     "checked 412 briefs in 3.2s"
 )
 JOB = {"id": "89c26ec1e405", "name": "fleet-model-drift-watch", "no_agent": True,
+       "script": "fleet-model-drift-watch.py",
        "deliver": "discord:1480528231286181948"}
 
 
-def test_script_exit_is_subject_rc_cause_ask():
-    out = _summarize_cron_failure_for_delivery(JOB, ERR)
-    assert out.splitlines() == [
+def _log():
+    return f"{display_hermes_home()}/cron/output/89c26ec1e405/"
+
+
+LEAK = "hunter2-app-password"
+_CMD = f"curl -u monitor:{LEAK} https://example.test/health"
+
+
+def test_script_exit_page_names_script_rc_and_log():
+    assert _summarize_cron_failure_for_delivery(JOB, ERR).splitlines() == [
         "⚠️ **fleet-model-drift-watch** · rc=1",
-        "FLEET MODEL DRIFT — 1 finding(s)",
-        "fix: add host: to the brief (kanban t_d90b64f2)",
-        "-# +2 more output line(s) saved in the cron output",
+        "`fleet-model-drift-watch.py` exited with code 1. Its output is not quoted here because it can hold credentials.",
+        f"Log: {_log()} (`hermes cron runs 89c26ec1e405`)",
     ]
 
 
-def test_long_cause_line_is_clipped_not_collapsed_into_one_blob():
-    err = "Script exited with code 2\nstdout:\n" + "x" * 900 + "\nsecond"
-    first, cause = _summarize_cron_failure_for_delivery(JOB, err).splitlines()[:2]
-    assert first == "⚠️ **fleet-model-drift-watch** · rc=2"
-    assert len(cause) == 300 and cause.endswith("…")
+@pytest.mark.parametrize("error", [
+    f"Script exited with code 1\nstdout:\n{_CMD}\nsecond",
+    f"Script exited with code 2\nstderr:\nTraceback (most recent call last):\n  x\nCalledProcessError: {_CMD}",
+    f"Script exited with code 1\nstdout:\nwatch: FINDINGS: {_CMD}\nfix: {_CMD}",
+    f"Script exited with code 1\nstdout:\nwatch: FINDINGS\n  - {_CMD}",
+    f"Script exited with code -15\nKilled by gateway shutdown mid-run\nstderr:\n{_CMD}",
+    f"Script execution failed: Command '{_CMD}' could not start",
+    f"Script interrupted by the cron script runner's code-skew drain (exit -15). It re-runs.\nstderr:\n{_CMD}",
+])
+def test_no_output_line_reaches_any_failure_message(error):
+    """Ruling 5: the per-run page, the stuck page and the composed delivery all stay free of it."""
+    repeat = dict(JOB, last_status="error", last_error=error, error_repeat_streak=2)
+    stuck = _repeated_script_error_page(repeat, error)
+    assert stuck and "stuck: same error 3 runs in a row" in stuck
+    texts = [_summarize_cron_failure_for_delivery(JOB, error), stuck]
+    for job in (JOB, repeat):
+        texts.append(_compose_run_delivery(
+            job, success=False, error=error, final_response=error, output_file=None)[0])
+    for text in texts:
+        assert text and LEAK not in text and "example.test" not in text, text
+        assert _log() in text, text
 
 
-def test_stderr_only_uses_stderr_first_line():
-    err = "Script exited with code 2\nstderr:\nTraceback (most recent call last):\n  x\nKeyError: 'a'"
-    lines = _summarize_cron_failure_for_delivery(JOB, err).splitlines()
-    assert lines[:2] == ["⚠️ **fleet-model-drift-watch** · rc=2", "KeyError: 'a'"]
-
-
-def test_colon_header_joins_its_content_line_and_wrapped_ask_joins_its_tail():
-    err = ("Script exited with code 1\nstdout:\n⚠️ **gbrain deploy parity** (09:50 PDT):\n"
-           "live tree 816372a97 != master a84a9fea8 (ahead 1 / behind 0)\n"
-           "Fix: `fleet.sh deploy gbrain --restart` then re-verify with\n`verify-shipped.py --repo gbrain`.\nfooter")
-    lines = _summarize_cron_failure_for_delivery(JOB, err).splitlines()
-    assert lines[1] == "gbrain deploy parity (09:50 PDT): live tree 816372a97 != master a84a9fea8 (ahead 1 / behind 0)"
-    assert lines[2] == "Fix: `fleet.sh deploy gbrain --restart` then re-verify with `verify-shipped.py --repo gbrain`."
-    assert lines[3] == "-# +1 more output line(s) saved in the cron output"
+def test_a_key_pasted_as_the_script_is_not_named():
+    page = _summarize_cron_failure_for_delivery(dict(JOB, script=LEAK), ERR)
+    assert LEAK not in page and "The script exited with code 1" in page
 
 
 def test_agent_job_keeps_the_old_summary():
@@ -104,15 +121,13 @@ def test_wrapper_still_heads_a_non_script_failure():
     assert _send(job, "RuntimeError: boom").startswith("⚠️ **Cronjob Failed: morning-digest**")
 
 
-def test_stuck_page_is_house_shaped_and_keeps_the_cause():
+def test_stuck_page_is_house_shaped_and_names_script_and_log():
     job = dict(JOB, last_status="error", last_error=ERR, error_repeat_streak=2)
-    page = _repeated_script_error_page(job, ERR)
-    assert page
-    lines = page.splitlines()
-    assert lines[0] == "⚠️ **fleet-model-drift-watch** · stuck: same error 3 runs in a row".replace("⚠️", "🚨")
-    assert lines[1] == "Cause: FLEET MODEL DRIFT — 1 finding(s)"
+    lines = _repeated_script_error_page(job, ERR).splitlines()
+    assert lines[0] == "🚨 **fleet-model-drift-watch** · stuck: same error 3 runs in a row"
+    assert lines[1] == "Cause: `fleet-model-drift-watch.py` exited with code 1"
     assert lines[2].startswith("Fix: ")
-    assert "t_d90b64f2" in page and "412" in page  # full cause folded, ids/numbers kept
+    assert _log() in lines[3]
     assert len(lines) <= 8
 
 

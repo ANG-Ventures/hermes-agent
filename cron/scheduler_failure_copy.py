@@ -297,6 +297,32 @@ def script_failure_summary(text: str) -> str:
     return head.group(1) if head else "The script did not finish successfully."
 
 
+def script_display(script: Optional[str]) -> str:
+    """The job's script by name when the stored value reads as a script path, else a generic noun: a
+    body or a key pasted into ``script`` must not reach chat."""
+    value = str(script or "").strip()
+    return f"`{value}`" if len(value) <= 200 and _PLAIN_PATH.fullmatch(value) else "The script"
+
+
+def without_captured_output(text: str) -> str:
+    """TEXT up to the runner's first ``stdout:`` / ``stderr:`` section."""
+    return re.split(r"(?m)^(?:stdout|stderr):$", text, maxsplit=1)[0].strip()
+
+
+_BLOCKED_PATH_HEAD = "Blocked: script path resolves outside the scripts directory"
+
+
+def runner_failure_line(text: str) -> str:
+    """One line for a script run that failed without a plain exit code, free of captured output,
+    exception text (it can carry the command line) and of a ``script`` value that is not a path."""
+    if text.startswith(_BLOCKED_PATH_HEAD):
+        return _BLOCKED_PATH_HEAD
+    if text.lower().startswith(_SOURCE_FAILURE_PREFIXES + ("script timed out",)):
+        return script_failure_summary(text).rstrip(".")
+    line = re.sub(r"\s+", " ", without_captured_output(text)).strip()
+    return line if len(line) <= 300 else line[:299].rstrip() + "…"
+
+
 def source_failure_notice(job_name: str, job_id: str, text: str) -> Optional[str]:
     """Notice for a script/monitor runner failure, or None when ``text`` is not one."""
     lower = text.lower()
