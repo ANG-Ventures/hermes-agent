@@ -239,6 +239,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # /compress builds a throwaway AIAgent off ``_running_agents``; a restart armed by an
             # unrelated session once SIGTERMed a 792-message compaction 73s in (2026-08-10).
             + self._active_compaction_count()
+            + _active_async_delegation_count()
         )
 
     @staticmethod
