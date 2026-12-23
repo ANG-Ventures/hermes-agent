@@ -2,7 +2,7 @@
 
 READ_ACTIONS = frozenset({
     "show", "list", "ls", "allocation", "placement", "context", "runs", "attachments", "stats",
-    "log", "tail", "locate", "notify-list", "notify-status", "placement-holds",
+    "log", "tail", "locate", "cost", "notify-list", "notify-status", "placement-holds",
 })
 
 
