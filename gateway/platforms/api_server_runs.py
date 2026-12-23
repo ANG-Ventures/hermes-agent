@@ -946,7 +946,7 @@ async def _build_run_agent(self, run: _RunLaunch, loop, **callbacks: Any) -> Any
 def _release_unused_run_agent(self, run: _RunLaunch, loop, agent) -> None:
     """Check in the memory manager of a built agent whose turn never starts (off-loop, best effort)."""
     def _checkin() -> None:
-        with self._profile_scope(run.request_profile), suppress(Exception):
+        with suppress(Exception), self._profile_scope(run.request_profile):
             self._memory_sessions.checkin(agent)
 
     with suppress(RuntimeError):  # default executor already shut down
