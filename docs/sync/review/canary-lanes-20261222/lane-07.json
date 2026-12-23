@@ -433,11 +433,11 @@
         "existing": true
       },
       {
-        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "id": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
         "existing": true
       },
       {
-        "id": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "id": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
         "existing": true
       }
     ],
@@ -463,7 +463,7 @@
         "removed": "platform name match",
         "red": true,
         "failure": "AssertionError: assert [] == ['dc']",
-        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_platform_only_query_matches_platform_sessions",
+        "red_test": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_platform_only_query_matches_platform_sessions",
         "existing": true
       },
       {
@@ -471,7 +471,7 @@
         "removed": "channel / thread name match",
         "red": true,
         "failure": "AssertionError: assert [] == ['s1']",
-        "red_test": "tests/test_hermes_state_core.py::TestSearchSessionsByTitle::test_channel_and_thread_names_match",
+        "red_test": "tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py::test_channel_and_thread_names_match",
         "existing": true
       }
     ],
