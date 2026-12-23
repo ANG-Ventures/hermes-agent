@@ -136,6 +136,6 @@ def test_redacted_steer_origin_counts_as_present(tmp_path, monkeypatch):
 
 
 def test_origin_header_constant_matches_the_producer():
-    from hermes_state_messages import STEER_ORIGIN_HEADER
+    from session_rules.fork_markers import STEER_ORIGIN_HEADER
 
     assert _steer_payload(1, 2, "x").splitlines()[0] == STEER_ORIGIN_HEADER

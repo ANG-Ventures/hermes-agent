@@ -11,26 +11,33 @@ from pathlib import Path
 
 import pytest
 
-from hermes_state import SessionDB
 from gateway.config import GatewayConfig
 from gateway.session import SessionStore
+from persistence.sqlite.conversation._store import transcript_paging
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder, rewind_store_operation
+from tests.fixtures.storage_seed import seed_messages, seed_session
 
 
 @pytest.fixture()
 def store(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    db = SessionDB(db_path=tmp_path / "state.db")
     s = SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
-    s._db = db  # use the same DB instance the fixture seeds
-    return s
+    yield s
+    s.close_all_db_handles()
+
+
+def _rows(store, sql, params):
+    with raw_holder(store.persistence)._read_ctx() as conn:
+        return conn.execute(sql, params).fetchall()
 
 
 def _seed(store, sid, source="telegram", turns=3):
-    store._db.create_session(sid, source=source)
+    seed_session(store.persistence, sid, source)
     for i in range(1, turns + 1):
-        store._db.append_message(sid, "user", f"q{i}")
-        store._db.append_message(sid, "assistant", f"a{i}")
+        seed_messages(store.persistence, sid, {"role": "user", "content": f"q{i}"},
+                      {"role": "assistant", "content": f"a{i}"})
     return sid
 
 
@@ -66,12 +73,12 @@ def test_rewind_operates_on_raw_active_rows_not_projection(store):
     fork's hermes_undo core — RESOLUTION-LEDGER-2026-08-29.md rows 96/97/111.)
     """
     sid = _seed(store, "gw-review-harness", turns=2)
-    store._db.append_message(
+    seed_messages(
+        store.persistence,
         sid,
-        "user",
-        "Review the conversation above and update the skill library safely",
+        {"role": "user", "content": "Review the conversation above and update the skill library safely"},
+        {"role": "assistant", "content": "curator-only reply"},
     )
-    store._db.append_message(sid, "assistant", "curator-only reply")
 
     assert [message["content"] for message in store.load_transcript(sid)] == [
         "q1",
@@ -79,11 +86,12 @@ def test_rewind_operates_on_raw_active_rows_not_projection(store):
         "q2",
         "a2",
     ]
-    raw_before = store._db._conn.execute(
+    raw_before = _rows(
+        store,
         "SELECT id, content FROM messages "
         "WHERE session_id = ? AND active = 1 ORDER BY id",
         (sid,),
-    ).fetchall()
+    )
     curator_reply_id = raw_before[-1][0]
 
     result = store.rewind_session(sid)
@@ -93,10 +101,11 @@ def test_rewind_operates_on_raw_active_rows_not_projection(store):
     # Half-turn contract: only the raw physical tail was retired, soft-deleted
     # (recoverable for audit), not hard-deleted.
     assert result["rewound_ids"] == [curator_reply_id]
-    rows = store._db._conn.execute(
+    rows = _rows(
+        store,
         "SELECT id, active FROM messages WHERE session_id = ? ORDER BY id",
         (sid,),
-    ).fetchall()
+    )
     assert [tuple(row) for row in rows] == [
         (row_id, 1) for row_id, _ in raw_before[:-1]
     ] + [(curator_reply_id, 0)]
@@ -124,14 +133,14 @@ def test_rewind_fails_closed_when_transcript_changes_after_snapshot(
     store, monkeypatch
 ):
     sid = _seed(store, "gw-cas", turns=2)
-    sibling = SessionDB(db_path=store._db.db_path)
-    original_rewind = store._db.rewind_to_message
+    sibling = open_persistence(profile_scope(home=store.persistence.scope.profile_dir))
+    original_rewind = rewind_store_operation("rewind_to_message")  # the store's write behind messages.rewind_user_turn
 
     def _append_then_rewind(*args, **kwargs):
-        sibling.append_message(sid, "assistant", "concurrent tail")
+        seed_messages(sibling, sid, {"role": "assistant", "content": "concurrent tail"})
         return original_rewind(*args, **kwargs)
 
-    monkeypatch.setattr(store._db, "rewind_to_message", _append_then_rewind)
+    monkeypatch.setattr("persistence.sqlite.conversation._store.messages.rewind_to_message", _append_then_rewind)
 
     result = store.rewind_session(sid)
     # Fail-closed contract: when the active transcript changed between the
@@ -140,11 +149,12 @@ def test_rewind_fails_closed_when_transcript_changes_after_snapshot(
     # success — any of None/busy/error is acceptable as long as no row moved.)
     assert result is None or result.get("status") in ("busy", "error")
 
-    rows = store._db._conn.execute(
-        "SELECT content, active FROM messages "
-        "WHERE session_id = ? ORDER BY id",
-        (sid,),
-    ).fetchall()
+    with raw_holder(store.persistence)._read_ctx() as conn:
+        rows = conn.execute(
+            "SELECT content, active FROM messages "
+            "WHERE session_id = ? ORDER BY id",
+            (sid,),
+        ).fetchall()
     assert [tuple(row) for row in rows] == [
         ("q1", 1),
         ("a1", 1),
@@ -160,32 +170,32 @@ def test_rewind_fails_closed_when_new_turn_lands_after_id_snapshot(
     store, monkeypatch
 ):
     sid = _seed(store, "gw-snapshot-order", turns=2)
-    sibling = SessionDB(db_path=store._db.db_path)
-    # The fork undo core snapshots via SessionDB.get_messages (upstream's
-    # inline rewind used get_messages_as_conversation); inject the race at the
-    # read the live code path actually performs, one-shot so the post-commit
-    # prefill read doesn't re-fire it.
-    original_load = store._db.get_messages
+    sibling = open_persistence(profile_scope(home=store.persistence.scope.profile_dir))
+    # The fork undo core snapshots the stored rows (upstream's rewind reads the replay projection): inject
+    # the race at the read the live code path performs, one-shot so the post-commit prefill read doesn't
+    # re-fire it.
+    original_load = transcript_paging.get_messages_page
     calls = []
 
     def _load_then_append(*args, **kwargs):
         snapshot = original_load(*args, **kwargs)
         if not calls:  # one new turn lands between the id snapshot and the write, however often the DB is read
-            sibling.append_message(sid, "user", "q3-from-other-process")
-            sibling.append_message(sid, "assistant", "a3-from-other-process")
+            seed_messages(sibling, sid, {"role": "user", "content": "q3-from-other-process"},
+                          {"role": "assistant", "content": "a3-from-other-process"})
         calls.append(1)
         return snapshot
 
-    monkeypatch.setattr(store._db, "get_messages", _load_then_append)
+    monkeypatch.setattr("persistence.sqlite.conversation.messages.get_messages_page", _load_then_append)
 
     result = store.rewind_session(sid)
     assert result is None or result.get("status") in ("busy", "error")
 
-    rows = store._db._conn.execute(
-        "SELECT content, active FROM messages "
-        "WHERE session_id = ? ORDER BY id",
-        (sid,),
-    ).fetchall()
+    with raw_holder(store.persistence)._read_ctx() as conn:
+        rows = conn.execute(
+            "SELECT content, active FROM messages "
+            "WHERE session_id = ? ORDER BY id",
+            (sid,),
+        ).fetchall()
     assert [tuple(row) for row in rows] == [
         ("q1", 1),
         ("a1", 1),
