@@ -126,6 +126,7 @@ if __name__ == '__main__':
     os.environ.update(OPENAI_API_KEY='explicit-loopback-fixture', OPENAI_BASE_URL=base_url,
                       TELEGRAM_ALLOWED_USERS='fixture-user')
     Path(os.environ['HERMES_HOME'], 'config.yaml').write_text(
+        'gateway:\n  chat_queue_in_process: false\n'  # fork: this peer proves the durable chat FIFO
         f'model:\n  default: local-wire-stub\n  provider: custom\n  base_url: {base_url}\n'
         f'auxiliary:\n  title_generation:\n    enabled: false\nterminal:\n  cwd: {os.environ["HERMES_HOME"]}\n'
         # The multiplex FIFO case asserts a queued follow-up gets its own durable row; under the

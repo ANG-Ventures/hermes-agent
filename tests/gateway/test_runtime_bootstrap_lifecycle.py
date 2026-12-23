@@ -49,6 +49,7 @@ async def test_runtime_preserves_browser_ticket_gate(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_drain_withdraws_native_admission_before_listener_close(tmp_path):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import BasePlatformAdapter, SendResult

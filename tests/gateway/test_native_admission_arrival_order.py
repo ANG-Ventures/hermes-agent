@@ -48,6 +48,7 @@ def _video(source, mid, clip):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('busy', [False, True], ids=['idle', 'busy'])
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_media_then_quick_text_keep_arrival_order(tmp_path, monkeypatch, busy):
     """The adapter path: an idle video then a busy text, or both while a turn runs."""
     import gateway.session_finite as finite

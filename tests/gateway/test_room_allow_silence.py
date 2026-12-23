@@ -76,7 +76,7 @@ async def test_room_config_controls_delivery(monkeypatch, tmp_path, lane, settin
             result["already_sent"] = True
         runner._run_agent = AsyncMock(return_value=result)
         # Even a streaming result must not create a usage-only final.
-        runner._hmwa_runtime_footer_line = lambda *_: "usage footer"
+        runner._hmwa_runtime_footer_line = AsyncMock(return_value="usage footer")  # fork: a coroutine
         response = await runner._handle_message_with_agent(event, source, "lane", 1)
         assert bool(response) is not silent
         assert all(call.args[1] != "usage footer" for call in adapter.send.await_args_list)
@@ -87,6 +87,7 @@ async def test_room_config_controls_delivery(monkeypatch, tmp_path, lane, settin
         ctx = SimpleNamespace(session_key="lane", source=source, stream_consumer_holder=[None],
                               mute_notification_reply=False, persist_user_display_kind=(
                                   "internal_notification" if internal else None),
+                              effective_display_kind="internal_notification" if internal else None,
                               reply_expected=reply_expected, _status_thread_metadata=None,
                               event_message_id=None, inbound_message_id="42", run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, None, result, result, None)
@@ -130,6 +131,7 @@ async def test_opt_in_does_not_hide_unhealthy_or_empty_results(monkeypatch, tmp_
         runner._deliver_queued_first_response = AsyncMock(return_value=True)
         ctx = SimpleNamespace(session_key="lane", source=source, stream_consumer_holder=[None],
                               mute_notification_reply=False, persist_user_display_kind=None,
+                              effective_display_kind=None,
                               reply_expected=True, _status_thread_metadata=None,
                               event_message_id=None, inbound_message_id="42", run_generation=1)
         await runner._run_agent_deliver_first_response(ctx, None, result, result, None)

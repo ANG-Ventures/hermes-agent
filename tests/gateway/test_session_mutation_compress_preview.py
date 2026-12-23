@@ -214,7 +214,9 @@ async def test_a_compress_that_removes_nothing_reports_mains_no_changes_without_
             'expected_generation': before['runtime_generation'], 'operation': 'compress', 'payload': {}}})
         result = reply.get('result') or {}
         assert result.get('status') == 'noop', reply
-        assert result['summary']['headline'] == 'No changes from compression: 2 messages', result
+        # Fork: a manual run's headline names its trigger.
+        assert result['summary']['headline'] == (
+            'No changes from compression: 2 messages (manual — you ran /compress)'), result
         assert result['summary']['noop'] is True and result['summary']['token_line'].endswith('(unchanged)')
         after = db.get_session(ref.session_id)
         assert (after['runtime_revision'], after['runtime_generation']) == (before['runtime_revision'], before['runtime_generation'])

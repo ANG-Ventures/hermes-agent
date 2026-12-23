@@ -44,6 +44,11 @@ def _wired(event="pre_tool_call"):
     return sorted(cb.__name__ for cb in get_plugin_manager()._hooks.get(event, []))
 
 
+def _name(command):
+    # Fork: the callback carries the secret-free label, never the raw command.
+    return f"shell_hook[pre_tool_call:{shell_hooks.hook_display_name(command)}]"
+
+
 def test_gateway_resync_follows_config_and_allowlist_without_prompting(home, tmp_path, monkeypatch):
     from gateway import run
     from gateway.session_policy import accept_launch_hooks, build_policy, refresh_profile_hooks
@@ -59,14 +64,14 @@ def test_gateway_resync_follows_config_and_allowlist_without_prompting(home, tmp
     assert _wired() == []  # not approved yet: skipped
     accept_launch_hooks(build_policy({"source": "cli", "cwd": str(tmp_path), "accept_hooks": True}, {}))
     refresh_profile_hooks(policy)  # a creation launch's --accept-hooks, then the open's re-sync
-    assert _wired() == [f"shell_hook[pre_tool_call:{a}]"]
+    assert _wired() == [_name(a)]
 
     # Approved on a client terminal after the gateway started (the allowlist is the hand-off).
     cfg["hooks"]["pre_tool_call"].append({"command": b})
     shell_hooks._record_approval("pre_tool_call", b)
     refresh_profile_hooks(policy)
     refresh_profile_hooks(policy)  # idempotent
-    assert _wired() == [f"shell_hook[pre_tool_call:{a}]", f"shell_hook[pre_tool_call:{b}]"]
+    assert _wired() == [_name(a), _name(b)]
 
     # Unreadable inputs never disarm a guard: an empty config (the loader fails open to {}), or a
     # corrupt allowlist.
@@ -84,12 +89,12 @@ def test_gateway_resync_follows_config_and_allowlist_without_prompting(home, tmp
     cfg["hooks"]["pre_tool_call"].append({"command": c})
     cfg["hooks_auto_accept"] = True
     refresh_profile_hooks(policy)
-    assert f"shell_hook[pre_tool_call:{c}]" in _wired() and shell_hooks.allowlist_entry_for("pre_tool_call", c) is None
+    assert _name(c) in _wired() and shell_hooks.allowlist_entry_for("pre_tool_call", c) is None
     cfg["hooks"]["pre_tool_call"].pop()
     del cfg["hooks_auto_accept"]
     shell_hooks.revoke(a)  # revoked: stops firing at the next session open
     refresh_profile_hooks(policy)
-    assert _wired() == [f"shell_hook[pre_tool_call:{b}]"]
+    assert _wired() == [_name(b)]
     cfg["hooks"]["pre_tool_call"] = []  # removed from config.yaml
     refresh_profile_hooks(policy)
     assert _wired() == []
@@ -121,7 +126,7 @@ def test_resync_keeps_in_memory_consent_and_never_disarms_on_bad_input(home, tmp
         accept_launch_hooks(build_policy({"source": "cli", "cwd": str(tmp_path), "accept_hooks": True}, {}))
         refresh_profile_hooks(policy)
         refresh_profile_hooks(policy)
-    assert _wired() == [f"shell_hook[pre_tool_call:{a}]"]
+    assert _wired() == [_name(a)]
 
     # A malformed entry (a list written as a mapping, or a bad record) adds but never removes.
     allowlist = home / shell_hooks.ALLOWLIST_FILENAME
@@ -129,7 +134,7 @@ def test_resync_keeps_in_memory_consent_and_never_disarms_on_bad_input(home, tmp
                                                    {"event": "pre_tool_call", "command": b}]}))
     cfg["hooks"]["pre_tool_call"] = {"command": a}
     refresh_profile_hooks(policy)
-    assert _wired() == [f"shell_hook[pre_tool_call:{a}]"]
+    assert _wired() == [_name(a)]
     cfg["hooks"]["pre_tool_call"] = [{"command": a}, {"command": b}]
     refresh_profile_hooks(policy)
     assert len(_wired()) == 2
@@ -138,10 +143,10 @@ def test_resync_keeps_in_memory_consent_and_never_disarms_on_bad_input(home, tmp
     c = _script(tmp_path, "c.sh")
     cfg["hooks"]["pre_tool_call"].append({"command": c})
     refresh_profile_hooks(policy)
-    assert f"shell_hook[pre_tool_call:{c}]" not in _wired()
+    assert _name(c) not in _wired()
     shell_hooks.accept_for_process()
     refresh_profile_hooks(policy)
-    assert f"shell_hook[pre_tool_call:{c}]" in _wired()
+    assert _name(c) in _wired()
     shell_hooks.reset_for_tests()
     from hermes_cli import plugins
     plugins.get_plugin_manager()._hooks = {}
@@ -162,7 +167,7 @@ def test_resync_keeps_in_memory_consent_and_never_disarms_on_bad_input(home, tmp
     release.set()
     first.join(5)
     second.join(5)
-    assert _wired() == [f"shell_hook[pre_tool_call:{b}]"]
+    assert _wired() == [_name(b)]
 
 
 def test_saved_launch_approval_stays_revocable_and_bad_records_are_skipped(home, tmp_path):
@@ -174,7 +179,7 @@ def test_saved_launch_approval_stays_revocable_and_bad_records_are_skipped(home,
     (home / shell_hooks.ALLOWLIST_FILENAME).write_text(json.dumps({"approvals": [
         {"event": "pre_tool_call", "command": []}, {"event": "pre_tool_call", "command": b}]}))
     shell_hooks.sync_from_config(lambda: _cfg(b))
-    assert _wired() == [f"shell_hook[pre_tool_call:{b}]"]
+    assert _wired() == [_name(b)]
 
 
 def test_unsaved_launch_consent_ends_with_the_config_entry(home, tmp_path, monkeypatch):
@@ -183,7 +188,7 @@ def test_unsaved_launch_consent_ends_with_the_config_entry(home, tmp_path, monke
         unwritable.setattr(shell_hooks, "atomic_json_write", lambda *a, **k: (_ for _ in ()).throw(OSError("ro")))
         shell_hooks.accept_for_launch(_cfg(a))
     shell_hooks.sync_from_config(lambda: _cfg(a))
-    assert _wired() == [f"shell_hook[pre_tool_call:{a}]"]
+    assert _wired() == [_name(a)]
     shell_hooks.sync_from_config(lambda: {"hooks": {}})  # removed from config.yaml
     shell_hooks.sync_from_config(lambda: _cfg(a))  # added back: needs consent again
     assert _wired() == []

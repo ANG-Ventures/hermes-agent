@@ -48,7 +48,8 @@ async def prepare_model(authority, live, payload, prepared):
     from hermes_cli.model_switch import apply_model_selection, switch_model
     from hermes_cli.config import get_compatible_custom_providers
     old = restore_policy(prepared['snapshot']['receipt']['policy'])
-    config, current = _current_route(authority, live, old)
+    # Off-loop: resolving the route can refresh a credential or probe a local endpoint.
+    config, current = await asyncio.to_thread(_current_route, authority, live, old)
     reset = is_model_reset(payload)
     if reset:
         payload = await asyncio.to_thread(_reset_payload, authority, old, current)

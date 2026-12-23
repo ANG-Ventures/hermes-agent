@@ -442,7 +442,7 @@ class GatewaySessionCommandsMixin:
         session_entry = await self.async_session_store.get_or_create_session(source)
         # Under a session authority the rewrite commits in the re-send's own admission, fenced on
         # the active rows read here (before the transcript, so any later write fails the fence).
-        owned = self._retry_owned_store(session_entry.session_id)
+        owned = self._retry_owned_store(session_entry.session_id, source)
         try:
             pinned = owned and await asyncio.to_thread(owned.get_active_message_ids, session_entry.session_id)
             history = await self.async_session_store.load_transcript(session_entry.session_id)
@@ -502,13 +502,16 @@ class GatewaySessionCommandsMixin:
         carry_callback(event, turn)
         return await self._handle_message(turn)
 
-    def _retry_owned_store(self, session_id: str):
+    def _retry_owned_store(self, session_id: str, source: Optional[SessionSource] = None):
         """The SessionDB that holds both *session_id*'s transcript and its authority's admission
         ledger, or None (no authority: the rewrite-then-send path). One handle means one write
-        transaction can carry the rewrite and the admission (#139257 step 2)."""
+        transaction can carry the rewrite and the admission (#139257 step 2). None too for a chat on
+        the fork's in-process queue: its re-send is never admitted, so the bound rewrite would never
+        run and the retried turn would follow the exchange it replaces."""
+        from gateway.run_busy import chat_queue_in_process
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
-        if authority is None:
+        if authority is None or chat_queue_in_process(self, source):
             return None
         db = self.session_store._db_for_session_id(session_id)
         return db if db is not None and db is authority.db else None
