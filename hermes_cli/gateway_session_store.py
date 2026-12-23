@@ -384,20 +384,18 @@ class GatewaySessionStore:
     def transcript_id(self, session_id):
         """The row set holding the live transcript: a compression or reset may have moved it past the id
         this CLI keeps."""
-        from hermes_state_local_lineage import local_physical_target
         db = self._db()
         if db is None:
             return session_id
-        with db._read_ctx() as conn:
-            return local_physical_target(conn, session_id)
+        return db.persistence.lineage.current_segments([session_id]).get(session_id, session_id)
 
-    def get_messages(self, session_id, include_inactive=False):
+    def get_messages(self, session_id, include_inactive=False, **kw):
         db = self._db()
-        return db.get_messages(self.transcript_id(session_id), include_inactive=include_inactive) if db else []
+        return db.get_messages(self.transcript_id(session_id), include_inactive=include_inactive, **kw) if db else []
 
     def get_active_message_ids(self, session_id):
         db = self._db()
-        return db.get_active_message_ids(self.transcript_id(session_id)) if db else []
+        return list(db.persistence.messages.active_message_ids(self.transcript_id(session_id))) if db else []
 
     def rewind_to_message(self, session_id, target_message_id, require_user_role=True, *,
                           preserve_compaction_handoff=False):
