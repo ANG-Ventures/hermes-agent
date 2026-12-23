@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from urllib.parse import urlsplit
 
+from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the claude-duet lane (t_71ff9a79)
+
 
 def _pool_lane(agent, aux_task=None) -> str:
     """Classify a pool request into the interactive vs background lane (Phase 2,
@@ -716,6 +718,10 @@ def receipt_relay_class(provider, base_url=None) -> str:
     if (pool_capability_lane(p) or p in _POOL_AFFINITY_PROVIDERS or p == _CREDIT_LANE
             or _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p) or fork_seat_lane(p)):
         return RECEIPT_SEAT
+    # t_71ff9a79: the Duet shim (claude-pool #938) sends the same wire contract; trusted by the
+    # rule that already scopes its session headers: the name AND a loopback dial (duet_shim_dial).
+    if duet_shim_dial(p, base_url):
+        return RECEIPT_SEAT
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
     if origin and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
                                               | frozenset({_CREDIT_LANE})):
@@ -1121,22 +1127,29 @@ def rearm_first_request(agent) -> None:
 # t_98d2b1cd: the claude-duet shim (claude-pool duet_bridge) keys one Duet room per conversation on the session id,
 # and after a compaction on the session it was compacted from, so the conversation continues in its own room instead
 # of opening a new one (about 0.08 USD a step against 1.1 to 2.1 USD for a room). Loopback only (127.0.0.1:18824).
-DUET_PROVIDER = "claude-duet"
 DUET_PARENT_HEADER = "x-hermes-session-parent"
 _DUET_FORK_TAGS = {"side_question": "side_question"}   # forks that share the parent's id and set no bridge suffix
+
+
+def duet_shim_dial(name, url) -> bool:
+    """Lane ``name`` is claude-duet AND ``url`` dials a loopback host: the Duet shim on this machine.
+
+    The one rule for both what is SENT to the shim (session ids, :func:`_on_duet_shim`) and what is TRUSTED
+    from it (its ``x-pool-served-by`` / ``x-pool-route-id`` receipt, :func:`receipt_relay_class`), so the two
+    cannot drift apart. Another name, an off-host URL or no URL at all is False."""
+    if str(name or "").strip().lower() != DUET_PROVIDER or not isinstance(url, str) or not url.strip():
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
 
 
 def _on_duet_shim(agent) -> bool:
     """claude-duet by its resolved name (a ``custom`` runtime named by ``requested_provider`` too) AND dialing a
     loopback shim: the session ids never leave the host (Prism 77854dd3e7c3)."""
-    if _lane_name(agent) != DUET_PROVIDER:
-        return False
-    url = _active_url(agent)
-    try:
-        host = (urlsplit(url).hostname or "").lower() if url else ""
-    except ValueError:
-        return False
-    return host in _LOOPBACK_HOSTS
+    return duet_shim_dial(_lane_name(agent), _active_url(agent))
 
 
 def _compression_parent_of(agent, sid):
