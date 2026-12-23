@@ -215,17 +215,8 @@ class TestLoadTranscriptReroutes:
         assert handle is not None
         monkeypatch.setattr(handle.lineage, "tip", lambda _session_id: None)
 
-<<<<<<< ours
-        def _malformed(_session_id, *, repair_alternation, include_timestamp=False):
-            # fork F01: the transcript read asks for timestamps (include_timestamp=True)
-            assert repair_alternation is True
-||||||| base
-        def _malformed(_session_id, *, repair_alternation):
-            assert repair_alternation is True
-=======
         def _malformed(_session_id, request):
             assert request.repair_alternation is True
->>>>>>> theirs
             raise RuntimeError("database disk image is malformed")
 
         monkeypatch.setattr(handle.messages, "read_conversation", _malformed)

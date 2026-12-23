@@ -105,8 +105,7 @@ def _runner(tmp_path: Path, monkeypatch):
         sessions_dir=tmp_path / "sessions",
         config=GatewayConfig(),
     )
-    db = runner.session_store._db
-    assert isinstance(db, SessionDB)
+    db = SessionDB(db_path=tmp_path / "state.db")  # the file the store opens
     runner._session_db = AsyncSessionDB(db)
     runner.adapters = {Platform.TELEGRAM: adapter}
 

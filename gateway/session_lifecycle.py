@@ -487,7 +487,7 @@ class SessionLifecycleMixin(SessionStoreHost):
         try:
             self._save_index()
         except Exception as e:
-            logger.warning("batched resume-mark save failed, retrying once: %s", e)
+            logger.warning("batched sessions.json save failed, retrying once: %s", e)
             self._save_index()
         return True
 

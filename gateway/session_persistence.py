@@ -466,7 +466,6 @@ class SessionPersistenceMixin(SessionStoreHost):
                 save = self._routing_save_locked()
         if save is not None:
             self._persist_routing_data(*save, retired_keys=retired_keys)
-            self._retire_mirror_aliases(retired_keys)
         if mirror_retired and db_load_succeeded and (conflicted or not getattr(self, "_write_sessions_json", True)):
             self._strip_mirror_after_load()
 
@@ -741,7 +740,6 @@ class SessionPersistenceMixin(SessionStoreHost):
             # Rewrite the mirror while the fences that kept those routes out still hold: a prune's
             # ages out, and the import would then restore the retired route.
             self._persist_routing_data(*self._routing_save_locked(), retired_keys=retired_keys)
-            self._retire_mirror_aliases(retired_keys)
         if mirror_retired and db_load_succeeded and (conflicted or not getattr(self, "_write_sessions_json", True)):
             # No full save rewrites an existing mirror here: strip the routes from it directly,
             # or every later start imports them again.
@@ -1060,8 +1058,11 @@ class SessionPersistenceMixin(SessionStoreHost):
             db_failed = db_due and not db_saved
             mirrored: dict[str, int] = {}
             mirror_written = False
+            # With mirroring off, an existing legacy file is still rewritten once when aliases retire, or
+            # the next start imports them again.
+            retires_mirror = bool(retired_keys) and (self.sessions_dir / "sessions.json").exists()
             while True:
-                write_mirror = getattr(self, "_write_sessions_json", True) or not db_saved
+                write_mirror = getattr(self, "_write_sessions_json", True) or not db_saved or retires_mirror
                 # A route published while the replace or the mirror write ran is newer than both:
                 # write it back over them, as ``_save_entry`` does after its UPSERT.
                 late = {key: fence for key, fence in list(state.key_persistence_fences.items())
