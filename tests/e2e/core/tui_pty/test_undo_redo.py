@@ -19,6 +19,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.slow_test(240, reason="a cold gateway start, three turns and settled screens")
 def test_half_turn_undo_then_redo_restores_the_stored_rows(tmp_path) -> None:
     require_tui()
 

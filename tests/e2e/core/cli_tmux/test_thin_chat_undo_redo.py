@@ -18,6 +18,7 @@ from tests.fakes.fake_llm_provider import MODEL_ID, FakeLLMServer, Text
 pytestmark = pytest.mark.platforms("linux")
 
 
+@pytest.mark.slow_test(240, reason="a cold gateway start, three turns and settled screens")
 def test_half_turn_undo_then_redo_restores_the_stored_rows(tmp_path: Path) -> None:
     require_tmux()
     # A hermetic home, but the checkout may be a worker's workspace, which the gateway start guard refuses.
