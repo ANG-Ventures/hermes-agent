@@ -5,8 +5,9 @@
 HOME is a throwaway ``HERMES_HOME``: copied board files that were never enrolled, a ``config.yaml`` that routes them to
 ``linear`` (each with ``recovery_checkpoint: true``), and the host's secret stores (``secrets/op-cache``,
 ``state/secret-served``, ``config/secret-classes.json``; links are fine, they are only read). The copies are enrolled
-and written to. Refused: a home that is live or the shell's own ``HERMES_HOME``, a board file that is a hard link or
-lies outside HOME, and a report path that exists.
+and written to. Refused: a home that is live or that the shell itself uses (``HERMES_HOME``, ``HERMES_KANBAN_HOME``, the
+directory of ``HERMES_KANBAN_DB``), a board file that lies outside HOME, a linked ``kanban.db*`` file, and a report path
+that exists.
 
 Per board, through the real CLI parser and the registered tool: ``linear-sync`` until nothing more is sent, a cold
 ``linear-sync --rebuild`` in a blank home that holds only the config and the checkpoint, then ``show`` of every included
@@ -120,8 +121,12 @@ class Probe:
 def launch_roots() -> list:
     """The board roots this shell itself uses, read before :func:`isolate`: no list of live roots has a custom home."""
     from hermes_constants import get_default_hermes_root
-    pinned = os.environ.get("HERMES_KANBAN_HOME", "").strip()
-    return [root.expanduser().resolve() for root in (get_default_hermes_root(), *([Path(pinned)] if pinned else []))]
+    roots = [get_default_hermes_root().expanduser().resolve()]
+    if pinned := os.environ.get("HERMES_KANBAN_HOME", "").strip():
+        roots.append(Path(pinned).expanduser().resolve())
+    if pinned := os.environ.get("HERMES_KANBAN_DB", "").strip():
+        roots.append(Path(pinned).expanduser().resolve().parent)
+    return roots
 
 
 def isolate(home: Path) -> None:
@@ -169,8 +174,12 @@ def boards_of(home: Path, wanted: list, launched: list) -> dict:
     from hermes_cli import kanban_backend_setting as kbs, kanban_db as kb, kanban_db_connect as kbc
     from hermes_cli import kanban_linear_out as lo
     live = [*launched, *(root.resolve() for root in kb._production_kanban_roots())]
-    if any(home == root or root in home.parents for root in live):
-        raise Refused(f"{home} is, or is inside, a live Hermes home (or this shell's HERMES_HOME); rehearse on copies")
+
+    def is_live(path: Path) -> bool:   # by file identity too: a case-insensitive volume has many spellings of one home
+        return any(kb._rel_to_dir(path, root) is not None for root in live)
+
+    if is_live(home):
+        raise Refused(f"{home} is, or is inside, a live Hermes home (or one this shell uses); rehearse on copies")
     found = {}
     for board in wanted or sorted(kb.linear_backend_boards()):
         try:
@@ -184,8 +193,14 @@ def boards_of(home: Path, wanted: list, launched: list) -> dict:
         if not db.is_file():
             raise Refused(f"{board}: no copied board file at {db}")
         real = db.resolve()
-        if home not in real.parents or any(root in real.parents for root in live) or real.stat().st_nlink != 1:
+        if is_live(real):
+            raise Refused(f"{board}: {db} is in a live Hermes home (or one this shell uses); rehearse on a copy")
+        if home not in real.parents:
             raise Refused(f"{board}: {db} is linked to another file; rehearse on a copy")
+        # Opening a board writes the files beside it (init lock, journal), and every verb opens the default board too.
+        for file in (*home.glob("kanban.db*"), *db.parent.glob("kanban.db*")):
+            if file.is_symlink() or (file.is_file() and file.stat().st_nlink != 1):
+                raise Refused(f"{board}: {file} is linked to another file; rehearse on a copy")
         with kbc.connect_closing(board=board, readonly=True) as conn:
             if lo._owner_row(conn) is not None or lo._unenrolled_boards(conn):
                 raise Refused(f"{board}: this copy was enrolled before; the fake provider holds none of its records")

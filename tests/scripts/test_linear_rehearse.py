@@ -5,6 +5,7 @@ The script runs as its operator runs it: a child process over a throwaway home, 
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import sqlite3
@@ -179,8 +180,31 @@ def test_refuses_a_board_file_that_links_out_of_the_home(home):
     assert not _enrolled(outside / "kanban.db")
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+@pytest.mark.parametrize("beside", [".", "kanban/boards/side-board"])   # every verb opens the default board too
+def test_refuses_a_linked_file_beside_a_board(home, beside, link):
+    live, lock = home.parent / "live.db", home / beside / "kanban.db.init.lock"
+    live.write_bytes(b"a live board")
+    lock.unlink(missing_ok=True)
+    link(live, lock)
+    done, report = _rehearse(home, "--board", "side-board")
+    assert live.read_bytes() == b"a live board"
+    assert done.returncode == 2 and "kanban.db.init.lock is linked" in done.stderr and report is None, done.stderr
+
+
+def test_refuses_another_spelling_of_a_live_home(home, monkeypatch):
+    """A case-insensitive volume, emulated: both spellings name one directory, and ``resolve()`` keeps the caller's."""
+    spec = importlib.util.spec_from_file_location("linear_rehearse", SCRIPT)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    monkeypatch.setattr(kb, "_path_identity", lambda path, memo=None: str(path).casefold())
+    with pytest.raises(script.Refused, match="live Hermes home"):
+        script.boards_of(home.with_name("COPIES"), ["side-board"], [home])
+
+
 @pytest.mark.parametrize("var, below", [
-    ("HERMES_HOME", "."), ("HERMES_HOME", "profiles/coder"), ("HERMES_KANBAN_HOME", ".")])
+    ("HERMES_HOME", "."), ("HERMES_HOME", "profiles/coder"), ("HERMES_KANBAN_HOME", "."),
+    ("HERMES_KANBAN_DB", "kanban.db"), ("HERMES_KANBAN_DB", "kanban/boards/side-board/kanban.db")])
 def test_refuses_the_home_its_own_shell_uses(home, var, below):
     done, report = _rehearse(home, "--board", "side-board", **{var: str(home / below)})
     assert done.returncode == 2 and "live Hermes home" in done.stderr and report is None, done.stdout + done.stderr
