@@ -324,8 +324,8 @@ def test_manifest_packaging_codeowners_and_workflow_isolation(tmp_path):
 
     workflow = YAML(typ="base").load((ROOT / ".github/workflows/sign-pm-inputs.yml").read_text(encoding="utf-8"))
     assert not {"pull_request", "pull_request_target"} & workflow["on"].keys()
-    assert "push" in workflow["on"] and "workflow_dispatch" in workflow["on"]
-    assert workflow["on"]["push"]["branches"] == ["main"]
+    # Fork (t_868e850a, parity s2 lane 14/18): started by hand or by a release, never by a push.
+    assert "push" not in workflow["on"] and "workflow_dispatch" in workflow["on"]
     assert workflow["on"]["workflow_call"]["inputs"]["reusable"]["type"] == "boolean"
     assert workflow["on"]["workflow_call"]["inputs"]["reusable"]["default"] == "true"
 
