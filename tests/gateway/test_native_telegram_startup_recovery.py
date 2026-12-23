@@ -71,6 +71,7 @@ def wait_for(predicate, detail, timeout=30):
     pytest.fail(detail())
 
 
+@pytest.mark.slow_test(120, reason="kills and reboots a real gateway: 46 to 60 s beside seven workers")
 @pytest.mark.skipif(importlib.machinery.PathFinder.find_spec("telegram") is None, reason="python-telegram-bot not installed (on-demand extra)")
 @pytest.mark.platforms("linux")
 def test_telegram_fifo_unknown_and_current_authorization_survive_sigkill(tmp_path):

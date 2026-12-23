@@ -150,6 +150,7 @@ async def test_native_opposing_editor_mcp_survives_viewer_exit(daemon, specs, tm
         'model_requests': len(model_peer.requests), 'surviving_blocked_tool': 'OWNED_RESULT_B'}))
 
 
+@pytest.mark.slow_test(120, reason="reboots a real daemon: 50 s beside seven workers")
 @pytest.mark.platforms("linux")
 @pytest.mark.asyncio
 async def test_native_cold_editor_rebind_applies_changed_secret(daemon, specs, tmp_path, model_peer):

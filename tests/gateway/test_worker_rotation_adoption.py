@@ -17,6 +17,7 @@ from tests.gateway.test_worker_agent_execution import Model
 from tests.fixtures.child_env import hermes_child_env
 
 
+@pytest.mark.slow_test(120, reason="kills and reboots a real daemon: 54 s beside seven workers")
 @pytest.mark.platforms("linux")
 def test_rotated_agent_survives_owner_kill_and_explicit_adoption(tmp_path):
     root = Path(__file__).resolve().parents[2]

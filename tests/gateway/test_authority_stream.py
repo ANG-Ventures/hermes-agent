@@ -9,6 +9,7 @@ import pytest
 from tests.fixtures.child_env import hermes_child_env
 
 
+@pytest.mark.slow_test(120, reason="a real gateway peer held through its stream deadlines: 51 to 60 s beside seven workers")
 @pytest.mark.parametrize("mode", ["ordinary", pytest.param("blocked", marks=pytest.mark.platforms("linux"))])
 def test_authority_stream_has_one_order_and_rejects_retired_callbacks(tmp_path, mode):
     repo = Path(__file__).resolve().parents[2]
