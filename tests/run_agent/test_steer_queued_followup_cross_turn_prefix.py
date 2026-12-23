@@ -108,7 +108,7 @@ def test_queued_followup_replays_steer_bare(tmp_path):
     # Turn N+1: ordinary turn, history reloaded from state.db (the class-A path, already stable).
     db = SessionDB(db_path=db_path)
     try:
-        rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
     history, _ = _build_gateway_agent_history(rows, inject_timestamps=True)

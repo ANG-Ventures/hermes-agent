@@ -16,7 +16,7 @@ snapshot is written ``COALESCE(?, existing)``, so a 0 DESTROYS the previous
 turn's real measurement.
 
 These pins therefore drive the real ``AIAgent.run_conversation()`` against a
-REAL ``SessionDB`` over TWO turns — measured, then usage-less. A ``MagicMock``
+REAL store over TWO turns — measured, then usage-less. A ``MagicMock``
 session_db cannot observe this class (it records the call but not its effect on
 a row), and a single turn has no prior measurement to destroy.
 """
@@ -26,7 +26,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from run_agent import AIAgent
 
 _SESSION_ID = "usageless-session"
@@ -56,7 +56,7 @@ def _make_agent(session_db, response):
             quiet_mode=True,
             skip_context_files=True,
             skip_memory=True,
-            session_db=session_db,
+            persistence=session_db,
             session_id=_SESSION_ID,
             platform="telegram",
         )
@@ -74,7 +74,7 @@ def _make_agent(session_db, response):
 def _no_background_title_thread(monkeypatch):
     """Keep the instant title, skip the daemon ``auto-title`` model upgrade.
 
-    ``run_conversation()`` on a real SessionDB forks a daemon thread that
+    ``run_conversation()`` on a real store forks a daemon thread that
     resolves an auxiliary provider and ``_emit_warning``s to stdout. It outlives
     the test, and its write raced pytest's capture teardown into a SIGSEGV on
     main CI (run 36477804956, slice 3). Titles are not under test here.
@@ -84,7 +84,7 @@ def _no_background_title_thread(monkeypatch):
 
 @pytest.fixture
 def real_session_db(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
         yield db
     finally:
@@ -96,8 +96,8 @@ def _set_response(agent, response):
 
 
 def _persisted_snapshot(db):
-    db.flush_token_counts()
-    return db.get_last_turn_usage(_SESSION_ID)
+    db.usage.flush_usage()
+    return db.fork.get_last_turn_usage(_SESSION_ID)
 
 
 @pytest.fixture

@@ -174,7 +174,10 @@ class TestCredentialPoolRecovery:
         refreshed_entry = SimpleNamespace(label="refreshed-primary", id="abc")
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return refreshed_entry
 
         agent._credential_pool = _Pool()
@@ -193,7 +196,10 @@ class TestCredentialPoolRecovery:
         next_entry = SimpleNamespace(label="secondary", id="def")
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return None  # refresh failed
 
             def mark_exhausted_and_rotate(self, *, status_code, error_context=None, api_key_hint=None, **_kwargs):
@@ -217,7 +223,10 @@ class TestCredentialPoolRecovery:
         """401 with failed refresh and no other credentials returns not recovered."""
 
         class _Pool:
-            def try_refresh_matching(self, api_key_hint=None):
+            def _identify_failed_entry(self, credential_id=None, api_key_hint=None, *_args, **_kwargs):
+                return None
+
+            def try_refresh_matching(self, api_key_hint=None, **_kwargs):
                 return None
 
             def mark_exhausted_and_rotate(self, *, status_code, error_context=None, api_key_hint=None, **_kwargs):

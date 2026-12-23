@@ -42,7 +42,7 @@ def _timestamps_enabled():
 def _reload_replay(db_path, session_id):
     db = SessionDB(db_path=db_path)
     try:
-        rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
     history, _observed = _build_gateway_agent_history(rows, inject_timestamps=True)
@@ -134,7 +134,7 @@ def test_plain_text_pair_keeps_the_route_note_after_restore(tmp_path):
     def _replay():
         db = SessionDB(db_path=db_path)
         try:
-            rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+            rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
         finally:
             db.close()
         return _build_gateway_agent_history(rows, inject_timestamps=False)[0]

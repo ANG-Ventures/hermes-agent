@@ -94,7 +94,7 @@ def main() -> int:
 
     if phase == "resume":
         history = db.get_messages_as_conversation(
-            session_id, include_timestamp=True, repair_alternation=True
+            session_id, repair_alternation=True
         )
         r = agent.run_conversation("status?", conversation_history=history)
         print(json.dumps({"final": r.get("final_response")}))

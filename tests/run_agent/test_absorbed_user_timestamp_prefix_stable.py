@@ -17,6 +17,7 @@ import gateway.run as gateway_run
 from gateway.run import _build_gateway_agent_history
 from plugins.blackbox.prefix_guard import compare, fingerprint_request
 from tests.run_agent.append_only_oracle import append_only_breaks
+from tests.fixtures.storage_seed import seed_messages
 from hermes_state import SessionDB
 from tests.agent.test_tool_call_incremental_persistence import (
     _attach_real_session_db,
@@ -37,7 +38,7 @@ def _timestamps_enabled():
 def _reload_replay(db_path, session_id):
     db = SessionDB(db_path=db_path)
     try:
-        rows = db.get_messages_as_conversation(session_id, include_timestamp=True, repair_alternation=True)
+        rows = db.get_messages_as_conversation(session_id, repair_alternation=True)
     finally:
         db.close()
     history, _observed = _build_gateway_agent_history(rows, inject_timestamps=True)
@@ -63,12 +64,12 @@ def test_absorbed_user_turn_keeps_its_timestamp_prefix_stable(tmp_path):
     session_id = "absorbed-user-ts"
     db = _attach_real_session_db(agent, db_path, session_id)
     now = time.time()
-    db.append_message(session_id, "user", "hello", timestamp=now - 300)
-    db.append_message(session_id, "assistant", "hi", timestamp=now - 290)
+    seed_messages(db, session_id, {"role": "user", "content": "hello", "timestamp": now - 300},
+                  {"role": "assistant", "content": "hi", "timestamp": now - 290})
     # The unanswered wake row, as the gateway persists an internal turn: clean content, stamped sidecar.
     wake_api, wake_clean, wake_ts = gateway_run._compose_inbound_user_turn(WAKE, now - 7)
-    db.append_message(session_id, "user", wake_clean, timestamp=wake_ts, api_content=wake_api,
-                      display_kind="internal_notification")
+    seed_messages(db, session_id, {"role": "user", "content": wake_clean, "timestamp": wake_ts,
+                                   "api_content": wake_api, "display_kind": "internal_notification"})
 
     api_text, persist_text, persist_ts = gateway_run._compose_inbound_user_turn("[Ace] rm", now)
     sent_n = _run_turn(agent, api_text, _reload_replay(db_path, session_id),

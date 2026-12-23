@@ -49,7 +49,7 @@ def test_superseded_gate_suppresses_continued_content_rows():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             agent._persist_superseded = True
@@ -73,7 +73,7 @@ def test_superseded_gate_preserves_interrupt_close_tail():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             agent._persist_superseded = True
@@ -105,7 +105,7 @@ def test_normal_turn_persists_byte_identically():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             # flag never set → default False
@@ -127,7 +127,7 @@ def test_gate_fails_open_on_error():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
 
@@ -164,7 +164,7 @@ def test_tool_result_persists_when_owner_already_durable():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
 
@@ -206,7 +206,7 @@ def test_clean_pair_both_suppressed_when_both_arrive_after_stop():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             # seed a durable prior user row so the session isn't empty
@@ -247,7 +247,7 @@ def test_cross_flush_split_pair_no_orphan():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             # a durable prior user turn so the transcript isn't empty
@@ -299,7 +299,7 @@ def test_synthetic_interrupt_close_tool_repair_persists():
     from agent.message_sanitization import close_interrupted_tool_sequence
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
 
@@ -354,7 +354,7 @@ def test_unexpected_new_user_row_fails_open_during_supersede():
     from hermes_state import SessionDB
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        db = SessionDB(db_path=Path(tmpdir) / "t.db")
+        db = SessionDB(db_path=Path(tmpdir) / "state.db")
         try:
             agent = _make_agent(db)
             agent._flush_messages_to_session_db([{"role": "user", "content": "q"}])
