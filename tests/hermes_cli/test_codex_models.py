@@ -29,7 +29,9 @@ def test_saved_gpt62_is_not_injected_into_codex_picker(model):
     for provider in ("openai-codex", "openai-api"):
         rows = [{"slug": provider, "is_current": True, "total_models": 1, "models": ["gpt-6-sol"]}]
         choices = _finalize_picker_rows(rows, {}, model)[0]["models"]
-        assert choices == (["gpt-6-sol"] if provider == "openai-codex" else [model, "gpt-6-sol"])
+        # The fork gates gpt-6.2-astra as Astra on the API route too (t_eb830c20): only discovery offers it.
+        gated = provider == "openai-codex" or model.endswith("astra")
+        assert choices == (["gpt-6-sol"] if gated else [model, "gpt-6-sol"])
 
 
 def _codex_jwt(subject: str) -> str:

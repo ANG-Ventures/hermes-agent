@@ -30,9 +30,15 @@ from tests.hermes_cli import test_gateway_system_service_home as home_tests
 pytestmark = pytest.mark.platforms("linux")
 
 
+# The service-definition chokepoint: every release of the fork ships it, so the previous owner has it too.
+FORK_CHOKEPOINT = ("ServiceMutationRefused", "assert_may_mutate", "caller_home", "mutation_blocker",
+                   "unit_home_for_caller", "home_may_install_service", "foreign_pinned_home",
+                   "refuse_foreign_home_install", "service_writes_disabled")
+
+
 def _hold_previous_owner(monkeypatch, **behaviour) -> types.ModuleType:
     legacy = types.ModuleType(owner.__name__)
-    for name in PREVIOUS_OWNER:
+    for name in (*PREVIOUS_OWNER, *FORK_CHOKEPOINT):
         if hasattr(owner, name):
             setattr(legacy, name, getattr(owner, name))
     for name, value in behaviour.items():
@@ -65,6 +71,7 @@ def _run(tmp_path, monkeypatch, capsys, argv, previous_owner):
                         "_read_systemd_unit_properties": lambda *a, **k: {"MainPID": "0", "ActiveState": "inactive"},
                         "_run_systemctl": lambda args, **k: subprocess.CompletedProcess(args, 0, "", "")}.items():
         monkeypatch.setattr(gw, name, value, raising=False)
+    monkeypatch.setattr(owner, "home_may_install_service", lambda _home: True)  # fork: a tmp home may not own a service
     parser = argparse.ArgumentParser()
     build_gateway_parser(parser.add_subparsers(), cmd_gateway=cmd_gateway, cmd_proxy=print,
                          cmd_gateway_enroll=print)

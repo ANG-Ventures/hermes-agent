@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import queue
 import sys
+import time
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -79,6 +80,13 @@ class CliLadder:
         return model, str(content)
 
 
+_real_sleep = time.sleep
+
+
+def _short_sleep(seconds):
+    _real_sleep(min(seconds, 0.001))
+
+
 def _turn(cli, ladder, text):
     from agent import fallback_policy
     from run_agent import AIAgent
@@ -94,7 +102,10 @@ def _turn(cli, ladder, text):
             patch.object(AIAgent, "_save_trajectory"),
             patch.object(AIAgent, "_cleanup_task_resources"),
             patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
-            patch("agent.agent_runtime_helpers.time.sleep"),
+            # Process-wide, so background loops sleep through it too: a real 1 ms, never a recording mock
+            # (a loop spinning on one grew the process by 1 GiB). The wall-clock backoff is skipped whole.
+            patch("agent.agent_runtime_helpers.time.sleep", _short_sleep),
+            patch("agent.turn_api_error.interruptible_backoff_sleep", return_value=None),
             patch("agent.auxiliary_client.resolve_provider_client",
                   side_effect=lambda provider, model=None, **k: (fb_client, model)),
             patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),

@@ -82,6 +82,8 @@ def test_titling_fast_model_reads_the_declared_entrys_catalog(issue_config):
     runtime = resolve_runtime_provider()
     assert (runtime["provider"], runtime.get("requested_provider")) == ("custom", "litellm")
 
+    # The live turn's runtime names its model (provider and model are one matched pair in the fork).
+    runtime = {**runtime, "model": "my-combo"}
     _provider, model, *_ = _main_route_target(runtime, "title_generation")
 
     assert model == "proxy-small-mini"
@@ -111,6 +113,8 @@ def test_titling_reads_the_owning_entry_by_its_own_name(
     runtime = resolve_runtime_provider()
     assert runtime["provider"] == "custom"
 
+    # The live turn's runtime names its model (provider and model are one matched pair in the fork).
+    runtime = {**runtime, "model": "my-combo"}
     _provider, model, *_ = _main_route_target(runtime, "title_generation")
 
     assert model == expected
@@ -127,6 +131,8 @@ def test_titling_skips_the_named_entry_when_the_runtime_runs_on_another_url(issu
     runtime = resolve_runtime_provider(requested="litellm", explicit_base_url="http://127.0.0.1:9/v1")
     assert (runtime["provider"], runtime.get("requested_provider")) == ("custom", "litellm")
 
+    # The live turn's runtime names its model (provider and model are one matched pair in the fork).
+    runtime = {**runtime, "model": "my-combo"}
     _provider, model, *_ = _main_route_target(runtime, "title_generation")
 
     assert model == "my-combo"

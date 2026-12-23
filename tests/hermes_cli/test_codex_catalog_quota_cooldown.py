@@ -124,6 +124,10 @@ def _catalog_home(tmp_path, monkeypatch):
     return home
 
 
+# Not a curated slug: the fork's offline list offers gpt-6.2-sol to every account (lane 29).
+_SIBLING_ONLY = "gpt-sibling-account-only"
+
+
 def test_expired_refreshable_singleton_does_not_borrow_another_accounts_catalog(tmp_path, monkeypatch):
     """Runtime refreshes and selects a refreshable singleton, so discovery must not advertise
     another pool account's gated models in its place."""
@@ -139,13 +143,13 @@ def test_expired_refreshable_singleton_does_not_borrow_another_accounts_catalog(
         {**_entry(live), "id": "e1", "base_url": "https://gw.example/v1"},
     ])
     monkeypatch.setattr(codex_models, "_fetch_models_from_api",
-                        lambda token, **_kw: ["gpt-6.2-sol"] if token == live else [])
+                        lambda token, **_kw: [_SIBLING_ONLY] if token == live else [])
 
     token, _route = resolve_codex_catalog_credentials()
 
     assert token == expired
     assert codex_catalog_credential_identity().startswith("expired\n")
-    assert "gpt-6.2-sol" not in _codex_catalog("openai-codex", True)
+    assert _SIBLING_ONLY not in _codex_catalog("openai-codex", True)
 
 
 def test_expired_unrefreshable_singleton_falls_through_to_live_pool_row(tmp_path, monkeypatch):
@@ -180,12 +184,12 @@ def test_expired_refreshable_pool_row_does_not_borrow_active_siblings_catalog(tm
         {**_entry(live), "id": "e1", "base_url": "https://gw.example/v1"},
     ])
     monkeypatch.setattr(codex_models, "_fetch_models_from_api",
-                        lambda token, **_kw: ["gpt-6.2-sol"] if token == live else [])
+                        lambda token, **_kw: [_SIBLING_ONLY] if token == live else [])
 
     token, _route = resolve_codex_catalog_credentials()
 
     assert token == expired
-    assert "gpt-6.2-sol" not in _codex_catalog("openai-codex", True)
+    assert _SIBLING_ONLY not in _codex_catalog("openai-codex", True)
 
 
 def test_expired_unrefreshable_pool_row_falls_through_to_live_non_cooling_sibling(tmp_path, monkeypatch):

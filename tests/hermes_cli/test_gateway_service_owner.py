@@ -7,6 +7,7 @@ HERMES_HOME pointed at the scratch dir), so every later restart died ``200/CHDIR
 The collision is simulated by pointing the unit/plist path at a file that pins another home.
 """
 
+import os
 import plistlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -260,8 +261,10 @@ class TestSystemdWriters:
         # names the right home, and the unit is that home's own.
         monkeypatch.delenv("HERMES_HOME")
         monkeypatch.setattr(gw, "_native_service_homes", lambda: {gw.get_hermes_home().resolve()})
-        gw.systemd_install(system=True, force=True, non_interactive=True)
-        assert Path(gw.get_hermes_home()) == homes.real
+        with gateway_service_owner.service_operation():  # the adoption lasts for one service command (upstream v0.24)
+            gw.systemd_install(system=True, force=True, non_interactive=True)
+            assert Path(gw.get_hermes_home()) == homes.real
+        assert "HERMES_HOME" not in os.environ
         assert f"HERMES_HOME={homes.real}" in systemd_unit.path.read_text(encoding="utf-8")
 
     def test_direct_install_refuses_a_scratch_home(self, systemd_unit, homes, monkeypatch):

@@ -70,7 +70,8 @@ def test_an_elevated_client_without_a_split_token_still_starts(tmp_path, monkeyp
     spawned = []
     monkeypatch.setattr(start.subprocess, "Popen", lambda *a, **k: spawned.append(a) or SimpleNamespace(pid=1, wait=lambda: 0))
     start.spawn_unmanaged_gateway(tmp_path / "profile", deadline=time.monotonic() + 5)
-    assert len(spawned) == 1
+    # The patched elevation also makes every directory grant look up the user's SID.
+    assert len([args for args in spawned if args[0][0] != "whoami"]) == 1
 
 
 @pytest.mark.platforms("windows")

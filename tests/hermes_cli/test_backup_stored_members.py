@@ -11,7 +11,7 @@ def test_precompressed_members_are_stored(tmp_path):
     (home / "b.PNG").write_bytes(b"p" * 4096)
     (home / "c.txt").write_text("t" * 4096)
     out = tmp_path / "out.zip"
-    assert _write_full_zip_backup_locked(out, home) == out
+    assert _write_full_zip_backup_locked(out, home, []) == out
     with zipfile.ZipFile(out) as zf:
         kind = {i.filename: i.compress_type for i in zf.infolist()}
         assert kind["a.zst"] == zipfile.ZIP_STORED and kind["b.PNG"] == zipfile.ZIP_STORED

@@ -177,6 +177,7 @@ def test_status_judges_the_units_account_by_effective_identity(service_account, 
     unit.write_text(unit.read_text().replace(f"User={SERVICE_USER}\n", f"User={user}\n" if user else ""))
     service_account.manager.user = manager_user
     monkeypatch.setenv("HERMES_HOME", str(service_account.caller_home))
+    monkeypatch.setattr(gso, "home_may_install_service", lambda home: True)  # fork: a tmp home may not own a service
     calls = []
     monkeypatch.setattr("hermes_cli.gateway_migrate.duplicate_credential_findings", lambda: calls.append(1) or [])
 
@@ -419,6 +420,7 @@ def test_a_later_user_unit_command_at_a_once_adopted_home_records_and_checks(ser
     gw.get_systemd_unit_path(system=True).unlink()
     for name in ("_preflight_user_systemd", "_ensure_linger_enabled"):
         monkeypatch.setattr(gw, name, lambda *a, **k: None)
+    monkeypatch.setattr(gso, "home_may_install_service", lambda home: True)  # fork: a tmp home may not own a service
     calls = []
     monkeypatch.setattr("hermes_cli.gateway_migrate.duplicate_credential_findings", lambda: calls.append(1) or [])
 

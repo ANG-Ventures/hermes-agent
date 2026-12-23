@@ -273,6 +273,8 @@ def test_status_through_an_exec_launcher_names_the_gateway(tmp_path):
         assert _names_gateway(out, gateway.port), (host, out)
 
 
+@pytest.mark.real_connect_ok("lan_address() connects a UDP socket to read the route: no packet is sent; "
+                             "the gateway it then reaches is this test's own")
 def test_status_through_an_exec_launcher_names_a_gateway_on_this_machines_lan_address(tmp_path):
     from hermes_cli.webapp_access import lan_address
     lan = lan_address()
