@@ -54,7 +54,7 @@ def test_query_runs_main_hermes_cli(routed):
     assert calls["cli_main"]["query"] == "hello" and "gateway" not in calls
 
 
-def test_cli_main_does_not_hand_off_to_thin_client():
+def test_cli_main_does_not_hand_off_to_thin_client():  # noqa: source-proxy structural ban on one call inside cli.main
     import inspect
 
     import cli
