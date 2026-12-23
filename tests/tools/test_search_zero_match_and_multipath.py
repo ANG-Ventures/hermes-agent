@@ -137,6 +137,41 @@ class TestMultiPathRecovery:
         assert "a.py" in blob
 
 
+class TestIgnoredMatchNote:
+    """A search that found something still says which matching files .gitignore hid (t_988a689b)."""
+
+    @pytest.fixture
+    def catch_all(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+        repo = tmp_path / "repo"
+        for name in ("seen/a.py", "seen/gone.txt", "dark/b.txt", "skipped/c.py", "node_modules/d.py"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (repo / name).write_text("NOTE_TOKEN = 1\n")
+        (repo / ".git").mkdir()
+        (repo / ".gitignore").write_text("*\n!*/\n!*.py\n")
+        (repo / ".rgignore").write_text("skipped/\n")
+        return repo
+
+    @pytest.mark.parametrize("output_mode", ["content", "files_only", "count"])
+    @pytest.mark.parametrize("limit", [50, 1])  # 1: the answer is cut, so the visible set needs its own run
+    def test_partial_answer_names_only_the_gitignored_files(self, catch_all, output_mode, limit):
+        r = json.loads(search_tool("NOTE_TOKEN", path=str(catch_all), output_mode=output_mode, limit=limit,
+                                   task_id=f"t-ig-{output_mode}-{limit}"))
+        w = r.get("warning", "")
+        assert r["total_count"] >= 1
+        assert "2 more file(s)" in w and "gone.txt" in w and "b.txt" in w
+        # visible, skipped by .rgignore on purpose, pruned dependency tree
+        assert not any(name in w for name in ("a.py", "c.py", "d.py"))
+
+    def test_merged_folders_keep_each_folders_note(self, catch_all):
+        r = json.loads(search_tool("NOTE_TOKEN", path=f"{catch_all / 'seen'} {catch_all / 'dark'}", task_id="t-ig-mp"))
+        w = r.get("warning", "")
+        assert r["total_count"] == 1
+        assert "searched 2" in w
+        assert f"[{catch_all / 'seen'}] Incomplete" in w and "gone.txt" in w
+        assert f"[{catch_all / 'dark'}] 0 matches in visible files" in w and "b.txt" in w
+
+
 class TestZeroMatchProbeEngineParity:
     """The hint must be attached on BOTH search engines' code paths.
 

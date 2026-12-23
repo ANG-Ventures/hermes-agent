@@ -308,6 +308,11 @@ def _parse_search_output(result, output_mode: str, limit: int, offset: int,
     )
 
 
+# Bounds of the "gitignored files match too" probe behind a search that found something.
+_IGNORED_NOTE_TIMEOUT_S = 5
+_IGNORED_NOTE_MAX_FILES = 5000
+
+
 def _posix_roots(roots: List[str]) -> bool:
     """Darwin-only: every root is POSIX-shaped (no drive letter / backslash)."""
     return sys.platform == "darwin" and all(
@@ -620,6 +625,7 @@ class SearchMixin:
             merged = self._search_files(pattern, existing, limit, offset, order)
         else:
             merged = SearchResult()
+            notes: dict[str, List[str]] = {}
             for root in existing:
                 sub = self._search_content(pattern, root, file_glob, limit, offset, output_mode, context)
                 if sub.error:
@@ -629,6 +635,8 @@ class SearchMixin:
                 merged.counts.update(sub.counts)
                 merged.total_count += sub.total_count
                 merged.truncated = merged.truncated or sub.truncated
+                if sub.warning:
+                    notes.setdefault(sub.warning, []).append(root)
             merged.matches = merged.matches[:limit]
             merged.files = merged.files[:limit]
         note = f"path contained {len(parts)} entries; searched {len(existing)} that exist"
@@ -637,6 +645,8 @@ class SearchMixin:
             if len(missing) > 3:
                 note += f" (+{len(missing) - 3} more)"
         warning_parts = [note]
+        if target != "files":  # each root's own note, or the caller reads a hidden match as no match
+            warning_parts.extend(f"[{', '.join(roots)}] {text}" for text, roots in notes.items())
         if not merged.error:
             protected_paths = [absolute for _r, _rel, absolute in self._effective_macos_search_exclusions(existing)]
             if protected_paths:
@@ -701,6 +711,46 @@ class SearchMixin:
                 paths = ", ".join(per_file[:5]) + (f" (+{extra} more)" if extra > 0 else "")
                 return template.format(total=total, n=len(per_file), paths=paths)
         return None
+
+    def _ignored_match_note(self, pattern: str, path: str, file_glob: Optional[str],
+                            result: SearchResult, complete: bool) -> Optional[str]:
+        """Name the files a content search with matches left out because they are hidden
+        or gitignored, or None. Files an .ignore/.rgignore skips were left out on
+        purpose and are not named. ``complete``: ``result`` holds every visible match."""
+        rg_executable = self._resolve_command("rg")
+        if not rg_executable or _heavy_filename_root(self.env, [path], self.cwd):
+            return None
+
+        def matching_files(*flags: str) -> Optional[List[str]]:
+            words = [self._quote_executable(rg_executable), "--files-with-matches", *flags,
+                     *self._rg_exclusion_globs(path), "--",
+                     self._escape_shell_arg(pattern, translate_path=False), self._escape_native_tool_arg(path)]
+            probe = self._run_rg_bounded(words, _IGNORED_NOTE_MAX_FILES, timeout=_IGNORED_NOTE_TIMEOUT_S)
+            files = [line for line in (probe.stdout or "").splitlines() if line]
+            # Cut short (time or row bound): the list proves nothing about what is missing.
+            return None if probe.exit_code in (124, 130) or len(files) >= _IGNORED_NOTE_MAX_FILES else files
+
+        flags = []
+        if _pattern_has_regex_newline(pattern):
+            flags.append("--multiline")
+        if _pattern_needs_pcre2(pattern):
+            flags.append("--pcre2")
+        if file_glob:
+            flags.extend(["--glob", self._escape_shell_arg(file_glob)])
+        everything = matching_files(*flags, "--hidden", "--no-ignore-vcs", self._search_prune_glob_args())
+        if not everything:
+            return None
+        visible = ([m.path for m in result.matches] + result.files + list(result.counts)
+                   if complete else matching_files(*flags))
+        if visible is None:
+            return None
+        left_out = sorted(set(everything) - set(visible))
+        if not left_out:
+            return None
+        extra = len(left_out) - 5
+        paths = ", ".join(left_out[:5]) + (f" (+{extra} more)" if extra > 0 else "")
+        return (f"Incomplete: {len(left_out)} more file(s) match but are hidden or gitignored, so they are "
+                f"excluded by default: {paths}. Search such a file by its own path to see its matches.")
 
     def _is_broad_local_search_root(self, path: str) -> bool:
         """Whether a no-rg LOCAL root (filesystem root, $HOME or an ancestor of it) is
@@ -920,8 +970,17 @@ class SearchMixin:
                 hint = self._zero_match_probe(pattern, path, file_glob)
             except Exception:
                 hint = None
-            if hint:
-                result.warning = hint if not result.warning else f"{result.warning} {hint}"
+        elif used_rg and not result.error:
+            rows = len(result.counts) or result.total_count
+            try:
+                hint = self._ignored_match_note(pattern, path, file_glob, result,
+                                                complete=not offset and rows < limit and not result.truncated)
+            except Exception:
+                hint = None
+        else:
+            hint = None
+        if hint:
+            result.warning = hint if not result.warning else f"{result.warning} {hint}"
         # rg auto-enables --multiline for \n patterns, so the line-oriented
         # explanation only applies to the grep fallback.
         if used_rg:
