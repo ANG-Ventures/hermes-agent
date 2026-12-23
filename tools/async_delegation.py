@@ -100,6 +100,8 @@ _offered: set = set()
 # Delegation ids this process first offered from its startup replay. Their copies carry
 # ``startup_replay`` on the sweep's later re-offers too, so a refused one stays gated.
 _startup_replayed: set = set()
+# (home key, delegation_id) whose unowned drop this process already counted as a delivery attempt.
+_drop_counted: set = set()
 _last_orphan_sweep: dict[str, float] = {}
 # (home key, delegation_id) -> when the sweep last re-offered a lost copy. A consumer that keeps
 # handing the copy back would otherwise be re-offered every tick: re-offering touches no ledger
@@ -974,9 +976,16 @@ def _producer_scoped(operation):
 
 @_producer_scoped
 def note_event_delivery_attempt(evt: dict[str, Any]) -> None:
-    """Count a pre-claim refusal in the producer ledger, not the consumer's."""
+    """Count a pre-claim refusal in the producer ledger, not the consumer's: once per process. The
+    delivery budget bounds re-drops across boots; the orphan sweep re-offers a refused row every claim
+    lease, and counting those too would drop a result for good while its owner is only away an hour."""
     delegation_id = str(evt.get("delegation_id") or "")
     if evt.get("type") == "async_delegation" and delegation_id:
+        key = (hermes_home_key(get_hermes_home()), delegation_id)
+        with _orphan_lock:
+            if key in _drop_counted:
+                return
+            _drop_counted.add(key)
         _note_delivery_attempt(delegation_id)
 
 
@@ -3310,6 +3319,7 @@ def _reset_for_tests() -> None:
     with _orphan_lock:
         _offered.clear()
         _startup_replayed.clear()
+        _drop_counted.clear()
         _last_orphan_sweep.clear()
         _reoffered_at.clear()
     with _held_lock:
