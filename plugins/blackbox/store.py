@@ -84,10 +84,9 @@ def _assert_live_store_write_allowed(path: Path) -> None:
     if not _in_test_context():
         return
     import hermes_state as _hs
-    from persistence.sqlite import _holder
-    from persistence.sqlite._state.guard import _STATE_DB_GUARD_BYPASS_ENV
+    bypass_env = _hs._STATE_DB_GUARD_BYPASS_ENV
 
-    if _holder._STATE_DB_GUARD_BYPASS or os.environ.get(_STATE_DB_GUARD_BYPASS_ENV):
+    if _hs._STATE_DB_GUARD_BYPASS or os.environ.get(bypass_env):
         return
     try:
         resolved = path.expanduser().resolve(strict=False)
@@ -101,7 +100,7 @@ def _assert_live_store_write_allowed(path: Path) -> None:
                 "Run under a temporary HERMES_HOME (the tests/ conftest does "
                 "this); for a deliberate live read mark the test "
                 "@pytest.mark.live_system_guard_bypass or export "
-                f"{_STATE_DB_GUARD_BYPASS_ENV}=1 in the child's env."
+                f"{bypass_env}=1 in the child's env."
             )
 
 

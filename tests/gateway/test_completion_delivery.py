@@ -25,6 +25,7 @@ from gateway.restart_when_idle import queued_notice_units
 from gateway.run import GatewayRunner
 from tests.module_clock import install_module_clock
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+from agent.completion_notices.rendering import COMPLETION_SILENCE_HINT
 from tests._delegation_ledger import ledger_transaction
 
 
@@ -190,6 +191,8 @@ def test_coalesced_json_outbox_siblings_are_all_acknowledged(tmp_path, isolated_
     adapter.handle_message.assert_awaited_once()
     delivered = adapter.handle_message.call_args.args[0].text
     assert "deleg_primary" in delivered and "deleg_sibling" in delivered
+    # The live batch names the token the gateway suppresses, or agents answer their own completions.
+    assert COMPLETION_SILENCE_HINT in delivered
     assert _json_outbox_states(tmp_path) == ["admitted", "admitted"]
     assert ad.enqueue_pending_outbox(current_boot_id="next-boot", profile_home=tmp_path) == 0
 

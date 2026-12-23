@@ -6,6 +6,7 @@ ExecApprovalView, SlashConfirmView, UpdatePromptView, and ClarifyChoiceView read
 can't make prompts disappear or exceed the shared platform-safe timeout cap.
 """
 
+import importlib.util
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -15,6 +16,8 @@ import pytest
 def _ensure_discord_mock():
     if "discord" in sys.modules and hasattr(sys.modules["discord"], "__file__"):
         return
+    if "discord" not in sys.modules and importlib.util.find_spec("discord") is not None:
+        return  # the real library is installed: the adapter imports it
 
     discord_mod = MagicMock()
     discord_mod.Intents.default.return_value = MagicMock()
