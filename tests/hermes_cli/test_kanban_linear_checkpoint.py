@@ -505,6 +505,18 @@ def test_reenrol_legacy_comment_entry_gives_no_checkpoint_receipt(tmp_path, monk
     refused('checkpoint is pending')
 
 
+def test_refused_write_logs_the_cause_sqlite_hides(tmp_path, monkeypatch, caplog):
+    _, task, *_ = setup(tmp_path, monkeypatch)
+    path = cp._path(kb.kanban_db_path().resolve())
+    foreign = cp._changed(path, cp.read(path), 'pending', incarnation='0' * 32)
+    with contextlib.closing(kb.connect()) as conn:
+        with pytest.raises(sqlite3.OperationalError, match='user-defined function raised exception'):
+            kb.add_comment(conn, task, 'synthetic', 'refused comment')
+        assert not conn.execute("SELECT 1 FROM task_comments WHERE body='refused comment'").fetchone()
+    assert cp.read(path) == foreign
+    assert 'refused a board write: CheckpointError: checkpoint owner or board file does not match' in caplog.text
+
+
 def test_pending_witness_write_overhead_separate_from_publication(tmp_path):
     # Measured, not tuned: the durable directory fsync on every covered write stays (Prism 4a9285e83a7e).
     db = tmp_path / 'board.db'
@@ -604,13 +616,17 @@ def test_checkpoint_projection_overhead_336_cards_12239_comments(tmp_path, monke
         cards = [kb.create_task(conn, title='alpha card') for _ in range(336)]
         # Seed synthetic confirmation receipts independently of recovery and do
         # not fold provider simulation cost into this local hot-lock measurement.
+        # Seed the board before activation: afterwards every seeded row fires the
+        # witness trigger (one directory fsync each), which is setup cost here and
+        # ran into the 60s per-test wall on a loaded runner (t_746b4ef1).
         enr = lo.enroll(conn, config['namespace'], board='default', large=True)
-        assert cp.prepare(conn, 'default', config, enr)
+        receipts = []
+
         def seed(kind, key, prefix, suffix):
             rid = str(uuid.uuid4())
             conn.execute('INSERT INTO kanban_linear_out_sent VALUES (?,?,?)', (kind, key, rid))
             conn.execute('INSERT INTO kanban_linear_out_confirmed VALUES (?,?,1)', (kind, key))
-            cp.confirm(conn, kind, key, 1, [*prefix, rid, *suffix])
+            receipts.append((kind, key, 1, [*prefix, rid, *suffix]))
 
         with kb.write_txn(conn):
             for tid in cards:
@@ -622,6 +638,10 @@ def test_checkpoint_projection_overhead_336_cards_12239_comments(tmp_path, monke
                 cid = cur.lastrowid
                 seed('comment', str(cid), ['comment', tid, cid], ['synthetic comment one'])
             conn.execute('DELETE FROM kanban_capture_dirty')
+        assert cp.prepare(conn, 'default', config, enr)
+        with kb.write_txn(conn):
+            for receipt in receipts:
+                cp.confirm(conn, *receipt)
         tr = lt.build(config).bind(conn)
         requests = len(fake.http)
         start = time.perf_counter()
