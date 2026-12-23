@@ -19,6 +19,7 @@ from xml.sax.saxutils import escape
 from datetime import UTC
 
 from hermes_cli import gateway_service_owner
+from hermes_cli.gateway_launcher_viability import definition_launcher_failure
 
 from agent.deadline import poll_until
 
@@ -301,23 +302,20 @@ def _spawn_detached_gateway() -> bool:
     gateway.log, stderr is timestamped into gateway.error.log, and the PID is tracked via the gateway.pid
     file that `run_gateway` writes, so stop/status/restart keep working.
     """
-    from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
+    from hermes_cli._subprocess_compat import popen_detached
     from hermes_constants import get_hermes_home
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import gateway_child_env
     log_dir = _gw().get_hermes_home() / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
-    child_env = served_profile_child_env(
-        target_home=get_hermes_home(), inherit_credentials=True,
-    )
+    child_env = gateway_child_env(get_hermes_home())
     child_env.pop("_HERMES_GATEWAY", None)
     try:
         with open(log_dir / "gateway.log", "ab") as out:
-            subprocess.Popen(
+            # detached-spawn: ok — foreground-less gateway launch, a service meant to outlive the CLI
+            popen_detached(
                 _timestamped_stderr_gateway_command(log_dir / "gateway.error.log"),
                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
                 env=child_env,
-                # detached-spawn: ok — foreground-less gateway launch, a service meant to outlive the CLI
-                **windows_detach_popen_kwargs(),
             )
     except OSError:
         return False
@@ -366,6 +364,18 @@ def _launchd_degrade_or_raise(exc: subprocess.CalledProcessError, what: str) -> 
     _launchd_fallback_to_detached(f"{what} exit {exc.returncode}")
 
 
+def service_path_prefix_entries() -> list[str]:
+    """The Hermes-owned PATH entries a generated definition puts BEFORE the invoking shell's PATH.
+
+    Both sources are deterministic — the venv/node bin dirs that exist on disk, and the pm-managed Node
+    the target home's ``facts.json`` records — so the staleness check may compare them; only the shell
+    tail is environment-derived (#144735).
+    """
+    entries = _gw()._build_service_path_dirs()
+    _gw()._append_node_dir_for_service(entries)
+    return list(dict.fromkeys(entries))
+
+
 def generate_launchd_plist() -> str:
     from html import escape
     # Stable cwd anchor — never the volatile source checkout (same rot risk as systemd's WorkingDirectory).
@@ -383,9 +393,11 @@ def generate_launchd_plist() -> str:
 
     # launchd's default PATH misses Homebrew, nvm, cargo…; prepend venv/bin + node dirs (as in the
     # systemd unit) so node stays resolvable even if the shell PATH changes, then the shell PATH.
-    priority_dirs = _gw()._build_service_path_dirs()
-    _gw()._append_node_dir_for_service(priority_dirs)
-    sane_path = ":".join(dict.fromkeys(priority_dirs + [p for p in os.environ.get("PATH", "").split(":") if p]))
+    priority_dirs = service_path_prefix_entries()
+    # Only the prefix may carry a store Node: a refresh run inside the gateway inherits the old plist PATH.
+    store_node = str(_gw().get_hermes_home() / "tools" / "node-")
+    shell_dirs = [p for p in os.environ.get("PATH", "").split(":") if p and not p.startswith(store_node)]
+    sane_path = ":".join(dict.fromkeys(priority_dirs + shell_dirs))
 
     # ProgramArguments (incl. --profile); the stderr wrapper keeps launchd restart semantics while timestamping
     # stderr; the osascript wrapper gives the job a Local Network identity (see launchd_program_arguments).
@@ -394,6 +406,9 @@ def generate_launchd_plist() -> str:
     prog_args_xml = "\n        ".join(
         f"<string>{escape(part)}</string>" for part in launchd_program_arguments(command, stdout_log, stderr_log)
     )
+
+    from hermes_cli.gateway_bundled_env import launchd_bundled_env_xml
+    bundled_env_xml = launchd_bundled_env_xml(_gw().get_launchd_plist_path())  # #85357
 
     # Persist the configured RLIMIT_NOFILE floor: launchd defaults to soft 256, and every plist
     # rewrite would otherwise strip a manual limit and reintroduce EMFILE crashes.
@@ -435,7 +450,7 @@ def generate_launchd_plist() -> str:
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
         <key>HERMES_SUPERVISED_CHILD</key>
-        <string>1</string>
+        <string>1</string>{bundled_env_xml}
         <key>PLACEMENT_ROOT_RECEIPT</key>
         <string>{escape(placement_root_receipt)}</string>
     </dict>
@@ -491,6 +506,37 @@ def generate_launchd_plist() -> str:
 </dict>
 </plist>
 """
+
+
+# The generated PATH is ``<Hermes-owned prefix> + $PATH``; only the tail is environment-derived.
+_PLIST_PATH_PATTERN = r"(<key>PATH</key>\s*<string>)(.*?)(</string>)"
+_PLIST_PATH_TAIL = "__HERMES_SHELL_PATH__"
+
+
+def normalize_plist_path_for_comparison(text: str) -> str:
+    """Mask only the shell-derived PATH tail so the Hermes-owned prefix stays comparable.
+
+    Blanking the whole payload (the previous rule) also hid the pm-managed Node dir, so a Node update
+    left the installed plist "current" forever (#144735).
+    """
+    import re
+    from html import unescape
+
+    keep = len(service_path_prefix_entries())
+    managed_node_prefix = str(_gw().get_hermes_home() / "tools" / "node-")
+
+    def _mask(match: re.Match[str]) -> str:
+        entries = [part for part in match.group(2).split(":") if part]
+        # When facts.json loses its Node entry, the current prefix gets shorter.
+        # Do not relabel a previously managed Node path as disposable shell PATH.
+        protected = keep
+        while protected < len(entries) and unescape(entries[protected]).startswith(managed_node_prefix):
+            protected += 1
+        tail = f":{_PLIST_PATH_TAIL}" if len(entries) > protected else ""
+        return f"{match.group(1)}{':'.join(entries[:protected])}{tail}{match.group(3)}"
+
+    normalized = _gw()._normalize_service_definition(text)
+    return re.sub(_PLIST_PATH_PATTERN, _mask, normalized, flags=re.DOTALL)
 
 
 def launchd_plist_is_current() -> bool:
@@ -597,9 +643,8 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
         domain, plist_path, label, deadline=time.monotonic() + budget)
 
 
-def refresh_launchd_plist_if_needed() -> bool:
-    """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
-    re-reads it immediately."""
+def _rewrite_stale_launchd_plist() -> bool:
+    """Write the generated plist over a stale installed one this home owns; True when written."""
     if _gw()._launchd_domain() == "system":
         _refuse_operator_daemon_write()
     plist_path = _gw().get_launchd_plist_path()
@@ -613,7 +658,7 @@ def refresh_launchd_plist_if_needed() -> bool:
         return False
 
     new_plist = _gw().generate_launchd_plist()
-    if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
+    if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         return False
     # A plist this CLI did not write (fleet-hardened `venv/bin/python -m hermes_cli.main ...`) is not
     # "outdated": regenerating it replaced a bootable job with one that crash-looped (2026-10-04).
@@ -622,6 +667,28 @@ def refresh_launchd_plist_if_needed() -> bool:
 
     _gw()._prepare_service_launcher()
     plist_path.write_text(new_plist, encoding="utf-8")
+    return True
+
+
+def refresh_unloaded_launchd_plist() -> bool:
+    """Rewrite a stale plist of a job launchd does not hold; the next bootstrap reads it.
+
+    A loaded job is left to ``refresh_launchd_plist_if_needed`` (its restart path), which must
+    still see the file stale to reload the job."""
+    if _gw()._locate_launchd_gateway_service(_gw().get_launchd_label())[0] is not None:
+        return False
+    if not _rewrite_stale_launchd_plist():
+        return False
+    print(f"  ↻ Updated {_gw().get_launchd_plist_path().name} to match the current Hermes install")
+    return True
+
+
+def refresh_launchd_plist_if_needed() -> bool:
+    """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
+    re-reads it immediately."""
+    if not _rewrite_stale_launchd_plist():
+        return False
+    plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
     domain = _gw()._launchd_domain()
     target = f"{domain}/{label}"
@@ -664,7 +731,8 @@ def refresh_launchd_plist_if_needed() -> bool:
     return True
 
 
-def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_path: bool = False):
+def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_path: bool = False,
+                    enable_on_startup: bool = False):
     _refuse_operator_daemon_write()
     plist_path = _gw().get_launchd_plist_path()
     label = _gw().get_launchd_label()
@@ -674,13 +742,23 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     from hermes_cli.gateway_service_owner import assert_may_mutate
     assert_may_mutate(plist_path, "install the gateway plist", install=True, force_unit_path=force_unit_path)
     # Loading the plist starts the gateway (RunAtLoad), so a no-start install writes it without
-    # loading it. A gateway that launchd already runs is still reloaded; this install did not start it.
+    # loading it. If launchd already runs the gateway, a plain no-start install without --force or
+    # --force-unit-path leaves that job running without reloading it (and avoids bootout below).
     load = start_now or _gw()._launchctl_label_supervising_process(label)
     # A forced reinstall over a live job must remember the incumbent before bootstrap starts.
     # _launchctl_bootstrap() handles EIO by booting the stale label out and retrying once, but
     # that immediate retry races the old gateway's drain (#120629). The install path can wait
     # because it runs outside the supervised gateway process.
     force_old_pid = _gw()._launchctl_supervised_pid(label) if force and load else None
+    if enable_on_startup:
+        # Only the explicit login-start opt-in (`install --start-on-login`) clears a `launchctl
+        # disable`; a plain reinstall or repair keeps a label disabled outside Hermes disabled.
+        # Runs after the ownership guard above; same domain as the `print-disabled` probe.
+        enable = f"gui/{os.getuid()}/{label}"  # windows-footgun: ok — launchd only, never reached on Windows
+        try:
+            subprocess.run(["launchctl", "enable", enable], check=False, timeout=30, **_gw()._CAPTURE_TEXT)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     if plist_path.exists() and not (force or force_unit_path):
         if _gw().launchd_plist_is_current():
@@ -708,7 +786,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
 
     plist_path.parent.mkdir(parents=True, exist_ok=True)
     new_plist = _gw().generate_launchd_plist()
-    if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
+    if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         sys.exit(1)
     if plist_path.exists() and _gw()._refuse_foreign_service_overwrite(plist_path, "launchd plist", force=force):
         sys.exit(1)
@@ -728,6 +806,13 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
         print("Next steps:")
         print("  hermes gateway start              # Start it now")
         print("  hermes gateway status             # Check status")
+        return
+    if not start_now and not (force or force_unit_path):
+        # A no-start install over a job launchd still runs (start at login was turned off by
+        # dropping the plist) leaves it running: bootstrapping a loaded label fails EIO and its
+        # recovery would boot the live gateway out. The new plist loads at the next login.
+        print()
+        print("✓ Service installed; the running gateway keeps running (launchd starts it at your next login)")
         return
 
     if force_old_pid is not None:
@@ -793,7 +878,7 @@ def launchd_start():
         from hermes_cli.gateway_service_owner import assert_may_mutate
         assert_may_mutate(plist_path, "regenerate the gateway plist", install=True)
         new_plist = _gw().generate_launchd_plist()
-        if gateway_service_owner.refuse_temp_home_service_write(new_plist, "launchd plist"):
+        if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
             sys.exit(1)
         print("↻ launchd plist missing; regenerating service definition")
         plist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -873,7 +958,9 @@ def _wait_for_launchd_service_pid(
     return poll_until(_fresh_pid, max(timeout, 0.5), 0.5)
 
 
-def launchd_restart():
+def launchd_restart() -> int | None:
+    """Restart the invoking profile's launchd gateway. Returns the PID left running with its restart
+    pending (live work outlived the drain wait; KeepAlive relaunches it once idle), else None."""
     gateway_service_owner.refuse_foreign_launchd_plist("restart")
     label = _gw().get_launchd_label()
     domain = _gw()._launchd_domain()
@@ -893,9 +980,10 @@ def launchd_restart():
     # System plists are operator-owned; keep the shared drain/restart flow,
     # but never regenerate or re-register their service definition.
     refresh_ok = True if domain == "system" else _gw().refresh_launchd_plist_if_needed()
-    from gateway.status import get_running_pid
+    from gateway.status import get_process_start_time, get_running_pid
     try:
         pid = get_running_pid()
+        born = get_process_start_time(pid) if pid is not None else None  # the identity signalled
         cooperative_restart = True
         if domain == "system":
             # Disk and loaded policy must both guarantee revival after a self-exit.
@@ -919,6 +1007,12 @@ def launchd_restart():
             print(f"⚠ Gateway PID {pid} event loop is unresponsive — " "skipping drain and forcing a bounded stop...")
             _gw()._escalate_wedged_gateway(pid)
             pid = None
+        from hermes_cli.update_cmd_drain_report import leave_restart_pending
+        from hermes_cli.update_cmd_posix_pause import is_left_pending
+        # Without cooperative_restart nothing relaunches the gateway once idle, so it is never left pending.
+        if (pid is not None and cooperative_restart and is_left_pending(pid)
+                and leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born)):
+            return pid  # the update's pause already waited it out
         if pid is not None and cooperative_restart:
             # Graceful in-band restart via SIGUSR1 (mirrors systemd); the budget covers both the idle wait
             # and the drain. A bare SIGTERM would lose the resume_pending handoff. Announce BEFORE waiting:
@@ -934,6 +1028,8 @@ def launchd_restart():
                     return
                 print("⚠ launchd did not revive the gateway after its graceful exit — forcing restart")
             else:
+                if leave_restart_pending(pid, f"Gateway PID {pid}", start_time=born):
+                    return pid  # the budget bounds the wait, never the work: KeepAlive relaunches it once idle
                 print(f"⚠ Gateway drain timed out after {wait_budget:.0f}s — forcing launchd restart")
         if (
             not refresh_ok
@@ -942,6 +1038,8 @@ def launchd_restart():
             # A foreign plist the refresh deliberately left alone is still registered: a raw bootstrap
             # would fail EIO. Fall through to the kickstart path, which handles loaded and unloaded jobs.
             and not _gw()._service_definition_is_protected(_gw().get_launchd_plist_path(), "launchd plist")
+            # So did a refresh that refused an unbootable definition: the kickstart below runs that job.
+            and definition_launcher_failure(_gw().generate_launchd_plist()) is None
         ):
             # The refresh attempted a reload and launchd never re-registered
             # the (rewritten) job: kickstart would hang on the same wall. The
