@@ -22,7 +22,7 @@ def mgr(tmp_path, monkeypatch):
     goals._DB_CACHE.clear()
 
 
-LINE = "write the hourly report first (skill report-loop)"
+LINE = goals.GOAL_REPORT_LINE
 
 
 def _prompt_after_turn(m, **kw):

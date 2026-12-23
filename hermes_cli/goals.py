@@ -116,12 +116,13 @@ GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE = (
 # Recurring owner report (GoalState.report_minutes). The line rides on whatever goal prompt is going out;
 # an idle session with none gets the wake below. GOAL_CHECKIN_PREFIX keeps it a goal-synthetic turn.
 GOAL_REPORT_LINE = (
-    "The recurring report is due: write the hourly report first (skill report-loop), before any other step."
+    "The recurring report is due: load skill report-loop and write the hourly report first. Your final message this "
+    "turn opens with it; text written before a later tool call is not delivered."
 )
 GOAL_REPORT_PREFIX = GOAL_CHECKIN_PREFIX + ": report due]"
 GOAL_REPORT_PROMPT_TEMPLATE = (
-    GOAL_REPORT_PREFIX + "\nGoal: {goal}\n\n" + GOAL_REPORT_LINE + " Then act on anything "
-    "in it that waits on you; otherwise stop: whatever you were waiting on still wakes you on its own."
+    GOAL_REPORT_PREFIX + "\nGoal: {goal}\n\n" + GOAL_REPORT_LINE + " This turn is for "
+    "the report: it is your whole reply. Whatever you were waiting on still wakes you on its own."
 )
 
 
