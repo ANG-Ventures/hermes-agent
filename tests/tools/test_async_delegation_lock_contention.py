@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
 
 from tests.tools.test_async_delegation_persistence import (  # noqa: F401

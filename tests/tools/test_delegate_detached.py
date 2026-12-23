@@ -24,9 +24,10 @@ from pathlib import Path
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegate_detached as dd
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
+from tests._delegation_ledger import ledger_transaction
 
 DEAD_BOOT = "2147483646:1.0"
 
@@ -297,7 +298,7 @@ def test_terminate_group_escalates_to_sigkill_without_blocking(_isolated):
 
 
 def test_first_run_reconstruction_keeps_task_context(monkeypatch):
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
 
     seen = {}
     monkeypatch.setattr(dt, "delegate_task", lambda **kw: seen.update(kw) or json.dumps({"results": []}))
@@ -471,7 +472,7 @@ def test_orphan_recovery_does_not_hold_the_registry_lock_while_state_db_is_busy(
     record = _record("deleg_done", owner=DEAD_BOOT, state="done", detached=False)
     record["terminal"] = {"status": "completed", "completed_at": time.time(), "error": None, "result": None}
     _write(record)
-    with ad._DB_LOCK, ad._transaction() as conn:
+    with ad._DB_LOCK, ledger_transaction() as conn:
         conn.execute("INSERT INTO async_delegations (delegation_id, origin_session, state, delivery_state, "
                      "dispatched_at, owner_pid, owner_started_at, task_json, updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
                      ("deleg_done", "k", "running", "pending", time.time(), 1, 1.0, "{}", time.time()))

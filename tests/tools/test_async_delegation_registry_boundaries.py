@@ -7,7 +7,7 @@ import time
 import pytest
 
 from tests.tools import test_async_delegation_terminal_receipts as helpers
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
 
 
@@ -1265,7 +1265,7 @@ def test_non_dict_child_stays_deliverable_through_the_formatter(
     formatter and the completion never reached the user. Children must always
     be dicts, and the healthy sibling must still arrive.
     """
-    from tools import process_registry as real_registry
+    from terminal_backends import process_registry as real_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()
@@ -1304,7 +1304,7 @@ def test_unrepresentable_child_is_described_without_running_its_code(
     C-level slot, which neither the instance nor a hostile metaclass can
     intercept.
     """
-    from tools import process_registry as real_registry
+    from terminal_backends import process_registry as real_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()
@@ -1449,3 +1449,15 @@ def test_non_mapping_archive_is_not_stored_as_terminal_result(
         assert delegation_id in [p.get("delegation_id") for p in payloads]
     finally:
         ad._reset_for_tests()
+
+
+def test_a_credential_in_the_runner_result_never_reaches_the_registry_or_the_event(monkeypatch, tmp_path):
+    """The outbox payload and the archived result are both persisted copies: each JSON leaf is force-redacted."""
+    secret = "sk-ant-" + "syntheticdelegationcredential" * 3
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    ad._reset_for_tests()
+    monkeypatch.setattr(helpers.process_registry, "completion_queue", queue.Queue())
+    helpers.dispatch(monkeypatch, result={"status": "completed", "summary": f"key {secret}",
+                                          "nested": [{"note": secret}]})[1]()
+    assert secret not in ad._registry_path().read_text()
+    assert secret not in json.dumps(helpers.process_registry.completion_queue.get(timeout=5))

@@ -16,7 +16,7 @@ from tests.gateway.test_completion_delivery import (
     _seed_json_outbox,
     isolated_registry,  # noqa: F401
 )
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 
 
 def _events(home, count):
@@ -98,8 +98,7 @@ def test_batch_claim_exception_releases_prior_siblings(tmp_path, monkeypatch):
         return original(event, consumer)
 
     monkeypatch.setattr(ad, "claim_event_delivery", fail)
-    with pytest.raises(OSError, match="claim storage unavailable"):
-        asyncio.run(runner._deliver_async_delegation_group(events))
+    assert asyncio.run(runner._deliver_async_delegation_group(events)) is False  # requeued, not raised
     adapter.handle_message.assert_not_awaited()
     monkeypatch.setattr(ad, "claim_event_delivery", original)
     _assert_reclaimable(events, tmp_path)

@@ -5,7 +5,7 @@ import http.server
 import json
 import os
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import subprocess
 import sys
@@ -198,7 +198,7 @@ def test_finite_chat_joins_parallel_children_before_final_response(tmp_path, mod
 def test_tty_seeded_chat_keeps_background_delegation(monkeypatch, query, image):
     """A TTY -q (or image seed) still owns a later-turn completion consumer."""
     import cli
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
     from gateway.session_context import reset_session_vars
     from run_agent import AIAgent
     from tests.tools.test_delegate import _make_mock_parent
@@ -212,19 +212,18 @@ def test_tty_seeded_chat_keeps_background_delegation(monkeypatch, query, image):
     parent = _make_mock_parent()
     parent.session_id = "interactive-parent"
     monkeypatch.setattr(dt, "_build_child_agent", lambda **kw: MagicMock())
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **kw: {
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **kw: {
         "model": "test-model", "provider": "custom", "base_url": None, "api_key": None,
         "api_mode": None, "command": None, "args": None,
     })
     dispatched = []
 
-    # Fork hot path (ledger R07-delegate POLICY-DIVERGENCE): background batches go through
-    # tools.async_delegation.dispatch_async_delegation_batch, not upstream's _dispatch_unit.
-    def dispatch(**kwargs):
-        dispatched.append(kwargs)
-        return {"status": "dispatched", "delegation_id": "interactive-delegation"}
+    @contextmanager
+    def registration(units, **_kwargs):
+        dispatched.extend(units)
+        yield lambda delegation_id, _runner: {"status": "dispatched", "delegation_id": delegation_id}
 
-    monkeypatch.setattr("tools.async_delegation.dispatch_async_delegation_batch", dispatch)
+    monkeypatch.setattr("agent.subagents.background.registered_dispatches", registration)
     seeded = SimpleNamespace(run=lambda: AIAgent._dispatch_delegate_task(
         parent, {"tasks": [{"goal": "independent task"}]},
     ))

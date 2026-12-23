@@ -20,8 +20,8 @@ import time
 import pytest
 
 from gateway.status import get_current_boot_id
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 DEAD_BOOT = "2147483646:1.0"  # pid that cannot be running with that create_time
 

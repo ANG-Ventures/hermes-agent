@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import Future
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
 
 # Reuse the persistence suite's fixtures/builders so the two files cannot drift.
 # `_isolated_registry` is autouse; importing it into this module registers it here.
@@ -77,7 +78,7 @@ def test_terminal_tombstone_names_died_before_start_when_submission_never_landed
     class QueuingExecutor:
         def submit(self, fn):
             queued.append(fn)
-            return object()
+            return Future()
 
     monkeypatch.setattr(ad, "_get_executor", lambda workers: QueuingExecutor())
     monkeypatch.setattr(

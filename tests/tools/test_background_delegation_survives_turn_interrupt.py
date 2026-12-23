@@ -34,7 +34,7 @@ import pytest
 import run_agent  # Bootstrap recovery before the per-test home-I/O guard.
 
 from gateway.session_context import set_session_vars
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +98,7 @@ def _interruptible_parent():
 
 def _patch_delegate(monkeypatch, child_body, provider="openrouter", base_url="https://parent.invalid/v1"):
     """Patch delegate_tool's child build/run seams; ``child_body`` is the work."""
-    import tools.delegate_tool as dt
+    import agent.subagents.spawn as dt
 
     fake_child = MagicMock()
     fake_child._delegate_role = "leaf"
@@ -154,7 +154,7 @@ def _patch_delegate(monkeypatch, child_body, provider="openrouter", base_url="ht
 
     monkeypatch.setattr(dt, "_build_child_agent", _registering_build_child)
     monkeypatch.setattr(dt, "_run_single_child", child_body)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *a, **k: creds)
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials", lambda *a, **k: creds)
     # ``child_body`` runs in THIS process: pin the in-gateway thread path.
     monkeypatch.setattr(dt, "_get_detached_background", lambda: False)
     return dt
@@ -172,11 +172,17 @@ def _bind_tui_session(session_key="parent-sess"):
 
 @pytest.mark.parametrize("provider,base_url", [
     ("openrouter", "https://parent.invalid/v1"),
-    ("copilot-acp", "acp://copilot"), ("moa", "moa://local"),
+    ("fake-acp", "acp://fake"), ("moa", "moa://local"),
 ])
 def test_background_child_survives_mid_turn_interrupt_and_delivers(monkeypatch, provider, base_url):
     """New inbound message mid-turn → child keeps running → normal completion."""
     import run_agent
+
+    # No external-process provider is bundled any more (Copilot left core: ruling R3); a plugin registers one.
+    import providers
+    acp = providers.base.ProviderProfile(name="fake-acp", auth_type="external_process", base_url="acp://fake")
+    real_profile = providers.get_provider_profile
+    monkeypatch.setattr(providers, "get_provider_profile", lambda name: acp if name == "fake-acp" else real_profile(name))
 
     started = threading.Event()
     release = threading.Event()
@@ -239,7 +245,7 @@ def test_background_batch_runs_with_parent_interrupt_already_set(monkeypatch):
     import concurrent.futures as _cf
 
     import run_agent
-    from tools.daemon_pool import DaemonThreadPoolExecutor
+    from agent.daemon_pool import DaemonThreadPoolExecutor
 
     started = threading.Event()
     release = threading.Event()
@@ -332,7 +338,7 @@ def test_explicit_stop_still_cancels_the_background_batch(monkeypatch):
     ``interrupt_for_session`` is what ``/stop`` and ``/new`` call. It must keep
     cancelling, otherwise the operator loses the escape hatch.
     """
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     started = threading.Event()
     cancelled = threading.Event()
@@ -505,7 +511,7 @@ def test_detached_batch_runs_with_parent_interrupt_already_set(monkeypatch, deta
 
 
 def test_explicit_stop_signals_the_detached_childs_process_group(monkeypatch, detached_child):
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     dt = _patch_detached_delegate(monkeypatch)
     _bind_tui_session(session_key="stop-detached-sess")
