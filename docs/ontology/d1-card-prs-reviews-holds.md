@@ -480,6 +480,7 @@ A worker's `fixed` or `by_design` is stored with `proof='worker_run'`. The rule 
 - Verdict lines written on the GitHub PR (`pr_texts` in `_answer_stream`). They do not pass through the board. H7 keeps that input.
 - Author proof (`operator_label_proven`), and the refusal to let a worker write an operator's decision.
 - `kanban_ruling_citation` and the "older message id" check: a ruling must cite a real message, and an older one may not overrule a newer one.
+  `_check_ruling_precedence` loses its comment parsing and becomes a comparison on `source_msg`; the rule itself stays.
 - PR-body waivers that CI reads: CI has no board access. D4 owns them.
 
 ## 9. Fault 5: approval and the change
