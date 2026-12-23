@@ -145,6 +145,9 @@ def test_a_record_that_cannot_be_written_leaves_the_update_unpaused_and_ungated(
     monkeypatch.setattr(m, "_stop_gateways", lambda *a: pytest.fail("a gateway was stopped without a record"))
     token = {**m._empty_token(), **prior}
     before = json.loads(json.dumps(token))
+    # This fork's first ``gateway.status`` import loads the config, which sets the home back to 0700.
+    from hermes_cli.config import load_config
+    load_config()
     home.chmod(0o500)
     try:
         assert m._pause(token) is None
