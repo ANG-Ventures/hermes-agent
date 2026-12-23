@@ -5,7 +5,7 @@ it. The 2026-10-03 parity sync took upstream's ``gateway/run.py`` and dropped th
 its tests stayed green because they call it directly. On 2026-12-21 the unprotected gateway refused
 every automatic kanban claim on one board for 5 h 50 min. These tests drive the real ``start_gateway``.
 
-RED: in ``gateway/run.py::start_gateway`` delete the ``run_boot_preload`` try block (what upstream's
+RED: in ``gateway/run_bootstrap.py::start_gateway`` delete the ``run_boot_preload`` try block (what upstream's
 copy of the file looks like), or move it below ``_discover_gateway_mcp_tools``.
 """
 

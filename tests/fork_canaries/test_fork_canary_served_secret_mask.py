@@ -1,6 +1,6 @@
 """Fork canary (A02): the gateway loads the whole-vault secret mask while it starts.
 
-``gateway/run.py::start_gateway`` calls ``agent.secret_served.start_vault_refresh`` (t_68a28e58), so every
+``gateway/run_bootstrap.py::start_gateway`` calls ``agent.secret_served.start_vault_refresh`` (t_68a28e58), so every
 never-print op-cache value is known before the first turn. ``agent/secret_served.py`` is fork-only, but the call
 sits in a file upstream rewrites. Without it the mask loads on the first redaction: a value whose cache record
 was refreshed or removed since the start is not known, and it is printed in tool results and logs.

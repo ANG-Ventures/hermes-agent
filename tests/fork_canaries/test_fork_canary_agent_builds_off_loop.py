@@ -8,7 +8,7 @@ RED, one per test:
 * /compress: in ``_build_manual_compression_agent`` call ``_build_tmp_agent()`` directly.
 * cancel: in ``GatewayShutdownMixin._build_agent_off_loop`` use a bare ``await asyncio.to_thread(build)``.
 * late release: in ``_build_agent_off_loop`` or ``_defer_agent_cleanup_until_future_done`` drop ``release_only=True``.
-* moved session: drop the ``attempt.session_id`` checks in ``gateway/run_turn.py``.
+* moved session: drop the ``attempt.session_id`` checks in ``gateway/run_turn_hygiene.py``.
 """
 
 from __future__ import annotations
@@ -144,8 +144,7 @@ def _api_run(adapter):
     run = api_server_runs._RunLaunch(
         adapter, "run_1", queue, "sess-1", None, False, "hello", [], False,
         agent_kwargs=dict(session_id="sess-1", room_dispatch=None, room_execution_policy=None),
-        request_profile=None, browser_control_principal=None, browser_control_transport_family=None,
-        turn_author=None)
+        request_profile=None, turn_author=None)
     from gateway.platforms import api_server
     task = asyncio.create_task(api_server_runs._execute_run(adapter, run, _api_server=api_server))
     adapter._active_run_tasks["run_1"] = task

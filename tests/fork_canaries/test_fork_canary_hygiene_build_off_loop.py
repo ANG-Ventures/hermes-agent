@@ -6,7 +6,7 @@ so a build on the loop freezes every chat on the gateway and drops the Discord w
 inline build back, and the AST contract stayed green because the code had moved to a file it does not read.
 This test drives the real ``_handle_message`` with a constructor that blocks until the loop runs.
 
-RED: in ``gateway/run_turn.py::_hmwa_hygiene_build_agent`` call ``_build_hyg_agent()`` directly.
+RED: in ``gateway/run_turn_hygiene.py::_hmwa_hygiene_build_agent`` call ``_build_hyg_agent()`` directly.
 """
 
 from __future__ import annotations
