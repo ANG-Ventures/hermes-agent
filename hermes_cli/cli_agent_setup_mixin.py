@@ -790,7 +790,7 @@ class CLIAgentSetupMixin:
                 f"[bold red]{_escape(t('cli.resume.cannot_resume_prefix'))}[/] {_escape(resume_limit_error)}")
             return False
         restored = self._session_db.get_messages_as_conversation(
-            self._resume_read_id, include_timestamp=True, repair_alternation=True)
+            self._resume_read_id, repair_alternation=True)
         if restored:
             restored = [m for m in restored if m.get("role") != "session_meta"]
             self.conversation_history = restored

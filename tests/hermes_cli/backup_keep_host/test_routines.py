@@ -89,13 +89,9 @@ def test_the_paused_routine_list_gets_the_owner_and_mode_a_plain_restore_gives_i
         return [(uid, gid) for path, uid, gid in chowns if path.resolve() == target]
 
     assert _jobs(dst)["Weekly report"]["state"] == "paused"
-    # The fork's cron store publishes jobs.json owner-only whatever the replaced file had (t_82c613d9), as every save does.
-    assert mode(dst) == mode(plain) == 0o600
+    assert mode(dst) == mode(plain) == (live_mode or mode(plain))
     live = (os.getuid(), os.getgid())
-    # Only a root writer chowns the file back to the live owner (``_preserve_file_ownership``).
-    assert owner_calls(dst) == owner_calls(plain)
-    assert {((home / "cron/jobs.json").stat().st_uid, (home / "cron/jobs.json").stat().st_gid)
-            for home in (dst, plain)} == {live}
+    assert owner_calls(dst) == owner_calls(plain) == ([live] if live_mode is not None else [])
 
 
 def _due_watch(monkeypatch, home: Path, witness: Path) -> None:

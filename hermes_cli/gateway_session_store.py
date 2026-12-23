@@ -694,18 +694,13 @@ class SurfaceLabelReader:
         return self.persistence.lineage.tip(session_id)
 
     def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
-                                     repair_alternation=False, include_row_ids=False, include_compacted=False,
-                                     include_timestamp=True):
+                                     repair_alternation=False, include_row_ids=False, include_compacted=False):
         from persistence.conversation.messages import ConversationRequest
         request = ConversationRequest(view=_transcript_view(include_inactive, include_compacted),
                                       include_lineage=include_ancestors, repair_alternation=repair_alternation,
                                       include_row_ids=include_row_ids)
-        rows = [message.as_openai_message() for message in self.persistence.messages.read_conversation(
+        return [message.as_openai_message() for message in self.persistence.messages.read_conversation(
             session_id, request)]
-        if not include_timestamp:
-            for row in rows:
-                row.pop("timestamp", None)
-        return rows
 
     def get_resume_conversations(self, session_id):
         resume = self.persistence.messages.read_resume_conversations(session_id)

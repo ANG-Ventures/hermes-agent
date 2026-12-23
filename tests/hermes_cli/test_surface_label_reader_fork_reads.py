@@ -1,14 +1,18 @@
 """The classic CLI's reads through the gateway session store answer with the arguments the CLI passes.
 
-Parity slice 3 lost three fork reads when ``SurfaceLabelReader`` stopped wrapping a ``SessionDB``:
-``include_timestamp`` (every ``--resume`` / ``-c`` died with a TypeError, and ``/undo N`` / ``/redo`` kept the
-undone turns in the live history because that reload swallows errors), ``prompt_refresh_epoch``, and
+Parity slice 3 broke three fork reads when ``SurfaceLabelReader`` stopped wrapping a ``SessionDB``: two callers
+still passed ``include_timestamp`` (a late ``--resume`` died with a TypeError, and ``/undo N`` / ``/redo`` kept
+the undone turns in the live history because that reload swallows errors), ``prompt_refresh_epoch``, and
 ``most_recent_interrupt_close_session``, which the merge left as dead code under another function's return."""
+import ast
+import inspect
+
 import pytest
 
 from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from hermes_cli import cli_agent_setup_mixin, cli_commands_mixin, cli_session_mixin
 from hermes_cli.gateway_session_store import _READS, SurfaceLabelReader
 
 # Answered by ``GatewaySessionStore`` itself, before it looks at the reader.
@@ -33,11 +37,20 @@ def test_every_read_the_store_forwards_exists_on_the_reader(reader):
     assert missing == []
 
 
-def test_a_transcript_read_takes_the_forks_timestamp_switch(reader):
-    stamped = reader.get_messages_as_conversation("s1", include_timestamp=True, repair_alternation=True)
-    assert [m["content"] for m in stamped] == ["a", "b"] and stamped[0]["timestamp"] == 100.0
-    bare = reader.get_messages_as_conversation("s1", include_timestamp=False)
-    assert [m["content"] for m in bare] == ["a", "b"] and not any("timestamp" in m for m in bare)
+def test_every_transcript_read_the_cli_makes_fits_the_readers_signature():
+    """Both sites swallow or crash on a TypeError, so an argument the reader lost is an old history or no resume."""
+    allowed = set(inspect.signature(SurfaceLabelReader.get_messages_as_conversation).parameters)
+    passed = {kw.arg
+              for module in (cli_agent_setup_mixin, cli_session_mixin, cli_commands_mixin)
+              for node in ast.walk(ast.parse(inspect.getsource(module)))
+              if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "get_messages_as_conversation"
+              for kw in node.keywords}
+    assert passed and passed <= allowed
+
+
+def test_a_transcript_read_carries_the_send_times(reader):
+    rows = reader.get_messages_as_conversation("s1", repair_alternation=True)
+    assert [m["content"] for m in rows] == ["a", "b"] and rows[0]["timestamp"] == 100.0
 
 
 def test_the_interrupted_session_nudge_finds_a_cli_row(reader):
