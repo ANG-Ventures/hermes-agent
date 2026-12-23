@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from persistence import Conflict, PermanentStoreError, ProfileScope, SessionId, SessionRowMissing
+from persistence import Conflict, ProfileScope, SessionId, SessionRowMissing
 from persistence.conversation.sessions import NewSession
 from persistence.gateway.routing import TOPIC_SCHEMA_META_KEY, TopicAlreadyLinked, TopicBinding
 from tests.contracts._waiting import wait_past
@@ -56,18 +56,15 @@ def test_empty_keys_and_entries_are_dropped_silently(backend, scope_a):
     assert store_a.routing.load_routing_entries() == {"k": entry("s")}
 
 
-def test_malformed_entry_text_is_refused_and_writes_nothing(backend, scope_a):
+def test_malformed_entry_text_never_fails_a_save(backend, scope_a):
+    """Fork (upstream refuses the save): malformed text names no session, so it is never fenced, and one bad entry
+    does not cost the other routes of a whole-index save."""
     store_a = backend.open(scope_a)
-    store_a.routing.upsert_routing_entry("keep", entry("s"), routing_scope="r")
-    # The save reads the entry's session_id and raises ``malformed JSON``.
-    with pytest.raises(PermanentStoreError, match="malformed JSON"):
-        store_a.routing.upsert_routing_entry("k", "not json")
-    with pytest.raises(PermanentStoreError, match="malformed JSON"):
-        store_a.routing.replace_routing_entries({"a": "x{", "b": entry("s")}, routing_scope="r")
-    with pytest.raises(PermanentStoreError, match="malformed JSON"):
-        store_a.routing.route_retired("k", "nope")
-    assert store_a.routing.load_routing_entries() == {}
-    assert store_a.routing.load_routing_entries(routing_scope="r") == {"keep": entry("s")}
+    store_a.routing.upsert_routing_entry("k", "not json")
+    assert store_a.routing.load_routing_entries() == {"k": "not json"}
+    assert store_a.routing.replace_routing_entries({"a": "x{", "b": entry("s")}, routing_scope="r") == set()
+    assert store_a.routing.load_routing_entries(routing_scope="r") == {"a": "x{", "b": entry("s")}
+    assert store_a.routing.route_retired("k", "nope") is False
 
 
 def test_routing_scopes_partition_the_index_and_unknown_reads_empty(backend, scope_a):

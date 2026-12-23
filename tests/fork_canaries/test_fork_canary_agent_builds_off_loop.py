@@ -19,7 +19,7 @@ import sys
 import threading
 import types
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -29,7 +29,9 @@ from gateway.platforms import api_server_runs
 from gateway.platforms.api_server import APIServerAdapter
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource, SessionStore
+from persistence.conversation.messages import ConversationRequest
 from run_agent import AIAgent as RealAgent
+from tests.fixtures.storage_seed import seed_session
 
 BUILD_BLOCK_S = 5.0  # only a build on the loop waits this long; off the loop it is released at once
 SOURCE = SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm", user_id="12345")
@@ -110,12 +112,12 @@ def gateway(monkeypatch, tmp_path):
     for i in range(12):
         store.append_to_transcript(
             entry.session_id, {"role": "assistant" if i % 2 else "user", "content": f"{i} " + "x" * 400})
-    db = store._db_for_session_id(entry.session_id)
+    db = store._persistence_for_session_id(entry.session_id)
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.config = config
     runner.adapters = {}
     runner.session_store = store
-    runner._session_db = SimpleNamespace(_db=db, get_session=AsyncMock(return_value={"system_prompt": "stored"}))
+    runner._session_db_pinned = gateway_run._SESSION_DB_UNPINNED  # both paths write through runner.persistence
 
     async def hygiene():
         return await runner._hmwa_run_session_hygiene(
@@ -217,7 +219,7 @@ async def test_agent_whose_build_was_cancelled_is_released_once_and_the_session_
     await _eventually(lambda: not gateway.runner._deferred_agent_cleanup_tasks, "the cleanup never finished")
     assert (len(build.agents), agent.releases, agent.closes) == (1, 1, 0)
     assert gateway.runner._active_deferred_agent_worker_count() == 0
-    assert gateway.db.get_session(gateway.entry.session_id)["ended_at"] is None, "the live session row was ended"
+    assert gateway.db.sessions.get(gateway.entry.session_id).ended_at is None, "the live session row was ended"
 
 
 @pytest.fixture
@@ -324,8 +326,12 @@ async def test_hygiene_leaves_a_session_that_moved_alone(gateway, build, window)
     """A late compression advances the live entry onto its child while hygiene works on the parent."""
     entry, store, db = gateway.entry, gateway.store, gateway.db
     parent, child = entry.session_id, "child-session"
-    before = [m["content"] for m in db.get_messages_as_conversation(parent)]
-    db.create_session(child, source="telegram")
+
+    def _contents():
+        return [m.content for m in db.messages.read_conversation(parent, ConversationRequest())]
+
+    before = _contents()
+    seed_session(db, child, "telegram")
     summaries = []
 
     def _move():
@@ -345,7 +351,7 @@ async def test_hygiene_leaves_a_session_that_moved_alone(gateway, build, window)
     build.release.set()
     await turn
     assert entry.session_id == child, "hygiene pointed the live entry back at the superseded session"
-    assert [m["content"] for m in db.get_messages_as_conversation(parent)] == before, "hygiene rewrote it"
+    assert _contents() == before, "hygiene rewrote it"
     assert summaries == ([] if window == "build" else [1])
     assert build.agents[0].closes == 1
-    assert db.get_session(child)["ended_at"] is None
+    assert db.sessions.get(child).ended_at is None

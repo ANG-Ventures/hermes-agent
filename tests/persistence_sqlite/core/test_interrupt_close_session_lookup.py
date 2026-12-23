@@ -71,7 +71,7 @@ def test_picks_the_newest_when_several_are_interrupted(db):
     assert hit["id"] == "newer"
 
 
-def test_tied_timestamp_pick_is_deterministic(db):
+def test_tied_timestamp_pick_is_deterministic(db):  # noqa: source-proxy SQLite's order on a tie is unspecified, so only the query text can pin the tiebreaker
     """Two interrupted sessions whose last messages share an identical timestamp
     must resolve to the later-inserted row (higher message id), stably.
 

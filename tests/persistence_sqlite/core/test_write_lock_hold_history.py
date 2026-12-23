@@ -19,6 +19,7 @@ import os
 import sqlite3
 import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -289,6 +290,12 @@ def test_writer_wait_timer_keeps_context_protocol_and_cancels(db, monkeypatch):
             events.append("exit")
             lock.release()
 
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
     class Timer:
         def __init__(self, interval, callback):
             assert interval == holder_mod.WAITER_ATTRIBUTION_S
@@ -302,7 +309,8 @@ def test_writer_wait_timer_keeps_context_protocol_and_cancels(db, monkeypatch):
     monkeypatch.setattr(db, "_lock", ObservedLock())
     monkeypatch.setattr(holder_mod.threading, "Timer", Timer)
     db._execute_write(lambda conn: events.append("write"))
-    assert events == ["start", "enter", "cancel", "write", "exit"]
+    # The writer cancels once inside the mutex and again on its way out (Timer.cancel() is idempotent).
+    assert events == ["start", "enter", "cancel", "write", "exit", "cancel"]
 
 
 def test_writer_wait_timer_start_failure_does_not_fail_write(db, monkeypatch):
@@ -317,6 +325,12 @@ def test_writer_wait_timer_start_failure_does_not_fail_write(db, monkeypatch):
 
         def release(self):
             lock.release()
+
+        def __enter__(self):
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
 
     def broken_timer(*args, **kwargs):
         raise RuntimeError("cannot start diagnostic thread")
@@ -357,13 +371,12 @@ def test_unusable_history_lock_drops_instead_of_unbounded_append(tmp_path, monke
 
 
 def test_hold_end_clock_failure_does_not_fail_write(db, monkeypatch):
-    real = lockowners.time.monotonic
-    def callback(conn):
-        monkeypatch.setattr(lockowners.time, "monotonic", lambda: (_ for _ in ()).throw(RuntimeError("clock")))
-    try:
-        db._execute_write(callback)
-    finally:
-        monkeypatch.setattr(lockowners.time, "monotonic", real)
+    # The ledger's own clock only: the writer reads time.monotonic for its commit timings too.
+    def _broken():
+        raise RuntimeError("clock")
+
+    clock = types.SimpleNamespace(**{**vars(time), "monotonic": _broken})
+    db._execute_write(lambda conn: monkeypatch.setattr(lockowners, "time", clock))
 
 
 def test_history_skips_non_object_json(tmp_path):

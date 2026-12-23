@@ -2,7 +2,7 @@
 
 Implements ``persistence.gateway.routing.RoutingRepository`` in memory. Storage inside one scope store:
 
-- ``routing``: routing scope -> {session_key: route}. The verbs store a :class:`StoredRoute`, the entry text with the ``session_id``, ``session_key`` and ``origin`` it names: the bindings, worker compaction, profile identity and sessions delete references read and rewrite those attributes, and a rewritten attribute is written back into the text when it is read. Every writer stores the gateway's raw entry JSON text; malformed text refuses with ``PermanentStoreError`` wherever a verb reads a field from it.
+- ``routing``: routing scope -> {session_key: route}. The verbs store a :class:`StoredRoute`, the entry text with the ``session_id``, ``session_key`` and ``origin`` it names: the bindings, worker compaction, profile identity and sessions delete references read and rewrite those attributes, and a rewritten attribute is written back into the text when it is read. Every writer stores the gateway's raw entry JSON text; malformed text names no session wherever a verb reads a field from it (fork).
 - Route fences are ``state_meta`` rows ``gateway.retired_route.v1.<namespace>:<id>`` holding JSON values; this store's own retirement markers are the authority state's ``retired`` table, which the sessions reference's deletes write.
 - ``topic_tables`` is set once ``prepare_topic_storage`` ran; ``topic_mode`` maps (profile, chat_id) to the mode row and ``topic_bindings`` maps (profile, chat_id, thread_id) to a ``TopicBinding``. A binding whose session row is gone is dropped by the next topic verb.
 - The peer, origin, orphan and never-active verbs read and write the sessions reference's rows and read the ``SessionRecord`` it builds for the counters.
@@ -20,7 +20,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any, Optional
 
-from persistence import JsonValue, PermanentStoreError, SessionArtifacts, SessionId, SessionRowMissing
+from persistence import JsonValue, SessionArtifacts, SessionId, SessionRowMissing
 from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.conversation.sessions import RECOVERABLE_END_REASONS, SessionLineageKind, SessionRecord
 from persistence.gateway.routing import (
@@ -68,11 +68,8 @@ def _parse(text: str) -> Any:
 
 
 def _session_id_text(entry_json: str) -> Optional[str]:
-    """The entry's ``session_id`` as text; malformed JSON refuses with ``PermanentStoreError('malformed JSON')``."""
-    try:
-        parsed = json.loads(entry_json)
-    except ValueError as exc:
-        raise PermanentStoreError("malformed JSON") from exc
+    """The entry's ``session_id`` as text; malformed JSON names no session (fork)."""
+    parsed = _parse(entry_json)
     value = parsed.get("session_id") if isinstance(parsed, dict) else None
     if isinstance(value, bool):
         return "1" if value else "0"

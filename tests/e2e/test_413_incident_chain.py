@@ -168,8 +168,7 @@ def _gateway_turn_runner(adapter, loop) -> TurnRunner:
         source=source,
         _run_still_current=lambda: True,
         _loop_for_step=loop,
-        _status_adapter=adapter,
-        _current_status_adapter=lambda: owner._adapter_for_source(source),
+        _status_adapter_resolver=lambda: owner._adapter_for_source(source),
         _status_chat_id=source.chat_id,
         _status_thread_metadata={"thread_id": "incident-thread"},
     )

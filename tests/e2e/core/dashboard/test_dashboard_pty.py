@@ -35,6 +35,8 @@ from typing import Any
 
 import pytest
 
+# Imported here, not first by the fixture: it reads the runner's tool store, which the per-test home guard refuses.
+import tests.e2e.core._pm_dependencies  # noqa: F401
 from tests.e2e.core.terminal._vt import Screen
 from tests.fakes.fake_llm_provider import Text
 

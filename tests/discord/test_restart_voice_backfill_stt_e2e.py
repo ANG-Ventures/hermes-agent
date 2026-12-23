@@ -43,6 +43,9 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_messages
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "e2e"))
 
 # Synthetic identities (not real Discord objects).
@@ -296,7 +299,7 @@ class _Boot:
         # Real store over HERMES_HOME/state.db: every boot re-reads the routing index and the
         # transcript that earlier boots wrote (the backfill's dedup authority).
         store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
-        db = store._db
+        db = open_persistence(profile_scope(home=home))
         runner.session_store = store
         runner._session_db = db
 
@@ -304,11 +307,9 @@ class _Boot:
             # Stub model. It persists the user row the way the agent loop does
             # (agent/session_persistence.py: platform_message_id is the restart dedup key).
             model_inputs.append(kwargs.get("message"))
-            db.append_message(
-                session_id=kwargs["session_id"], role="user",
-                content=kwargs.get("persist_user_message") or kwargs.get("message"),
-                platform_message_id=kwargs.get("inbound_message_id"),
-            )
+            seed_messages(db, kwargs["session_id"], {
+                "role": "user", "content": kwargs.get("persist_user_message") or kwargs.get("message"),
+                "platform_message_id": kwargs.get("inbound_message_id")})
             return {"final_response": "ack", "messages": [], "api_calls": 1}
 
         runner._run_agent = _model
@@ -368,7 +369,8 @@ def _boot(env) -> _Boot:
 
 
 def _transcripts(env):
-    return [m for m in env.model_inputs if m and "synthetic voice note" in m]
+    # The transcript names the audio file on the next line (upstream audio_marker).
+    return [m.partition("\n[User sent audio: ")[0] for m in env.model_inputs if m and "synthetic voice note" in m]
 
 
 # ── tests ────────────────────────────────────────────────────────────────────
@@ -406,9 +408,9 @@ async def test_voice_only_backfill_reaches_model_once_as_transcript(env):
 def _persisted_ids(boot) -> list[str]:
     ids = []
     for entry in list(boot.store._entries.values()):
-        for row in boot.db.get_messages(entry.session_id):
-            if row.get("role") == "user" and row.get("platform_message_id"):
-                ids.append(str(row["platform_message_id"]))
+        for row in boot.db.messages.read_conversation(entry.session_id):
+            if row.role == "user" and row.message_id:
+                ids.append(str(row.message_id))
     return ids
 
 

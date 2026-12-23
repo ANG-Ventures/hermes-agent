@@ -7513,6 +7513,31 @@
     ]
   },
   {
+    "feature": "A session stored before message uids existed is compacted and resumed without a duplicate live message or old rows left in the live history",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py::test_a_held_message_is_live_once_after_compaction_and_resume"
+    ],
+    "paths": [
+      "persistence/sqlite/conversation/_store/messages.py",
+      "persistence/sqlite/conversation/_store/messages_*.py",
+      "persistence/sqlite/_schema.py",
+      "persistence/sqlite/_schema_*.py",
+      "agent/conversation_compression.py",
+      "agent/conversation_compression_*.py",
+      "hermes_state.py",
+      "hermes_state_*.py"
+    ],
+    "why": "Operator ruling for parity slice 3 (lane 23 decision 1, 2026-12-23): upstream's compactor matches a held message to its stored row by message_uid only, and the fork's match by unique text was not carried. Rows written before the column have no uid until the bounded backfill reaches them, so the case that match served is pinned: compaction in place and into a new segment, uids minted or still missing, held with the stored time and with include_timestamp=False.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_legacy_rows_compaction.py (RED-proof: see card t_b61ffeec)"
+  },
+  {
     "feature": "google-ai-ultra provider from the vendored google plugin: registration, its own client, refresh before expiry, rotated refresh token stored",
     "tests": [
       "tests/fork_canaries/test_fork_canary_google_ai_ultra_refresh.py::test_a_sign_in_about_to_expire_is_renewed_before_the_turn_uses_it",

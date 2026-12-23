@@ -123,6 +123,7 @@ class GatewayUnderTest:
         cfg_path.write_text(yaml.safe_dump(merged, sort_keys=False), encoding="utf-8")
         self.proc: Optional[subprocess.Popen] = None
         self.pids: list[int] = []
+        self._boots = 0
 
     @property
     def db_path(self) -> Path:
@@ -140,7 +141,13 @@ class GatewayUnderTest:
         self.pids.append(self.proc.pid)
         wait_until(lambda: self._ready() or self.proc.poll() is not None, "adapter connected to the stand-in",
                    timeout=timeout, on_timeout=self.tail)
+        # Fork: until the startup restore ends, a message is queued and answered with "Still starting up" first.
+        gate, opened = self.hermes_home / "logs" / "gateway.log", self._boots + 1
+        wait_until(lambda: self.proc.poll() is not None or (gate.exists() and gate.read_text(errors="replace").count(
+            "PHASE=startup_restore_gate_flip state=released") >= opened),
+                   "startup restore gate released", timeout=timeout, on_timeout=self.tail)
         assert self.proc.poll() is None, f"gateway exited rc={self.proc.returncode}\n{self.tail()}"
+        self._boots = opened
         return self
 
     def stop(self, timeout: float = 60.0) -> Optional[int]:

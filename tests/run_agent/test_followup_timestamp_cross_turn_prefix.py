@@ -50,7 +50,7 @@ def _reload_replay(db_path, session_id):
     db = SessionDB(db_path=db_path)
     try:
         rows = db.get_messages_as_conversation(
-            session_id, include_timestamp=True, repair_alternation=True
+            session_id, repair_alternation=True
         )
     finally:
         db.close()

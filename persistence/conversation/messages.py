@@ -639,8 +639,10 @@ _CONVERSATION_KEYS: tuple[tuple[str, str], ...] = (
 _CONVERSATION_FIELD_BY_KEY: dict[str, str] = dict(_CONVERSATION_KEYS)
 # The keys emitted between a stored row's identity columns and a read-time ``_tool_call_uid``.
 _AFTER_IDENTITY_KEYS = frozenset(key for key, _ in _CONVERSATION_KEYS[_CONVERSATION_KEYS.index(("_absorbed_message_uids", "absorbed_message_uids")):_CONVERSATION_KEYS.index(("_tool_call_uid", "tool_call_uid"))])
-# Keys emitted whenever they are not None rather than when truthy, so a stored "[]" replays as [].
-_PRESENT_WHEN_NOT_NONE = frozenset({"reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items"})
+# Keys emitted whenever they are not None rather than when truthy, so a stored "[]" replays as []. Fork: an empty
+# ``_merged_turn_prefix`` is present too (a resume row with no text absorbed a turn): replay keys on its presence.
+_PRESENT_WHEN_NOT_NONE = frozenset({"reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items",
+                                    "_merged_turn_prefix"})
 
 
 def _same(value: Any) -> Any:
@@ -670,7 +672,7 @@ _FROM_WIRE: dict[str, Callable[[Any], Any]] = {
 class ConversationMessage:
     """One message of the replay projection: the OpenAI-format dict the store loads, as a record.
 
-    ``as_openai_message()`` emits ``role``, ``content`` and the born-durable marker (unless ``db_persisted`` is False), then every other key in a fixed order when its value is truthy (``_tool_call_uid`` after ``_tool_call_uids`` when the row stored it, else after the per-row columns, where it is resolved at read time; ``from_openai_message`` keeps which of the two the dict carried) (``reasoning_content`` and the three JSON sidecars whenever they are not ``None``). ``from_openai_message`` is its inverse and refuses unknown keys. ``timestamp`` is the stored epoch verbatim; ``message_id`` is the platform's own id.
+    ``as_openai_message()`` emits ``role``, ``content`` and the born-durable marker (unless ``db_persisted`` is False), then every other key in a fixed order when its value is truthy (``_tool_call_uid`` after ``_tool_call_uids`` when the row stored it, else after the per-row columns, where it is resolved at read time; ``from_openai_message`` keeps which of the two the dict carried) (``reasoning_content``, the three JSON sidecars and ``_merged_turn_prefix`` whenever they are not ``None``). ``from_openai_message`` is its inverse and refuses unknown keys. ``timestamp`` is the stored epoch verbatim; ``message_id`` is the platform's own id.
     """
 
     role: str

@@ -1887,6 +1887,8 @@ class StoreHolder:
 
         Import-free and lock-free, reading only ``__dict__`` (teardown order is undefined): the
         flag arrives bound at definition time and the pin callable (ctypes Py_IncRef) at __init__.
+        No builtin is named either: a handle that outlives its module is finalized after CPython
+        cleared the builtins, where ``getattr`` raises NameError and the retirement is skipped.
 
         - 3.12+ (setconfig): SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE on the writer and checkpoint
           connections. A healthy WAL left behind is replayed by the next open.
@@ -1902,11 +1904,11 @@ class StoreHolder:
             return
         if no_ckpt_on_close is not None:
             for name in ("_conn", "_ckpt_conn"):
-                setconfig = getattr(d.get(name), "setconfig", None)
-                if setconfig is not None:
+                conn = d.get(name)
+                if conn is not None:
                     try:
-                        setconfig(no_ckpt_on_close, True)
-                    except BaseException:
+                        conn.setconfig(no_ckpt_on_close, True)
+                    except:  # noqa: E722 -- the name BaseException may already be gone
                         pass
         conn, retire = d.get("_conn"), d.get("_retire_connection")
         if (conn is None or retire is None or d.get("_connection_pinned")
@@ -1915,7 +1917,7 @@ class StoreHolder:
         try:
             retire(conn)
             d["_connection_pinned"] = True
-        except BaseException:
+        except:  # noqa: E722 -- the name BaseException may already be gone
             pass
 
     # ── Async token accounting ──

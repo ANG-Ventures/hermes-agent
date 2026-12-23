@@ -175,6 +175,7 @@ def _create_and_trigger_job(gw: GatewayProc, tag: str, prompt: str) -> str:
     return out.stdout.strip().splitlines()[-1]
 
 
+@pytest.mark.slow_test(180, reason="a gateway start, a cron delivery and a compaction (80 s measured)")
 @pytest.mark.platforms("linux")
 def test_cron_delivery_then_compress_then_human_input(tmp_path: Path) -> None:
     script = Script(uuid.uuid4().hex[:10])

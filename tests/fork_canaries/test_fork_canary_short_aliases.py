@@ -38,7 +38,8 @@ def test_shortcut_resolves_to_its_command(alias, name):
 
 
 # Red if: an alias is ever added that shadows one of these full names (exact names win).
-@pytest.mark.parametrize("name", ["sessions", "steer", "stop", "start", "status", "model", "reasoning", "retry",
+# ``/sessions`` is not here: upstream retired it in favour of ``/resume`` (operator ruling, parity slice 3).
+@pytest.mark.parametrize("name", ["resume", "steer", "stop", "start", "status", "model", "reasoning", "retry",
                                   "queue"])
 def test_full_names_still_resolve_to_themselves(name):
     assert resolve_command(name).name == name
