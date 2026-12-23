@@ -2201,13 +2201,11 @@ def _describe_state_db_write_lock_holders(store: Any, window_s: float) -> str:
     Resolves the DB handle here, off the event loop: ``SessionStore._routing_persistence`` can take the
     store's lock (t_41843f70; tests/gateway/test_no_agent_construction_on_event_loop.py).
     """
-    from persistence_assembly import store_location
+    from persistence_assembly import describe_store_lock_holders
     routing = getattr(store, "_routing_persistence", None)
-    db_path = store_location(routing.scope) if routing is not None else None
-    if not db_path:
+    if routing is None:
         return "holder unknown: no routing state.db"
-    from persistence.sqlite._state.lockowners import describe_write_lock_holders
-    return describe_write_lock_holders(db_path, window_s)
+    return describe_store_lock_holders(routing.scope, window_s)
 
 
 def _best_effort(fn: Callable[[], Any], debug_msg: Optional[str] = None) -> Any:

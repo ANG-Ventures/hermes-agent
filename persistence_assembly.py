@@ -389,6 +389,13 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
     return SQLiteStorageHealth(_state_db(scope))
 
 
+def describe_store_lock_holders(scope: ProfileScope, window_s: float) -> str:
+    """One line naming who holds or lately held the write lock of ``scope``'s store; never opens it, never raises."""
+    from persistence.sqlite._state.lockowners import describe_write_lock_holders
+
+    return describe_write_lock_holders(_state_db(scope), window_s)
+
+
 def store_exists(scope: ProfileScope) -> bool:
     """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
     return storage_health(scope).probe().detail != "not initialized"
