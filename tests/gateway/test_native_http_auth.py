@@ -167,6 +167,7 @@ def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.real_connect_ok(reason="dials this test's own daemon on the host's non-loopback address")
 async def test_native_http_preserves_gated_auth_and_actual_socket_boundary(tmp_path):
     import socket
     from gateway.config import GatewayConfig

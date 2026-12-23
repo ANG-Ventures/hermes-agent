@@ -4,6 +4,7 @@ import pytest
 from tests.gateway.test_session_mutation_compress import run_compress_case
 
 
+@pytest.mark.slow_test(300, reason="17 turns, each a fresh managed_worker interpreter (5-7 s)")
 @pytest.mark.parametrize('in_place', [True, False])
 def test_managed_compress_preserves_configured_history_and_admission_owner(tmp_path, in_place):
     run_compress_case(tmp_path, 'managed', in_place)
