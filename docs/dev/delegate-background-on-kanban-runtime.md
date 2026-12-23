@@ -33,8 +33,8 @@ existing durable registry, from which the gateway delivers it as it does today.*
   cross a process; same rule as today).
 - Steer/list of a running kanban-backed unit's children (same limitation the detached unit has).
 - Cross-host placement: a unit always runs on the host that dispatched it. Its children's terminal/file
-  commands may run on a pool host (`placement: "pool"`, tools/delegate_pool_placement.py); the runner closes
-  its card with `child_placement: [{host, requested, reason}]` in the run metadata, and the Studio share counts those.
+  commands may run on a pool host (`delegation.pool_placement`, tools/delegate_pool_placement.py); the runner closes
+  its card with `child_placement: [{host, requested, reason, studio_reason}]` in the run metadata, and the Studio share counts those.
 - Any change to #2170 / t_7ccdc21b.
 - Kanban dispatcher changes beyond K1-K6 (§6).
 
