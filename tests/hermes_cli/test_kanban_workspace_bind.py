@@ -448,7 +448,10 @@ def test_remote_removal_refuses_a_directory_named_for_an_unfinished_card(pool_ho
         assert (pool_host.disk / named / "build").is_dir() and pool_host.calls == []
         assert f"named-for-unfinished-card owner={named}" in kb.workspace_deletion_log_path().read_text(
             encoding="utf-8-sig")
-        _set(conn, named, status="done")
+        # t_e115e535: done, but a claim is still held: not finished
+        _set(conn, named, status="done", claim_lock="x", claim_expires=int(time.time()) + 900)
+        assert _rm(conn, pool_host, tid, ws) is False and pool_host.calls == []
+        _set(conn, named, claim_expires=1)
         assert _rm(conn, pool_host, tid, ws) is True
 
 
