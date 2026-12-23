@@ -381,13 +381,6 @@ def test_every_credential_refresh_returns_early_for_a_pinned_child(method):
     assert resolver.call_count == 0
 
 
-def test_copilot_token_apply_refuses_a_pinned_child():
-    agent = SimpleNamespace(_fork_credential_pinned=True, api_key=_KEY, base_url="https://x.example/v1")
-    assert AIAgent._apply_copilot_token(agent, "other", "https://other.example", reason="t") is False
-    assert agent.api_key == _KEY and agent.base_url == "https://x.example/v1"
-
-
-
 def test_pool_swap_refuses_a_pinned_child_and_still_swaps_a_plain_one():
     """Pool rotation and the post-fallback primary restore both install keys through _swap_credential."""
     parent = _parent("openai_wire_cached")

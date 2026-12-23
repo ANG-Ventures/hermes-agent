@@ -894,6 +894,7 @@ class TestDelegateTask(unittest.TestCase):
             )
 
         self.assertTrue(callable(mock_child.thinking_callback))
+        parent.tool_progress_callback.reset_mock()  # the build itself relays subagent.spawn_requested
         mock_child.thinking_callback("deliberating...")
         parent.tool_progress_callback.assert_not_called()
 
@@ -1007,29 +1008,28 @@ class TestToolNamePreservation(unittest.TestCase):
                 )
 
     def test_build_child_agent_honors_acp_command_when_binary_present(self):
-        """When the acp_command binary exists on PATH, behavior is unchanged:
-        provider is forced to copilot-acp and command/args propagate to the
-        child agent. Guards against the missing-binary check accidentally
-        breaking working ACP delegation setups.
+        """When the acp_command binary exists on PATH, command/args propagate to the child agent and
+        the selected provider is kept (the Copilot providers left core: ruling R3). Guards against the
+        missing-binary check accidentally breaking working ACP delegation setups.
         """
         parent = _make_mock_parent(depth=0)
         captured = {}
 
         with patch("run_agent.AIAgent") as MockAgent, \
-             patch("shutil.which", return_value="/usr/local/bin/copilot"):
+             patch("shutil.which", return_value="/usr/local/bin/acp-agent"):
             mock_child = MagicMock()
             MockAgent.return_value = mock_child
 
             _build_child_agent(
                 task_index=0,
-                goal="copilot path",
+                goal="acp path",
                 context=None,
                 toolsets=None,
                 model=None,
                 max_iterations=10,
                 parent_agent=parent,
                 task_count=1,
-                override_acp_command="copilot",
+                override_acp_command="acp-agent",
                 override_acp_args=["--foo"],
             )
 
@@ -1037,8 +1037,8 @@ class TestToolNamePreservation(unittest.TestCase):
             captured["provider"] = kwargs.get("provider")
             captured["acp_command"] = kwargs.get("acp_command")
 
-        self.assertEqual(captured["provider"], "copilot-acp")
-        self.assertEqual(captured["acp_command"], "copilot")
+        self.assertEqual(captured["provider"], "openrouter")
+        self.assertEqual(captured["acp_command"], "acp-agent")
 
     # parity 2026-08-29: fork's test_build_child_agent_ignores_acp_command_
     # when_binary_missing (2e0b591076: silently clear a stale acp_command) was
