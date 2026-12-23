@@ -429,7 +429,7 @@
         "existing": false
       },
       {
-        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "id": "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
         "existing": true
       },
       {
@@ -455,7 +455,7 @@
         "removed": "the pinned key",
         "red": true,
         "failure": "AssertionError: assert {'current': F...ount': 1, ...} == {'current': F...ount': 1, ...}",
-        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions",
         "existing": true
       },
       {
@@ -515,7 +515,7 @@
         "existing": true
       },
       {
-        "id": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "id": "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
         "existing": true
       },
       {
@@ -553,7 +553,7 @@
         "removed": "the _interrupt_session_turn call",
         "red": true,
         "failure": "assert (False)",
-        "red_test": "tests/tui_gateway/test_tui_gateway_server.py::test_interrupt_only_clears_own_session_pending",
+        "red_test": "tests/tui_gateway/test_tui_gateway_server_history_guards.py::test_interrupt_only_clears_own_session_pending",
         "existing": true
       }
     ],

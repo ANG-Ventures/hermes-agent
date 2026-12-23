@@ -2,7 +2,7 @@
 
 Surfaces: ``tui_gateway/server.py::_session_info`` (upstream's file), the ``session.info`` payload every client
 reads, and ``tui_gateway/methods_session.py::_session_row_summary``, the ``session.list`` rows. The live-session list (``_session_live_item``) is held by
-``tests/tui_gateway/test_tui_gateway_server.py::test_session_active_list_reports_live_sessions``; the platform and
+``tests/tui_gateway/test_tui_gateway_server_prompt_submit.py::test_session_active_list_reports_live_sessions``; the platform and
 channel name search by ``tests/persistence_sqlite/conversation_store/test_fork_store_verbs.py``.
 """
 
