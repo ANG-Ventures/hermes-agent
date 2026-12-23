@@ -539,7 +539,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     fake_db = MagicMock()
     # The DB-backed cooldown check calls this before compressing; a bare
     # MagicMock return would be truthy and skip compression entirely.
-    fake_db.get_compression_failure_cooldown.return_value = None
+    fake_db.messages.read_compression_cooldown.return_value = None
 
     class SlowCompressAgent:
         last_instance = None
@@ -622,10 +622,8 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     runner.session_store.append_to_transcript = MagicMock()
     runner._running_agents = {}
     runner._pending_messages = {}
-    runner._session_db = SimpleNamespace(_db=fake_db)
-    handle = MagicMock()
-    handle.messages.read_compression_cooldown.return_value = None
-    monkeypatch.setattr(GatewayRunner, "persistence", handle)
+    runner._session_db = fake_db
+    monkeypatch.setattr(type(runner), "persistence", fake_db)
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
     runner._run_agent = AsyncMock(
@@ -688,13 +686,13 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     assert runner._run_agent.await_count == 1
     # Cooldown must be persisted to the state DB (survives restart, #74136),
     # not stashed in an in-memory dict.
-    assert handle.messages.record_compression_cooldown.called
-    _cd_args = handle.messages.record_compression_cooldown.call_args[0]
+    assert fake_db.messages.record_compression_cooldown.called
+    _cd_args = fake_db.messages.record_compression_cooldown.call_args[0]
     assert _cd_args[0] == "sess-timeout"
     assert _cd_args[1] > time.time()
     timeout_warnings = [s for s in adapter.sent if "took too long" in s["content"]]
     assert len(timeout_warnings) == int(warning_notifications)
-    fake_db.archive_and_compact.assert_not_called()
+    fake_db.messages.archive_and_compact.assert_not_called()
     assert lease_released.is_set()
     # Event/state assertions prove the host returned before the detached
     # worker's event-gated wait completed without a scheduler-sensitive clock
@@ -710,7 +708,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
     # The late worker observed cancellation at the commit fence, so it never
     # mutated the live session after the new turn began. Cleanup still ran once
     # it was safe to tear down the helper agent's clients/providers.
-    fake_db.archive_and_compact.assert_not_called()
+    fake_db.messages.archive_and_compact.assert_not_called()
     SlowCompressAgent.last_instance.close.assert_called_once()
 
 
@@ -737,7 +735,7 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
     cleanup_done = threading.Event()
     worker_returned = threading.Event()  # set on EVERY exit path of the worker
     fake_db = MagicMock()
-    fake_db.get_compression_failure_cooldown.return_value = None
+    fake_db.messages.read_compression_cooldown.return_value = None
 
     class StreamingCompressAgent:
         last_instance = None
@@ -830,7 +828,8 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
     runner._running_agents = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
-    runner._session_db = SimpleNamespace(_db=fake_db)
+    runner._session_db = fake_db
+    monkeypatch.setattr(type(runner), "persistence", fake_db)
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
     runner._run_agent = AsyncMock(
@@ -892,11 +891,11 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
     ), f"turn-hold must send the deferral notice, got: {[m['content'] for m in adapter.sent]}"
     assert runner._run_agent.await_count == 1
     # The stale commit must be fenced: the late worker never mutates the session.
-    fake_db.archive_and_compact.assert_not_called()
+    fake_db.messages.archive_and_compact.assert_not_called()
 
     release_worker.set()
     await asyncio.wait_for(asyncio.to_thread(cleanup_done.wait), timeout=10)
-    fake_db.archive_and_compact.assert_not_called()
+    fake_db.messages.archive_and_compact.assert_not_called()
     StreamingCompressAgent.last_instance.close.assert_called_once()
 
     # Behavior witness 1: turn-hold expiry must NOT stamp the idle-timeout
@@ -912,7 +911,7 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
     ), f"turn-hold must send deferral notice, got: {sent_contents}"
 
     # Behavior witness 2: turn-hold must NOT advance the failure STREAK.
-    fake_db.get_compression_failure_cooldown.assert_called()
+    fake_db.messages.read_compression_cooldown.assert_called()
     # The escalating ladder (x1, x3, x9) is reserved for real failures via
     # _hygiene_cooldown_for_failure -> increment_hygiene_failure_streak.
     # The turn-hold path records only a flat, non-escalating retry-after
@@ -920,9 +919,9 @@ async def test_session_hygiene_turn_hold_budget_abandons_streaming_wait(
     # cancel a fresh compressor every turn) and must never touch the streak.
     assert not fake_db.increment_hygiene_failure_streak.called, \
         "turn-hold must not advance the failure streak"
-    assert fake_db.record_compression_failure_cooldown.called, \
+    assert fake_db.messages.record_compression_cooldown.called, \
         "turn-hold must record the flat retry-after spacing"
-    _th_args = fake_db.record_compression_failure_cooldown.call_args[0]
+    _th_args = fake_db.messages.record_compression_cooldown.call_args[0]
     import time as _time_mod
     _th_retry = _th_args[1] - _time_mod.time()
     assert _th_retry <= 120, (
@@ -960,7 +959,7 @@ async def test_session_hygiene_idle_timeout_still_takes_failure_path(
     cleanup_done = threading.Event()
     worker_returned = threading.Event()  # set on EVERY exit path of the worker
     fake_db = MagicMock()
-    fake_db.get_compression_failure_cooldown.return_value = None
+    fake_db.messages.read_compression_cooldown.return_value = None
 
     class StalledCompressAgent:
         last_instance = None
@@ -1033,7 +1032,8 @@ async def test_session_hygiene_idle_timeout_still_takes_failure_path(
     runner._running_agents = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
-    runner._session_db = SimpleNamespace(_db=fake_db)
+    runner._session_db = fake_db
+    monkeypatch.setattr(type(runner), "persistence", fake_db)
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
     runner._run_agent = AsyncMock(
@@ -1099,7 +1099,7 @@ async def test_session_hygiene_idle_timeout_still_takes_failure_path(
     # We verify by checking the DB mock was asked to persist.
     # (The exact call depends on the SessionDB interface; we assert the
     # gateway attempted to record the failure.)
-    assert fake_db.get_compression_failure_cooldown.called
+    assert fake_db.messages.read_compression_cooldown.called
 
     # Cleanup: release the stalled worker so it can exit, then verify teardown.
     release_worker.set()
@@ -1935,7 +1935,7 @@ async def test_repeated_hygiene_timeouts_escalate_to_a_loud_warning(monkeypatch,
     # compares MagicMock > int and raises TypeError. This test drives the
     # cooldown to 0 via config; say so on the DB too. Sibling hygiene tests
     # already stub this the same way.
-    fake_db.get_compression_failure_cooldown.return_value = None
+    fake_db.messages.read_compression_cooldown.return_value = None
 
     class AlwaysTimingOutAgent:
         def __init__(self, **kwargs):
@@ -1994,7 +1994,8 @@ async def test_repeated_hygiene_timeouts_escalate_to_a_loud_warning(monkeypatch,
     runner._running_agents = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
-    runner._session_db = SimpleNamespace(_db=fake_db)
+    runner._session_db = fake_db
+    monkeypatch.setattr(type(runner), "persistence", fake_db)
     runner._is_user_authorized = lambda _source: True
     runner._set_session_env = lambda _context: None
     runner._run_agent = AsyncMock(
@@ -2054,7 +2055,7 @@ async def test_repeated_hygiene_timeouts_escalate_to_a_loud_warning(monkeypatch,
     assert "No messages have been dropped" in loud
 
     # No-data-loss invariant held throughout: nothing was ever written back.
-    fake_db.archive_and_compact.assert_not_called()
+    fake_db.messages.archive_and_compact.assert_not_called()
     runner.session_store.rewrite_transcript.assert_not_called()
 
 

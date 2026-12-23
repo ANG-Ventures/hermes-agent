@@ -140,11 +140,12 @@ def test_fast_is_session_scoped_validated_and_read_back(tmp_path):
                 # Session-scoped like main: config.yaml is untouched.
                 assert (home / 'config.yaml').read_bytes() == before
                 assert not admissions(home) and not peer.requests
-                # After a turn the session's cached agent answers for its route: still OpenAI, still fast.
+                # After a turn the cached agent answers for its route. An OpenAI key route runs as the ``custom``
+            # provider, for which the fork's route contract sends no tier (t_f54e8117): never offer it.
                 await rpc(ws, 'prompt.submit', session_id=sid, input_id='turn', text='hi')
                 await settled(home)
                 result = await rpc(ws, 'config.set', key='fast', value='fast', session_id=sid)
-                assert result.get('result') == {'key': 'fast', 'value': 'fast'}, result
+                assert result.get('error', {}).get('message') == 'fast_unavailable', result
         asyncio.run(probe())
 
 

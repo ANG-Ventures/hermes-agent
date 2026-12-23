@@ -8,7 +8,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 def _entry(kind):
@@ -18,16 +18,16 @@ def _entry(kind):
     return SessionEntry(session_key=key, session_id=kind, created_at=now, updated_at=now, origin=source)
 
 
-def _race_writer(path, kind, writer, ready, start, results):
-    db = SessionDB(path)
+def _race_writer(home, kind, writer, ready, start, results):
+    db = open_persistence(profile_scope(home=home))
     entry = _entry(kind)
     ready.put(kind)
     start.wait(20)
     try:
         if writer == "upsert":
-            db.save_gateway_routing_entry(entry.session_key, json.dumps(entry.to_dict()), scope="test")
+            db.routing.upsert_routing_entry(entry.session_key, json.dumps(entry.to_dict()), routing_scope="test")
         else:
-            db.replace_gateway_routing_entries({entry.session_key: json.dumps(entry.to_dict())}, scope="test")
+            db.routing.replace_routing_entries({entry.session_key: json.dumps(entry.to_dict())}, routing_scope="test")
         results.put("saved")
     except ValueError:
         results.put("refused")
@@ -37,11 +37,10 @@ def _race_writer(path, kind, writer, ready, start, results):
 
 @pytest.mark.parametrize("writer", ["upsert", "snapshot"])
 def test_two_process_writers_refuse_second_type(tmp_path, writer):
-    path = tmp_path / "state.db"
-    SessionDB(path).close()
+    open_persistence(profile_scope(home=tmp_path), eager=True).close()
     ctx = multiprocessing.get_context("spawn")
     ready, results, start = ctx.Queue(), ctx.Queue(), ctx.Event()
-    workers = [ctx.Process(target=_race_writer, args=(path, kind, writer, ready, start, results)) for kind in ("group", "channel")]
+    workers = [ctx.Process(target=_race_writer, args=(tmp_path, kind, writer, ready, start, results)) for kind in ("group", "channel")]
     try:
         for worker in workers:
             worker.start()
@@ -53,8 +52,8 @@ def test_two_process_writers_refuse_second_type(tmp_path, writer):
             worker.join(30)
             assert worker.exitcode == 0
         assert sorted(outcomes) == ["refused", "saved"]
-        db = SessionDB(path)
-        assert len(db.load_gateway_routing_entries(scope="test")) == 1
+        db = open_persistence(profile_scope(home=tmp_path))
+        assert len(db.routing.load_routing_entries(routing_scope="test")) == 1
         db.close()
     finally:
         for worker in workers:
@@ -66,7 +65,7 @@ def test_two_process_writers_refuse_second_type(tmp_path, writer):
 @pytest.mark.parametrize("backend", ["sqlite", "json"])
 @pytest.mark.parametrize("writer", ["upsert", "snapshot"])
 def test_stale_store_cannot_bypass_guard_or_fallback(tmp_path, backend, writer):
-    db = SessionDB(tmp_path / "state.db") if backend == "sqlite" else None
+    db = open_persistence(profile_scope(home=tmp_path)) if backend == "sqlite" else None
     first = SessionStore(tmp_path, GatewayConfig())
     second = SessionStore(tmp_path, GatewayConfig())
     first._db = second._db = db
@@ -84,5 +83,5 @@ def test_stale_store_cannot_bypass_guard_or_fallback(tmp_path, backend, writer):
     assert len(alerts) == 1
     assert (tmp_path / "sessions.json").read_bytes() == before
     if db:
-        assert set(db.load_gateway_routing_entries(scope=first._routing_scope())) == {entry.session_key}
+        assert set(db.routing.load_routing_entries(routing_scope=first._routing_scope())) == {entry.session_key}
         db.close()
