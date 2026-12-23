@@ -200,7 +200,7 @@ async def _drain_t2(rig, generation, pending_steer):
     gen = generation
     for _ in range(8):
         event, pending = await runner._run_agent_drain_pending(result, adapter, _source(), KEY,
-                                                               generation=gen)
+                                                               run_generation=gen)
         result = {"final_response": "ok"}
         if event is None and pending is None:
             break
@@ -349,7 +349,7 @@ async def test_row08_stop_during_the_drop_stale_await_pops_nothing(rig, monkeypa
     monkeypatch.setattr("gateway.kanban_wake_freshness.drop_stale", drop_stale)
     adapter.get_pending_message = lambda key: adapter._pending_messages.pop(key, None)
     event, pending = await runner._run_agent_drain_pending({"final_response": "ok"}, adapter, _source(), SK,
-                                                           generation=gen)
+                                                           run_generation=gen)
     assert (event, pending) == (None, None)
     assert qm.active_items(runner, SK, adapter) == [d]
 

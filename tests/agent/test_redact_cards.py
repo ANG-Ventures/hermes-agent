@@ -1357,12 +1357,12 @@ def test_final_reconciliation_edit_is_masked():
     """Prism 688fd1611a31: run_turn's in-place reconciliation edit goes out masked."""
     import asyncio
     from types import SimpleNamespace as NS
-    from gateway.run_turn import GatewayTurnMixin
+    from gateway.run_turn_final_reconcile import edit_streamed_message
     sent = []
     sc = NS(adapter=_final_adapter(sent), message_id="m1")
     response = {}
-    asyncio.run(GatewayTurnMixin._run_agent_edit_streamed_message(
-        None, sc, NS(chat_id="8"), response, f"Your card: {DISC} (verified)", _sk="k",
+    asyncio.run(edit_streamed_message(
+        sc, NS(chat_id="8"), response, f"Your card: {DISC} (verified)", sk="k",
         ok=("ok",), fail_result="%s %s", fail_exc="%s %s"))
     assert response.get("already_sent") and sent == ["Your card: XXXXXXXXXXXX0993 (verified)"]
 

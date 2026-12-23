@@ -1,0 +1,43 @@
+{
+ "lane": "41",
+ "card": "t_924a99ac",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "resolved": [
+  "gateway/run_turn.py",
+  "gateway/run_turn_prepare.py",
+  "gateway/run_turn_hygiene.py",
+  "tests/gateway/test_session_hygiene_turnhold_adoption.py",
+  "gateway/run_turn_persistence.py",
+  "gateway/response_filters.py",
+  "gateway/turn_context.py",
+  "tests/gateway/test_response_filters.py",
+  "tests/gateway/test_session_hygiene.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "gateway/run_turn_context_overflow.py",
+  "gateway/run_turn_final_reconcile.py",
+  "gateway/run_turn_setup_guard.py",
+  "tests/agent/test_redact_cards.py",
+  "tests/gateway/test_boomerang_parent_routing.py",
+  "tests/gateway/test_person_first_pick_paths.py",
+  "tests/gateway/test_pre_agent_fallback_notice.py",
+  "tests/gateway/test_reasoning_persistent.py",
+  "tests/gateway/test_reasoning_persistent_run_sync.py",
+  "tests/gateway/test_status_adapter_late_binding.py"
+ ],
+ "followups": [
+  "gateway/run_voice.py (no lane, merges clean): keep _run_agent_start_streaming_tts; upstream moved it there from run_turn.py and run_turn.py still calls it. The fork body and upstream body are the same code.",
+  "gateway/run_config_loaders.py (lane 32): keep provider_routing_agent_kwargs; gateway/session_execution.py imports it. Present in lane 32 wip.",
+  "gateway/run.py (lane 32): keep SessionRouteUnavailableError, _compose_inbound_user_turn, _endpoint_url_for_display, _footer_context_tokens, _resolve_footer_message_stats, and import is_context_overflow_failure_result from gateway.run_turn_context_overflow (gone from run_turn). All present in lane 32 wip.",
+  "gateway/display_config.py (lane 32): keep display_scope. Present in lane 32 wip.",
+  "gateway/run_busy.py (lane 04): keep leftover_steer_display_metadata, leftover_steer_is_internal, _adapter_drains_after_turn, _return_steer_on_receipt, _defer_past_exhaustion_reset, _discard_pending_command. All present in lane 04 final.",
+  "gateway/session.py and gateway/session_context.py (lane 34): keep PersistedSessionRouteLookup and restore_session_vars. Present in lane 34 wip.",
+  "agent/agent_init.py (lane 33): keep _SERVICE_TIER_OVERRIDE_KEYS; run_turn_prepare.py imports it. Present in lane 33 wip.",
+  "agent/conversation_loop.py (lane 38): keep is_interrupt_placeholder. agent/message_sanitization.py (lane 31): keep is_exact_interrupt_placeholder. agent/message_metadata.py (lane 31): keep exporting OVERSIZED_USER_PROMPT and WITHHELD_PROMPT. gateway/kanban_watchers.py (lane 12): keep _needs_input_channels. All present in their wips.",
+  "tests/agent/test_failed_turn_site_codes.py (lane 35): import is_context_overflow_failure_result from gateway.run_turn_context_overflow. Done in lane 35 wip.",
+  "gateway/run_turn_progress.py and run_turn_runner.py (lane 09): use take_pending_fallback and ctx._status_adapter. Done in lane 09 final.",
+  "ASSEMBLY, merge with the moved integration branch: gateway/run_turn_hygiene.py will conflict at the hygiene agent build. Take the branch line `await self._build_agent_off_loop(_build_hyg_agent, context=\"session hygiene build\")` over this lane's asyncio.to_thread, and its attempt.session_id guards. The branch also awaits _hmwa_runtime_footer_line in test_bot_peer_runtime_notices.py, test_finite_viewer_final_send.py and test_room_allow_silence.py; those three are red at 3307790714c3 already, so they are left alone here.",
+  "ASSEMBLY, tests/gateway/test_leftover_steer_hosts.py (new upstream file, unchanged here): see OPERATOR-DECISION 1. Under the fork contract its cases where a lone or parked leftover steer is \"/help\" are expected red; change the text to a non-command such as \"!ls\", or assert that it is discarded. Its interrupt-then-steer case has the same \"/help\" text."
+ ]
+}
