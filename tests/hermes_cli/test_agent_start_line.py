@@ -274,7 +274,7 @@ def test_a_recurring_agent_cron_job_waits_and_fires_on_release(cron_home, vclock
     clock.advance(301)
 
     def started():
-        return sorted(r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8").splitlines())
+        return sorted(r["name"] for r in map(json.loads, control.runs.read_text(encoding="utf-8-sig").splitlines())
                       if r["event"] == "start")
 
     load[0] = 90.0
