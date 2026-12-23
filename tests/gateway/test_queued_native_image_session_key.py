@@ -245,8 +245,8 @@ async def test_compression_exhaustion_defers_queued_event_for_fresh_session(
             "deferral must not promote or reorder later FIFO events"
         )
     else:
-        # The agent already took the accepted /steer out of its buffer: it keeps its usual place
-        # ahead of the queued event instead of vanishing with the exhausted turn.
-        head = adapter._pending_messages[session_key]
-        assert head.text == leftover_steer
-        assert runner._queued_events[session_key] == [pending_event, overflow_event]
+        # The agent already took the accepted /steer out of its buffer: it is queued once instead of
+        # vanishing with the exhausted turn. Fork order: it takes the place recorded when it was
+        # accepted (none here, so behind what was already queued), never ahead of an older message.
+        assert adapter._pending_messages[session_key] is pending_event
+        assert [e.text for e in runner._queued_events[session_key]] == [overflow_event.text, leftover_steer]

@@ -40,7 +40,8 @@ async def _connect(tmp_path, monkeypatch, sid, **identity):
     for column, value in columns.items():
         db._write_sql(f'UPDATE sessions SET {column}=? WHERE id=?', (value, sid))
     runner = SimpleNamespace(session_store=store, _session_db=db, adapters={}, _draining=False,
-                             _adapter_for_source=lambda source: None, _cached_agent_for=lambda route: None)
+                             _adapter_for_source=lambda source: None, _cached_agent_for=lambda route: None,
+                             _persisted_session_service_tiers=dict)
     authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='i')
     native = {'user_id': 'owner', 'provider': 'local', 'profile_id': str(tmp_path), 'instance_id': 'i',
               'capabilities': ['session:create', 'session:read', 'session:submit', 'session:control'],

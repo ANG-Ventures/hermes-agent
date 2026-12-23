@@ -51,6 +51,7 @@ async def _post(bot, envelope):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_an_http_event_for_a_parked_profile_is_retried_and_admitted_once(tmp_path, monkeypatch):
     homes, runner, bot = await _shared_chat_bot_with_beta_parked(tmp_path, monkeypatch)
     beta = homes[1][1]

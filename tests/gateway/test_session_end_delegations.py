@@ -301,6 +301,7 @@ async def test_viewed_local_completion_still_starts_its_turn(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_messaging_completion_still_starts_its_turn(tmp_path, monkeypatch):
     """A messaging chat has no viewers at all: its completion keeps admitting a turn, as on main."""
     from gateway.config import GatewayConfig, Platform, PlatformConfig

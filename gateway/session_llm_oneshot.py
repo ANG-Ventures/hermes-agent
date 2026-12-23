@@ -230,7 +230,7 @@ def _session_runtime(authority, ref):
     return resolve
 
 
-async def oneshot(connection, ref, params):
+async def oneshot(connection, ref, params):  # noqa: network-on-loop -- the route resolves in the DeferredReply worker
     _validate(params)
     authority = connection.authority
     if ref.session_id:

@@ -527,15 +527,14 @@ def test_command_invokes_safe_restart_matcher(tmp_path, monkeypatch):
 
 def _gateway_turn_source() -> str:
     """Concatenated source of the gateway turn pipeline. Upstream split ``gateway/run.py`` into
-    ``run_turn*.py`` siblings (the progress callback lives in ``run_turn_runner``, the post-turn
-    gate and the handler's finally in ``run_turn``); the guards below scan the whole pipeline so
-    a relocation cannot make them vacuous, and a duplicated call site in any sibling still trips."""
-    import inspect
+    ``run_turn*.py`` siblings (v0.23.0: the progress callback lives in ``run_turn_progress``, the
+    post-turn gate in ``run_turn_persistence``); the guards below scan every sibling so a relocation
+    cannot make them vacuous, and a duplicated call site in any of them still trips."""
+    from pathlib import Path
     import gateway.run as gr
-    import gateway.run_turn as grt
-    import gateway.run_turn_runner as grtr
 
-    return "\n".join(inspect.getsource(m) for m in (gr, grt, grtr))
+    here = Path(gr.__file__)
+    return "\n".join(p.read_text(encoding="utf-8") for p in (here, *sorted(here.parent.glob("run_turn*.py"))))
 
 
 def test_c1_detection_present_in_real_progress_callback():

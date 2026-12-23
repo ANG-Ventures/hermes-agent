@@ -41,7 +41,8 @@ async def test_final_send_drops_a_marker_that_closes_the_reply(monkeypatch, tmp_
 async def test_stream_never_shows_a_trailing_marker_and_finalizes_on_the_reply():
     adapter = _make_adapter()
     consumer = GatewayStreamConsumer(
-        adapter, "chat_1", StreamConsumerConfig(edit_interval=0.01, buffer_threshold=1))
+        adapter, "chat_1", StreamConsumerConfig(
+            edit_interval=0.01, buffer_threshold=1, strip_trailing_silence_marker=True))
     seen = []  # the buffer each interim edit decision was made on
     decide = consumer._should_edit
 
@@ -74,7 +75,8 @@ async def test_overflow_split_never_sends_the_closing_marker_alone(preview_first
     adapter = _make_adapter()
     adapter.MAX_MESSAGE_LENGTH = 200
     consumer = GatewayStreamConsumer(
-        adapter, "chat_1", StreamConsumerConfig(edit_interval=0.01, buffer_threshold=1))
+        adapter, "chat_1", StreamConsumerConfig(
+            edit_interval=0.01, buffer_threshold=1, strip_trailing_silence_marker=True))
     task = asyncio.create_task(consumer.run())
     intro = "Intro line.\n"
     if preview_first:

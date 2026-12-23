@@ -23,6 +23,7 @@ async def test_stop_settles_within_the_leash_and_keeps_state_db_open_for_a_live_
     gw = _FakeGateway(events)
     # A 12 s watchdog leash: the settle may spend at most what is left of it minus the tail reserve.
     monkeypatch.setattr(run_shutdown, "resolve_shutdown_watchdog_delay", lambda drain, **_k: 12.0)
+    gw._armed_shutdown_deadline_s = 12.0  # fork: the settle reads the deadline actually armed
     never = asyncio.Event()
     turn = asyncio.create_task(never.wait())  # an executing turn that ignores its Stop
     live = SimpleNamespace(task=turn, route="r", event_stream=SimpleNamespace(execution={"execution_generation": 1}))

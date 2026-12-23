@@ -290,6 +290,18 @@ def _join_api_turn_workers():
 
 
 @pytest.fixture
+def durable_chat_queue(monkeypatch):
+    """``gateway.chat_queue_in_process: false`` for every runner this test builds.
+
+    Upstream's session authority admits chat messages, wakes and completions into its durable FIFO.
+    The fork keeps chats on its in-process queue unless a profile opts out (operator ruling, parity
+    slice 2), so a test about the durable chat path opts out like such a profile would.
+    """
+    from gateway.run import GatewayRunner
+    monkeypatch.setattr(GatewayRunner, "_load_chat_queue_in_process", staticmethod(lambda: False))
+
+
+@pytest.fixture
 def private_db_probe_cleanup(tmp_path):
     """Release only this test's probe fds after its explicit SQLite-handle finalizers.
 
