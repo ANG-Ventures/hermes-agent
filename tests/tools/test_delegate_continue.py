@@ -75,6 +75,7 @@ def _parent(session_id="parent-sess", db=None):
     parent._session_db = parent.persistence = db if db is not None else open_persistence(profile_scope())
     seed_session(parent.persistence, session_id, "cli")
     parent._active_children, parent._active_children_lock = [], threading.Lock()
+    parent._fallback_chain = parent.provider_require_parameters = parent.provider_data_collection = None
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
 

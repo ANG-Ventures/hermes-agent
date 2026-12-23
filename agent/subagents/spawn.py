@@ -3373,6 +3373,10 @@ def _run_single_child(
         # failed=True (non-retryable API error) is failed/error, not
         # completed/max_iterations; see _classify_child_outcome.
         status, exit_reason = _classify_child_outcome(result)
+        # Upstream: an interrupted child reports what it had so far; the loop's placeholder becomes the error.
+        interrupt_note = ""
+        if status == "interrupted" and (_partial := _child_run._interrupted_partial(child, result)):
+            interrupt_note, summary = summary.strip(), _partial
 
         # Tool trace from the child's own messages; a call a compacted retry repeats is counted once.
         tool_trace = _build_tool_trace(result.get("messages") or [])
@@ -3456,6 +3460,8 @@ def _run_single_child(
             # Same reap as the raise path below: a child that fails by
             # RETURNING must not leave its live subtree running.
             _reap_subtree(child, "error")
+        elif interrupt_note:
+            entry["error"] = interrupt_note
         # Who stopped the child (as _build_result_entry): an explicit stop
         # (interrupt_subagent) is told from other interrupts by this text.
         if status == "interrupted" and (_stop_msg := child_interrupt_message(child, result)):
@@ -5455,6 +5461,7 @@ def _delegate_task_impl(
     if background:
         from agent.subagents.background import (
             KANBAN_SPAWNED_RUNTIME,
+            _new_delegation_id,
             dispatch_async_delegation_batch,
             kanban_launch_runtime,
         )
@@ -5550,6 +5557,10 @@ def _delegate_task_impl(
             # This batch is detached from the foreground turn. Its lifecycle is
             # owned by the async registry and cancelled only via _batch_interrupt.
             _batch_out = None
+            # The child's durable record names the ledger row that reports it (upstream batch._run_registered_unit):
+            # recovery and delegation.auto_resume route by it. Stamped only once the registered unit runs.
+            for _c in _child_agents:
+                _c._delegation_unit_id = _unit_id
             try:
                 _batch_out = _execute_and_aggregate(
                     honor_parent_interrupt=False, join_late=True
@@ -5605,6 +5616,7 @@ def _delegate_task_impl(
             return tuple(parts), in_tool
 
         _goals = [t["goal"] for t in task_list]
+        _unit_id = live_deleg_id or _new_delegation_id()  # no live transcript directory: the unit still needs its id
         from tools.delegate_tool_admission import reject_background_admission
 
         def _reject_admission(reason, dispatch=None):
@@ -5721,7 +5733,7 @@ def _delegate_task_impl(
                 kanban=_kanban,
                 # Reuse the live-transcript directory's id (when created) so the
                 # returned delegation_id matches cache/delegation/live/<id>/.
-                delegation_id=live_deleg_id,
+                delegation_id=_unit_id,
                 progress_fn=_batch_progress,
                 # Upstream (#116000): persist the live-transcript locators on the unit's row before any
                 # worker starts, so an owner death replays the recovered event WITH the transcript tails
