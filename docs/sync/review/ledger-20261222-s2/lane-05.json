@@ -1,0 +1,31 @@
+{
+ "lane": "05",
+ "card": "t_14de0e97",
+ "resolved": [
+  "gateway/drain_control.py",
+  "hermes_cli/gateway_setup_wizard.py",
+  "hermes_cli/subcommands/gateway.py",
+  "tests/hermes_cli/test_gateway.py",
+  "tests/hermes_cli/test_gateway_service.py",
+  "tests/hermes_cli/test_launchd_install_start_now.py",
+  "tests/hermes_cli/test_launchd_refresh_reporting.py",
+  "tests/hermes_cli/test_service_manager.py",
+  "tests/hermes_cli/test_update_launchd_restart_verification.py",
+  "gateway/control_socket.py",
+  "gateway/status.py",
+  "tests/hermes_cli/test_gateway_service_owner.py",
+  "hermes_cli/gateway_service_owner.py",
+  "hermes_cli/gateway_launchd.py",
+  "hermes_cli/gateway.py",
+  "gateway/lifecycle_ledger.py"
+ ],
+ "deleted": [],
+ "extra_edits": [],
+ "followups": [
+  "gateway/run_bootstrap.py (lane 09) needs `_unclean_exit = await record_startup_async()` in place of the sync `record_startup()`. The kill-attribution probe can block up to 10 s, and there it runs on the event loop with the control socket already listening. The fork's `gateway/run.py` already called the sync form, so this is an old gap, not a new loss.",
+  "gateway/run_bootstrap.py (lane 09) needs the fork's `_wake_handler` and `request_handlers={\"wake\": _wake_handler}` carried into `_start_gateway_start_control_socket`. The staged file has no `wake`; without it every control-socket wake answers \"unknown verb\".",
+  "plugins/model-providers/kimi-coding/__init__.py (no lane, merged clean) line 98 still calls `get_version_info()`, whose import upstream replaced with `hermes_user_agent`. The plugin fails to load with NameError. Use the `LazyHeaders` form that `_HEADERS` in the same file uses.",
+  "tests/hermes_cli/test_gateway_service_foreign_definition_guard.py (no lane) lines 165 and 228 patch `gateway_cli._refuse_temp_home_service_write`, which is gone. Patch `hermes_cli.gateway_service_owner.refuse_temp_home_service_write` instead.",
+  "tests/cron/test_store_pair.py (no lane) lines 246, 427 and 739 patch `gw.ensure_gateway_service`, which moved. Patch `hermes_cli.gateway_setup_service.ensure_gateway_service` instead."
+ ]
+}
