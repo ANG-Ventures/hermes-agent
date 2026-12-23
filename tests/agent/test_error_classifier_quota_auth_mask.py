@@ -55,15 +55,29 @@ def test_weekly_quota_wall_context_names_7d_window():
 @pytest.mark.parametrize(
     "status,message",
     [
-        (403, "You do not have access to this model"),
         (401, "invalid x-api-key"),
+        (403, "You do not have access to this model"),
         # usage-limit phrase but NO reset signal: not provably periodic.
         (403, "You've reached your usage limit."),
     ],
 )
 def test_negative_controls_keep_auth(status, message):
-    e = _StatusError(status, message, "permission_error")
+    e = _StatusError(status, message, "authentication_error")
     assert classify_api_error(e, provider="cpa", model="m").reason == FailoverReason.auth
+
+
+@pytest.mark.parametrize("message", ["You do not have access to this model", "You've reached your usage limit."])
+def test_a_403_typed_permission_error_is_an_access_block_not_a_quota(message):
+    """Upstream #146649: the body names itself a permission refusal, so the credential is not refreshed or rotated."""
+    verdict = classify_api_error(_StatusError(403, message, "permission_error"), provider="cpa", model="m")
+    assert verdict.reason == FailoverReason.provider_policy_blocked
+    assert verdict.should_fallback and not verdict.should_rotate_credential
+
+
+def test_a_quota_wall_typed_permission_error_is_still_the_quota():
+    """The named window and its reset outrank the body's type label."""
+    e = _StatusError(403, KIMI_5H, "permission_error")
+    assert classify_api_error(e, provider="cpa", model="m").reason == FailoverReason.rate_limit
 
 
 def test_billing_403_keeps_billing_even_with_reset_words():
