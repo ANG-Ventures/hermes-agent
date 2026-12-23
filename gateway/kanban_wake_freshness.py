@@ -228,19 +228,22 @@ def release_log_dir():
     return get_hermes_home() / "logs" / RELEASE_LOG_DIR
 
 
-def _log_release(row: dict) -> None:
-    """Append one row; best-effort (a failed write logs and never blocks the wake)."""
+def _log_release(row: dict) -> bool:
+    """Append one row; best-effort (a failed write logs and never blocks the wake). True when it was written."""
+    written = False
     try:
         root = release_log_dir()
         root.mkdir(parents=True, exist_ok=True)
         day = time.strftime("%Y-%m-%d", time.localtime(row.get("released_at") or time.time()))
         with open(root / f"{day}.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
+        written = True
     except Exception as exc:
         logger.warning("kanban wake release log not written (%s): %s", row.get("card"), exc)
     logger.info("kanban_wake_release card=%s class=%s action=%s stage=%s wake=%s delegation=%s",
                 row.get("card"), row.get("class"), row.get("action"), row.get("stage"),
                 row.get("wake_id"), row.get("delegation"))
+    return written
 
 
 #: Off switch, read per release (no restart): while this file exists under the fleet root, the three
@@ -287,22 +290,21 @@ def _session_acted(board: Optional[str], task_id: str, session_id: str, since: f
 
 def _session_reparked(board: Optional[str], task_id: str, session_id: str, since: float,
                       now: Optional[float] = None) -> bool:
-    """t_cf95bcf6: the target session itself set a NEW timer on the card after ``since``, and that timer is still
-    ahead. A ``schedule_elapsed`` turn queued before it asks a question the session already answered, and the new
-    timer wakes it again, so dropping the old turn loses nothing."""
+    """t_cf95bcf6: the card's LATEST timer change is the target session's own, made after ``since``, and the card's
+    deadline is still ahead. A ``schedule_elapsed`` turn queued before it asks a question the session already
+    answered, and the new timer wakes it again, so dropping the old turn loses nothing."""
     from hermes_cli import kanban_db as kb
 
     conn = kb.connect_readonly(board=board or None)
     try:
         row = conn.execute(
-            "SELECT payload FROM task_events WHERE task_id = ? AND actor_session_id = ? AND created_at > ? "
-            "AND kind IN ('scheduled', 'schedule_wake_set') ORDER BY id DESC LIMIT 1",
-            (task_id, session_id, since)).fetchone()
+            "SELECT e.actor_session_id, e.created_at, t.next_eligible_at FROM task_events e JOIN tasks t "
+            "ON t.id = e.task_id WHERE e.task_id = ? AND e.kind IN ('scheduled', 'schedule_wake_set') "
+            "ORDER BY e.id DESC LIMIT 1", (task_id,)).fetchone()
     finally:
         conn.close()
-    payload = json.loads(row[0] or "{}") if row else {}
-    until = payload.get("until") or payload.get("wake_at")
-    return bool(until) and float(until) > (time.time() if now is None else now)
+    return bool(row and row[0] == session_id and row[1] > since
+                and row[2] and float(row[2]) > (time.time() if now is None else now))
 
 
 def _remember(memo: dict, key: Any, value: Any) -> None:
@@ -443,6 +445,7 @@ JOB_DROPS_OFF = ("state", "job-wake-read-drops-off")
 READ_BY_SESSION, PR_MERGED_BY_SESSION = "already-read", "pr-already-merged"
 #: A shorter last line ("done", "rc=0") matches unrelated output, so it proves no read.
 JOB_LAST_MIN = 8
+_LAND_CALL = re.compile(r"operator[-_]approve")
 _PR_REF = re.compile(r"[\w.-]+/[\w.-]+#\d+")
 
 
@@ -473,7 +476,7 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
 
     ``already-read``: after the job ended the session called a tool naming the job, and THAT call's result shows the
     job's last log line. ``pr-already-merged``: the job only waited for one PR's checks, and since it was queued the
-    session's own land command printed ``MERGED <repo>#<n> <sha>``."""
+    result of the session's own ``operator-approve`` call has the line ``MERGED <repo>#<n> <sha>``."""
     import sqlite3
     from contextlib import closing
 
@@ -482,31 +485,35 @@ def _job_handled(job: dict, session_id: str) -> Optional[str]:
 
     last = _squash(job["last"])
     last = last[:60] if len(last) >= JOB_LAST_MIN else ""
-    merged = re.compile(r"(?<![A-Z])MERGED %s [0-9a-f]{7,40}\b" % re.escape(job["pr_wait"])) if job["pr_wait"] else None
+    merged = re.compile(r"(?:^|\n|\\n|\")MERGED %s [0-9a-f]{7,40}\b" % re.escape(job["pr_wait"])) if job["pr_wait"] else None
     if not last and merged is None:
         return None
     since = min(job["ended_at"], job["queued_at"]) if merged is not None else job["ended_at"]
     named = re.compile(r"(?<![\w.-])%s(?![\w-])" % re.escape(job["name"]))
     calls: set = set()
+    lands: set = set()
     with closing(sqlite3.connect(read_only_db_uri(_default_db_path()), uri=True, timeout=5)) as conn:
         rows = conn.execute(
             "SELECT role, content, tool_calls, tool_call_id, timestamp FROM messages WHERE session_id = ? "
             "AND timestamp >= ? AND role IN ('assistant', 'tool') ORDER BY id", (session_id, since))
         for role, content, tool_calls, call_id, ts in rows:
             if role == "assistant":
-                if tool_calls and ts >= job["ended_at"]:
-                    calls.update(c.get("id") or c.get("call_id") for c in json.loads(tool_calls)
-                                 if named.search(json.dumps(c.get("function") or c)))
+                for c in json.loads(tool_calls or "[]"):
+                    asked, cid = json.dumps(c.get("function") or c), c.get("id") or c.get("call_id")
+                    if ts >= job["ended_at"] and named.search(asked):
+                        calls.add(cid)
+                    if merged is not None and _LAND_CALL.search(asked):
+                        lands.add(cid)
             elif last and call_id and call_id in calls and last in _squash(content):
                 return READ_BY_SESSION
-            elif merged is not None and merged.search(str(content or "")):
+            elif merged is not None and call_id in lands and merged.search(str(content or "")):
                 return PR_MERGED_BY_SESSION
     return None
 
 
 def filter_job(event: Any, session_id: Optional[str], *, now: Optional[float] = None) -> bool:
     """True to DROP a green job wake its session already handled. Any doubt (no session, unreadable transcript, a
-    human message merged into the text) delivers it. Every job wake checked is one release-log row; a dropped one
+    human message merged into the text) delivers it. Every match is one release-log row; a dropped one
     keeps its full text there."""
     job = (getattr(event, "metadata", None) or {}).get(JOB_META_KEY)
     if not isinstance(job, dict) or not session_id or getattr(event, "text", None) != job.get("text"):
@@ -521,11 +528,12 @@ def filter_job(event: Any, session_id: Optional[str], *, now: Optional[float] = 
     from hermes_constants import get_default_hermes_root
 
     off = get_default_hermes_root().joinpath(*JOB_DROPS_OFF).exists()
-    _log_release({"card": None, "kinds": ["job_result"], "job": job["name"], "session_id": str(session_id),
+    # The row holds the only copy of a dropped wake's text: no row, no drop (Prism 05e0072849f0).
+    written = _log_release({"card": None, "kinds": ["job_result"], "job": job["name"], "session_id": str(session_id),
                   "enqueued_at": job["ended_at"], "released_at": time.time() if now is None else now,
                   "class": why, "action": "delivered" if off else "dropped", "stage": "dequeue",
                   **({"drops_off": True} if off else {"dropped_text": job["text"]})})
-    return not off
+    return written and not off
 
 
 async def drop_handled_job(event: Any, session_id: Optional[str]) -> bool:

@@ -385,6 +385,17 @@ def test_timer_turn_still_wakes_without_a_new_timer_of_its_own_ahead(env, kw):
     assert fresh.filter_event(_timer_wake(env, **kw)) is False
 
 
+def test_timer_turn_still_wakes_when_another_session_replaced_the_timer(env):
+    """Prism 95867c551c19: the session's own new timer is history once someone else re-parks the card."""
+    ev = _timer_wake(env, until_in=3600)
+    tid = ev.metadata[fresh.META_KEY][0]["task_id"]
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        kb._append_event(conn, tid, "scheduled", {"until": None})
+        conn.execute("UPDATE task_events SET actor_session_id = 'some-other-session' "
+                     "WHERE id = (SELECT MAX(id) FROM task_events)")
+    assert fresh.filter_event(ev) is False
+
+
 def test_timer_turn_off_switch(env):
     ev = _timer_wake(env, until_in=3600)
     _drops_off(True)

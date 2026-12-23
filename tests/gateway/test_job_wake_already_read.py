@@ -65,7 +65,7 @@ def test_result_read_after_the_job_ended_is_dropped_and_logged(rig):
     runner.session_store = store
     key = next(k for k, e in store._entries.items() if e.session_id == sid)
     assert asyncio.run(runner._handle_message_with_agent_admitted(event, event.source, key, 0)) is None
-    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text().splitlines()]
+    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text(encoding="utf-8").splitlines()]
     assert (row["class"], row["action"], row["job"]) == ("already-read", "dropped", NAME)
     assert LAST in row["dropped_text"]
 
@@ -107,17 +107,32 @@ def test_short_last_line_and_unknown_session_still_wake(rig):
     assert _dropped(_wake(store), None) is False
 
 
-@pytest.mark.parametrize("pr_wait, line, drop", [
+LAND = "python3 scripts/operator-approve-now.py"
+
+
+@pytest.mark.parametrize("pr_wait, line, drop, command", [(*row, LAND) for row in [
     (PR, f"queued\nMERGED {PR} b3fa2fc1aa", True),    # stored JSON-escaped: an `n` right before MERGED
     (PR, f"MERGED {PR}0 b3fa2fc1aa", False),            # another PR
     (PR, f"survivor PR open; closes on merged=true ({PR})", False),
+    (PR, f"NOT MERGED {PR} b3fa2fc1aa", False),         # Prism 9ff50b754b4a
     ("", f"MERGED {PR} b3fa2fc1aa", False),             # the job does more than wait for this PR
-])
-def test_pr_checks_waiter_for_a_pr_the_session_merged(rig, pr_wait, line, drop):
+]] + [(PR, f"MERGED {PR} b3fa2fc1aa", False, "hermes kanban show t_1")])   # not this session's land command
+def test_pr_checks_waiter_for_a_pr_the_session_merged(rig, pr_wait, line, drop, command):
     store, sid = rig  # noqa: F811
     event = _wake(store, pr_wait=pr_wait)
-    _tool(store, sid, "python3 scripts/operator-approve-now.py", line, ENDED + 30)
+    _tool(store, sid, command, line, ENDED + 30)
     assert _dropped(event, sid) is drop
+
+
+def test_a_wake_whose_release_row_cannot_be_written_is_delivered(rig):
+    """Prism 05e0072849f0: the row is the only copy of a dropped wake."""
+    store, sid = rig  # noqa: F811
+    event = _wake(store)
+    _tool(store, sid, READ, LAST, ENDED + 30)
+    root = fresh.release_log_dir()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    root.write_text("a file, not a folder", encoding="utf-8")
+    assert _dropped(event, sid) is False
 
 
 def test_kill_switch_delivers_and_still_logs(rig):
@@ -130,5 +145,5 @@ def test_kill_switch_delivers_and_still_logs(rig):
     off.parent.mkdir(parents=True, exist_ok=True)
     off.touch()
     assert _dropped(event, sid) is False
-    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text().splitlines()]
+    (row,) = [json.loads(x) for p in fresh.release_log_dir().glob("*.jsonl") for x in p.read_text(encoding="utf-8").splitlines()]
     assert row["action"] == "delivered" and row["drops_off"] is True
