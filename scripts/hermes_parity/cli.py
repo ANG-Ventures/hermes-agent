@@ -495,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "ptb = ids that need real python-telegram-bot (run under that env)")
     lane.add_argument("--part", type=_part, metavar="K/N", help="with --group files: run part K of N (about equal time each)")
     lane.add_argument("--only-platform", action="append", metavar="PLATFORM",
-                      choices=("linux", "macos", "windows", canary_lane.FLEET_HOST),
+                      choices=("macos", canary_lane.FLEET_HOST),
                       help="run only the skip-allow entries of this platform (repeatable); a skip is then RED")
     lane.add_argument("--home-checkout", type=Path, help="hermes-home git repository for the fleet-host entries")
     lane.add_argument("--json", help="also write the JSON record to this file")
