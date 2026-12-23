@@ -99,6 +99,7 @@ def test_a_row_restores_the_origin_its_identity_names():
         assert read(other) is None, other
 
 
+@pytest.mark.usefixtures("durable_chat_queue")
 @pytest.mark.asyncio
 async def test_a_pre_upgrade_watch_notification_retry_is_acknowledged(tmp_path, monkeypatch):
     """A watch notification an older build admitted (its producer named no origin) and retried after

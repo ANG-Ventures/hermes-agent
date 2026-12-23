@@ -12,6 +12,9 @@ import pytest
 
 from tests.gateway.test_native_redelivery_after_restart import _gateway
 
+# The durable queue is upstream's; the fork's chats default to the in-process one (slice 2 ruling, lane 11).
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 TEAM = 'T_REPLAY'
 BOT = 'U_BOT'
 USER = 'U_ORIGINAL'

@@ -51,7 +51,7 @@ def test_typed_approve_and_deny_resolve_the_waiter_approval_respond_answers(tmp_
     thread.start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
     (home / 'config.yaml').write_text(json.dumps({
-        'gateway': {'multiplex_profiles': False}, 'approvals': {'mode': 'manual'},
+        'gateway': {'multiplex_profiles': False, 'chat_queue_in_process': False}, 'approvals': {'mode': 'manual'},
         'model': {'provider': 'custom', 'default': 'approve-model', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}}}))
     env = child_env()

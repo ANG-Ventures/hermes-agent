@@ -8,6 +8,9 @@ import pytest
 
 from tests.gateway.test_messaging_stop_owner_turn import _owner, _until
 
+# The durable queue is upstream's; the fork's chats default to the in-process one (slice 2 ruling, lane 11).
+pytestmark = pytest.mark.usefixtures("durable_chat_queue")
+
 
 @pytest.mark.asyncio
 async def test_each_claimed_turn_binds_its_admission_fence(monkeypatch):

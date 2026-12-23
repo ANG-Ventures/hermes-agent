@@ -29,6 +29,7 @@ from gateway.response_filters import (
     is_intentional_silence_response,
     is_partial_silence_marker,
 )
+from gateway.session_state import TurnState
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
 
@@ -86,7 +87,7 @@ async def test_human_fold_releases_internal_commentary_before_final():
     from gateway.turn_context import TurnContext
 
     runner = GatewayBusySessionMixin()
-    turn = SimpleNamespace(agent=None, event=None, ctx=None)
+    turn = TurnState()
     runner._session_state = lambda key: SimpleNamespace(turn=turn)
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="test")
     agent = object()
@@ -260,7 +261,7 @@ def test_fold_promotion_guards(case):
     if case != "display_off":
         ctx.stream_consumer_holder[0] = consumer
     opening = MessageEvent(text="wake", source=source, internal=True)
-    turn = SimpleNamespace(agent=agent, ctx=ctx, event=opening)
+    turn = TurnState(agent=agent, ctx=ctx, event=opening)
     runner._session_state = lambda key: SimpleNamespace(turn=turn)
     event = MessageEvent(text="request", source=source, internal=case == "internal", reply_expected=True)
     if case == "heartbeat":

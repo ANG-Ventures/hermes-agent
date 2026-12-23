@@ -113,7 +113,9 @@ def _counts(home, runner):
     path = home / runner._STUCK_LOOP_FILE
     if not path.exists():
         return {}
-    return json.loads(path.read_text())
+    # An entry carries replay marks beside its count once a turn was replayed or struck.
+    raw = json.loads(path.read_text())
+    return {key: value["count"] if isinstance(value, dict) else value for key, value in raw.items()}
 
 
 @pytest.mark.asyncio
