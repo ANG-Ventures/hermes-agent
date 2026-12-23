@@ -2667,7 +2667,7 @@ def detect_crashed_workers(
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
             # is visible on /proc.
-            started_at = row["started_at"] if "started_at" in row.keys() else None
+            started_at = _kb._to_epoch(row["started_at"])  # ISO text reads as a time, garbage as unknown (#97455)
             if started_at is not None:
                 grace = _kb._resolve_crash_grace_seconds()
                 if time.time() - started_at < grace:
