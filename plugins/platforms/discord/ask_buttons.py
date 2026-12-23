@@ -15,10 +15,9 @@ import json
 import logging
 import re
 import threading
-import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from agent.i18n import t
 from gateway.platforms.base import SendResult
@@ -31,11 +30,16 @@ _CUSTOM_ID = re.compile(r"ask:([0-9a-f]{32}):(\d):(\d)")
 _MESSAGE_LIMIT = 2000
 _LABEL_LIMIT = 80
 _LOCK = threading.Lock()  # read-modify-write of a record; taps on one message can race
+_IN_FLIGHT: Set[Tuple[str, int]] = set()  # (ask id, question) whose answer is on its way to the session
 
 
 def enabled(adapter) -> bool:
     """Kill switch ``discord.ask_buttons`` (default on)."""
     return str((adapter.config.extra or {}).get("ask_buttons", True)).strip().lower() not in {"false", "0", "no", "off"}
+
+
+def _configured_owner(adapter) -> str:
+    return str((adapter.config.extra or {}).get("ask_owner_id") or "").strip()
 
 
 def tap_owner(adapter, source) -> Optional[str]:
@@ -45,7 +49,7 @@ def tap_owner(adapter, source) -> Optional[str]:
     person (cron or another bot started the turn), when somebody other than the configured owner is
     talking, or when the owner's own messages in this chat would open a different session.
     """
-    configured = str((adapter.config.extra or {}).get("ask_owner_id") or "").strip()
+    configured = _configured_owner(adapter)
     user_id = str(source.user_id or "")
     person = user_id if user_id.isdigit() and not source.is_bot else ""
     owner = configured or person
@@ -65,42 +69,39 @@ def _path(adapter, ask_id: str) -> Path:
 
 def _load(path: Path) -> Optional[dict]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except FileNotFoundError:
         return None
 
 
-def _claim(path: Path, user_id: str, q: int, c: int) -> Tuple[str, Optional[dict]]:
-    """Take question ``q`` for this tap: ``("ok" | "refused" | "answered", record)``."""
+def _claim(adapter, ask_id: str, user_id: str, q: int) -> Tuple[str, Optional[dict]]:
+    """Take question ``q`` for this tap: ``("ok" | "refused" | "answered", record)``. A claim lives in
+    memory until the answer is delivered (``_answer``) or given back (``_IN_FLIGHT.discard``)."""
     with _LOCK:
-        record = _load(path)
+        record = _load(_path(adapter, ask_id))
         if record is None:
             return "answered", None
-        if user_id != record["user_id"]:
+        if user_id != record["user_id"] or user_id != (_configured_owner(adapter) or user_id):
             return "refused", record
-        question = record["questions"][q]
-        if question["answer"] is not None:
+        if record["questions"][q]["answer"] is not None or (ask_id, q) in _IN_FLIGHT:
             return "answered", record
-        question["answer"] = question["choices"][c]
-        atomic_json_write(path, record)
+        _IN_FLIGHT.add((ask_id, q))
         return "ok", record
 
 
-def _release(path: Path, q: int) -> None:
-    """Undo a claim whose message never reached the session, so the button works again."""
+def _answer(path: Path, q: int, c: int) -> Optional[dict]:
+    """Store a delivered answer and return the record; the file goes with its last open question."""
     with _LOCK:
         record = _load(path)
-        if record is not None:
-            record["questions"][q]["answer"] = None
-            atomic_json_write(path, record)
-
-
-def _settle(path: Path) -> Optional[dict]:
-    """The record as it stands now; its file goes once every question is answered."""
-    with _LOCK:
-        record = _load(path)
-        if record is not None and all(q["answer"] is not None for q in record["questions"]):
+        if record is None:
+            return None
+        question = record["questions"][q]
+        question["answer"] = question["choices"][c]
+        if all(item["answer"] is not None for item in record["questions"]):
             path.unlink(missing_ok=True)
+        else:
+            atomic_json_write(path, record)
+        _IN_FLIGHT.discard((record["id"], q))
         return record
 
 
@@ -140,7 +141,7 @@ async def send(adapter, chat_id: str, questions: List[dict], *, source, session_
     if owner is None:
         return None
     record = {
-        "id": uuid.uuid4().hex, "user_id": owner, "session_key": session_key, "created_at": time.time(),
+        "id": uuid.uuid4().hex, "user_id": owner, "session_key": session_key,
         "questions": [{**q, "answer": None} for q in questions]}
     path = _path(adapter, record["id"])
     await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
@@ -179,8 +180,7 @@ async def handle_interaction(adapter, interaction) -> None:
     if not enabled(adapter):
         await _tell(interaction, t("platform.discord.prompt.clarify_hint_text"))
         return
-    path = _path(adapter, ask_id)
-    status, record = await asyncio.to_thread(_claim, path, str(interaction.user.id), q, c)
+    status, record = await asyncio.to_thread(_claim, adapter, ask_id, str(interaction.user.id), q)
     if status != "ok" or record is None:
         logger.info("[%s] ask %s: tap by %s %s", adapter.name, ask_id, interaction.user.id, status)
         await _tell(interaction, _unauthorized() if status == "refused"
@@ -189,17 +189,19 @@ async def handle_interaction(adapter, interaction) -> None:
     question = record["questions"][q]
     quoted = " ".join(question["question"].split())
     # The leading quote also keeps a pick such as "/stop" from being read as a command.
-    event = adapter._build_slash_event(interaction, f"> {quoted}\n\n{question['answer']}")
+    event = adapter._build_slash_event(interaction, f"> {quoted}\n\n{question['choices'][c]}")
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
     try:
         await adapter.handle_message(event)
     except Exception:
         logger.exception("[%s] ask %s: tap could not be delivered", adapter.name, ask_id)
-        await asyncio.to_thread(_release, path, q)
+        _IN_FLIGHT.discard((ask_id, q))
         await _tell(interaction, t("gateway.errors.generic_failed"))
         return
-    record = await asyncio.to_thread(_settle, path) or record
+    record = await asyncio.to_thread(_answer, _path(adapter, ask_id), q, c)
+    if record is None:
+        return
     try:
         # The bot's own edit, not the interaction's: it works after the interaction token expired.
         await interaction.message.edit(content=_content(record), view=_view(record))

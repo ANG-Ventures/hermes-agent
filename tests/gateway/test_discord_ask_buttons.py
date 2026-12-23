@@ -108,6 +108,35 @@ async def test_undelivered_tap_can_be_tapped_again():
 
 
 @pytest.mark.asyncio
+async def test_failed_tap_stays_open_when_the_other_question_settles_first():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question("Q1?", prefix="1. "), _question("Q2?", prefix="2. "))
+    first_done = asyncio.Event()
+
+    async def deliver(event):
+        if "Q2?" in event.text:
+            await first_done.wait()
+            raise RuntimeError("boom")
+
+    adapter.handle_message = AsyncMock(side_effect=deliver)
+    failing = asyncio.create_task(ask_buttons.handle_interaction(adapter, _tap(buttons[2])))
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    first_done.set()
+    await failing
+    adapter.handle_message = AsyncMock()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_former_owner_cannot_tap_after_the_owner_changed():
+    buttons = await _ask(_adapter(ask_owner_id=OWNER), _question())
+    adapter = _adapter(ask_owner_id=OTHER)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_five_questions_are_answered_one_by_one():
     adapter = _adapter()
     buttons = await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
