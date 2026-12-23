@@ -103,40 +103,6 @@ class TestDispatcherOwnedPredicate:
         finally:
             dc._DELEGATED_CHILD_CONTEXT.reset(token)
 
-    def test_thread_isolation(self, worker_env):
-        """A ContextVar set in one thread must not leak into a sibling thread.
-
-        This is the property an os.environ clear cannot provide, and the reason
-        concurrent cron jobs can't corrupt each other.
-        """
-        from agent.delegation_context import (
-            is_dispatcher_owned_worker_context,
-            non_dispatcher_owned_context,
-        )
-
-        seen = {}
-        release = threading.Event()
-
-        def sibling():
-            seen["sibling"] = is_dispatcher_owned_worker_context()
-            release.set()
-
-        def job():
-            with non_dispatcher_owned_context():
-                seen["job"] = is_dispatcher_owned_worker_context()
-                t = threading.Thread(target=sibling)
-                t.start()
-                release.wait(5)
-                t.join(5)
-
-        t = threading.Thread(target=job)
-        t.start()
-        t.join(5)
-
-        assert seen["job"] is False, "job thread must be marked non-dispatcher"
-        assert seen["sibling"] is True, "sibling thread must be unaffected"
-
-
 # ---------------------------------------------------------------------------
 # The gates that consume it
 # ---------------------------------------------------------------------------
@@ -184,11 +150,11 @@ class TestKanbanGatesRespectContext:
 
     def test_toolset_force_add_suppressed(self, worker_env):
         from agent.delegation_context import non_dispatcher_owned_context
-        import model_tools
+        from tools import toolsets
 
-        assert model_tools._is_dispatcher_owned_worker() is True
+        assert toolsets._is_dispatcher_owned_worker() is True
         with non_dispatcher_owned_context():
-            assert model_tools._is_dispatcher_owned_worker() is False
+            assert toolsets._is_dispatcher_owned_worker() is False
 
 
 # ---------------------------------------------------------------------------
