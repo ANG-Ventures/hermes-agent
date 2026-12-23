@@ -28,7 +28,10 @@ def _client(names=("status", "stop"), existing=("status", "stop"), guild_existin
     ])
     tree.sync = AsyncMock(return_value=[])
     http = SimpleNamespace(bulk_upsert_guild_commands=AsyncMock(), delete_global_command=AsyncMock(),
-                           upsert_global_command=AsyncMock(), edit_global_command=AsyncMock())
+                           upsert_global_command=AsyncMock(), edit_global_command=AsyncMock(),
+                           get_global_commands=AsyncMock(return_value=[
+                               {"id": str(i), "name": n, "description": f"{n} command", "type": 1, "options": []}
+                               for i, n in enumerate(existing, 1)]))
     client = SimpleNamespace(tree=tree, http=http, application_id=123,
                              guilds=[SimpleNamespace(id=456)])
     return client
