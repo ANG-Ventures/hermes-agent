@@ -12,12 +12,13 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from gateway.inbound_reply_context import CRON_DELIVERY_PREFIX, record_cron_delivery, recording_cron_delivery
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
@@ -82,6 +83,15 @@ def _fresh_thread_overrides_origin_topic(pconfig) -> bool:
         return raw
     logger.warning("cron_fresh_thread_per_run must be true or false, got %r; keeping the origin topic", raw)
     return False
+
+
+def _reply_marker_text(text: str) -> str:
+    """TEXT led by the ``Cronjob Response: <name>`` line the reply framing keys on. The fork's wrapper
+    (t_cb147820) folds the job's name into one footer line, so without this no reply to a wrapped
+    delivery reads as a past report (#26714). Unwrapped text is returned as it is."""
+    footer = re.fullmatch(re.escape(_sched.CRON_WRAPPER_FOOTER_PREFIX) + r"(.+?) · job .*",
+                          text.rstrip().rsplit("\n", 1)[-1])
+    return f"{CRON_DELIVERY_PREFIX}{footer.group(1)}\n{text}" if footer else text
 
 
 def _origin_thread_is(job: dict, thread_id) -> bool:
@@ -1385,7 +1395,8 @@ def _live_send_text(
     dispatch_lock = threading.Lock()
     dispatch = {"started": False, "abandoned": False}
     import contextvars as _cv, functools as _ft  # chunk ids tagged at send end, in THIS profile
-    record_ids = _ft.partial(_cv.copy_context().run, record_cron_delivery, t.platform_name, t.chat_id, text_to_send)
+    record_ids = _ft.partial(_cv.copy_context().run, record_cron_delivery, t.platform_name, t.chat_id,
+                             _reply_marker_text(text_to_send))
 
     async def _send_once():
         with dispatch_lock:
@@ -1662,7 +1673,7 @@ def _deliver_standalone(
         target_errors.append(err)
         delivery_errors.extend(target_errors)
         # A partial split send: replies to the chunks that landed are framed as a past report too.
-        record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result or {})
+        record_cron_delivery(t.platform_name, t.chat_id, _reply_marker_text(content.strip()), result or {})
         if t.standalone_in_flight:
             # The payload may be on screen (in full or in part); queueing it would let the
             # redelivery sweep post it twice. Possible loss over certain duplication: surface the
@@ -1689,7 +1700,8 @@ def _deliver_standalone(
     t.message_id = result.get("message_id") if isinstance(result, dict) else None
     if str(t.platform_name).lower() == "discord":
         t.posted_text = channel_sends_record.standalone_posted_text(content)
-    record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)  # replies to ANY chunk framed
+    # Replies to ANY chunk are framed as a past report.
+    record_cron_delivery(t.platform_name, t.chat_id, _reply_marker_text(content.strip()), result)
     # Thread seeding only happens on the live lane, so no thread_seeded gate applies here.
     _maybe_mirror_cron_delivery(
         job, t.platform_name, t.chat_id, t.mirror_text, thread_id=t.thread_id,
