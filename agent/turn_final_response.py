@@ -451,7 +451,7 @@ def finish_text_response(
         if _promoted:
             final_msg["api_content"] = final_response
         else:
-            final_msg["content"] = final_response
+            final_msg["content"] = final_response  # sidecar-exempt: freshly built assistant row
 
     append_message(messages, final_msg)
     # Make the answer durable before leaving the loop (_DB_PERSISTED_MARKER keeps

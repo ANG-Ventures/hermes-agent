@@ -128,6 +128,79 @@ def test_allow_entry_does_not_excuse_a_skip_on_the_platform_it_names(tmp_path):
     assert _run(repo).failed_ids == {f"{f}::test_skipped_here"}
 
 
+HERE = {v: k for k, v in canary_lane._OS_NAMES.items()}.get(sys.platform, "linux")
+
+
+def test_only_platform_runs_exactly_that_platforms_entries_and_a_skip_is_red(tmp_path):
+    f = "tests/test_canary_x.py"
+    repo = _lane_repo(tmp_path, [f])
+    _allow(repo, f"{f}::test_param[1] | {HERE} | a\n{f}::test_holds | fleet-host | b\n{f}::test_red | sqlite-wal | x | c\n")
+    result = canary_lane.run_platforms(repo, [HERE], python=sys.executable)
+    assert result.ok and set(result.executed) == {f"{f}::test_param[1]"}, result.failures
+    result = canary_lane.run_platforms(repo, [HERE, "fleet-host"], python=sys.executable)
+    assert result.ok and set(result.executed) == {f"{f}::test_param[1]", f"{f}::test_holds"}, result.failures
+    assert list(result.executed) == [f"{f}::test_holds", f"{f}::test_param[1]"]   # the file's order, not the list's
+    _allow(repo, f"{f}::test_skipped_here | fleet-host | b\n")
+    result = canary_lane.run_platforms(repo, ["fleet-host"], python=sys.executable)
+    assert result.failed_ids == {f"{f}::test_skipped_here"} and not result.skipped_allowed
+
+
+def test_only_platform_is_red_on_another_system_and_without_an_entry(tmp_path):
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py::test_holds"])
+    other = "windows" if HERE != "windows" else "linux"
+    _allow(repo, f"tests/test_canary_x.py::test_holds | {other} | a\n")
+    assert canary_lane.run_platforms(repo, [other], python=sys.executable).failed_ids == {other}
+    assert canary_lane.run_platforms(repo, ["fleet-host"], python=sys.executable).failed_ids == {"fleet-host"}
+
+
+def test_home_checkout_gives_committed_files_the_pinned_vendored_ones_and_a_throwaway_home(tmp_path, monkeypatch):
+    home = tmp_path / "hermes-home"
+    lib = home / "scripts/lib"
+    lib.mkdir(parents=True)
+    _git(home, "init", "-q")
+    names = ["operator_ci_wait.py", "pr_intent.py", *canary_lane.PINNED_HOME_VARS.values()]
+    for text in ("pinned", "head"):
+        for name in names:
+            (lib / name).write_text(text, encoding="utf-8")
+        _git(home, "add", ".")
+        _git(home, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", text)
+    (lib / "pr_intent.py").write_text("uncommitted", encoding="utf-8")
+    pin = _git(home, "rev-parse", "HEAD~1")
+    repo = _lane_repo(tmp_path, ["tests/test_canary_x.py"])
+    vendored = repo / canary_lane.VENDORED
+    vendored.parent.mkdir(parents=True)
+    vendored.write_text(json.dumps({"files": {
+        name: {"source_ref": pin, "source_path": f"scripts/lib/{name}"} for name in canary_lane.PINNED_HOME_VARS.values()}}),
+        encoding="utf-8")
+    (repo / "tests/test_canary_x.py").write_text(f"""
+import os
+from pathlib import Path
+
+def test_env():
+    read = lambda var, *sub: Path(os.environ[var], *sub).read_text()
+    assert [read(v) for v in {list(canary_lane.PINNED_HOME_VARS)}] == ["pinned"] * 3
+    assert read("PR_INTENT_LIB") == read("OPERATOR_CI_WAIT_PY") == "head"
+    assert read("FAILURE_HOME_REPO", "scripts/lib/pr_intent.py") == read("BOOMERANG_HOME_CHECKOUT", "scripts/lib/pr_intent.py") == "head"
+    assert Path.home() != Path({str(tmp_path / "me")!r}) and not list(Path.home().iterdir())
+""", encoding="utf-8")
+    _allow(repo, "tests/test_canary_x.py::test_env | fleet-host | a\n")
+    _git(repo, "init", "-q")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "lane")
+    monkeypatch.setenv("HOME", str(tmp_path / "me"))
+    argv = ["canary-lane", "--worktree", str(repo), "--python", sys.executable, "--only-platform", "fleet-host"]
+    assert cli.main([*argv, "--home-checkout", str(home)]) == 0
+    assert cli.main(argv) == 1                                            # no checkout: the test cannot pass
+    assert cli.main([*argv, "--home-checkout", str(tmp_path / "no")]) == 1
+
+
+def test_load_dependent_entry_excuses_a_skip_and_no_failure(tmp_path):
+    f = "tests/test_canary_x.py"
+    repo = _lane_repo(tmp_path, [f"{f}::test_skipped_here", f"{f}::test_red"])
+    _allow(repo, f"{f}::test_skipped_here | load-dependent | busy\n{f}::test_red | load-dependent | busy\n")
+    result = _run(repo)
+    assert result.failed_ids == {f"{f}::test_red"} and set(result.skipped_allowed) == {f"{f}::test_skipped_here"}
+
+
 def test_allowed_module_level_skip_is_green_and_an_unlisted_one_is_red(tmp_path):
     # Prism dfa607475e20: pytest exits 4 when the skip leaves the id nowhere to be found
     node = "tests/test_mod.py::test_a"

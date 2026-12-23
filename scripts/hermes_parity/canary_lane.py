@@ -31,6 +31,12 @@ The id is one test function (or one parametrized case). An entry does not excuse
 it names, and one that matches no registered test is RED. ``sqlite-wal`` means a Python whose SQLite is safe for
 WAL; without it Hermes runs its databases in another journal mode. Such an entry has one more field, a text of the
 known assertion error (``<id> | sqlite-wal | <error text> | <why>``), and there it also excuses that one failure.
+``load-dependent`` is a test that skips itself on a busy runner: no canary, and leaving the registry.
+
+``--only-platform macos --only-platform fleet-host --home-checkout <hermes-home repo>`` is the other half of that
+list: it runs exactly the entries of those platforms, under a throwaway HOME, and a skip there is RED. The Studio's
+deploy gate calls it (hermes-home ``fleet/continuity-regression.sh``), so an allowed id still executes on every
+deploy. ``windows`` entries execute nowhere: no fleet gateway runs on Windows.
 
 ``--changed-file-list`` / ``--changed-from`` make the lane a no-op (rc 0, ``not affected``) when a
 change touches nothing the registry guards. CI does not use them: it runs the whole lane every time.
@@ -68,11 +74,20 @@ REMEDY_SKIPPED = f"a skipped test guards nothing: make it run here, or give it a
 _IMPORTORSKIP_PTB = re.compile(r"""importorskip\(\s*["']telegram["']""")
 # The clean environment scripts/run_tests.sh gives every test file. An inherited PYTEST_ADDOPTS would deselect
 # canaries; setup-pm's HERMES_RUNTIME_DIR makes cron scripts look for a store install this checkout does not have.
-_KEEP_ENV = frozenset({"PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_LINK_MODE", "CI", "GITHUB_ACTIONS"})
+# STUDIO_PYTEST_REASON is the caller's stated reason to the Studio's pytest guard, which refuses a run without one.
+_KEEP_ENV = frozenset({"PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_LINK_MODE", "CI", "GITHUB_ACTIONS",
+                       "STUDIO_PYTEST_REASON"})
 _FIXED_ENV = {"TZ": "UTC", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
 _OS_NAMES = {"linux": "linux", "macos": "darwin", "windows": "win32"}
-FLEET_HOST, SQLITE_WAL = "fleet-host", "sqlite-wal"
-PLATFORMS = (*_OS_NAMES, FLEET_HOST, SQLITE_WAL)
+FLEET_HOST, SQLITE_WAL, LOAD_DEPENDENT = "fleet-host", "sqlite-wal", "load-dependent"
+PLATFORMS = (*_OS_NAMES, FLEET_HOST, SQLITE_WAL, LOAD_DEPENDENT)
+# How the fleet-host tests are told where hermes-home is: variable -> path in its HEAD, or in the commit
+# VENDORED.json pins (a later hermes-home merge must not redden this repo).
+HOME_VARS = {"OPERATOR_CI_WAIT_PY": "scripts/lib/operator_ci_wait.py", "PR_INTENT_LIB": "scripts/lib/pr_intent.py",
+             "BOOMERANG_HOME_CHECKOUT": "", "FAILURE_HOME_REPO": ""}
+VENDORED = "hermes_cli/fleet_placement/VENDORED.json"
+PINNED_HOME_VARS = {"PLACEMENT_CANONICAL": "placement.py", "ADMISSION_CANONICAL": "admission.py",
+                    "ADMISSION_DEMAND_CANONICAL": "admission_demand.py"}
 _EXACT_ID = re.compile(r"[^\s*?\[\]:]+\.py::(?:\w+::)*test\w*(?:\[.*\])?")
 _READ_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError)
 
@@ -232,12 +247,14 @@ def is_affected(manifest: Path, changed: Iterable[str]) -> tuple[bool, str]:
     return False, "no changed file is the registry, a canary, a registered test file, or a registered path"
 
 
-def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int) -> dict:
+def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int,
+              extra_env: dict[str, str] | None = None) -> dict:
     """One pytest process for one test file's nodeids (scripts/run_tests.sh isolation shape: a single
     process over every registered file cross-contaminates module state and hung on ace-media)."""
     with tempfile.TemporaryDirectory(prefix="canary-lane-") as td:
         report = Path(td) / "report.json"
         env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV or k.startswith("HERMES_TEST_")} | _FIXED_ENV
+        env |= extra_env or {}
         cmd = [python, "-m", "pytest", "-q", "-rfEs", "-o", "addopts=", "-p", "no:cacheprovider",
                "-p", "no:randomly", "-p", "scripts.hermes_parity.canary_plugin",
                "--continue-on-collection-errors", "--canary-report", str(report), *nodeids]
@@ -255,13 +272,13 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int) -
 
 
 def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: LaneResult, *, jobs: int,
-              timeout_s: int) -> None:
+              timeout_s: int, extra_env: dict[str, str] | None = None) -> None:
     """Run each unit (a test file with its ids, or the canary directory) in its own pytest process."""
     def args(unit: str) -> list[str]:
         return [unit] if unit == CANARY_DIR else units[unit]   # the directory runs whole, registered or not
 
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futures = {unit: pool.submit(_run_file, python, repo, args(unit), timeout_s) for unit in units}
+        futures = {unit: pool.submit(_run_file, python, repo, args(unit), timeout_s, extra_env) for unit in units}
     for unit, fut in sorted(futures.items()):
         data = fut.result()
         nodes = units[unit]
@@ -270,7 +287,7 @@ def _run_pass(python: str, repo: Path, units: dict[str, list[str]], result: Lane
             # pytest runs NOTHING when one nodeid of the batch fails to collect ("found no collectors"):
             # re-run one nodeid per process so only the rotten one is reported
             for n in nodes:
-                one = _run_file(python, repo, [n], timeout_s)
+                one = _run_file(python, repo, [n], timeout_s, extra_env)
                 if "crash" in one:
                     result.fail(f"NO REPORT {n} (rc {one['rc']}): {one['crash'][-400:].strip()}", n)
                 else:
@@ -433,6 +450,53 @@ def run_lane(repo: Path, *, python: str, ptb_python: str | None, manifest: Path 
     return result
 
 
+def home_checkout_env(repo: Path, checkout: Path, into: Path) -> dict[str, str]:
+    """Copy hermes-home's committed scripts/ out of *checkout* (read only: no test sees the live tree)."""
+    archive = subprocess.run(["git", "-C", str(checkout), "archive", "HEAD", "scripts"], stdout=subprocess.PIPE, check=True)
+    subprocess.run(["tar", "-x", "-C", str(into)], input=archive.stdout, check=True)
+    env = {var: str(into / path) for var, path in HOME_VARS.items()}
+    pins = json.loads((repo / VENDORED).read_text(encoding="utf-8-sig"))["files"]
+    for var, name in PINNED_HOME_VARS.items():
+        blob = subprocess.run(["git", "-C", str(checkout), "show", f"{pins[name]['source_ref']}:{pins[name]['source_path']}"],
+                              stdout=subprocess.PIPE, check=True).stdout
+        target = into / "pinned" / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(blob)
+        env[var] = str(target)
+    return env
+
+
+def run_platforms(repo: Path, platforms: Sequence[str], *, python: str, home_checkout: Path | None = None,
+                  jobs: int = 4, timeout_s: int = 600) -> LaneResult:
+    """Run the skip-allow entries of *platforms* and nothing else. Here no skip is excused."""
+    result = LaneResult()
+    allow = load_skip_allow(repo / SKIP_ALLOW, result)
+    units: dict[str, list[str]] = {}
+    for platform in dict.fromkeys(platforms):
+        if _OS_NAMES.get(platform, sys.platform) != sys.platform:
+            result.fail(f"BAD INPUT --only-platform {platform}: this host is {sys.platform}", platform)
+            continue
+        ids = [node for node, entry in allow.items() if entry[0] == platform]
+        if not ids:
+            result.fail(f"BAD INPUT --only-platform {platform}: {SKIP_ALLOW} names no such test", platform)
+        for node in ids:
+            units.setdefault(node.split("::", 1)[0], []).append(node)
+    for file, nodes in units.items():   # pytest runs ids in the order given: keep the file's own, as the full run does
+        source = (repo / file).read_text(encoding="utf-8-sig") if (repo / file).is_file() else ""
+        nodes.sort(key=lambda node: source.find(f"def {node.split('[', 1)[0].rsplit('::', 1)[1]}("))
+    with tempfile.TemporaryDirectory(prefix="canary-home-") as td:
+        env = {"HOME": str(Path(td) / "user")}
+        Path(env["HOME"]).mkdir()
+        if home_checkout:
+            (Path(td) / "hermes-home").mkdir()
+            try:
+                env |= home_checkout_env(repo, home_checkout, Path(td) / "hermes-home")
+            except (subprocess.CalledProcessError, *_READ_ERRORS) as exc:
+                result.fail(f"BAD INPUT --home-checkout {home_checkout}: {exc}", str(home_checkout))
+        _run_pass(python, repo, units, result, jobs=jobs, timeout_s=timeout_s, extra_env=env)
+    return result
+
+
 def record(repo: Path, group: str, result: LaneResult, seconds: float) -> dict:
     return {
         "sha": gitops.run_git(repo, ["rev-parse", "HEAD"]).stdout.strip(),
@@ -470,6 +534,12 @@ def main(args) -> int:
     if args.group == "ptb" and not ptb_python:
         ptb_python = absolute(args.python) or sys.executable   # the ptb job's own interpreter has real PTB
     started = time.monotonic()
+    if args.only_platform:
+        if changed is not None or args.group != "all":
+            raise SystemExit("canary-lane: --only-platform takes no --group and no changed-file scope")
+        result = run_platforms(repo, args.only_platform, python=absolute(args.python) or sys.executable,
+                               home_checkout=args.home_checkout, jobs=args.jobs, timeout_s=args.timeout)
+        return report(repo, "only " + "+".join(args.only_platform), result, started, args.json)
     result = run_lane(repo, python=absolute(args.python) or sys.executable, ptb_python=ptb_python,
                       changed=changed, jobs=args.jobs, timeout_s=args.timeout, group=args.group, part=args.part)
     if not result.affected:
@@ -477,16 +547,19 @@ def main(args) -> int:
         return 0
     if result.reason:
         print(f"canary-lane: affected ({result.reason})")
+    return report(repo, args.group + (" {}/{}".format(*args.part) if args.part else ""), result, started, args.json)
+
+
+def report(repo: Path, label: str, result: LaneResult, started: float, json_file: str | None) -> int:
     for item, why in sorted(result.skipped_allowed.items()):
         print(f"skip allowed {item}: {why}")
     for item, why in sorted(result.failed_allowed.items()):
         print(f"FAILURE allowed {item}: {why}")
     for line in result.failures:
         print(line)
-    label = args.group + (" {}/{}".format(*args.part) if args.part else "")
     summary = record(repo, label, result, time.monotonic() - started)
-    if args.json:
-        Path(args.json).write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
+    if json_file:
+        Path(json_file).write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
     print(json.dumps(summary))
     print(f"canary-lane: {'GREEN' if result.ok else 'RED'}")
     return 0 if result.ok else 1

@@ -3662,6 +3662,10 @@ def _salvage_or_refuse_grown_transcript(
                 compressed = _salvaged
                 _rough_out = _salv_est
     if _rough_out > _rough_in:
+        # A redaction marker can be longer than the secret. Refusing it for size would send the secret every turn.
+        _is_cleanup = getattr(agent.context_compressor, "is_ingest_cleanup", None)
+        if callable(_is_cleanup) and _is_cleanup(messages, compressed) is True:
+            return compressed, None
         logger.warning(
             "Compression refused: compressed transcript would be larger than the original (session=%s, ~%s -> ~%s "
             "tokens); keeping the original transcript unchanged", agent.session_id or "none",
@@ -5625,7 +5629,7 @@ def try_shrink_image_parts_in_messages(api_messages: list, *, max_dimension: int
             elif unshrinkable:
                 unshrinkable_oversized += 1
         if new_content is not None:
-            msg["content"] = new_content
+            msg["content"] = new_content  # sidecar-exempt: wire copy, the sidecar was substituted before
     target_mb = _IMAGE_SHRINK_TARGET_BYTES / (1024 * 1024)
     if changed_count:
         logger.info("image-shrink recovery: re-encoded %d image part(s) to fit under %.0f MB", changed_count, target_mb)
