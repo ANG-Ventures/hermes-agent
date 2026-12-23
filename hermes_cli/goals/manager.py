@@ -1392,6 +1392,10 @@ def _parse_judge_response(raw: str) -> tuple[str, str, bool, Optional[dict[str, 
     seconds = _first_int("wait_for_seconds", "seconds", "wait_seconds")
     if seconds is not None:
         return "wait", reason, False, {"seconds": seconds}
+    # A process target is a usable reply that is refused, not unparseable output: counting it as a parse
+    # failure would auto-pause the goal of a judge that keeps naming the CI process it sees.
+    if any(data.get(key) for key in ("wait_on_session", "session_id", "wait_session", "wait_on_pid", "pid", "wait_pid")):
+        return "continue", f"{reason} (wait verdict had no target — continuing)", False, None
     return "continue", "judge wait verdict had no valid target", True, None
 
 
@@ -2563,7 +2567,9 @@ class GoalManager:
             finally:
                 self._evaluating = False
             if decision is not None:
-                if self._judged is None or not self.superseded:
+                # A blocker check that lost already reloaded the live row and judged only the user's reply:
+                # retrying would judge the goal that replaced this one on a turn it never saw.
+                if self._judged is None or not self.superseded or decision["verdict"] == "superseded":
                     return decision
                 current, raw = _load_goal_raw(rotation.live_session(db, self.session_id, _meta_key))
                 if (attempt == _STALE_RETRIES or not same_active_goal(evaluated, current)

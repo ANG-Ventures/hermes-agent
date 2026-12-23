@@ -69,7 +69,7 @@ class StartRunway:
         self.deadline = now + timeout
         self._cap = now + max(timeout, MAX_ADAPTIVE_TIMEOUT)
         self._window: tuple[int, float, float] | None = None  # (owner pid, when, cpu) at window start
-        self._sampled = 0.0
+        self._sampled = float("-inf")  # not 0.0: monotonic starts at boot, so a fresh host would skip its first sample
 
     def extend(self, homes, child) -> float:
         """The deadline after one pending iteration; never earlier than before, never past the cap.

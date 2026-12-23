@@ -32,6 +32,9 @@ def uncommitted_store_tree(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "PROJECT_ROOT", tree)
     monkeypatch.setattr("hermes_cli._launchers.resolve_store_python", lambda root, **_kw: store_python)
     monkeypatch.setattr(gateway_service_owner, "refuse_temp_home_service_write", lambda *a: False)
+    # Fork: a hand-written ExecStart is never rewritten at all (test_gateway_service_foreign_definition_guard).
+    # Out of the way here, so what keeps the unit is the launcher check.
+    monkeypatch.setattr(gw, "_refuse_foreign_service_overwrite", lambda *a, **k: False)
     published = []
 
     def publish(root, local):

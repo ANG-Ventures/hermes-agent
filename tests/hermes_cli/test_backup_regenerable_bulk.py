@@ -53,7 +53,7 @@ def test_full_writer_never_archives_them(tmp_path):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text("x")
     out = tmp_path / "out.zip"
-    assert _write_full_zip_backup_locked(out, home) == out
+    assert _write_full_zip_backup_locked(out, home, []) == out
     names = set(zipfile.ZipFile(out).namelist())
     assert set(keep) <= names
     assert not names & set(drop), names & set(drop)

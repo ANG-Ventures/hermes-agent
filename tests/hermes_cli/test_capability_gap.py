@@ -309,9 +309,9 @@ def test_drill_shape_through_the_bridge_dispatch(fleet, monkeypatch):
 
 def test_a_core_tool_that_is_never_deferred_is_not_a_gap(fleet, monkeypatch):
     """``clarify`` is stripped from every worker by design: refusing it is not a missing capability."""
-    import model_tools
+    from tools import calls as tool_calls
     tid, _ = _card(monkeypatch)
-    out = model_tools._dispatch_bridge_tool("tool_call", {"name": "clarify", "arguments": {}}, ["terminal"], None)
+    out = tool_calls._dispatch_bridge_tool("tool_call", {"name": "clarify", "arguments": {}}, ["terminal"], None)
     assert "is not available in this execution context" in out[0]
     assert _events(tid) == []
 

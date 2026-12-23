@@ -1033,9 +1033,7 @@ class CLISessionMixin:
                 sid = self.session_id
                 if _is_gateway_store(self._session_db):
                     sid = self._session_db.transcript_id(sid)
-                self.conversation_history = self._session_db.get_messages_as_conversation(
-                    sid, include_timestamp=True
-                )
+                self.conversation_history = self._session_db.get_messages_as_conversation(sid)
             except Exception as e:
                 logger.debug("rewind: active history reload failed: %s", e)
 

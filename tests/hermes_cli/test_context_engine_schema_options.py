@@ -1,5 +1,6 @@
 """The ``context.engine`` select offers the engines this profile can actually load: the built-in compressor
-first, then every discovered engine plugin, never a hardcoded list of names no engine answers to."""
+first, then every discovered engine plugin, never a hardcoded list of names no engine answers to. The fork
+bundles one engine plugin, ``lcm``, so it is always discovered."""
 from hermes_cli.config import save_config
 from hermes_cli.web_server_config import _schema_with_dynamic_provider_options
 from hermes_constants import get_hermes_home
@@ -15,7 +16,7 @@ def _install_user_engine(name: str) -> None:
 def test_the_engine_select_lists_the_built_in_compressor_then_each_discovered_engine():
     _install_user_engine("probe-engine")
 
-    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "probe-engine"]
+    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "lcm", "probe-engine"]
 
 
 def test_a_user_engine_turned_off_in_plugins_disabled_is_not_offered():
@@ -24,13 +25,13 @@ def test_a_user_engine_turned_off_in_plugins_disabled_is_not_offered():
     _install_user_engine("parked-engine")
     save_config({"plugins": {"disabled": ["parked-engine"]}})
 
-    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "probe-engine"]
+    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "lcm", "probe-engine"]
 
 
 def test_an_engine_whose_plugin_is_gone_still_shows_as_the_current_choice():
     save_config({"context": {"engine": "removed-engine"}})
 
-    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "removed-engine"]
+    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "lcm", "removed-engine"]
 
 
 def test_a_legacy_default_engine_reads_as_the_built_in_not_a_phantom_choice():
@@ -39,5 +40,5 @@ def test_a_legacy_default_engine_reads_as_the_built_in_not_a_phantom_choice():
 
     save_config({"context": {"engine": "default"}})
 
-    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor"]
+    assert _schema_with_dynamic_provider_options()["context.engine"]["options"] == ["compressor", "lcm"]
     assert _get_current_context_engine() == "compressor"

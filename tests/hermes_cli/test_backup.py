@@ -245,7 +245,7 @@ class TestShouldExclude:
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text("x")
         out = tmp_path / "out.zip"
-        assert _write_full_zip_backup_locked(out, home) == out
+        assert _write_full_zip_backup_locked(out, home, []) == out
         names = set(zipfile.ZipFile(out).namelist())
         assert {"config.yaml", "var/keep.txt", "kanban/meta.json",
                 "wt/op-a/dirty.py", "worktrees/op-b/.local-evidence/HANDOFF.md"} <= names
@@ -1564,8 +1564,8 @@ class TestBackupEdgeCases:
 
     def test_rescan_never_archives_the_open_staging_zip(self, tmp_path, monkeypatch, capsys):
         """An output inside a non-excluded part of HERMES_HOME: the vanish-triggered re-scan runs
-        while the hidden ``.partial`` is open and must not archive it into itself (Prism P1
-        ee9ef2058ace on #1802). A stale partial left by a killed run is excluded too."""
+        while the staging directory is open and must not archive it into itself (Prism P1
+        ee9ef2058ace on #1802)."""
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         _make_hermes_tree(hermes_home)
@@ -1574,17 +1574,17 @@ class TestBackupEdgeCases:
         out_dir = hermes_home / "exports"
         out_dir.mkdir()
         out_zip = out_dir / "out.zip"
-        stale = out_dir / ".out.zip.1-2.partial"
-        stale.write_bytes(b"killed run leftovers")
         monkeypatch.setenv("HERMES_HOME", str(hermes_home))
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
         import hermes_cli.backup as backup_mod
 
         real_iter = backup_mod._iter_backup_files
         calls = []
+        staged = []
 
         def _iter_then_delete(*a, **kw):
             listed = list(real_iter(*a, **kw))
+            staged.append(sorted(p.name for p in out_dir.rglob("*.partial")))
             if not calls:
                 doomed.unlink()  # forces the re-scan, which walks with the partial on disk
             calls.append(1)
@@ -1593,22 +1593,23 @@ class TestBackupEdgeCases:
         monkeypatch.setattr(backup_mod, "_iter_backup_files", _iter_then_delete)
         assert backup_mod.run_backup(Namespace(output=str(out_zip))) is True
         assert len(calls) == 2, "the vanish must trigger the re-scan"
+        assert staged[1] == ["archive.partial"], "premise: the re-scan walks with the staging archive on disk"
         with zipfile.ZipFile(out_zip) as zf:
-            partials = [n for n in zf.namelist() if n.endswith(".partial")]
+            partials = [n for n in zf.namelist() if n.endswith(".partial") or ".hermes-backup-stage-" in n]
             assert partials == [], f"staging archive copied into itself: {partials}"
             assert zf.testzip() is None
 
     def test_staging_exclusion_keeps_lookalike_user_files(self, tmp_path, monkeypatch):
-        """Only names ``_atomic_output_path`` can generate (``.<out>.<pid>-<tid>.partial``) are
-        staging; a user file sharing the prefix and suffix is backed up (Prism P1 6f519df1f73a)."""
+        """Only a marked staging directory is left out (upstream's ``backup_staging``, lane 07): a user file
+        sharing the old staging name's prefix and suffix is backed up (Prism P1 6f519df1f73a), and so is a
+        leftover of a release that staged under ``.<out>.<pid>-<tid>.partial``, since a name proves no owner."""
         hermes_home = tmp_path / ".hermes"
         hermes_home.mkdir()
         _make_hermes_tree(hermes_home)
         out_dir = hermes_home / "exports"
         out_dir.mkdir()
         out_zip = out_dir / "out.zip"
-        (out_dir / ".out.zip.1-2.partial").write_bytes(b"killed run leftovers")
-        lookalikes = [".out.zip.notes.partial", ".out.zip.1-x.partial", ".out.zip.-2.partial",
+        lookalikes = [".out.zip.1-2.partial", ".out.zip.notes.partial", ".out.zip.1-x.partial", ".out.zip.-2.partial",
                       ".out.zip..partial", ".out.zip.1-2-3.partial"]
         for name in lookalikes:
             (out_dir / name).write_text("user data\n")
@@ -1620,7 +1621,7 @@ class TestBackupEdgeCases:
         with zipfile.ZipFile(out_zip) as zf:
             names = set(zf.namelist())
         assert {f"exports/{n}" for n in lookalikes} <= names, sorted(names)
-        assert "exports/.out.zip.1-2.partial" not in names
+        assert not any(".hermes-backup-stage-" in n for n in names), sorted(names)
 
     def test_empty_hermes_home(self, tmp_path, monkeypatch):
         """Backup handles empty hermes home (no files to back up)."""
@@ -2164,7 +2165,7 @@ class TestSafeCopyDb:
 
         connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
         monkeypatch.setattr(
-            backup_mod.sqlite3, "connect", lambda *a, **k: next(connections)
+            sqlite3, "connect", lambda *a, **k: next(connections)
         )
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
 
@@ -2233,7 +2234,7 @@ class TestSafeCopyDb:
 
         connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
         monkeypatch.setattr(
-            backup_mod.sqlite3, "connect", lambda *a, **k: next(connections)
+            sqlite3, "connect", lambda *a, **k: next(connections)
         )
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
 
@@ -2289,7 +2290,7 @@ class TestSafeCopyDb:
 
         connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
         monkeypatch.setattr(
-            backup_mod.sqlite3, "connect", lambda *a, **k: next(connections)
+            sqlite3, "connect", lambda *a, **k: next(connections)
         )
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
 
@@ -2340,7 +2341,7 @@ class TestSafeCopyDb:
 
         connections = iter((FakeSourceConnection(), FakeDestinationConnection()))
         monkeypatch.setattr(
-            backup_mod.sqlite3, "connect", lambda *a, **k: next(connections)
+            sqlite3, "connect", lambda *a, **k: next(connections)
         )
         monkeypatch.setattr(backup_mod.time, "monotonic", lambda: next(clock))
 

@@ -7645,5 +7645,93 @@
     "surfaces": [
       "agent"
     ]
+  },
+  {
+    "feature": "classic CLI reads through the gateway store: every --resume/undo transcript read, the interrupted-session nudge and the prompt refresh epoch are answered",
+    "tests": [
+      "tests/hermes_cli/test_surface_label_reader_fork_reads.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_session_store.py",
+      "hermes_cli/cli_agent_setup_mixin.py",
+      "hermes_cli/cli_session_mixin.py"
+    ],
+    "why": "Parity slice 3 broke all three without a failing import: a late --resume died, /undo N kept the undone turns, and the nudge was silently absent (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "a reply that resolves a paused goal is never judged against the goal that replaced it",
+    "tests": [
+      "tests/hermes_cli/test_goal_loop_rotation_race.py"
+    ],
+    "paths": [
+      "hermes_cli/goals/manager.py"
+    ],
+    "why": "Upstream's refreshing check_blocker plus the fork's stale-write retry judged the replacement goal on a turn it never saw (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli",
+      "gateway"
+    ]
+  },
+  {
+    "feature": "classic CLI: the route baseline follows a compression child, /reasoning persistent is session-only on the primary route, -z reports the tier the provider served",
+    "tests": [
+      "tests/hermes_cli/test_parity_s3_cli_guards.py"
+    ],
+    "paths": [
+      "hermes_cli/cli_abandoned_turn.py",
+      "hermes_cli/cli_commands_mixin.py",
+      "hermes_cli/oneshot.py"
+    ],
+    "why": "Re-applied by hand in parity slice 3 lane 10 with no test naming them (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "gateway service: an operator-owned LaunchDaemon is never written, and the migration preflight logs a sibling's missing token at DEBUG",
+    "tests": [
+      "tests/hermes_cli/test_parity_s3_cli_guards.py"
+    ],
+    "paths": [
+      "hermes_cli/gateway_launchd.py",
+      "hermes_cli/gateway_migrate.py"
+    ],
+    "why": "Re-applied by hand in parity slice 3 lane 11 with no test naming them (t_4ef80608).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
+  },
+  {
+    "feature": "a kanban worker's CLI store answers the resume, title and empty-session calls",
+    "tests": [
+      "tests/hermes_cli/test_worker_session_store.py"
+    ],
+    "paths": [
+      "hermes_cli/worker_session_store.py",
+      "cli.py",
+      "hermes_cli/cli_agent_setup_mixin.py"
+    ],
+    "why": "Parity slice 3 left workers on upstream's plugin stand-in, which raises AttributeError for each (t_4ef80608).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "cli"
+    ]
   }
 ]

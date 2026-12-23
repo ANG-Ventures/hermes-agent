@@ -440,6 +440,7 @@ def test_launchd_startup_off_then_on_keeps_the_live_gateway(tmp_path, monkeypatc
     monkeypatch.setattr(gateway, "_launchctl_supervised_pid", lambda _label: state.pid)
     monkeypatch.setattr(gateway, "_clear_launchd_unsupported_marker", lambda: None)
     monkeypatch.setattr(gateway_service_owner, "refuse_temp_home_service_write", lambda *a: False)
+    monkeypatch.setattr(gateway_service_owner, "home_may_install_service", lambda home: True)  # fork's admission
     monkeypatch.setattr(setup_service, "record_service_choice", lambda choice, config=None: None)
 
     def launchctl(cmd, *a, **k):
@@ -479,7 +480,7 @@ def test_launchd_reinstall_leaves_a_disabled_label_alone_unless_login_start_is_a
     disabled; only the explicit ``--start-on-login`` opt-in runs ``launchctl enable``."""
     import subprocess
 
-    from hermes_cli import gateway_launchd
+    from hermes_cli import gateway_launchd, gateway_service_owner
 
     label = "ai.hermes.gateway"
     plist = tmp_path / "LaunchAgents" / f"{label}.plist"
@@ -487,6 +488,7 @@ def test_launchd_reinstall_leaves_a_disabled_label_alone_unless_login_start_is_a
     monkeypatch.setattr(gateway, "get_launchd_plist_path", lambda: plist)
     monkeypatch.setattr(gateway, "get_launchd_label", lambda: label)
     monkeypatch.setattr(gateway, "_launchctl_label_supervising_process", lambda _label: True)
+    monkeypatch.setattr(gateway_service_owner, "home_may_install_service", lambda home: True)  # fork's admission
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: ran.append(cmd) or SimpleNamespace(
         returncode=0, stdout="", stderr=""))
     plist.parent.mkdir()

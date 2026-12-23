@@ -157,7 +157,10 @@ def probe(surface, scenario, directory):
             if delegation:
                 with open_persistence_reader(ad._scope().profile_dir) as store:
                     record = store.coordination.get_delegation(delegation_id=delegation['delegation_id'])
-                delegation_delivered = (record.delivery_state, record.delivery_attempts) == ('delivered', 1)
+                # Not ``delivery_attempts == 1``: the fork also counts the poller's refusal of the row's
+                # startup replay as an attempt, so an orphan reaches the parking threshold.
+                delegation_delivered = (record.delivery_state == 'delivered'
+                                        and sum(text.count('DELEGATION_RESULT') for text in texts) == 1)
             return {'surface': surface, 'scenario': scenario, 'children': count,
                     'wire_turns': len(texts), 'texts': texts,
                     'delegation_delivered_once': delegation_delivered,

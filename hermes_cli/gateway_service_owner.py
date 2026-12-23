@@ -112,7 +112,7 @@ def service_home_for_unit(unit_path: Path, system: bool) -> Path:
     if not user:
         return gw.get_hermes_home()
     try:
-        home_dir = gw._system_service_identity(run_as_user=user)[2]
+        home_dir = gw._system_service_identity(user)[2]
     except ValueError:  # unknown User=: generate_systemd_unit refuses the same way
         return gw.get_hermes_home()
     return Path(gw._hermes_home_for_target_user(home_dir))

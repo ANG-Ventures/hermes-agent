@@ -24,20 +24,20 @@ def test_cli_session_store_is_the_gateway_store_and_opens_no_writer(monkeypatch)
 def test_kanban_worker_session_store_is_the_registry_handle_goals_reuse(monkeypatch):
     """Fork: a kanban worker writes its own transcript, through the one handle goals/loops/heartbeat acquire
     (a bare ``SessionDB()`` meant a second full open at startup)."""
-    from hermes_cli import goals
-    import hermes_state_registry
+    from persistence.sqlite import _registry
+    from hermes_cli.goals import manager as goals
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
     monkeypatch.setattr(goals, "_DB_CACHE", {})
     constructed = []
-    real_open = hermes_state_registry._open_session_db
-    monkeypatch.setattr(hermes_state_registry, "_open_session_db",
-                        lambda path: constructed.append(path) or real_open(path))
+    real_open = _registry._open_holder
+    monkeypatch.setattr(_registry, "_open_holder", lambda path: constructed.append(path) or real_open(path))
     cli = SimpleNamespace()
     try:
         HermesCLI._init_session_store(cli)
         assert cli._session_db is not None and not cli._session_db_unavailable
-        assert goals._get_session_db() is cli._session_db
-        assert len(constructed) == 1
+        cli._session_db.get_meta("probe")
+        goals._get_session_db().state_meta.get("probe")
+        assert len(constructed) == 1  # each has its own handle; the store behind them opens once
     finally:
-        hermes_state_registry.close_all()
+        _registry.close_all()

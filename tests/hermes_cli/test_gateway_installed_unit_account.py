@@ -341,7 +341,8 @@ def test_a_numeric_user_line_stays_that_uid(tmp_path, monkeypatch, forward_uid):
     with gso.service_operation():
         assert gw.refresh_systemd_unit_if_needed(system=True) is False
     assert unit.read_bytes() == before
-    assert lookups == [31415]  # one lookup feeds the comparison and anything the refresh generates
+    # The fork's ownership check also resolves this process's own account home; only the unit's uid counts here.
+    assert [uid for uid in lookups if uid == 31415] == [31415]  # one lookup feeds the comparison and anything the refresh generates
 
 
 @pytest.mark.parametrize("mapped", [True, False], ids=["uid-with-entry", "uid-without-entry"])
@@ -354,6 +355,7 @@ def test_migration_preflight_reads_a_recorded_numeric_user_as_a_uid(tmp_path, mo
     if mapped:
         _nss(monkeypatch, tmp_path, forward_uid=27182)
     monkeypatch.setattr(gw, "_require_root_for_system_service", lambda action: None)
+    monkeypatch.setattr(gso, "home_may_install_service", lambda home: True)  # fork: a tmp home may not own a service
     (tmp_path / "config.yaml").write_text("model: {default: x}\n", encoding="utf-8")
     plan = NS(default_home=tmp_path, default=NS(service=None), standalone_secondaries=[])
 

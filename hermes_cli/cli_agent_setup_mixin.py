@@ -790,7 +790,7 @@ class CLIAgentSetupMixin:
                 f"[bold red]{_escape(t('cli.resume.cannot_resume_prefix'))}[/] {_escape(resume_limit_error)}")
             return False
         restored = self._session_db.get_messages_as_conversation(
-            self._resume_read_id, include_timestamp=True, repair_alternation=True)
+            self._resume_read_id, repair_alternation=True)
         if restored:
             restored = [m for m in restored if m.get("role") != "session_meta"]
             self.conversation_history = restored
@@ -839,8 +839,8 @@ class CLIAgentSetupMixin:
         if self._session_db is None:
             try:
                 if in_process:
-                    from hermes_state_registry import acquire
-                    self._session_db = acquire()
+                    from hermes_cli.worker_session_store import WorkerSessionStore
+                    self._session_db = WorkerSessionStore()
                 else:
                     from hermes_cli.gateway_session_store import session_store
                     self._session_db = session_store()
