@@ -4,6 +4,7 @@
 (no I/O).
 """
 
+import itertools
 import os
 import posixpath
 import re
@@ -770,21 +771,23 @@ class SearchMixin:
         if not everything:
             return None
         shown = {m.path for m in result.matches} | set(result.files) | set(result.counts)
-        left_out = {f for f in everything - shown - (visible or set()) if not self._read_refused(f)}
+        left_out = everything - shown - (visible or set())
         if left_out and visible is None:
             # Paths parsed out of match lines can differ from rg's own (spaces, ``:12:``): ask rg.
             visible = visible_files()
             if visible is None:
                 return None
             left_out -= visible
-        if not left_out:
-            return None
-        named = sorted(left_out)[:5]
-        count, rest = str(len(left_out)), len(left_out) - len(named)
+        readable = (f for f in sorted(left_out) if not self._read_refused(f))
         if len(everything) >= _IGNORED_NOTE_MAX_FILES:
+            named = list(itertools.islice(readable, 5))  # the total is unknown, so check no more than are named
             count, more = "many", " (and more)"
         else:
-            more = f" (+{rest} more)" if rest else ""
+            files = list(readable)
+            named, rest = files[:5], len(files) - 5
+            count, more = str(len(files)), f" (+{rest} more)" if rest > 0 else ""
+        if not named:
+            return None
         return (f"Incomplete: {count} more file(s) match but are hidden or gitignored, so they are "
                 f"excluded by default: {', '.join(named)}{more}. Search such a file by its own path to see its matches.")
 
