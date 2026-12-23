@@ -65,7 +65,7 @@ def _first_binding() -> list[list[dict]]:
 def _photo(name: str, release: asyncio.Event, thread, album):
     file_obj = _make_file_obj(name.encode())
 
-    async def download():
+    async def download(**_timeouts):  # the fork bounds each fetch (FETCH_TIMEOUTS)
         await release.wait()
         return bytearray(name.encode())
     file_obj.download_as_bytearray = AsyncMock(side_effect=download)

@@ -43,7 +43,7 @@ def _text(text: str, user_id: int = 1):
 def _slow_photo(release: asyncio.Event, user_id: int = 1):
     file_obj = _make_file_obj(b"post")
 
-    async def download():
+    async def download(**_timeouts):  # the fork bounds each fetch (FETCH_TIMEOUTS)
         await release.wait()
         return bytearray(b"post")
     file_obj.download_as_bytearray = AsyncMock(side_effect=download)

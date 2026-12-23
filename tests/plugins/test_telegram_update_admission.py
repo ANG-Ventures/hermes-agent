@@ -30,6 +30,12 @@ from plugins.platforms.telegram.adapter import TelegramAdapter
 from plugins.platforms.telegram.update_admission import DEFAULT_MAX_CONCURRENT_UPDATES, PerChatUpdateProcessor
 
 
+# A handler added straight to the application, not through ``_wire_plugin_handlers`` (which hoists a
+# plugin's group -1 handlers). The fork's intake observer owns group -1 and PTB runs one handler per
+# group, so these stand one group earlier.
+RAW_GROUP = -2
+
+
 class NoNetwork(BaseRequest):
     def __init__(self, bot_id=111):
         self.bot_id = bot_id
@@ -355,7 +361,7 @@ async def _check_nonblocking_plugin(monkeypatch, adapter, app, stage, failure):
         handler = TypeHandler(Update, native, block=False)
     if stage.startswith("conversation"):
         handler = ConversationHandler(entry_points=[handler], states={}, fallbacks=[])
-    app.add_handler(handler, group=-1)
+    app.add_handler(handler, group=RAW_GROUP)
     monkeypatch.setattr(adapter, "_cache_replied_media", AsyncMock(side_effect=OSError("preparation failed")))
     errors = []
 
@@ -671,9 +677,9 @@ async def test_only_pre_handoff_failure_reopens_admission(monkeypatch, tmp_path,
                 raise OSError("plugin failed after handoff")
 
             conversation = ConversationHandler(entry_points=[TypeHandler(Update, entry)], states={}, fallbacks=[])
-            app.add_handler(conversation, group=-1)
+            app.add_handler(conversation, group=RAW_GROUP)
             async with connected(monkeypatch, bot_id=222) as (_other, other_app, _):
-                other_app.add_handler(conversation, group=-1)
+                other_app.add_handler(conversation, group=RAW_GROUP)
                 for _ in range(2):
                     await other_app.process_update(update(other_app.bot))
                 assert effects == [222]
@@ -971,7 +977,7 @@ async def test_slow_update_does_not_block_other_chats(monkeypatch):
                 await gate.wait()
 
         # Group -1 runs before every core handler group inside PTB's real dispatch.
-        app.add_handler(TypeHandler(Update, gate_keeper), group=-1)
+        app.add_handler(TypeHandler(Update, gate_keeper), group=RAW_GROUP)
 
         app.update_queue.put_nowait(update(app.bot, uid=10, chat=42))
         for _ in range(200):  # event-based: u10 has been dequeued and parked in the gate
@@ -1125,7 +1131,7 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
             if update.update_id == 10:
                 await gate.wait()
 
-        app.add_handler(TypeHandler(Update, park_slow_root), group=-1)
+        app.add_handler(TypeHandler(Update, park_slow_root), group=RAW_GROUP)
 
         async def flushed(count):
             await async_wait_until(lambda: len(delivered) + len(adapter._pending_text_batch_tasks) >= count,
