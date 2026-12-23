@@ -241,13 +241,13 @@ def yaml_parses(monkeypatch: pytest.MonkeyPatch) -> list:
     from hermes_cli import config as cfgmod
 
     calls: list = []
-    real = cfgmod.fast_safe_load
+    real = cfgmod.read_config_doc
 
-    def counting(stream, *a, **k):
-        calls.append(getattr(stream, "name", stream))
-        return real(stream, *a, **k)
+    def counting(path, *a, **k):
+        calls.append(path)
+        return real(path, *a, **k)
 
-    monkeypatch.setattr(cfgmod, "fast_safe_load", counting)
+    monkeypatch.setattr(cfgmod, "read_config_doc", counting)
     return calls
 
 

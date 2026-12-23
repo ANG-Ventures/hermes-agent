@@ -565,7 +565,7 @@ def test_schedule_parks_current_worker_with_reason(worker_env):
     from tools import kanban_tools
     from tools.registry import registry
 
-    reason = "waiting for reconnect"
+    reason = "SCHEDULED_UNTIL=2026-09-13T00:00:00Z waiting for reconnect"
     entry = registry.get_entry("kanban_schedule")
     assert entry is not None and entry.toolset == "kanban"
     out = json.loads(entry.handler({"reason": reason}))
@@ -601,8 +601,8 @@ def test_schedule_until_persists_deadline(worker_env):
         task = kb.get_task(conn, worker_env)
         expected = int(datetime.datetime.fromisoformat(stamp).timestamp())
         assert (task.status, task.scheduled_until) == ("scheduled", expected)
-        # The persisted deadline is live: one recompute pass wakes the park.
-        kb.recompute_ready(conn)
+        # The persisted deadline is live: the dispatcher tick's one waker ends the park (R3-6).
+        assert kb.wake_due_scheduled(conn) == [worker_env]
         task = kb.get_task(conn, worker_env)
         assert (task.status, task.scheduled_until) == ("ready", None)
 
@@ -2609,9 +2609,9 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     repo, other = tmp_path / "governed-repo", tmp_path / "unrelated-repo"
     repo.mkdir()
     other.mkdir()
-    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board-home"))  # one board, two profile homes
     monkeypatch.setattr(_Path, "home", lambda: tmp_path)
-    for name in ("home-owner", "home-filer"):
+    for name in ("board-home", "home-owner", "home-filer"):
         (tmp_path / name).mkdir()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-owner"))
     with pdb.connect_closing() as pconn:
@@ -2619,7 +2619,7 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     parent_ws = {"workspace_kind": "worktree"} if case == "omitted" else {
         "workspace_kind": "dir", "workspace_path": str(repo)}
     with kbc.connect_closing() as conn:
-        parent_id = kb.create_task(conn, title="steward card", assignee="default",
+        parent_id = kb.create_task(conn, title="steward card", assignee="steward",
                                    project_id=project_id, **parent_ws)
     if case != "other-dir-same-profile":  # there the filer's own store does hold the project
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home-filer"))
@@ -2629,7 +2629,7 @@ def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspa
     child_ws = {"same-dir": {"workspace_kind": "dir", "workspace_path": str(repo)},
                 "omitted": {}}.get(case, {"workspace_kind": "dir", "workspace_path": str(other)})
     payload = json.loads(kt._handle_create(
-        {"title": "builder child", "assignee": "default", "parents": [parent_id], **child_ws}))
+        {"title": "builder child", "assignee": "steward", "parents": [parent_id], **child_ws}))
     assert payload.get("ok") is True, payload
     with kbc.connect_closing() as conn:
         child = kb.get_task(conn, payload["task_id"])

@@ -59,7 +59,7 @@ def _dispatch_three():
         for title in ("a", "b", "c"):
             kb.create_task(conn, title=title, assignee="alice")
         res = kbd.dispatch_once(conn, spawn_fn=fake_spawn,
-                                max_in_progress=kbd.resolve_max_in_progress(kbd.configured_max_in_progress()))
+                                max_in_progress=kbd.resolve_dispatch_caps()["max_in_progress"])
     return spawns, res
 
 

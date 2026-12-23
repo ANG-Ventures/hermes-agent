@@ -157,9 +157,9 @@ def test_loop_pauses_when_judge_transport_stays_unreachable(monkeypatch):
     )
 
     assert res["outcome"] == "paused_judge_unreachable"
-    assert res["turns_used"] == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
-    assert len(judge_calls) == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
-    assert len(turns) == goals.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES - 1
+    assert res["turns_used"] == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
+    assert len(judge_calls) == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES
+    assert len(turns) == kanban_goal_loop.DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES - 1
     assert len(blocked) == 1
     assert "judge" in blocked[0].lower()
     assert "unreachable" in blocked[0].lower()
@@ -476,7 +476,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
     surface wrapper delegates to it instead of re-implementing it."""
     import ast
 
-    root = Path(goals.__file__).resolve().parents[1]
+    root = Path(goals.__file__).resolve().parents[2]
     definers = []
     delegating = {}
     for pkg in ("hermes_cli", "tools", "gateway", "agent", "plugins"):
@@ -500,7 +500,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
                         for c in calls
                     }
                     delegating[path.relative_to(root).as_posix()] = "kanban_handoff_rejection" in names
-    assert definers == [("hermes_cli/goals.py", "kanban_handoff_rejection")], definers
+    assert definers == [("hermes_cli/goals/manager.py", "kanban_handoff_rejection")], definers
     assert delegating == {"tools/kanban_tools.py": True, "hermes_cli/kanban.py": True}, delegating
 
 

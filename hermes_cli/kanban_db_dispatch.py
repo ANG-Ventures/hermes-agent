@@ -2633,7 +2633,7 @@ def detect_crashed_workers(
             # Skip liveness check inside the launch-window grace period
             # so a freshly-spawned worker isn't reclaimed before its PID
             # is visible on /proc.
-            started_at = row["started_at"] if "started_at" in row.keys() else None
+            started_at = _kb._to_epoch(row["started_at"])  # ISO text or garbage must not abort the sweep (#97455)
             if started_at is not None:
                 grace = _kb._resolve_crash_grace_seconds()
                 if time.time() - started_at < grace:
@@ -10030,8 +10030,6 @@ def _default_spawn(
     import subprocess
     if not task.assignee:
         raise ValueError(f"task {task.id} has no assignee")
-    from hermes_cli.kanban_worker_preflight import refuse_unresolved_model
-    refuse_unresolved_model(task, workspace, board)  # raises before a worker exists when no model can
 
     from hermes_cli.profiles import normalize_profile_name
 
