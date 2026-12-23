@@ -71,7 +71,8 @@ def test_gpt6_sol_luna_in_openai_api_curated_list(slug):
     assert slug in M._PROVIDER_MODELS["openai-api"]
 
 
-@pytest.mark.parametrize("slug", ["openai/gpt-6-sol", "openai/gpt-6-luna"])
+# Upstream ea238c692bd: these pickers keep the newest version per line, so Sol is 6.2 there.
+@pytest.mark.parametrize("slug", ["openai/gpt-6.2-sol", "openai/gpt-6-luna"])
 def test_gpt6_sol_luna_in_aggregator_catalogs(slug):
     assert slug in M._PROVIDER_MODELS["nous"]
     assert slug in [model_id for model_id, _desc in M.OPENROUTER_MODELS]

@@ -370,7 +370,7 @@ def _monitor_loop(stop_event: threading.Event) -> None:
                         changed.add(p)
                 if changed:
                     _evaluate_home_once(home, attempt_refresh=False, changed_providers=changed)
-            if now - last_proactive.get(home_key, 0.0) >= _PROACTIVE_CHECK_INTERVAL_SECONDS:
+            if now - last_proactive.get(home_key, float("-inf")) >= _PROACTIVE_CHECK_INTERVAL_SECONDS:
                 last_proactive[home_key] = now
                 _evaluate_home_once(home, attempt_refresh=True)
         if stop_event.wait(_POLL_INTERVAL_SECONDS):

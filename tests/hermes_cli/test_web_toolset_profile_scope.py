@@ -124,7 +124,9 @@ def test_local_browser_pick_beats_legacy_engine_on_first_profile_save(client, ho
     saved = yaml.safe_load(_config(work))
     assert "_config_version" in saved
     assert saved["browser"]["engine"] == "auto"
-    assert saved["browser"]["headed"] is True  # unrelated legacy settings are still adopted
+    # Fork ruling R1: the built-in browser tools still read AGENT_BROWSER_HEADED, so it is not moved to config.
+    assert "headed" not in saved["browser"]
+    assert "AGENT_BROWSER_HEADED=true" in (work / ".env").read_text(encoding="utf-8")
     assert _config(root) == before
 
 

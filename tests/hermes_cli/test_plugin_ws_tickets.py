@@ -511,13 +511,13 @@ def test_real_kanban_plugin_events_ws_opens_with_plugin_ticket_on_webapp(tmp_pat
 
         ticket = _mint_plugin(client, "kanban")
         with client.websocket_connect(
-            "ws://localhost/api/plugins/kanban/events?since=0",
+            "ws://localhost/api/plugins/kanban/events?since=0&board=default",  # fork: no current board
             headers=_origin(),
             subprotocols=_plugin_protocols(ticket),
         ) as ws:
             assert ws.accepted_subprotocol == _PLUGIN_PROTO
             created = client.post(
-                "/api/plugins/kanban/tasks",
+                "/api/plugins/kanban/tasks?board=default",
                 headers=_SESSION,
                 json={"title": "Ticketed WS live event"},
             )

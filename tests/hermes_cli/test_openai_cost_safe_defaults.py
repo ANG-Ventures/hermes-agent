@@ -17,8 +17,9 @@ def test_static_default_stays_within_sol_price_budget(provider):
         assert selected.amount_usd <= baseline.amount_usd, model
 
 
-@pytest.mark.parametrize("provider, expected", [("openai-api", "gpt-6.2-sol"), ("openai-codex", "gpt-6-sol")])
+@pytest.mark.parametrize("provider, expected", [("openai-api", "gpt-6.1-sol"), ("openai-codex", "gpt-6-sol")])
 def test_bare_provider_switch_uses_the_cost_safe_default(provider, expected):
+    # Fork ruling R6: openai-api keeps gpt-6.1-sol as its silent default (upstream: gpt-6.2-sol).
     # The offline Codex fallback must also work on plans that don't offer GPT-6.2.
     assert get_default_model_for_provider(provider) == expected
     selected = detect_static_provider_for_model(provider, "anthropic")

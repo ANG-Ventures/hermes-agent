@@ -27,13 +27,18 @@ from hermes_cli.left_core_migration.notices import _claim_notices, _queue_notice
 logger = logging.getLogger(__name__)
 
 
+# Fork ruling R3-3: the bundled google-ai-ultra provider answers to these names of the ``google`` row, so a
+# profile for one of them does not mean the plugin (which supplies Gemini) is there.
+_CORE_SERVED_NAMES = frozenset({"google-ai-ultra", "google-account", "solstice", "solstice-oauth"})
+
+
 def _implicit_provider_feature(home: Path, get_provider_profile: Callable[[str], Any]) -> Optional[LeftCoreFeature]:
     """A left-core provider row *home* uses implicitly (env-key auto-detection or a custom route on its
     native host) whose plugin is absent and unserved."""
     return next((
         f for f in table.LEFT_CORE
         if f.providers and not plugin_present(f.plugin, home)
-        and all(get_provider_profile(p) is None for p in f.providers)
+        and all(get_provider_profile(p) is None for p in f.providers if p not in _CORE_SERVED_NAMES)
         and feature_in_use(f, home, process_env=True)
     ), None)
 

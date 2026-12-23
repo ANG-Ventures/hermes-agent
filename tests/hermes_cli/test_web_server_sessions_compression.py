@@ -69,6 +69,8 @@ class TestSessionStatsCompressionChildren(_SessionsCompressionEndpoints):
         assert stats["total"] == 3, stats
         assert stats["active_store"] == 2, stats
         assert stats["archived"] == 1, stats
+        # The route swallows a by_source failure and answers {}, so name the counts.
+        assert stats["by_source"] == {"cli": 3}, stats
 
 
 class TestDeleteSessionCompressionChain(_SessionsCompressionEndpoints):

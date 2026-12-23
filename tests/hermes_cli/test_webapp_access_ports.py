@@ -305,6 +305,7 @@ def test_a_start_that_fails_after_choosing_keeps_the_port(machine):
     assert (port, callback, machine["probed"]) == (None, "http://192.168.1.50:9123/auth/callback", [])
 
 
+@pytest.mark.real_connect_ok(reason="UDP connect() only asks the kernel for the route; no packet is sent")
 def test_a_specific_address_gets_a_port_that_is_free_on_loopback_too(machine):
     """The gateway also binds the port on loopback for a specific address, so a port something holds
     on loopback is never chosen for it, though the address itself is free there."""

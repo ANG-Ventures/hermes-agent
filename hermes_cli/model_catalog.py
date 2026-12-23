@@ -211,9 +211,10 @@ def _write_confirmed(body: dict[str, Any], url: str, etag: str) -> None:
 
 def _fetch_manifest(url: str, timeout: float, etag: str = "") -> FetchOutcome:
     """HTTP GET the manifest URL, conditional on ``etag`` when one is given."""
-    if os.environ.get("PYTEST_CURRENT_TEST"):
+    if os.environ.get("PYTEST_CURRENT_TEST") and not url.startswith("http://127.0.0.1:"):
         # Fork test-hermeticity gate (#475): a test run falls back to the in-repo model lists instead of
-        # depending on what the deployed manifest holds that day. Catalog tests patch this function.
+        # depending on what the deployed manifest holds that day. Catalog tests patch this function or
+        # serve their own manifest on loopback.
         return FAILED
     headers = {"Accept": "application/json", "User-Agent": hermes_user_agent()}
     if etag:

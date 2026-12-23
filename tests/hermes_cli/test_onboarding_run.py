@@ -163,7 +163,7 @@ def test_set_run_on_existing_unstamped_config_leaves_version_untouched(root):
     assert config["onboarding"]["run"] is False
 
 
-def test_named_profile_root_creation_sends_browser_notice_to_root(root, monkeypatch):
+def test_named_profile_root_creation_moves_no_browser_setting(root, monkeypatch):
     from hermes_cli.left_core_migration import claim_kept_notices
 
     work = root / "profiles" / "work"
@@ -175,9 +175,9 @@ def test_named_profile_root_creation_sends_browser_notice_to_root(root, monkeypa
 
     assert claim_kept_notices() == []
     monkeypatch.setenv("HERMES_HOME", str(root))
-    notices = claim_kept_notices()
-    assert len(notices) == 1
-    assert "browser.user_data_dir" in notices[0]
+    # Fork ruling R1: the built-in browser tools still read AGENT_BROWSER_*, so nothing moves to config.
+    assert "browser" not in read_user_config_raw(root / "config.yaml")
+    assert claim_kept_notices() == []
 
 
 def test_set_run_lost_creation_race_preserves_peer_config_version(root, monkeypatch):
@@ -240,11 +240,9 @@ def test_set_run_dangling_symlink_creates_stamped_target_and_keeps_symlink(root,
     config = read_user_config_raw(link)
     assert config["_config_version"] == int(DEFAULT_CONFIG["_config_version"])
     assert config["onboarding"]["run"] is True
-    assert config["browser"]["engine"] == "lightpanda"
-    assert "user_data_dir" in config["browser"]
-    notices = claim_kept_notices()
-    assert len(notices) == 1
-    assert "browser.user_data_dir" in notices[0]
+    # Fork ruling R1: the built-in browser tools still read AGENT_BROWSER_*, so nothing moves to config.
+    assert "browser" not in config
+    assert claim_kept_notices() == []
 
 
 @pytest.mark.platforms("linux", "macos")
@@ -270,8 +268,9 @@ def test_set_run_unsupported_hardlink_uses_atomic_noreplace_rename(root, monkeyp
     config = read_user_config_raw(root / "config.yaml")
     assert config["_config_version"] == int(DEFAULT_CONFIG["_config_version"])
     assert config["onboarding"]["run"] is True
-    assert config["browser"]["engine"] == "lightpanda"
-    assert len(claim_kept_notices()) == 1
+    # Fork ruling R1: the built-in browser tools still read AGENT_BROWSER_*, so nothing moves to config.
+    assert "browser" not in config
+    assert claim_kept_notices() == []
 
     # Peer-create race under the same no-hardlink path must still see EEXIST and keep peer's version.
     (root / "config.yaml").unlink()
@@ -316,7 +315,8 @@ def test_set_run_missing_libc_renameat2_uses_raw_syscall_fallback(root, monkeypa
     config = read_user_config_raw(root / "config.yaml")
     assert config["_config_version"] == int(DEFAULT_CONFIG["_config_version"])
     assert config["onboarding"]["run"] is True
-    assert config["browser"]["engine"] == "lightpanda"
+    # Fork ruling R1: the built-in browser tools still read AGENT_BROWSER_*, so nothing moves to config.
+    assert "browser" not in config
 
     (root / "config.yaml").unlink()
     real_stamp = config_version_stamp.stamp_new_config

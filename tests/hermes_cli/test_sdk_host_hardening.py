@@ -923,6 +923,7 @@ def test_sdk_middleware_error_bypasses_retry_and_keeps_prompt(monkeypatch: pytes
     )
     out = cl._run_api_retry_loop(agent, state)  # type: ignore[arg-type]
     assert out == {"final_response": "mw refused"}
-    assert calls == ["nous_rate_limit_guard", "build_api_request", "perform_api_call"]
+    # refusal_breaker_guard is the fork's phase.
+    assert calls == ["nous_rate_limit_guard", "refusal_breaker_guard", "build_api_request", "perform_api_call"]
     assert withheld == []
     assert state.api_call_count == 0 and budget.used == 0
