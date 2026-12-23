@@ -175,7 +175,7 @@ class TestInteractiveTurnNotPoisoned:
         send target resolves to ORIGIN (the current channel), not NOT_IN_TURN
         (home). Pre-fix, the latched process-global marker forced NOT_IN_TURN.
         """
-        from tools.send_message_tool import (
+        from gateway.outbound.send import (
             _resolve_send_target,
             _SEND_TARGET_ORIGIN,
             _SEND_TARGET_NOT_IN_TURN,
@@ -205,7 +205,7 @@ class TestInteractiveTurnNotPoisoned:
     def test_resolve_send_target_homes_during_real_cron(self):
         """Cron-guard-first ordering preserved: during a REAL cron job (marker
         bound, no interactive platform) the bare target still homes."""
-        from tools.send_message_tool import (
+        from gateway.outbound.send import (
             _resolve_send_target,
             _SEND_TARGET_NOT_IN_TURN,
         )

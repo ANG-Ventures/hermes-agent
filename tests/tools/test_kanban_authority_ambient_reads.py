@@ -192,7 +192,7 @@ def test_send_message_is_not_force_enabled_for_a_non_owner(
     messaging tool regardless of profile/gateway state. The worker keeps it;
     an inheriting process falls back to the ordinary platform/gateway rules.
     """
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     monkeypatch.setattr(
         smt, "_is_dispatcher_owned_worker_process", lambda: False
@@ -204,7 +204,7 @@ def test_send_message_is_not_force_enabled_for_a_non_owner(
 
 def test_send_message_still_force_enabled_for_the_real_worker(as_owner):
     """Positive control: workers must keep their notify channel."""
-    import tools.send_message_tool as smt
+    import gateway.outbound.send as smt
 
     assert smt._check_send_message() is True
 
