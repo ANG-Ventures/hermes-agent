@@ -23,3 +23,10 @@ def keep_generation(monkeypatch, *, empty=()):
     monkeypatch.setitem(_RestoreOnUndo(), "generation", provider_seam.snapshot())
     if empty:
         provider_seam._reset(*empty)
+
+
+def drop_providers(*slugs):
+    """Take ``slugs`` out of every provider container (upstream tests ``pop`` the rows they registered)."""
+    from tests._fixtures.pooled_state_reset import drop_from_provider_seam
+
+    drop_from_provider_seam(provider_seam, set(slugs), "_REGISTRY")
