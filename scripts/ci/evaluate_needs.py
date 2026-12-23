@@ -17,7 +17,7 @@ def _expected_jobs(
     needs: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, tuple[bool, str]]:
     detect = needs.get("detect", {}).get("outputs", {})
-    supply_chain = needs.get("supply-chain", {}).get("outputs", {})
+    guards = needs.get("repo-guards", {}).get("outputs", {})
     pull_request = detect.get("event_name") == "pull_request"
     python = detect.get("python") == "true"
     frontend = detect.get("frontend") == "true"
@@ -43,51 +43,19 @@ def _expected_jobs(
             "detect.outputs.bootstrap == 'true'",
         ),
         "js-tests": (frontend, "detect.outputs.frontend == 'true'"),
-        # e2e-desktop is DELIBERATELY DISABLED in ci.yml (upstream #76627 — the
-        # mock-backend Electron window never gets a title, so every spec fails
-        # regardless of the diff; this branch takes upstream's apps/desktop
-        # verbatim and inherits the breakage). Expecting it to run would make
-        # the umbrella gate red on a skip we chose on purpose.
-        #
-        # This is NOT the hole #476 closed. That rule is "a required job must
-        # not vanish UNNOTICED"; the exemption is declared here, in the file
-        # that does the requiring, next to the `false &&` that causes the skip
-        # -- so re-enabling the job means deleting this entry, and forgetting to
-        # is a two-line diff away from being obvious. Delete both together when
-        # upstream fixes #76627.
-        "e2e-desktop": (
-            False,
-            "intentionally disabled pending upstream #76627",
-        ),
         "docs-site": (
             detect.get("site") == "true",
             "detect.outputs.site == 'true'",
         ),
-        "history-check": (
-            pull_request,
-            "detect.outputs.event_name == 'pull_request'",
-        ),
-        "contributor-check": (python, "detect.outputs.python == 'true'"),
-        "lockfile-diff": (
-            pull_request and detect.get("npm_lock") == "true",
-            "pull_request and detect.outputs.npm_lock == 'true'",
-        ),
-        "docker-lint": (
-            detect.get("docker_meta") == "true",
-            "detect.outputs.docker_meta == 'true'",
-        ),
-        "supply-chain": (
-            pull_request
-            and (detect.get("scan") == "true" or detect.get("deps") == "true"),
-            "pull_request and (detect.outputs.scan == 'true' or "
-            "detect.outputs.deps == 'true')",
-        ),
+        # Runs on every event: its steps carry the lane gates of the checks it folded
+        # (history, contributors, uv.lock, lockfile diff, supply chain, Docker lint).
+        "repo-guards": (True, "it runs on every event"),
         "review-labels": (
             pull_request
             and (
                 detect.get("ci_review") == "true"
                 or detect.get("mcp_catalog") == "true"
-                or supply_chain.get("critical_findings") == "true"
+                or guards.get("critical_findings") == "true"
             ),
             "pull_request and a review-label trigger is true",
         ),

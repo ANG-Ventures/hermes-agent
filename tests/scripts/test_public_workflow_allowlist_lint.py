@@ -1,4 +1,8 @@
-"""public-workflow-allowlist-lint (card t_868e850a): the public mirror runs only the 11 allowlisted workflows."""
+"""public-workflow-allowlist-lint (card t_868e850a): the public mirror runs only the allowlisted workflows.
+
+The ruling named eleven. Three of them (case-collision, contributor and history checks) are steps of
+repo-guards.yml since the 2026-12-22 parity sync, so eight files are left.
+"""
 from __future__ import annotations
 
 import importlib.util
@@ -12,7 +16,6 @@ LINT = ROOT / "scripts" / "lints" / "public-workflow-allowlist-lint.py"
 
 EXPECTED = {
     "ci.yaml", "lint.yml", "js-tests.yml", "override-lint.yml", "docs-site-checks.yml",
-    "case-collision-check.yml", "contributor-check.yml", "history-check.yml",
     "fleet-secret-scan.yml", "fleet-sast.yml", "cancel-superseded-pr-ci.yml",
 }
 
@@ -32,7 +35,7 @@ def tree(tmp_path):
     return tmp_path
 
 
-def test_allowlist_is_exactly_the_ruled_eleven():
+def test_allowlist_is_exactly_the_ruled_set():
     names = {p.rsplit("/", 1)[-1] for p in _mod().load_allowlist(ROOT)}
     assert names == EXPECTED
 
@@ -69,7 +72,7 @@ def test_ungated_self_hosted_in_allowlisted_callee_reds(tree):
 
 
 def test_stale_allowlist_line_reds(tree):
-    (tree / ".github/workflows/history-check.yml").unlink()
+    (tree / ".github/workflows/override-lint.yml").unlink()
     assert any("missing" in x for x in _mod().lint(tree))
 
 
