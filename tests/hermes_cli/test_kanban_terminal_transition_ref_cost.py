@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 from tests.kanban_review_helpers import covered_request_changes
+from tests.hermes_cli._survivor_gh_fake import proof_accepts
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_workspace as kbw
@@ -36,6 +37,7 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setattr(survivor, "_temporary_roots", lambda: [tmp_path / "temporary"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    proof_accepts(monkeypatch, tmp_path)
     with kb.connect_closing() as conn:
         yield conn
 
