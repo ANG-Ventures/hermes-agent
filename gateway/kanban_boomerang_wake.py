@@ -768,6 +768,10 @@ def stop_file_path() -> Path:
 _LAST_ENABLED: dict = {}
 
 
+# Sender name of this module's lines in notify.py's send ledger.
+_NOTIFY_PRODUCER = "boomerang-wake"
+
+
 def _default_post_logs(text: str) -> None:
     """One line to #logs through notify.py, off the caller's thread (enabled() runs on the loop)."""
     def _send() -> None:
@@ -776,7 +780,8 @@ def _default_post_logs(text: str) -> None:
 
             script = _kw._alert_notify_script()  # noqa: SLF001
             if script is not None:
-                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]])  # noqa: SLF001
+                _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[1]],  # noqa: SLF001
+                                 producer=_NOTIFY_PRODUCER)
         except Exception as exc:
             logger.debug("kanban boomerang-wake: #logs line not posted: %s", exc)
 
@@ -794,7 +799,8 @@ def _default_post_alerts(text: str) -> None:
     script = _kw._alert_notify_script()  # noqa: SLF001
     if script is None:
         raise RuntimeError("notify.py unavailable")
-    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]]):  # noqa: SLF001
+    if not _kw._notify_send(script, text, ["--target", _kw._needs_input_channels()[0]],  # noqa: SLF001
+                            producer=_NOTIFY_PRODUCER):
         raise RuntimeError("notify.py send failed")
 
 

@@ -4881,6 +4881,7 @@ def _send_review_stale_alert(entries) -> None:
         subprocess.run(
             [sys.executable, str(script), "--send", body, "--channel", "discord"],
             check=False,
+            env=dict(os.environ, NOTIFY_PRODUCER="kanban-review-lane"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
