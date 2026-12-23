@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import time
 
-import tui_gateway.server as server
+from tui_gateway import server
 
 
 def _seed_store(path):
@@ -38,13 +39,13 @@ def test_sessions_signature_ignores_gateway_heartbeat_only_writes(tmp_path, monk
     monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
     monkeypatch.setattr(server, "_served_profile_homes", [])
 
-    before = getattr(server, "_sessions_sig")()
+    before = server._sessions_sig()
     conn = sqlite3.connect(db_path)
     conn.execute("UPDATE gateway_heartbeats SET last_heartbeat = 200")
     conn.commit()
     conn.close()
 
-    assert getattr(server, "_sessions_sig")() == before
+    assert server._sessions_sig() == before
 
 
 def test_sessions_signature_changes_for_session_metadata_updates(tmp_path, monkeypatch):
@@ -53,17 +54,29 @@ def test_sessions_signature_changes_for_session_metadata_updates(tmp_path, monke
     monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
     monkeypatch.setattr(server, "_served_profile_homes", [])
 
-    seeded_mtime = db_path.stat().st_mtime_ns
-    before = getattr(server, "_sessions_sig")()
-    # The digest is cached behind the DB mtime. On a coarse timestamp clock (~4 ms ticks on the
-    # Blacksmith slices) the UPDATE below can land in the same tick as the seed write, so the
-    # cache reads it as "no commit yet" and returns the stale digest. Let the clock tick first
-    # (the #111105 idiom), so the only thing under test is the content digest.
-    while db_path.stat().st_mtime_ns <= seeded_mtime:
-        os.utime(db_path)
+    before = server._sessions_sig()
     conn = sqlite3.connect(db_path)
     conn.execute("UPDATE sessions SET title = 'Renamed' WHERE id = 'session-1'")
     conn.commit()
     conn.close()
 
-    assert getattr(server, "_sessions_sig")() != before
+    assert server._sessions_sig() != before
+
+
+def test_sessions_signature_sees_a_commit_inside_the_same_mtime_tick(tmp_path, monkeypatch):
+    """Filesystem timestamps tick coarsely (~4 ms; whole seconds on some filesystems), and SQLite
+    commits in place: a commit in the tick of the previous read leaves the DB/WAL mtime unchanged."""
+    db_path = tmp_path / "state.db"
+    _seed_store(db_path)
+    monkeypatch.setattr(server, "_watcher_home", lambda: tmp_path)
+    monkeypatch.setattr(server, "_served_profile_homes", [])
+    frozen_mtime = time.time_ns()
+    monkeypatch.setattr(server, "_newest_mtime_ns", lambda _paths: frozen_mtime)
+
+    before = server._sessions_sig()
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE sessions SET title = 'Renamed' WHERE id = 'session-1'")
+    conn.commit()
+    conn.close()
+
+    assert server._sessions_sig() != before

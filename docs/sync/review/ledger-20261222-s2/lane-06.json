@@ -1,0 +1,47 @@
+{
+ "lane": "06",
+ "card": "t_b572c3d2",
+ "branch": "parity/s2/lane-06",
+ "base": "387f58d33da35a7f2f7b0b29b0caa3e5e5d5efce",
+ "resolved": [
+  "hermes_cli/cli_tui_mixin.py",
+  "hermes_cli/main_tui_launch.py",
+  "hermes_cli/web_routers/files.py",
+  "tests/hermes_cli/test_web_server.py",
+  "tests/hermes_cli/test_web_server_files.py",
+  "tests/tui_gateway/conftest.py",
+  "tests/tui_gateway/test_change_watcher_sessions.py",
+  "tests/tui_gateway/test_compute_host.py",
+  "tui_gateway/contracts/registry.py",
+  "tui_gateway/hosted_room_driver.py",
+  "tui_gateway/methods_session.py",
+  "tui_gateway/methods_tools.py",
+  "tests/hermes_cli/test_dashboard_param_clamps.py",
+  "tests/tui_gateway/test_change_watcher.py",
+  "tui_gateway/methods_config_set.py",
+  "tui_gateway/methods_slash.py",
+  "tui_gateway/session_lifecycle.py",
+  "ui-tui/src/app/slash/commands/session.ts",
+  "hermes_cli/web_server.py",
+  "tests/tui_gateway/test_tui_gateway_server.py",
+  "tui_gateway/change_watcher.py",
+  "tests/hermes_cli/test_pty_session.py",
+  "tui_gateway/session_notifications.py",
+  "tui_gateway/server.py"
+ ],
+ "deleted": [],
+ "extra_edits": [
+  "hermes_cli/web_server_app.py",
+  "tui_gateway/agent_factory.py",
+  "tui_gateway/session_registry.py",
+  "tui_gateway/slash_worker_client.py"
+ ],
+ "followups": [
+  "`tests/fork_canaries/test_fork_canary_tui_server_overrides.py` needs three new digests (same value on Python 3.11, 3.13 and 3.14): `compute_host_bridge.py::_compute_host_turn_frame` = `78bf8634b5855a23`, `prompt_turn.py::_run_prompt_submit` = `a115c9e555937964`, `session_history.py::_history_to_messages` = `1cff75b87f14c8ac`. The canary is red until then.",
+  "`hermes_cli/cli_enter_burst.py` needs `float(\"-inf\")` instead of `0.0` as the two `_tui_last_text_change` fallbacks (fork behaviour; matters only in the first 50 ms of the monotonic clock).",
+  "other lanes must keep these fork names, which this lane's files or the other `tui_gateway` files import: - lane 10: `hermes_cli/models.py` (`fast_gate_base_url`, `resolve_fast_mode_capability`, `resolve_fast_mode_capability_for_configured_route`, `service_tier_request_overrides`), `hermes_cli/providers.py` (`infer_api_mode_from_provider`), `hermes_cli/model_switch.py` (`canonicalise_switch_result`) - lane 15: `tools/async_delegation.py` (`complete_event_delivery_with_retry`, `note_event_delivery_attempt`, and the producer-home scoping of claim and release) - lane 17: `agent/usage_pricing.py` (`prompt_tokens_unknown`, `session_total_tokens_unknown`, `session_usage_unknown_flags`), `agent/auxiliary_client.py` (`per_model_builtins_enabled`) - lane 19: `hermes_cli/kanban.py` (`WEB_CHAT_ENV`, `WEB_CHAT_SURFACE`, `_CHAT_ADMIN_ONLY_ACTIONS`, `chat_admin_refusal`, `slash_action`) - lane 23: `agent/system_prompt.py` (`static_prefix_kwargs`), `agent/conversation_compression.py` (`compactions_in_flight`), `agent/turn_context.py` (`STAGED_TURN_RAW_KEY`)",
+  "`tests/tui_gateway/test_kanban_notify_poller.py` has a stub `accept(rid, sid, sess, text)` without `**kwargs`. Once it takes them, pass `report_ownership_refusal=False` in `_notif_poll_kanban_scoped` so a kept batch retries quietly.",
+  "`tui_gateway/methods_browser.py` (lane 02) merged clean to upstream's version, which has no `browser.manage` `use` action. Under R1 the fork keeps its browser tools; lane 02 should say whether that switch must come back.",
+  "`hermes_cli/web_server_app.py::http_lifespan` (the web app served inside the gateway) does not install the `serve` checkout hold. I did not check whether the gateway's own hold covers turns that arrive that way. Check at assembly."
+ ]
+}
