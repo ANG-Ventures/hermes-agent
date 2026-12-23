@@ -676,7 +676,7 @@ from types import SimpleNamespace  # noqa: E402
 from datetime import datetime  # noqa: E402
 from typing import Any  # noqa: E402
 
-MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live child this long after its start
+MAX_MINUTES = 45            # ledger max_minutes; the reconciler cancels a live child past it
 # §5.5 / t_8e5ac5a5: how long a wake child queues (off the notifier loop) for a LIVE parent that
 # cannot be cut into a fork yet (mid-turn with no complete turn, or still the pending sentinel).
 # A mid-turn parent with a complete turn forks at once. Past this the dispatch fails; it never folds.
@@ -753,7 +753,7 @@ _VERDICT_RE = re.compile(
 # reconciler knows a claimed child is dead.
 _INFLIGHT: dict = {}
 
-#: Wake children run on their own threads, not the loop's default executor (32): the agent start line can hold them for
+#: Wake children run on their own threads, not the loop's default executor (32): the Studio agent pause can hold them for
 #: hours, and every ``asyncio.to_thread`` of the gateway would then wait behind them (t_5cacdb6f).
 _CHILD_THREADS = ThreadPoolExecutor(max_workers=256, thread_name_prefix="boomerang-child")
 
@@ -4425,24 +4425,6 @@ async def _maybe_prune_claims(state: BoomerangWakeState, now: float) -> int:
     return n
 
 
-def _budget_from(entry: dict) -> float:
-    """When ``max_minutes`` began for this claim: when its child stopped waiting for its start, else the claim."""
-    return max(float(entry.get("claimed_at") or 0), float(entry.get("child_waited_at") or 0))
-
-
-async def _note_child_wait(entry: dict, state: BoomerangWakeState) -> dict:
-    """``entry`` with the last time its live child was still waiting for its start (t_5cacdb6f: the agent start line
-    holds for hours). Saved about once a minute, so the claim still has it after a gateway restart."""
-    rec = await asyncio.to_thread(find_live_child, entry["delegation_id"])
-    at = getattr((rec or {}).get("agent"), "_start_waited_at", None)
-    if not isinstance(at, float) or at <= _budget_from(entry):
-        return entry
-    if at - _budget_from(entry) >= 60:
-        await asyncio.to_thread(state.update_claim, entry["key"], unless_state=(STATE_CANCELLED, STATE_TERMINAL),
-                                child_waited_at=at)
-    return dict(entry, child_waited_at=at)
-
-
 async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional[BoomerangWakeState] = None,
                     cancel_wait_s: float = CANCEL_WAIT_S) -> int:
     """Gateway startup + every tick. Open claims with no terminal handoff: a dead child →
@@ -4479,8 +4461,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             if st == STATE_CANCELLED:
                 continue   # a cancel is already in flight
             budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
-            entry = await _note_child_wait(entry, state)
-            if now - (_budget_from(entry) or now) <= budget:
+            if now - float(entry.get("claimed_at") or now) <= budget:
                 continue
             await asyncio.to_thread(state.update_claim, key, state=STATE_CANCELLED)
             _INFLIGHT[key + "#cancel"] = asyncio.ensure_future(
@@ -4624,7 +4605,7 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     from gateway.kanban_wake_disposition import MAX_AUTO_RETRIES
 
     budget = float(entry.get("max_minutes") or MAX_MINUTES) * 60
-    if entry.get("state") == STATE_CANCELLED or now - _budget_from(entry) > budget:
+    if entry.get("state") == STATE_CANCELLED or now - float(entry.get("claimed_at") or 0) > budget:
         return "budget expired"
     if state.restart_spent(entry["task_id"]) >= MAX_AUTO_RETRIES:
         return "retry spent"

@@ -544,25 +544,6 @@ def _wait_while_paused(child_task_id: str, placement, cancelled: Callable[[], bo
     return None
 
 
-def _wait_for_start(child_task_id: str, cancelled: Callable[[], bool], on_wait: Callable[[str, bool], None], *,
-                    book: bool) -> bool:
-    """Hold one child while the agent start line holds (t_5cacdb6f): its loop runs in this process, so a pool host is no
-    way around it. False = the child was cancelled while it waited. ``on_wait`` as in :func:`_wait_while_paused`."""
-    from hermes_cli import studio_agent_pause as sap
-    why = sap.load_hold(book=book)
-    if why is None:
-        return True
-    next_report = 0.0
-    with sap.waiting("delegate", child_task_id):
-        while why is not None:
-            if cancelled():
-                return False
-            next_report = _tell_wait(child_task_id, f"waiting: {why}", on_wait, next_report)
-            time.sleep(PAUSE_POLL_S)
-            why = sap.load_hold(book=book)
-    return True
-
-
 def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: Callable[[str, bool], None],
                    ) -> Tuple[Optional[PoolLease], str, Outcome]:
     """``default`` mode: a lease within ``delegation.pool_wait_seconds``, else a child that never starts
@@ -609,15 +590,10 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
     nor gave a ``studio_reason``.
     ``outcome.host`` is ``NOT_STARTED`` when the child must not run at all; ``note`` is then its error line.
     Waits at most ``ASK_BUDGET_S`` for the lease (``default`` mode: ``delegation.pool_wait_seconds``) plus the bounded
-    probe, less once ``cancelled()``; with no time budget while the Studio agent pause is on or the agent start line
-    holds. Never raises.
+    probe, less once ``cancelled()``; with no time budget while the Studio agent pause is on. Never raises.
     """
-    started = _wait_for_start(child_task_id, cancelled, on_wait, book=False)   # before it takes a pool host
-    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait) if started else None
-    if not started:
-        lease, note = None, f"{NOTE_PREFIX} cancelled while new starts waited on this host."
-        outcome = Outcome(_unplaced_host(), placement == PLACEMENT_POOL, "cancelled")
-    elif paused is not None:
+    paused = _wait_while_paused(child_task_id, placement, cancelled, on_wait)
+    if paused is not None:
         lease, note, outcome = paused
     elif not _wants_pool(placement):
         lease, note, outcome = None, None, _unplaced_outcome(placement, studio_reason)
@@ -630,13 +606,6 @@ def acquire(child_task_id: str, placement, cancelled: Callable[[], bool] = lambd
                 lease, note, outcome = _wait_for_pool(child_task_id, cancelled, on_wait)
             else:
                 lease, note, outcome = _place(child_task_id, placement, cancelled)
-    # The pause or the pool may have taken long: the start is counted, and checked again, only now.
-    # A child that no pool host took in ``default`` mode never runs, so it is not a start.
-    if (started and outcome.reason != "cancelled" and outcome.host != NOT_STARTED
-            and not _wait_for_start(child_task_id, cancelled, on_wait, book=True)):
-        release(lease)
-        lease, outcome = None, Outcome(_unplaced_host(), placement == PLACEMENT_POOL, "cancelled")
-        note = f"{NOTE_PREFIX} cancelled while new starts waited on this host."
     if child_host_recorder is not None:
         try:
             child_host_recorder(outcome)

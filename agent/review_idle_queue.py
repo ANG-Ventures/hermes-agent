@@ -9,8 +9,8 @@ the whole conversation, so coalescing is dedup, not loss); aged-out items (defer
 default 30 min) dispatch regardless of idleness; in-memory best-effort like the immediate
 fork. Idle truth is the supervisor's /slots held for a settle window.
 
-The Studio agent pause (t_e48a3549) and the agent start line (t_5cacdb6f) hold everything here, aged-out items too, and
-send every other review here. On resume those reviews start one per poll interval, not all at once.
+The Studio agent pause (t_e48a3549) holds everything here, aged-out items too, and sends every other review here. On
+resume those reviews start one per poll interval, not all at once.
 """
 
 from __future__ import annotations
@@ -128,10 +128,10 @@ class ReviewIdleQueue:
             return self._now() - self._quiet_since
 
     def _pop_dispatchable(self) -> Optional[_PendingReview]:
-        """Oldest aged-out item, else the oldest item once quiet+idle hold; nothing while new agents wait on this host."""
+        """Oldest aged-out item, else the oldest item once quiet+idle hold; nothing under the Studio agent pause."""
         from hermes_cli import studio_agent_pause
 
-        paused = studio_agent_pause.start_wait() is not None
+        paused = studio_agent_pause.state() is not None
         with self._lock:
             held = list(self._pending) if paused else []
         studio_agent_pause.sync_waiting("review", held)
@@ -145,8 +145,6 @@ class ReviewIdleQueue:
                     if p.studio_paused or now - p.enqueued_at >= defer_max_age_s(p.kwargs.get("task_cfg"))]
             candidate = min(aged, key=lambda p: p.enqueued_at) if aged else None
         if candidate is None and (self._quiet_for() < _IDLE_SETTLE_S or not self._server_idle()):
-            return None
-        if studio_agent_pause.load_hold(book=True) is not None:
             return None
         with self._lock:
             if candidate is None:

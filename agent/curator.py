@@ -251,7 +251,7 @@ def should_run_now(now: Optional[datetime] = None) -> bool:
     ``last_run_at`` to now and defers one interval, so a fresh install/update never mutates the library on its first tick.
     ``hermes curator run`` bypasses this; the idle check is the caller's."""
     from hermes_cli import studio_agent_pause
-    if not is_enabled() or is_paused() or studio_agent_pause.start_wait() is not None:
+    if not is_enabled() or is_paused() or studio_agent_pause.state() is not None:
         return False
     state = load_state()
     last = _parse_iso(state.get("last_run_at"))

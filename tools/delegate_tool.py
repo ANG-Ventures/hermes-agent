@@ -4122,9 +4122,8 @@ def _build_children(
 
 
 def _note_placement_wait(child: Any, progress_cb: Any, text: str, report: bool) -> None:
-    """A child that waits for its start is alive (no stale monitor may end it) and says why; ``report`` also puts the
-    line on the parent's progress feed. ``_start_waited_at``: a boomerang wake's time budget begins after it."""
-    child._start_waited_at = time.time()
+    """A child held by the Studio agent pause is alive (no stale monitor may end it) and says why; ``report`` also
+    puts the line on the parent's progress feed."""
     with _quiet("placement wait: activity not touched"):
         child._touch_activity(text, progress=False)
     if report and progress_cb:

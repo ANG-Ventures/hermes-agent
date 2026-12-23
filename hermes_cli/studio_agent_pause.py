@@ -14,8 +14,9 @@ Every place that starts an agent asks :func:`wait_reason` (or :func:`state`) fir
 ``scripts/check_studio_agent_pause_sites.py``, which fails CI on a new one. A start that waits is listed under
 ``state/studio-agent-waiting/`` (:func:`waiting`, :func:`sync_waiting`), which ``fleet-pause`` counts.
 
-The same places also ask :func:`load_hold` (t_5cacdb6f): the agent start line, which holds new starts by itself while
-this host's run queue is long. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
+Kanban dispatch and recurring agent cron jobs also ask :func:`load_hold` (t_5cacdb6f): the agent start line, which holds
+new starts by itself while this host's run queue is long. Only those two: their queue survives a gateway restart. A
+delegated child, a wake child or a review fork has no such queue, so the line never holds one. The rule, its numbers and its kill switch are ``fleet_placement/admission.py``
 ``admit_start`` and hermes-home ``fleet/allocation-policy.json`` ``agent_start_line``. Two differences from the pause:
 a pool host is no way around it, because the agent loop runs here wherever its commands run; and it ends by itself.
 """

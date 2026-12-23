@@ -52,11 +52,10 @@ class Exempt(NamedTuple):
     count: int = 1
 
 
-_CHILD = (("tools/delegate_pool_placement.py", "_pause_applies"), ("tools/delegate_pool_placement.py", "_wait_for_start"))
+_CHILD = (("tools/delegate_pool_placement.py", "_pause_applies"),)
 _UNIT = (("tools/async_delegation_kanban.py", "ineligible_reason"), ("hermes_cli/kanban_pause_hold.py",
-                                                                     "local_destination_wait"),
-         ("tools/async_delegation.py", "_wait_for_start"))
-_DETACHED = (("tools/delegate_tool.py", "_studio_paused"), ("tools/async_delegation.py", "_wait_for_start"))
+                                                                     "local_destination_wait"))
+_DETACHED = (("tools/delegate_tool.py", "_studio_paused"),)
 _CHAT = "a conversation turn somebody is waiting for"
 _TYPED = "a command somebody typed; a detached job that runs it is held by hermes-home detached-run.py"
 _NO_AGENT = "starts no agent"
