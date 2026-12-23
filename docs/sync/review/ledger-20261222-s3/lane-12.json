@@ -1,0 +1,46 @@
+{
+  "lane": "12",
+  "card": "t_e4eb0c02",
+  "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+  "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+  "resolved": [
+    "gateway/run_shutdown.py",
+    "gateway/wake.py",
+    "gateway/shutdown_watchdog.py",
+    "gateway/kanban_watchers.py",
+    "gateway/lifecycle_ledger.py",
+    "gateway/run_background.py",
+    "tests/gateway/test_kanban_multiplex_served_profile_parity.py",
+    "tests/gateway/test_kanban_notifier.py",
+    "tests/gateway/test_loop_liveness_watchdog.py",
+    "tests/gateway/test_restart_resume_pending.py",
+    "gateway/kanban_watchers_dispatcher.py",
+    "gateway/kanban_watchers_notifier.py",
+    "gateway/warning_notifications.py",
+    "tests/gateway/test_background_command.py",
+    "tests/gateway/test_gateway_shutdown.py",
+    "tests/gateway/test_stuck_loop.py"
+  ],
+  "deleted": [],
+  "extra_edits": [
+    "gateway/restart_when_idle.py",
+    "gateway/run_shutdown_home_notice.py",
+    "gateway/stuck_loop_counts.py",
+    "gateway/fork_ext/restart_codec.py",
+    "tests/gateway/test_restart_drain.py",
+    "tests/gateway/test_cancel_pending_restart.py",
+    "tests/plugins/platforms/telegram/test_idle_restart.py",
+    "tests/gateway/test_lifecycle_ledger.py",
+    "tests/gateway/test_liveness_starvation_hold.py"
+  ],
+  "followups": [
+    "gateway/run_bootstrap.py (lane 32), _start_gateway_start_control_socket._cancel_update_pause_handler._cancel: in `stopping = getattr(runner, \"_stop_task\", None) is not None or getattr(runner, \"_draining\", False)` replace `_draining` with `_restart_committed`. On the fork `_draining` is set as soon as a restart is requested, so a store update whose reply was lost would be told a waiting gateway is already stopping. Proved in the scaffold: with this edit tests/gateway/test_cancel_pending_restart.py is 6 of 6.",
+    "gateway/run.py (lane 32), GatewayRunner._get_or_create_pool: take upstream's one-argument form (self, attr), or give make_pool a default. gateway/turn_setup_io.py::_offload (upstream, clean) calls get_pool(runner, attr); with the fork's two-argument form every turn setup raises TypeError.",
+    "gateway/run_goals.py (lane 39), _loop_tick_event: the _synthetic_prompt_event(...) call needs a wake_kind from gateway/wake_kind.py (registry row 1). tests/gateway/test_wake_kind_producer_contract.py names it. Seen on a scaffold copy, so check the final file.",
+    "gateway/run_plugin_injection.py (lane 32), the MessageEvent(...) built for a plugin injection needs a wake_kind from gateway/wake_kind.py (registry row 1). Same test, same caveat.",
+    "gateway/fork_ext/restart_followups.py (lane 04), event_fields: keep lane 04's edit (skip init=False fields outside CARRIED_FLAGS). Without it upstream's MessageEvent._stop_revoked_confirm_keys, a set, makes the restart spool drop every follow-up. Confirmed here: tests/gateway/test_restart_interrupt_intent_followups.py is 16 of 21 without it and 21 of 21 with it. Not edited in this lane.",
+    "tests/gateway/test_kanban_dispatcher_live_caps.py (no owner), test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise: drives upstream's watcher loop (_kanban_dispatcher_boot, _log_spawn_results), which the fork's loop replaces. Rewrite its harness for the fork's loop or drop it. The other 3 tests in the file pass.",
+    "tests/gateway/test_kanban_auto_decompose_secret_scope.py (no owner), test_auto_decompose_board_pin_stays_inside_the_tick: calls kanban_db.set_current_board and _KanbanDispatcher.auto_decompose_tick, both removed by the fork. Drop it; tests/gateway/test_kanban_auto_decompose_board_scope.py covers the board pin.",
+    "docs/sync/fork-features.json (verification lane): no path of the rows in this lane changed. Rows 3, 5, 17 to 20, 26, 27, 70 and 76 name gateway/run_shutdown.py only as part of the runner; the restart logic they rely on is now also in gateway/restart_when_idle.py."
+  ]
+}

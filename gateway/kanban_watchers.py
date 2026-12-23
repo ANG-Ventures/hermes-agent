@@ -16,6 +16,7 @@ refusal paging) as the loop bodies ``GatewayRunner`` runs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import math
 import os
@@ -37,7 +38,11 @@ from gateway.kanban_watchers_common import (
     _wake_downgrade_reason,
     logger,
 )
-from gateway.kanban_watchers_dispatcher import _default_profile_secret_scope
+from gateway.kanban_watchers_dispatcher import (
+    _default_profile_secret_scope,
+    _DispatcherSettings,
+    _KanbanDispatcher,
+)
 from gateway.kanban_watchers_notifier import (
     _adapter_for_subscription,
     _safe_review_reason,
@@ -260,7 +265,7 @@ class _SessionOriginReader:
     def _handle(self, key: str):
         """``(db, owned)``: the cached handle (``owned`` False), or, after ``close()``, a fresh
         reference the caller must release (``owned`` True)."""
-        from hermes_state_common import stat_db_file_identity
+        from persistence.sqlite._state.common import stat_db_file_identity
 
         with self._lock:
             db = self._dbs.get(key)
@@ -3974,24 +3979,27 @@ class GatewayKanbanWatchersMixin:
             return
 
         from urllib.parse import quote as _quote
+        from gateway.platforms.docker_media_paths import stage_docker_media
 
-        # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
-        image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
-        other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
-        if image_paths:
-            try:
-                batch = [(f"file://{_quote(p)}", "") for p in image_paths]
-                await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: image batch upload failed: %s", exc)
-        for path in other_paths:
-            try:
-                if Path(path).suffix.lower() in _VIDEO_EXTS:
-                    await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
-                else:
-                    await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-            except Exception as exc:
-                logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
+        async with contextlib.AsyncExitStack() as cleanup:
+            _, candidates = await stage_docker_media([], candidates, cleanup)
+            # Images ride one send_multiple_images call (batch uploads on Signal/Slack).
+            image_paths = [p for p in candidates if Path(p).suffix.lower() in _IMAGE_EXTS]
+            other_paths = [p for p in candidates if Path(p).suffix.lower() not in _IMAGE_EXTS]
+            if image_paths:
+                try:
+                    batch = [(f"file://{_quote(p)}", "") for p in image_paths]
+                    await adapter.send_multiple_images(chat_id=chat_id, images=batch, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: image batch upload failed: %s", exc)
+            for path in other_paths:
+                try:
+                    if Path(path).suffix.lower() in _VIDEO_EXTS:
+                        await adapter.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
+                    else:
+                        await adapter.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
+                except Exception as exc:
+                    logger.warning("kanban notifier: artifact upload (%s) failed: %s", path, exc)
 
     async def _kanban_dispatcher_watcher(self) -> None:
         """Own leadership until the watcher and any in-flight service work exit."""
@@ -4045,6 +4053,9 @@ class GatewayKanbanWatchersMixin:
         A missing lock backend never authorizes unprotected dispatch.
         No separate `hermes kanban daemon` process needed. When false, the
         loop exits immediately and an external daemon is expected.
+
+        Config is read once at boot (restart to apply), except the auto-decompose
+        toggle and the concurrency caps, which are re-read every tick.
 
         Each tick calls :func:`kanban_db.dispatch_once` inside
         ``asyncio.to_thread`` so the SQLite WAL lock never blocks the
@@ -4325,6 +4336,15 @@ class GatewayKanbanWatchersMixin:
                         max_in_progress_per_profile,
                     )
 
+        # The boot-resolved caps in upstream's holder: ``refresh_caps`` re-reads the three
+        # concurrency caps before every tick, the rest stays as read here.
+        _caps = _KanbanDispatcher(_kb, _DispatcherSettings(
+            interval=interval, max_spawn=max_spawn, max_in_progress=max_in_progress,
+            failure_limit=failure_limit, stale_timeout_seconds=stale_timeout_seconds,
+            reconcile_orphans=reconcile_orphans, default_assignee=default_assignee,
+            max_in_progress_per_profile=max_in_progress_per_profile,
+        ))
+
         # kanban.dispatch_load_gate: the spawn gate, admission.admit_class("kanban") over this
         # host's own sample (t_b20850d2: no load1 / CPU keys); never reclaims.
         try:
@@ -4501,12 +4521,12 @@ class GatewayKanbanWatchersMixin:
                 return _kbd.dispatch_once(
                     conn,
                     board=slug,
-                    max_spawn=max_spawn,
-                    max_in_progress=max_in_progress,
+                    max_spawn=_caps.settings.max_spawn,
+                    max_in_progress=_caps.settings.max_in_progress,
                     failure_limit=failure_limit,
                     stale_timeout_seconds=stale_timeout_seconds,
                     default_assignee=default_assignee,
-                    max_in_progress_per_profile=max_in_progress_per_profile,
+                    max_in_progress_per_profile=_caps.settings.max_in_progress_per_profile,
                     spawn_paused=spawn_paused,
                     spawn_limit=spawn_limit,
                     reconcile_orphans=reconcile_orphans,
@@ -4942,6 +4962,10 @@ class GatewayKanbanWatchersMixin:
                     # flipping kanban.auto_decompose=false to STOP runaway fan-out
                     # takes effect on the next tick, not on gateway restart (#49638).
                     _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
+                    # Same agreement for the concurrency caps: an edit to
+                    # kanban.max_in_progress must apply without a restart, which
+                    # is what strands in-flight workers.
+                    await service(_caps.refresh_caps, _load_config)
                     if _ad_enabled:
                         await service(_auto_decompose_tick, _ad_per_tick)
                     results = await service(_tick_once_scoped)
