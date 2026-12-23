@@ -124,9 +124,23 @@ def _pool_wait_s() -> float:
 
 def _wants_pool(placement) -> bool:
     """The task goes to the pool: it asked, or ``default`` mode sends it there because it would run on this host."""
-    if mode() == MODE_DEFAULT and placement not in (PLACEMENT_POOL, PLACEMENT_STUDIO):
-        return _unplaced_host() == socket.gethostname()
+    if mode() == MODE_DEFAULT:
+        if placement == PLACEMENT_POOL:
+            return not _on_pool_host()
+        if placement != PLACEMENT_STUDIO:
+            return _unplaced_host() == socket.gethostname()
     return isinstance(placement, str) and bool(placement) and placement != PLACEMENT_STUDIO
+
+
+def _on_pool_host() -> bool:
+    """An unplaced child's commands already run on a pool host: its parent's."""
+    host = _unplaced_host()
+    if host == socket.gethostname():
+        return False
+    try:
+        return any(host in (h.ssh_host, h.name) for h in _pool_hosts())
+    except Exception:  # pool unreadable: ask for a lease, which reports the fault
+        return False
 
 
 def _clean_reason(value) -> str:
@@ -252,7 +266,8 @@ def dispatch_label(placement, studio_reason=None) -> str:
 
 def _unplaced_outcome(placement, studio_reason) -> Outcome:
     why = _clean_reason(studio_reason) if placement == PLACEMENT_STUDIO else ""
-    return Outcome(_unplaced_host(), False, None, why or None)
+    # "pool" gets here only when the parent already runs on a pool host (_wants_pool).
+    return Outcome(_unplaced_host(), placement == PLACEMENT_POOL, None, why or None)
 
 
 def dispatch_warning(placements: List[object]) -> Optional[str]:
@@ -635,7 +650,8 @@ def _usable_hosts():
 
 def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[set] = None):
     """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises.
-    ``bad`` names hosts to leave out; a host whose probe fails is added. Once it covers every host, all are asked again."""
+    ``bad`` names hosts to leave out; a host whose probe fails is added. It is emptied once it covers every host or the
+    others refuse, so a host that recovers is asked again."""
     hosts = _usable_hosts()
     if isinstance(hosts, Refusal):
         return hosts
@@ -649,6 +665,8 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[
     except Exception as exc:
         return Refusal("allocator_error", f"allocator error ({type(exc).__name__}: {exc})")
     if host is None:
+        if bad:
+            bad.clear()
         return got
     rid = got
     from hermes_cli import kanban_headroom as kh

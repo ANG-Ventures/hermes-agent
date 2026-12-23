@@ -1389,7 +1389,10 @@ def _apply_output_schema(
             if run_turn is not None:
                 retry_result = run_turn(build_retry_message(schema_errors))
             else:
-                with _inline_turn(child):
+                from tools.delegate_pool_placement import bound
+
+                # The child's lease is bound per turn: unbound, a placed child's commands would run on this host.
+                with _inline_turn(child), bound(getattr(child, "_pool_lease", None)):
                     retry_result = child.run_conversation(
                         user_message=build_retry_message(schema_errors),
                         task_id=child_task_id,

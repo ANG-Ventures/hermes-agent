@@ -490,6 +490,55 @@ def test_a_child_of_a_parent_on_a_pool_host_stays_with_it(by_default, monkeypatc
     assert (lease, note) == (None, None) and outcome.host == "192.0.2.7" and by_default["admit"] == []
 
 
+def test_a_child_that_says_pool_also_stays_with_its_parent_on_a_pool_host(by_default, monkeypatch):
+    """Prism b4b8a86314c8: "pool" is what an omitted placement means, so it must not cost the child its checkout."""
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setenv("TERMINAL_SSH_HOST", _HOST.ssh_host)
+    lease, note, outcome = dpp.acquire("sa-1", "pool")
+    assert (lease, note) == (None, None) and by_default["admit"] == []
+    assert outcome.label == dpp.dispatch_label("pool") == "192.0.2.16 (pool)"
+    monkeypatch.setenv("TERMINAL_SSH_HOST", "192.0.2.7")  # an ssh target that is no pool host: the task asked, so lease
+    assert dpp.acquire("sa-2", "pool")[2].label == "ace-ai (pool)" and by_default["admit"] == ["sa-2"]
+
+
+def test_one_task_with_the_studio_override_reaches_the_build(by_default, monkeypatch):
+    """Prism da47c9f50a5e: a one-entry ``tasks`` list is the single-task form, so the override works there."""
+    import tools.delegate_tool as dt
+
+    class _Built(Exception):
+        pass
+
+    def build(**_kw):
+        raise _Built
+
+    monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", build)
+    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {"model": None, "provider": None, "base_url": None,
+                                                                            "api_key": None, "api_mode": None})
+    with pytest.raises(_Built):
+        dt.delegate_task(parent_agent=_Agent(None, depth=0), tasks=[
+            {"goal": "Review the uncommitted diff", "placement": "studio", "studio_reason": "the checkout is only here"}])
+
+
+def test_the_schema_correction_turn_runs_on_the_childs_pool_host(fleet_home, by_default):
+    """Prism fd7e79f9a66c: the correction turn ran outside the lease's scope, so its commands ran here."""
+    import tools.delegate_tool as dt
+
+    seen, hosts = {}, []
+    report = _child_that_reports(seen)
+
+    def behavior(self):
+        report(self)
+        hosts.append((seen["key"], seen["host"]))
+        return {"final_response": "no json" if len(hosts) == 1 else '{"ok": true}', "completed": True, "api_calls": 1}
+
+    parent = _Agent(None, depth=0)
+    child = _Agent("sa-0-sch", parent=parent, behavior=behavior)
+    child._delegate_output_schema = {"type": "object", "required": ["ok"]}
+    dt._attach_placement(child, {"goal": "g"})
+    entry = dt._run_single_child(0, "goal", child, parent)
+    assert entry["schema_valid"] is True and hosts == [("delegate-pool:sa-0-sch", "192.0.2.16")] * 2
+
+
 @pytest.fixture
 def quick_wait(by_default, monkeypatch):
     """1/100 of the wait's clock; records what the pager is told."""
@@ -565,6 +614,29 @@ def test_a_host_that_fails_its_probe_is_left_out_of_the_next_ask(quick_wait, mon
     down.add("ace-ai")
     assert dpp.acquire("sa-2", None)[2].host == dpp.NOT_STARTED
     assert asked[:3] == [["nas-fleet", "ace-ai"], ["ace-ai"], ["nas-fleet", "ace-ai"]]  # all bad: ask for all again
+
+
+def test_a_host_that_recovers_is_asked_again_while_the_others_are_full(quick_wait, monkeypatch):
+    """Prism ba6c77c92e1b: a full host never fails a probe, so waiting for every host to fail one never ends."""
+    import hermes_cli.kanban_worker_hosts as kwh
+
+    full = types.SimpleNamespace(**{**vars(_HOST), "name": "nas-fleet"})
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: [_HOST, full])
+    asked, probes = [], []
+
+    def admit(cid, hosts, cancelled=None):
+        asked.append([h.name for h in hosts])
+        return (_HOST, "rid") if _HOST in hosts else (None, dpp.Refusal("no_capacity", "no lease"))
+
+    def probe(host, _ws):
+        probes.append(host.name)
+        if len(probes) == 1:
+            raise RuntimeError("ssh: connect timed out")
+
+    monkeypatch.setattr(dpp, "_admit", admit)
+    monkeypatch.setattr(kwh, "prepare_remote_workspace", probe)
+    assert dpp.acquire("sa-1", None)[2].host == "ace-ai"
+    assert asked == [["ace-ai", "nas-fleet"], ["nas-fleet"], ["ace-ai", "nas-fleet"]]
 
 
 def test_a_cancelled_waiter_stops_and_pages_nobody(quick_wait, monkeypatch):
