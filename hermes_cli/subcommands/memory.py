@@ -12,7 +12,7 @@ def build_memory_parser(subparsers, *, cmd_memory: Callable) -> None:
     memory_parser = subparsers.add_parser(
         "memory", help="Configure external memory provider",
         description="Set up and manage external memory provider plugins.\n\n"
-            "Bundled providers: mem0, retaindb, byterover.\n"
+            "Bundled providers: mem0.\n"
             "Catalog providers (e.g. honcho, hindsight, supermemory,\n"
             "openviking, holographic): hermes plugins install <name>.\n\n"
             "Only one external provider can be active at a time.\n"

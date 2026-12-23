@@ -27,7 +27,7 @@ def _mk(root, rel, name=None):
 
 @contextmanager
 def _roots(local, *external):
-    with patch("tools.skill_manager_tool.SKILLS_DIR", local), \
+    with patch("tools.skills_tool.SKILLS_DIR", local), \
          patch("agent.skill_utils.get_all_skills_dirs", return_value=[local, *external]):
         yield
 

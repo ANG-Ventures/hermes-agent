@@ -280,7 +280,7 @@ def _stub_agent(session_id):
     agent = SimpleNamespace(
         enabled_toolsets=None, disabled_toolsets=None, session_id=session_id, _session_db=None,
         session_cwd=None, _emit_warning=lambda *_: None, _emit_status=lambda *_: None,
-        _emit_startup_warning=lambda *_: None,
+        _emit_startup_warning=lambda *_: None, _emit_notice=lambda *_: None,
     )
     from agent.agent_init import _GATEWAY_IDENTITY_PARAMS
     for ident in _GATEWAY_IDENTITY_PARAMS:

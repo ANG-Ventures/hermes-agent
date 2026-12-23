@@ -104,6 +104,34 @@ def caller_scope(bound: Optional[dict[str, Any]], label: str) -> Optional[dict[s
     return scope
 
 
+class SessionHistory:
+    def __init__(self, session_id: str, home: str,
+                 scrub: Callable[[list[tuple[str, str]]], list[tuple[str, str]]]) -> None:
+        self._scrub = scrub
+        self.session_id = session_id
+        self._scope = bound_scope(home, None)
+
+    def read(self, limit: int) -> tuple[tuple[str, str], ...]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Memory history limit must be between 1 and 100")
+        session_id = self.session_id
+        verified = caller_scope(self._scope, "memory history") if session_id else None
+        if verified is None:
+            return ()
+        from pathlib import Path
+        from persistence.conversation.messages import TranscriptRead
+        from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+
+        scope = profile_scope(home=Path(verified["hermes_home"]))
+        if not store_exists(scope):
+            return ()
+        with open_persistence_reader(scope.profile_dir) as reader:
+            rows = reader.messages.read_transcript(session_id, TranscriptRead(limit=limit, latest=True))
+            texts = [(row.role, row.content) for row in rows if row.role in ("user", "assistant")
+                     and isinstance(row.content, str) and not row.display_kind]
+        return tuple(self._scrub(texts))
+
+
 def _forget(pid: int, ref: weakref.ref) -> None:
     # Only this dead instance's own entry: once it is collected its id() can be reused by a new
     # provider whose claim already replaced the entry, and that claim must survive.
@@ -126,8 +154,13 @@ def _forget_no_weakref(pid: int, dead: weakref.ref) -> None:
 
 def claim_instance(provider: Any, home: Any, *, manager: Any = None) -> bool:
     """Record that ``provider`` (the instance) is bound to ``home``. False when another profile
-    already bound this same live instance, whatever the multiplex flag says (#146293).
+    already bound this same live instance — whatever the multiplex flag says (#146293).
     No-weakref instances can be tracked through a live manager that holds them.
+
+    Rebinding was only ever guarded on the multiplex flag, so a multi-profile host with
+    multiplexing off (WebUI, desktop, an embedding app) silently re-pointed an instance another
+    live agent was still using: cross-profile memory reads/writes with nothing logged. A
+    single-profile process names the same home on every claim, so it is unaffected.
 
     ``MemoryManager.initialize_all`` looks this up through the ``agent.memory_manager`` module
     global, so a host (hermes-webui) can wrap it there."""
@@ -156,7 +189,7 @@ def claim_instance(provider: Any, home: Any, *, manager: Any = None) -> bool:
             if manager is not None:
                 previous = _no_weakref_claims.get(pid)
                 live = [ref for ref in previous[1] if ref() is not None] if previous else []
-                if live and previous[0] != key:
+                if previous is not None and live and previous[0] != key:
                     logger.warning("Memory provider '%s' refused for profile home %r (%s): this same provider "
                                    "instance is already bound to %r; a provider must give every agent its own "
                                    "instance", getattr(provider, "name", "?"), str(home),
@@ -168,6 +201,31 @@ def claim_instance(provider: Any, home: Any, *, manager: Any = None) -> bool:
             return True
         _claims[pid] = (ref, key)
     return True
+
+
+def serves_caller(provider: Any, label: str) -> bool:
+    """False when ``provider`` (the instance) is bound to a profile other than the caller's: a
+    profile whose manager was refused this instance must get no service from it on any other
+    route either (the tools its plugin registered through ``ctx``), never the owner's store (#147659).
+    An instance nobody has claimed yet is not refused here; its manager's own checks still run."""
+    pid = id(provider)
+    with _claims_lock:
+        entry = _claims.get(pid)
+        owner = entry[1] if entry is not None and entry[0]() is provider else None
+    if owner is None:
+        return True
+    from agent.secret_scope import is_multiplex_active
+    from hermes_constants import get_hermes_home
+    multiplexed = is_multiplex_active()
+    caller_home = _explicit_caller_home()
+    if caller_home is None and multiplexed:
+        _refuse(label, "the caller names no profile on a process serving several", None, owner, multiplexed)
+        return False
+    caller_home = caller_home or str(get_hermes_home())
+    if _home_key(caller_home) == owner:
+        return True
+    _refuse(label, "the provider instance is bound to another profile", caller_home, owner, multiplexed)
+    return False
 
 
 def in_owner_home(bound: Optional[dict[str, Any]], fn: Callable[[], Any]) -> Callable[[], Any]:
