@@ -110,12 +110,12 @@ def _serves_routed_profile() -> bool:
     """True when this task runs for a profile other than the process's own (a HERMES_HOME override or a bound
     secret scope naming another home). Fails closed: an unreadable answer counts as routed."""
     try:
-        from agent.secret_scope import _SECRET_SCOPE
+        from agent.secret_scope import current_secret_scope_home
         from hermes_constants import get_routing_process_hermes_home, get_hermes_home_override, hermes_home_key
 
         own = hermes_home_key(get_routing_process_hermes_home())
-        bound = _SECRET_SCOPE.get()
-        if bound is not None and bound.profile_home and hermes_home_key(bound.profile_home) != own:
+        bound_home = current_secret_scope_home()
+        if bound_home and hermes_home_key(bound_home) != own:
             return True
         override = get_hermes_home_override()
         return override is not None and hermes_home_key(override) != own
