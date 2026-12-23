@@ -24,7 +24,7 @@ def test_ensure_checks_effective_service_binding_before_start(tmp_path, monkeypa
     from hermes_cli import gateway_runtime as runtime
     # Imported before HERMES_HOME points at the profile: the first import reads the config, which creates the
     # home's folders (upstream's conftest preloads it, the fork's does not).
-    import hermes_cli.gateway  # noqa: F401
+    import hermes_cli.gateway
     from hermes_cli.gateway_runtime_service import service_suffix
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)

@@ -24,7 +24,7 @@ def test_cli_session_store_is_the_gateway_store_and_opens_no_writer(monkeypatch)
 def test_kanban_worker_session_store_is_the_registry_handle_goals_reuse(monkeypatch):
     """Fork: a kanban worker writes its own transcript, through the one handle goals/loops/heartbeat acquire
     (a bare ``SessionDB()`` meant a second full open at startup)."""
-    import hermes_cli.goals as goals
+    from hermes_cli import goals
     import hermes_state_registry
 
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
