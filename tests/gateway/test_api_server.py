@@ -504,6 +504,27 @@ class TestCapabilitiesEndpoint:
 # ---------------------------------------------------------------------------
 
 
+class TestSkillsEndpoint:
+    @pytest.mark.asyncio
+    async def test_skills_lists_installed_skills_from_disk(self, adapter, tmp_path, monkeypatch):
+        """Unmocked scan: a patched ``find_all_skills`` accepts any arguments, which hid the
+        ``include_editorial`` TypeError that made this route answer 500."""
+        for name in ("hello", "hidden"):
+            skill_dir = tmp_path / "demo" / name
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                f"---\nname: {name}\ndescription: says {name}\n---\n# {name}\n", encoding="utf-8")
+        monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", tmp_path)
+        monkeypatch.setattr("tools.skills_tool._get_disabled_skill_names", lambda: {"hidden"})
+
+        async with TestClient(TestServer(_create_app(adapter))) as cli:
+            resp = await cli.get("/v1/skills")
+            assert resp.status == 200
+            data = await resp.json()
+        assert data == {"object": "list", "data": [
+            {"name": "hello", "description": "says hello", "category": "demo"}]}
+
+
 class TestToolsetsEndpoint:
     @pytest.mark.asyncio
     async def test_toolsets_returns_resolved_tools(self, adapter):
