@@ -1,12 +1,15 @@
 """``hermes kanban cost``: matched, session-id-only, unmatched and mid-turn model change (t_85db6ad8)."""
 
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
 from plugins.blackbox import store
 from plugins.blackbox.cost import compute_turn_cost
+from hermes_cli import kanban as kc
 from hermes_cli import kanban_cost
+from hermes_cli import kanban_db as kb
 
 CARD = "t_0000cafe"
 SONNET, OPUS = "claude-sonnet-4-5", "claude-opus-4-5"
@@ -20,11 +23,7 @@ def _usd(model, inp, out):
 @pytest.fixture
 def world(tmp_path):
     """One card, one profile store, an empty state.db; returns helpers that add runs, turns and calls."""
-    board = sqlite3.connect(":memory:")
-    board.row_factory = sqlite3.Row
-    board.executescript(
-        "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id, profile, outcome, started_at, ended_at, metadata);"
-        "CREATE TABLE task_events (task_id, run_id, kind);")
+    history, spawned_ids = [], set()
     home = tmp_path / "profiles" / "coder"
     (home / "blackbox").mkdir(parents=True)
     turns = sqlite3.connect(home / "blackbox" / "turns.db")
@@ -34,10 +33,10 @@ def world(tmp_path):
 
     class World:
         def run(self, run_id, start, metadata=None, spawned=True):
-            board.execute("INSERT INTO task_runs VALUES (?,?,?,?,?,?,?)",
-                          (run_id, CARD, "coder", "completed", start, start + 100, metadata))
+            history.append(SimpleNamespace(id=run_id, profile="coder", outcome="completed", started_at=start,
+                                           ended_at=start + 100, metadata=metadata))
             if spawned:
-                board.execute("INSERT INTO task_events VALUES (?,?,'spawned')", (CARD, run_id))
+                spawned_ids.add(run_id)
 
         def session(self, sid, start, first):
             state.execute("INSERT INTO sessions VALUES (?,?)", (sid, start))
@@ -59,10 +58,10 @@ def world(tmp_path):
             turns.commit()
 
         def cost(self):
-            return kanban_cost.card_cost(CARD, board, root=tmp_path, now=10_000)
+            return kanban_cost.card_cost(CARD, history, spawned_ids, root=tmp_path, now=10_000)
 
     yield World()
-    board.close(), turns.close(), state.close()
+    turns.close(), state.close()
 
 
 def test_matched_session_only_and_unmatched_runs(world):
@@ -88,7 +87,7 @@ def test_matched_session_only_and_unmatched_runs(world):
 
 
 def test_session_id_from_run_metadata_matches_a_turn_with_no_chat_id(world):
-    world.run(1, 1000, metadata='{"worker_session_id": "s9"}')
+    world.run(1, 1000, metadata={"worker_session_id": "s9"})
     world.turn("s9:a:1", 1001, "")
     world.call("s9:a:1", 1, 1001)
     assert world.cost()["runs"][0]["cost"]["usd"] == pytest.approx(_usd(SONNET, 1000, 100))
@@ -120,3 +119,12 @@ def test_no_match_at_all_is_never_zero_dollars(world):
     text = kanban_cost.render(CARD, world.cost())
     assert "total  unmatched (1/1 runs)" in text
     assert "$" not in text
+
+
+def test_cost_verb_reads_the_card_from_the_board(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="coder")
+    assert "no worker runs" in kc.run_slash(f"cost {tid}")
+    assert "is on no board" in kc.run_slash("cost t_nope0000")

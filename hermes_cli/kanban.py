@@ -1699,10 +1699,10 @@ def _show_recovered(args: argparse.Namespace, board: Optional[str]) -> Optional[
 def _cmd_cost(args: argparse.Namespace) -> int:
     from hermes_cli import kanban_cost
 
-    with kbc.connect_closing() as conn:
-        if not kb.SqliteRecordStore(conn).get_task(args.task_id):
-            return _err(f"no such task: {args.task_id}")
-        report = kanban_cost.card_cost(args.task_id, conn)
+    found = kb.read_card_runs(args.task_id)
+    if found is None:
+        return _err(f"no such task: {args.task_id}")
+    report = kanban_cost.card_cost(args.task_id, *found)
     print(kanban_cost.render(args.task_id, report))
     return 0
 

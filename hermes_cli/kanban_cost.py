@@ -8,7 +8,6 @@ with no call rows falls back to its stored row. Every database is opened ``mode=
 
 from __future__ import annotations
 
-import json
 import re
 import sqlite3
 import time
@@ -23,7 +22,7 @@ _SLACK_S = 10
 _TOKENS = ("input_tokens", "output_tokens", "cache_read", "cache_write")
 
 
-def _ro(path: Path) -> sqlite3.Connection:
+def _open_ledger(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
@@ -72,7 +71,7 @@ def _session_ids(home: Path, card: str, start: float, end: float) -> set[str]:
         return set()
     kickoff = re.compile(rf"\s*work kanban task {re.escape(card)}(?![0-9A-Za-z_])")
     found = set()
-    with closing(_ro(path)) as conn:
+    with closing(_open_ledger(path)) as conn:
         for row in conn.execute("SELECT id FROM sessions WHERE started_at BETWEEN ? AND ?", (start, end)):
             first = conn.execute(
                 "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
@@ -83,30 +82,24 @@ def _session_ids(home: Path, card: str, start: float, end: float) -> set[str]:
     return found
 
 
-def _read_runs(conn: sqlite3.Connection, card: str, now: float) -> list[dict]:
-    runs = [dict(r) for r in conn.execute(
-        "SELECT id, profile, outcome, started_at, ended_at, metadata FROM task_runs "
-        "WHERE task_id = ? ORDER BY started_at, id", (card,))]
-    spawned = {r[0] for r in conn.execute(
-        "SELECT run_id FROM task_events WHERE task_id = ? AND kind = 'spawned'", (card,))}
-    for run in runs:
-        run["spawned"] = run["id"] in spawned
-        try:
-            meta = json.loads(run.pop("metadata") or "{}")
-        except ValueError:
-            meta = {}
-        run["session_id"] = meta.get("worker_session_id") if isinstance(meta, dict) else None
-    workers = [r for r in runs if r["spawned"]]
+def _worker_runs(history: list, spawned: set[int], now: float) -> list[dict]:
+    """The runs that spawned a worker, each with its time window and recorded session id."""
+    workers = [r for r in history if r.id in spawned]
+    runs = []
     for i, run in enumerate(workers):
-        nxt = workers[i + 1]["started_at"] if i + 1 < len(workers) else now
-        run["window"] = (run["started_at"] - _SLACK_S, (run["ended_at"] or nxt) + _SLACK_S)
-    return workers
+        nxt = workers[i + 1].started_at if i + 1 < len(workers) else now
+        meta = run.metadata if isinstance(run.metadata, dict) else {}
+        runs.append({"id": run.id, "profile": run.profile, "outcome": run.outcome,
+                     "session_id": meta.get("worker_session_id"),
+                     "window": (run.started_at - _SLACK_S, (run.ended_at or nxt) + _SLACK_S)})
+    return runs
 
 
-def card_cost(card: str, conn: sqlite3.Connection, root: Path | None = None, now: float | None = None) -> dict:
+def card_cost(card: str, history: list, spawned: set[int], root: Path | None = None,
+              now: float | None = None) -> dict:
     """``{"runs": [run + bucket], "outside": bucket, "unreadable": [str]}`` for ``card``."""
     root = root or get_default_hermes_root()
-    runs = _read_runs(conn, card, now or time.time())
+    runs = _worker_runs(history, spawned, now or time.time())
     for run in runs:
         run["cost"] = _bucket()
     outside, unreadable, seen = _bucket(), [], set()
@@ -134,7 +127,7 @@ def card_cost(card: str, conn: sqlite3.Connection, root: Path | None = None, now
         if not path.is_file():
             continue
         try:
-            with closing(_ro(path)) as db:
+            with closing(_open_ledger(path)) as db:
                 turns: dict[str, dict | None] = {}  # turn_id -> run named by its session
                 for sid, run in sessions.get(profile, {}).items():
                     for table in ("turns", "turn_api_calls"):

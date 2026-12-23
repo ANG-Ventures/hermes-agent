@@ -25115,6 +25115,15 @@ def list_runs(
     return [Run.from_row(r) for r in rows]
 
 
+def read_card_runs(task_id: str) -> Optional[tuple[list[Run], set[int]]]:
+    """A card's runs and the ids of those that spawned a worker; None for no such card. Opens its own handle."""
+    with connect_closing() as conn:
+        if get_task(conn, task_id) is None:
+            return None
+        spawned = {e.run_id for e in list_events(conn, task_id) if e.kind == "spawned"}
+        return list_runs(conn, task_id), spawned
+
+
 def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:
     row = conn.execute("SELECT * FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
     return Run.from_row(row) if row else None
