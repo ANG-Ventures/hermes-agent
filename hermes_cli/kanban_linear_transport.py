@@ -98,6 +98,7 @@ NATIVE_RELATIONS_FIRST = 50
 _NATIVE_OBSERVATION = ("query IssueNativeObservation($id: String!) { issue(id: $id) { id archivedAt team { id }"
                        f" state {{ id name }} inverseRelations(first: {NATIVE_RELATIONS_FIRST}) {{ nodes {{ id type"
                        " issue { id team { id } state { type } } relatedIssue { id team { id } } } pageInfo { hasNextPage } } } }")
+CARD_STATUSES = eg.STATUSES   # what a card record may carry: recovery and the stage reader read back what is sent
 NATIVE_BLOCKS = "blocks"
 NATIVE_NON_BLOCK_TYPES = frozenset({"duplicate", "related", "similar"})   # never read as a block
 DOCS = {
@@ -248,8 +249,9 @@ def egress_refusal(rev: lo.Revision, *, texts: bool = True, real_text: bool = Fa
             if texts:
                 _project("title", st.get("title"), real_text, released=released)
                 _project("body", st.get("body"), real_text, large=large, released=released)
-            if st.get("status") not in eg.STATUSES:
-                raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+            refused = eg.status_refusal(st.get("status"))
+            if refused:
+                raise TransportRefused(refused)
         elif rev.kind == "comment":
             _project("comment", st.get("body"), real_text, released=released)
             if attribution_on:
@@ -1461,8 +1463,9 @@ class LinearTransport:
         released = self._released("card", rev.key)
         title = _project("title", wt, self.real_text, released=released)
         body = _project("body", wb, self.real_text, large=self.large, released=released)
-        if st["status"] not in eg.STATUSES:
-            raise TransportRefused(f"egress:{eg.STATUS_UNAPPROVED}:status")
+        refused = eg.status_refusal(st["status"])
+        if refused:
+            raise TransportRefused(refused)
         iid = linear_id(rev.remote_id)
         issue = self._issue(iid)
         if self.large and issue is not None:

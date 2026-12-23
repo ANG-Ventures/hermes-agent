@@ -11,6 +11,7 @@ import errno
 import fnmatch
 import hashlib
 import itertools
+import inspect
 import json
 import logging
 import os
@@ -4007,18 +4008,18 @@ def stranded(git,d,extra=()):
  if not git(d,'rev-list','--tags','--not','--remotes').strip(): return ''
  seen=set()
  for r in git(d,'remote').split():
-  try: seen|={tuple(l.split('\t')) for l in git(d,'ls-remote','--tags',r).splitlines()}
+  try: seen|={tuple(l.split('\t')) for l in git(d,'ls-remote','--tags','--',r).splitlines()}
   except Exception: raise RuntimeError('remote tags unreadable: stranded work unknown')
  own=[n for s,n in (l.split(' ',1) for l in git(d,'for-each-ref','--format=%(objectname) %(refname)','refs/tags').splitlines()) if (s,n) not in seen]
  if own and git(d,'rev-list',*own,'--not','--remotes').strip(): return 'local commits not on any remote'
  return ''
 '''
 
-# The remote deleter's proof, shipped as ONE argv over ssh. Linux caps one argv string at MAX_ARG_STRLEN
+# The hand-over probe's proof (kanban_worktree_port.probe_clone), shipped as ONE argv over ssh. It answers, it
+# never removes: removal goes by git_hold below. Linux caps one argv string at MAX_ARG_STRLEN
 # (128 KiB); the test pins it < 8 KB so it stays reviewable (t_f47e4e3f: a 64 KB argv ran on ace-media, ci-box and
 # fleet-nas; the fleet-nas seccomp note is middlewared's cron exec filter, not an argv length limit).
-# Only independently durable CLEAN repositories (or an empty dir) may be removed remotely. Untracked
-# scratch/dirty work is held, never mistaken for the Studio's empty copy of the same path. Dirt that is
+# Only independently durable CLEAN repositories (or an empty dir) pass. Dirt that is
 # all residue (R/F == _RESIDUE_DIRS/_RESIDUE_FILES, untracked or ignored, no hidden-edit flag) is clean.
 # HEAD durability (t_3af8cae9, t_f47e4e3f): the clone must have no alternates, grafts, refs/replace, shallow file
 # or partial-clone setting, and EVERY remote's effective url must be GitHub (G; never shallow, cannot borrow this
@@ -4030,14 +4031,11 @@ def stranded(git,d,extra=()):
 # (hermes-home advertises ~1,200; fetching them all cost 6 s of 12).
 # Refuse, don't model: those shapes change what rev-list calls an ancestor (Prism 4ad6b4e63f59, 051b2f1f71e3).
 # A refs/replace ref holds even at an exact tip: its target may live only here (Prism b6d2f9d152e3).
-# Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists; before the delete, a process
-# whose cwd is in the tree (/proc, else lsof; one another account owns is not visible; no cwd read at all = held).
+# Also held (t_343105f1): any submodule; a checkout whose linked worktree still exists.
 # Also held (t_e115e535): a rebase, am or autostash merge in progress (no ref names its autostash); a core.worktree
 # that points elsewhere (status then never looks at this tree); a ref to a blob or tree (N: rev-list skips it) that no
-# remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
-# /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
-# caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
-_REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
+# remote advertises.
+_REMOTE_PROOF = r'''import os,sys,subprocess,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
 from pathlib import Path
@@ -4057,12 +4055,12 @@ def git(repo,*args,i=None):
   if t:raise E('unsupported:'+k)
  n=git(d,'remote').split();w=''
  for r in n:
-  if not git(d,'ls-remote','--get-url',r).startswith(G):raise E('unsupported:remote_not_github')
+  if not git(d,'ls-remote','--get-url','--',r).startswith(G):raise E('unsupported:remote_not_github')
  T=set(git(d,'rev-list','--no-walk','--exclude=refs/remotes/*','--all').split());K=set()
  N={x[2]for x in(l.split(' ',3)for l in git(d,'for-each-ref','--format=%(objecttype) %(*objecttype) %(objectname) %(refname)').split('\n')if l)if'commit'not in x[:2]and not x[3].startswith('refs/remotes/')}
  for r in n:
   try:
-   a=[l.split('\t')for l in git(d,'ls-remote',r).splitlines()]
+   a=[l.split('\t')for l in git(d,'ls-remote','--',r).splitlines()]
    K|=T&{s for s,_ in a};N-={s for s,_ in a}
    if not N and T<=K:return 1
    m=[s for s,x in a if x.startswith('refs/heads/')]
@@ -4070,7 +4068,7 @@ def git(repo,*args,i=None):
    c=0
    for t in([],[s for s,x in a if x=='HEAD'],m):
     t=sorted(set(t)-k)
-    if t:git(d,'fetch','-q','--no-tags','--no-write-fetch-head',r,*t);k|=set(t)
+    if t:git(d,'fetch','-q','--no-tags','--no-write-fetch-head','--',r,*t);k|=set(t)
     elif c:continue
     c=1;K|=k
     if K and git(d,'rev-list','--count','--stdin',i=''.join(s+'\n'for s in[*T,*('^'+s for s in K)]))=='0\n'and not N:return 1
@@ -4115,45 +4113,9 @@ def prove(d):
  for f in d.iterdir():
   if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
   prove(f)
-def unq(l):
- if l[:1]!=b'"':return l
- try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
- except Exception:return l.strip(b'"')
-def lent(p):
- for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
-  for s in('*/','*/*/','*/*/*/'):
-   A=[*w.glob(s+'objects/info/alternates'),*w.glob(s+'.git/objects/info/alternates')]
-   for g in w.glob(s+'.git'):
-    if not g.is_file():continue
-    try:
-     D=g.parent/os.fsdecode(g.read_bytes())[8:].rstrip('\r\n')
-     if os.path.isfile(D/'commondir'):D/=os.fsdecode((D/'commondir').read_bytes()).rstrip('\r\n')
-    except FileNotFoundError:continue
-    a=D/'objects/info/alternates'
-    if os.path.exists(a):A.append(a)
-   for a in A:
-    try:L=[os.fsdecode(unq(l))for l in a.read_bytes().split(b'\n')]
-    except FileNotFoundError:continue
-    if any((os.path.realpath(a.parents[1]/l)+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
-def busy(p):
- c=[]
- if os.path.isdir('/proc/self'):
-  for x in os.listdir('/proc'):
-   try:
-    if x.isdigit():c.append(os.readlink('/proc/'+x+'/cwd'))
-   except OSError:pass
- else:c=[l[1:] for l in os.fsdecode(subprocess.run(['lsof','-w','-d','cwd','-Fn'],capture_output=True,timeout=12).stdout).splitlines() if l[:2]=='n/']
- if not c:raise E('live process check failed')
- if any((x+'/').startswith(str(p)+'/') for x in c):raise E('a live process works in this tree')
 try:
  prove(p)
- if sys.argv[2:]==['check']:
-  print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
-  sys.exit(0)
- lent(p)
- busy(p)
- shutil.rmtree(p)
- print('removed')
+ print(git(p,'rev-parse','HEAD').strip() if (p/'.git').is_dir() else '')
 except Exception as e:
  print(str(e),file=sys.stderr); sys.exit(13)
 '''
@@ -4162,10 +4124,11 @@ except Exception as e:
 def git_hold(root):
     """Why ``root`` holds git data (or cannot be read to tell), else None. Reads file names only.
 
-    The rule for every removal on this host (operator ruling on t_75cd16e1): a tree with any git data stays,
+    The rule for every removal (operator ruling on t_75cd16e1): a tree with any git data stays,
     pushed or not, and no git command runs in it to decide that. A proof built on git both missed work (side
     branches, tags, stashes) and ran programs the checkout names (fsmonitor, a filter, a remote called
-    ``--upload-pack=...``). Same rule as hermes-home scripts/worker-host-scratch-retention.py."""
+    ``--upload-pack=...``). Same rule as hermes-home scripts/worker-host-scratch-retention.py. Pool hosts
+    run this function's source: use nothing but os and builtins."""
     def fail(exc):
         raise exc
 
@@ -4186,6 +4149,49 @@ def git_hold(root):
     return None
 
 
+# The pool-host deleter, one argv over ssh: the same git_hold, then empty directories only. Any file, link or
+# socket holds the tree (nothing on that host has saved it), and rmdir cannot remove what it did not expect.
+_REMOTE_REMOVE = "import os, subprocess, sys\n" + inspect.getsource(git_hold) + r'''
+def busy(p):
+    cwds = []
+    if os.path.isdir('/proc/self'):
+        for x in os.listdir('/proc'):
+            try:
+                if x.isdigit():
+                    cwds.append(os.readlink('/proc/' + x + '/cwd'))
+            except OSError:
+                pass
+    else:
+        out = subprocess.run(['lsof', '-w', '-d', 'cwd', '-Fn'], capture_output=True, timeout=12).stdout
+        cwds = [l[1:] for l in os.fsdecode(out).splitlines() if l[:2] == 'n/']
+    if not cwds:
+        return 'live process check failed'
+    if any((c + '/').startswith(p + '/') for c in cwds):
+        return 'a live process works in this tree'
+
+p = sys.argv[1]
+if not os.path.isabs(p) or os.path.realpath(p) != p:
+    sys.exit(12)
+if not os.path.lexists(p):
+    sys.exit(0)
+try:
+    held = git_hold(p)
+    if not held and any(files or any(os.path.islink(os.path.join(d, x)) for x in dirs) for d, dirs, files in os.walk(p)):
+        held = 'unpreserved scratch files'
+    held = held or busy(p)
+    if not held:
+        for _d, dirs, _files, fd in os.fwalk(p, topdown=False):  # by handle: a parent swapped for a link leads nowhere
+            for x in dirs:
+                os.rmdir(x, dir_fd=fd)
+        os.rmdir(p)
+except Exception as exc:
+    held = f'removal failed: {exc}'
+if held:
+    print(held, file=sys.stderr)
+    sys.exit(13)
+'''
+
+
 def local_hold(workspace):
     """:func:`git_hold`, plus files here that a repository ABOVE the tree tracks. Only that second question asks
     git, in a tree already known to hold no git data, so git reads nothing the workspace supplies."""
@@ -4193,10 +4199,11 @@ def local_hold(workspace):
         "an enclosing repository tracks files here" if _repos(workspace) else None)
 
 
-def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, remote_root=None, reclaimed=None):
+def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, reclaimed=None):
     """The only Kanban directory deleter: inspect the exact target, then remove.
 
-    A local tree that holds any git data is kept (:func:`local_hold`); an operator removes it by hand.
+    A tree that holds any git data is kept, here (:func:`local_hold`) and on a pool host (``_REMOTE_REMOVE``);
+    an operator removes it by hand.
     Board hard-delete may remove only empty workspace/attachment storage. Archive
     a board with retained work instead: deleting its recovery artifacts would
     defeat survivorship.
@@ -4223,8 +4230,7 @@ def remove_workspace_dir(conn, task_id, path, *, board=False, remote_host=None, 
             import shlex
             from hermes_cli.kanban_worker_pool import _ssh_argv
             proc = subprocess.run(
-                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_PROOF) + ' ' + shlex.quote(str(path))
-                          + (' ' + shlex.quote(remote_root) if remote_root else '')),
+                _ssh_argv(remote_host, 'python3 -c ' + shlex.quote(_REMOTE_REMOVE) + ' ' + shlex.quote(str(path))),
                 capture_output=True, text=True, encoding="utf-8", timeout=60, stdin=subprocess.DEVNULL,
                 cwd=_ext.neutral_cwd(),
             )

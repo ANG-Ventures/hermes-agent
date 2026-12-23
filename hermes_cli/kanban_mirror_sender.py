@@ -61,7 +61,7 @@ from hermes_cli import linear_client as lc
 LINEAR_API_URL, LINEAR_TOKEN_URL = "https://api.linear.app/graphql", "https://api.linear.app/oauth/token"
 ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TEAM_ID = (
     "KANBAN_MIRROR_CLIENT_ID", "KANBAN_MIRROR_CLIENT_SECRET", "KANBAN_MIRROR_TEAM_ID")
-STATE_NAMES = ("Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
+STATE_NAMES = ("Backlog", "Triage", "Todo", "Scheduled", "Ready", "Running", "Blocked", "Review", "Done", "Archived")
 # The measured contract: quotas, bounds, page sizes. Complexity estimates follow Linear's model (1 per
 # object, 0.1 per field, connections times ``first``); a reply's X-Complexity replaces the estimate.
 # Egress caps bodies (8,000) and comments (4,000) far below Linear's 250,000 / 100,000: no cut needed.

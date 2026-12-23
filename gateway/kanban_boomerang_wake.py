@@ -3367,8 +3367,12 @@ def _live_agent(runner: Any, session_key: str) -> tuple:
 def _db_parent(runner: Any, home: Any) -> Any:
     """Route-only parent when no live agent exists (``no_live_parent``): an AIAgent on the gateway's
     runtime for the home session. It carries no transcript: its child runs fresh on the written
-    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride."""
+    brief (t_cbd87e59, the history fold is deleted); only the lane, model, chain and filters ride.
+    A flagship session's model is swapped for the ``opus`` slot (``cold_route``, t_fdefac57). With no
+    usable Opus lane the parent keeps the home route and ``_cold_refusal`` says why: the dispatcher
+    runs an operator override off it, and never the parent's own model."""
     from run_agent import AIAgent
+    from gateway.kanban_wake_child_route import NoColdLane, cold_route
     from gateway.run_config_loaders import provider_routing_agent_kwargs
 
     # Fail closed on an unreadable provider_routing: building the parent anyway would send the
@@ -3381,17 +3385,24 @@ def _db_parent(runner: Any, home: Any) -> Any:
     model, runtime = runner._resolve_session_agent_runtime(
         source=home.origin, session_key=home.session_key, background=True,
     )
+    home_provider, refusal, chain = runtime.get("provider"), None, runner._refresh_fallback_model()
+    try:
+        model, runtime, chain = cold_route(model, runtime, chain, getattr(runner, "_provider_routing", None))
+    except NoColdLane as exc:
+        refusal = str(exc)
     kw = dict(runtime)
     kw.pop("_fallback_notice", None)
     # The runtime kwargs carry no model unless a fallback route chose one; without it the child's
     # every turn sent model="" (400, puppet lane 2026-10-24). Same precedence as a gateway turn.
     kw["model"] = model
-    kw["fallback_model"] = runner._refresh_fallback_model()
+    kw["fallback_model"] = chain
     # The same routing filters a live gateway turn builds its agent with; the child inherits them.
     kw.update(provider_routing_agent_kwargs(getattr(runner, "_provider_routing", None) or {}))
     agent = AIAgent(**kw, session_id=getattr(home, "session_id", None), quiet_mode=True,
                     skip_memory=True, skip_context_files=True)
     agent._boomerang_route_source = "session-rehydrated"
+    agent._wake_home_provider = home_provider   # the lane an override's bare model is read against
+    agent._cold_refusal = refusal
     return agent
 
 
@@ -3515,6 +3526,8 @@ def _run_child_delegate(parent: Any, goal: str, mode: str) -> tuple:
     if status == "interrupted" and str(final or "").startswith(EXPLICIT_STOP_PREFIX):
         return status, final   # t_cc0f520a: an explicit stop of this child ends it; no fallback child
     why = _first_line(final, 160) if str(final or "").strip() else "empty final message"
+    if getattr(parent, "_cold_refusal", None):
+        return status, final   # t_fdefac57: no parent route to rerun on (a flagship with no Opus lane)
     if status != "failed":
         why = f"{status}: {why}"
     from gateway.kanban_wake_child_route import shown
@@ -3921,7 +3934,8 @@ def _wake_route(entry: dict, parent: Any, routing: Any = None) -> Optional[dict]
     try:
         value, source = _wcr.requested(entry.get("wake_model"), sids)
         label = _wcr.shown(value)
-        out.update(_wcr.resolve_route(value, getattr(parent, "provider", None), source=source or "",
+        lane = getattr(parent, "_wake_home_provider", None) or getattr(parent, "provider", None)
+        out.update(_wcr.resolve_route(value, lane, source=source or "",
                                       task_id=str(entry.get("task_id") or ""), parent=parent,
                                       live_routing=routing) or {})
     except Exception as exc:
@@ -4008,6 +4022,9 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
     try:
         parent, mode = await parent_resolver(runner, entry)
         route = await asyncio.to_thread(_wake_route, entry, parent, getattr(runner, "_provider_routing", None))
+        refusal = getattr(parent, "_cold_refusal", None)
+        if refusal and not (route and route.get("model")):   # t_fdefac57: only an override may run this wake
+            raise RuntimeError(refusal)
         if route and route.get("unusable"):   # t_54bbaca0: the parent runs it; the home is told why
             extra["wake_model_fallback"] = route.pop("unusable")
             route = route if (route.get("model") or route.get("effort")) else None
