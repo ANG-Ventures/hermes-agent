@@ -78,6 +78,7 @@ def _preparing(runner, received):
 
     async def handler(event):
         received.append(event)
+        event._goal_execution_started = True                # what the real turn runner sets as it starts
 
     adapter.set_message_handler(handler)
     runner._delivery_adapter_for = lambda s: adapter
