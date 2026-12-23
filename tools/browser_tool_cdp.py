@@ -73,7 +73,7 @@ def _get_cdp_override_raw() -> str:
     lease = override_url()   # the identity lease browser_navigate selected (t_ce9bd5a3); never from env
     if lease:
         return lease   # DEAD_URL once its child exited: fail closed, never the configured CDP (52ec81c4713e)
-    from tools.browser_session_cdp import env_cdp_url, live_cdp_override  # /browser connect publishes there
+    from browser.session_cdp import env_cdp_url, live_cdp_override  # /browser connect publishes there
     return live_cdp_override() or env_cdp_url() or _origin()._browser_cfg("cdp_url", "", lambda v: str(v or "").strip(), "browser.cdp_url from config")
 
 
@@ -91,7 +91,7 @@ def _get_dialog_policy_config() -> Tuple[str, float]:
     """Read ``browser.dialog_policy`` + ``browser.dialog_timeout_s``; supervisor defaults when absent/invalid."""
     _bt = _origin()
     # Deferred so browser_tool imports in minimal environments.
-    from tools.browser_supervisor_dialogs import DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, _VALID_POLICIES
+    from browser.supervisor_dialogs import DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, _VALID_POLICIES
     policy, timeout_s = DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S
     try:
         from hermes_cli.config import read_raw_config
@@ -137,7 +137,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
     if _placed_loopback(cdp_url):
         return  # the endpoint is on the worker's pool host; a supervisor here would dial our own loopback
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         policy, timeout_s = _get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(task_id=task_id, cdp_url=cdp_url, dialog_policy=policy, dialog_timeout_s=timeout_s)
     except Exception as exc:
@@ -147,7 +147,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
 def _stop_cdp_supervisor(task_id: str) -> None:
     """Stop the CDP supervisor for ``task_id`` if one exists. No-op otherwise."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop(task_id)
     except Exception as exc:
         _origin().logger.debug("CDP supervisor stop for task=%s failed (non-fatal): %s", task_id, exc)

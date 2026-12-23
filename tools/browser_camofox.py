@@ -98,7 +98,7 @@ def is_camofox_mode() -> bool:
     written, a set ``CAMOFOX_URL`` still activates Camofox). A CDP override (a live
     ``/browser connect``, the ``BROWSER_CDP_URL`` env or ``browser.cdp_url``, same precedence as ``browser_tool_cdp._get_cdp_override()``) wins.
     """
-    from tools.browser_session_cdp import live_cdp_override  # /browser connect no longer writes the env
+    from browser.session_cdp import live_cdp_override  # /browser connect no longer writes the env
     if live_cdp_override() or os.getenv("BROWSER_CDP_URL", "").strip() or _config_cdp_url():
         return False
     from tools import browser_lease

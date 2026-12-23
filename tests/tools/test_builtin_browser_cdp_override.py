@@ -207,7 +207,7 @@ class TestCDPSupervisorTimeoutRedaction:
     def _make_timed_out_supervisor(self, cdp_url: str):
         """Return a CDPSupervisor whose start() will time out immediately."""
         import threading
-        from tools.browser_supervisor import CDPSupervisor
+        from browser.supervisor import CDPSupervisor
 
         sup = CDPSupervisor.__new__(CDPSupervisor)
         sup.task_id = "test-task"
@@ -273,7 +273,7 @@ class TestCDPSupervisorStartErrorRedaction:
         exactly as the real supervisor loop does on a first-connect failure.
         """
         import threading
-        from tools.browser_supervisor import CDPSupervisor
+        from browser.supervisor import CDPSupervisor
 
         sup = CDPSupervisor.__new__(CDPSupervisor)
         sup.task_id = "test-task"
@@ -330,14 +330,14 @@ class TestRedactCdpErrorText:
     """The supervisor's error-text chokepoint masks credentials, keeps context."""
 
     def test_masks_query_token_in_exception(self):
-        from tools.browser_supervisor import _redact_cdp_error_text
+        from browser.supervisor import _redact_cdp_error_text
 
         err = ConnectionError("connect wss://h/x?token=leak-me failed")
         out = _redact_cdp_error_text(err)
         assert "leak-me" not in out
 
     def test_preserves_non_secret_context(self):
-        from tools.browser_supervisor import _redact_cdp_error_text
+        from browser.supervisor import _redact_cdp_error_text
 
         err = ConnectionError("connect ws://127.0.0.1:9222/x failed: refused")
         out = _redact_cdp_error_text(err)

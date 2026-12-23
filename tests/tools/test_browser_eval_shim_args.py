@@ -10,6 +10,7 @@ import json
 import pkgutil
 
 import tools
+from hermes_agent.compat.moves import MOVES
 from tools import browser_tool_session as bt_session
 
 _SCRIPT = "JSON.stringify(\n  [...document.images].map(i => i.src)\n)"
@@ -63,7 +64,8 @@ def test_bundled_js_eval_payload_constants_are_single_line():
     ``_GET_IMAGES_JS`` and any future payload handed to the CLI ``eval`` as one argv element."""
     seen = []
     for mod_info in pkgutil.iter_modules(tools.__path__):
-        if not mod_info.name.startswith("browser_"):
+        # A stub left at an old path only forwards to ``browser/``; tests refuse to import it.
+        if not mod_info.name.startswith("browser_") or f"tools.{mod_info.name}" in MOVES:
             continue
         module = importlib.import_module(f"tools.{mod_info.name}")
         for name, value in vars(module).items():

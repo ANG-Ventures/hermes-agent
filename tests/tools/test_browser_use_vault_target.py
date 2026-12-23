@@ -18,7 +18,7 @@ def test_browser_use_origin_probe_does_not_search_other_tabs():
 @pytest.fixture
 def target_route(monkeypatch):
     from tools import browser_use_target as target
-    from tools import browser_supervisor as sup
+    from browser import supervisor as sup
     monkeypatch.setattr(target, "_routes", {})
     monkeypatch.setattr(bu, "is_browser_use_cli_mode", lambda: True)
     monkeypatch.setattr("tools.browser_tool_cdp._resolve_cdp_override", lambda url: url)
@@ -117,7 +117,7 @@ def test_route_change_during_target_probe_refuses_before_secret_access(target_ro
 @pytest.mark.parametrize("cleanup", ["error", "timeout", "stalled"])
 def test_evaluation_success_is_not_overridden_or_delayed_by_detach(monkeypatch, cleanup):
     import asyncio
-    from tools import browser_supervisor as sup
+    from browser import supervisor as sup
 
     supervisor = sup.CDPSupervisor("cleanup-test", "ws://synthetic")
     supervisor._active = True
@@ -158,7 +158,7 @@ def test_evaluation_success_is_not_overridden_or_delayed_by_detach(monkeypatch, 
     monkeypatch.setattr(supervisor, "_cdp", cdp)
     monkeypatch.setattr(sup, "_schedule", schedule)
     result = supervisor.evaluate_runtime("synthetic-write", target_id="login")
-    assert result == {"ok": True, "result": "filled", "result_type": "string"}
+    assert result == {"ok": True, "result": "filled", "result_type": "string", "document": 0}
     assert calls.count("Runtime.evaluate") == 1
     assert "Target.detachFromTarget" in calls
 
@@ -189,7 +189,8 @@ def test_selected_probe_uses_named_route_and_fixed_argv(monkeypatch):
     assert "PYTHONPATH" not in seen[0][1]["env"]
     assert all(isinstance(root, str) for root in json.loads(seen[0][0][4]))
     # The lease token rides the probe's stdin, never its argv.
-    assert json.loads(seen[0][1]["input"]) == {"meta": "lease_check", "token": "synthetic-lease-token"}
+    assert json.loads(seen[0][1]["input"]) == {"meta": "lease_check", "token": "synthetic-lease-token",
+                                                  "owner": "default"}
     assert not any("synthetic-lease-token" in arg for arg in seen[0][0])
 
 
@@ -213,7 +214,7 @@ def test_supervisor_pinned_wire_ignores_blank_initial_tab(monkeypatch):
     import asyncio
     import threading
     import websockets
-    from tools.browser_supervisor import CDPSupervisor
+    from browser.supervisor import CDPSupervisor
 
     ready = threading.Event()
     state = {"closed": False, "writes": []}

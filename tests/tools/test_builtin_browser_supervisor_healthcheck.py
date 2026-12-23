@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import browser_supervisor as bs
+from browser import supervisor as bs
 
 
 class _FakeLoop:

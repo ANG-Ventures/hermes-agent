@@ -331,7 +331,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value='{"success": true, "data": {}}'))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"):
             bt_session._run_browser_command("task1", "snapshot", [], _engine_override="auto")
 
@@ -379,7 +379,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value=mock_stdout))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_session._needs_chromium_sandbox_bypass", return_value=True), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"), \
              patch.dict(os.environ, {}, clear=False):
@@ -438,7 +438,7 @@ class TestEngineOverride:
                  __enter__=MagicMock(return_value=MagicMock(read=MagicMock(return_value=mock_stdout))),
                  __exit__=MagicMock(return_value=False),
              ))), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("tools.browser_tool_lifecycle._write_owner_pid"):
             bt_session._run_browser_command("task::local", "snapshot", [])
 
@@ -565,7 +565,7 @@ class TestLightpandaSessionCreation:
         monkeypatch.setattr(bt, "_is_browser_use_cli_mode", lambda: bu_mode)
         monkeypatch.setattr("tools.browser_tool_lightpanda_fallback._using_lightpanda_engine", lambda: True)
         monkeypatch.setattr(bt_cloud, "_is_local_backend", lambda: local_backend)
-        monkeypatch.setattr("tools.browser_lightpanda.launch_lightpanda", fake_launch)
+        monkeypatch.setattr("browser.lightpanda.launch_lightpanda", fake_launch)
         return bt, calls
 
     def test_spawns_lightpanda_in_browser_use_mode(self, monkeypatch):
@@ -627,13 +627,13 @@ class TestLightpandaSessionLifecycle:
 
     def test_dead_process_is_detected(self, monkeypatch):
         info = self._seed()
-        monkeypatch.setattr("tools.browser_lightpanda.get_server", lambda name: None)
+        monkeypatch.setattr("browser.lightpanda.get_server", lambda name: None)
         assert bt_session._local_backend_process_dead(info) is True
         monkeypatch.setattr(
-            "tools.browser_lightpanda.get_server", lambda name: _FakeServer(alive=False)
+            "browser.lightpanda.get_server", lambda name: _FakeServer(alive=False)
         )
         assert bt_session._local_backend_process_dead(info) is True
-        monkeypatch.setattr("tools.browser_lightpanda.get_server", lambda name: _FakeServer())
+        monkeypatch.setattr("browser.lightpanda.get_server", lambda name: _FakeServer())
         assert bt_session._local_backend_process_dead(info) is False
         assert bt_session._local_backend_process_dead({"features": {"local": True}}) is False
 
@@ -657,7 +657,7 @@ class TestLightpandaSessionLifecycle:
             bt, "_browser_session_backend",
             lambda key: MagicMock(ensure_healthy=lambda: True),
         )
-        monkeypatch.setattr("tools.browser_lightpanda.get_server", lambda name: None)
+        monkeypatch.setattr("browser.lightpanda.get_server", lambda name: None)
         monkeypatch.setattr(bt_lifecycle, "_cleanup_single_browser_session", fake_cleanup)
         monkeypatch.setattr("tools.browser_tool_cdp._get_cdp_override", lambda: "")
         monkeypatch.setattr(bt_cloud, "_get_cloud_provider", lambda: None)
@@ -678,7 +678,7 @@ class TestLightpandaSessionLifecycle:
         bt = self.bt
         self._seed()
         stopped = []
-        monkeypatch.setattr("tools.browser_lightpanda.stop_lightpanda", stopped.append)
+        monkeypatch.setattr("browser.lightpanda.stop_lightpanda", stopped.append)
         with patch("tools.browser_tool._maybe_stop_recording"), \
              patch("tools.browser_tool_session._run_browser_command") as run, \
              patch("tools.browser_tool.os.path.exists", return_value=False):
@@ -691,7 +691,7 @@ class TestLightpandaSessionLifecycle:
     def test_emergency_cleanup_stops_all_lightpanda(self, monkeypatch):
         bt = self.bt
         bt._cleanup_done = False
-        with patch("tools.browser_lightpanda.stop_all_lightpanda") as stop_all, \
+        with patch("browser.lightpanda.stop_all_lightpanda") as stop_all, \
              patch("tools.browser_tool_real_profile._terminate_real_profile_chrome"), \
              patch("tools.browser_tool_lifecycle.cleanup_all_browsers"), \
              patch("tools.browser_tool_lifecycle._reap_orphaned_browser_sessions"):
@@ -699,7 +699,7 @@ class TestLightpandaSessionLifecycle:
         stop_all.assert_called_once()
 
     def test_orphan_reaper_sweeps_lightpanda_records(self, tmp_path):
-        with patch("tools.browser_lightpanda.reap_orphaned_lightpanda") as reap, \
+        with patch("browser.lightpanda.reap_orphaned_lightpanda") as reap, \
              patch("tools.browser_tool._socket_safe_tmpdir", return_value=str(tmp_path)):
             bt_lifecycle._reap_orphaned_browser_sessions()
         reap.assert_called_once()
@@ -707,7 +707,7 @@ class TestLightpandaSessionLifecycle:
     def test_orphan_reaper_survives_non_dict_record(self, tmp_path, monkeypatch):
         """A parseable-but-non-object state file is swept like an unreadable one —
         never an AttributeError that wedges the reaper."""
-        from tools import browser_lightpanda
+        from browser import lightpanda as browser_lightpanda
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         state_dir = browser_lightpanda._state_dir()
         bad = state_dir / "broken.json"

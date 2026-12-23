@@ -64,7 +64,7 @@ def _best_effort(label: str, fn) -> None:
 
 
 def _stop_all_lightpanda() -> None:
-    from tools.browser_lightpanda import stop_all_lightpanda
+    from browser.lightpanda import stop_all_lightpanda
     stop_all_lightpanda()
 
 
@@ -309,7 +309,7 @@ def _terminate_verified_daemon(daemon_pid: int, session_name: str, log) -> bool:
     between check and kill is refused); False (logged via ``log``) when no fingerprint.
     Raises on OS errors."""
     from gateway.status import get_process_start_time
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     daemon_start = get_process_start_time(daemon_pid)
     if daemon_start is None:
         log("Refusing to reap browser daemon PID %d (session %s): no start-time fingerprint available",
@@ -382,7 +382,7 @@ def _reap_orphaned_browser_sessions():
     # Lightpanda servers keep their own records (no socket dir); sweep them with the
     # same owner-liveness rule BEFORE the daemon scan, which may return early.
     def _reap_lp():
-        from tools.browser_lightpanda import reap_orphaned_lightpanda
+        from browser.lightpanda import reap_orphaned_lightpanda
         reap_orphaned_lightpanda()
     _best_effort("Lightpanda orphan reap", _reap_lp)
 
@@ -725,7 +725,7 @@ def _cleanup_single_browser_session(task_id: str) -> None:
     # accept one and would make _get_session_info() renew the session mid-cleanup.
     if (session_info.get("features") or {}).get("lightpanda"):
         try:
-            from tools.browser_lightpanda import stop_lightpanda
+            from browser.lightpanda import stop_lightpanda
             stop_lightpanda(session_info.get("session_name", ""))
         except Exception as e:
             _bt.logger.warning("lightpanda stop failed for task %s: %s", task_id, e)
@@ -752,7 +752,7 @@ def cleanup_all_browsers() -> None:
         cleanup_browser(task_id)
 
     try:  # tear down CDP supervisors so background threads exit
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass
