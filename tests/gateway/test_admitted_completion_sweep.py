@@ -20,7 +20,7 @@ from tests.gateway.test_completion_delivery import (
     _seed_json_outbox,
     isolated_registry,  # noqa: F401 — autouse fixture for real temp storage
 )
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 
 KEY = "agent:main:telegram:dm:12345:678"
 
@@ -401,7 +401,7 @@ def _batch_wake_event(event_id):
 
 
 def test_rendered_BATCH_wake_is_confirmed(tmp_path):
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     from hermes_state import SessionDB
     evt = _batch_wake_event("deleg_x:terminal:g1")
     text = _format_async_delegation(evt)
@@ -414,7 +414,7 @@ def test_rendered_BATCH_wake_is_confirmed(tmp_path):
 
 
 def test_parked_batch_wake_is_seen():
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     evt = _batch_wake_event("deleg_x:terminal:g1")
     ev = SimpleNamespace(text=_format_async_delegation(evt))
     runner = SimpleNamespace(
@@ -428,7 +428,7 @@ def test_parked_batch_wake_is_seen():
 def test_consumed_batch_wake_is_delivered_with_zero_reinjects(tmp_path, isolated_registry):
     """Sweep level: an admitted batch wake whose rendered text is in the transcript is confirmed, never
     re-injected, across two sweeps (the second sweep is where a miss would re-queue it)."""
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     runner, _adapter, event = _admitted(tmp_path, isolated_registry)
     rendered = _format_async_delegation(dict(_batch_wake_event(event["event_id"]),
                                              delegation_id=event["delegation_id"]))

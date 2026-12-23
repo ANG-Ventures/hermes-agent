@@ -185,7 +185,7 @@ def test_tool_create_refused_without_home_and_allowed_with_unhomed(kanban_home, 
 
     _as("worker", monkeypatch, worker_card=_unhomed_worker_card())
     monkeypatch.setattr(kt, "_current_session_id", lambda: None)
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
     monkeypatch.setattr(ad, "_current_origin_session_id", lambda: None)
     refused = json.loads(kt._handle_create({"board": "default", "title": "t", "assignee": "daedalus"}))
     assert "refused create (worker)" in refused.get("error", "")

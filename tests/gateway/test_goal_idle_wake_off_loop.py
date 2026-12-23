@@ -156,7 +156,7 @@ async def test_idle_wake_scan_never_calls_get_meta_on_the_loop_thread(rig, monke
 
 @pytest.mark.asyncio
 async def test_durable_claim_settle_runs_off_the_loop_thread(monkeypatch):
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
 
     loop_thread = threading.get_ident()
     calls = []

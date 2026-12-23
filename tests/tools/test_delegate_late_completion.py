@@ -16,7 +16,7 @@ while the child was still working. One test per finding:
 6. ``output_schema`` is validated on the late path with the same single
    bounded correction retry as the normal path.
 
-Real imports of tools.delegate_tool against a temp fleet home; only the
+Real imports of agent.subagents.spawn against a temp fleet home; only the
 agents are stubs.
 """
 from __future__ import annotations
@@ -40,7 +40,7 @@ def fleet_home(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _clean_registry():
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     def _clear():
         with delegate_tool._active_subagents_lock:
@@ -142,14 +142,14 @@ def _wait_until(pred, timeout=5.0):
 
 
 def _registered(sid):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     with delegate_tool._active_subagents_lock:
         return sid in delegate_tool._active_subagents
 
 
 def _late_results(parent):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     listing = json.loads(delegate_tool._handle_control_action("list", None, None, parent))
     return listing.get("late_results") or []
@@ -166,7 +166,7 @@ def test_hung_child_after_one_api_call_is_reaped_at_child_timeout(fleet_home, mo
     ceiling reaped it, not the child finishing), and the reap names the
     child_timeout as its ceiling.
     """
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     child_timeout = 0.3
     hang_seconds = 30.0
@@ -218,7 +218,7 @@ def test_child_already_idle_for_child_timeout_is_not_timed_out_running(
     fleet_home, monkeypatch
 ):
     """Idle for the whole wait after its API call: a failure, not live work."""
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
     forever = threading.Event()
@@ -244,7 +244,7 @@ def test_child_already_idle_for_child_timeout_is_not_timed_out_running(
 
 
 def test_working_child_is_not_reaped_by_the_hang_ceiling(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.2)
     release = threading.Event()
@@ -269,7 +269,7 @@ def test_working_child_is_not_reaped_by_the_hang_ceiling(fleet_home, monkeypatch
 def test_late_result_is_durable_when_parent_steer_is_lost(
     fleet_home, monkeypatch, parent_steer
 ):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
     release = threading.Event()
@@ -309,9 +309,9 @@ def test_late_result_is_durable_when_parent_steer_is_lost(
 def test_async_batch_waits_for_timed_out_running_child(fleet_home, monkeypatch):
     from unittest.mock import MagicMock
 
-    from tools import async_delegation as ad
-    from tools import delegate_tool as dt
-    from tools.process_registry import process_registry
+    from agent.subagents import background as ad
+    from agent.subagents import spawn as dt
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     while not process_registry.completion_queue.empty():
@@ -373,7 +373,7 @@ def test_async_batch_waits_for_timed_out_running_child(fleet_home, monkeypatch):
 
 # 5 ---------------------------------------------------------------------------
 def test_accepted_steer_survives_late_completion(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
     release = threading.Event()
@@ -400,7 +400,7 @@ def test_accepted_steer_survives_late_completion(fleet_home, monkeypatch):
 
 # 6 ---------------------------------------------------------------------------
 def test_output_schema_validated_with_one_retry_on_late_path(fleet_home, monkeypatch):
-    from tools import delegate_tool
+    from agent.subagents import spawn as delegate_tool
 
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 0.3)
     release = threading.Event()

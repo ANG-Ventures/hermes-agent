@@ -15,9 +15,9 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)

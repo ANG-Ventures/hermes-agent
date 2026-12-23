@@ -7,7 +7,7 @@ import time
 import pytest
 
 from tests.tools import test_async_delegation_terminal_receipts as helpers
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import async_delegation_store as store
 
 
@@ -1265,7 +1265,7 @@ def test_non_dict_child_stays_deliverable_through_the_formatter(
     formatter and the completion never reached the user. Children must always
     be dicts, and the healthy sibling must still arrive.
     """
-    from tools import process_registry as real_registry
+    from terminal_backends import process_registry as real_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()
@@ -1304,7 +1304,7 @@ def test_unrepresentable_child_is_described_without_running_its_code(
     C-level slot, which neither the instance nor a hostile metaclass can
     intercept.
     """
-    from tools import process_registry as real_registry
+    from terminal_backends import process_registry as real_registry
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     ad._reset_for_tests()

@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import tools.async_delegation as async_delegation
+import agent.subagents.background as async_delegation
 from gateway.session import build_session_key
 from tests.gateway.test_stop_marker_fast_lookup import _SpyDB, _runner, _source
 
