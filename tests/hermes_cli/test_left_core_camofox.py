@@ -35,6 +35,8 @@ capabilities:
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch, tmp_path):
     monkeypatch.setattr(lcm, "_attempted", set())
+    # These tests pin upstream's move, which the fork has switched off (ruling R1); see the fork test below.
+    monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", False)
     for name in ("CAMOFOX_URL", "BROWSER_CDP_URL"):
         monkeypatch.delenv(name, raising=False)
     managed = tmp_path / "managed"
@@ -355,3 +357,20 @@ def test_camofox_env_stays_out_of_children():
     from tools.environments import local_env_policy as policy
     assert "CAMOFOX_URL" in policy._build_provider_env_blocklist()
     assert "CAMOFOX_API_KEY" in policy._ALWAYS_STRIP_KEYS
+
+
+@pytest.mark.parametrize("config", [
+    None, {"platform_toolsets": _SPLIT_TOOLSETS}, {"_config_version": 51, "platform_toolsets": _SPLIT_TOOLSETS},
+], ids=["no-config", "unstamped", "v51"])
+def test_fork_keeps_a_camofox_home_on_the_core_browser_toolset(tmp_path, monkeypatch, caplog, config):
+    """Fork (ruling R1): Camofox stays in core, so neither ``hermes update`` nor an agent start installs the
+    plugin, turns the ``browser`` toolset off, or says that Camofox moved."""
+    monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", True)
+    home = _home(tmp_path, env=_SPLIT_ENV, config=config)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    before = (home / "config.yaml").read_bytes() if config is not None else None
+    said: list[str] = []
+    assert lcm.migrate_home(home, install=lambda name: pytest.fail("installed"), say=said.append) == []
+    assert lcm.recover_at_startup(say=said.append) == []
+    assert said == []
+    assert ((home / "config.yaml").read_bytes() if config is not None else None) == before
