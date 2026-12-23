@@ -7,7 +7,7 @@ for f in sys.argv[1:]:
     for i in (2,1,3):
         t=tempfile.NamedTemporaryFile('w',delete=False,suffix='.py'); t.write(g(i,f)); t.close(); p.append(t.name)
     m=None
-    for side in ('--theirs','--ours'):
+    for side in ('--ours','--theirs'):
         r=subprocess.run(['git','merge-file','-p',side,'--diff-algorithm=histogram',*p],capture_output=True,text=True).stdout
         try: ast.parse(r); m=r; break
         except SyntaxError: pass

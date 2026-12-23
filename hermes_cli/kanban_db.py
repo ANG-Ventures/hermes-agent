@@ -10519,7 +10519,7 @@ def _pid_create_time(pid: int) -> Optional[float]:
     if os.name == "posix":
         try:
             from datetime import datetime
-            from tools.environments.local import build_subprocess_env
+            from terminal_backends.local import build_subprocess_env
             proc = subprocess.run(
                 ["ps", "-o", "lstart=", "-p", str(int(pid))],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
