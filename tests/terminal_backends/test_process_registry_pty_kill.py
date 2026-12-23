@@ -89,7 +89,7 @@ def _wait_for_reader_close(session):
 
 
 @_POSIX_PTY
-def test_kill_returns_while_escaped_descendant_holds_the_pty(tmp_path, unscoped):
+def test_kill_returns_while_escaped_descendant_holds_the_pty(tmp_path, unscoped, default_sighup):
     pytest.importorskip("ptyprocess")
     registry = ProcessRegistry()
     session = _spawn_with_escapee(registry, tmp_path)

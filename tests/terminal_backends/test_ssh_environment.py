@@ -430,7 +430,7 @@ def _pgrep(pattern: str) -> list[str]:
 
 
 @pytest.mark.skipif(os.name == "nt" or not shutil.which("pgrep"), reason="POSIX remote shell")
-def test_remote_deadline_hangs_up_the_command_and_spares_nohup(monkeypatch):
+def test_remote_deadline_hangs_up_the_command_and_spares_nohup(monkeypatch, default_sighup):
     """t_4786c7b1: the plain-ssh wrapper, started the way sshd starts a command (own session): after
     the deadline the command's group gets SIGHUP within 5 s; a nohup'd job in that group lives on."""
     monkeypatch.setenv("SHELL", "/bin/sh")
