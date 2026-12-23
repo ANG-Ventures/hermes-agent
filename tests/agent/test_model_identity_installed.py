@@ -85,7 +85,10 @@ def test_installed_view_every_id_and_fact_equals_main(installed):
     main = json.loads((FIXTURES / "main-facts.json").read_text())
     assert sorted(main) == ids
     changed = {(m, k): (main[m][k], head[m][k]) for m in ids for k in main[m] if main[m][k] != head[m][k]}
-    assert changed == DEFAULTS_CHANGED
+    # Upstream corrected the native Grok 4.20 window from 2M to 1M (parity slice 3).
+    grok = {k: v for k, v in changed.items() if v == (2_000_000, 1_000_000)}
+    assert grok and all(m.rsplit("/", 1)[-1].startswith("grok") and k.startswith("context/") for m, k in grok)
+    assert {k: v for k, v in changed.items() if k not in grok} == DEFAULTS_CHANGED
 
 
 def test_grok_fast_row_keeps_its_1m_window(installed):

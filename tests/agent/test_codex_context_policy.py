@@ -111,7 +111,7 @@ def test_large_policy_bare_and_legacy_alias_are_identical(large):
 @pytest.mark.parametrize("model", ["gpt-5.5", "gpt-5.4-mini", "gpt-6.1-sol-pro", "gpt-5.6-sol-pro"])
 def test_large_policy_ineligible_slug_stays_advertised(large, model):
     assert mm._verified_codex_ctx_for_slug(model) is None
-    assert _codex_ctx(model) == 272_000
+    assert _codex_ctx(model) == (500_000 if model.startswith("gpt-6.1-sol") else 272_000)  # 6.1 Sol advertises 500K
     assert mm.codex_uses_large_window(model) is False
 
 
@@ -119,7 +119,8 @@ def test_large_policy_ineligible_slug_stays_advertised(large, model):
 def test_large_policy_ineligible_900k_alias_is_not_a_variant(large, alias):
     assert mm.is_codex_context_variant(alias) is False
     assert mm._verified_codex_ctx_for_slug(alias) is None
-    assert mm.strip_codex_context_variant_suffix(alias) == alias
+    # The wire strips the Hermes-only suffix syntactically; ineligibility only denies the window.
+    assert mm.strip_codex_context_variant_suffix(alias) == alias.removesuffix("-900k")
     assert mm.codex_uses_large_window(alias) is False
 
 
@@ -150,7 +151,7 @@ def test_advertised_policy_restores_opt_in(advertised):
     assert mm.codex_context_policy() == "advertised"
     assert mm._verified_codex_ctx_for_slug("gpt-6-sol") is None
     assert _codex_ctx("gpt-6-sol") == 272_000
-    assert _codex_ctx("gpt-6.1-sol") == 272_000
+    assert _codex_ctx("gpt-6.1-sol") == 500_000  # its advertised window
     assert mm._verified_codex_ctx_for_slug("gpt-6-sol-900k") == 872_000
     assert _codex_ctx("gpt-6-sol-900k") == 872_000
     assert _codex_ctx("gpt-6.1-sol-900k") == 900_000
