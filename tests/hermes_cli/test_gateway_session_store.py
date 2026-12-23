@@ -889,3 +889,12 @@ def test_clear_banner_shows_the_new_gateway_sessions_tools_and_short_label(store
     assert banner["session_id"] == "ab12cd34"
     assert sorted(t["function"]["name"] for t in banner["tools"]) == ["mcp__zeta__ro_probe", "read_file"]
     assert banner["get_toolset_for_tool"]("mcp__zeta__ro_probe") == "mcp-zeta"
+
+
+def test_the_prompt_refresh_epoch_is_a_read(store, tmp_path, monkeypatch):
+    """Fork: ``hermes sessions refresh-prompts`` records an epoch the CLI's own agent reads at /quit."""
+    db, _ = store
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    from hermes_state import SessionDB
+    SessionDB(db_path=tmp_path / "state.db").close()
+    assert db.prompt_refresh_epoch("local-cli") == 0
