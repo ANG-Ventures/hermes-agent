@@ -23,7 +23,7 @@ The central choice: every new record gets its own new module and table. `kanban_
 
 ## 2. Premise check
 
-Searched: titles of all cards on all 46 board databases, the open PRs of both repos (7 in hermes-agent, about 40 in hermes-home), and the schema and migrations on main. No other card or open PR owns a fault in this group. The sibling design cards D1 (t_74abf93e) and D2 (t_72b137d0) were running; D1's branch held only an empty commit, so their field names could not be read.
+Searched: the titles of unarchived cards on all 46 board databases (by keyword: ontology, home session, obligation, delegation, homeless, phantom, board id, authority, claim lock), the open PRs of both repos (7 in hermes-agent, about 40 in hermes-home), and the schema and migrations on main. No other card or open PR owns a fault in this group. The sibling design cards D1 (t_74abf93e) and D2 (t_72b137d0) were running; D1's branch held only an empty commit, so their field names could not be read.
 
 Already on main:
 
@@ -402,7 +402,7 @@ Recommendation: **B**.
 Problem: it is at `<root>/kanban.db`, every other board under `boards/<slug>/`. 39 hermes-home files name a `kanban.db` path.
 - A. Move it. Catch: a stop window for all gateways, and any missed script would open an empty file.
 - B. Leave it; `BoardRef` hides the difference. Catch: two layouts remain, in one function.
-- C. Move it and leave a symlink. Catch: SQLite's side files and lock checks do not follow symlinks reliably.
+- C. Move it and leave a symlink. Catch: one file then has two paths, and the pin check and other path comparisons must all learn that.
 
 Recommendation: **B**.
 
