@@ -22,6 +22,7 @@ concurrent, and assert on observed behaviour rather than on the source.
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 
@@ -382,3 +383,33 @@ def test_offloading_does_not_change_the_persisted_payload(sandbox_home):
     assert record["active_agents"] == 3
     assert record["schema_version"] == 2
     assert record["pid"] and record["boot_id"]
+
+
+# ── the shutdown flush waits for the ordered lane (v0.21.6's flush knew only its own writer; t_84e93d5a) ──
+
+
+@pytest.mark.parametrize("flush", ["sync", "async"])
+def test_flush_waits_for_a_write_still_queued_on_the_ordered_lane(sandbox_home, flush):
+    """A per-turn write sits on the lane before the writer ever sees it. A flush that asks only the writer
+    returns at once, and shutdown ends with the last status not on disk."""
+    from gateway import status
+
+    state_file = sandbox_home / "gateway_state.json"
+    release = threading.Event()
+    status.submit_runtime_status_job(lambda: release.wait(20))
+    status.submit_runtime_status_write(gateway_state="draining")
+
+    def run(timeout):
+        if flush == "async":
+            return asyncio.run(status.flush_runtime_status_async(timeout=timeout))
+        return status.flush_runtime_status(timeout=timeout)
+
+    try:
+        assert run(0.05) is False                   # still queued: the flush says so, inside its deadline
+        assert not state_file.exists()
+        threading.Timer(0.1, release.set).start()
+        assert run(20) is True
+        assert json.loads(state_file.read_text(encoding="utf-8"))["gateway_state"] == "draining"
+    finally:
+        release.set()
+        status.drain_runtime_status_lane()
