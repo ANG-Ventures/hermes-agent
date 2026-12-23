@@ -190,7 +190,15 @@ cd "$REPO_ROOT"
 # Pre-building the bytecode cache once here (instead of each subprocess
 # compiling on first import) avoids redundant work across ~2000 processes.
 # Uses git to list tracked .py files (skips venv, node_modules, etc).
+# The first CLI a test launches deletes every __pycache__ when the checkout
+# changed since the last launch (hermes_cli/main_web_build.py), and children run
+# with PYTHONDONTWRITEBYTECODE, so on a fresh checkout every later process
+# compiled its imports from source. Do that sweep here, before compiling.
 echo "▶ pre-compiling bytecode cache"
+sweep_home="$(mktemp -d)"
+HERMES_HOME="$sweep_home" PYTHONPATH="$REPO_ROOT" "$PYTHON" -c \
+  'from hermes_cli.main_web_build import _sweep_stale_bytecode_if_checkout_changed as sweep; sweep()' >/dev/null 2>&1 || true
+rm -rf -- "$sweep_home"
 "$PYTHON" -m compileall -q -j 0 -- $(git ls-files '*.py') >/dev/null 2>&1 || true
 
 bash "$SCRIPT_DIR/persist_git_alternates.sh" "$REPO_ROOT"
