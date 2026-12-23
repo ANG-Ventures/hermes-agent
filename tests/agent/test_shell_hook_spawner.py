@@ -384,6 +384,22 @@ def test_an_interrupt_ends_the_check(attached, monkeypatch, tmp_path, with_spawn
     assert _gone(pid)
 
 
+def test_an_interrupt_right_after_the_launch_ends_the_check(attached, monkeypatch, tmp_path):
+    """Prism 30c8ad01941a: the launch was acknowledged, but the caller had no handle yet to end the check with."""
+    spawner, _ = attached
+    pids = tmp_path / "pids"
+
+    def interrupted(*args):
+        _pids(pids)  # it is running
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(spawner, "SpawnedProcess", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        spawner.run([sys.executable, "-c", SLEEPER, str(pids)], 60)
+    [pid] = _pids(pids)
+    assert _gone(pid)
+
+
 # --- a check that did not start or whose exit was lost is not a pass ------------------------------
 
 def _refusals(monkeypatch, tmp_path, stub):

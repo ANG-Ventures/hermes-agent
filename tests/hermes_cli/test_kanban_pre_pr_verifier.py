@@ -260,6 +260,95 @@ def test_a_killed_check_is_not_a_pass(tmp_path, monkeypatch):
     assert pr == PR and "not checked: the check was killed (signal 9)" in text
 
 
+def _hand_back(conn, tid):
+    with pytest.raises(kb.NotLandableError) as err:
+        kb.complete_task(conn, tid, summary="shipped", survivor_pr=PR)
+    return str(err.value)
+
+
+def test_a_second_not_checked_refusal_in_a_row_names_the_way_out(kanban_home, tmp_path, monkeypatch):
+    """t_911c959a: "not checked" came with "fix the PR, then hand back" and no way out, so a card whose checks always
+    need more than the limit was handed back for ever."""
+    import subprocess
+
+    from agent import shell_hook_spawner
+
+    refuses = {"rc": None}
+
+    def run(argv, timeout, env=None):
+        if refuses["rc"] is None:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.CompletedProcess(argv, 1, json.dumps({"landable": False, "text": "no proof"}), "")
+
+    _stub(tmp_path, monkeypatch, 0)
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    with kb.connect() as conn:
+        tid = _card(conn)
+        first, second, third = (_hand_back(conn, tid) for _ in range(3))
+        for text in (first, second, third):
+            assert "not checked: time limit" in text and "not a PR fault" in text and "fix the PR" not in text
+        assert "Hand back again to retry" in first and "kanban_block" not in first
+        for text in (second, third):
+            assert "call kanban_block with the cause" in text and "again to retry" not in text
+        # A real refusal in between ends the row, and keeps its own instruction.
+        refuses["rc"] = 1
+        real = _hand_back(conn, tid)
+        assert "fix the PR, then hand back" in real and "no proof" in real and "kanban_block" not in real
+        refuses["rc"] = None
+        assert "kanban_block" not in _hand_back(conn, tid)
+        # So does a block the operator lifted.
+        assert kb.block_task(conn, tid, reason="checks need more than 180 s", kind="capability")
+        assert kb.unblock_task(conn, tid)
+        kb.claim_task(conn, tid)
+        assert "kanban_block" not in _hand_back(conn, tid)
+
+
+def test_a_mixed_refusal_says_which_pr_to_fix():
+    text = str(kb.NotLandableError("t_x", [("o/r#7", kb._NotChecked("o/r#7: not checked: time limit")),
+                                           ("o/r#8", "o/r#8: no proof")], repeated=True))
+    assert text.index("fix the PR") < text.index("o/r#8: no proof") < text.index("nothing to fix") < text.index("o/r#7")
+    assert "kanban_block" not in text
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads everything")
+def test_an_unreadable_check_script_is_not_a_pass(tmp_path, monkeypatch):
+    """Python exits 2 on a script it cannot open, which read as a pass."""
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    script = Path(os.environ["KANBAN_PRE_PR_SCRIPT"])
+    script.chmod(0)
+    monkeypatch.setattr(shell_hook_spawner, "run", lambda *a, **k: pytest.fail("launched"))
+    got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7 o/r#8"), task_id="t_x", worker="")
+    assert [pr for pr, _ in got] == ["o/r#7", "o/r#8"]
+    assert all("not checked: the check script cannot be read" in text for _, text in got)
+
+
+@pytest.mark.parametrize("left, launched", [(4.9, False), (5.1, True)])
+def test_no_check_is_started_with_less_time_than_a_launch_may_take(tmp_path, monkeypatch, left, launched):
+    """A launch with 1 ms left gave up on a healthy spawner and dropped it (15 of 25 tries), so later hook servers
+    started at low priority."""
+    import subprocess
+    from types import SimpleNamespace
+
+    from agent import shell_hook_spawner
+
+    _stub(tmp_path, monkeypatch, 0)
+    clock, ran = [1000.0], []
+
+    def run(argv, timeout, env=None):
+        ran.append(argv[argv.index("--pr") + 1])
+        clock[0] += kb._PRE_PR_BUDGET_S - left
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"landable": True}), "")
+
+    monkeypatch.setattr(kb, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(shell_hook_spawner, "run", run)
+    got = kb._pre_pr_refusals(op.extract_pr_refs("o/r#7 o/r#8"), task_id="t_x", worker="")
+    assert ran == (["7", "8"] if launched else ["7"])
+    assert [pr for pr, text in got if "not checked: time limit" in text] == ([] if launched else ["o/r#8"])
+
+
 def test_pr_lookup_is_pinned_to_github_com(monkeypatch):
     """Prism 7cf1422cf1d2: the assignee env may carry GH_HOST; every extracted ref is a github.com ref."""
     seen = {}
