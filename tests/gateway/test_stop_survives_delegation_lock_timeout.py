@@ -35,6 +35,7 @@ async def test_stop_releases_the_session_when_the_delegation_cancel_times_out(mo
     runner = _runner(_SpyDB([1, 2, 3]), key)
     agent = MagicMock()
     agent.session_id = "sess-big"
+    runner.session_store.snapshot_stop_targets = lambda *_a, **_k: []  # no durable recovery marker here
     runner._running_agents[key] = agent
     runner._session_state(key).turn.started_ts = time.time()
 

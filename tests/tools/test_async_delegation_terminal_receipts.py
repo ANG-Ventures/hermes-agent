@@ -394,7 +394,7 @@ def test_optional_archive_failure_keeps_real_completion(monkeypatch, batch, extr
 def test_mixed_corruption_both_replay_rails(monkeypatch, rail, caplog):
     import asyncio
     from unittest.mock import AsyncMock
-    from tests.gateway.test_completion_delivery import AdmittingHandler, _runner
+    from tests.gateway.test_completion_delivery import AdmittingHandler, _owner_lookup, _owner_row, _runner
 
     route = "agent:main:telegram:dm:12345:678"
     good, _ = failed_mirror(monkeypatch, session_key=route)
@@ -420,7 +420,7 @@ def test_mixed_corruption_both_replay_rails(monkeypatch, rail, caplog):
     # AsyncMock is "not accepted" and the group requeues.
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
+    runner.session_store.persistence = _owner_lookup(return_value=_owner_row())
     # merged bool/None delivery vocabulary (699b314dac): True is adapter acceptance.
     assert asyncio.run(runner._deliver_async_delegation_group(events)) is True
     adapter.handle_message.assert_awaited_once()

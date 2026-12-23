@@ -134,15 +134,16 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
     from gateway.wake import persist_delegation_delivery
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
     from terminal_backends.process_registry import process_registry
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_session
 
     dt, release, entered = admission
     if refuse:
         monkeypatch.setattr(dt, "_get_max_async_children", lambda: 0)
-    (tmp_path / "http").mkdir()
-    db = SessionDB(db_path=tmp_path / "http" / "state.db")
-    db.create_session("http-parent", source="api_server")
+    db = open_persistence(profile_scope(home=tmp_path / "http"))
+    seed_session(db, "http-parent", "api_server")
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "fixture-key"}))
     adapter._session_db = db
     replies = []
@@ -187,7 +188,7 @@ async def test_http_parent_followup_before_child_release(admission, monkeypatch,
             for _ in range(2):
                 await persist_delegation_delivery(adapter, text="CHILD_COMPLETION",
                                                   session_id="http-parent", evt=event)
-            assert sum(m["content"] == "CHILD_COMPLETION" for m in db.get_messages("http-parent")) == 1
+            assert sum(m["content"] == "CHILD_COMPLETION" for m in transcript_rows(db, "http-parent")) == 1
             assert process_registry.completion_queue.empty()
 
     try:

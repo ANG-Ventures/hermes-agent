@@ -63,6 +63,28 @@ class _LendingStore(SimpleNamespace):
         return acquire()
 
 
+class _ScopedStore(_LendingStore):
+    @property
+    def persistence(self):
+        """The active profile's storage handle, one per home; the test closes ``_opened``."""
+        from persistence_assembly import open_persistence, profile_scope
+        scope = profile_scope()
+        handles = self._opened
+        if scope.profile_dir not in handles:
+            handles[scope.profile_dir] = open_persistence(scope, eager=True)
+        return handles[scope.profile_dir]
+
+
+def _owner_lookup(**get):
+    """A storage interface whose ``sessions.get`` is an AsyncMock built from *get*."""
+    return SimpleNamespace(aio=SimpleNamespace(sessions=SimpleNamespace(get=AsyncMock(**get))))
+
+
+def _owner_row(**fields):
+    return SimpleNamespace(**{"ended_at": None, "end_reason": None, "source": None, "created_source": None,
+                              "session_key": None, "model_config": {}, **fields})
+
+
 def _runner(adapter, *, origins=None):
     runner = object.__new__(GatewayRunner)
     runner._running = True
@@ -211,11 +233,8 @@ def test_json_outbox_transient_pinned_lookup_failure_retries(tmp_path, monkeypat
     _seed_json_outbox([event], tmp_path)
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    live = {"ended_at": None}
-    runner._session_db = SimpleNamespace(
-        get_session=AsyncMock(side_effect=[live, RuntimeError("db unavailable"), live, live]),
-        get_compression_tip=AsyncMock(return_value="parent"),
-    )
+    live = _owner_row()
+    runner.session_store.persistence = _owner_lookup(side_effect=[live, RuntimeError("db unavailable"), live, live])
     monkeypatch.setattr(runner, "_async_session_store", SimpleNamespace(
         get_or_create_session=AsyncMock(return_value=SimpleNamespace(session_id="other")),
     ), raising=False)
@@ -258,7 +277,6 @@ def test_accepted_completion_retries_receipt_without_reinjection(tmp_path, monke
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("injection_fails", [False, True, "raise"])
 def test_completion_lifecycle_uses_producer_profile(tmp_path, monkeypatch, batched, injection_fails):
-    import threading
     import hermes_state
     from gateway import run as gateway_run
     from hermes_constants import get_hermes_home
@@ -282,9 +300,7 @@ def test_completion_lifecycle_uses_producer_profile(tmp_path, monkeypatch, batch
         for event in events:
             _persist_pending_completion(event)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
-    runner._session_db_pinned = gateway_run._SESSION_DB_UNPINNED
-    runner._session_db_handles = {}
-    runner._session_db_handles_lock = threading.Lock()
+    runner.session_store = _ScopedStore(_ensure_loaded=lambda: None, _entries={}, _opened={})
     injected_homes = []
 
     async def inject(*args, **kwargs):
@@ -311,7 +327,8 @@ def test_completion_lifecycle_uses_producer_profile(tmp_path, monkeypatch, batch
                     assert ad.claim_event_delivery(event, "retry") is not None
         assert get_hermes_home() == root
     finally:
-        runner.close_all_session_db_handles()
+        for handle in runner.session_store._opened.values():
+            handle.close()
 
 
 def test_async_completion_batch_key_separates_producer_profiles():
@@ -736,9 +753,8 @@ def test_sqlite_session_switch_is_dropped_not_falsely_acknowledged():
     _persist_pending_completion(event)
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={
-        "id": "closed-parent", "ended_at": time.time(), "end_reason": "session_switch",
-    }))
+    runner.session_store.persistence = _owner_lookup(return_value=_owner_row(
+        ended_at=time.time(), end_reason="session_switch"))
     assert asyncio.run(runner._deliver_completion_notification("completion", event)) is None
     adapter.handle_message.assert_not_awaited()
     row = ad.get_durable_delegation(event["delegation_id"])
@@ -1435,7 +1451,8 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavailable, batch_size):
     """Unavailable owners/transports cannot consume any sibling's durable attempts."""
-    from hermes_state import SessionDB
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_session
     from agent.subagents import background as async_delegation
 
     events = [_async_event(f"deleg_unavailable_{i}") for i in range(batch_size)]
@@ -1448,7 +1465,7 @@ def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavail
         _persist_pending_completion(event)
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
-    api = SimpleNamespace(supports_async_delivery=False, _ensure_session_db=lambda: None)
+    api = SimpleNamespace(supports_async_delivery=False, _ensure_store=lambda: None)
     for _restart in range(3):
         runner = _runner(adapter)
         runner.adapters = {Platform.API_SERVER: api} if unavailable == "api_db" else {}
@@ -1459,29 +1476,29 @@ def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavail
             row = async_delegation.get_durable_delegation(event["delegation_id"])
             assert (row["delivery_state"], row["delivery_attempts"]) == ("pending", 0)
 
+    from persistence_assembly import open_persistence, profile_scope
     runner = _runner(adapter)
-    (tmp_path / "owner").mkdir()
-    db = SessionDB(tmp_path / "owner" / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path / "owner"))
     try:
         if raw:
-            db.create_session("opaque-client-session", "api_server")
-            api._ensure_session_db = lambda: db
+            seed_session(store, "opaque-client-session", "api_server")
+            api._ensure_store, api._store_beside = (lambda: store), (lambda _db: store)
             runner.adapters = {Platform.API_SERVER: api}
         if unavailable == "owner_db":
-            runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
+            runner.session_store.persistence = _owner_lookup(return_value=_owner_row())
         assert asyncio.run(runner._deliver_async_delegation_group(events)) is True
         for event in events:
             row = async_delegation.get_durable_delegation(event["delegation_id"])
             assert (row["delivery_state"], row["delivery_attempts"]) == ("delivered", 1)
         if raw:
-            rows = db.get_messages("opaque-client-session")
+            rows = transcript_rows(store, "opaque-client-session")
             assert len(rows) == 1
             assert rows[0]["display_kind"] == "async_delegation_complete"
             adapter.handle_message.assert_not_awaited()
         else:
             adapter.handle_message.assert_awaited_once()
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("available", [False, True])

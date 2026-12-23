@@ -14,7 +14,8 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, build_session_key
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
+from tests.fixtures.storage_holder import raw_holder
 
 
 class _Adapter(BasePlatformAdapter):
@@ -111,7 +112,7 @@ async def test_goal_load_does_not_queue_behind_a_writer_holding_the_db_lock(rig)
     every in-process writer's BEGIN IMMEDIATE retry while another process held the write lock (4.05 s
     before a Discord send). Under WAL the committed read goes through the reader pool instead."""
     await asyncio.to_thread(_due_goal)
-    db = await asyncio.to_thread(goals._get_session_db)
+    db = raw_holder(await asyncio.to_thread(goals._get_session_db))
     if not db._wal_active:
         pytest.skip("reader pool needs WAL on this filesystem")
     held, release = threading.Event(), threading.Event()
@@ -136,16 +137,16 @@ async def test_goal_load_does_not_queue_behind_a_writer_holding_the_db_lock(rig)
 async def test_idle_wake_scan_never_calls_get_meta_on_the_loop_thread(rig, monkeypatch):
     runner, adapter, received = rig
     await asyncio.to_thread(_due_goal)
-    db = await asyncio.to_thread(goals._get_session_db)
+    meta = type((await asyncio.to_thread(goals._get_session_db)).state_meta)
     loop_thread = threading.get_ident()
     threads = []
-    real = type(db).get_meta_committed
+    real = meta.get_committed
 
     def _spy(self, key):
         threads.append(threading.get_ident())
         return real(self, key)
 
-    monkeypatch.setattr(type(db), "get_meta_committed", _spy)
+    monkeypatch.setattr(meta, "get_committed", _spy)
     await runner._goal_idle_wake_scan()
     for task in list(getattr(adapter, "_session_tasks", {}).values()):
         await asyncio.wait_for(task, 2)
