@@ -122,6 +122,17 @@ class TestPerSessionRateLimit:
         assert evt["suppressed"] == 4
         assert session._watch_suppressed == 0  # reset after delivery
 
+    def test_strike_limit_disable_requires_the_exit_notice(self, registry):
+        from tools.process_registry import WATCH_STRIKE_LIMIT
+
+        session = _make_session(watch_patterns=["E"])
+        for _ in range(WATCH_STRIKE_LIMIT):
+            session._watch_cooldown_until = 0.0
+            registry._check_watch_patterns(session, "E emit\n")
+            registry._check_watch_patterns(session, "E drop\n")
+        assert session._watch_disabled is True
+        assert session.notify_on_complete is True and session.completion_required is True
+
 
 # =========================================================================
 # Lifetime cap: sparsely-spaced matches never trip the consecutive-strike
@@ -146,6 +157,7 @@ class TestLifetimeCap:
         assert session._watch_consecutive_strikes == 0  # never struck
         assert session._watch_disabled is True
         assert session.notify_on_complete is True
+        assert session.completion_required is True  # the promised exit notice outranks agent_notify "off"
 
         events = []
         while not registry.completion_queue.empty():
@@ -200,6 +212,7 @@ class TestLifetimeCap:
         registry._check_watch_patterns(session, "ready\n")
         assert session._watch_disabled is True
         assert session.notify_on_complete is True
+        assert session.completion_required is True  # the promised exit notice outranks agent_notify "off"
 
         events = []
         while not registry.completion_queue.empty():

@@ -25,6 +25,7 @@ def test_tick_line_attributes_the_gate_the_board_open_and_the_dispatch_phases(tm
     line = json.loads(raw)
     steps = line["steps_ms"]
     assert "gate_build" in steps, f"_tick_body does not time the gate build: {steps}"
+    assert "demand_scan" in steps, f"_tick_body does not time the demand scan: {steps}"
     assert "board_open" in steps, f"_tick_once_for_board does not time the board open: {steps}"
     # From dispatch_once only: timed steps, then phases of its lock window. ``demand_scan`` is the gateway's own.
     missing = {"pr_gate_prefetch", "tick_hook", "reap", "reclaim_promote"} - steps.keys()

@@ -168,6 +168,14 @@ def test_watch_notifications_never_take_the_reserved_slots(monkeypatch, tmp_path
     assert getattr(late_watch, "_gateway_accepted", False) is False
 
 
+def test_watch_notifications_stay_capped_when_the_queue_has_room(monkeypatch, tmp_path):
+    runner, adapter, _ = _runner(monkeypatch, tmp_path)
+    runner._BUSY_QUEUE_MAX_SYSTEM = 40  # so the reserved slots are not what stops them
+    for n in range(10):
+        runner._queue_or_replace_pending_event(KEY, _event(f"watch {n}", watch=True))
+    assert len(_queued(runner, adapter)) == runner._BUSY_QUEUE_MAX_WATCH
+
+
 @pytest.mark.parametrize("internal", [True, False], ids=["kanban-wake", "user-message"])
 def test_full_queue_of_watch_notifications_still_admits_a_wake_or_user_message(monkeypatch, tmp_path, internal):
     runner, adapter, _ = _runner(monkeypatch, tmp_path)

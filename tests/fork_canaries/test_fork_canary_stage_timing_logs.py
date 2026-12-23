@@ -11,8 +11,10 @@ to being unattributable. The thresholds are lowered to zero here so a real build
 from __future__ import annotations
 
 import logging
+import os
 import re
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -90,6 +92,8 @@ def test_gateway_post_run_line_names_both_steps(monkeypatch, caplog):
             return {"final_response": "ok", "messages": []}
 
     monkeypatch.setattr(turn_step_timing, "SLOW_TAIL_S", 0.0)
+    # bound at import to the launch home, whose .env the real-home guard refuses to read
+    monkeypatch.setattr("gateway.run._hermes_home", Path(os.environ["HERMES_HOME"]))
     runner = _gateway_runner(None)
     runner._resolve_session_agent_runtime = lambda *a, **k: ("test-model", {}, RouteOrigin())
     runner._resolve_turn_agent_config = lambda *a, **k: {"model": "test-model", "runtime": {}}
