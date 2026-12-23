@@ -3069,11 +3069,10 @@ def _targeted_config_edit(text: str, key: str, value: Any, expected: Any) -> Opt
     accepted if it re-parses to exactly ``expected``, so a wrong splice can
     never be written.
     """
-    from ruamel.yaml import YAML
     from ruamel.yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
     try:
-        node = YAML(typ="safe", pure=True).compose(text)  # hermes_yaml has no composer; marks need the node tree
+        node = yaml.compose(text)
     except yaml.YAMLError:
         return None
     parts = key.split(".")
