@@ -11,6 +11,7 @@ import pytest
 
 from approval import gate as approval
 from approval import context as approval_context
+from approval.detection import parser_budget
 from approval.gate import check_all_command_guards
 from approval.detection.patterns import (
     _PARSER_LIMIT_DESCRIPTION, _SCAN_INCOMPLETE_DESCRIPTION, detect_dangerous_command, detect_hardline_command)
@@ -27,6 +28,9 @@ GREP_500 = "\n".join(['v=$(grep -o "[^\\"]*" f)'] * 500)
 
 @pytest.fixture
 def manual_cli(monkeypatch):
+    # The full budget reads these scripts to the end since the scanners jump over plain text (t_c8c14453).
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 500_000)
+    monkeypatch.setattr(parser_budget, "SCAN_UNITS_PER_CHAR", 4)
     monkeypatch.setattr(approval_context, "_get_approval_mode", lambda: "manual")
     monkeypatch.setattr(approval, "_YOLO_MODE_FROZEN", False)
     monkeypatch.setenv("HERMES_INTERACTIVE", "1")

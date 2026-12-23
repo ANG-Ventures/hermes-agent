@@ -289,7 +289,7 @@ def trace(monkeypatch) -> dict[State, Outcome]:
     if _TRACE:
         return _TRACE
     # A test-sized scan budget keeps the 'unread' command short (the knob the scan-incomplete tests use).
-    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 3_000)
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 1_400)
     monkeypatch.setattr(parser_budget, "SCAN_UNITS_PER_CHAR", 4)
     monkeypatch.setattr(gate, "_YOLO_MODE_FROZEN", False)
     _check_command_classes()

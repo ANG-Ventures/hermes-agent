@@ -46,7 +46,7 @@ def _padded(lines: int, tail: str) -> str:
 def gate(monkeypatch):
     """Manual mode, interactive CLI, isolated session/allowlist state; returns a mode setter."""
     mode = {"value": "manual"}
-    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 15_000)
+    monkeypatch.setattr(parser_budget, "MAX_SCAN_UNITS", 4_000)
     monkeypatch.setattr(parser_budget, "SCAN_UNITS_PER_CHAR", 4)
     with parser_budget._scans_lock:
         parser_budget._scans.clear()
