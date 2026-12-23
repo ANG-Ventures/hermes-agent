@@ -53,7 +53,7 @@ def _install_command_stubs(monkeypatch, tmp_path, process):
     monkeypatch.setattr("tools.browser_tool_cloud._get_browser_engine", lambda: "auto")
     monkeypatch.setattr("tools.browser_tool_cloud._is_headed_mode", lambda: False)
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: process)
-    monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+    monkeypatch.setattr("tools.context.is_interrupted", lambda: False)
 
 
 class TestTimeoutMarksSuspect:
