@@ -281,9 +281,11 @@ def test_direct_recovery_uses_endpoint_bound_delegation_key(monkeypatch, source,
     assert captured == [] and not network and "WRONG-provider-key" not in json.dumps(refused)
     config["base_url"] = route["base_url"]
     config["api_key"] = ""
-    refused = json.loads(dt.delegate_task(tasks=[task], parent_agent=parent, _recovery_spec=record))
-    assert "credentials could not be resolved" in refused["error"]
-    assert captured == [] and not network and "parent-key" not in json.dumps(refused)
+    # A removed key on the same endpoint: the child gets the keyless placeholder (upstream's rule for a direct
+    # endpoint, ledger lane 49), never the parent's key or another provider's.
+    result = json.loads(dt.delegate_task(tasks=[task], parent_agent=parent, _recovery_spec=record))
+    assert not result.get("error"), result
+    assert [kw["api_key"] for kw in captured] == ["no-key-required"] and not network
 
 
 def test_persist_route_uses_constructed_fallback_chain():

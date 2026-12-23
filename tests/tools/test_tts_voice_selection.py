@@ -134,7 +134,9 @@ def test_deferred_find_voices_passes_the_bridge(monkeypatch):
     from hermes_constants import get_hermes_home
 
     monkeypatch.setenv("ELEVENLABS_API_KEY", "el-test-key")
-    (get_hermes_home() / "config.yaml").write_text("tts:\n  provider: elevenlabs\n")
+    (get_hermes_home() / "config.yaml").write_text(
+        "tts:\n  provider: elevenlabs\n"
+        "tools:\n  tool_search:\n    defer: [text_to_speech]\n")  # the fork keeps it eager by default (R6)
     monkeypatch.setattr(tts_tool, "_find_voices", lambda find: json.dumps({"success": True, "find": find}))
 
     call = {"calls": [{"name": "text_to_speech", "arguments": {"find_voices": {"query": "orc"}}}]}

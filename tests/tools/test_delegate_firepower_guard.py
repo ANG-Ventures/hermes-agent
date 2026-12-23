@@ -69,7 +69,14 @@ def test_delegate_invalid_request_has_no_success_override_audit():
 def test_delegate_dispatch_and_registry_forward_route():
     from tools.registry import registry
     captured = []
-    with patch("agent.subagents.spawn.delegate_task", side_effect=lambda **kw: captured.append(kw) or "{}"):
+
+    def capture(**kw):
+        captured.append(kw)
+        return "{}"
+
+    # The registry handler holds its own import of delegate_task.
+    with patch("agent.subagents.spawn.delegate_task", side_effect=capture), \
+            patch("tools.delegate_task_tool.delegate_task", side_effect=capture):
         args = {"goal": "Diagnose concurrency failure", "model": "claude-fable-5", "provider": "claude-apr", "allow_flagship_reason": "incident"}
         run_agent.AIAgent._dispatch_delegate_task(_parent(), args)
         registry.get_entry("delegate_task").handler(args, parent_agent=_parent())

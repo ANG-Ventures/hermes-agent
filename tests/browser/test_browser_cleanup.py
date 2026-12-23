@@ -619,13 +619,15 @@ class TestSharedBrowserTabCleanup:
             import browser_harness.helpers as h
             import browser_harness.admin as admin, browser_harness.telemetry as telemetry
             seq = iter(["T-A1", "T-A2"])
-            # 0.1.16 creates new_tab() via daemon IPC, not the CDP helper.
+            # 0.1.16 creates new_tab() via daemon IPC, the fork's pinned commit through the CDP helper.
             def send(req, **kwargs):
                 if req.get("meta") == "new_tab":
                     return {"target_id": next(seq)}
                 return {}
             h._send = send
-            h.cdp = lambda *a, **k: {}
+            # The session's own tab (_OWN_TAB_PREAMBLE) is asked for without background=True.
+            h.cdp = lambda method, *a, **k: {} if method != "Target.createTarget" else {
+                "targetId": next(seq) if k.get("background") else "T-OWN"}
             h.switch_tab = lambda tid: None
             h.goto_url = lambda url: None
             h.current_tab = lambda: {"targetId": "T0", "url": "https://existing.test"}
@@ -652,7 +654,7 @@ class TestSharedBrowserTabCleanup:
         from browser.session_sandbox import create_sandbox_session
 
         bu_cli = self._fake_harness(monkeypatch, tmp_path)
-        with _FakeCdpBrowser([_page("T0"), _page("T-A1"), _page("T-A2")]) as cdp:
+        with _FakeCdpBrowser([_page("T0"), _page("T-OWN"), _page("T-A1"), _page("T-A2")]) as cdp:
             isolated_sessions["task-A"] = {**create_sandbox_session("task-A"), "cdp_url": cdp.cdp_url}
             isolated_sessions["task-B"] = {**create_sandbox_session("task-B"), "cdp_url": cdp.cdp_url}
             monkeypatch.setattr(bu_cli, "_route_exec_current",
@@ -664,7 +666,7 @@ class TestSharedBrowserTabCleanup:
             assert res["success"] is True, res
 
             lifecycle.cleanup_single_session("task-A")
-            assert set(cdp.closed) == {"T-A1", "T-A2"}
+            assert set(cdp.closed) == {"T-OWN", "T-A1", "T-A2"}
             assert [t["targetId"] for t in cdp.targets] == ["T0"]
 
     def test_real_profile_teardown_closes_session_tab_and_keeps_last_page(self, isolated_sessions, monkeypatch):
@@ -941,7 +943,7 @@ class TestSharedBrowserTabCleanup:
         monkeypatch.setattr(session_cdp, "get_cdp_override", lambda: "")
         monkeypatch.setattr(session_cloud, "get_cloud_provider", lambda: object() if cloud else None)
         monkeypatch.setattr(bu_cli, "is_legacy_browser_use_cloud_config", lambda _cfg: False)
-        with _FakeCdpBrowser([_page("T0"), _page("T-A1"), _page("T-A2")]) as cdp:
+        with _FakeCdpBrowser([_page("T0"), _page("T-OWN"), _page("T-A1"), _page("T-A2")]) as cdp:
             monkeypatch.setattr(session_real_profile, "real_profile_cdp", lambda: (cdp.cdp_url, None))
             res = json.loads(bu_cli.browser_exec(
                 "new_tab(); goto_url('data:text/html,1'); new_tab(); goto_url('data:text/html,2')",
@@ -955,7 +957,7 @@ class TestSharedBrowserTabCleanup:
             with patch("browser.launcher.stop_browser") as mock_stop:
                 lifecycle.cleanup_browser("task-RP")
                 mock_stop.assert_not_called()  # the user's real-profile browser stays up
-            assert set(cdp.closed) == {"T-A1", "T-A2"}
+            assert set(cdp.closed) == {"T-OWN", "T-A1", "T-A2"}
             assert [t["targetId"] for t in cdp.targets] == ["T0"]
 
     def test_unnamed_session_never_closes_preexisting_driven_human_tab(self, isolated_sessions, monkeypatch):

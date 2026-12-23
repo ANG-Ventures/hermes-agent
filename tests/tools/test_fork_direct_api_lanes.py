@@ -369,6 +369,8 @@ def test_every_credential_refresh_returns_early_for_a_pinned_child(method):
         "_try_refresh_anthropic_client_credentials": "anthropic_messages",
     }.get(method, "chat_completions"), api_key=_KEY, base_url="https://x.example/v1",
         _anthropic_api_key=_KEY, _anthropic_base_url="https://api.anthropic.com", model="m")
+    agent._refresh_anthropic_client_credentials = lambda **kw: (
+        AIAgent._refresh_anthropic_client_credentials.__wrapped__(agent, **kw))   # where the anthropic pin check is
     fn = getattr(AIAgent, method).__wrapped__
     resolvers = {
         "_try_refresh_codex_client_credentials": "hermes_cli.auth.resolve_codex_runtime_credentials",

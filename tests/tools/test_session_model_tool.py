@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 import hermes_yaml as yaml
 
-from gateway.config import Platform
+from gateway.config import ChannelOverride, GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from tools import session_model_tool as smt
@@ -78,7 +78,11 @@ async def test_preview_and_typed_model_resolve_from_the_same_channel_route(tmp_p
     from hermes_cli.model_switch import ModelSwitchResult
 
     runner, key = _runner(tmp_path, monkeypatch)
-    runner._channel_override_for = lambda source: SimpleNamespace(provider="nous", model=None)
+    override = ChannelOverride(provider="nous")
+    runner.config = GatewayConfig(platforms={
+        SOURCE.platform: PlatformConfig(enabled=True, channel_overrides={SOURCE.chat_id: override})})
+    monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider",
+                        lambda provider, **_kw: {"provider": provider, "base_url": "", "api_key": ""})
     calls = []
 
     def _fake_switch(**kwargs):
@@ -528,3 +532,11 @@ def test_local_surfaces_never_offer_it_and_chats_do():
         assert "session_model" not in _get_platform_tools(config, "cli")
         assert "session_model" in _get_platform_tools(config, "telegram")
     assert "session_model" not in {*resolve_toolset("coding"), *resolve_toolset("hermes-acp")}
+
+
+def test_the_agent_cannot_select_persistent_reasoning_by_either_argument():
+    """Only a typed /reasoning turns the 24 h mode on (t_470c9456), even when the message names it."""
+    said = "please use persistent reasoning"
+    assert smt.normalize_effort("persistent", said)[0] is None
+    _model, level, _dropped, refusal = smt._split_reasoning("opus --reasoning persistent", said)
+    assert level is None and refusal

@@ -5,7 +5,7 @@ dropped by `args.get(...)`, the children ran on the capped config default and 42
 nothing said why. Default behaviour: log a WARNING naming the unknown keys and the accepted
 set (handlers like execute_code legitimately inspect stray keys to give a better error, and
 hook tests inject probe keys, so a blanket reject breaks them). Tools that opt in with
-`strict_args=True` (delegate_task) fail the call loudly instead.
+`refuse_undeclared_args=True` (delegate_task) fail the call loudly instead.
 """
 import logging
 
@@ -18,7 +18,7 @@ def _reg(strict=False, schema_extra=None):
     if schema_extra is not None:
         schema["parameters"]["additionalProperties"] = schema_extra
     seen = {}
-    reg.register(name="probe", toolset="t", schema=schema, strict_args=strict,
+    reg.register(name="probe", toolset="t", schema=schema, refuse_undeclared_args=strict,
                  handler=lambda args, **kw: seen.update(args) or "ok")
     return reg, seen
 
@@ -40,6 +40,14 @@ def test_strict_tool_rejects_unknown_arg_and_names_accepted_set():
     assert seen == {}  # handler never ran
 
 
+def test_strict_args_alone_does_not_refuse_an_undeclared_arg():
+    """Upstream sets strict_args on every SDK plugin tool; there it means stricter coercion only."""
+    reg = ToolRegistry()
+    reg.register(name="probe", toolset="t", strict_args=True, handler=lambda args, **kw: "ran",
+                 schema={"name": "probe", "parameters": {"type": "object", "properties": {"goal": {"type": "string"}}}})
+    assert reg.dispatch("probe", {"extra": 1}) == "ran"
+
+
 def test_known_args_dispatch_normally_even_when_strict():
     reg, seen = _reg(strict=True)
     assert reg.dispatch("probe", {"goal": "x"}) == "ok"
@@ -55,7 +63,7 @@ def test_additional_properties_true_opts_out_of_both():
 def test_delegate_task_is_registered_strict():
     import tools.delegate_task_tool  # noqa: F401 — registers the tool
     from tools.registry import registry
-    assert registry.get_entry("delegate_task").strict_args is True
+    assert registry.get_entry("delegate_task").refuse_undeclared_args is True
 
 
 def test_delegate_task_legacy_single_goal_shape_is_not_rejected():

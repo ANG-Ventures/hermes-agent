@@ -122,11 +122,13 @@ for command, verdict, finding in [(c, (False, None), _SCAN_INCOMPLETE_DESCRIPTIO
 
 
 def test_shallow_and_sequential_substitutions_are_still_scanned():
-    from approval.detection.patterns import detect_dangerous_command
+    from approval.detection.patterns import _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION, detect_dangerous_command
 
-    # At the ceiling the normal scan still runs.
+    # Up to this ceiling the normal scan still runs, as upstream's does. The fork's gateway-kill guard
+    # (cron/lifecycle_guard.py, _MAX_BRANCH_E_DEPTH) reads 8 levels and asks beyond them.
+    assert detect_dangerous_command("echo " + "$(" * 8 + "x" + ")" * 8)[1] is None
     nested = "echo " + "$(" * 32 + "x" + ")" * 32
-    assert detect_dangerous_command(nested)[1] is None
+    assert detect_dangerous_command(nested)[1] == _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
     # Many sequential substitutions are flat, not deep.
     assert detect_dangerous_command("echo " + "$(date)" * 200)[1] is None
     # A dangerous command inside a substitution is still found.
@@ -235,13 +237,17 @@ def test_quoted_heredoc_following_an_unquoted_one_is_inert():
     # With two redirections the shell reads both heredoc bodies in order. The second delimiter
     # is quoted, so a nested-looking script in that body is literal data, not a shell expansion.
     from approval.detection.patterns import (
-        _PARSER_LIMIT_DESCRIPTION, detect_dangerous_command, detect_hardline_command,
+        _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION, detect_dangerous_command,
+        detect_hardline_command,
     )
 
     nested = "$(" * 40 + "x" + ")" * 40
     literal_second = "cat <<DATA <<'CODE'\nplain\nDATA\n" + nested + "\nCODE"
     assert detect_hardline_command(literal_second) == (False, None)
-    assert detect_dangerous_command(literal_second) == (False, None, None)
+    shallow_second = "cat <<DATA <<'CODE'\nplain\nDATA\n" + "$(" * 6 + "x" + ")" * 6 + "\nCODE"
+    assert detect_dangerous_command(shallow_second) == (False, None, None)
+    # Fork: the gateway-kill guard does not follow a second heredoc, so 40 levels in it ask (never refuse).
+    assert detect_dangerous_command(literal_second)[1] == _GATEWAY_LIFECYCLE_SPLICE_DESCRIPTION
 
     # The same nesting in the unquoted first body really expands and must still fail closed.
     expanding_first = "cat <<DATA <<'CODE'\n" + nested + "\nDATA\nplain\nCODE"

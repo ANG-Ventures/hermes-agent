@@ -142,20 +142,21 @@ _RESOLUTION = [
     # Fresh profile, nothing signed in: Voice Chat.
     (None, None, False, "", None, "chained", None),
     # Nous only (paid): the call button goes live on Nous.
-    (None, None, False, "", "paid", "gpt-live", "Nous subscription"),
+    # The fork's unset mode stays Voice Chat (R6); upstream's unset mode is auto.
+    (None, None, False, "", "paid", "chained", "Nous subscription"),
     ("auto", "auto", False, "", "paid", "gpt-live", "Nous subscription"),
     # Nous next to the user's own ChatGPT sign-in or key: their own credential first under auto.
-    (None, None, True, "", "paid", "gpt-live", "ChatGPT subscription"),
-    (None, None, False, "sk-env", "paid", "gpt-live", "OpenAI API key"),
-    (None, None, True, "sk-env", "paid", "gpt-live", "ChatGPT subscription"),
+    ("auto", None, True, "", "paid", "gpt-live", "ChatGPT subscription"),
+    ("auto", None, False, "sk-env", "paid", "gpt-live", "OpenAI API key"),
+    ("auto", None, True, "sk-env", "paid", "gpt-live", "ChatGPT subscription"),
     # The same profiles signed out of Nous keep today's order.
-    (None, None, True, "sk-env", None, "gpt-live", "ChatGPT subscription"),
-    (None, None, False, "sk-env", None, "gpt-live", "OpenAI API key"),
+    ("auto", None, True, "sk-env", None, "gpt-live", "ChatGPT subscription"),
+    ("auto", None, False, "sk-env", None, "gpt-live", "OpenAI API key"),
     # A free Nous account is not served live voice: Voice Chat (Nous STT/TTS).
     (None, None, False, "", "free", "chained", None),
     # Explicit picks are kept: the credential, the engine, or chained.
-    (None, "api_key", True, "sk-env", "paid", "gpt-live", "OpenAI API key"),
-    (None, "subscription", True, "sk-env", "paid", "gpt-live", "ChatGPT subscription"),
+    ("auto", "api_key", True, "sk-env", "paid", "gpt-live", "OpenAI API key"),
+    ("auto", "subscription", True, "sk-env", "paid", "gpt-live", "ChatGPT subscription"),
     (None, "subscription", False, "", "paid", "chained", None),
     ("chained", None, False, "", "paid", "chained", "Nous subscription"),
     ("gemini-live", None, False, "", "paid", "gemini-live", "Nous subscription"),

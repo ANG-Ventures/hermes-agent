@@ -180,7 +180,7 @@ def test_kanban_complete_metadata_env_secret_masked_and_parseable(worker_env):
     if isinstance(meta, str):
         meta = json.loads(meta)
     assert meta["n"] == 3
-    assert meta["x"].startswith("DB_PASSWORD=")
+    assert meta["x"] == "***"  # redact_structured masks a leaf whole when its closing quote would be eaten
     assert "abcdef12" not in json.dumps(meta)
 
 
@@ -215,6 +215,7 @@ def test_kanban_create_body_scrubbed_api_key(worker_env):
     from hermes_cli import kanban_db_connect as kbc
     secret = "sk-" + "a" * 30
     out = json.loads(kt._handle_create({
+        "board": "default",
         "title": f"rotate {secret} now",
         "assignee": "test-worker",
         "body": f"complete using {secret}",
@@ -243,6 +244,7 @@ def test_kanban_create_secret_free_body_passthrough(worker_env):
     from hermes_cli import kanban_db_connect as kbc
     body = "Investigate the flaky e2e suite and report findings."
     out = json.loads(kt._handle_create({
+        "board": "default",
         "title": "plain task",
         "assignee": "test-worker",
         "body": body,
@@ -254,7 +256,7 @@ def test_kanban_create_secret_free_body_passthrough(worker_env):
     finally:
         conn.close()
     assert task is not None
-    assert task.body == body
+    assert (task.body or "").endswith(body)  # after the origin line the fork puts on a card
 
 
 def test_kanban_complete_corrupting_metadata_stays_structured(worker_env):

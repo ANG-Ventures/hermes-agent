@@ -621,7 +621,7 @@ def test_a_capped_route_builds_a_briefed_leaf_and_the_default_backend_never_caps
     # saved without delegation (a capped leaf) stays a leaf.
     spawn._build_child_agent(toolsets=["terminal"], route_toolsets=["file"], **common)
     assert seen["enabled_toolsets"] == ["terminal"]
-    spawn._build_child_agent(toolsets=["terminal", "delegation"], route_toolsets=None, **common)
+    spawn._build_child_agent(toolsets=["terminal", "delegation"], route_toolsets=None, session_id="c0", **common)
     assert "delegation" in seen["enabled_toolsets"]
 
     routed = DefaultDelegationProvider().route_task(

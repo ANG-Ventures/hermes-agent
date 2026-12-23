@@ -29,7 +29,9 @@ def _limited_child_of_session(tmp_path):
     tokens = set_session_vars(platform="telegram", chat_id="42", chat_type="dm", session_key=KEY,
                               session_id=parent.session_id)
     try:
-        with patch("run_agent.AIAgent", side_effect=model):
+        # A scripted child has no route another process could rebuild, so no restart-safe intent for it.
+        with patch("run_agent.AIAgent", side_effect=model), \
+                patch("agent.subagents.spawn._durable_intent_expected", return_value=False):
             out = json.loads(delegate_task(tasks=[{"goal": "task on the session's route"}], background=True,
                                            parent_agent=parent))
             _settled(out["delegation_id"])

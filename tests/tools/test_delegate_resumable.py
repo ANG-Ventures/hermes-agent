@@ -19,6 +19,12 @@ from tests.fixtures.storage_holder import raw_holder
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
 
 
+def _archive_dirty_trees():
+    """Upstream's default, spelled out: the fork ships ``worktrees.archive_dirty`` off (R6)."""
+    from hermes_constants import get_hermes_home
+    (get_hermes_home() / "config.yaml").write_text(json.dumps({"worktrees": {"archive_dirty": True}}))
+
+
 def _db_rows(parent):
     with raw_holder(parent.persistence)._read_ctx() as conn:
         return {sid: (state, pinned, {**json.loads(raw), "stop_cause": cause}) for sid, state, pinned, raw, cause in
@@ -214,6 +220,7 @@ def test_a_resumable_childs_isolation_worktree_survives_its_stop_and_continue_ru
     (repo / "a.txt").write_text("a")
     _git("add", "a.txt", cwd=repo)
     _git("commit", "-qm", "init", cwd=repo)
+    _archive_dirty_trees()
     monkeypatch.setattr("agent.subagents.child_run._get_worktree_isolation", lambda: True)
     monkeypatch.setattr("agent.subagents.spawn._resolve_workspace_hint", lambda _p: str(repo))
     monkeypatch.setattr("agent.subagents.child_run._resolve_workspace_hint", lambda _p: str(repo))
@@ -267,6 +274,7 @@ def test_crashed_childs_worktree_survives_the_sweep_until_its_record_expires(tmp
     from agent.subagents.resumable import _upsert, _write
     from hermes_constants import get_hermes_home
 
+    _archive_dirty_trees()
     repo = tmp_path / "repo"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)

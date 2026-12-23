@@ -119,9 +119,12 @@ def test_edge_tts_relays_openai_goes_direct(voice_home, monkeypatch):
     assert tts["api_key"] == "sk_direct789"
     assert tts["voice"] == "nova"
     assert tts["model"]
-    # The stock delivery direction rides the direct config like the relay request; unset extras
-    # stay off the wire, set ones ride verbatim, and "" turns the direction off.
-    assert tts["extra_body"] == {"instructions": DEFAULT_CONFIG["tts"]["openai"]["instructions"]}
+    # The fork ships no delivery direction (R6); unset extras stay off the wire, set ones ride verbatim.
+    assert DEFAULT_CONFIG["tts"]["openai"]["instructions"] == ""
+    assert tts["extra_body"] == {}
+
+    voice_home({"tts": {"provider": "openai", "openai": {"voice": "nova", "instructions": "Speak slowly."}}})
+    assert _resolve()["tts"]["extra_body"] == {"instructions": "Speak slowly."}
 
     voice_home({"tts": {"provider": "openai",
                         "openai": {"voice": "nova", "consent_attestation": "I own this voice", "instructions": ""}}})
@@ -129,17 +132,20 @@ def test_edge_tts_relays_openai_goes_direct(voice_home, monkeypatch):
 
 
 def test_direct_openai_tts_carries_the_voice_and_pcm_rate_its_endpoint_takes(voice_home, monkeypatch):
-    """An unset voice is marin only for gpt-*-tts at OpenAI; tts-1 and a compatible server get
-    alloy. The PCM rate a compatible server streams at reaches the renderer."""
+    """The fork's default voice is alloy (R6). An empty one is marin only for gpt-*-tts at OpenAI; tts-1
+    and a compatible server get alloy. The PCM rate a compatible server streams at reaches the renderer."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk_direct789")
     voice_home({"tts": {"provider": "openai"}})
+    assert _resolve()["tts"]["voice"] == "alloy"
+
+    voice_home({"tts": {"provider": "openai", "openai": {"voice": ""}}})
     assert _resolve()["tts"]["voice"] == "marin"
 
-    voice_home({"tts": {"provider": "openai", "openai": {"model": "tts-1"}}})
+    voice_home({"tts": {"provider": "openai", "openai": {"voice": "", "model": "tts-1"}}})
     assert _resolve()["tts"]["voice"] == "alloy"
 
     voice_home({"tts": {"provider": "openai",
-                        "openai": {"base_url": "http://localhost:8880/v1", "pcm_sample_rate": 44100}}})
+                        "openai": {"voice": "", "base_url": "http://localhost:8880/v1", "pcm_sample_rate": 44100}}})
     tts = _resolve()["tts"]
     assert (tts["voice"], tts["pcm_sample_rate"]) == ("alloy", 44100)
 

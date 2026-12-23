@@ -131,21 +131,18 @@ def test_a_late_record_write_never_recreates_a_removed_profile_and_stays_owner_o
 
 
 @pytest.mark.parametrize("child", ["crashed", "stopped-by-shutdown"])
-@pytest.mark.parametrize("independent", [True, False], ids=["independent-units", "one-unit"])
-def test_boot_recovery_names_the_continuable_children_on_the_row_that_reports_them(independent, child):
+def test_boot_recovery_names_the_continuable_children_on_the_row_that_reports_them(child):
     """A crash leaves the children's records running; a gateway restart (SIGTERM) lets each child record its
     resumable stop while the owner exits before the unit's row turns terminal. Either way the recovered notice
-    names every child the parent can continue."""
-    from hermes_constants import get_hermes_home
+    names every child the parent can continue. (One call is one unit: the fork's dispatch does not split it by
+    ``delegation.independent_completions``.)"""
     from agent.subagents import background as ad
     from agent.subagents.spawn import delegate_task
-    (get_hermes_home() / "config.yaml").write_text(json.dumps({"delegation": {"independent_completions": independent}}))
     parent, model = _parent(), _ScriptedModel()
     with patch("run_agent.AIAgent", side_effect=model):
         out = json.loads(delegate_task(tasks=[{"goal": "write the first parser"}, {"goal": "write the second parser"}],
                                        background=True, parent_agent=parent))
-        units = [u["delegation_id"] for u in out["units"]] if independent else [out["delegation_id"]]
-        assert len(units) == (2 if independent else 1), out
+        units = [out["delegation_id"]]
         _completions(units)
     with sqlite3.connect(_store_path(parent)) as conn:  # health: allow HX015 -- temp-home store
         # The owner died before either ledger row turned terminal.

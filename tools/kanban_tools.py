@@ -243,8 +243,8 @@ def _loud_refusal(tool_name: str, args: dict, error: str) -> str:
         return error
     tid = args.get("task_id") if isinstance(args.get("task_id"), str) else None
     tid = tid or os.environ.get("HERMES_KANBAN_TASK")
-    if not tid:
-        return error
+    if not tid or (os.environ.get("HERMES_KANBAN_TASK") and not owned_kanban_task()):
+        return error  # a run that only inherited the worker's environment writes nothing to a card, not even this
     try:
         message = json.loads(error).get("error", error)
     except (ValueError, AttributeError):

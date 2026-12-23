@@ -231,7 +231,7 @@ def test_every_refusal_carries_the_lane_and_token_in_the_log_and_the_line(monkey
 
     parent = _agent("claude-dtlr", _LIVE_URLS["claude-dtlr"], api_mode="chat_completions")
     monkeypatch.setattr(fork, "is_live_wake_parent", lambda p: False)
-    with caplog.at_level(logging.INFO, logger="agent.subagents.spawn"), pytest.raises(fork.ForkRefused) as exc:
+    with caplog.at_level(logging.INFO, logger="tools.delegate_tool"), pytest.raises(fork.ForkRefused) as exc:
         fork.refuse_fork("bridge_fork_key", parent, delegation_id="d1", task_index=0)
     assert str(exc.value).endswith(" [lane=claude-dtlr reason=bridge_fork_key]")
     line = next(r.getMessage() for r in caplog.records if "fork_ineligible" in r.getMessage())

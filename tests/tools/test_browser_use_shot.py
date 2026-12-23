@@ -11,6 +11,7 @@ import sys
 import textwrap
 from types import SimpleNamespace
 
+import browser_harness._ipc
 import pytest
 from PIL import Image
 
@@ -177,6 +178,30 @@ def test_new_tab_is_brought_to_front_only_on_a_cloud_browser(run_exec, cloud):
     assert activations == ([{"method": "Target.activateTarget", "timeout": 5.0, "targetId": "T2"}] if cloud else [])
 
 
+# The fork pins a browser-harness commit (0.1.13 plus the lease calls, operator decision of 2026-12-22) whose daemon
+# has no owner-state file and does not create tabs itself: every tab comes from a ``cdp`` call. These tests describe
+# the daemon of 0.1.16 and run again when the pin moves.
+owner_state_harness = pytest.mark.skipif(
+    not hasattr(browser_harness._ipc, "state_path"),
+    reason="the pinned browser-harness creates tabs through cdp, not inside its daemon")
+
+
+@pytest.mark.skipif(hasattr(browser_harness._ipc, "state_path"), reason="tabs are created inside the daemon")
+def test_new_tab_on_the_pinned_harness_is_tracked_through_cdp(run_exec):
+    result, _, _ = run_exec(True, code="""
+import os
+from pathlib import Path
+log = Path(os.environ['HERMES_BROWSER_CREATED_TARGETS_FILE'])
+before = log.read_text().splitlines()
+assert new_tab('about:blank#first') == 'T1'  # the user's own blank tab, reused
+assert new_tab() == 'T2'
+print('CREATED', log.read_text().splitlines()[len(before):])
+""")
+    assert result.get("success") is True, result
+    assert "CREATED ['T2']" in result.get("output", "") + result.get("stdout", ""), result
+
+
+@owner_state_harness
 def test_new_tab_tracks_creation_but_not_reuse_of_a_users_blank_tab(run_exec):
     result, _, _ = run_exec(True, code="""
 import os
@@ -191,6 +216,7 @@ print('CREATED', log.read_text().splitlines()[len(before):])
     assert "CREATED ['T2']" in result.get("output", "") + result.get("stdout", ""), result
 
 
+@owner_state_harness
 @pytest.mark.parametrize("request_code", ["dict(meta='current_tab')", "dict(method='Page.captureScreenshot')"])
 def test_implicit_creation_is_attributed_once_to_the_requesting_owner(run_exec, request_code):
     result, _, _ = run_exec(True, code=f"""
@@ -209,6 +235,7 @@ print('CREATED', log.read_text().splitlines()[len(before):])
     assert "CREATED ['IMPLICIT']" in result.get("output", "") + result.get("stdout", ""), result
 
 
+@owner_state_harness
 def test_creation_recovered_after_reply_loss_preserves_timeout(run_exec):
     result, _, _ = run_exec(True, code="""
 import os

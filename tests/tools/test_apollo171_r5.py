@@ -50,8 +50,9 @@ def test_dangling_skill_md_symlink_does_not_break_healthy_skills(tmp_path):
         assert '# changed' in (healthy / 'SKILL.md').read_text(encoding='utf-8-sig')
 
 
-def test_rename_away_and_back_reorders_duplicate_name_precedence(tmp_path):
-    """225ea824b87f / 97e9a72be65e: same inodes, same sorted shape, different enumeration order."""
+def test_rename_away_and_back_keeps_duplicate_name_precedence(tmp_path):
+    """225ea824b87f / 97e9a72be65e: same inodes, same sorted shape, different enumeration order. Discovery uses
+    the index walk now (upstream), which sorts, so the filesystem's order no longer picks the winner."""
     root = tmp_path / 'skills'
     _mk(root, 'a/foo')
     _mk(root, 'b/foo')
@@ -82,7 +83,7 @@ def test_rename_away_and_back_reorders_duplicate_name_precedence(tmp_path):
         (tmp_path / 'parked').rename(winner_cat)
         flipped.write_text('1', encoding='utf-8')  # the filesystem now enumerates in the other order
         fresh = next(smt._iter_skill_dirs(root))
-        assert fresh.relative_to(root) != original, 'model did not change discovery order'
+        assert fresh.relative_to(root) == original, 'the filesystem order picked the winner'
         result = public('foo', 'patch')
         assert result.get('success'), result
         assert '# changed' in (fresh / 'SKILL.md').read_text(encoding='utf-8-sig'), (original, fresh, result)

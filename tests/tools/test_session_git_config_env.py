@@ -77,9 +77,9 @@ def _tool(monkeypatch, env, command, task_id="t"):
 
 
 def _payload(task_id="t"):
-    from agent import shell_hooks
+    from agent.shell_hooks import wire
     kwargs = {"tool_name": "terminal", "args": {"command": "git push origin feat"}, "task_id": task_id}
-    return json.loads(shell_hooks._serialize_payload("pre_tool_call", kwargs))
+    return json.loads(wire._serialize_payload("pre_tool_call", kwargs))
 
 
 def _changed(payload):
