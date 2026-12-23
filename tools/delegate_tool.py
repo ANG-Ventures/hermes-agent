@@ -1389,10 +1389,13 @@ def _apply_output_schema(
             if run_turn is not None:
                 retry_result = run_turn(build_retry_message(schema_errors))
             else:
+                from agent.delegation_context import delegated_child_context
                 from tools.delegate_pool_placement import bound
 
-                # The child's lease is bound per turn: unbound, a placed child's commands would run on this host.
-                with _inline_turn(child), bound(getattr(child, "_pool_lease", None)):
+                # Identity and lease are bound per turn, as in _child_turn: without the lease a placed child's
+                # commands run on this host; without the identity it opens a new Python kernel and passes for the parent.
+                with _inline_turn(child), delegated_child_context(str(getattr(child, "session_id", "") or "")), \
+                        bound(getattr(child, "_pool_lease", None)):
                     retry_result = child.run_conversation(
                         user_message=build_retry_message(schema_errors),
                         task_id=child_task_id,

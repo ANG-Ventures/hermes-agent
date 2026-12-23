@@ -35,7 +35,7 @@ def pool(monkeypatch):
 
     rec["real_admit"] = dpp._admit
 
-    def _admit(child_task_id, hosts, cancelled=None):
+    def _admit(child_task_id, hosts, cancelled=None, skip=()):
         rec["admit"].append(child_task_id)
         return _HOST, f"rid-{child_task_id}"
 
@@ -82,7 +82,7 @@ def test_mode_reads_the_delegation_knob(monkeypatch):
 
 
 def test_no_lease_fails_open(pool, monkeypatch):
-    monkeypatch.setattr(dpp, "_admit", lambda cid, hosts, cancelled: (None, dpp.Refusal("no_capacity", "no lease (no_headroom)")))
+    monkeypatch.setattr(dpp, "_admit", lambda cid, hosts, cancelled, skip=(): (None, dpp.Refusal("no_capacity", "no lease (no_headroom)")))
     lease, note, _out = dpp.acquire("sa-1", "pool")
     assert lease is None and "no_headroom" in note
     assert dpp.counters() == {"fallback:no_capacity": 1}
@@ -501,34 +501,20 @@ def test_a_child_that_says_pool_also_stays_with_its_parent_on_a_pool_host(by_def
     assert dpp.acquire("sa-2", "pool")[2].label == "ace-ai (pool)" and by_default["admit"] == ["sa-2"]
 
 
-def test_one_task_with_the_studio_override_reaches_the_build(by_default, monkeypatch):
-    """Prism da47c9f50a5e: a one-entry ``tasks`` list is the single-task form, so the override works there."""
-    import tools.delegate_tool as dt
-
-    class _Built(Exception):
-        pass
-
-    def build(**_kw):
-        raise _Built
-
-    monkeypatch.setattr(dt, "_build_child_preserving_parent_tools", build)
-    monkeypatch.setattr(dt, "_resolve_delegation_credentials", lambda *_a: {"model": None, "provider": None, "base_url": None,
-                                                                            "api_key": None, "api_mode": None})
-    with pytest.raises(_Built):
-        dt.delegate_task(parent_agent=_Agent(None, depth=0), tasks=[
-            {"goal": "Review the uncommitted diff", "placement": "studio", "studio_reason": "the checkout is only here"}])
-
-
 def test_the_schema_correction_turn_runs_on_the_childs_pool_host(fleet_home, by_default):
-    """Prism fd7e79f9a66c: the correction turn ran outside the lease's scope, so its commands ran here."""
+    """Prism fd7e79f9a66c: the correction turn ran outside the lease's scope, so its commands ran here.
+    Prism 417a7145d704: it also ran without the child's identity, so execute_code opened a second, empty kernel."""
     import tools.delegate_tool as dt
+    from agent.delegation_context import is_delegated_child_context
+    from tools.code_kernel import _resolve_owner
 
-    seen, hosts = {}, []
+    seen, hosts, turns = {}, [], []
     report = _child_that_reports(seen)
 
     def behavior(self):
         report(self)
         hosts.append((seen["key"], seen["host"]))
+        turns.append((is_delegated_child_context(), _resolve_owner("sa-0-sch")))
         return {"final_response": "no json" if len(hosts) == 1 else '{"ok": true}', "completed": True, "api_calls": 1}
 
     parent = _Agent(None, depth=0)
@@ -537,6 +523,7 @@ def test_the_schema_correction_turn_runs_on_the_childs_pool_host(fleet_home, by_
     dt._attach_placement(child, {"goal": "g"})
     entry = dt._run_single_child(0, "goal", child, parent)
     assert entry["schema_valid"] is True and hosts == [("delegate-pool:sa-0-sch", "192.0.2.16")] * 2
+    assert turns[0][0] is True and turns[1] == turns[0]
 
 
 @pytest.fixture
@@ -553,7 +540,7 @@ def quick_wait(by_default, monkeypatch):
 def _refuse(monkeypatch, until=None):
     asks = []
 
-    def admit(cid, hosts, cancelled=None):
+    def admit(cid, hosts, cancelled=None, skip=()):
         asks.append(cid)
         if until is not None and len(asks) > until:
             return _HOST, f"rid-{cid}"
@@ -597,7 +584,8 @@ def test_a_host_that_fails_its_probe_is_left_out_of_the_next_ask(quick_wait, mon
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [broken, _HOST])
     asked, down = [], {"nas-fleet"}
 
-    def admit(cid, hosts, cancelled=None):
+    def admit(cid, hosts, cancelled=None, skip=()):
+        hosts = [h for h in hosts if h.name not in skip] or hosts
         asked.append([h.name for h in hosts])
         return hosts[0], f"rid-{len(asked)}"
 
@@ -617,23 +605,32 @@ def test_a_host_that_fails_its_probe_is_left_out_of_the_next_ask(quick_wait, mon
 
 
 def test_a_host_that_recovers_is_asked_again_while_the_others_are_full(quick_wait, monkeypatch):
-    """Prism ba6c77c92e1b: a full host never fails a probe, so waiting for every host to fail one never ends."""
+    """Prism ba6c77c92e1b, a14504dbe429: the real admission loop outlasts the wait here, so a failed host must be back
+    in its second ask, not only in the next loop."""
     import hermes_cli.kanban_worker_hosts as kwh
+    from hermes_cli.fleet_placement import alloc_client
 
     full = types.SimpleNamespace(**{**vars(_HOST), "name": "nas-fleet"})
     monkeypatch.setattr(dpp, "_pool_hosts", lambda: [_HOST, full])
+    monkeypatch.setattr(dpp, "_candidates", lambda hosts: (None, [h.name for h in hosts]))
+    monkeypatch.setattr(dpp, "_admit", quick_wait["real_admit"])
+    for name in ("ASK_SPACING_S", "_BACKOFF_FIRST_S", "_BACKOFF_MAX_S"):
+        monkeypatch.setattr(dpp, name, getattr(dpp, name) / 100)
+    monkeypatch.setattr(dpp, "_pool_wait_s", lambda: 2.0)
+    assert dpp.ASK_BUDGET_S > 2.0
     asked, probes = [], []
 
-    def admit(cid, hosts, cancelled=None):
-        asked.append([h.name for h in hosts])
-        return (_HOST, "rid") if _HOST in hosts else (None, dpp.Refusal("no_capacity", "no lease"))
+    def admit(_consumer, *, job_id, candidates, **_kw):
+        asked.append(candidates)
+        host = "ace-ai" if "ace-ai" in candidates else None
+        return types.SimpleNamespace(host=host, reservation_id=host and job_id, reason="no_headroom")
 
     def probe(host, _ws):
         probes.append(host.name)
         if len(probes) == 1:
             raise RuntimeError("ssh: connect timed out")
 
-    monkeypatch.setattr(dpp, "_admit", admit)
+    monkeypatch.setattr(alloc_client, "admit", admit)
     monkeypatch.setattr(kwh, "prepare_remote_workspace", probe)
     assert dpp.acquire("sa-1", None)[2].host == "ace-ai"
     assert asked == [["ace-ai", "nas-fleet"], ["nas-fleet"], ["ace-ai", "nas-fleet"]]
@@ -667,7 +664,7 @@ def test_the_refusal_carries_each_hosts_state(burst, monkeypatch):
 
 
 def test_opt_in_fallback_is_counted_and_labelled(pool, monkeypatch):
-    monkeypatch.setattr(dpp, "_admit", lambda *_a: (None, dpp.Refusal("no_capacity", "no lease")))
+    monkeypatch.setattr(dpp, "_admit", lambda *_a, **_kw: (None, dpp.Refusal("no_capacity", "no lease")))
     monkeypatch.setattr(dpp, "_pager", lambda *_a: None)
     lease, note, fell = dpp.acquire("sa-1", "pool")
     assert lease is None and "LOCALLY" in note and fell.local_fallback

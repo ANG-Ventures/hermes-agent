@@ -371,12 +371,14 @@ def _host_states(detail) -> str:
     return "; ".join(" ".join(str(x).split()) for x in lines) if isinstance(lines, list) else ""
 
 
-def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool] = lambda: False):
-    """``(PoolHost, reservation id)`` or ``(None, Refusal)`` once the budget is spent. Never raises."""
+def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool] = lambda: False, skip=()):
+    """``(PoolHost, reservation id)`` or ``(None, Refusal)`` once the budget is spent. Never raises.
+    ``skip`` names hosts the first ask leaves out; every later ask names all of ``hosts``."""
     from hermes_cli import kanban_headroom as kh
     from hermes_cli.fleet_placement import alloc_client
     names = [h.name for h in hosts]
     table, cands = _candidates(hosts)
+    first = [c for h, c in zip(hosts, cands) if h.name not in skip] or cands
     # One id for every retry: allocd hands back the row it may have booked for an ask we gave up on.
     job_id = f"delegate:{_safe_id(child_task_id)}#{uuid.uuid4().hex[:12]}"
     began = time.monotonic()
@@ -389,7 +391,8 @@ def _admit(child_task_id: str, hosts: List[object], cancelled: Callable[[], bool
                 break
             asked = time.monotonic()
             try:
-                r = alloc_client.admit(kh.CONSUMER, job_id=job_id, ttl_s=kh.RESERVE_TTL_S, candidates=cands,
+                r = alloc_client.admit(kh.CONSUMER, job_id=job_id, ttl_s=kh.RESERVE_TTL_S,
+                                       candidates=cands if asks else first,
                                        timeout=min(ASK_TIMEOUT_S, max(0.1, deadline - asked)))
             except Exception as exc:  # alloc_client.Refused (terminal answer) or anything unexpected
                 return None, Refusal("allocator_error", f"allocator refused ({type(exc).__name__}: {exc})")
@@ -650,23 +653,18 @@ def _usable_hosts():
 
 def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[set] = None):
     """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises.
-    ``bad`` names hosts to leave out; a host whose probe fails is added. It is emptied once it covers every host or the
-    others refuse, so a host that recovers is asked again."""
+    ``bad`` names hosts whose probe failed: the first ask leaves them out. Once the others refuse that ask they are
+    asked again, so a host that recovers is taken."""
     hosts = _usable_hosts()
     if isinstance(hosts, Refusal):
         return hosts
-    if bad:
-        good = [h for h in hosts if h.name not in bad]
-        if not good:
-            bad.clear()
-        hosts = good or hosts
     try:
-        host, got = _admit(child_task_id, hosts, cancelled)
+        host, got = _admit(child_task_id, hosts, cancelled, skip=bad or ())
     except Exception as exc:
         return Refusal("allocator_error", f"allocator error ({type(exc).__name__}: {exc})")
+    if bad and (host is None or host.name in bad):
+        bad.clear()  # the others refused, or every host is bad: start over
     if host is None:
-        if bad:
-            bad.clear()
         return got
     rid = got
     from hermes_cli import kanban_headroom as kh

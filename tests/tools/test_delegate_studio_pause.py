@@ -28,7 +28,7 @@ def _full(monkeypatch, passes_until_free=None):
     """The pool answers no_capacity, then (after N asks) grants."""
     asks = []
 
-    def admit(cid, hosts, cancelled=None):
+    def admit(cid, hosts, cancelled=None, skip=()):
         asks.append(cid)
         if passes_until_free is not None and len(asks) > passes_until_free:
             return _HOST, f"rid-{cid}"
