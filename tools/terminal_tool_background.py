@@ -187,11 +187,15 @@ def spawn_background_process(
     persist_on_release: bool = False,
     mounted_host: Optional[str] = None,
     resolved_cwd: Optional[str] = None,
+    completion_required: bool = False,
 ) -> str:
     """Spawn *command* as a tracked background process and return the JSON result.
 
     ``resolved_cwd`` is the call's cwd already resolved by ``terminal_tool`` (the one its guards judged);
     it is launched as given. Without it the cwd is resolved here from ``workdir``/``cwd``.
+
+    ``completion_required``: the caller's flow depends on the completion turn (bot DM delivery), so the
+    gateway delivers it even where model-requested exit notifications are off.
 
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
@@ -221,6 +225,8 @@ def spawn_background_process(
             durable_output=completion_requested,
         )
         proc_session.completion_requested = completion_requested
+        if completion_required:
+            proc_session.completion_required = True
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
         if child_notifications:
