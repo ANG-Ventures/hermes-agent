@@ -20,7 +20,8 @@ With no gate those verbs run exactly as before. No network, no credentials: the 
   before the first send, so an uncertain create is only ever repeated under the SAME id; every delivery reads first.
 * **The claim is the one gate (P3).** :meth:`Gate.claim_refusal` names why an enrolled card may not be claimed:
   ``linear_conflict`` / ``linear_pending`` for the card, ``linear_parent_conflict`` / ``linear_parent_pending``
-  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default).
+  for a parent over a link kind that gates readiness (``kanban_db.GATING_LINK_KINDS``, NULL kind = default), and
+  ``linear_card_id`` / ``linear_parent_card_id`` for an id cold recovery refuses, also on a card already confirmed.
 * **Agent text edits are written directly, with detect-and-hold (P4, Q3 option B).** Per card and field the store
   keeps ``hash`` (exact text last confirmed equal on both sides) and ``sent_hash`` (text about to be sent,
   stored before the send). A pre-send read whose (title, description) pair equals neither pair was changed by a person: nothing is sent, the card is
@@ -149,8 +150,9 @@ LINK_WITHHELD = "link_withheld_cross_scope"
 LINK_PARENT_MISSING = "link_parent_missing"
 LINK_CHILD_MISSING = "link_child_missing"
 # t_7cf15b0c: an in-scope card whose id cold recovery refuses (one such record refuses the whole board). Nothing of it
-# is sent, no link naming it either, and no checkpoint is certified while it is in scope.
-CARD_ID = "linear_card_id"
+# is sent, no link naming it either, and no checkpoint is certified while it is in scope;
+# neither it nor a card it gates is claimable.
+CARD_ID, PARENT_CARD_ID = "linear_card_id", "linear_parent_card_id"
 
 
 def unrecoverable_cards(conn: sqlite3.Connection) -> list[str]:
@@ -1412,9 +1414,14 @@ class Gate:
         held = conflict_hold(conn, task_id)
         if held:
             return held
+        parents = _gating_parents(conn, task_id)
+        if not recoverable_task_id(task_id):   # not only at send: an older run may have confirmed the card
+            return CARD_ID
+        if not all(recoverable_task_id(p) for p in parents):
+            return PARENT_CARD_ID
         if unconfirmed(conn, task_id):
             return REFUSE_PENDING
-        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in _gating_parents(conn, task_id)) else None
+        return REFUSE_PARENT_PENDING if any(unconfirmed(conn, p) for p in parents) else None
 
     def rejection(self, refusal: str) -> dict:
         """The ``claim_rejected`` payload for ``refusal``: the fixed reason, plus the exception behind it if any."""

@@ -189,6 +189,30 @@ def test_a_board_enrolled_before_the_rule_loses_its_clean_checkpoint(enrolled_be
     refused("checkpoint is pending")
 
 
+@pytest.mark.parametrize("bad_is_parent", [False, True])
+def test_a_card_sent_before_the_rule_cannot_be_claimed(board, monkeypatch, bad_is_parent):
+    """Everything is confirmed there, so no flush runs: the claim gate itself has to ask the rule."""
+    fake, good = board
+    _add_bad("done" if bad_is_parent else "ready")
+    target, code = (good, "linear_parent_card_id") if bad_is_parent else (BAD, "linear_card_id")
+    if bad_is_parent:
+        _sql("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, 'blocks')", BAD, good)
+    with monkeypatch.context() as old:
+        old.setattr(lo, "recoverable_task_id", lambda task_id: True, raising=False)
+        assert _sync()["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        assert not lo.unconfirmed(conn, good) and not lo.unconfirmed(conn, BAD)
+    n = len(fake.requests)
+    out = cli("claim", target)
+    assert out["exit"] != 0 and f"cannot claim {target}: {code}" in out["stdout"] + out["stderr"], out
+    assert len(fake.requests) == n
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.get_task(conn, target).status == "ready"
+        payload = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claim_rejected'",
+                               (target,)).fetchall()
+    assert [json.loads(r[0])["reason"] for r in payload] == [code]
+
+
 def test_bootstrap_alone_does_not_call_a_clean_checkpoint_clean(enrolled_before):
     boot = _sync("--checkpoint-bootstrap")
     assert boot["exit"] == 3 and f"card {BAD}: linear_card_id" in boot["stdout"] and _witness() == "pending", boot
