@@ -607,17 +607,19 @@ def test_claim_recoveries_skips_kanban_records():
     assert [c["delegation_id"] for c in claimed] == ["deleg_i"]
 
 
-def test_recover_abandoned_emits_no_owner_loss_for_a_running_kanban_record(monkeypatch, tmp_path):
-    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
+def test_recover_abandoned_emits_no_owner_loss_for_a_running_kanban_record():
+    from tests.fixtures.storage_holder import raw_holder
+
     record = {"delegation_id": "deleg_m", "goal": "g", "session_key": "s", "origin_ui_session_id": "",
               "origin_session_id": "", "parent_session_id": "p", "dispatched_at": time.time(),
               "routing_origin": None, "role": "leaf", "model": "m", "context": None, "toolsets": None}
     store.persist_dispatch(delegation_id="deleg_m", durable_spec=_spec("/tmp"), boot_id="dead:1",
                            dispatched_at=time.time())
     ad._persist_dispatch(record)
-    with ad._transaction() as conn:
-        conn.execute("UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
-                     (2 ** 22 + 12345, 1.0, "deleg_m"))
+    with ad._ledger() as ledger:
+        raw_holder(ledger)._execute_write(lambda conn: conn.execute(
+            "UPDATE async_delegations SET owner_pid=?, owner_started_at=? WHERE delegation_id=?",
+            (2 ** 22 + 12345, 1.0, "deleg_m")))
     q = queue.Queue()
     assert ad.recover_abandoned_delegations() == 0
     ad.restore_undelivered_completions(q)
