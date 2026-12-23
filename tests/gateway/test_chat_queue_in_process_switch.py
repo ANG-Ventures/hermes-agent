@@ -121,3 +121,26 @@ async def test_switched_off_the_drain_withdraws_every_handler(home, monkeypatch)
     runner.session_runtime_descriptor = {}
     await drain_gateway_runtime(runner)
     assert adapter._message_handler is None
+
+
+@pytest.mark.asyncio
+async def test_a_plugin_origin_injection_reaches_the_chat_on_the_in_process_queue(home, monkeypatch):
+    """The durable FIFO's "no human message admitted yet" refusal is not for a chat it does not own: such
+    a chat never holds an admission, so every ``inject_message(origin=...)`` would be refused."""
+    from gateway.run_plugin_injection import GatewayPluginInjectionMixin as P
+
+    runner, adapter, source, key, _seen = _busy_runner(monkeypatch, in_process=True)
+    runner._running = True
+    monkeypatch.setattr("gateway.session_authorities.active_authority", lambda _r: runner.session_authority)
+    monkeypatch.setattr("gateway.session_authorities.authority_for_home", lambda _r, _h: runner.session_authority)
+    runner._delivery_adapter_for = lambda _source: adapter
+    runner._plugin_injection_authorized = lambda *a, **k: True
+    got = []
+
+    async def handle(event):
+        got.append((event.text, event.wake_kind, event.metadata["gateway_session_key"]))
+    monkeypatch.setattr(adapter, "handle_message", handle)
+
+    assert P._plugin_origin_admissible(runner, source, plugin_home=home, plugin_id="desk") is True
+    assert await P._dispatch_plugin_origin_injection(runner, source=source, content="reminder", plugin_id="desk")
+    assert got == [("reminder", "plugin", key)]

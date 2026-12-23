@@ -34,6 +34,7 @@ def _plugin_rows(authority, session_id, text):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('durable_chat_queue')
 async def test_origin_injection_is_refused_up_front_until_the_chat_holds_a_human_turn(monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import SendResult
