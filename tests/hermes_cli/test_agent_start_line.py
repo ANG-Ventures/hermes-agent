@@ -151,6 +151,31 @@ def test_a_waiting_child_can_be_cancelled(home, load):
     assert lease is None and outcome.reason == "cancelled" and "cancelled" in note and _starts(home) == 0
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_a_child_that_waited_for_a_pool_host_is_checked_again(home, load, monkeypatch, cancel):
+    from tools import delegate_pool_placement as dpp
+    monkeypatch.setattr(dpp, "PAUSE_POLL_S", 0.01)
+    lease, released, said = object(), [], []
+    monkeypatch.setattr(dpp, "release", released.append)
+
+    def place(*_a):
+        assert _starts(home) == 0                                # not counted while it waits for a host
+        load[0] = 90.0
+        return lease, "note", dpp.Outcome("ace-ai", True)
+
+    def on_wait(text, _report):
+        said.append(text)
+        if len(said) == 3:
+            load[0] = 10.0
+
+    monkeypatch.setattr(dpp, "_place", place)
+    got, _note, outcome = dpp.acquire("sa-1", "pool", cancelled=lambda: cancel and load[0] == 90.0, on_wait=on_wait)
+    if cancel:
+        assert (got, outcome.reason, released, _starts(home)) == (None, "cancelled", [lease], 0)
+    else:
+        assert (got, outcome.host, released, _starts(home), len(said)) == (lease, "ace-ai", [], 1, 3)
+
+
 def test_a_background_unit_waits_as_queued_not_stalled_and_a_cancel_ends_the_wait(home, load, monkeypatch):
     from tools import async_delegation as ad
     monkeypatch.setattr(ad, "_START_POLL_S", 0.01)

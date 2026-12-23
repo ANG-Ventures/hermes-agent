@@ -739,6 +739,8 @@ NOT_A_CARD_REFUSAL = {
     "continue: record_only is not None": "the tail behind an EARLIER row's wall; admit routes one row",
     "break: spawn_budget is not None and spawned >= spawn_budget": "budget spent by EARLIER ready rows; admit routes one row",
     "continue: route_first": "budget spent by EARLIER ready rows; admit routes one row",
+    "continue: _start_held is not None and force_host is None":
+        "the agent start line holds queued cards; admit is an operator's own start and is not held (t_5cacdb6f)",
     "rows: sorted": "orders the rows; admit has one",
     "rows: bool": "the placement-record gate snapshot",
     "rows: _capabilities_unplanned": "dry-run preview only",
