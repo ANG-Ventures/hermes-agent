@@ -45,7 +45,7 @@ def test_schedule_refuses_the_card_with_no_wake_and_still_schedules_the_other(ho
         bare = kb.create_task(conn, title="bare", assignee="builder")
         gated = kb.create_task(conn, title="gated", assignee="builder", body="unblock_when: event:deploy-done")
     assert _cli("schedule", bare, "--ids", gated) == 1
-    assert f"cannot schedule {bare}: needs --at, --now or unblock_when: event:<name>" in capsys.readouterr().err
+    assert f"cannot schedule {bare}: needs --at, --now, --until or unblock_when: event:<name>" in capsys.readouterr().err
     with kb.connect_closing() as conn:
         assert kb.get_task(conn, bare).status == "ready"
         assert kb.get_task(conn, gated).status == "scheduled"

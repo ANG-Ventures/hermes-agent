@@ -107,7 +107,7 @@ async def _api_chat_completions(db):
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
     adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": "sk-canary"}))
-    adapter._session_db = db
+    adapter._session_db = db._store  # the API server reads through a storage interface handle
     seen = []
 
     async def run_agent(**kwargs):
@@ -193,7 +193,7 @@ def test_a_restart_during_an_lcm_search_tells_the_agent_to_run_it_again(db, lcm_
 
 def test_a_turn_that_only_searched_lcm_does_not_restart_the_goal_loop(db, lcm_calls, monkeypatch):
     # RED if hermes_cli/goal_turn_effects.py drops the lcm_* rows: a search counts as a write.
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from hermes_cli.goal_turn_effects import turn_effect_for_result
     monkeypatch.setattr(goals, "_DB_CACHE", {})
     monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more to do", False, None, False))
