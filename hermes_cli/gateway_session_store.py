@@ -676,6 +676,16 @@ class SurfaceLabelReader:
             return None
         return {"state": state.state.value, "platform": state.platform, "error": state.error}
 
+    def prompt_refresh_epoch(self, session_id):
+        return self.persistence.sessions.prompt_refresh_epoch(session_id)
+
+    def most_recent_interrupt_close_session(self, *, source="cli", **kw):
+        """Fork: the launch banner's resume nudge. Named here, not in a helper below the class: the banner
+        probes it with ``hasattr``, so a lost method is a silently missing nudge."""
+        expanded = self._expand(source)
+        return self.persistence.fork.most_recent_interrupt_close_session(
+            source=source, local_created_sources=expanded and expanded[1], **kw)
+
     # -- lineage and transcripts -----------------------------------------------------------
     def resolve_resume_session_id(self, session_id):
         return self.persistence.lineage.resolve_resume_target(session_id)
@@ -684,13 +694,18 @@ class SurfaceLabelReader:
         return self.persistence.lineage.tip(session_id)
 
     def get_messages_as_conversation(self, session_id, include_ancestors=False, include_inactive=False,
-                                     repair_alternation=False, include_row_ids=False, include_compacted=False):
+                                     repair_alternation=False, include_row_ids=False, include_compacted=False,
+                                     include_timestamp=True):
         from persistence.conversation.messages import ConversationRequest
         request = ConversationRequest(view=_transcript_view(include_inactive, include_compacted),
                                       include_lineage=include_ancestors, repair_alternation=repair_alternation,
                                       include_row_ids=include_row_ids)
-        return [message.as_openai_message() for message in self.persistence.messages.read_conversation(
+        rows = [message.as_openai_message() for message in self.persistence.messages.read_conversation(
             session_id, request)]
+        if not include_timestamp:
+            for row in rows:
+                row.pop("timestamp", None)
+        return rows
 
     def get_resume_conversations(self, session_id):
         resume = self.persistence.messages.read_resume_conversations(session_id)
@@ -717,11 +732,6 @@ def _transcript_view(include_inactive, include_compacted):
     if include_inactive:
         return TranscriptView.ALL
     return TranscriptView.DISPLAY if include_compacted else TranscriptView.ACTIVE
-
-    def most_recent_interrupt_close_session(self, *, source="cli", **kw):
-        expanded = self._expand(source)
-        return self._wrapped.most_recent_interrupt_close_session(
-            source=source, local_created_sources=expanded and expanded[1], **kw)
 
 
 _CANONICAL_LOCAL_ID = re.compile(r"^local-([0-9a-f]{8})[0-9a-f]{56}$")
