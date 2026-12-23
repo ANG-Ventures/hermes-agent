@@ -352,6 +352,11 @@ def test_started_owner_admission_without_worker_pid_holds_claim_until_settled(bo
         owner_birth=worker_birth(psutil.Process()),
         admission=("started", None),
     )
+    # The dispatcher that claimed it is long gone (a live claimer holds a pid-less claim, fork t_bf2c4ade).
+    claimer = f"{HOST}:{_absent_pid()}"
+    board.conn.execute("UPDATE tasks SET claim_lock = ? WHERE id = 't_nopid_live'", (claimer,))
+    board.conn.execute("UPDATE task_runs SET claim_lock = ? WHERE task_id = 't_nopid_live'", (claimer,))
+    board.conn.commit()
     assert owner_reclaim_paused(board.conn, "t_nopid_live") is True
     assert owner_reclaim_blocked(board.conn, "t_nopid_live") is True
     assert kb.release_stale_claims(board.conn) == 0
