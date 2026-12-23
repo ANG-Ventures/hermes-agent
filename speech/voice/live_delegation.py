@@ -113,7 +113,7 @@ class LiveDelegationController:
         self._runner = runner
         self._on_event = on_event
         self._task: Optional[_Task] = None
-        self._last_status = 0.0
+        self._last_status = float("-inf")
         # Calls arrive on the session's receive thread, completions on the surface's turn thread;
         # the lock keeps a failed steer's revert from clobbering a task that replaced it.
         self._lock = threading.Lock()
