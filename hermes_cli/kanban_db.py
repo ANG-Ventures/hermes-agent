@@ -6141,11 +6141,6 @@ def mint_cap_applies(created_by: Optional[str]) -> bool:
     return not any(by.lower().startswith(p) for p in AUTOMATED_CREATOR_HUMAN_PREFIXES)
 
 
-def check_mint_cap(conn: sqlite3.Connection, created_by: Optional[str], *, now: Optional[int] = None) -> None:
-    """Retired no-op (the per-creator mint cap was removed 2026-11-09). Kept for API compatibility only."""
-    return None
-
-
 # Mint moratorium (Ace 2026-11-08 22:5x, t_fb98bedc): while ``<kanban root>/state/kanban-mint-moratorium`` exists,
 # the creators on a DENY LIST mint no NEW card. Narrowed from "every automated creator" on Ace's ruling 2026-12-21
 # (Discord msg 1584577169643012249, t_74e34bfc): the stop was meant for the sources that filed cards in mass;

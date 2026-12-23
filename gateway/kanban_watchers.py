@@ -967,17 +967,6 @@ class _GuardStuckNotifier:
             # observe() persists it (the ledger differs from its snapshot).
             last = self._sent[key] = legacy_at
         return last
-        legacy = key.split("|pr=", 1)[0] + f"|{item['guarded_since']}"
-        # Consume it: the legacy key names no PR, so it may silence only the
-        # first PR observed for this streak; a PR the card acquires later in
-        # the SAME streak (same guarded_since) still pages (Prism #1530).
-        last = self._sent.pop(legacy, None)
-        if last is not None:
-            # Migrate: the canonical per-PR key now carries the page time, so a
-            # later streak reset on the same PR still finds it (Prism #1530 r2).
-            # observe() persists it (the ledger differs from its snapshot).
-            self._sent[key] = last
-        return last
 
     def _load(self) -> dict[str, float]:
         if self._state_path is None:
