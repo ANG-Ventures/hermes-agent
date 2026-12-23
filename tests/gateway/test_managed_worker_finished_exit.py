@@ -100,7 +100,8 @@ def test_finished_worker_keeps_its_result_on_slow_or_nonzero_exit(tmp_path, monk
     if rotate:
         assert complete['usage'] == {'model': 'm', 'input': 300, 'output': 60, 'reasoning': 0, 'prompt': 1100,
                                      'completion': 60, 'total': 1160, 'calls': 4,
-                                         'cache_read': 800, 'cache_hit_pct': 73}  # fork: the hit count too
+                                     'cache_read': 800, 'cache_hit_pct': 73}  # fork: the hit count too
     else:
         assert complete['usage'] == {'model': 'm', 'input': 200, 'output': 50, 'reasoning': 0, 'prompt': 1000,
-                                     'completion': 50, 'total': 1050, 'calls': 3, 'cache_hit_pct': 80}
+                                     'completion': 50, 'total': 1050, 'calls': 3,
+                                     'cache_read': 800, 'cache_hit_pct': 80}
