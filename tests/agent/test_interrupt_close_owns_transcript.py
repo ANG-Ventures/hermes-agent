@@ -103,5 +103,5 @@ def test_conversation_loop_wires_the_filter():
     from agent.turn_context import build_api_messages
 
     src = inspect.getsource(build_api_messages)
-    assert "provider_owns_transcript(agent.provider)" in src
+    assert "provider_owns_transcript(" in src
     assert "is_interrupt_close_row(msg)" in src

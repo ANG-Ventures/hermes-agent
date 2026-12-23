@@ -1,0 +1,56 @@
+{
+ "lane": "31",
+ "branch": "parity/s3/lane-31",
+ "base": "3307790714c38b4fbfd7e05aa9ec56c32ab7f6eb",
+ "theirs": "8868ca718caa2783317e0ea144fcdfdc73bb93f5",
+ "resolved": [
+  "agent/conversation_compression.py",
+  "tests/agent/test_context_compressor.py",
+  "agent/context_compressor.py",
+  "agent/conversation_compression_reply_anchor.py",
+  "agent/moa_loop.py",
+  "tests/agent/test_compression_concurrent_fork.py",
+  "agent/message_sanitization.py",
+  "agent/title_generator.py",
+  "tests/agent/test_message_sequence_repair.py",
+  "agent/compression_facade.py",
+  "agent/context_compressor_summary.py",
+  "agent/context_engine/contract.py",
+  "agent/conversation_compression_deadline.py",
+  "agent/conversation_compression_manual.py",
+  "agent/manual_compression_feedback.py",
+  "agent/message_metadata.py",
+  "plugins/context_engine/__init__.py",
+  "tests/agent/test_compression_last_assistant_anchor.py",
+  "tests/agent/test_compression_rotation_state.py",
+  "tests/agent/test_replay_cleanup.py",
+  "tests/agent/test_title_generator.py"
+ ],
+ "deleted": [
+  "agent/context_engine.py"
+ ],
+ "extra_edits": [
+  "agent/context_engine/__init__.py",
+  "agent/route_identity.py",
+  "tests/agent/test_below_threshold_compaction_announce.py",
+  "tests/agent/test_compaction_preemption_gate.py",
+  "tests/agent/test_per_class_skew_calibration.py",
+  "tests/agent/test_skew_model_keyed_calibration.py",
+  "tests/agent/test_skew_seed_scale_up.py",
+  "tests/agent/test_skew_telemetry.py",
+  "tests/agent/test_below_threshold_announce_config.py",
+  "tests/agent/test_close_interrupted_tool_sequence.py",
+  "tests/agent/test_compression_fence_cancels_aux_stream.py",
+  "tests/agent/test_interrupt_placeholder_not_replayed.py",
+  "tests/agent/test_interrupt_close_owns_transcript.py"
+ ],
+ "followups": [
+  "FOLLOWUP: agent/session_persistence.py (lane 33): keep the fork's write_user_row_content, _persisted_content_projection, _persist_lock and _PENDING_USER_REWRITE_MAX_FLUSHES; agent/route_identity.py imports them. The first two are present in lane-33-wip.",
+  "FOLLOWUP: agent/turn_overflow.py (lane 35), line 306 on lane-35-wip: import split_user_originated_turn from session_rules.turns, not agent.context_compressor (it is not there any more).",
+  "FOLLOWUP: persistence/sqlite/conversation/_store/sessions.py (lane 44), classify_session_status, line 302: `if normalized_finish_reason in (\"interrupted\", \"interrupt_close\"):`; the close row this lane writes has finish_reason interrupt_close.",
+  "FOLLOWUP: session_rules/fork_markers.py (lane 23) must be applied together with this lane: agent/message_metadata.py now re-exports OVERSIZED_USER_PROMPT and UNANSWERED_VOICE_NOTE_KEY from it (lane 23's own FOLLOWUP 3, done here).",
+  "FOLLOWUP: agent/turn_context.py (lane 28) must keep carry_turn_sidecar_into_compacted; agent/conversation_compression.py imports it. Present on parity/s3/lane-28.",
+  "FOLLOWUP: agent/conversation_loop.py (lane 38) must keep _current_turn_tail_tool_index, _settle_unaccepted_billed_responses and _build_moa_pricing_calls. All three are present in lane-38-wip.",
+  "FOLLOWUP: gateway/session.py (lane 34), line 3066 on lane-34-wip: gateway/session_persistence.py line 760 calls self._seed_chat_model_pins(entries), but the class only has _seed_chat_model_pins_locked(self). Give both one name and one signature; else every cold load of the session index raises AttributeError (test_replay_cleanup.py::test_gateway_branch_never_persists_projected_orphan)."
+ ]
+}

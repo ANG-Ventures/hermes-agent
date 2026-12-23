@@ -37,7 +37,7 @@ class _SendAgent:
 def _send(history):
     request, _ = build_api_messages(
         _SendAgent(), history, current_turn_user_idx=len(history) - 1,
-        ext_prefetch_cache="", plugin_user_context="", moa_config=None, active_system_prompt="",
+        ext_prefetch_cache="", plugin_user_context="", active_system_prompt="",
     )
     return json.dumps(ChatCompletionsTransport().convert_messages(list(request)))
 

@@ -418,7 +418,7 @@ def _persist_note_on_fold_head(agent: Any, db: Any, tail: Dict[str, Any], note: 
     line; the note leads the folded message, so it belongs on the FIRST row's sidecar. Written only
     when that row's stored wire is the head of what was sent, so the restored fold is the sent bytes.
     Without it the note lived only in memory and the next rebuild sent the message without it."""
-    from agent.message_metadata import ABSORBED_MESSAGE_UIDS, message_uid_or_none
+    from session_rules.turns import ABSORBED_MESSAGE_UIDS, message_uid_or_none
     from agent.session_persistence import _persist_lock
     uid = message_uid_or_none(tail)
     if uid is None or not tail.get(ABSORBED_MESSAGE_UIDS):

@@ -26,12 +26,14 @@ actually shipped in this area:
 """
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
 
-import agent.context_engine as ce_mod
-from agent.context_engine import _SKEW_SCALE_UP_MAX, ContextEngine
+import agent.context_engine.contract as ce_mod
+from agent.context_engine.contract import _SKEW_SCALE_UP_MAX, ContextEngine
 from agent.context_compressor import ContextCompressor
 
 
@@ -456,12 +458,12 @@ class TestLegacySessionKeyedRowsAreIgnoredNotMigrated:
     def test_corrupt_row_is_ignored_not_fatal(self, tmp_path):
         db = _db(tmp_path)
         db.record_model_skew_history("p", "m", [0.9])
-        db._conn.execute(
-            "UPDATE compression_skew_calibration SET skew_history = ? "
-            "WHERE provider = ? AND model = ?",
-            ("{not json", "p", "m"),
-        )
-        db._conn.commit()
+        with closing(sqlite3.connect(tmp_path / "state.db")) as conn, conn:
+            assert conn.execute(
+                "UPDATE compression_skew_calibration SET skew_history = ? "
+                "WHERE provider = ? AND model = ?",
+                ("{not json", "p", "m"),
+            ).rowcount == 1
         assert db.get_model_skew_history("p", "m") == []
 
     def test_upsert_replaces_rather_than_appends(self, tmp_path):
