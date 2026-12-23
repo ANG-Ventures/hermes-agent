@@ -6271,6 +6271,107 @@
     ]
   },
   {
+    "feature": "A foreground terminal command in a chat turn returns its output (cap under the executor deadline)",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_gateway_foreground_terminal.py"
+    ],
+    "paths": [
+      "tools/terminal_tool.py",
+      "terminal_backends/process_registry_wait.py"
+    ],
+    "why": "Parity slice 3, lane 45: the fork's cap imported a name upstream had moved, and every foreground command in a gateway failed while the unit tests of both halves were green. Operator must-run line of card t_5e11545a.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "Boot resume reads the stored tail: finished sessions are not resumed, attempts are capped",
+    "tests": [
+      "tests/gateway/test_boot_resume_skips_finished_sessions.py",
+      "tests/gateway/test_boot_resume_attempt_cap.py"
+    ],
+    "paths": [
+      "gateway/run.py",
+      "gateway/auto_resume.py"
+    ],
+    "why": "Parity slice 3: runner._session_db became a storage handle without get_messages; the gate swallowed the AttributeError and resumed every session. The tests pinned the old stand-in and stayed green; they now read the runner's own handle (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "The turn wrapper's session rebind keeps who asked and the turn's event",
+    "tests": [
+      "tests/gateway/test_approval_requester_queued_follow_up.py",
+      "tests/gateway/test_turn_origin.py"
+    ],
+    "paths": [
+      "gateway/run_turn.py",
+      "gateway/session_context.py"
+    ],
+    "why": "The fork's _run_agent resets the session variables and binds them again from the source. Upstream added the actor and the event to that set; without the carry-over an approval names the wrong person and a wake has no origin (parity slice 3, t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "ntfy measures a prompt in bytes, so a command its send would cut is never offered for approval",
+    "tests": [
+      "tests/gateway/test_exec_approval_cutting_text_prompt.py::test_ntfy_counts_bytes_so_a_command_it_would_cut_is_never_offered_for_approval"
+    ],
+    "paths": [
+      "plugins/platforms/ntfy/adapter.py"
+    ],
+    "why": "The fork's ntfy send keeps head and tail of a body over 4096 bytes; upstream's approval prompt fits itself in the adapter's length unit, which was characters. A multi-byte command lost its middle beside /approve (parity slice 3, t_5e11545a).",
+    "lifecycle": "upstream-intended",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "An internal wake reaches the model as written: no sender label, no @file expansion",
+    "tests": [
+      "tests/gateway/test_internal_wake_text_is_data.py"
+    ],
+    "paths": [
+      "gateway/run_inbound.py"
+    ],
+    "why": "Assembly ledger of parity slice 3, NO-GUARD line [04]: a label makes the wake speak as a person, and an @file in a child's result would attach a file (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
+    "feature": "A restart waits only for a delegation it would lose",
+    "tests": [
+      "tests/gateway/test_delegation_active_work_drain.py"
+    ],
+    "paths": [
+      "gateway/run_shutdown.py"
+    ],
+    "why": "Assembly ledger of parity slice 3, NO-GUARD line [12]: kanban, detached and recorded units are adopted or re-dispatched by the next boot (t_5e11545a).",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway"
+    ]
+  },
+  {
     "feature": "Terminal guards: pkill argument order, polling loops, script snapshots, shell lint on write, caps under the executor deadline",
     "tests": [
       "tests/tools/test_pkill_argorder_guard.py",
