@@ -328,7 +328,8 @@ def test_gateway_frame_carries_breaker_code_and_notice(monkeypatch):
     assert v.action == "return"
     st = SimpleNamespace(
         result=v.result, agent=agent, terminal_callback=None, receipt_committed=True,
-        receipt_attempted=False, marker_key="", error_retained=False, error_detail="", prompt_text="c",
+        receipt_attempted=False, marker_key="", error_retained=False, error_detail="", prompt_text="c", history=[],
+        compression_count=None,
     )
     payload, _, status = srv._complete_turn_payload(session, st, None, 80)
     assert status == "error"
@@ -356,7 +357,8 @@ def test_switch_off_result_identical_to_breaker_free_refusal(agent):
     refusal_breaker.reset()
     with _cfg():
         r_first, _ = _turn(agent, "three", HISTORY, [_refusal()])
-    strip = lambda r: {k: v for k, v in r.items() if k not in ("messages", "turn_id")}  # noqa: E731
+    per_turn = ("messages", "turn_id", "current_turn_message_uid", "current_turn_message_uids")
+    strip = lambda r: {k: v for k, v in r.items() if k not in per_turn}  # noqa: E731
     assert strip(r_off) == strip(r_first)
 
 

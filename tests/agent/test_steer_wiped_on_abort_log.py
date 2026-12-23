@@ -5,15 +5,21 @@ no trace in any log. The line carries counts only, and its logger routes to gate
 """
 
 import logging
+import threading
 
 import pytest
 
-from agent.turn_recovery import abort_turn_on_interrupt
+from agent.turn_interrupt_exit import abort_turn_on_interrupt
 from hermes_logging import COMPONENT_PREFIXES, _ComponentFilter
 
 MARKER = "steer_wiped_on_abort"
 SECRET_A = "please also check the invoice folder"
 SECRET_B = "and the second note"
+
+
+@pytest.fixture(autouse=True)
+def _no_outage_budget(monkeypatch):
+    monkeypatch.setattr("agent.provider_outage_budget.close_on_user_stop", lambda agent: None)
 
 
 class _Agent:
@@ -22,6 +28,9 @@ class _Agent:
     def __init__(self, steer=None, entries=None):
         self.session_id = "sess-123"
         self._tool_interrupt_reason = "explicit stop requested"
+        # The user's own Stop: any other interrupt hands the steer back instead of dropping it.
+        self._hard_interrupt_requested = threading.Event()
+        self._hard_interrupt_requested.set()
         self._pending_steer = steer
         if entries is not None:
             self._gateway_steer_entries = entries
