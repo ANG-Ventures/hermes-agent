@@ -1235,6 +1235,7 @@ platform:
       negate: "Hayır"
       other: "✏️ Diğer (yanıt yazın)"
       clarify_already_answered: "Bu istem zaten yanıtlandı~"
+      clarify_not_delivered: "Yanıtın iletilmedi. Birazdan tekrar dokun."
       answered_by: "{user} yanıtladı: {choice}"
       awaiting_typed: "{user} kullanıcısının yazılı yanıtı bekleniyor…"
     picker:

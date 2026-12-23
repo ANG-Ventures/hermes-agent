@@ -4764,6 +4764,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 existing_pending = self._pending_messages.get(session_key)
                 if existing_pending is not None and self._pending_takes_text(existing_pending, event):
                     merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
+                    event._gateway_accepted = True
                     inbox_log.log_slot_write(session_key, event, existing_pending, self._pending_messages,
                                              path="adapter_debounce_merge")
                     return
@@ -4782,6 +4783,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             inbound_record.mark_merged(state.event, event)
             state.event.absorb_debounced_text(event)
             state.last_ts = now
+        event._gateway_accepted = True
         state.cancel_timer()
         delay = self._text_debounce_delay(session_key)
         state.task = asyncio.create_task(self._flush_text_debounce(session_key, delay))

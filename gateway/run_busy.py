@@ -2637,6 +2637,8 @@ class GatewayBusySessionMixin:
             self._queue_or_replace_pending_event(session_key, event)
             if _steer_later:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
+        else:
+            event._gateway_accepted = True  # the running turn has the text
         # Store the message so it's processed as the next turn after the current run finishes (or is
         # interrupted). Skip this for a successful steer — the text already landed inside the run and must
         # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event

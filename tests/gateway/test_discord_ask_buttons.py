@@ -10,18 +10,22 @@ from unittest.mock import AsyncMock, MagicMock
 
 import plugins.platforms.discord.adapter as discord_adapter
 import pytest
-from gateway.config import Platform, PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource
 from plugins.platforms.discord import ask_buttons
 
 OWNER, OTHER, THREAD = "42", "77", 555
 
 
+async def _accept(event):
+    event._gateway_accepted = True  # what BasePlatformAdapter.handle_message leaves on an admitted event
+
+
 def _adapter(**extra):
     adapter = discord_adapter.DiscordAdapter(PlatformConfig(enabled=True, token="t", extra=extra))
     adapter._client = MagicMock()
     adapter._allowed_user_ids = {OWNER, OTHER}
-    adapter.handle_message = AsyncMock()
+    adapter.handle_message = AsyncMock(side_effect=_accept)
     adapter.channel = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=9001)))
     adapter._resolve_channel = AsyncMock(return_value=adapter.channel)
     adapter.send = AsyncMock(return_value=discord_adapter.SendResult(success=True, message_id="typed"))
@@ -103,9 +107,86 @@ async def test_undelivered_tap_can_be_tapped_again():
     buttons = await _ask(adapter, _question())
     adapter.handle_message.side_effect = RuntimeError("boom")
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
-    adapter.handle_message = AsyncMock()
+    adapter.handle_message = AsyncMock(side_effect=_accept)
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     adapter.handle_message.assert_awaited_once()
+
+
+def _busy(adapter, monkeypatch, *, mode="interrupt", text_mode="interrupt", agent=None):
+    """The adapter's real intake in front of the runner's real busy path, a turn already running."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig()
+    runner.adapters = {Platform.DISCORD: adapter}
+    runner._draining = runner._restart_requested = False
+    runner._is_user_authorized_for_source = lambda _source: True
+    runner._admit_bot_message_for_source = lambda _source: True
+    runner._effective_busy_input_mode = lambda _source: mode
+    runner._effective_busy_text_mode = lambda _source: text_mode
+    monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "false")
+    key = adapter._source_session_key(_source())
+    runner._session_state(key).turn.agent = agent
+    adapter._active_sessions[key] = asyncio.Event()
+    adapter._heal_stale_session_lock = lambda _key: False
+    adapter._busy_text_mode = text_mode
+    adapter.set_message_handler(AsyncMock())
+    adapter.set_busy_session_handler(runner._handle_active_session_busy_message)
+    adapter._client.get_channel.return_value = None  # keep the tap's own chat type
+    del adapter.handle_message  # the mock; the class's own method answers now
+    return runner, key
+
+
+@pytest.mark.asyncio
+async def test_tap_refused_by_a_full_queue_can_be_tapped_again(monkeypatch):
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner, key = _busy(adapter, monkeypatch)
+    runner._BUSY_QUEUE_MAX_PENDING = 0
+    refused = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, refused)
+    refused.message.edit.assert_not_awaited()
+    refused.followup.send.assert_awaited_once()
+    assert refused.followup.send.await_args.kwargs["ephemeral"] is True
+
+    del runner._BUSY_QUEUE_MAX_PENDING  # room again
+    again = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, again)
+    again.message.edit.assert_awaited_once()
+    assert adapter._pending_messages[key].text.endswith("Yes, ship it")
+
+
+@pytest.mark.asyncio
+async def test_tap_while_paused_can_be_tapped_again_after_the_resume(monkeypatch):
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: "paused")
+    paused = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, paused)
+    adapter.handle_message.assert_not_awaited()
+    paused.message.edit.assert_not_awaited()
+    paused.followup.send.assert_awaited_once_with("paused", ephemeral=True)
+
+    monkeypatch.setattr("agent.estop.paused_reply", lambda: None)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, text_mode", [("steer", "interrupt"), ("interrupt", "interrupt"), ("queue", "queue")])
+async def test_tap_the_running_turn_took_is_settled(monkeypatch, mode, text_mode):
+    """Steered, redirected or held in the text debounce: delivered, so a second tap must not repeat it."""
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner, key = _busy(adapter, monkeypatch, mode=mode, text_mode=text_mode)
+    outcome = SimpleNamespace(effective_mode=mode, steered=mode == "steer", redirected=mode == "interrupt")
+    runner._resolve_busy_steer_or_redirect = AsyncMock(return_value=outcome)
+    tap = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, tap)
+    tap.message.edit.assert_awaited_once()
+    tap.followup.send.assert_not_awaited()
+    assert key not in adapter._pending_messages
+    adapter._discard_text_debounce(key)
 
 
 @pytest.mark.asyncio
@@ -118,13 +199,14 @@ async def test_failed_tap_stays_open_when_the_other_question_settles_first():
         if "Q2?" in event.text:
             await first_done.wait()
             raise RuntimeError("boom")
+        await _accept(event)
 
     adapter.handle_message = AsyncMock(side_effect=deliver)
     failing = asyncio.create_task(ask_buttons.handle_interaction(adapter, _tap(buttons[2])))
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     first_done.set()
     await failing
-    adapter.handle_message = AsyncMock()
+    adapter.handle_message = AsyncMock(side_effect=_accept)
     await ask_buttons.handle_interaction(adapter, _tap(buttons[2]))
     adapter.handle_message.assert_awaited_once()
 

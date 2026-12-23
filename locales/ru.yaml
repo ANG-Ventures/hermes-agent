@@ -1235,6 +1235,7 @@ platform:
       negate: "Нет"
       other: "✏️ Другое (ввести ответ)"
       clarify_already_answered: "На этот вопрос уже ответили~"
+      clarify_not_delivered: "Ваш ответ не доставлен. Нажмите ещё раз чуть позже."
       answered_by: "Ответил {user}: {choice}"
       awaiting_typed: "Ожидаю текстовый ответ от {user}…"
     picker:

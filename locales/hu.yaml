@@ -1252,6 +1252,7 @@ platform:
       negate: "Nem"
       other: "✏️ Egyéb (válasz beírása)"
       clarify_already_answered: "Erre a kérdésre már érkezett válasz~"
+      clarify_not_delivered: "A válaszod nem lett kézbesítve. Koppints újra egy pillanat múlva."
       answered_by: "{user} válasza: {choice}"
       awaiting_typed: "Várakozás {user} beírt válaszára…"
     picker:
