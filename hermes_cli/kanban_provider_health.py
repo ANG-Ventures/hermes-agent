@@ -437,6 +437,7 @@ def effective_provider(task) -> str | None:
     if provider:
         return provider
     from hermes_cli.config import load_config
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.profiles import resolve_profile_env
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
 
@@ -448,7 +449,7 @@ def effective_provider(task) -> str | None:
             return model.get("provider") if isinstance(model, dict) else None
         finally:
             reset_hermes_home_override(token)
-    except Exception:
+    except (Exception, ConfigBackendUnavailable):  # the latter is a SystemExit: it would end the tick
         return None
 
 
