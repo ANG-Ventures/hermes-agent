@@ -14,7 +14,9 @@ import pytest
 import hermes_cli.gateway as gateway_cli
 from hermes_cli import gateway_windows, source_build, update_cmd, update_completion
 
-STALE_UNIT = "[Service]\nEnvironment=\"PATH=/usr/bin:/bin\"\nRestartSec=30\n"
+# Fork: only a unit whose launcher this CLI publishes is rewritten; a hand-managed one is refused.
+_LAUNCHER = "ExecStart=/home/u/.hermes/bin/hermes gateway run\n"
+STALE_UNIT = f"[Service]\n{_LAUNCHER}Environment=\"PATH=/usr/bin:/bin\"\nRestartSec=30\n"
 
 
 def _generator_reads_node_bin(root: Path):
@@ -23,7 +25,7 @@ def _generator_reads_node_bin(root: Path):
     The emitted path is fixed: refresh refuses to persist a unit naming a pytest directory."""
     def generate(system=False, run_as_user=None):
         node_bin = "/opt/hermes/node_modules/.bin:" if (root / "node_modules" / ".bin").is_dir() else ""
-        return f"[Service]\nEnvironment=\"PATH={node_bin}/usr/bin:/bin\"\nRestartSec=5\n"
+        return f"[Service]\n{_LAUNCHER}Environment=\"PATH={node_bin}/usr/bin:/bin\"\nRestartSec=5\n"
     return generate
 
 

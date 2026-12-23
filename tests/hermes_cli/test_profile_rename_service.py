@@ -29,6 +29,8 @@ def profile_env(tmp_path, monkeypatch):
     fake = pwd.struct_passwd((real.pw_name, real.pw_passwd, real.pw_uid, real.pw_gid,
                               real.pw_gecos, str(tmp_path), real.pw_shell))
     monkeypatch.setattr(pwd, "getpwuid", lambda uid: fake)  # launchd plists live under the account home
+    # Fork: the kanban sandbox reads the live board's root from the same passwd entry and would refuse this home.
+    monkeypatch.setattr("hermes_cli.kanban_db._live_kanban_roots", tuple)
     calls: list[list[str]] = []
 
     def _run(cmd, *args, **kwargs):

@@ -224,7 +224,8 @@ def test_dashboard_main_pick_of_builtin_named_key_runs_where_it_validated(key, m
     ("anthropic", "ANTHROPIC_API_KEY", "api.anthropic.com"),
     ("lmstudio", "LM_API_KEY", "127.0.0.1:1234"),
 ])
-def test_typed_model_on_a_tuning_only_builtin_block_keeps_the_builtin(key, env, host, monkeypatch):
+def test_typed_model_on_a_tuning_only_builtin_block_keeps_the_builtin(
+        key, env, host, monkeypatch, no_model_catalog_fetch):
     """``/model <model>`` declared by a ``providers.<built-in>`` block with no base_url (tuning only)
     switches to the built-in, never a ``custom:<key>`` provider that does not exist."""
     monkeypatch.setenv(env, f"builtin-{key}-123456")
