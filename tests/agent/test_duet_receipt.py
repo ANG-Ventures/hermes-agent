@@ -128,6 +128,7 @@ def test_every_printer_shows_a_native_amount_as_an_estimate(store, monkeypatch):
     now = time.time()
     room, native = dr.parse(_headers(), _rid()), dr.parse(NATIVE, _rid(NMSG))
     before = {k: v for k, v in native.items() if k not in ("basis", "ratio")}   # recorded before the label existed
+    by_hand = dict(before, message=None, backfilled="shim log")   # turn 20261222_112406_b7fff6, backfilled by hand
 
     def last():
         return next(ln for ln in render_last_turn_record(store.get_last_turn("discord", "c1")) if "Turn Cost" in ln)
@@ -136,18 +137,19 @@ def test_every_printer_shows_a_native_amount_as_an_estimate(store, monkeypatch):
     assert last() == "• Turn Cost: $1.17 (actual)" and "• Turn Cost: $1.17\n" in commands.handle_cost("")
     assert "estimate" not in commands.handle_cost("session") + commands.handle_cost("top")
     for n, (receipt, status, shown) in enumerate([(native, "estimated", "estimated"), (before, "actual", "estimated"),
+                                                  (by_hand, "actual", "estimated"),
                                                   (native, "partial", "partial, estimated")]):
         _duet_turn(store, "n%d" % n, [receipt], 1.2228, status, ts_end=now - 5 + n)
         assert last() == "• Turn Cost: $1.22 (%s)" % shown
         assert "• Turn Cost: $1.22 (estimated)\n" in commands.handle_cost("")
-    assert commands.handle_cost("top").count("$1.2228 (estimated)") == 3
+    assert commands.handle_cost("top").count("$1.2228 (estimated)") == 4
     session = commands.handle_cost("session")
-    assert "over 4 turns" in session and "includes 3 Duet turn(s) whose amount is an estimate" in session
+    assert "over 5 turns" in session and "includes 4 Duet turn(s) whose amount is an estimate" in session
     # two different amounts for one message: the turn has no amount, so there is none to call an estimate
     clash = [native, dict(native, spent_usd="9")]
     _duet_turn(store, "clash", clash, None, "unknown", ts_end=now)
     assert last() == "• Turn Cost: n/a (unknown)" and "• Turn Cost: n/a\n" in commands.handle_cost("")
-    assert "includes 3 Duet" in commands.handle_cost("session")
+    assert "includes 4 Duet" in commands.handle_cost("session")
 
 
 # ----------------------------------------------------------------------------------------- pricing
