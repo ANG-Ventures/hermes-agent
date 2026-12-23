@@ -28,6 +28,8 @@ import json
 import logging
 from typing import Any, Dict, List
 
+from agent.duet_receipt import has_derived
+
 _LOG = logging.getLogger(__name__)
 
 
@@ -249,6 +251,8 @@ def render_last_turn_record(rec: Dict[str, Any], compressions: "int | None" = No
     lines: List[str] = ["", "**Last turn** (most recent recorded turn):"]
     cost = rec.get("cost_usd")
     status = rec.get("cost_status") or ""
+    if has_derived(rec.get("cost_receipts_json")):   # t_14b3878d: also a row stored "actual" before the label existed
+        status = "partial, estimated" if status == "partial" else "estimated"
     if cost is not None:
         lines.append(f"• Turn Cost: ${float(cost):.2f}" + (f" ({status})" if status else ""))
     else:

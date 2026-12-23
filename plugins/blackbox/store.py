@@ -13,7 +13,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from agent.duet_receipt import is_duet_route
+from agent.duet_receipt import has_derived, is_duet_route
 from agent.redact import redact_sensitive_text
 from agent.usage_pricing import CanonicalUsage, get_pricing_entry, resolve_billing_route
 from hermes_constants import get_hermes_home
@@ -2102,7 +2102,7 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
     with _connect() as conn:
         rows = conn.execute(
             """
-            SELECT turn_id, cost_usd, is_subagent
+            SELECT turn_id, cost_usd, is_subagent, cost_receipts_json
             FROM turns
             WHERE platform = ? AND chat_id = ?
             ORDER BY ts_end DESC
@@ -2124,6 +2124,7 @@ def session_rollup(platform: str, chat_id: str, limit: int = 50) -> dict[str, An
         "max_turn": dict(max_row) if max_row else None,
         "subagent_count": len(sub_rows),
         "subagent_usd": sub_total,
+        "derived_count": sum(has_derived(r["cost_receipts_json"]) for r in rows),
     }
 
 
