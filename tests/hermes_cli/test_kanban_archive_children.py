@@ -134,3 +134,48 @@ def test_hint_never_names_a_provenance_parent(conn, chain):
         kb.link_tasks(conn, source, parent, kind="derived-from")
     with pytest.raises(WaitingChildrenError, match=f"--reparent {grandparent} "):
         kb.archive_task(conn, parent)
+
+
+def test_reparent_keeps_a_stronger_edge_the_child_already_has(conn, chain):
+    """The child already waits for the target's PR to MERGE; moving a ``blocks`` edge onto it must not weaken that."""
+    grandparent, parent, child = chain
+    kb.link_tasks(conn, grandparent, child, kind="after-merge")
+    assert kb.archive_task(conn, parent, reparent=grandparent)
+    assert kb.parent_links(conn, child) == [(grandparent, "after-merge")]
+
+
+def test_reparent_gates_a_child_the_target_only_had_provenance_for(conn, chain):
+    grandparent, parent, child = chain
+    kb.link_tasks(conn, grandparent, child, kind="derived-from")
+    assert kb.archive_task(conn, parent, reparent=grandparent)
+    assert kb.parent_links(conn, child) == [(grandparent, "blocks")]
+
+
+@pytest.fixture
+def foreign_child(conn, chain, monkeypatch):
+    """The parent is homed in the caller's session, its child in somebody else's."""
+    for var in ("HERMES_KANBAN_TASK", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
+    _, parent, child = chain
+    kb.set_task_session(conn, parent, "sess-a")
+    kb.set_task_session(conn, child, "sess-b")
+    return chain
+
+
+def test_reparent_refuses_a_foreign_child_like_link_does(conn, foreign_child):
+    grandparent, parent, child = foreign_child
+    with kb.mutation_actor(session_ids=("sess-a",), profile="someone", surface="cli"):
+        with pytest.raises(kb.ForeignSessionMutationError, match=child):
+            kb.link_tasks(conn, grandparent, child)
+        with pytest.raises(kb.ForeignSessionMutationError, match=f"refused link on {child}"):
+            kb.archive_task(conn, parent, reparent=grandparent)
+    assert _status(conn, parent) == "todo" and kb.parent_ids(conn, child) == [parent]
+
+
+def test_reparent_with_takeover_moves_a_foreign_child_and_records_it_there(conn, foreign_child):
+    grandparent, parent, child = foreign_child
+    with kb.mutation_actor(session_ids=("sess-a",), profile="someone", surface="cli", foreign_ok="step dropped"):
+        assert kb.archive_task(conn, parent, reparent=grandparent)
+    assert kb.parent_links(conn, child) == [(grandparent, "blocks")] and _status(conn, child) == "todo"
+    taken = [e for e in kb.list_events(conn, child) if e.kind == "takeover"]
+    assert len(taken) == 1 and taken[0].payload["action"] == "link"

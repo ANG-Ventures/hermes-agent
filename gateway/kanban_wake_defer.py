@@ -25,10 +25,6 @@ board), a delegate child, a cron, or a session-less script is not the owner
 taking a turn (Prism 1a09cf36846b, 7d9c8fa1f2ee, cb8149c5fbc5). A
 delivery failure keeps the row for the next poll.
 
-Control-socket wakes (t_6b639ece): a ``wake`` request with ``defer: true`` that the gate downgrades waits here
-too (:func:`record_control`), keyed by its idempotency key. Same gate, clock and ceiling; it has no card, so
-nothing cancels it, and it is weighed with the caller's own ``human_owner``.
-
 State: ``<HERMES_HOME>/gateway/kanban_pending_wakes.json`` (the same durable
 gateway state dir as the owner-wake ledger; fsync + rename), so a restart
 between the downgrade and the fire still fires. :func:`record` raises when the
@@ -45,16 +41,13 @@ Log lines (grep ``kanban wake deferred``):
 """
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import json
 import logging
 import os
 import sqlite3
 import tempfile
-import threading
 import time
-import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -66,7 +59,6 @@ logger = logging.getLogger(__name__)
 
 STATE_FILENAME = "kanban_pending_wakes.json"
 DEFAULT_CEILING_S = 1200
-CONTROL_RETRY_S = 60  # a control wake whose delivery failed is retried this often, not every poll
 # ``triage`` = block_loop_detected (the notifier's "routed to TRIAGE" line);
 # ``needs_input`` arrives as a ``blocked`` event with payload kind needs_input.
 DEFER_KINDS = frozenset({"review_requested", "blocked", "block_loop_detected"})
@@ -138,11 +130,6 @@ class PendingWakes:
         # True while the in-memory rows differ from disk after a failed write;
         # :func:`tick` retries the write every poll until it lands.
         self.unsaved = False
-        # The notifier tick and a control-socket wake can write at once, each from its own thread:
-        # serialized, and each write snapshots the rows inside the lock, so the last one is complete.
-        self._write_lock = threading.Lock()
-        # Held while a control row is being made durable: a same-key retry is answered only after that.
-        self.control_lock = asyncio.Lock()
         self._load()
 
     def _load(self) -> None:
@@ -160,11 +147,7 @@ class PendingWakes:
         Raises ``OSError`` when the state is not durable: callers must not
         acknowledge (advance a cursor past) an event whose wake is only in memory.
         """
-        with self._write_lock:
-            self._write_locked()
-
-    def _write_locked(self) -> None:
-        data = {"pending": dict(self.rows)}
+        data = {"pending": self.rows}
         tmp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -433,6 +416,8 @@ async def record(runner: Any, **fields: Any) -> dict:
     Raises ``OSError`` when the write fails; the row is rolled back first so a
     retried claim does not leave a memory-only twin that fires later.
     """
+    import asyncio
+
     state = _state(runner)
     key = row_key(fields.get("board"), fields["sub"])
     previous = state.rows.get(key)
@@ -454,49 +439,6 @@ async def record(runner: Any, **fields: Any) -> dict:
     return row
 
 
-def _control_key(params: dict) -> str:
-    return "control|" + (str(params.get("idempotency_key") or "").strip() or uuid.uuid4().hex)
-
-
-async def control_pending(runner: Any, params: dict) -> Optional[str]:
-    """The downgrade reason of the DURABLE row already waiting under this request's idempotency key, else None."""
-    state = _state(runner)
-    async with state.control_lock:
-        row = state.rows.get(_control_key(params))
-        return str(row["reason"]) if row else None
-
-
-async def record_control(runner: Any, *, params: dict, sub: dict, profile: str, reason: str) -> bool:
-    """Park one downgraded control wake durably. False = not durable: the caller still owns the message."""
-    state = _state(runner)
-    key = _control_key(params)
-    async with state.control_lock:
-        if key in state.rows:
-            return True  # a concurrent request with the same key made it durable
-        state.rows[key] = {
-            "control": {k: v for k, v in params.items() if k != "defer"},
-            "task_id": "control wake", "platform": str(params["platform"]).strip().lower(),
-            "chat_id": sub["chat_id"], "sub": sub, "sub_profile": profile,
-            "human_owner": params.get("human_owner") is True, "reason": reason, "first_seen": time.time(),
-        }
-        try:
-            await asyncio.to_thread(state.write)
-        except OSError:
-            state.rows.pop(key, None)
-            return False
-    logger.info("kanban wake deferred for control wake on %s/%s: %s; fires when the gate clears or after %ds",
-                params["platform"], sub["chat_id"], reason, ceiling_seconds())
-    return True
-
-
-async def _fire_control(runner: Any, row: dict, now: float) -> bool:
-    params = dict(row["control"])
-    if not _fresh.obligation_wake(str(params["text"]))[1]:  # that wire format admits no extra line
-        params["text"] = f"{params['text']}\n{deferred_line(row['first_seen'], str(row['reason']), now)}"
-    result = await runner._deliver_control_wake(params, gated=False)
-    return result.get("delivered") is True
-
-
 async def tick(runner: Any, *, now: Optional[float] = None,
                downgrade: Optional[Callable[[dict], Optional[str]]] = None) -> int:
     """Re-evaluate every pending row. Returns the number of wakes fired.
@@ -504,6 +446,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     ``downgrade(row)`` answers the gate for the row's profile (``None`` = clear);
     the default is the notifier's ``_wake_downgrade_reason`` with ``human_owner=True``.
     """
+    import asyncio
+
     from gateway.config import Platform as _Platform
     from gateway.kanban_watchers_common import _to_thread_process_service, _wake_downgrade_reason
     from gateway.kanban_watchers_notifier import _adapter_for_subscription
@@ -522,11 +466,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     dirty = False
     for key, row in list(state.rows.items()):
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
-        control = "control" in row
-        if now < float(row.get("retry_at") or 0):
-            continue
         try:
-            drop = None if control else await asyncio.to_thread(_read_drop_reason, kb, row)
+            drop = await asyncio.to_thread(_read_drop_reason, kb, row)
         except Exception as exc:
             logger.warning("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue
@@ -555,22 +496,12 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         else:
             reason = await _to_thread_process_service(
                 _wake_downgrade_reason, runner,
-                runner._wake_gate_profile(plat, sub, sub_profile), bool(row.get("human_owner", True)),
+                runner._wake_gate_profile(plat, sub, sub_profile), True,
             )
         if reason and age < ceiling:
             continue  # still contended, under the ceiling: wait
         why = (f"gate cleared (was: {row.get('reason')})" if not reason
                else f"ceiling {ceiling}s reached (still: {reason})")
-        if control:
-            if await _fire_control(runner, row, now):
-                fired += 1
-                logger.info("kanban wake deferred-fire for %s on %s/%s after %dm: %s",
-                            task_id, platform_str, chat_id, int(age // 60), why)
-                state.rows.pop(key, None)
-                dirty = True
-            else:  # _deliver_control_wake logged why
-                state.rows[key] = {**row, "retry_at": now + CONTROL_RETRY_S}
-            continue
         adapter = _adapter_for_subscription(runner, plat, sub, sub_profile)
         if adapter is None:
             logger.info("kanban wake deferred-fire for %s on %s/%s waits: no adapter",

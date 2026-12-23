@@ -18236,9 +18236,21 @@ def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Ro
     ).fetchall()
 
 
+def _check_child_home(conn: sqlite3.Connection, child_id: str) -> Optional[MutationActor]:
+    """The guard ``link`` applies to its child, for an edge :func:`archive_task` writes. The archive's own wrapper
+    has cleared the bound actor by now and keeps it in the pending check."""
+    pending = _PENDING_HOME_CHECK.get()
+    token = _MUTATION_ACTOR.set(pending["actor"] if pending else None)
+    try:
+        return check_home_session(conn, child_id, "link")
+    finally:
+        _MUTATION_ACTOR.reset(token)
+
+
 def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) -> None:
-    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind. Runs in the archive's write txn,
-    so a refused edge leaves the graph as it was. The old edge goes: an ``after-merge`` one outlives an archive."""
+    """Move every gating edge ``task_id -> child`` to ``new_parent``, same kind (an ``after-merge`` edge the child
+    already has there stays). Runs in the archive's write txn, so a refused edge leaves the graph as it was. The
+    old edge goes: an ``after-merge`` one outlives an archive."""
     from hermes_cli import kanban_after_merge as am
     target = get_task(conn, new_parent)
     if target is None or target.status in ("done", "archived") or new_parent == task_id:
@@ -18249,6 +18261,9 @@ def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) 
         cid, kind = child["id"], child["kind"]
         if child["status"] == "running":
             raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
+        override = _check_child_home(conn, cid)
+        if (new_parent, LINK_KIND_AFTER_MERGE) in parent_links(conn, cid):
+            kind = LINK_KIND_AFTER_MERGE
         conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
         if cid == new_parent or _would_cycle(conn, new_parent, cid):
             raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
@@ -18260,6 +18275,8 @@ def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) 
         _append_event(conn, cid, "unlinked", {"parent": task_id, "child": cid})
         _append_event(conn, cid, "linked", {"parent": new_parent, "child": cid, "kind": kind})
         _inherit_notify_subs(conn, cid, (new_parent,))
+        if override is not None:
+            record_foreign_action(conn, cid, "link", override, subscribe=False)
 
 
 def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
