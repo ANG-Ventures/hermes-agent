@@ -22,7 +22,7 @@ B. ``record_skew_from_real`` hard-clamped its ratio to <= 1.0, so a measured
 
 import pytest
 
-from agent.context_engine import (
+from agent.context_engine.contract import (
     _SKEW_SCALE_UP_MAX,
     _UNDERCOUNT_WARN_RATIO,
     ContextEngine,

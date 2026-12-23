@@ -13,13 +13,18 @@ import json
 from abc import ABC, abstractmethod
 import inspect
 import logging
-from typing import Any, Dict, List, Optional
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, Optional, TypeAlias
 
 from agent.compression_marker import elide_middle
 from agent.redact import redact_sensitive_text
 
 
 MEMORY_CONTEXT_MAX_CHARS = 6_000
+"""Longest memory context `sanitize_memory_context` returns whole. Longer text loses its middle."""
 _MEMORY_CONTEXT_HEAD_CHARS = 4_000
 _MEMORY_CONTEXT_TAIL_CHARS = 1_500
 
@@ -309,7 +314,18 @@ def sanitize_memory_context(memory_context: str) -> str:
     return elide_middle(sanitized, _MEMORY_CONTEXT_HEAD_CHARS, _MEMORY_CONTEXT_TAIL_CHARS)
 
 
-def automatic_compaction_status_message(engine: Any, *, phase: str, default_message: str, **context: Any) -> str | None:
+class CompactionProgressText(str):
+    """A status line its producer marks as compaction in progress (the lifecycle status kind stays).
+
+    Gateways re-tag only these as ``kind="compacting"``: a warning that merely mentions compression
+    is not progress, and an engine may reword the progress lines. Like ``DiagnosticText``, the mark
+    lives on the object, so classify before ``str()``/``strip()``/formatting drop it.
+    """
+
+
+def automatic_compaction_status_message(
+    engine: Any, *, phase: str, default_message: str, **context: Any
+) -> CompactionProgressText | None:
     """Host-visible status for an automatic compaction event; ``None`` = emit nothing.
 
     Engines can suppress routine automatic status with
@@ -350,7 +366,125 @@ def automatic_compaction_status_message(engine: Any, *, phase: str, default_mess
 
     if message is None:
         return None
-    return str(message).strip() or None
+    text = str(message).strip()
+    return CompactionProgressText(text) if text else None
+
+
+class OwnerRole(StrEnum):
+    """What the agent served by an engine instance is doing."""
+
+    PRIMARY = "primary"
+    SUBAGENT = "subagent"
+    BACKGROUND_REVIEW = "background_review"
+
+
+@dataclass(frozen=True, slots=True)
+class ContextOwner:
+    """The agent an engine instance serves, as the host sees it at the moment of the read."""
+
+    session_id: str
+    parent_session_id: str | None
+    role: OwnerRole
+    delegate_depth: int
+
+
+SnapshotValue: TypeAlias = str | int | float | bool | None | tuple["SnapshotValue", ...] | Mapping[str, "SnapshotValue"]
+"""A read-only JSON value in a snapshot."""
+MessageView: TypeAlias = Mapping[str, SnapshotValue]
+"""A read-only copy of one message."""
+
+
+def _freeze(value: object) -> SnapshotValue:
+    if isinstance(value, Mapping):
+        return row_snapshot({k: v for k, v in value.items() if isinstance(k, str)})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return None
+
+
+def row_snapshot(row: Mapping[str, object]) -> MessageView:
+    return MappingProxyType({key: _freeze(value) for key, value in row.items()})
+
+
+def message_snapshot(messages: Sequence[Mapping[str, object]]) -> tuple[MessageView, ...]:
+    """Detach JSON message data. Opaque runtime objects have no representation in a snapshot."""
+    return tuple(row_snapshot(message) for message in messages)
+
+
+@dataclass(frozen=True, slots=True)
+class TurnSnapshot:
+    """A finalized turn: its messages, usage and how it ended."""
+
+    messages: tuple[MessageView, ...]
+    usage: MessageView | None
+    turn_id: str | None = None
+    task_id: str | None = None
+    api_call_count: int = 0
+    interrupted: bool = False
+    failed: bool = False
+    turn_exit_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionStarted:
+    """The host is about to call ``compress()`` with ``messages`` for one compaction attempt."""
+
+    attempt_id: str
+    owner: ContextOwner
+    trigger: str
+    messages: tuple[MessageView, ...]
+    approx_tokens: int | None
+    focus_topic: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionEnded:
+    """Whether the host kept the rows ``compress()`` returned for ``started`` as ``session_id``'s history."""
+
+    started: CompactionStarted
+    committed: bool
+    session_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class StockCounts:
+    prompt: int
+    completion: int
+    total: int
+    compressions: int
+
+
+@dataclass(frozen=True, slots=True)
+class StockOperations:
+    open: Callable[[], tuple[int, int, float, int, StockCounts]]
+    should_compress: Callable[[int, int | None], bool]
+    update: Callable[[int, dict[str, object]], StockCounts]
+    compress: Callable[[int, list[dict[str, object]], int | None, str | None, bool, str],
+                       tuple[list[dict[str, object]], StockCounts]]
+
+
+@dataclass(frozen=True, slots=True)
+class EngineHost:
+    """The local factory and the isolated operations are mutually exclusive."""
+
+    _owner: Callable[[], ContextOwner]
+    _local: Callable[[], "ContextEngine"] | None
+    _remote: StockOperations | None
+
+    def owner(self) -> ContextOwner:
+        """Return the agent this engine serves now."""
+        current = self._owner()
+        return ContextOwner(current.session_id, current.parent_session_id, OwnerRole(current.role), current.delegate_depth)
+
+    def stock_compressor(self) -> "ContextEngine":
+        """Return Hermes' built-in compressor to delegate to. Raises `RuntimeError` when none is bound."""
+        if self._local is not None:
+            return self._local()
+        if self._remote is None:
+            raise RuntimeError("No stock compressor is bound")
+        return _HostedStock(self._remote)
 
 logger = logging.getLogger(__name__)
 
@@ -432,12 +566,16 @@ class ContextEngine(ABC):
         """
 
     def prune_tool_results_only(
-        self, messages: list[dict[str, Any]], current_tokens: int | None = None,
+        self, messages: list[dict[str, Any]], current_tokens: int | None = None, *, cold_cache: bool = False,
+        turn_start: int | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
         """Deterministically trim old tool-result payloads without an LLM call.
 
         Runs on a low, cost-oriented trigger independent of ``should_compress`` so
         large-window engines reclaim re-sent tool output long before full compaction.
+        ``cold_cache`` says the provider prompt cache already expired, so a rewrite costs
+        no cache break; ``turn_start`` indexes the user row of the turn in progress, whose
+        results must stay whole. The host passes each only to engines whose signature accepts it.
         Returns ``(messages, n_pruned)``; the default no-op keeps older engines safe.
         """
         return messages, 0
@@ -445,7 +583,7 @@ class ContextEngine(ABC):
     def select_context(
         self, request_messages: list[dict[str, Any]], *, conversation_messages: list[dict[str, Any]] | None = None,
         incoming_message: dict[str, Any] | None = None, budget_tokens: int = 0,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | None:
         """Optionally *select* (replace) the context for THIS request, pre-generation.
 
         Runs on every provider request (also retries), independent of
@@ -1040,6 +1178,24 @@ class ContextEngine(ABC):
         compress yet" without an LLM call (e.g. transcript entirely protected)."""
         return True
 
+    def bind_host(self, host: EngineHost) -> None:
+        """Receive the owning agent's host handles once, after construction and before ``on_session_start``.
+
+        ``host.owner()`` reads the agent now; its lineage and role can change after construction, so read it
+        when needed. ``host.stock_compressor()`` builds a new built-in compressor configured from
+        ``compression.*`` for the agent's current model, for engines that delegate to the built-in compaction.
+        """
+
+    def on_turn_snapshot(self, turn: TurnSnapshot) -> None:
+        """Observe a finalized turn without holding references into live history."""
+
+    def on_compaction_started(self, event: CompactionStarted) -> None:
+        """The host is about to call ``compress()``; one ``on_compaction_ended`` follows for the same attempt."""
+
+    def on_compaction_ended(self, event: CompactionEnded) -> None:
+        """The attempt's outcome. A manual ``/compress`` whose host commits its own transaction ends
+        when that transaction commits or rolls back."""
+
     def on_session_start(self, session_id: str, **kwargs) -> None:
         """Session begins: load persisted state. kwargs may include hermes_home, platform, model."""
 
@@ -1116,3 +1272,32 @@ class ContextEngine(ABC):
             model, getattr(self, "model_thresholds", {}), self._config_threshold_percent, provider)
         self.threshold_percent = self._base_threshold_percent
         self.threshold_tokens = int(context_length * self.threshold_percent)
+
+
+class _HostedStock(ContextEngine):
+    def __init__(self, ops: StockOperations) -> None:
+        self._ops = ops
+        self._generation, self.context_length, self.threshold_percent, self.threshold_tokens, counts = ops.open()
+        self._sync(counts)
+
+    def _sync(self, counts: StockCounts) -> None:
+        self.last_prompt_tokens = counts.prompt
+        self.last_completion_tokens = counts.completion
+        self.last_total_tokens = counts.total
+        self.compression_count = counts.compressions
+
+    @property
+    def name(self) -> str:
+        return "compressor"
+
+    def update_from_response(self, usage: dict[str, object]) -> None:
+        self._sync(self._ops.update(self._generation, usage))
+
+    def should_compress(self, prompt_tokens: int | None = None) -> bool:
+        return self._ops.should_compress(self._generation, prompt_tokens)
+
+    def compress(self, messages: list[dict[str, object]], current_tokens: int | None = None,
+                 focus_topic: str | None = None, force: bool = False, memory_context: str = "") -> list[dict[str, object]]:
+        rows, counts = self._ops.compress(self._generation, messages, current_tokens, focus_topic, force, memory_context)
+        self._sync(counts)
+        return rows

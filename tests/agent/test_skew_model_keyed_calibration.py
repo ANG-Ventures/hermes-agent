@@ -30,8 +30,8 @@ from unittest.mock import patch
 
 import pytest
 
-import agent.context_engine as ce_mod
-from agent.context_engine import _SKEW_SCALE_UP_MAX, ContextEngine
+import agent.context_engine.contract as ce_mod
+from agent.context_engine.contract import _SKEW_SCALE_UP_MAX, ContextEngine
 from agent.context_compressor import ContextCompressor
 
 

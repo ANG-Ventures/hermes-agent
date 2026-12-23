@@ -11,7 +11,7 @@ test-double has no opt-out flag and would have passed against the broken code.
 """
 import pytest
 
-from agent.context_engine import (
+from agent.context_engine.contract import (
     ENGINE_PREFLIGHT_MAINTENANCE_PHASE,
     automatic_compaction_status_message,
 )
@@ -63,7 +63,7 @@ def test_other_phases_still_respect_the_engine_opt_out(phase):
 
 def test_operator_kill_switch_suppresses_the_below_threshold_banner(monkeypatch):
     monkeypatch.setattr(
-        "agent.context_engine._below_threshold_announce_enabled", lambda: False
+        "agent.context_engine.contract._below_threshold_announce_enabled", lambda: False
     )
     assert (
         automatic_compaction_status_message(

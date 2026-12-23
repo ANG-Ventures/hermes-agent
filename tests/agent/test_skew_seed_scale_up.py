@@ -21,8 +21,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-import agent.context_engine as ce_mod  # noqa: E402
-from agent.context_engine import (  # noqa: E402
+import agent.context_engine.contract as ce_mod  # noqa: E402
+from agent.context_engine.contract import (  # noqa: E402
     _SKEW_SCALE_UP_MAX,
     ContextEngine,
 )
