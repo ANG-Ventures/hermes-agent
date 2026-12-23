@@ -134,7 +134,7 @@ def test_telegram_polling_error_after_retries(monkeypatch, caplog, proxy, passwo
     exc = _httpx_error(proxy)
     with caplog.at_level(logging.DEBUG), patch.object(adapter, "_handoff_polling_fatal_error", AsyncMock()):
         if site == "network":
-            adapter._polling_network_error_count = 10
+            adapter._polling_network_error_count = adapter._network_retry_max  # the fork retries 20 times, upstream 10
             asyncio.run(adapter._handle_polling_network_error(exc))
         else:
             adapter._polling_conflict_count = 5
