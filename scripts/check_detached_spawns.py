@@ -121,7 +121,8 @@ def _marked(src_lines: list[str], lineno: int) -> bool:
 def _tracked_files(root: Path) -> list[Path]:
     try:
         out = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--", *SCAN_TREES, *SCAN_ROOT_FILES],
-                             capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL, timeout=60).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
+                             check=True, stdin=subprocess.DEVNULL, timeout=60).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         # Fail closed: scanning nothing would report "no detached spawns".
         raise RuntimeError(f"cannot list the tracked files under {root}: {exc}") from exc

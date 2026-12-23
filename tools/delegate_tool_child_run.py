@@ -7,6 +7,7 @@ import logging
 import contextvars
 import json
 import os
+import sqlite3
 import threading
 import time
 from tools.delegation_redaction import redact_child_result, redact_child_text
@@ -44,7 +45,15 @@ def _reserve_child_transcript(child: Any) -> None:
             parent_session_id=child._parent_session_id,
         )
         child._session_db_reserved = True
-    except BaseException:
+    except BaseException as exc:
+        from agent.session_persistence import _db_flush_session_row_gone
+
+        parent_id = child._parent_session_id
+        if isinstance(exc, sqlite3.IntegrityError) and parent_id and _db_flush_session_row_gone(child, parent_id):
+            # A detached or recovered delegation can outlive its parent's row: the parent FK rejects the
+            # reservation, but the work must still run. The first flush creates the row unparented.
+            logger.warning("child transcript %s not reserved: parent session %s has no row", child.session_id, parent_id)
+            return
         # Ownership has transferred, but the child is not attached or published yet.
         child.close()
         raise
