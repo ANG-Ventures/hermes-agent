@@ -6,6 +6,7 @@ import pytest
 
 import providers
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 NAME = "l4-fake-idspace"
 
@@ -16,15 +17,10 @@ class _IdSpaceProfile(ProviderProfile):
 
 
 @pytest.fixture
-def id_profile(request):
-    providers.list_providers()
+def id_profile(monkeypatch):
+    keep_generation(monkeypatch)
     providers.register_provider(_IdSpaceProfile(name=NAME, base_url="https://api.idspace.test/v1"))
 
-    def _cleanup():
-        providers._REGISTRY.pop(NAME, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
 
 
 def test_profile_normalizer_wins_over_generic_rules(id_profile):

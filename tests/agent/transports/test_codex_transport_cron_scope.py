@@ -79,8 +79,8 @@ def test_cron_backend_headers_and_legacy_scope(transport, execution_context, ove
         assert current["prompt_cache_key"] == legacy["prompt_cache_key"]
         assert current["extra_headers"]["session_id"] == sid
         assert current["extra_headers"]["x-client-request-id"] == current["prompt_cache_key"]
-        assert current["instructions"] == messages[0]["content"]
-        assert current["input"] == legacy["input"]
+        assert messages[0]["content"] in str(current["input"][0])  # fork: the system prompt is a developer item
+        assert current["instructions"] == legacy["instructions"] and current["input"] == legacy["input"]
         assert current["tools"] == legacy["tools"]
         assert current["tools"][0]["name"] == "lookup"
         if override:

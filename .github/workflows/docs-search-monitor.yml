@@ -15,11 +15,7 @@ name: Docs Search Monitor
 # to the repository's `workflow_run` webhook events for this file.
 
 on:
-  schedule:
-    - cron: '17 */6 * * *'
-  workflow_run:
-    workflows: ['Deploy Site']
-    types: [completed]
+  # Fork (ruling R5, parity 2026-12-22): upstream also runs it every 6 hours and after Deploy Site.
   workflow_dispatch:
 
 permissions:

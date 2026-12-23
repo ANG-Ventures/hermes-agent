@@ -179,7 +179,9 @@ def page(monkeypatch):
 
     secret_evals = []
     state = SimpleNamespace(origin=ORIGIN, secret_evals=secret_evals)
-    monkeypatch.setattr(browser_vault_tool, "_focus_bound_origin", lambda *a, **k: None)
+    # The fork binds each write to one document (test_browser_vault_target drives that with a real Chromium).
+    for name in ("browser_vault_fill", "browser_vault_save_login", "browser_vault_enter_code"):
+        monkeypatch.setattr(browser_vault_tool, name, getattr(browser_vault_tool, name).__wrapped__)
     monkeypatch.setattr(browser_vault_tool, "_current_page_origin", lambda task_id: state.origin)
     monkeypatch.setattr(browser_vault_tool, "_eval_js", lambda task_id, expr: {"success": True, "result": json.dumps(_CONTROLS)})
 
@@ -193,9 +195,10 @@ def page(monkeypatch):
 
 def _vault(args):
     from tools.registry import registry
-    import tools.browser_vault_tool  # registers browser_vault
+    import tools.browser_vault_tool  # registers the browser_vault_* tools (the fork keeps one tool per action)
 
-    return registry.dispatch("browser_vault", args, task_id="isolation")
+    args = dict(args)
+    return registry.dispatch(f"browser_vault_{args.pop('action')}", args, task_id="isolation")
 
 
 def _backend(name):

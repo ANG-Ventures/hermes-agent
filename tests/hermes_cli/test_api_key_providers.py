@@ -31,6 +31,7 @@ from hermes_cli.auth import (
 # missing HF_TOKEN/DEEPINFRA_API_KEY, which made the auto-detection tests
 # env-dependent (they failed on any machine with HF_TOKEN exported).
 from hermes_cli.auth import PROVIDER_REGISTRY as _REGISTRY
+from tests.provider_generation import keep_generation
 
 _EXTRA_ENV_VARS = (
     # Checked directly in resolve_provider("auto"), not via the registry.
@@ -227,9 +228,8 @@ class TestRuntimeProviderResolution:
         profile = ProviderProfile(name="acme-acp", auth_type="external_process", base_url="acp://acme",
                                   process_command="acme", process_args=("--acp", "--stdio"),
                                   process_args_env_var="HERMES_ACME_ACP_ARGS")
-        monkeypatch.setitem(providers._REGISTRY, profile.name, profile)
-        monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
-        monkeypatch.setattr(auth, "PROVIDER_REGISTRY", dict(auth.PROVIDER_REGISTRY))
+        keep_generation(monkeypatch)
+        providers._REGISTRY[profile.name] = profile
         auth.PROVIDER_REGISTRY[profile.name] = auth.ProviderConfig(
             profile.name, profile.name, profile.auth_type, inference_base_url=profile.base_url)
         cli = tmp_path / ("acme.exe" if os.name == "nt" else "acme")

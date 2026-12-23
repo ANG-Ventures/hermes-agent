@@ -875,7 +875,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         with retryable_ingress() as scope:
             await self._dispatch_message(*prepared)
         if scope.refused:
-            self._release_unadmitted(*prepared)
+            await asyncio.to_thread(self._release_unadmitted, *prepared)  # writes the thread-count file
             raise ParkedRouteRefused()
         return {}
 

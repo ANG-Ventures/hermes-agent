@@ -65,7 +65,7 @@ async def test_whatsapp_npm_remedy_quotes_bridge_dir():
          patch.object(Path, "exists", autospec=True, side_effect=_exists), \
          patch("subprocess.run", return_value=MagicMock(returncode=1, stderr="x")), \
          patch("gateway.status.acquire_scoped_lock", return_value=(True, None)), \
-         patch("gateway.status.release_scoped_lock"):
+         patch("gateway.status_scoped_locks.release_scoped_lock"):
         assert await adapter.connect() is False
     msg = adapter.fatal_error_message or ""
     assert "cd '/tmp/wa bridge;x' && " in msg, msg

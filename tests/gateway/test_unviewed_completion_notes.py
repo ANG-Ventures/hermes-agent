@@ -52,6 +52,15 @@ def _process_event(authority, ref, target, name='proc_busy'):
             'parent_session_id': target}
 
 
+def _lose_acknowledgement(monkeypatch, lost):
+    """The write that acknowledges an accepted completion (the fork's one path) never lands."""
+    def _lose(evt, *_args, **_kwargs):
+        lost.append(evt)
+        return True
+
+    monkeypatch.setattr(delegation, 'complete_event_delivery_with_retry', _lose)
+
+
 @pytest.mark.asyncio
 async def test_busy_session_keeps_the_completion_durably_until_its_turn(tmp_path, monkeypatch):
     """No ``session_busy`` refusal (so no delivery-failure budget): the completion is committed behind
@@ -183,11 +192,11 @@ async def test_lost_ack_restart_and_regrouped_batch_note_each_result_once(tmp_pa
     target = _target(runner, authority, ref)
     first = dict(pending(route, 'deleg_alpha'), parent_session_id=target)
     lost = []
-    monkeypatch.setattr(type(runner), '_settle_durable_claim', staticmethod(lambda *args: lost.append(args)))
+    _lose_acknowledgement(monkeypatch, lost)
     assert await runner._deliver_async_delegation_group([first]) is True
     await authority._drain(ref)
     assert len(_delegation_note(authority, target, 'deleg_alpha')) == 1
-    assert lost and lost[0][0] == 'complete', 'the acknowledgement was the step that got lost'
+    assert lost and lost[0]['delegation_id'] == 'deleg_alpha', 'the acknowledgement was the step that got lost'
     monkeypatch.undo()
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -225,7 +234,7 @@ async def test_executed_turn_stays_a_turn_after_lost_ack_detach_and_restart(tmp_
     authority.sessions[ref.session_id].subscribers['watching'] = actor
     with monkeypatch.context() as lost_ack:
         settled = []
-        lost_ack.setattr(type(runner), '_settle_durable_claim', staticmethod(lambda *args: settled.append(args)))
+        _lose_acknowledgement(lost_ack, settled)
         assert await offer(runner) is True
     seen = _turns(runner, authority, target, name)
     await authority._drain(ref)
@@ -233,7 +242,7 @@ async def test_executed_turn_stays_a_turn_after_lost_ack_detach_and_restart(tmp_
     assert name in seen[0][0] and seen[0][1] == 0, 'the watched completion ran as a turn'
     assert [r['outcome'] for r in _admissions(authority, ref)] == ['completed']
     if producer == 'delegation':
-        assert settled and settled[0][0] == 'complete', 'the acknowledgement was the step that got lost'
+        assert settled and settled[0]['delegation_id'] == name, 'the acknowledgement was the step that got lost'
         monkeypatch.setattr(delegation, '_CLAIM_LEASE_S', -1.0)  # the dead owner's claim is reclaimable
 
     authority.sessions[ref.session_id].subscribers.clear()  # the viewer leaves

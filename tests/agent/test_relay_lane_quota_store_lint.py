@@ -95,7 +95,7 @@ LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("agent/turn_preflight.py", "_compression_timeout_exhausted"): ("unrelated", "compression"),
     ("gateway/run.py", "_scale_to_zero_cooldown_until"): ("unrelated", "gateway idle scale"),
     ("gateway/run_shutdown.py", "_scale_to_zero_cooldown_until"): ("unrelated", "gateway idle scale"),
-    ("gateway/run_turn.py", "failure_cooldown_seconds"): ("unrelated", "session hygiene"),
+    ("gateway/run_turn_hygiene.py", "failure_cooldown_seconds"): ("unrelated", "session hygiene"),
     ("hermes_cli/kanban_db.py", "budget_exhausted"): ("unrelated", "card budget"),
     ("hermes_cli/kanban_pr_gate.py", "budget_exhausted"): ("unrelated", "PR budget"),
     ("plugins/memory/mem0/capture_router.py", "_primary_cooldown_until"): ("unrelated", "mem0 endpoint"),

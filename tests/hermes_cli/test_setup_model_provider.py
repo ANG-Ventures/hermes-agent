@@ -83,7 +83,7 @@ def test_setup_summary_local_browser_unavailable_without_chromium(
     save_config(cfg)
 
     # Only stub the readiness probes; the feature resolver itself is real.
-    monkeypatch.setattr("hermes_cli.nous_subscription._has_browser_harness", lambda: True)
+    monkeypatch.setattr("hermes_cli.nous_subscription._has_agent_browser", lambda: True)
     monkeypatch.setattr(
         "hermes_cli.nous_subscription.get_nous_portal_account_info",
         lambda *a, **k: None,
@@ -97,4 +97,4 @@ def test_setup_summary_local_browser_unavailable_without_chromium(
     output = capsys.readouterr().out
 
     assert "Browser Automation (Local browser)" not in output
-    assert "hermes pm install chromium" in output
+    assert "hermes pm install agent-browser" in output  # brings Chromium with it

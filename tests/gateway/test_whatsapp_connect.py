@@ -214,7 +214,7 @@ class TestConnectCleanup:
              patch.object(Path, "exists", autospec=True, side_effect=_path_exists), \
              patch("subprocess.run", side_effect=_record), \
              patch("gateway.status.acquire_scoped_lock", return_value=(True, None)), \
-             patch("gateway.status.release_scoped_lock"):
+             patch("gateway.status_scoped_locks.release_scoped_lock"):
             result = await adapter.connect()
 
         assert result is False

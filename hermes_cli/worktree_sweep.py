@@ -1,4 +1,4 @@
-"""Snapshot-then-delete sweep for stale worktrees (``worktrees.archive_dirty``, default on).
+"""Snapshot-then-delete sweep for stale worktrees (``worktrees.archive_dirty``, off by default on the fork).
 
 The classic pruner (``worktree_ops._prune_stale_worktree_trees``) never removes a dirty or
 unpushed tree at any age, so leftovers of finished lanes pile up forever. This sweep keeps its
@@ -28,7 +28,7 @@ from typing import Optional
 
 logger = logging.getLogger("cli")
 
-_DEFAULTS = {"archive_dirty": True, "archive_max_file_mb": 50, "archive_retention_days": 30, "max_total_gb": 0}
+_DEFAULTS = {"archive_dirty": False, "archive_max_file_mb": 50, "archive_retention_days": 30, "max_total_gb": 0}
 _PROTECTED_BRANCHES = {"main", "master", "develop", "dev", "trunk"}
 _ARCHIVE_REASONS = {"dirty": "uncommitted changes", "unpushed": "unpushed commits"}
 

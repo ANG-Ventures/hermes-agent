@@ -8,12 +8,13 @@ snapshot rebuilds), ``request_headers`` (first-call-of-a-user-turn attribution) 
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests.provider_generation import keep_generation
 
 HOST = "https://api.wirefake.test/v1"
 
 
 @pytest.fixture
-def wire_profile():
+def wire_profile(monkeypatch):
     import providers
     from providers.base import ProviderProfile
     from utils import base_url_host_matches
@@ -36,15 +37,10 @@ def wire_profile():
         def max_tokens_param(self, *, base_url, model=""):
             return "max_completion_tokens" if base_url_host_matches(base_url, "wirefake.test") else None
 
-    providers.list_providers()  # discovery first, so the fake survives it
+    keep_generation(monkeypatch)
     profile = WireFakeProfile(name="wirefake", base_url=HOST, hostnames=("wirefake.test",))
     providers.register_provider(profile)
     yield profile, seen_keys
-    import hermes_cli.auth
-    providers._REGISTRY.pop("wirefake", None)
-    providers._SOURCES.pop("wirefake", None)
-    providers._PROVIDER_LIST_CACHE = None
-    hermes_cli.auth.PROVIDER_REGISTRY.pop("wirefake", None)
 
 
 def _agent(provider, base_url, model="gpt-4.1"):

@@ -22,6 +22,7 @@ from hermes_cli.auth import (
     resolve_external_process_provider_credentials,
 )
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 
 class _AcmeAcpProfile(ProviderProfile):
@@ -50,9 +51,8 @@ def acme_acp(tmp_path, monkeypatch):
                               process_command_env_vars=("HERMES_ACME_ACP_COMMAND",),
                               process_args_env_var="HERMES_ACME_ACP_ARGS",
                               base_url_env_var="ACME_ACP_BASE_URL")
-    monkeypatch.setitem(providers._REGISTRY, profile.name, profile)
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
-    monkeypatch.setattr(auth, "PROVIDER_REGISTRY", dict(auth.PROVIDER_REGISTRY))
+    keep_generation(monkeypatch)
+    providers._REGISTRY[profile.name] = profile
     auth.PROVIDER_REGISTRY[profile.name] = auth.ProviderConfig(
         profile.name, profile.name, profile.auth_type, inference_base_url=profile.base_url,
         base_url_env_var=profile.base_url_env_var)

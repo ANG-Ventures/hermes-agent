@@ -45,7 +45,7 @@ def test_capped_run_is_marked_failed_with_capped_error_and_delivered_as_failure(
 def test_uncapped_run_still_succeeds(monkeypatch):
     seen = _patch(monkeypatch, capped_reason=None)
     s.run_one_job({"id": "okjob", "name": "nightly", "deliver": "telegram"})
-    assert seen["mark"] == [(True, None, None)]
+    assert seen["mark"] == [(True, None, "delivery_queued")]  # the notice waits in the delivery queue
     assert seen["deliver"] == [("partial report", True)]
 
 

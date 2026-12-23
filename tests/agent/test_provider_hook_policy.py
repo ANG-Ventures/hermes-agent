@@ -11,6 +11,7 @@ import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests.provider_generation import keep_generation
 
 HOST = "https://api.hookpolicy.test/v1"
 CARRIER = "hermes.native_assistant"
@@ -28,16 +29,10 @@ def make_profile(request, monkeypatch):
         cls = type("HookPolicyProfile", (ProviderProfile,), hooks)
         profile = cls(name="hookpolicy", base_url=HOST, hostnames=("hookpolicy.test",),
                       message_carrier_opaque="hp_opaque", message_carrier_text="hp_text")
-        providers.list_providers()  # discovery first, so the fake survives it
+        keep_generation(monkeypatch)
         providers.register_provider(profile)
         return profile
 
-    def _cleanup():
-        providers._REGISTRY.pop("hookpolicy", None)
-        providers._SOURCES.pop("hookpolicy", None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     return make
 
 

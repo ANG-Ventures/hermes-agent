@@ -673,7 +673,7 @@
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_session_key",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_render_source"
     ],
-    "call_site": "gateway/run_turn.py::GatewayTurnMixin._hmwa_runtime_footer_line",
+    "call_site": "gateway/run_turn_persistence.py::GatewayTurnPersistenceMixin._hmwa_runtime_footer_line",
     "call_site_tests": [
       "tests/gateway/test_footer_consumer_in_turn.py::test_rendered_footer_leads_with_provider_model",
       "tests/gateway/test_footer_consumer_kwargs_isolated.py::test_wiring_provider",
@@ -1523,8 +1523,8 @@
       "gateway/pairing.py",
       "plugins/platforms/discord/adapter.py",
       "plugins/platforms/discord/adapter_*.py",
-      "gateway/platforms/yuanbao.py",
-      "gateway/platforms/yuanbao_*.py"
+      "plugins/platforms/yuanbao/adapter.py",
+      "plugins/platforms/yuanbao/*.py"
     ],
     "why": "2026-10-26 23:54 Apollo gateway (pid 95445) PHASE=event_loop_blocked 10 s: Discord on_message -> _discord_message_admission -> _is_pairing_approved_user -> PairingStore().__init__ -> _migrate_split_pairing_dirs (resolve/exists/mkdir/glob/json) on the loop for every admitted message. Fixed by hermes-agent#2368 (merge 6212a72bc961, 2026-10-27): migration latched per (home, active) only after success, new shared_pairing_store() keyed on the freshly resolved pairing dir, Discord admission + component auth and Yuanbao DM pairing switched to it; fail-closed unchanged. Upstream has gateway/pairing.py without shared_pairing_store (0 hits): PR shape is the pairing.py latch + shared store and the two adapter call sites; repro = 20 admission checks -> 1 migration.",
     "lifecycle": "upstream-intended",

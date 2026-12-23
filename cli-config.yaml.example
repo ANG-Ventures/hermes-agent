@@ -463,10 +463,11 @@ model:
 #                                   # for the relay port to come back, retry the SAME model; 0 = off
 
 # Stale worktree sweep (startup of `hermes -w` + every 6h from the cron ticker, over
-# every repo Hermes created a worktree in). Idle dirty/unpushed trees are archived to
+# every repo Hermes created a worktree in). With archive_dirty on, idle dirty/unpushed trees are archived to
 # refs/hermes/archive/<tree> and removed; `hermes worktree restore <name>` brings one back.
 # worktrees:
-#   archive_dirty: true          # false = never remove dirty/unpushed trees (old behaviour)
+#   archive_dirty: false         # true = archive, then remove idle dirty/unpushed trees. Off here (upstream: on):
+#                                # agents park unfinished work in worktrees, so nothing dirty is removed unasked
 #   archive_max_file_mb: 50      # untracked files above this are not archived; their tree is kept
 #   archive_retention_days: 30   # archive refs older than this are deleted (0 = keep)
 #   max_total_gb: 0              # optional budget for idle trees; oldest evicted first
@@ -532,8 +533,8 @@ terminal:
   docker_mount_cwd_to_workspace: false  # SECURITY: off by default. Opt in to mount the launch cwd into Docker /workspace.
   lifetime_seconds: 300
   # Two process_manage wait/poll calls in a row with no new output on a running background process
-  # turn on notify_on_complete for it and tell the agent to stop checking; false = poll as before.
-  process_wait_auto_notify: true
+  # turn on notify_on_complete for it and tell the agent to stop checking; false (default) = poll as before.
+  process_wait_auto_notify: false
   # A `hermes` / `hermes --tui` session's local tools (terminal, background processes, execute_code)
   # start with the launching shell's toolchain: PATH, an activated venv and CONDA_* / NODE_* / NVM_* /
   # PYENV_* (plus GOPATH, GOROOT, CARGO_HOME, RUSTUP_HOME, JAVA_HOME), for that session only, when
@@ -1127,9 +1128,9 @@ memory:
   # User profile: preferences, communication style, expectations
   user_profile_enabled: true
 
-  # External prefetch only: opt in to head/tail previews using hooks.output_spill.
-  # Defaults to keeping the full provider-ranked recall. Restart to apply changes.
-  prefetch_spill_enabled: false
+  # External prefetch only: recall over hooks.output_spill.max_chars goes to a file and the prompt keeps a
+  # head/tail preview. false keeps the full provider-ranked recall. Restart to apply changes.
+  prefetch_spill_enabled: true
 
   # Character limits (~2.75 chars per token, model-independent)
   memory_char_limit: 2200   # ~800 tokens

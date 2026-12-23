@@ -826,7 +826,7 @@ async def _connected_adapter_for_message_filter(monkeypatch, *, free_channels=No
         adapter.config.extra["free_response_channels"] = free_channels
         monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", free_channels)
     monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
-    monkeypatch.setattr("gateway.status.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
     monkeypatch.setattr(adapter, "_is_allowed_user", lambda *args, **kwargs: True)
     adapter._handle_message = AsyncMock()
@@ -941,7 +941,7 @@ async def test_free_response_inline_other_bot_mention_reaches_platform_event(mon
     monkeypatch.setenv("DISCORD_FREE_RESPONSE_CHANNELS", "123")
     monkeypatch.setenv("DISCORD_AUTO_THREAD", "false")
     monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
-    monkeypatch.setattr("gateway.status.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
     monkeypatch.setattr(adapter, "_is_allowed_user", lambda *args, **kwargs: True)
     adapter._text_batch_delay_seconds = 0
@@ -1102,7 +1102,7 @@ async def test_cancelled_disconnect_mid_flush_still_closes_client(monkeypatch):
 
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
     monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
-    monkeypatch.setattr("gateway.status.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
     release = threading.Event()
     entered = threading.Event()
 

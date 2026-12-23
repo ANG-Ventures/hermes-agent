@@ -10,6 +10,8 @@ import pytest
 
 import providers
 from providers.base import ProviderProfile
+from hermes_cli import provider_seam
+from tests.provider_generation import keep_generation
 
 NAME = "l4-fake-hosted"
 
@@ -21,20 +23,15 @@ class _LiveContextProfile(ProviderProfile):
 
 
 @pytest.fixture
-def fake_profile(request):
+def fake_profile(monkeypatch):
     profile = _LiveContextProfile(
         name=NAME, base_url="https://api.fake-llm.test/v1",
         hostnames=("fake-llm.test",), metadata_hostnames=("catalog.fake-meta.test",),
     )
     profile.calls = []
-    providers.list_providers()  # discovery first, so the fixture registration is not shadowed
+    keep_generation(monkeypatch)
     providers.register_provider(profile)
 
-    def _cleanup():
-        providers._REGISTRY.pop(NAME, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     return profile
 
 
@@ -70,21 +67,17 @@ def test_live_context_length_answers_after_cache_with_credentials(fake_profile):
     assert fake_profile.calls == [("m-1", "sk-x", "https://api.fake-llm.test/v1")]
 
 
-def test_profile_for_host_answers_follow_registry_changes(request):
+def test_profile_for_host_answers_follow_registry_changes(monkeypatch):
     """Host answers are memoized for the wire hot path, but a profile registered later is seen at once."""
     host = "https://api.late-claim.test/v1"
-    providers.list_providers()
+    keep_generation(monkeypatch)
+    before = provider_seam.snapshot()
     assert providers.profile_for_host(host) is None
     late = ProviderProfile(name="l4-late-claim", hostnames=("late-claim.test",))
     providers.register_provider(late)
 
-    def _cleanup():
-        providers._REGISTRY.pop(late.name, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     assert providers.profile_for_host(host) is late
-    _cleanup()
+    provider_seam._restore(before)
     assert providers.profile_for_host(host) is None
 
 
@@ -94,20 +87,15 @@ class _CountingWire(ProviderProfile):
         return {"X-Count": "user"} if user_initiated else {}
 
 
-def test_pure_per_request_hook_is_asked_once_per_argument_set(request):
+def test_pure_per_request_hook_is_asked_once_per_argument_set(monkeypatch):
     """``request_headers`` is pure: a hosted plugin answers once per distinct request shape, not per call."""
     from agent.provider_route_hooks import route_answer
 
     profile = _CountingWire(name="l4-counting-wire", hostnames=("counting-wire.test",))
     profile.calls = []
-    providers.list_providers()
+    keep_generation(monkeypatch)
     providers.register_provider(profile)
 
-    def _cleanup():
-        providers._REGISTRY.pop(profile.name, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     url = "https://api.counting-wire.test/v1"
     for _ in range(3):
         answer = route_answer("request_headers", provider="custom", base_url=url, model="m", user_initiated=True)
@@ -131,19 +119,14 @@ class _ClearedByAnotherThread(dict):
         return found
 
 
-def test_pure_hook_answer_survives_a_concurrent_memo_clear(request, monkeypatch):
+def test_pure_hook_answer_survives_a_concurrent_memo_clear(monkeypatch):
     from agent import provider_route_hooks
 
     profile = _CountingWire(name="l4-cleared-memo", hostnames=("cleared-memo.test",))
     profile.calls = []
-    providers.list_providers()
+    keep_generation(monkeypatch)
     providers.register_provider(profile)
 
-    def _cleanup():
-        providers._REGISTRY.pop(profile.name, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     monkeypatch.setattr(provider_route_hooks, "_PURE_MEMO", _ClearedByAnotherThread())
     answer = provider_route_hooks.route_answer(
         "request_headers", provider="custom", base_url="https://api.cleared-memo.test/v1", model="m",

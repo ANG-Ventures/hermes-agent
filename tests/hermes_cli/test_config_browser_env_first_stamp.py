@@ -21,6 +21,9 @@ _LATEST = DEFAULT_CONFIG["_config_version"]
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
+    # These tests pin upstream's move, which the fork has switched off (ruling R1): its built-in browser
+    # tools read the AGENT_BROWSER_* settings where they are.
+    monkeypatch.setattr("hermes_cli.config_migrations_browser.FORK_KEEPS_BROWSER_TOOLS", False)
     for name in _AB_ENV:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("CAMOFOX_URL", raising=False)

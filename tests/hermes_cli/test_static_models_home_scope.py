@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from tests.provider_generation import keep_generation
 
 SLUG = "acme-static"
 
@@ -33,7 +34,6 @@ def _plugin(models: tuple) -> str:
 def homes(tmp_path, monkeypatch):
     import providers
     from hermes_cli import auth_plugin_providers as app
-    from hermes_cli.auth import PROVIDER_REGISTRY
 
     found = {}
     for name, models in (("f", ("acme-f-only",)), ("g", ("acme-g-small", "acme-g-large")), ("a", None)):
@@ -44,15 +44,10 @@ def homes(tmp_path, monkeypatch):
             plugin.mkdir(parents=True)
             (plugin / "__init__.py").write_text(_plugin(models), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(found["a"]))
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    keep_generation(monkeypatch)
     monkeypatch.setattr(providers, "_HOME_LAYERS", {})
     monkeypatch.setattr(app, "PLUGIN_MIRRORED_PROVIDERS", set(app.PLUGIN_MIRRORED_PROVIDERS))
-    rows = list(dict.items(PROVIDER_REGISTRY))
     yield found
-    PROVIDER_REGISTRY.clear()
-    PROVIDER_REGISTRY.update(rows)
     for mod in [m for m in sys.modules if m.startswith("_hermes_user_provider")]:
         del sys.modules[mod]
 

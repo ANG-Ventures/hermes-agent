@@ -3,11 +3,11 @@
 never sends its other models through Chat Completions."""
 
 import pytest
+from tests.provider_generation import keep_generation
 
 
 @pytest.fixture
 def responses_default(monkeypatch):
-    import hermes_cli.auth
     import providers
     from providers.base import ProviderProfile
 
@@ -17,16 +17,12 @@ def responses_default(monkeypatch):
                 raise RuntimeError("live catalog unavailable")
             return "chat_completions" if model.startswith("claude") else None
 
-    providers.list_providers()  # discovery first, so the fake survives it
+    keep_generation(monkeypatch)
     providers.register_provider(ResponsesDefault(
         name="respdefault", base_url="https://api.respdefault.test/v1", api_mode="codex_responses",
         env_vars=("RESPDEFAULT_API_KEY",)))
     monkeypatch.setenv("RESPDEFAULT_API_KEY", "sk-fake")
     yield
-    providers._REGISTRY.pop("respdefault", None)
-    providers._SOURCES.pop("respdefault", None)
-    providers._PROVIDER_LIST_CACHE = None
-    hermes_cli.auth.PROVIDER_REGISTRY.pop("respdefault", None)
 
 
 @pytest.mark.parametrize(("model", "api_mode"), [

@@ -14,6 +14,7 @@ import time
 import types
 
 import pytest
+from tests.provider_generation import keep_generation
 
 _PLUGIN = textwrap.dedent(
     """
@@ -33,9 +34,7 @@ def layer_env(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    keep_generation(monkeypatch)
     monkeypatch.setattr(providers, "_HOME_LAYERS", {})
     clock = types.SimpleNamespace(now=1000.0, ns=time.time_ns())
     monkeypatch.setattr(providers, "time", types.SimpleNamespace(monotonic=lambda: clock.now, time_ns=lambda: clock.ns))

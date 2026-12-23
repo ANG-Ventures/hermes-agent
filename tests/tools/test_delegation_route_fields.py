@@ -38,10 +38,13 @@ def _parent(request_overrides=None):
     parent.base_url, parent.api_key, parent.provider = "https://openrouter.ai/api/v1", "parent-key", "openrouter"
     parent.api_mode, parent.model, parent.platform = "chat_completions", "anthropic/claude-sonnet-4", "cli"
     parent.request_overrides = request_overrides or {}
+    parent.service_tier = parent.request_overrides.get("service_tier")
     parent.reasoning_config = {"enabled": True, "effort": "medium"}
     parent.providers_allowed = parent.providers_ignored = parent.providers_order = parent.provider_sort = None
     parent._session_db, parent._delegate_depth, parent._active_children = None, 0, []
     parent._active_children_lock = threading.Lock()
+    parent._fallback_chain = []
+    parent.provider_require_parameters = parent.provider_data_collection = None
     parent._print_fn = parent.tool_progress_callback = parent.thinking_callback = None
     return parent
 
@@ -56,19 +59,25 @@ def _construct(**kwargs):
 
 def _spawn(routes, *, cfg=None, parent=None, construct=_construct, provider=None):
     """``(tool result, [AIAgent kwargs], [built children])`` for one task per route."""
-    batches = []
+    ran = {}
+
+    def run(task_index, goal, child=None, parent_agent=None, **_kw):  # the fork's path starts each child here
+        ran[task_index] = child
+        return {"task_index": task_index, "status": "completed", "summary": "built", "api_calls": 0}
+
     with (
         patch("tools.delegate_tool._load_config", return_value=cfg or {}),
         patch("tools.delegate_tool_routes._active_provider", return_value=provider or _Backend(routes)),
         patch("run_agent.AIAgent", side_effect=construct) as agent,
-        patch("tools.delegate_tool._run_batch",
-              side_effect=lambda batch, background: batches.append(batch) or json.dumps(
-                  {"status": "built", **({"refused": batch.refused} if batch.refused else {})})),
+        patch("tools.delegate_tool._run_single_child", side_effect=run),
     ):
         from tools.delegate_tool import delegate_task
         result = json.loads(delegate_task(tasks=[{"goal": f"task number {i}"} for i in range(len(routes))],
                                           parent_agent=parent or _parent()))
-    children = [c for _, _, c in batches[0].children] if batches else []
+    if "results" in result:
+        refused = [entry for entry in result["results"] if entry["status"] == "error"]
+        result = {"status": "built", **({"refused": refused} if refused else {})}
+    children = [ran[i] for i in sorted(ran)]
     return result, [call.kwargs for call in agent.call_args_list], children
 
 
@@ -90,9 +99,9 @@ def test_a_tier_the_route_does_not_offer_refuses_that_task_and_its_sibling_runs(
     result, built, (sibling,) = _spawn([route, None])
     (refused,) = result["refused"]
     assert refused["task_index"] == 0 and needle in refused["error"] and len(built) == 1
-    # Before the sibling runs (async units never carry it), the batch manifest already shows the refusal.
+    # The batch manifest shows the refusal beside the sibling that ran.
     manifest = json.loads(_manifest_path(sibling._delegation_id, None).read_text(encoding="utf-8"))
-    assert [t["status"] for t in manifest["tasks"]] == ["error", "running"] and "completed" not in manifest
+    assert [t["status"] for t in manifest["tasks"]] == ["error", "completed"]
 
 
 @pytest.mark.parametrize("account_offers, expected", [(False, None), (True, "ultrafast"), (None, "ultrafast")])

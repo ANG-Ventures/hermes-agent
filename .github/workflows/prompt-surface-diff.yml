@@ -15,6 +15,8 @@ name: Prompt surface diff
 # Reads only the two committed snapshots (no PR code runs), so it needs no secrets.
 
 on:
+  # Fork (ruling R5, parity 2026-12-22): started by hand only; ci.yaml does not call it.
+  workflow_dispatch:
   workflow_call:
     inputs:
       commit:
@@ -40,7 +42,7 @@ concurrency:
 jobs:
   diff:
     name: Prompt surface summary
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       changed: ${{ steps.diff.outputs.changed }}

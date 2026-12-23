@@ -1041,6 +1041,67 @@ class CuaDriver(BinaryPackage):
 
 
 @register
+class AgentBrowser(BinaryPackage):
+    """Fork (parity 2026-12-22, ruling R1): the CLI the built-in browser_* tools drive. Upstream retired it."""
+
+    name = "agent-browser"
+    optional = True
+    # Browser tools find agent-browser only in PM's store or on PATH (no npx
+    # fallback), and their readiness check never installs it, so an install
+    # without it silently loses every browser_* tool.
+    # Default-install it; `install.sh --skip-browser` declines it.
+    default = True
+    deps = ("chromium",)
+    # Termux owns its browser stack (`npm install -g agent-browser`; see
+    # tools/browser_tool_install.py), and PM has no bionic Chromium to drive.
+    gaps = {
+        "linux-arm64-bionic": "Termux installs agent-browser through npm",
+        **{target: "agent-browser has no musl Chromium runtime" for target in MUSL_TARGETS},
+    }
+    flatten = True
+    probe_version = False
+    url = "https://registry.npmjs.org/agent-browser/-/agent-browser-{version}.tgz"
+    # No win32-arm64 gap: agent-browser ships only win32-x64, and Windows
+    # ARM64 runs it via built-in emulation (its own postinstall falls back
+    # to x64 on arm64). chromium is likewise the x64 build on win32-arm64.
+    emulated_arch_targets = frozenset({"win32-arm64"})
+
+    def latest_versions(self, target: str, locked=None) -> list[str]:
+        latest = npm_dist_tags("agent-browser").get("latest")
+        return [latest] if latest else []
+
+    def _rel(self, target: str) -> Optional[str]:
+        ext = ".exe" if target.startswith("win32") else ""
+        # Windows ARM64 runs the x64 binary under built-in emulation:
+        # agent-browser ships no native arm64 build (its own postinstall
+        # falls back to x64 on arm64), so the staged name is win32-x64.
+        if target == "win32-arm64":
+            target = "win32-x64"
+        return f"bin/agent-browser-{target}{ext}"
+
+    def binary(self, entry: Path, target: str) -> Optional[Path]:
+        # The win32-arm64 payload carries the x64 binary (emulated), so
+        # resolve it under the win32-x64 name.
+        return super().binary(entry, "win32-x64" if target == "win32-arm64" else target)
+
+    def stage(self, store: Store, staged: Path, version: str, target: str) -> None:
+        flatten_single_dir(staged)
+        bin_dir = staged / "bin"
+        if not bin_dir.is_dir():
+            raise InstallError(self.name, "staged without a bin/ directory")
+        keep = Path(self._rel(target)).name
+        if not (bin_dir / keep).is_file():
+            raise InstallError(self.name, f"{keep} missing from the staged tarball")
+        for item in bin_dir.iterdir():
+            if item.is_file() and item.name.startswith("agent-browser-") and item.name != keep:
+                item.unlink()
+        # The npm tarball ships every native binary as 0644; agent-browser's
+        # own postinstall sets the exec bit, and pm runs no postinstall.
+        kept = bin_dir / keep
+        kept.chmod(kept.stat().st_mode | 0o111)
+
+
+@register
 class Chromium(Package):
     """Playwright resolves browsers by DIRECTORY NAME under one root:
     `<name with '-'→'_'>-<revision>`, no target suffix. The env points

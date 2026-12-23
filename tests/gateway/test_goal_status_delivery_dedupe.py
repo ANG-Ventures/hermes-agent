@@ -60,7 +60,7 @@ class _Turns:
                       result=None):
         agent_result = {"completed": True, "final_response": response, **(result or {})}
         body = f"{response}\n\n{footer}" if footer else response
-        with patch("gateway.run_turn.diagnostic_wake_muted", return_value=False):
+        with patch("gateway.run_turn_persistence.diagnostic_wake_muted", return_value=False):
             return await self.mixin._hmwa_deliver_turn_response(
                 event, SimpleNamespace(chat_id="c1"), SimpleNamespace(session_id="s1"), session_key, 1,
                 agent_result, [], body, footer, False)
@@ -216,7 +216,7 @@ async def test_reply_to_a_person_steered_into_a_goal_turn_is_delivered_even_if_i
 
     async def deliver(event, response):
         body = f"{response}\n\n{FOOTER}"
-        with patch("gateway.run_turn.diagnostic_wake_muted", return_value=False):
+        with patch("gateway.run_turn_persistence.diagnostic_wake_muted", return_value=False):
             return await runner._hmwa_deliver_turn_response(
                 event, src, SimpleNamespace(session_id="s1"), sk, 1,
                 {"completed": True, "final_response": response}, [], body, FOOTER, False)

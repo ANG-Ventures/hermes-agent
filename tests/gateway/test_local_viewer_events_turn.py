@@ -584,8 +584,12 @@ def test_subagent_roster_retains_running_child_after_fallback_evicts_parent():
         evicted = []
         for route_key, parent_obj in (('route-a', original), ('route-a', wrong_db_parent), ('route-b', wrong_route_parent)):
             GatewayTurnMixin._run_agent_evict_on_fallback(
-                SimpleNamespace(_evict_cached_agent=evicted.append),
-                SimpleNamespace(session_key=route_key, agent_holder=[parent_obj], result_holder=[{'failed': False}]),
+                SimpleNamespace(_evict_cached_agent=evicted.append,
+                                # The configured model is another one: a fallback on the SAME model keeps the agent (fork).
+                                _fallback_baseline_model=lambda *a, **k: 'configured-model',
+                                _is_intentional_model_switch=lambda *a: False),
+                SimpleNamespace(session_key=route_key, agent_holder=[parent_obj], result_holder=[{'failed': False}],
+                                source=SimpleNamespace(platform=Platform.TELEGRAM, chat_id='1', profile=None)),
             )
         assert evicted == ['route-a', 'route-a', 'route-b']
         # After a replacement parent is built, and through _owner_objects when no resident parent is cached, only the matching (db_a, route-a) fallback child is returned.

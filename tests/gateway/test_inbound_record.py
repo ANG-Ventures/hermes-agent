@@ -151,7 +151,8 @@ def test_queue_merge_of_user_items_marks_the_head_and_leaves_the_items():
 def test_every_persisted_user_row_spreads_the_record():
     """Both ``_run_agent`` calls in run_turn.py and the transient-failure transcript entry put
     ``inbound_record.display_metadata(...)`` into the user row's display_metadata."""
-    tree = ast.parse((REPO / "gateway" / "run_turn.py").read_text(encoding="utf-8"))
+    trees = [ast.parse((REPO / "gateway" / name).read_text(encoding="utf-8"))
+             for name in ("run_turn.py", "run_turn_persistence.py")]
 
     def spreads_record(d):
         return isinstance(d, ast.Dict) and any(
@@ -160,7 +161,7 @@ def test_every_persisted_user_row_spreads_the_record():
             for k, v in zip(d.keys, d.values))
 
     sites = []
-    for node in ast.walk(tree):
+    for node in (n for tree in trees for n in ast.walk(tree)):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "_run_agent":
             meta = next((k.value for k in node.keywords if k.arg == "persist_user_display_metadata"), None)
             if meta is not None:

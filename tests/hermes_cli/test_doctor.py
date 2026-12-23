@@ -399,7 +399,7 @@ class TestDoctorMemoryProviderSection:
         monkeypatch.setattr(
             shutil,
             "which",
-            lambda cmd: None if cmd == "gh" else real_which(cmd),
+            lambda cmd, *a, **kw: None if cmd == "gh" else real_which(cmd, *a, **kw),
         )
 
         import io, contextlib
@@ -839,7 +839,7 @@ def _doctor_env_for_browser(monkeypatch, tmp_path):
     monkeypatch.setattr(
         shutil,
         "which",
-        lambda cmd: "/usr/bin/node" if cmd in {"node", "npm"} else None,
+        lambda cmd, *a, **kw: "/usr/bin/node" if cmd in {"node", "npm"} else None,
     )
 
     fake_model_tools = types.SimpleNamespace(

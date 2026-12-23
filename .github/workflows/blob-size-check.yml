@@ -13,6 +13,8 @@ name: Blob Size Check
 # Python and frontend lanes, and that is exactly the kind of PR that commits a screenshot.
 
 on:
+  # Fork (ruling R5, parity 2026-12-22): started by hand only; ci.yaml does not call it.
+  workflow_dispatch:
   workflow_call:
     inputs:
       commit:
@@ -26,7 +28,7 @@ permissions:
 jobs:
   check-blob-size:
     name: Reject large binaries
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1

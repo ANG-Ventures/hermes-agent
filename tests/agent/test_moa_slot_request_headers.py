@@ -4,6 +4,7 @@ memoized, and a failing hook keeps the agent's session on the generic answer."""
 from types import SimpleNamespace
 
 import pytest
+from tests.provider_generation import keep_generation
 
 
 @pytest.fixture
@@ -22,15 +23,9 @@ def slot_profile(request, monkeypatch):
             return {"X-Slot": "user"} if user_initiated else {}
 
     monkeypatch.setattr(provider_route_hooks, "_WARNED", set(), raising=False)
-    providers.list_providers()
+    keep_generation(monkeypatch)
     providers.register_provider(SlotProfile(name="moaslot", base_url="https://api.moaslot.test/v1"))
 
-    def _cleanup():
-        providers._REGISTRY.pop("moaslot", None)
-        providers._SOURCES.pop("moaslot", None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     return state
 
 

@@ -11,6 +11,8 @@ name: Catalog tests
 # by existing.
 
 on:
+  # Fork (ruling R5, parity 2026-12-22): started by hand only; ci.yaml does not call it.
+  workflow_dispatch:
   workflow_call:
     inputs:
       commit:
@@ -28,7 +30,7 @@ concurrency:
 jobs:
   catalog-tests:
     name: Catalog tests
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 15
     steps:
       - name: Checkout code

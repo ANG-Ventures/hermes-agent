@@ -89,11 +89,12 @@ def _gateway_runner():
     runner.session_store._entries = {}
     runner._pre_agent_fallback_notice = None
     runner._get_system_prompt_for_channel.return_value = None
-    runner._resolve_session_agent_runtime.return_value = (
-        "session-model", {"provider": "custom", "api_key": "k1", "base_url": "http://session"})
+    from gateway.run_turn import RouteOrigin
+    runner._resolve_session_agent_runtime.return_value = (  # fork: the turn asks with_origin=True
+        "session-model", {"provider": "custom", "api_key": "k1", "base_url": "http://session"}, RouteOrigin())
     runner._resolve_session_reasoning_config.return_value = None
     runner._resolve_session_service_tier.return_value = None
-    runner._resolve_turn_agent_config.side_effect = lambda _msg, model, rt: {
+    runner._resolve_turn_agent_config.side_effect = lambda _msg, model, rt, **_kw: {
         "model": model, "runtime": {k: v for k, v in rt.items() if k != "request_overrides"}}
     runner._agent_config_signature.return_value = ("sig",)
     runner._extract_cache_busting_config.return_value = {}

@@ -11,6 +11,9 @@ LOCAL_CALL = re.compile(r"^\./\.github/workflows/(?P<name>[^/@]+)$")
 # Reusable workflows that already named their commit input before this contract.
 EXISTING_INPUT = {"pm-bundle.yml": "ref", "desktop-bundle-smoke.yml": "sha"}
 
+# Both checkout actions the workflows use: a step under either name reads a commit.
+CHECKOUT_ACTIONS = ("actions/checkout@", "useblacksmith/checkout@")
+
 # Checkouts that deliberately follow the controller (default-branch) tree, with the reason.
 CONTROLLER_CHECKOUTS: dict[tuple[str, str], str] = {}
 
@@ -71,7 +74,7 @@ def test_every_checkout_follows_the_commit_input():
         key = commit_input(name)
         for job_name, job in (doc.get("jobs") or {}).items():
             for index, step in enumerate(job.get("steps") or []):
-                if not step.get("uses", "").startswith("actions/checkout"):
+                if not step.get("uses", "").startswith(CHECKOUT_ACTIONS):
                     continue
                 if (name, f"{job_name}[{index}]") in CONTROLLER_CHECKOUTS:
                     continue

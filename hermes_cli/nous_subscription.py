@@ -61,7 +61,7 @@ _FEATURES: dict[str, _FeatureSpec] = {
     ),
     "browser": _FeatureSpec(
         "Browser automation", True, "browser-use", "browser-use", ("browser", "cloud_provider"),
-        "Browser automation (Browser Use)", "Browser Use/Browserbase key",
+        "Browser automation (Browser Use)", "Browser Use/Browserbase key or Camofox",
         ("BROWSER_USE_API_KEY", "BROWSERBASE_API_KEY"),
     ),
     "modal": _FeatureSpec("Modal execution", False, "modal", "modal"),
@@ -192,10 +192,26 @@ def _has_browser_harness() -> bool:
     return _find_cli() is not None
 
 
+def _has_agent_browser() -> bool:
+    """The CLI the fork's built-in browser_* tools drive resolves. The runtime's own lookup decides: a broken
+    resolver is not permission to advertise an unchecked binary."""
+    try:
+        from tools.browser_tool_install import _find_agent_browser
+        _find_agent_browser(validate=False)
+    except (ImportError, OSError):
+        return False
+    return True
+
+
+def _has_browser_driver(browser_cfg: dict[str, object]) -> bool:
+    """Fork (R1): browser-harness only with ``browser.backend: browser-use``, else agent-browser."""
+    return _has_browser_harness() if browser_cfg.get("backend") == "browser-use" else _has_agent_browser()
+
+
 def _local_browser_runnable(browser_cfg: dict[str, object]) -> bool:
-    """True when the *local* browser would actually start: browser-harness plus the engine it attaches
-    to — ``lightpanda serve`` when ``browser.engine`` selects it, else a Chromium the launcher can run."""
-    if not _has_browser_harness():
+    """True when the *local* browser would actually start: the driver plus the engine it attaches
+    to — Lightpanda when ``browser.engine`` selects it, else a Chromium the launcher can run."""
+    if not _has_browser_driver(browser_cfg):
         return False
     if str(browser_cfg.get("engine") or "auto").strip().lower() == "lightpanda":
         return True
@@ -208,7 +224,7 @@ def _local_browser_runnable(browser_cfg: dict[str, object]) -> bool:
 _PROVIDER_LABELS = {
     "browser": ("local", {
         "browserbase": "Browserbase", "browser-use": "Browser Use", "firecrawl": "Firecrawl",
-        "local": "Local browser",
+        "camofox": "Camofox", "local": "Local browser",
     }),
     "tts": ("edge", {
         "openai": "OpenAI TTS", "elevenlabs": "ElevenLabs", "edge": "Edge TTS", "xai": "xAI TTS",
@@ -361,20 +377,24 @@ def _browser_feature(
     provider = normalize_browser_cloud_provider(browser_cfg.get("cloud_provider") if explicit else None)
     if provider == "nous" or browser_gw:
         provider = "browser-use"
+    # CAMOFOX_URL is the server address, not a selection: an explicit different choice wins over it.
+    direct_camofox = _any_env("CAMOFOX_URL") and (not explicit or provider == "camofox")
     direct_browserbase = bool(get_env_value("BROWSERBASE_API_KEY") and get_env_value("BROWSERBASE_PROJECT_ID")) and not browser_gw
     direct_browser_use = _any_env("BROWSER_USE_API_KEY") and not browser_gw
-    local_available = _has_browser_harness()
+    local_available = _has_browser_driver(browser_cfg)
     local_runnable = _local_browser_runnable(browser_cfg)
     browser_use_managed = bool(tool_enabled and local_available and managed and not direct_browser_use)
 
     if explicit:
         cloud_available = {
-            "browserbase": local_available and direct_browserbase,
+            "camofox": direct_camofox, "browserbase": local_available and direct_browserbase,
             "browser-use": local_available and (managed or direct_browser_use), "firecrawl": local_available and direct_firecrawl,
         }
         current = provider if provider in cloud_available else "local"
         available = bool(cloud_available.get(current, local_runnable))
         managed_now = browser_use_managed if current == "browser-use" else False
+    elif direct_camofox:  # never configured: CAMOFOX_URL activates Camofox
+        current, available, managed_now = "camofox", True, False
     elif managed or direct_browser_use:
         current, available, managed_now = "browser-use", bool(local_available), browser_use_managed
     elif direct_browserbase:

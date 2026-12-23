@@ -12,13 +12,13 @@ def _history(tag: str, n: int, size: int = 200) -> list[dict]:
 
 def _count_computes(monkeypatch) -> list[int]:
     computed = [0]
-    real = mm._estimate_message_tokens_without_images
+    real = mm._estimate_message_dense_sparse
 
-    def counting(msg):
+    def counting(*args, **kwargs):
         computed[0] += 1
-        return real(msg)
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr(mm, "_estimate_message_tokens_without_images", counting)
+    monkeypatch.setattr(mm, "_estimate_message_dense_sparse", counting)
     return computed
 
 

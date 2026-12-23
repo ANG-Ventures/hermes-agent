@@ -288,7 +288,8 @@ def _golden_scenario(home, clock, control):
             return value
         if isinstance(value, dict):
             return {k: norm(v) for k, v in sorted(value.items())
-                    if k not in ("created_at", "by", "pid") and "execution" not in k}
+                    # canonical_completions: upstream v0.23.0's receipt ids (random), absent from the golden.
+                    if k not in ("created_at", "by", "pid", "canonical_completions") and "execution" not in k}
         if isinstance(value, list):
             return [norm(v) for v in value]
         return value
@@ -477,17 +478,17 @@ def test_script_lane_skips_bot_chat_drain_and_dead_owner_reap(home, vclock, monk
         sched.tick(verbose=False, sync=sync, lane=lane)
     assert calls == []
     sched.tick(verbose=False, sync=True, lane="agent")
-    assert calls == ["drain", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
     calls.clear()
     sched.tick(verbose=False, sync=False)
-    assert calls == ["drain_bg", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
     calls.clear()
     held = _hold_lock(sched._get_lock_paths("script")[1])
     try:  # "all" narrowed to agent by a busy script lock still owns .tick.lock
         sched.tick(verbose=False, sync=True)
     finally:
         held.close()
-    assert calls == ["drain", "reap"]
+    assert calls == ["drain", "legacy", "reap"]
 
 
 def test_module_imports_without_fcntl():

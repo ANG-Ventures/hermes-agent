@@ -111,7 +111,7 @@ def test_contiguous_window_sends_an_older_unsigned_block_as_it_was_sent_while_la
 
 def test_other_third_party_endpoint_still_strips_when_flag_off():
     _, out = convert_messages_to_anthropic(
-        _conversation(), base_url="https://api.minimax.io/anthropic", model="MiniMax-M2",
+        _conversation(), base_url="https://relay.example.test/anthropic", model="claude-opus-5-5",
     )
     assert _thinking_sigs(out) == []
 
@@ -172,7 +172,7 @@ def test_binding_controls_never_sent_without_adaptive_thinking():
     disabled = _kwargs(preserve_thinking=True, reasoning_config={"enabled": False})
     assert "block_binding" not in disabled.get("thinking", {})
     assert _BINDING_CONTROLS_BETA not in (disabled.get("extra_headers") or {}).get("anthropic-beta", "")
-    haiku = _kwargs(preserve_thinking=True, model="claude-haiku-5-5")
+    haiku = _kwargs(preserve_thinking=True, model="claude-haiku-4-5")
     assert "thinking" not in haiku
     assert _BINDING_CONTROLS_BETA not in (haiku.get("extra_headers") or {}).get("anthropic-beta", "")
 

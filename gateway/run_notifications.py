@@ -237,7 +237,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         *_COMPLETION_BATCH_KEY_FIELDS[1:],
     )
     _ASYNC_DELEGATION_EVENT_TYPES = frozenset({"async_delegation", "async_delegation_restarted"})
-    _TEMPORARY_DELIVERY_RETRY_CAP = 900
+    # Parked by elapsed time: tries are spaced by a growing backoff, so a try count says nothing about age.
+    _TEMPORARY_DELIVERY_RETRY_SECONDS = 1800.0
 
     @dataclasses.dataclass
     class _CompletionClaim:
@@ -2004,13 +2005,15 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                             for evt in group:
                                 retries = int(evt.get("_temporary_retries", 0)) + 1
                                 evt["_temporary_retries"] = retries
-                                if retries <= self._TEMPORARY_DELIVERY_RETRY_CAP:
+                                refused_since = evt.setdefault("_temporary_refused_since", time.monotonic())
+                                if time.monotonic() - refused_since < self._TEMPORARY_DELIVERY_RETRY_SECONDS:
                                     _pr.completion_queue.put(evt)
                                 else:
                                     logger.warning(
-                                        "Async delegation event %s undeliverable after %d temporary-failure "
-                                        "retries; parking until next boot (outbox remains durable)",
-                                        evt.get("event_id") or evt.get("delegation_id"), retries,
+                                        "Async delegation event %s undeliverable for %d min (%d "
+                                        "temporary-failure retries); parking until next boot (outbox remains durable)",
+                                        evt.get("event_id") or evt.get("delegation_id"),
+                                        self._TEMPORARY_DELIVERY_RETRY_SECONDS // 60, retries,
                                     )
                     except Exception as e:
                         for evt in group:

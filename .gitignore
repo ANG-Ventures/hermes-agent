@@ -353,3 +353,8 @@ native/fts5_cjk/*.so
 /pm/.lock.json.lock
 
 apps/desktop/.dist-build*
+
+# CI scratch written into the checkout by tests.yml (fork slices)
+/ci-junit/
+/ci-overflow/
+/test_durations.base.json

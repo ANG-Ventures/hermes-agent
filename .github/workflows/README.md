@@ -1,5 +1,10 @@
 # GitHub Actions workflows
 
+> **Fork note (ANG-Ventures).** This page is upstream's and describes upstream's CI. Here: runners are our own
+> labels or plain GitHub-hosted ones, never Blacksmith; the change-scoped tests, their shards and the merge gate are
+> described in `docs/ci/`; and `blob-size-check`, `catalog-tests`, `prompt-surface-diff`, `remote-backends`,
+> `docs-search-monitor` and `windows-desktop-attach-e2e` start by hand only and are not called by `ci.yaml`.
+
 This directory has 57 workflow files. Most of them are **reusable workflows**
 (`on: workflow_call`). They never start on their own; an entry-point workflow
 calls them. This README covers what starts each workflow, which jobs it skips

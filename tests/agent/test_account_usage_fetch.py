@@ -15,6 +15,7 @@ from agent.account_usage import (
 )
 from agent.billing_usage import fetch_nous_account as _billing_fetch_nous_account
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 
 class _UsageProfile(ProviderProfile):
@@ -121,9 +122,7 @@ def test_fetch_account_usage_codex(monkeypatch):
 def _register_profile(monkeypatch, profile):
     import providers
 
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)  # else the fixture profile outlives the test
+    keep_generation(monkeypatch)
     providers.register_provider(profile)
 
 

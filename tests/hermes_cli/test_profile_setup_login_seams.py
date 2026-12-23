@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hermes_cli.web_server import _SESSION_TOKEN, app
+from tests.provider_generation import keep_generation
 from tests.waiting import wait_until
 
 client = TestClient(app)
@@ -86,14 +87,13 @@ def acme(tmp_path, monkeypatch):
     log = tmp_path / "acme.jsonl"
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setenv("ACME_DEVICE_LOG", str(log))
+    keep_generation(monkeypatch)
     _rediscover()
 
     def events() -> list[dict]:
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     yield coder, events
-    import providers as _pkg
-    _pkg._PROVIDER_LIST_CACHE = None
     _rediscover()
 
 

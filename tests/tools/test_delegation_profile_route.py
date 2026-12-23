@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import hermes_yaml as yaml
 import pytest
+from tests.provider_generation import keep_generation
 
 
 def _write_profile(home, *, host, model, key, secret, effort, soul=None):
@@ -305,9 +306,8 @@ def test_profile_pinned_to_a_missing_acp_command_is_refused_at_routing(two_profi
                               process_command="acme", process_args=("--acp", "--stdio"),
                               process_command_env_vars=("HERMES_ACME_ACP_COMMAND",),
                               base_url_env_var="ACME_ACP_BASE_URL")
-    monkeypatch.setitem(providers._REGISTRY, profile.name, profile)
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
-    monkeypatch.setattr(auth, "PROVIDER_REGISTRY", dict(auth.PROVIDER_REGISTRY))
+    keep_generation(monkeypatch)
+    providers._REGISTRY[profile.name] = profile
     auth.PROVIDER_REGISTRY[profile.name] = auth.ProviderConfig(
         profile.name, profile.name, profile.auth_type, inference_base_url=profile.base_url,
         base_url_env_var=profile.base_url_env_var)

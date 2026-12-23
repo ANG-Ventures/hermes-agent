@@ -130,6 +130,7 @@ def _stub_browser_probes(monkeypatch, *, harness, chromium):
     )
     monkeypatch.setattr(ns, "_toolset_enabled", lambda config, key: key == "browser")
     monkeypatch.setattr("tools.browser_use_cli._find_cli", lambda: ["harness"] if harness else None)
+    monkeypatch.setattr(ns, "_has_agent_browser", lambda: harness)  # the driver of the fork's built-in tools
     monkeypatch.setattr(ns, "resolve_openai_audio_api_key", lambda: "")
     monkeypatch.setattr(ns, "has_direct_modal_credentials", lambda: False)
     monkeypatch.setattr(ns, "is_managed_tool_gateway_ready", lambda vendor: False)
@@ -160,7 +161,7 @@ def test_local_browser_unavailable_without_chromium(monkeypatch):
 @pytest.mark.parametrize("harness,chromium,engine,available", [
     (True, True, "auto", True),
     (True, False, "lightpanda", True),  # Lightpanda is its own engine: no Chromium needed
-    (False, True, "auto", False),  # browser_exec's engine missing: nothing can drive a browser
+    (False, True, "auto", False),  # the driver CLI missing: nothing can drive a browser
 ])
 def test_local_browser_availability_follows_engine_and_chromium(monkeypatch, harness, chromium, engine, available):
     _stub_browser_probes(monkeypatch, harness=harness, chromium=chromium)

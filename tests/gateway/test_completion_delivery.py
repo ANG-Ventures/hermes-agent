@@ -193,7 +193,7 @@ def test_json_outbox_drop_requires_proven_terminal_target(tmp_path, monkeypatch,
     _seed_json_outbox([event], tmp_path)
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
     # Merged vocabulary: a proven-terminal target is None (dropped with a durable receipt); a
     # consumer with no route for the event is False (retryable, outbox stays pending).
     assert asyncio.run(runner._deliver_completion_notification("finished", event)) is (None if gone_parent else False)
@@ -464,7 +464,7 @@ def test_terminal_receipt_failure_is_retryable_without_losing_sqlite_claim(tmp_p
     _seed_json_outbox([event], tmp_path)
     _persist_pending_completion(event)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
-    monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+    monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
 
     def unavailable(*args, **kwargs):
         raise OSError("JSON store unavailable")
@@ -489,7 +489,7 @@ def test_json_receipts_run_off_the_gateway_event_loop(mode, tmp_path, monkeypatc
     _seed_json_outbox(events, tmp_path)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
     if mode == "terminal":
-        monkeypatch.setattr(runner, "_classify_completion_target", AsyncMock(return_value="terminal"))
+        monkeypatch.setattr(runner, "_classify_completion_owner", AsyncMock(return_value=("terminal", "", "")))
     original = ad.acknowledge_outbox_event
     receipt_threads = []
 

@@ -85,6 +85,45 @@ def _post_setup_chromium() -> None:
                         "  https://playwright.dev/python/docs/browsers#install-system-dependencies")
 
 
+def _post_setup_agent_browser(key: str = "agent_browser") -> None:
+    """Fork (ruling R1): the built-in browser_* tools drive the agent-browser CLI, which upstream no longer
+    installs. ``agent_browser`` (Local Browser) also needs a local Chromium; ``browserbase`` (cloud rows)
+    does not, the vendor hosts one. Termux and the Docker image own their CLI, so a miss there is a hint."""
+    from tools.browser_tool_install import _browser_install_hint, _find_agent_browser, _running_in_docker
+    from hermes_constants import is_termux
+
+    if key == "agent_browser":
+        _post_setup_chromium()
+    else:
+        _ensure_browser_use_cli()
+    if is_termux() or _running_in_docker():
+        try:
+            _find_agent_browser(validate=False)
+        except FileNotFoundError:
+            _print_warning(f"    agent-browser is missing. Install it explicitly: {_browser_install_hint()}")
+        return
+    try:
+        import pm
+        pm.ensure("agent-browser", explicit=True)
+    except (KeyError, RuntimeError, OSError) as exc:  # no recipe, pm.InstallError, a download failure
+        _print_warning(f"    agent-browser install failed: {exc}")
+        _info_lines(f"Retry with: hermes tools post-setup {key}")
+        return
+    _print_success("    Managed agent-browser ready")
+
+
+def _post_setup_camofox() -> None:
+    from tools.browser_camofox import check_camofox_available
+
+    _info_lines("Camofox is an externally managed server; Hermes does not install or start it.")
+    if check_camofox_available():
+        _print_success("    Configured Camofox server is reachable")
+        return
+    _print_warning("    Camofox server is not reachable. Start your server and check CAMOFOX_URL.")
+    _info_lines("Server setup: https://github.com/jo-inc/camofox-browser",
+                "Docker: docker run -p 9377:9377 -e CAMOFOX_PORT=9377 jo-inc/camofox-browser")
+
+
 # The hook key is the UI provider identifier; extra names belong to pyproject.toml.
 def _python_hook(module, extra, label, installing, on_install=(), always=()) -> dict:
     return {"module": module, "extra": extra, "label": label, "installing": installing,
@@ -240,8 +279,10 @@ _POST_SETUP_AUTH_READY: dict = {
 _POST_SETUP_HOOKS: dict = {
     "lightpanda": _post_setup_lightpanda,
     "chromium": _post_setup_chromium,
-    # Cloud browser rows (plugins.browser.*): the vendor hosts Chromium; browser_exec attaches over CDP.
-    "browserbase": lambda: _ensure_browser_use_cli(),
+    "agent_browser": lambda: _post_setup_agent_browser("agent_browser"),
+    # Cloud browser rows (plugins.browser.*): the vendor hosts Chromium; the tools attach over CDP.
+    "browserbase": lambda: _post_setup_agent_browser("browserbase"),
+    "camofox": lambda: _post_setup_camofox(),
     "cua_driver": lambda: install_cua_driver(upgrade=False),
     "xai_grok": _post_setup_xai_grok,
     "openai_codex": _post_setup_openai_codex,
@@ -262,7 +303,7 @@ def valid_post_setup_keys() -> set[str]:
         TOOL_CATEGORIES, _plugin_browser_providers, _plugin_image_gen_providers,
         _plugin_video_gen_providers, _plugin_web_search_providers)
 
-    keys: set[str] = set()
+    keys: set[str] = {"chromium"}  # upstream's Local Browser hook: a step of "agent_browser" here, still callable alone
     for cat in TOOL_CATEGORIES.values():
         keys.update(ps for prov in cat.get("providers", []) if (ps := prov.get("post_setup")))
     for builder in (_plugin_web_search_providers, _plugin_image_gen_providers,
@@ -329,9 +370,22 @@ def _chromium_installed() -> bool:
     return _browser_harness_installed() and chromium_executable() is not None
 
 
+def _agent_browser_installed(key: str = "agent_browser") -> bool:
+    """Everything ``_run_post_setup(key)`` installs is present: agent-browser, plus the local Chromium
+    for the Local Browser row."""
+    from hermes_cli.nous_subscription import _has_agent_browser
+
+    return _has_agent_browser() and (key != "agent_browser" or _chromium_installed())
+
+
+def _camofox_installed() -> bool:
+    """Readiness belongs to the configured external server."""
+    from tools.browser_camofox import check_camofox_available
+    return check_camofox_available()
+
+
 def _browser_harness_installed() -> bool:
-    """Installed-check for the ``browserbase`` hook: cloud providers host their own Chromium, so
-    browser_exec's engine is the whole local contract."""
+    """browser_exec's engine (browser-harness) is importable."""
     from tools.browser_use_cli import _find_cli
     return _find_cli() is not None
 
@@ -352,6 +406,8 @@ def _lightpanda_installed() -> bool:
 _POST_SETUP_READY: dict = {
     **{key: (lambda m=spec["module"]: _module_installed(m)) for key, spec in _PYTHON_POST_SETUP_HOOKS.items()},
     "chromium": lambda: _chromium_installed(),
-    "browserbase": lambda: _browser_harness_installed(),
+    "agent_browser": lambda: _agent_browser_installed(),
+    "browserbase": lambda: _agent_browser_installed("browserbase"),
+    "camofox": lambda: _camofox_installed(),
     "lightpanda": lambda: _lightpanda_installed(),
     "cua_driver": lambda: _cua_driver_install_ready()}

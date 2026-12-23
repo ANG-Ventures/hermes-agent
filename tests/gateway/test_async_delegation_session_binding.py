@@ -248,8 +248,9 @@ async def test_process_child_pin_cannot_take_over_human_route(tmp_path, monkeypa
         print("ROUTE", runner.session_store.lookup_by_session_key(entry.session_key).session_id, "seen", seen)
         assert runner.session_store.lookup_by_session_key(entry.session_key).session_id == entry.session_id
         await asyncio.wait_for(receive(MessageEvent(text="follow up", source=source)), 2)
-        assert seen == [entry.session_id]
-        assert await runner._classify_completion_target("child") == "retry"
+        assert seen == [entry.session_id] * 2  # the child's result, then the follow-up: both on the human's session
+        # A child's pin is delivered to the human session that owns it (operator ruling, parity slice 2).
+        assert await runner._classify_completion_owner("child") == ("deliver", entry.session_id, entry.session_id)
         assert await runner._classify_completion_target(entry.session_id) == "deliver"
         assert await runner._classify_completion_target("missing") == "terminal"
     finally:
@@ -375,7 +376,7 @@ async def test_delegated_origin_watcher_stops_once(
     async def tick(_interval):
         nonlocal polls
         polls += 1
-        assert polls <= 7, "delegated-origin completion retried past its five-minute budget"
+        assert polls <= 7, "a completion with no human owner was retried"
         now[0] += 60
 
     monkeypatch.setattr(asyncio, "sleep", tick)
@@ -385,7 +386,7 @@ async def test_delegated_origin_watcher_stops_once(
     try:
         with caplog.at_level(logging.WARNING, logger="gateway.run"):
             await runner._run_process_watcher(watcher)
-        assert polls == (1 if ended else 5)
+        assert polls == 1  # no human session owns this chain: an immediate terminal verdict, no hold
         warnings = [r for r in caplog.records if r.name == "gateway.run" and r.levelno >= logging.WARNING]
         assert len(warnings) == 1
         assert "dropping notification" in warnings[0].getMessage()
@@ -449,9 +450,9 @@ async def test_kanban_wake_pinned_to_route_own_session_starts_turn(tmp_path, mon
 
 
 @pytest.mark.asyncio
-async def test_kanban_wake_dropped_by_child_refusal_pages(tmp_path, monkeypatch):
-    """#140 still holds for a pin to a DIFFERENT delegated session, and an admitted kanban wake that
-    is dropped there is never silent: it pages."""
+async def test_kanban_wake_pinned_to_a_child_reaches_its_human_owner(tmp_path, monkeypatch):
+    """A wake pinned to a DIFFERENT delegated session runs on the human session that owns that child
+    (operator ruling, parity slice 2; it used to be dropped with a page). The child never takes the route."""
     from gateway import turn_error_pager
 
     pages = []
@@ -460,10 +461,11 @@ async def test_kanban_wake_dropped_by_child_refusal_pages(tmp_path, monkeypatch)
     runner, source, entry, db = _delegated_route_fixture(tmp_path, monkeypatch)
     db.create_session("child", source="telegram", model_config={"_delegate_from": entry.session_id})
     try:
-        assert await runner._hmwa_resolve_session(_kanban_wake(source, entry, "child"), source) is None
+        resolved = await runner._hmwa_resolve_session(_kanban_wake(source, entry, "child"), source)
+        assert resolved is not None and resolved[1].session_id == entry.session_id
         assert runner.session_store.lookup_by_session_key(entry.session_key).session_id == entry.session_id
-        assert len(pages) == 1 and "child" in pages[0][1]
-        assert await runner._classify_completion_target("child") == "retry"
+        assert pages == []
+        assert await runner._classify_completion_owner("child") == ("deliver", entry.session_id, entry.session_id)
     finally:
         db.close()
 

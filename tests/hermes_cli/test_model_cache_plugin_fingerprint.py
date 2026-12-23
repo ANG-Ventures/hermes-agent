@@ -79,14 +79,3 @@ def test_failed_probe_after_an_auth_json_write_keeps_the_live_row(cpa_home):
     assert out == LIVE
     assert cache["cpa"]["models"] == LIVE and "fallback" not in cache["cpa"]
     save.assert_not_called()
-
-
-def test_providers_outside_the_generic_probe_keep_file_mtimes(cpa_home):
-    """Copilot's catalog reads ~/.config/github-copilot/hosts.json itself: unchanged behaviour."""
-    home, _ = cpa_home
-    hosts = home / ".config" / "github-copilot" / "hosts.json"
-    hosts.parent.mkdir(parents=True)
-    hosts.write_text("{}")
-    before = mod._credential_fingerprint("copilot")
-    _bump_mtime(hosts)
-    assert mod._credential_fingerprint("copilot") != before

@@ -347,6 +347,34 @@ def _check_chromium(should_fix: bool) -> None:
         check_info(chromium_missing_hint())
 
 
+def _check_agent_browser(should_fix: bool) -> None:
+    """The agent-browser CLI behind the fork's built-in browser_* tools (ruling R1); not needed when the
+    profile chose browser_exec. Only --fix may acquire it through PM."""
+    from tools.browser_tool_install import _browser_install_hint, _find_agent_browser
+    from tools.browser_use_cli import is_browser_use_cli_mode
+
+    def _resolve():
+        try:
+            return _find_agent_browser(validate=False)
+        except OSError:
+            return None
+
+    if is_browser_use_cli_mode():
+        return
+    found = _resolve()
+    if not found and should_fix and not _is_termux():
+        import pm
+        try:
+            pm.ensure("agent-browser", explicit=True)
+        except (KeyError, RuntimeError, OSError) as exc:  # no recipe, pm.InstallError, a download failure
+            check_warn("agent-browser install failed", f"({exc})")
+        found = _resolve()
+    if check_bool(found, ("agent-browser", f"({found})"),
+                  ("agent-browser not installed", "(the browser_* tools stay hidden from the agent)")):
+        return
+    check_info(f"Install with: {_browser_install_hint()}")
+
+
 def _check_lightpanda() -> None:
     """Lightpanda engine (browser.engine); browser_exec spawns ``lightpanda serve`` itself."""
     try:
@@ -379,6 +407,7 @@ def _check_node_and_browser(should_fix: bool, f: Finding) -> None:
         check_info("Node.js not found (optional; install on Termux with: pkg install nodejs)")
     else:
         check_warn("Node.js not found", "(optional; run: hermes pm install node)")
+    _check_agent_browser(should_fix)
     _check_chromium(should_fix)
     _check_lightpanda()
 

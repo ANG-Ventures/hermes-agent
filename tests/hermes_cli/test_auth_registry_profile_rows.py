@@ -10,20 +10,16 @@ from types import SimpleNamespace
 import pytest
 
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 
 @pytest.fixture
 def plugin(monkeypatch):
     """Register a profile the way discovery does (providers layer + auth mirror) on registry copies."""
     import providers
-    from hermes_cli import auth
 
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None, raising=False)
+    keep_generation(monkeypatch)
     monkeypatch.setattr("hermes_cli.auth_plugin_providers.PLUGIN_MIRRORED_PROVIDERS", set())
-    # Restored in place: modules hold the dict itself (``from hermes_cli.auth import PROVIDER_REGISTRY``).
-    saved = dict(auth.PROVIDER_REGISTRY)
 
     def _register(profile: ProviderProfile) -> ProviderProfile:
         from hermes_cli.auth_plugin_providers import register_plugin_provider
@@ -33,8 +29,6 @@ def plugin(monkeypatch):
         return profile
 
     yield _register
-    auth.PROVIDER_REGISTRY.clear()
-    auth.PROVIDER_REGISTRY.update(saved)
 
 
 def _token_profile(name: str, *, ambient: bool) -> ProviderProfile:

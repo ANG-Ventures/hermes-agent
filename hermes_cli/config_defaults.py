@@ -1567,7 +1567,7 @@ DEFAULT_CONFIG = {
     "memory": {  # Persistent memory — bounded curated memory injected into the system prompt
         "memory_enabled": True,
         "user_profile_enabled": True,
-        "prefetch_spill_enabled": False,  # External recall opt-in to hooks.output_spill.
+        "prefetch_spill_enabled": True,  # Spill long recall per hooks.output_spill; fork R6 (upstream: False = keep it whole).
         # Approval gate for memory writes on BOTH foreground turns and the background review fork.
         # true = foreground writes prompt inline; background writes are staged (/memory
         # pending|approve <id>|reject <id>). To disable memory: memory_enabled.

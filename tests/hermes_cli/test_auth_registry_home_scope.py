@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from tests.provider_generation import keep_generation
 
 
 def _plugin(home: Path, name: str, url: str, env: tuple, aliases: tuple) -> None:
@@ -33,7 +34,6 @@ def _plugin(home: Path, name: str, url: str, env: tuple, aliases: tuple) -> None
 def homes(tmp_path, monkeypatch):
     import providers
     from hermes_cli import auth_plugin_providers as app
-    from hermes_cli.auth import PROVIDER_REGISTRY
 
     a, b, c = (tmp_path / n for n in "abc")
     _plugin(a, "acme-scope", "https://a.invalid/v1", ("ACME_SCOPE_A_KEY",), ("acs",))
@@ -42,15 +42,10 @@ def homes(tmp_path, monkeypatch):
     _plugin(b, "zeta-scope", "https://z.invalid/v1", ("ZETA_SCOPE_KEY",), ("acs",))
     c.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(c))
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    keep_generation(monkeypatch)
     monkeypatch.setattr(providers, "_HOME_LAYERS", {})
     monkeypatch.setattr(app, "PLUGIN_MIRRORED_PROVIDERS", set(app.PLUGIN_MIRRORED_PROVIDERS))
-    rows = list(dict.items(PROVIDER_REGISTRY))
     yield a, b, c
-    PROVIDER_REGISTRY.clear()
-    PROVIDER_REGISTRY.update(rows)
     for mod in [m for m in sys.modules if m.startswith("_hermes_user_provider")]:
         del sys.modules[mod]
 

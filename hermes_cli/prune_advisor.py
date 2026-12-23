@@ -1,4 +1,4 @@
-"""Low-disk prompt for ``sessions.auto_prune`` (off by default).
+"""Low-disk prompt for ``sessions.auto_prune`` (upstream: off by default; the fork defaults it on, so it never asks).
 
 Auto-prune deletes history, so it is opt-in. Users who never decided still need to hear about it
 when the disk holding ``state.db`` runs low: every surface asks once the disk is low, and the
@@ -121,7 +121,10 @@ def _retention_days(sessions: dict) -> int:
 def undecided(home: Optional[Path] = None) -> bool:
     """True while neither the user's config nor an administrator's managed layer sets
     ``sessions.auto_prune``. A managed value is already decided: asking would promise a choice the
-    user cannot make."""
+    user cannot make. So is a default of true (the fork's): pruning already runs, nothing to ask."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    if DEFAULT_CONFIG["sessions"].get("auto_prune") is True:
+        return False
     sessions = _effective_sessions(home)
     return sessions is not None and "auto_prune" not in sessions
 

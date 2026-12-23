@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from tests.provider_generation import keep_generation
 
 _PLUGIN = textwrap.dedent(
     """
@@ -36,22 +37,16 @@ def _install(home: Path) -> None:
 def homes(tmp_path, monkeypatch):
     import providers
     from hermes_cli import auth_plugin_providers as app
-    from hermes_cli.auth import PROVIDER_REGISTRY
 
     plugin_home, bare_home = tmp_path / "with_plugin", tmp_path / "bare"
     plugin_home.mkdir()
     bare_home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(bare_home))
-    monkeypatch.setattr(providers, "_REGISTRY", dict(providers._REGISTRY))
-    monkeypatch.setattr(providers, "_ALIASES", dict(providers._ALIASES))
-    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    keep_generation(monkeypatch)
     monkeypatch.setattr(providers, "_HOME_LAYERS", {})
     monkeypatch.setattr(providers, "_PLUGIN_DIR_STAMP_TTL_SECONDS", 0.0)
     monkeypatch.setattr(app, "PLUGIN_MIRRORED_PROVIDERS", set(app.PLUGIN_MIRRORED_PROVIDERS))
-    rows = list(dict.items(PROVIDER_REGISTRY))
     yield plugin_home, bare_home
-    PROVIDER_REGISTRY.clear()
-    PROVIDER_REGISTRY.update(rows)
     for mod in [m for m in sys.modules if m.startswith("_hermes_user_provider")]:
         del sys.modules[mod]
 

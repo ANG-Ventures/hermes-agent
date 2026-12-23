@@ -4,6 +4,7 @@ load/save paths (state.db gateway_routing primary, sessions.json legacy mirror).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import json
@@ -411,9 +412,17 @@ class SessionPersistenceMixin:
         else:
             logger.warning("Legacy duplicate session routes await canonical migration")
 
-    def _strip_mirror_after_load(self) -> None:
-        """Best-effort :meth:`strip_retired_mirror_routes`; file I/O, so never under ``_lock``."""
+    def _strip_mirror_after_load(self) -> None:  # noqa: atomic-write-on-loop loop-conditional guard: runs on a worker thread whenever a loop is running
+        """Best-effort :meth:`strip_retired_mirror_routes`; file I/O, so never under ``_lock`` and never on
+        an event loop (the first load can happen inside an adapter coroutine)."""
         if self._defer_while_locked(self._strip_mirror_after_load):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            threading.Thread(target=self._strip_mirror_after_load, name="sessions-json-strip", daemon=True).start()
             return
         try:
             self.strip_retired_mirror_routes()

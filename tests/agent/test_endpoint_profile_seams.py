@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from providers.base import ProviderProfile
+from tests.provider_generation import keep_generation
 
 RELAY = "https://relay.example/v1"
 OTHER = "https://other.example/v1"
@@ -24,7 +25,7 @@ class _RelayProfile(ProviderProfile):
 
 
 @pytest.fixture
-def relay(request):
+def relay(monkeypatch):
     import providers
 
     profile = _RelayProfile(
@@ -32,14 +33,9 @@ def relay(request):
         responses_issuer_kind="relay_kind", responses_trusts_completed_status=False,
         responses_profile_reasoning=True, message_carrier_opaque="blob", message_carrier_text="blob_text",
     )
-    providers.list_providers()  # discovery first, so the fixture registration is not shadowed
+    keep_generation(monkeypatch)
     providers.register_provider(profile)
 
-    def _cleanup():
-        providers._REGISTRY.pop(profile.name, None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
     return profile
 
 

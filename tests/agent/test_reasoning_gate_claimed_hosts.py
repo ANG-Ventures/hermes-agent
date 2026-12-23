@@ -4,22 +4,17 @@ owns for that host (OpenRouter, Ollama Cloud): only hosts no core gate covers fo
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tests.provider_generation import keep_generation
 
 
 @pytest.fixture
-def claiming_profile(request):
+def claiming_profile(monkeypatch):
     import providers
     from providers.base import ProviderProfile
 
-    providers.list_providers()  # discovery first, so the fake survives it
+    keep_generation(monkeypatch)
     providers.register_provider(ProviderProfile(name="hostclaimer", hostnames=("openrouter.ai", "ollama.com")))
 
-    def _cleanup():
-        providers._REGISTRY.pop("hostclaimer", None)
-        providers._SOURCES.pop("hostclaimer", None)
-        providers._PROVIDER_LIST_CACHE = None
-
-    request.addfinalizer(_cleanup)
 
 
 def _agent(provider, base_url, model):
