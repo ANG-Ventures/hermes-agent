@@ -275,6 +275,18 @@ def test_inherited_pytest_addopts_cannot_deselect_registered_members(tmp_path, m
     assert f"{f}::test_red" in result.failed_ids
 
 
+def test_canaries_run_in_the_clean_environment_of_run_tests_sh(tmp_path, monkeypatch):
+    # CI run of PR 1240: setup-pm's HERMES_RUNTIME_DIR reached the tests and turned a cron canary red
+    monkeypatch.setenv("HERMES_RUNTIME_DIR", "/somewhere/tools")
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    repo = _lane_repo(tmp_path, ["tests/test_env.py"])
+    (repo / "tests/test_env.py").write_text(
+        "import os\n\ndef test_env():\n    assert 'HERMES_RUNTIME_DIR' not in os.environ\n"
+        "    assert os.environ['TZ'] == 'UTC'\n", encoding="utf-8")
+    result = _run(repo)
+    assert result.ok, result.failures
+
+
 def test_changed_from_returns_non_ascii_paths_unquoted(tmp_path):
     # Prism 5b1bbed43d18: default core.quotePath C-quotes non-ASCII names
     repo = tmp_path / "q"

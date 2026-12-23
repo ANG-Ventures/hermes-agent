@@ -52,6 +52,10 @@ LANE_INPUTS = ("docs/sync/fork-features.json", "docs/sync/review/canary-lanes-",
 REMEDY_MISSING = "repoint the nodeid at its successor, or drop it and record a coverage_gap"
 REMEDY_SKIPPED = f"a skipped test guards nothing: make it run here, or give it a reasoned line in {SKIP_ALLOW}"
 _IMPORTORSKIP_PTB = re.compile(r"""importorskip\(\s*["']telegram["']""")
+# The clean environment scripts/run_tests.sh gives every test file. An inherited PYTEST_ADDOPTS would deselect
+# canaries; setup-pm's HERMES_RUNTIME_DIR makes cron scripts look for a store install this checkout does not have.
+_KEEP_ENV = frozenset({"PATH", "HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "UV_LINK_MODE", "CI", "GITHUB_ACTIONS"})
+_FIXED_ENV = {"TZ": "UTC", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONHASHSEED": "0", "PYTHONUTF8": "1"}
 _OS_NAMES = {"linux": "linux", "macos": "darwin", "windows": "win32"}
 
 
@@ -137,9 +141,7 @@ def _run_file(python: str, repo: Path, nodeids: Sequence[str], timeout_s: int) -
     process over every registered file cross-contaminates module state and hung on ace-media)."""
     with tempfile.TemporaryDirectory(prefix="canary-lane-") as td:
         report = Path(td) / "report.json"
-        # HERMES_HOME: tests/conftest.py isolates the home. PYTEST_ADDOPTS: `-o addopts=` does not clear it, and an
-        # inherited `-k`/`-m` would deselect registered members before collection is recorded.
-        env = {k: v for k, v in os.environ.items() if k not in ("HERMES_HOME", "PYTEST_ADDOPTS")}
+        env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV or k.startswith("HERMES_TEST_")} | _FIXED_ENV
         cmd = [python, "-m", "pytest", "-q", "-rfEs", "-o", "addopts=", "-p", "no:cacheprovider",
                "-p", "no:randomly", "-p", "scripts.hermes_parity.canary_plugin",
                "--continue-on-collection-errors", "--canary-report", str(report), *nodeids]
