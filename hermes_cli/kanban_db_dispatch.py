@@ -8009,6 +8009,17 @@ def _dispatch_once_locked(
         return not _kb._card_flagship_authorized(conn, task_id)
 
     def flagship_refused(task_id: str, assignee: Optional[str] = None) -> bool:
+        """``_flagship_verdict``; an assignee whose config backend is down is left to the spawn, which
+        defers the card as an infrastructure failure (``ConfigBackendUnavailable`` is a ``SystemExit``
+        and would otherwise end the whole tick)."""
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+        try:
+            return _flagship_verdict(task_id, assignee)
+        except ConfigBackendUnavailable as exc:
+            _kb._log.warning("kanban flagship gate: %s config unavailable: %s", assignee, exc)
+            return False
+
+    def _flagship_verdict(task_id: str, assignee: Optional[str] = None) -> bool:
         """Main's flagship gate, applied to the route this spawn will USE.
 
         The route is the card pin when there is one, otherwise the active lane
@@ -10246,7 +10257,12 @@ def _default_spawn(
         # directory too), even when the runner's profile home sits outside it.
         env["HERMES_KANBAN_HOME"] = str(_kb.kanban_home())
     from hermes_cli.kanban_native_worker import worker_command as _native_worker_command
-    native_lane = not delegation_unit and _native_worker_command(env.get("HERMES_HOME")) is not None
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.kanban_worker_preflight import ProfileConfigUnavailable
+    try:
+        native_lane = not delegation_unit and _native_worker_command(env.get("HERMES_HOME")) is not None
+    except ConfigBackendUnavailable as exc:  # a SystemExit: it would end the tick instead of deferring the card
+        raise ProfileConfigUnavailable(f"config backend unavailable for profile {profile_arg}: {exc}") from exc
     if not delegation_unit and not native_lane:
         # Raises before a worker exists when the card's worker could resolve no model (upstream c649ed887bb).
         # A delegation unit and a native lane never run the card's or the profile's model.
