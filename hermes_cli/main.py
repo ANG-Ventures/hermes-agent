@@ -451,6 +451,9 @@ if sys.argv[1:2] == ["--run-module"]:
         from hermes_constants import get_default_hermes_root
 
         os.environ["HERMES_HOME"] = str(get_default_hermes_root())
+    from hermes_constants import export_fleet_home_env
+
+    export_fleet_home_env()
     runpy.run_module(_run_module_name, run_name="__main__", alter_sys=True)
     sys.exit(0)
 
@@ -787,6 +790,10 @@ def _apply_profile_override() -> None:
 
 
 _apply_profile_override()
+# HERMES_HOME is final here: name the fleet root beside it for this process and every child.
+from hermes_constants import export_fleet_home_env as _export_fleet_home_env
+
+_export_fleet_home_env()
 # GitHub App identity lanes (hermes-home spec plans/2026-09-25_github-app-identities D3): every
 # hermes process -- gateway, `hermes -p X` child, kanban worker -- is an AGENT whose GitHub lane comes
 # from its profile (gh shim profile_map). An inherited lane env var must never reach its children.

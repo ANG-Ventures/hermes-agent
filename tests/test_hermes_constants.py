@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -727,3 +728,79 @@ class TestProjectVenvDirOutOfTree:
         assert hermes_constants.project_venv_dir(other) is None
         (checkout / ".venv").mkdir()
         assert hermes_constants.project_venv_dir(checkout) == checkout / ".venv"
+
+
+_REPO_ROOT = Path(hermes_constants.__file__).resolve().parent
+_PRINT_ROOTS = (
+    "import json, os; from hermes_constants import apply_subprocess_home_env as a; "
+    "keys = ('HERMES_HOME', 'HERMES_FLEET_HOME'); "
+    "child = {'HOME': os.environ['HOME'], 'HERMES_HOME': os.environ.get('HERMES_HOME', '')}; a(child); "
+    "print('ROOTS=' + json.dumps([[e.get(k) for k in keys] for e in (os.environ, child)]))"
+)
+
+
+def _process_roots(tmp_path, code, *argv, **env):
+    """[[own HERMES_HOME, own fleet home], [child's, child's]] of a real process started with *env* only."""
+    out = subprocess.run(
+        [sys.executable, "-c", code, *argv], cwd=tmp_path, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path / "user"), "PYTHONPATH": str(_REPO_ROOT),
+             "PYTHONDONTWRITEBYTECODE": "1", **env})
+    lines = [line for line in out.stdout.splitlines() if line.startswith("ROOTS=")]
+    assert lines, out.stderr
+    return json.loads(lines[-1][len("ROOTS="):])
+
+
+def _fleet_with_profile(root):
+    profile = root / "profiles" / "coder"
+    profile.mkdir(parents=True)
+    for home in (root, profile):
+        (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    return str(root), str(profile)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("where", ["user/.hermes", "opt/data"], ids=["native", "custom-root"])
+def test_profile_process_carries_both_roots(tmp_path, where):
+    """A profile process, and any child env it builds, names its own home AND the shared fleet root. The
+    value is derived: one inherited from another install (or a drill) must not survive."""
+    root, profile = _fleet_with_profile(tmp_path / where)
+    boot = "import hermes_cli.main; " + _PRINT_ROOTS
+    stale = {"HERMES_FLEET_HOME": str(tmp_path / "elsewhere")}
+
+    assert _process_roots(tmp_path, boot, "-p", "coder", HERMES_HOME=root, **stale) == [[profile, root]] * 2
+    assert _process_roots(tmp_path, boot, HERMES_HOME=profile, **stale) == [[profile, root]] * 2
+    assert _process_roots(tmp_path, boot, HERMES_HOME=root, **stale) == [[root, root]] * 2
+
+
+@pytest.mark.platforms("posix")
+def test_default_home_process_names_the_fleet_root_with_hermes_home_unset(tmp_path):
+    root, _ = _fleet_with_profile(tmp_path / "user" / ".hermes")
+    own, _child = _process_roots(tmp_path, "import hermes_cli.main; " + _PRINT_ROOTS)
+    assert own == [None, root]
+
+
+@pytest.mark.platforms("posix")
+def test_run_module_process_carries_both_roots(tmp_path):
+    root, profile = _fleet_with_profile(tmp_path / "opt")
+    (tmp_path / "roots_probe.py").write_text(_PRINT_ROOTS + "\n", encoding="utf-8")
+    pythonpath = os.pathsep.join([str(_REPO_ROOT), str(tmp_path)])
+    got = _process_roots(tmp_path, "import hermes_cli.main", "--run-module", "roots_probe",
+                         HERMES_HOME=profile, PYTHONPATH=pythonpath)
+    assert got == [[profile, root]] * 2
+
+
+def test_throwaway_home_under_the_live_root_is_its_own_fleet_root(tmp_path, monkeypatch):
+    """``HERMES_HOME=$(mktemp -d)`` in an agent shell lands under ~/.hermes/.../cache/scratch: its children
+    must not be handed the live fleet root."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    sandbox = tmp_path / ".hermes" / "profiles" / "coder" / "cache" / "scratch" / "tmp.x"
+    env = {"HERMES_HOME": str(sandbox), "HERMES_FLEET_HOME": str(tmp_path / ".hermes")}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env["HERMES_FLEET_HOME"] == str(sandbox)
+
+
+def test_child_env_naming_no_home_is_left_alone():
+    env = {"HERMES_FLEET_HOME": "/kept"}
+    hermes_constants.apply_fleet_home_env(env)
+    assert env == {"HERMES_FLEET_HOME": "/kept"}

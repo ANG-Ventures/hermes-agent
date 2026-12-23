@@ -233,6 +233,34 @@ def get_default_hermes_root(*, home: str | Path | None = None) -> Path:
     return result
 
 
+# The root every profile of one install shares; HERMES_HOME stays "this process's home". Fleet scripts
+# read it to find shared files from a profile process. Always derived, never trusted from the parent.
+FLEET_HOME_ENV = "HERMES_FLEET_HOME"
+
+
+def fleet_home_for(home: str | Path) -> Path:
+    """``<root>/profiles/<name>`` -> ``<root>``; any other home is its own root.
+
+    Unlike :func:`get_default_hermes_root`, a throwaway home that merely sits under ``~/.hermes``
+    (``mktemp -d`` in a session's scratch dir) does not resolve to the live root.
+    """
+    path = _expand_hermes_home(str(home).strip())
+    return path.parent.parent if path.parent.name == "profiles" else path
+
+
+def apply_fleet_home_env(env: MutableMapping[str, str]) -> None:
+    """Set ``HERMES_FLEET_HOME`` in *env* from its ``HERMES_HOME``; no-op when *env* names no home."""
+    home = env.get("HERMES_HOME", "").strip()
+    if home:
+        env[FLEET_HOME_ENV] = str(fleet_home_for(home))
+
+
+def export_fleet_home_env() -> None:
+    """Process-start hook: set ``HERMES_FLEET_HOME`` for this process, also when it runs on the default
+    home with ``HERMES_HOME`` unset. Call after profile resolution."""
+    os.environ[FLEET_HOME_ENV] = str(fleet_home_for(get_process_hermes_home()))
+
+
 # Tombstone lives beside the profile dir (not inside) so a stale mkdir or rmtree cannot erase it.
 _DELETED_PROFILES_DIR = ".deleted"
 # Files marking a real Hermes home; arbitrary dirs with a ``profiles`` segment lack them.
@@ -720,7 +748,8 @@ def get_subprocess_home(env: dict[str, str] | None = None) -> str | None:
 
 def apply_subprocess_home_env(env: MutableMapping[str, str]) -> None:
     """Apply Hermes' subprocess HOME contract to *env* in-place: ``HOME``/``HERMES_REAL_HOME``
-    per the home mode, and the temp vars re-pointed at ``env["HERMES_HOME"]``'s scratch dir."""
+    per the home mode, ``HERMES_FLEET_HOME`` and the temp vars re-pointed from ``env["HERMES_HOME"]``."""
+    apply_fleet_home_env(env)
     real_home = get_real_home(env)
     if real_home:
         env["HERMES_REAL_HOME"] = real_home
