@@ -1,0 +1,48 @@
+{
+ "lane": "15",
+ "card": "t_a548ce31",
+ "resolved": [
+  "tools/builtin/files/search.py",
+  "tools/builtin/files/operations.py",
+  "tools/builtin/files/tool.py",
+  "tools/AGENTS.md",
+  "tools/connectors/catalog_tool.py",
+  "tools/connectors/tool.py",
+  "tools/session_search_tool.py",
+  "utils/files.py"
+ ],
+ "deleted": [
+  "tests/tools/test_file_operations.py",
+  "tests/tools/test_file_state_registry.py",
+  "tests/tools/test_file_tools.py",
+  "tests/tools/test_file_tools_live.py",
+  "tests/tools/test_known_file_write_baseline.py",
+  "tests/tools/test_search_error_guard.py",
+  "tools/file_operations_common.py",
+  "tools/file_state.py"
+ ],
+ "extra_edits": [
+  "tests/tools/builtin/files/test_fork_file_tools.py",
+  "tests/tools/test_file_operations_lint_shell.py",
+  "tests/tools/test_hosted_relative_paths.py",
+  "tests/tools/test_pkill_argorder_guard.py",
+  "tests/tools/test_search_files_heavy_roots.py",
+  "tests/tools/test_search_files_pcre2_lookaround.py",
+  "tools/builtin/files/lint.py",
+  "tools/builtin/files/models.py",
+  "tools/builtin/files/state.py",
+  "utils/__init__.py"
+ ],
+ "followups": [
+  {
+   "file": "tools/file_operations_lint_shell.py",
+   "lane": "50",
+   "change": "line 19: replace `from tools.file_operations_common import LintResult` with `from tools.builtin.files.models import LintResult`. Keep the module and its name: tools/builtin/files/lint.py::Linter._shell_lint imports SHELL_EXTS, lint_shell, shell_dialect and shell_lint_enabled from it."
+  },
+  {
+   "file": "agent/subagents/background.py",
+   "lane": "06",
+   "change": "keep cross_process_active_count(). tools/builtin/files/state.py::_cross_process_enabled calls it and swallows a failure, so losing it turns cross-process file locking off without an error. Present in parity/s3/lane-06-wip when read; check the final branch."
+  }
+ ]
+}
