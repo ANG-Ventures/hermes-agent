@@ -32,18 +32,10 @@ name: Install & Update E2E
 # between. A hardcoded list would stop covering the newest release the day
 # after it ships, and would pin an "oldest" that nobody still runs.
 #
-# Triggers:
-#   * every 12 hours, so upstream drift (a new uv, a Node bump, a PyPI change)
-#     surfaces on a schedule rather than in someone's review cycle;
-#   * manually, where you can pick the route (a preset or specific legs) and how many
-#     releases to sample;
-#   * pull_request, path-filtered to the install/update surface, runs ONLY the
-#     `pr` route (generate-e2e-matrix.mjs PR_SUBSET): installer-script ->
-#     hermes-update on linux (newest release -> PR, and PR -> NEXT), windows
-#     (PR -> NEXT) and macos (newest release -> PR), sampling just the newest tag.
-#     Four legs in parallel keep a PR's wall clock near one leg (~15 min);
-#     the full matrix multiplies that, so it stays on the clock and releases.
-#     A red scheduled run is reported by install-e2e-red.yml.
+# Triggers: release builds only. The stable-release gate calls it
+# (workflow_call, route=all), and a maintainer can dispatch it by hand to pick
+# the route (a preset or specific legs) and how many releases to sample. It
+# never runs on pull requests, pushes to main, or a schedule.
 
 # t_868e850a: public mirror load guard -- self-triggers removed (schedule, pull_request); dispatch-only until re-enabled on a card.
 on:
@@ -82,6 +74,10 @@ on:
     # manual dispatch — a source (non-bundle) release run passes route=all
     # with empty manifests and gets the source install/update matrix only.
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       release:
         description: 'Stable-release candidate run (informational; jobs behave as route=all with empty manifests).'
         required: false
@@ -123,10 +119,14 @@ permissions:
 
 # A workflow_call run (stable release) is never cancelled: its group uses
 # github.run_id so a parent rerun cannot kill this child mid-flight. The
-# scheduled/manual runs keep ref-scoped collapse.
+# manual runs keep ref-scoped collapse.
 concurrency:
   group: install-e2e-${{ inputs.release == true && github.run_id || github.ref }}
   cancel-in-progress: ${{ inputs.release != true }}
+
+env:
+  # A stable run is on the default branch, so GITHUB_SHA is not the commit under test.
+  HERMES_TESTED_COMMIT: ${{ inputs.commit || github.sha }}
 
 jobs:
   pick-releases:
@@ -143,6 +143,7 @@ jobs:
       # has none.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           filter: blob:none
           fetch-tags: true
           sparse-checkout: |
@@ -179,7 +180,7 @@ jobs:
           # stable release the candidate tag itself is the newest release
           # tag, and sampling it as an OLD version would produce a no-change
           # update leg — the candidate must never update from itself.
-          TAG_COUNT: ${{ github.event_name == 'pull_request' && '1' || inputs.tag-count || 2 }}
+          TAG_COUNT: ${{ inputs.tag-count || 2 }}
           INSTALL_REF: ${{ inputs.install-ref }}
           EXCLUDE_REF: ${{ inputs.exclude-ref }}
           RELEASE_MODE: ${{ inputs.release }}
@@ -226,13 +227,13 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           sparse-checkout: scripts/sandbox/generate-e2e-matrix.mjs
           sparse-checkout-cone-mode: false
       - id: gen
         env:
           # Free text on dispatch, so it reaches the script as data, never as script.
-          # Scheduled runs have no inputs: the default route. PRs run the pr subset.
-          ROUTE: ${{ github.event_name == 'pull_request' && 'pr' || inputs.route || 'all' }}
+          ROUTE: ${{ inputs.route || 'all' }}
         run: |
           set -euo pipefail
           matrices="$(node scripts/sandbox/generate-e2e-matrix.mjs \
@@ -250,10 +251,10 @@ jobs:
 
   bundle-inputs:
     name: Validate pinned bundle transitions
-    # Bundled legs need dispatch-only manifests; a PR never runs them.
+    # Bundled legs need dispatch-only manifests.
     if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft || vars.CI_RUN_ON_DRAFTS == '1') && (github.event_name != 'pull_request') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       windows: ${{ steps.inputs.outputs.windows }}
       macos: ${{ steps.inputs.outputs.macos }}
@@ -261,6 +262,15 @@ jobs:
       macos-arch: ${{ steps.inputs.outputs.macos-arch }}
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+      # The repo's engines require the locked Node (>=26); the runner's system Node is older.
+      - uses: ./.github/actions/setup-pm
+        with:
+          toolchain: node
+          cache: false
+          cache-python: false
+          cache-node: false
       - id: inputs
         env:
           BUNDLE_WINDOWS_MANIFEST: ${{ inputs.windows-bundle-manifest }}
@@ -279,6 +289,7 @@ jobs:
       matrix: ${{ fromJSON(needs.bundle-inputs.outputs.windows) }}
     uses: ./.github/workflows/install-e2e-windows-run.yml
     with:
+      commit: ${{ inputs.commit }}
       install-method: packaged-app
       update-method: open-app-update
       install-ref: ${{ matrix.install_ref }}
@@ -295,6 +306,7 @@ jobs:
       matrix: ${{ fromJSON(needs.bundle-inputs.outputs.macos) }}
     uses: ./.github/workflows/install-e2e-macos-run.yml
     with:
+      commit: ${{ inputs.commit }}
       install-method: packaged-app
       update-method: open-app-update
       install-ref: ${{ matrix.install_ref }}
@@ -315,6 +327,7 @@ jobs:
       matrix: ${{ fromJSON(needs.generate-matrix.outputs.linux) }}
     uses: ./.github/workflows/install-e2e-run.yml
     with:
+      commit: ${{ inputs.commit }}
       install-method: ${{ matrix.install_method }}
       update-method: ${{ matrix.update_method }}
       install-ref: ${{ matrix.install_ref }}
@@ -331,6 +344,7 @@ jobs:
       matrix: ${{ fromJSON(needs.generate-matrix.outputs.windows) }}
     uses: ./.github/workflows/install-e2e-windows-run.yml
     with:
+      commit: ${{ inputs.commit }}
       install-method: ${{ matrix.install_method }}
       update-method: ${{ matrix.update_method }}
       install-ref: ${{ matrix.install_ref }}
@@ -349,6 +363,7 @@ jobs:
     # and the published-dmg GUI driver; the run workflow routes.
     uses: ./.github/workflows/install-e2e-macos-run.yml
     with:
+      commit: ${{ inputs.commit }}
       install-method: ${{ matrix.install_method }}
       update-method: ${{ matrix.update_method }}
       install-ref: ${{ matrix.install_ref }}
@@ -371,6 +386,7 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           sparse-checkout: tests/install/e2e-assets/playback.html
           sparse-checkout-cone-mode: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -440,6 +456,7 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ inputs.commit }}
           sparse-checkout: |
             scripts/sandbox/generate-e2e-matrix.mjs
             tests/install/e2e-assets/known-failures.json

@@ -16,6 +16,10 @@ name: Windows install + update E2E
 on:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       strict_acceptance:
         description: >-
           Acceptance runs only: known_failure owners whose gaps FAIL this run instead of xfailing ('upd-txn', a comma list, or '1' for every gap). Sets HERMES_E2E_STRICT_ACCEPTANCE for the E2E suites (tests/e2e/core/_pending_fixes.py).
@@ -39,15 +43,16 @@ permissions:
 # The default branch keys per run and never cancels: a push:main backstop (or a caller running on
 # main) is never cancelled or replaced by the next merge. Every other ref keeps its old group (R18, t_7458370e).
 concurrency:
-  group: windows-install-update-e2e-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: windows-install-update-e2e-${{ github.event_name }}-${{ (github.ref == 'refs/heads/main' || inputs.commit != '') && github.run_id || github.ref }}
+  # A stable run is on the default branch. It must not queue behind or cancel a push.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && inputs.commit == '' }}
 
 jobs:
   install-update:
     name: Windows install.ps1 + hermes update E2E (${{ matrix.leg }})
     # Fork: no windows-latest-32-core pool in this org.
     runs-on: windows-latest
-    # One journey file per leg (10 legs). A file is one module-scoped fixture (install ->
+    # One journey file per leg (13 legs). A file is one module-scoped fixture (install ->
     # update -> turns), so a file is the smallest unit a leg can hold, and its floor is one
     # install.ps1. Measured per file over runs 37105724870, 37151309078, 37157739858
     # (timings.json, 2 files per runner): install.ps1 650-1212 s; post-install test time
@@ -108,6 +113,22 @@ jobs:
             file_timeout: '3600'
             idle_timeout: '3900'
             timeout: 74
+          # The three legs below came with upstream v0.23.0; unmeasured here, same re-fit note.
+          # One install, a rerun of the installer over the damaged checkout, two updates.
+          - leg: damaged-checkout
+            files: tests/e2e/core/windows_update/test_damaged_checkout.py
+            file_timeout: '3600'
+            idle_timeout: '3900'
+            timeout: 74
+          # No install: one control pipe and one standard-user child process.
+          - leg: elevated-attach
+            files: tests/e2e/core/windows_update/test_elevated_gateway_attach.py
+          # Two installs of the pre-#106742 release, one after the other, plus their updates.
+          - leg: old-gateway
+            files: tests/e2e/core/windows_update/test_upgrade_over_old_gateway.py
+            file_timeout: '3600'
+            idle_timeout: '3900'
+            timeout: 74
     # 2x the measured p90 leg wall: 17 green legs over runs 37168966958, 37169022868,
     # 37170959667 had wall 650-1403 s (p90 1297 s), test step 494-1006 s (p90 812 s) and
     # setup (checkout + setup-pm) 89-565 s (565 s on a cold cache). The per-file timeout
@@ -117,8 +138,9 @@ jobs:
     timeout-minutes: ${{ matrix.timeout || 44 }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
+          ref: ${{ inputs.commit }}
           # serve.git is a bare clone of this checkout: the installer's treeless clone and
           # `hermes update` need real history and release tags (version identity), as on GitHub.
           fetch-depth: 0
@@ -183,6 +205,21 @@ jobs:
             throw "test_crash_cells.py ran no crash cells: $manifest is missing"
           }
           Get-Content -LiteralPath $manifest
+
+      - name: No machine install left behind
+        if: always()
+        # Each journey's teardown deletes its fake profile (a full install: checkout, venv with
+        # every extra, PM tools, caches) and its serve.git. All of them on the runner's one drive
+        # outgrew its free space once the suite reached 13 files (run 39853224877: 92 MB left).
+        shell: pwsh
+        run: |
+          $left = @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -Filter '*hermes-e2e-*' -ErrorAction SilentlyContinue)
+          $left += @(Get-ChildItem -Path "${{ runner.temp }}\wm\*\serve.git" -Directory -ErrorAction SilentlyContinue)
+          if ($left.Count -eq 0) { 'every machine install was removed'; exit 0 }
+          foreach ($d in $left) { "::error::left behind by a journey teardown: $($d.FullName)" }
+          Get-ChildItem -Path "${{ runner.temp }}\win-update-e2e\*\teardown-leftovers.txt" -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Content -LiteralPath $_.FullName }
+          exit 1
 
       - name: Upload transcripts, logs and receipts
         if: always()

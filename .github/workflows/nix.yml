@@ -15,6 +15,10 @@ on:
   workflow_dispatch:
   workflow_call:
     inputs:
+      commit:
+        description: Commit to test and build. Empty keeps the triggering commit.
+        type: string
+        default: ''
       release:
         description: 'Stable-release candidate run: force the flake-check lane regardless of the classifier.'
         required: false
@@ -38,6 +42,10 @@ concurrency:
   group: nix-${{ inputs.release == true && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ inputs.release != true && github.event_name == 'pull_request' }}
 
+env:
+  # A stable run is on the default branch, so GITHUB_SHA is not the candidate.
+  CANDIDATE_COMMIT: ${{ inputs.commit || github.sha }}
+
 jobs:
   # The flake packages the product, and nine of the checks run the built
   # binary, so a change to hermes_cli/ alone can fail `nix flake check`. PRs
@@ -54,11 +62,10 @@ jobs:
     outputs:
       nix: ${{ steps.classify.outputs.nix }}
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          # github.sha is the exact candidate commit on a stable tag-dispatched
-          # caller and the head SHA on every other event.
-          ref: ${{ github.sha }}
+          # A stable run passes the claim commit. Every other event tests its own head SHA.
+          ref: ${{ inputs.commit || github.sha }}
 
       - name: Detect affected areas
         id: classify
@@ -84,11 +91,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout code
-        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        uses: useblacksmith/checkout@25227e61ff9dafe400e22fa487b673eac4e4409a  # v1
         with:
-          # github.sha is the exact candidate commit on a stable tag-dispatched
-          # caller and the head SHA on every other event.
-          ref: ${{ github.sha }}
+          # A stable run passes the claim commit. Every other event tests its own head SHA.
+          ref: ${{ inputs.commit || github.sha }}
 
       - name: Install Nix
         uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
@@ -149,7 +155,7 @@ jobs:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
           mkdir -p "$RUNNER_TEMP/release-source"
-          git archive "$GITHUB_SHA" | tar -x -C "$RUNNER_TEMP/release-source"
+          git archive "$CANDIDATE_COMMIT" | tar -x -C "$RUNNER_TEMP/release-source"
           python3 scripts/releases/stamping.py --tree "$RUNNER_TEMP/release-source" \
             --version "$RELEASE_VERSION"
 
@@ -170,11 +176,11 @@ jobs:
         run: |
           set -o pipefail
           log="$RUNNER_TEMP/nix-flake-check.log"
-          nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, github.sha) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
+          nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}" --print-build-logs 2>&1 | tee "$log" && exit 0
           if grep -Eq "unable to download '[^']+': (HTTP error [0-9]+|Timeout was reached|Couldn't resolve host|Failure when receiving data)|substituter '[^']+' is disabled|is required, but there is no substituter that can build it" "$log"; then
             echo "::warning::nix flake check hit a transient fetch failure; retrying once"
             sleep 30
-            nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, github.sha) || '.' }}" --print-build-logs
+            nix flake check "${{ inputs.release == true && format('path:{0}/release-source?rev={1}', runner.temp, env.CANDIDATE_COMMIT) || '.' }}" --print-build-logs
           else
             exit 1
           fi
@@ -184,7 +190,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          source="path:$RUNNER_TEMP/release-source?rev=$GITHUB_SHA"
+          source="path:$RUNNER_TEMP/release-source?rev=$CANDIDATE_COMMIT"
           package="$(nix build "$source#default" --no-link --print-out-paths)"
           actual="$("$package/bin/hermes" --version)"
           ACTUAL_VERSION="$actual" python3 - <<'PY'
