@@ -63,5 +63,11 @@ async def test_retry_after_a_lost_refresh_replays_the_same_rewind(tmp_path, monk
         remaining = [row['content'] for row in db.get_messages(ref.session_id)]
         assert remaining == ['first question', 'first answer']
         assert [call.args[0] for call in view.submit.await_args_list] == ['second question']
+        # Fork /redo: the replayed rewind was banked once, so one operation puts everything back.
+        assert len(view.mutations.undone[ref.session_id]) == 1
+        await run_command(view, '/redo', '2')
+        assert [row['content'] for row in db.get_messages(ref.session_id)] == [
+            'first question', 'first answer', 'second question', 'second answer']
+        assert view.mutations.undone[ref.session_id] == []
     finally:
         store.close_all_db_handles()
