@@ -4060,7 +4060,7 @@ exec(_STRANDED_SRC)
 # remote advertises; and, before the delete, a lender: a clone up to 3 levels below the boards' common root or
 # /srv/ci/scratch that names this tree in its alternates (one elsewhere, deeper or unreadable is not seen). The
 # caller passes its board's root as argv[2]: a workspace can be nested, so the path alone does not say where that is.
-_REMOTE_PROOF = r'''import os,sys,subprocess,shutil,fnmatch,re
+_REMOTE_PROOF = r'''import ast,os,sys,subprocess,shutil,fnmatch,re
 os.environ['GIT_NO_REPLACE_OBJECTS']='1'
 G=('https://github.com/','git@github.com:','ssh://git@github.com/');U='HEAD durability unknown'
 from pathlib import Path
@@ -4138,6 +4138,10 @@ def prove(d):
  for f in d.iterdir():
   if f.is_symlink() or not f.is_dir():raise E('unpreserved scratch files')
   prove(f)
+def unq(l):
+ if l[:1]!=b'"':return l
+ try:return ast.literal_eval(l.decode('latin-1')).encode('latin-1')
+ except Exception:return l.strip(b'"')
 def lent(p):
  for w in{p.parent.parent,*(Path(x).parent for x in sys.argv[2:]),Path('/srv/ci/scratch')}:
   for s in('*/','*/*/','*/*/*/'):
@@ -4151,9 +4155,9 @@ def lent(p):
     a=D/'objects/info/alternates'
     if os.path.exists(a):A.append(a)
    for a in A:
-    try:L=os.fsdecode(a.read_bytes()).split('\n')
+    try:L=[os.fsdecode(unq(l))for l in a.read_bytes().split(b'\n')]
     except FileNotFoundError:continue
-    if any((os.path.realpath(a.parents[1]/l.strip('"'))+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
+    if any((os.path.realpath(a.parents[1]/l)+'/').startswith(str(p)+'/')for l in L):raise E('another clone borrows objects from this tree')
 def busy(p):
  c=[]
  if os.path.isdir('/proc/self'):

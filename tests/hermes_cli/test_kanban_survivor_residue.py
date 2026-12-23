@@ -377,13 +377,14 @@ def test_remote_tag_on_unpushed_object_holds_until_pushed(db, tmp_path, shape):
     assert ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
 
 
-@pytest.mark.parametrize("where", ["t_2/repo", "t_2", "ci-scratch/t_2/repo", "relative", "bare", "separate", "linked"])
+@pytest.mark.parametrize("where", ["t_2/repo", "t_2", "ci-scratch/t_2/repo", "relative", "bare", "separate", "linked", "quoted"])
 def test_remote_lender_is_kept_while_a_borrower_exists(db, tmp_path, where):
     """t_e115e535: a `--shared` clone reads this tree's objects; nothing in the lender itself records that."""
     ws, bare = tmp_path / "boards" / "default" / "t_11111111", tmp_path / "origin.git"
     make_repo(ws, bare)
     near = ws.parent / "t_2" / "repo"
     borrower = {"t_2/repo": near, "t_2": near.parent, "relative": near, "bare": near, "separate": near,
+                "quoted": near,
                 "linked": tmp_path / "far"}.get(where, tmp_path / where)
     borrower.parent.mkdir(parents=True, exist_ok=True)
     out = tmp_path / "out.git"  # Prism d4450c00bea9: the checkout is in the scanned place, its git directory is not
@@ -395,6 +396,8 @@ def test_remote_lender_is_kept_while_a_borrower_exists(db, tmp_path, where):
         git(borrower, "worktree", "add", "-q", "--detach", str(near))
     if where == "relative":
         link.write_text(os.path.relpath(ws / ".git" / "objects", link.parents[1]) + "\n")
+    if where == "quoted":  # Prism fd8311bbbae7: git decodes C-style escapes in a quoted line
+        link.write_text('"' + "".join(f"\\{b:03o}" for b in os.fsencode(ws / ".git" / "objects")) + '"\n')
     assert git(borrower, "cat-file", "-t", "HEAD") == "commit"
     assert not ks.remove_workspace_dir(db, "t_11111111", ws, remote_host=HOST)
     assert (ws / "code.py").exists() and "another clone borrows objects" in _held(db)
