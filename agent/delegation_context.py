@@ -36,6 +36,10 @@ KANBAN_OWNER_PID_ENV = "HERMES_KANBAN_OWNER_PID"
 # own and therefore cannot re-claim it.
 KANBAN_OWNER_PID_PENDING = "pending"
 
+# "1" / "0": whether the worker's card decomposes into child cards (prompt_builder.kanban_guidance). Not an
+# identity key: it is read only after owned_kanban_task() and every spawn resets it.
+KANBAN_DECOMPOSES_ENV = "HERMES_KANBAN_DECOMPOSES"
+
 KANBAN_ENV_KEYS: tuple[str, ...] = (
     "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_CLAIM_LOCK",
     "HERMES_KANBAN_GOAL_MODE", "HERMES_KANBAN_GOAL_MAX_TURNS",

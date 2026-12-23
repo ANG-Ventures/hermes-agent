@@ -10773,6 +10773,14 @@ def _default_spawn(
             {"model": _pin_model, "provider": _pin_provider})
     else:
         env.pop(CLAIMED_CARD_PIN_ENV, None)
+    # Whether this card decomposes, for the worker's KANBAN_GUIDANCE (t_1993506d). Always popped first: an
+    # inherited stamp is another card's.
+    from agent.delegation_context import KANBAN_DECOMPOSES_ENV
+    from hermes_cli.kanban_worker_policy import decomposes_stamp
+    env.pop(KANBAN_DECOMPOSES_ENV, None)
+    _decomposes = decomposes_stamp(task, _root_kanban_cfg())
+    if _decomposes is not None:
+        env[KANBAN_DECOMPOSES_ENV] = _decomposes
     # Goal-loop mode: the worker reads these and wraps its run in the
     # Ralph-style /goal judge loop (see cli.py quiet-mode path). Only set
     # when enabled so non-goal tasks keep a clean env.

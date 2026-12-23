@@ -343,3 +343,28 @@ def deadline_line(started_at: int, max_runtime_seconds: int) -> str:
 
 def soft_deadline_comment(hard_epoch: int) -> str:
     return f"{SOFT_DEADLINE_COMMENT_PREFIX} (hard kill at {_local_hm(hard_epoch)})"
+
+
+_DECOMPOSE_WORD = re.compile(r"\bdecompos(?:e|es|ing|ition)\b", re.IGNORECASE)
+
+
+def card_decomposes(task, kanban_cfg: dict) -> bool:
+    """True when the card's job is to split work into child cards: its assignee is ``kanban.orchestrator_profile``,
+    it force-loads the kanban-orchestrator skill, or its title or body says decompose / decomposition.
+
+    A false yes costs one prompt block; measured 2026-12-23, 4 of 2,022 worker cards in 14 days say the word."""
+    orchestrator = str(kanban_cfg.get("orchestrator_profile") or "").strip()
+    return bool(
+        (orchestrator and task.assignee == orchestrator)
+        or "kanban-orchestrator" in (task.skills or ())
+        or _DECOMPOSE_WORD.search(f"{task.title or ''}\n{task.body or ''}")
+    )
+
+
+def decomposes_stamp(task, kanban_cfg: dict) -> Optional[str]:
+    """``"1"`` / ``"0"`` for the worker's env; None (no stamp, full guidance) when
+    ``kanban.orchestrator_guidance_gate`` is false."""
+    from utils import is_truthy_value
+    if not is_truthy_value(kanban_cfg.get("orchestrator_guidance_gate"), default=True):
+        return None
+    return "1" if card_decomposes(task, kanban_cfg) else "0"
