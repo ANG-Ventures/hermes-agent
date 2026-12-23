@@ -42,6 +42,12 @@ class _FakeAdapter:
     async def send(self, chat_id, text, **kwargs):
         pass
 
+    def _event_session_key(self, event):
+        return ""
+
+    def _discard_text_debounce(self, session_key):
+        pass
+
     async def interrupt_session_activity(self, session_key, chat_id):
         event = self._active_sessions.get(session_key)
         if event is not None:

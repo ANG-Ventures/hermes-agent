@@ -74,11 +74,11 @@ async def test_failed_clear_without_invalidation_still_unparks():
     assert human not in state.conversation.held_queue
 
 
-def _durable_stop(db, store, key) -> bool:
+def _durable_stop(store, key) -> bool:
     """Whether state.db's routing row for ``key`` carries a stop marker."""
     import json
 
-    raw = db.load_gateway_routing_entries(scope=store._routing_scope()).get(key)
+    raw = store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope()).get(key)
     return raw is not None and json.loads(raw).get("user_stopped_at") is not None
 
 
@@ -90,7 +90,8 @@ def test_late_older_stop_waits_for_blocked_newer_write(tmp_path, monkeypatch):
     store = runner.session_store
     key = store.get_or_create_session(_source()).session_key
     # The marker is a one-row UPSERT (#135); block it, the write the newer stop really makes.
-    real_upsert = db.save_gateway_routing_entry
+    routing = store._routing_persistence.routing
+    real_upsert = routing.upsert_routing_entry
     entered, release = threading.Event(), threading.Event()
 
     def blocking_upsert(*args, **kwargs):
@@ -99,7 +100,7 @@ def test_late_older_stop_waits_for_blocked_newer_write(tmp_path, monkeypatch):
             release.wait(10)
         return real_upsert(*args, **kwargs)
 
-    monkeypatch.setattr(db, "save_gateway_routing_entry", blocking_upsert)
+    monkeypatch.setattr(routing, "upsert_routing_entry", blocking_upsert)
     newer = threading.Thread(target=store.mark_user_stopped, args=(key,), kwargs={"generation": 6})
     newer.start()
     assert entered.wait(10)
@@ -107,7 +108,7 @@ def test_late_older_stop_waits_for_blocked_newer_write(tmp_path, monkeypatch):
 
     def older():
         seen["ok"] = store.mark_user_stopped(key, generation=5)
-        seen["durable"] = _durable_stop(db, store, key)
+        seen["durable"] = _durable_stop(store, key)
 
     late = threading.Thread(target=older)
     late.start()
@@ -123,7 +124,7 @@ def test_late_older_stop_persists_after_newer_write_failed(tmp_path, monkeypatch
     runner, _adapter, db = _runner(tmp_path, monkeypatch)
     store = runner.session_store
     key = store.get_or_create_session(_source()).session_key
-    real_replace = db.replace_gateway_routing_entries
+    routing = store._routing_persistence.routing
     real_json = store._save_sessions_json
     failing = {"on": True}
 
@@ -136,13 +137,13 @@ def test_late_older_stop_persists_after_newer_write_failed(tmp_path, monkeypatch
 
     # The marker is a one-row UPSERT (#135) that falls back to the full rewrite when it fails, so
     # fail all three writes: the newer stop's marker must reach no disk at all.
-    monkeypatch.setattr(db, "save_gateway_routing_entry", maybe_fail(db.save_gateway_routing_entry))
-    monkeypatch.setattr(db, "replace_gateway_routing_entries", maybe_fail(real_replace))
+    monkeypatch.setattr(routing, "upsert_routing_entry", maybe_fail(routing.upsert_routing_entry))
+    monkeypatch.setattr(routing, "replace_routing_entries", maybe_fail(routing.replace_routing_entries))
     monkeypatch.setattr(store, "_save_sessions_json", maybe_fail(real_json))
     with pytest.raises(OSError):
         store.mark_user_stopped(key, generation=6)
-    assert not _durable_stop(db, store, key)
+    assert not _durable_stop(store, key)
     failing["on"] = False
     assert store.mark_user_stopped(key, generation=5) is True
-    assert _durable_stop(db, store, key)
+    assert _durable_stop(store, key)
     db.close()

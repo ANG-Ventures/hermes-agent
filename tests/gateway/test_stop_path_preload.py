@@ -89,8 +89,9 @@ except SystemExit as exc:  # a failed stop ends here; report it so the test fail
     verdict = f"SystemExit({exc.code})"
 finally:
     stopped.set()
-print(json.dumps({"armed": recorder.armed, "verdict": verdict, "late": sorted(set(late))}))
-sys.stdout.flush()
+# A file, not stdout: the fork's boot routes the gateway's stdout to its log stream.
+Path(sys.argv[3]).write_text(
+    json.dumps({"armed": recorder.armed, "verdict": verdict, "late": sorted(set(late))}), encoding="utf-8")
 os._exit(0)
 '''
 
@@ -150,10 +151,10 @@ def test_a_stop_imports_no_repo_module_boot_did_not_load(tmp_path, stop):
                HERMES_GATEWAY_LOCK_DIR=str(tmp_path / "locks"))
     child = tmp_path / "child.py"
     child.write_text(_CHILD, encoding="utf-8")
-    proc = subprocess.run([sys.executable, str(child), str(REPO), stop], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+    proc = subprocess.run([sys.executable, str(child), str(REPO), stop, str(tmp_path / "result.json")], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
                           capture_output=True, encoding="utf-8", errors="replace", timeout=180, check=False)
     assert proc.returncode == 0, proc.stderr[-3000:]
-    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert result["armed"], "the child gateway never finished booting:\n" + proc.stderr[-3000:]
     assert result["verdict"] is True, f"the stop did not complete cleanly: {result['verdict']}\n" + proc.stderr[-3000:]
     assert not result["late"], "imported for the first time during the stop (add them to STOP_PATH_MODULES):\n  " + \
