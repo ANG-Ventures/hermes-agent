@@ -1,14 +1,11 @@
 """Tests for the mem0 prefetch relevance floor (spec 2026-07-06 prefetch-relevance-floor v0.6).
 
-TWO layers:
-  Gate A (specificity, PRIMARY): a pure-acknowledgment turn → inject nothing.
-  Gate B (cosine, weak SECONDARY): trim a truly-orthogonal candidate on a substantive turn.
-Both fail OPEN to today's behavior on any error; both stamp a greppable outcome.
+Gate A (specificity): a pure-acknowledgment turn → inject nothing. Fails OPEN on any error and
+stamps a greppable outcome. The second layer (a cosine floor) was deleted in t_5f3780d2.
 """
 
 import json
 import logging
-import math
 
 import pytest
 
@@ -34,20 +31,6 @@ def _write_floor_cfg(tmp_path, block):
         existing = json.loads(cfg_path.read_text())
     existing["prefetch_relevance_floor"] = block
     cfg_path.write_text(json.dumps(existing))
-
-
-def _unit(vec):
-    n = math.sqrt(sum(x * x for x in vec)) or 1.0
-    return [x / n for x in vec]
-
-
-_Q = _unit([1.0, 0.0, 0.0])
-_NEAR = _unit([0.9, 0.1, 0.0])      # cosine ~0.99 to query
-_ORTHO = _unit([0.0, 1.0, 0.0])     # cosine ~0.0
-
-
-def _results(*memories):
-    return [{"memory": m, "score": 1.0} for m in memories]
 
 
 # ---------------------------------------------------------------------------
@@ -115,168 +98,49 @@ def test_specificity_min_content_tokens_pinned_default_1(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# GATE B — weak cosine secondary
+# The whole leg: what a turn injects and logs
 # ---------------------------------------------------------------------------
 
-def test_gate_b_drops_low_cosine(monkeypatch, tmp_path):
-    """INV-1: candidates with /search score 1.0 but true cosine below the floor are dropped.
-    Uses cosine, NOT the saturated score."""
+def test_drained_turn_never_injects_a_stale_block(monkeypatch, tmp_path):
+    """Greptile #212 P2: when a gate drops EVERY candidate on a substantive query, the turn
+    injects nothing, never a prior query's stale block."""
     p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    embeds = [_Q, _NEAR, _NEAR, _ORTHO, _ORTHO]
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: embeds)
-    results = _results("near1", "near2", "junk1", "junk2")
-    kept, outcome = p._apply_gate_b_cosine("substantive query", results, budget_s=3.0)
-    assert [r["memory"] for r in kept] == ["near1", "near2"]
-    assert outcome == "ran_kept_2_of_4"
-
-
-def test_gate_b_telemetry_logs_cosine_distribution(monkeypatch, tmp_path, caplog):
-    """Telemetry (2026-07-07): the ran_kept line must carry the cosine DISTRIBUTION
-    (cos_max/cos_med/cos_min + per-candidate list) so an operator can tell a genuinely
-    on-topic recall from junk that merely slipped the low floor — not just a kept/total count."""
-    import logging
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    embeds = [_Q, _NEAR, _ORTHO]
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: embeds)
-    results = _results("near1", "junk1")
-    with caplog.at_level(logging.INFO):
-        p._apply_gate_b_cosine("substantive query", results, budget_s=3.0)
-    line = next((r.getMessage() for r in caplog.records if "prefetch_floor outcome=ran_kept" in r.getMessage()), "")
-    assert line, "no ran_kept telemetry line emitted"
-    # distribution fields present
-    for field in ("cos_max=", "cos_med=", "cos_min=", "cos=", "floor="):
-        assert field in line, f"telemetry missing {field}: {line}"
-    # cos_max >= cos_min (sorted), and the per-candidate list has one entry per candidate
-    import re as _re
-    cmax = float(_re.search(r"cos_max=([0-9.]+)", line).group(1))
-    cmin = float(_re.search(r"cos_min=([0-9.]+)", line).group(1))
-    assert cmax >= cmin
-    cos_list = _re.search(r"cos=([0-9.,]+)", line).group(1).split(",")
-    assert len(cos_list) == 2, f"expected 2 per-candidate cosines, got {cos_list}"
-    # memory ROW text must not leak; QUERY text is logged in full via qtext=
-    # (owner ruling 2026-08-06 — hash-only made near-miss triage undecidable).
-    assert "near1" not in line and "junk1" not in line
-    assert "qtext=substantive query" in line
-
-
-def test_gate_b_saturated_score_does_not_save_low_cosine(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    low_cos = _unit([0.02, 0.999, 0.0])  # cosine ~0.02, well below the 0.10 floor
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: [_Q, low_cos])
-    results = [{"memory": "off-topic but scored 1.0", "score": 1.0}]
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=3.0)
-    assert kept == []
-    assert outcome == "ran_kept_0_of_1"
-
-
-def test_gate_b_fail_open_on_embed_none(monkeypatch, tmp_path):
-    """INV-2/INV-6: embed failure → full un-floored passthrough + failed_open."""
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: None)
-    results = _results("a", "b", "c")
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=3.0)
-    assert kept == results
-    assert outcome == "failed_open"
-
-
-def test_gate_b_fail_open_on_short_vec(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15: [_Q, _NEAR])  # need 4
-    results = _results("a", "b", "c")
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=3.0)
-    assert kept == results
-    assert outcome == "failed_open"
-
-
-def test_gate_b_no_budget_fails_open_without_embed(monkeypatch, tmp_path):
-    """INV-5: below 1s budget → fail open fast, never issue a doomed embed call."""
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    called = {"embed": False}
-
-    def _spy(texts, *, timeout=15):
-        called["embed"] = True
-        return [_Q, _NEAR]
-    monkeypatch.setattr(p, "_dedup_embed", _spy)
-    results = _results("a", "b")
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=0.3)
-    assert called["embed"] is False
-    assert kept == results
-    assert outcome == "failed_open"
-
-
-def test_gate_b_disabled_passthrough_no_embed(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": False})
-    called = {"embed": False}
-
-    def _spy(texts, *, timeout=15):
-        called["embed"] = True
-        return [_Q, _ORTHO]
-    monkeypatch.setattr(p, "_dedup_embed", _spy)
-    results = _results("a", "b")
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=3.0)
-    assert called["embed"] is False
-    assert kept == results
-    assert outcome == "disabled"
-
-
-def test_gate_b_exact_token_query_bypasses(monkeypatch, tmp_path):
-    """D-5: exact-token queries bypass Gate B (cosine unreliable for that class)."""
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    called = {"embed": False}
-
-    def _spy(texts, *, timeout=15):
-        called["embed"] = True
-        return [_Q, _ORTHO]
-    monkeypatch.setattr(p, "_dedup_embed", _spy)
-    results = _results("the box is 192.168.1.208", "unrelated")
-    kept, outcome = p._apply_gate_b_cosine("192.168.1.208", results, budget_s=3.0)
-    assert called["embed"] is False
-    assert kept == results
-    assert outcome == "disabled"
-
-
-def test_gate_b_unforeseen_exception_fails_open(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-
-    def _boom(texts, *, timeout=15):
-        raise RuntimeError("kaboom")
-    monkeypatch.setattr(p, "_dedup_embed", _boom)
-    results = _results("a", "b")
-    kept, outcome = p._apply_gate_b_cosine("real query", results, budget_s=3.0)
-    assert kept == results
-    assert outcome == "failed_open"
-
-
-def test_gate_b_drain_all_clears_prefetch_result(monkeypatch, tmp_path):
-    """Greptile #212 P2: when Gate B drops EVERY candidate on a substantive query, the
-    turn injects nothing — never a prior query's stale block (the 'inject nothing' contract must be enforced, not assumed pre-cleared)."""
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.10})
-    # Simulate a prior query having left a stale block resident.
     p._prefetch_result = "- STALE memory from an earlier query"
-    # A substantive query whose candidates all fall below the floor.
-    ortho = _unit([0.0, 1.0, 0.0])
+    monkeypatch.setattr(p, "_rerank_gate_enabled", lambda: True)
+    monkeypatch.setattr(p, "_rerank_gate_min", lambda: 0.0)
     monkeypatch.setattr(p, "_get_client", lambda: type("C", (), {
-        "search": lambda self, **kw: {"results": [{"memory": "off-topic", "score": 1.0}]}})())
-    monkeypatch.setattr(p, "_drop_forgotten", lambda x: x)
-    monkeypatch.setattr(p, "_unwrap_results", lambda x: x.get("results", x))
+        "search": lambda self, **kw: {
+            "results": [{"memory": "off-topic", "score": 1.0, "rerank_score": -9.4}]}})())
     monkeypatch.setattr(p, "_read_filters", lambda: {})
-    monkeypatch.setattr(p, "_dedup_embed", lambda texts, *, timeout=15, hard=False: [_Q, ortho])
-    # Drive one real turn: the search starts at turn start, prefetch() waits for it.
     p._prefetch_current_turn = True  # the current-turn path (prefetch_on_current_turn: true)
     h = p.on_turn_start(1, "what temperature is the guest room", session_id="s")
     out = p.prefetch("what temperature is the guest room", session_id="s", turn_handle=h)
-    # Nothing stale is injected (drain-all → inject nothing).
     assert out == "", f"stale block leaked: {out!r}"
+
+
+@pytest.mark.parametrize("current_turn", [True, False])
+def test_prefetch_injects_every_row_without_an_embedding_call(monkeypatch, tmp_path, caplog, current_turn):
+    """t_5f3780d2: no cosine step. A turn whose rows pass L2/L3 injects them all, makes no
+    embedding call, and still logs floor_outcome (the daily digest's pattern needs the field)."""
+    p = _provider(monkeypatch, tmp_path)
+    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 0.95})  # a leftover key changes nothing
+    embeds = []
+    monkeypatch.setattr(p, "_dedup_embed", lambda *a, **k: embeds.append(a))
+    monkeypatch.setattr(p, "_get_client", lambda: type("C", (), {
+        "search": lambda self, **kw: {"results": [{"memory": "a", "score": 1.0}, {"memory": "b", "score": 1.0}]}})())
+    monkeypatch.setattr(p, "_read_filters", lambda: {})
+    caplog.set_level(logging.INFO)
+    q = "what temperature is the guest room"
+    p._prefetch_current_turn = current_turn
+    if current_turn:
+        out = p.prefetch(q, session_id="s", turn_handle=p.on_turn_start(1, q, session_id="s"))
+    else:
+        p.queue_prefetch(q, session_id="s")
+        out = p.prefetch(q, session_id="s")
+    assert out == "## Mem0 Memory\n- a\n- b"
+    assert embeds == []
+    line = next(r.getMessage() for r in caplog.records if "mem0.prefetch injected=" in r.getMessage())
+    assert "injected=2 floor_outcome=not_run rr_outcome=" in line
 
 
 def test_floor_outcome_not_no_results_when_search_returned_candidates(
@@ -286,8 +150,7 @@ def test_floor_outcome_not_no_results_when_search_returned_candidates(
     gate emptied the candidates".
 
     Regression (2026-07-26): `_floor_outcome` was unconditionally initialized to "no_results"
-    before any gate ran, and is only overwritten inside `if results:` by Gate B. So when the
-    L2 rerank gate dropped every candidate, Gate B was skipped and the stale initializer
+    before any gate ran, so when the L2 rerank gate dropped every candidate that value
     survived — making a full-L2-drop indistinguishable in the logs from a genuinely empty
     search. That made any downstream "did recall actually have candidates?" check undecidable
     (it silently killed the mem0 daily digest's zero-inject anomaly detector, which could
@@ -315,7 +178,7 @@ def test_floor_outcome_not_no_results_when_search_returned_candidates(
     assert "injected=0" in line
     assert "rr_outcome=rr_kept_0_of_1" in line
     # ...but the search DID return one — the line must not claim otherwise.
-    assert "floor_outcome=no_results" not in line, (
+    assert "floor_outcome=not_run" in line, (
         f"stale initializer leaked: a full-L2-drop is being reported as an empty search: {line}")
 
 
@@ -346,23 +209,7 @@ def test_floor_outcome_is_no_results_when_search_truly_empty(monkeypatch, tmp_pa
 def test_floor_default_on_when_unset(monkeypatch, tmp_path):
     p = _provider(monkeypatch, tmp_path)
     assert p._prefetch_floor_enabled() is True
-    assert p._prefetch_floor_cosine() == pytest.approx(0.10)
     assert p._prefetch_min_content_tokens() == 1
-
-
-def test_floor_cosine_clamped_out_of_range(monkeypatch, tmp_path):
-    """D-7: an impossible threshold clamps to 0.95 / 0.0."""
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": 2.0})
-    assert p._prefetch_floor_cosine() == pytest.approx(0.95)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": -1.0})
-    assert p._prefetch_floor_cosine() == pytest.approx(0.0)
-
-
-def test_floor_garbage_cosine_falls_to_default(monkeypatch, tmp_path):
-    p = _provider(monkeypatch, tmp_path)
-    _write_floor_cfg(tmp_path, {"enabled": True, "min_cosine": "abc"})
-    assert p._prefetch_floor_cosine() == pytest.approx(0.10)
 
 
 def test_floor_partial_json_failsafe(monkeypatch, tmp_path):
@@ -370,17 +217,7 @@ def test_floor_partial_json_failsafe(monkeypatch, tmp_path):
     p = _provider(monkeypatch, tmp_path)
     (tmp_path / "mem0.json").write_text('{"prefetch_relevance_floor": {"enabled": tr')  # truncated
     assert p._prefetch_floor_enabled() is True
-    assert p._prefetch_floor_cosine() == pytest.approx(0.10)
     assert p._prefetch_min_content_tokens() == 1
-
-
-def test_embed_timeout_derivation(monkeypatch, tmp_path):
-    """INV-5: timeout = clamp(budget, 1s, 3s)."""
-    p = _provider(monkeypatch, tmp_path)
-    assert p._prefetch_embed_timeout(5.0) == pytest.approx(3.0)
-    assert p._prefetch_embed_timeout(2.0) == pytest.approx(2.0)
-    assert p._prefetch_embed_timeout(0.4) == pytest.approx(1.0)
-    assert p._prefetch_embed_timeout("x") == pytest.approx(3.0)  # type: ignore[arg-type]
 
 
 def test_query_hash_stable_and_short(monkeypatch, tmp_path):
@@ -459,7 +296,7 @@ def test_rerank_gate_missing_score_fails_open(monkeypatch, tmp_path):
 
 def test_rerank_gate_exact_token_query_bypasses(monkeypatch, tmp_path):
     """IP/email/port queries bypass — the cross-encoder is unreliable for exact-identifier
-    lookups (same carve-out as Gate B)."""
+    lookups."""
     p = _provider(monkeypatch, tmp_path)
     _write_cfg_block(tmp_path, "prefetch_rerank_gate", {"enabled": True, "min_rerank": 0.0})
     results = _rr_results(("hit", -5.0))  # would be dropped if the gate ran
