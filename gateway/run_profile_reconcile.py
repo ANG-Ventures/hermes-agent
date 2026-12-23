@@ -395,6 +395,9 @@ def migrate_profile_identity_verb(runner):
         try:
             from hermes_state_registry import acquire, release_or_close
             db_counts: Dict[str, Dict[str, int]] = {}
+            # Before the DB rekey: a first load after it would import the old keys from the legacy
+            # sessions.json next to the new ones and refuse the in-memory rekey as a collision.
+            store._ensure_loaded()
             routing_db = getattr(store, "_routing_db", None)
             if routing_db is not None and hasattr(routing_db, "rekey_profile_state"):
                 db_counts["routing"] = routing_db.rekey_profile_state(old, new)

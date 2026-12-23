@@ -27,6 +27,12 @@ from gateway.resume_requests import dropbox_dir
 
 logger = logging.getLogger(__name__)
 
+# How long a restart leader waits for one peer request's delivery barrier, from first seeing it.
+# Above the 30s barrier the gateway arms with, so a live peer always reports first; only a request
+# whose owning task died (it will never report) runs this out.
+PEER_DELIVERY_TIMEOUT_S = 35.0
+PEER_DELIVERY_POLL_S = 0.05
+
 DEFERRED_RESTART_KIND = "deferred_restart"
 REQUEST_STATES = frozenset(
     {
@@ -520,19 +526,29 @@ class DeferredRestartCoordinator:
             if checkpoint:
                 checkpoint("after_self_mark", current)
 
+            first_seen: dict[str, float] = {}
             while True:
+                scanned = await asyncio.to_thread(self.scan)
                 pending_delivery_ids = {
                     candidate.request_id
-                    for candidate in [
-                        *self._owned_requests.values(),
-                        *self.scan(),
-                    ]
+                    for candidate in [*self._owned_requests.values(), *scanned]
                     if candidate.boot_id == self.boot_id
                     and candidate.state in {"armed", "claimed"}
                 } - self._delivery_ready
-                if not pending_delivery_ids:
+                now = time.monotonic()
+                if all(
+                    now - first_seen.setdefault(rid, now) >= PEER_DELIVERY_TIMEOUT_S
+                    for rid in pending_delivery_ids
+                ):
+                    if pending_delivery_ids:
+                        logger.warning(
+                            "SELF restart proceeding without a delivery report from %s after %.0fs; "
+                            "the next boot reconciles them",
+                            sorted(pending_delivery_ids),
+                            PEER_DELIVERY_TIMEOUT_S,
+                        )
                     break
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(PEER_DELIVERY_POLL_S)
             if checkpoint:
                 checkpoint("after_peer_deliveries", current)
 

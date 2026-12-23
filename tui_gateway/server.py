@@ -4370,8 +4370,7 @@ def _undo_session_core(rid, session: dict, n: int) -> dict:
     try:
         import hermes_undo
 
-        hermes_undo._session_db = db
-        result = hermes_undo.undo(session["session_key"], n)
+        result = hermes_undo.undo(session["session_key"], n, db=db)
     except Exception as e:
         return _err(rid, 5008, f"undo: {e}")
     rewound_ids = list(result.get("rewound_ids") or [])
@@ -4398,8 +4397,7 @@ def _redo_session_core(rid, session: dict, n: int) -> dict:
     try:
         import hermes_undo
 
-        hermes_undo._session_db = db
-        result = hermes_undo.redo(session["session_key"], n)
+        result = hermes_undo.redo(session["session_key"], n, db=db)
     except Exception as e:
         return _err(rid, 5008, f"redo: {e}")
     reactivated = int(result.get("reactivated_count") or 0)
