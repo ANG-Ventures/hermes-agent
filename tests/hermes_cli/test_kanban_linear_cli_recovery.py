@@ -12,48 +12,10 @@ import pytest
 
 from hermes_cli import kanban as kc, kanban_db as kb
 from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_transport as lt
-from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, ME, NS, PERSON, _cli_board
+from tests.hermes_cli.linear_fake import NS, PERSON, RecoveryLinear
+from tests.hermes_cli.test_kanban_linear_transport import _cli_board
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 from tools import kanban_tools
-
-
-class RecoveryLinear(FakeLinear):
-    attachment_page = 50
-
-    def post(self, url, body, headers, timeout):
-        request = json.loads(body)
-        if request["operationName"] in {"RecoveryIssues", "RecoveryAttachments"}:
-            assert "nodes { id url metadata creator { id } }" in request["query"]
-        if request["operationName"] == "RecoveryIssues":
-            assert "includeArchived: true" in request["query"]
-        return super().post(url, body, headers, timeout)
-
-    def _node(self, issue):
-        node = super()._node(issue)
-        if issue["creator"] is None:
-            node["creator"] = None
-        return node
-
-    def _AttachmentCreate(self, variables):
-        result = super()._AttachmentCreate(variables)
-        inp = variables["input"]
-        self.issues[inp["issueId"]]["attachments"][inp["url"]]["creator"] = {"id": ME}
-        return result
-
-    def _RecoveryIssues(self, variables):
-        result, err = self._Issues({**variables, "since": ""})
-        for node in result["issues"]["nodes"]:
-            node["attachments"] = self._attachment_page(node["attachments"]["nodes"], 0)
-        return result, err
-
-    def _RecoveryAttachments(self, variables):
-        issue = self.issues[variables["id"]]
-        return {"issue": {"id": issue["id"], "team": {"id": issue["team"]}, "attachments": self._attachment_page(
-            list(issue["attachments"].values()), int(variables["after"]))}}, None
-
-    def _attachment_page(self, nodes, start):
-        end = start + self.attachment_page
-        return {"nodes": nodes[start:end], "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": str(end)}}
 
 
 def test_config_only_rebuild_shows_confirmed_migrated_records(tmp_path, monkeypatch, all_assignees_spawnable):

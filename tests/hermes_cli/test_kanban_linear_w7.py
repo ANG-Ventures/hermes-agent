@@ -11,7 +11,6 @@ Offline: W1's recorded GraphQL fake; boards and text in ``tmp_path``; no network
 from __future__ import annotations
 
 import contextlib
-import re
 import sys
 
 import pytest
@@ -19,8 +18,9 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_rebuild as rb
+from tests.hermes_cli.linear_fake import NS, PERSON, FakeLinear, RewritingLinear, linear_markdown
 from tests.hermes_cli.test_kanban_linear_real_board import APPROVED, _board
-from tests.hermes_cli.test_kanban_linear_transport import NS, PERSON, FakeLinear, _rid
+from tests.hermes_cli.test_kanban_linear_transport import _rid
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -36,46 +36,6 @@ BODY = ("## Context\n"
         "~ about three cards")
 COMMENT = "Called them; see https://example.com/ticket/42 about [draft] in kanban_linear_out."
 
-_LINK = re.compile(r"\[(https?://[^\]\s]+)\]\(<\1>\)|(https?://[^\s<>()\[\]]+)")
-_ITEM = re.compile(r"^\s*[-*+] ")
-
-
-def _escape(seg: str) -> str:
-    seg = re.sub(r"(?<!\\)([\[\]])", r"\\\1", seg)
-    return re.sub(r"(?<=[A-Za-z0-9])_(?=\w)", r"\\_", seg)
-
-
-def _line(line: str) -> str:
-    out, at = [], 0
-    for m in _LINK.finditer(line):
-        out.append(_escape(line[at:m.start()]))
-        url = m.group(1) or m.group(2)
-        out.append(f"[{url}](<{url}>)")
-        at = m.end()
-    out.append(_escape(line[at:]))
-    return re.sub(r"^(\s*)~", r"\1\\~", "".join(out))
-
-
-def linear_markdown(text):
-    """What Linear's Markdown store does to real text (the five shapes measured on house-voice). Idempotent."""
-    if text is None:
-        return None
-    lines, out, in_item = text.split("\n"), [], False
-    for i, raw in enumerate(lines):
-        line = _line(raw)
-        if _ITEM.match(line):
-            in_item = True
-        elif in_item and line[:1].isspace() and line.strip():
-            line = "  " + line.lstrip()                      # a list continuation line, re-indented
-        elif not line.strip() or not line[:1].isspace():
-            in_item = False
-        out.append(line)
-        nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if line.strip() and nxt.strip() and not _ITEM.match(nxt) and (
-                line.lstrip().startswith("#") or line.rstrip().endswith(":")):
-            out.append("")                                    # a blank line after a heading / under a line
-    return "\n".join(out)
-
 
 def test_the_fake_applies_every_measured_shape_and_is_idempotent():
     got = linear_markdown(BODY)
@@ -89,59 +49,6 @@ def test_the_fake_applies_every_measured_shape_and_is_idempotent():
                    "\\~ about three cards"), got
     assert linear_markdown(got) == got
     assert lo.normalize(got) != lo.normalize(BODY)              # normalize does not model it, and is not grown to
-
-
-class RewritingLinear(FakeLinear):
-    """Linear storing Markdown: every description written (by us or by a person) is stored rewritten, and each
-    mutation answers with the stored object. ``comments_too``: comment bodies are rewritten the same way.
-    ``after_write``: called after a WriteBatch applied (a person acting between our send and our read-back)."""
-
-    def __init__(self, comments_too: bool = False) -> None:
-        super().__init__()
-        self.comments_too = comments_too
-        self.after_write = None
-        self.fail_read = 0   # the next N ReadBatch requests raise (a read-back lost)
-
-    def _IssueCreate(self, v):
-        v = {**v, "input": {**v["input"], "description": linear_markdown(v["input"]["description"])}}
-        return super()._IssueCreate(v)
-
-    def _IssueUpdate(self, v):
-        if "description" in v["input"]:
-            v = {**v, "input": {**v["input"], "description": linear_markdown(v["input"]["description"])}}
-        return super()._IssueUpdate(v)
-
-    def _CommentCreate(self, v):
-        if self.comments_too:
-            v = {**v, "input": {**v["input"], "body": linear_markdown(v["input"]["body"])}}
-        return super()._CommentCreate(v)
-
-    def _AttachmentCreate(self, v):
-        """Measured 2026-12-18: Linear also rewrites every attachment metadata value under a key named ``body``,
-        at any depth, and no other key."""
-        def walk(o):
-            if isinstance(o, dict):
-                return {k: linear_markdown(x) if k == "body" and isinstance(x, str) else walk(x) for k, x in o.items()}
-            return [walk(x) for x in o] if isinstance(o, list) else o
-        return super()._AttachmentCreate({**v, "input": {**v["input"], "metadata": walk(v["input"]["metadata"])}})
-
-    def _ReadBatch(self, v):
-        if self.fail_read:
-            self.fail_read -= 1
-            raise TimeoutError("synthetic lost read")
-        return super()._ReadBatch(v)
-
-    def _write_batch(self, query, v):
-        reply = super()._write_batch(query, v)
-        if self.after_write is not None:
-            hook, self.after_write = self.after_write, None
-            hook()
-        return reply
-
-    def person_edit(self, iid: str, **fields) -> None:
-        if "description" in fields:
-            fields["description"] = linear_markdown(fields["description"])
-        super().person_edit(iid, **fields)
 
 
 def _ops(fake, n: int = 0) -> list:
