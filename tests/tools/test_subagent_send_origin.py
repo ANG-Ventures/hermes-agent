@@ -1,7 +1,7 @@
 """Regression tests for the subagent send_message origin leak (PRD v2).
 
 A delegate_task child runs in a bare ThreadPoolExecutor worker with empty
-contextvars, so a subagent calling send_message/react with a BARE target had no
+contextvars, so a subagent calling send_message with a BARE target had no
 session origin and silently fell back to the global home channel (the v2 leak,
 recurring after PR #71 fixed the main-turn case).
 
@@ -104,35 +104,6 @@ def test_resolver_returns_origin_for_send_origin(_clean_env):
         clear_send_origin(tokens)
     assert state == _SEND_TARGET_ORIGIN
     assert chat == PARENT_CHAN
-
-
-# --------------------------------------------------------------------------- #
-# AC1b — react path
-# --------------------------------------------------------------------------- #
-def test_bare_subagent_react_routes_to_parent_origin(_clean_env):
-    captured = {}
-
-    class _Adapter:
-        async def add_reaction(self, chat_id=None, emoji=None, message_id=None):
-            captured["chat_id"] = chat_id
-            return {"success": True}
-
-    runner = SimpleNamespace(adapters=None)
-    from gateway.config import Platform
-    runner.adapters = {Platform.DISCORD: _Adapter()}
-    tokens = set_send_origin("discord", PARENT_CHAN)
-    try:
-        cfg = _config_with_home()
-        with patch("gateway.config.load_gateway_config", return_value=cfg), \
-             patch("gateway.run._gateway_runner_ref", return_value=runner), \
-             patch("tools.context.run_async", side_effect=_run_async_immediately):
-            result = json.loads(send_message_tool(
-                {"action": "react", "target": "discord", "emoji": "✅"}))
-    finally:
-        clear_send_origin(tokens)
-    assert result["success"] is True
-    assert captured["chat_id"] == PARENT_CHAN
-    assert captured["chat_id"] != HOME
 
 
 # --------------------------------------------------------------------------- #

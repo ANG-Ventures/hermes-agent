@@ -14,6 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
+from hermes_cli import process_identity
+
 
 @pytest.fixture(autouse=True)
 def _no_host_browser_use_cli():
@@ -38,6 +40,7 @@ def _no_host_browser_use_cli():
 
 _PROC_TAG_ENV = "HERMES_TEST_PROC_TAG"
 _EXIT_GRACE_S = 5.0
+_SUPERVISOR_SCRIPT = str(process_identity._SUPERVISOR_SCRIPT)  # one per Hermes process, outlives each child it covers
 # The live-system guard patches os.kill per test and refuses a pid outside the test's subtree, which a
 # daemon reparented to pid 1 is; the tag re-read right before the signal is the ownership proof instead.
 _REAL_KILL = __import__("os").kill
@@ -82,6 +85,8 @@ def _end_tagged_processes(tag: str, since: float, kill: bool = True) -> list:
                 continue
             try:
                 if proc.environ().get(_PROC_TAG_ENV) != tag or proc.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                if _SUPERVISOR_SCRIPT in proc.cmdline():  # pytest's own: ends with it, or when idle
                     continue
                 ended.append(f"pid {proc.pid} ppid {proc.ppid()} {' '.join(proc.cmdline())[:160]}")
                 if not kill:

@@ -66,7 +66,7 @@ def _no_swallowed_tool_repersist_failure(caplog):
     """The in-place tool-row re-persist logs its failure and carries on (a lost sidecar must not fail the
     flush), so a broken call is invisible to assertions about the turn: 11 weeks of it were (t_b659ba64)."""
     yield
-    swallowed = [r.getMessage() for r in caplog.get_records("call") if "tool api_content re-persist" in r.getMessage()]
+    swallowed = [r.getMessage() for r in caplog.get_records("call") if "Tool-result rewrite not persisted" in r.getMessage()]
     assert not swallowed, swallowed
 
 

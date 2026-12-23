@@ -180,7 +180,13 @@ def test_retry_backoff_does_not_clear_genuine_interrupt(monkeypatch):
         return {"output": "partial\n[Command interrupted]", "returncode": 130}
 
     monkeypatch.setattr(LocalEnvironment, "execute", fake_execute)
-    monkeypatch.setattr("tools.terminal_tool.time.sleep", lambda *a, **k: None)
+    # Skip the backoff on this thread only: the attribute is the process-wide time.sleep, and the environment
+    # cleanup thread's one-second loop would spin on a no-op and hold the GIL past the 60 s limit.
+    real_sleep, caller = time.sleep, threading.get_ident()
+    monkeypatch.setattr(
+        "tools.terminal_tool.time.sleep",
+        lambda seconds: None if threading.get_ident() == caller else real_sleep(seconds),
+    )
     set_interrupt(False)
 
     result = json.loads(tt.terminal_tool(command="sleep 1", force=True, task_id="retry-test"))

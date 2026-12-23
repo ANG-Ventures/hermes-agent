@@ -183,6 +183,29 @@ def test_interrupted_command_notice_survives_the_spill(tmp_path):
     assert last_tool(sent_n1[0]["messages"])["content"] == _INTERRUPTED_NOTICES[0]
 
 
+def test_a_replacement_that_reaches_no_row_is_logged_once(tmp_path, caplog):
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "norow")
+    try:
+        rows = [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]},
+            make_tool_result_message("web_search", "full output", "c1"),
+        ]
+        agent._flush_messages_to_session_db(rows)
+        with sqlite3.connect(tmp_path / "state.db") as conn:
+            assert conn.execute("UPDATE messages SET active = 0 WHERE role = 'tool'").rowcount == 1
+        rows[2]["content"] = "full output\n\nrun-budget notice"
+        for _ in range(3):
+            agent._flush_messages_to_session_db(rows)
+        lost = [r.levelname for r in caplog.records if "no live row holds the replaced body" in r.getMessage()]
+        assert lost == ["WARNING"], "a lost rewrite must be visible, and only once"
+    finally:
+        db.close()
+        caplog.clear()  # the autouse guard fails any other test that logs this
+
+
 def test_compaction_rewrite_of_a_tool_row_is_not_hidden_by_its_sidecar():
     """Dedupe, demotion and salvage replace the body; a kept sidecar would replay instead of it."""
     def tool(call_id):
