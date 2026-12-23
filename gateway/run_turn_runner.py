@@ -1828,6 +1828,7 @@ class TurnRunner:
             mem_notif = "on" if mem_notif else "off"
         agent.memory_notifications = str(mem_notif).lower() if mem_notif else "on"
         agent.clarify_callback = self._clarify_callback_sync
+        agent.ask_callback = self._ask_callback
         # Thinking between tool calls is independent of tool_progress mode (Mattermost opts in
         # per platform so global scratch-text doesn't leak into threads).
         agent.thinking_progress = ctx._thinking_enabled
@@ -1912,6 +1913,24 @@ class TurnRunner:
                 break
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
+
+    def _ask_callback(self, questions: List[dict]) -> bool:
+        """``clarify(wait=false)``: post the questions right under this turn's final message. Returns
+        at once; False when there is no chat to post to."""
+        ctx = self._ctx
+        adapter = self._status_adapter_now()
+        if not adapter or not ctx.session_key:
+            return False
+
+        async def _post() -> None:
+            result = await (self._status_adapter_now() or adapter).send_ask(
+                ctx._status_chat_id, questions, source=ctx.source, session_key=ctx.session_key,
+                metadata=ctx._status_thread_metadata)
+            if not result.success:
+                logger.warning("Question could not be posted (session=%s): %s", ctx.session_key, result.error)
+
+        adapter.register_post_delivery_callback(ctx.session_key, _post, generation=ctx.run_generation)
+        return True
 
     def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).

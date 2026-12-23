@@ -1,0 +1,155 @@
+"""Buttons under a ``clarify(wait=false)`` question: they outlive the turn and the gateway process.
+
+A "restart" here is a second adapter over the same HERMES_HOME: nothing but the file on disk connects
+the tap to the question. The tap goes through the adapter's real ``_build_slash_event``.
+"""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import plugins.platforms.discord.adapter as discord_adapter
+import pytest
+from gateway.config import Platform, PlatformConfig
+from gateway.session import SessionSource
+from plugins.platforms.discord import ask_buttons
+
+OWNER, OTHER, THREAD = "42", "77", 555
+
+
+def _adapter(**extra):
+    adapter = discord_adapter.DiscordAdapter(PlatformConfig(enabled=True, token="t", extra=extra))
+    adapter._client = MagicMock()
+    adapter.handle_message = AsyncMock()
+    adapter.channel = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=9001)))
+    adapter._resolve_channel = AsyncMock(return_value=adapter.channel)
+    adapter.send = AsyncMock(return_value=discord_adapter.SendResult(success=True, message_id="typed"))
+    return adapter
+
+
+def _source(user_id=OWNER, **kw):
+    return SessionSource(platform=Platform.DISCORD, chat_id=str(THREAD), thread_id=str(THREAD), chat_type="thread",
+                         user_id=user_id, **kw)
+
+
+def _question(text="Ship it now?", *, irreversible=False, prefix=""):
+    return {"question": text, "choices": ["Yes, ship it", "Wait"], "irreversible": irreversible, "prefix": prefix}
+
+
+async def _ask(adapter, *questions, source=None):
+    source = source or _source()
+    await adapter.send_ask(str(THREAD), list(questions), source=source,
+                           session_key=adapter._source_session_key(source), metadata=None)
+    if not adapter.channel.send.await_args:
+        return []
+    return adapter.channel.send.await_args.kwargs["view"].children
+
+
+def _tap(button, user_id=OWNER):
+    channel = discord_adapter.discord.Thread()
+    channel.__dict__.update(id=THREAD, name="t", parent=None, parent_id=None, guild=None, topic=None)
+    return SimpleNamespace(
+        data={"custom_id": button.custom_id}, channel=channel, channel_id=THREAD, guild_id=None, guild=None,
+        user=SimpleNamespace(id=int(user_id), display_name="u"), message=SimpleNamespace(edit=AsyncMock()),
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
+
+
+@pytest.mark.asyncio
+async def test_tap_after_restart_reaches_the_asking_session_once():
+    buttons = await _ask(_adapter(), _question())
+    restarted = _adapter()
+
+    first, second = _tap(buttons[0]), _tap(buttons[1])
+    await ask_buttons.handle_interaction(restarted, first)
+    await ask_buttons.handle_interaction(restarted, second)
+
+    restarted.handle_message.assert_awaited_once()
+    event = restarted.handle_message.await_args.args[0]
+    assert "Ship it now?" in event.text and event.text.endswith("Yes, ship it")
+    assert event.source.user_id == OWNER
+    assert restarted._event_session_key(event) == restarted._source_session_key(_source())
+    shown = first.message.edit.await_args.kwargs
+    assert "Yes, ship it" in shown["content"] and all(b.disabled for b in shown["view"].children)
+    second.followup.send.assert_awaited_once()
+    assert not list(restarted._asks_dir.glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_another_users_tap_is_refused_and_leaves_the_question_open():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    stranger = _tap(buttons[0], OTHER)
+    await ask_buttons.handle_interaction(adapter, stranger)
+    adapter.handle_message.assert_not_awaited()
+    stranger.message.edit.assert_not_awaited()
+    assert stranger.followup.send.await_args.kwargs["ephemeral"] is True
+
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_racing_taps_on_one_question_send_one_answer():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    await asyncio.gather(*(ask_buttons.handle_interaction(adapter, _tap(b)) for b in buttons))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_undelivered_tap_can_be_tapped_again():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    adapter.handle_message.side_effect = RuntimeError("boom")
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message = AsyncMock()
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_five_questions_are_answered_one_by_one():
+    adapter = _adapter()
+    buttons = await _ask(adapter, *(_question(f"Q{i}?", prefix=f"{i}. ") for i in range(1, 6)))
+    assert sorted({b.row for b in buttons}) == [0, 1, 2, 3, 4]
+    tap = _tap(next(b for b in buttons if b.row == 3))
+    await ask_buttons.handle_interaction(adapter, tap)
+    assert "Q4?" in adapter.handle_message.await_args.args[0].text
+    after = tap.message.edit.await_args.kwargs["view"].children
+    assert {b.row for b in after if b.disabled} == {3}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra, source", [
+    ({"ask_buttons": False}, _source()),                       # kill switch
+    ({}, _source("system:cron")),                              # nobody to own the tap
+    ({}, _source(is_bot=True)),
+    ({"ask_owner_id": OWNER}, _source(OTHER)),                 # not the owner's question
+])
+async def test_typed_form_when_no_owner_can_tap(extra, source):
+    adapter = _adapter(**extra)
+    assert await _ask(adapter, _question(), source=source) == []
+    typed = adapter.send.await_args.kwargs["content"]
+    assert "Ship it now?" in typed and "Wait" in typed
+
+
+@pytest.mark.asyncio
+async def test_configured_owner_gets_buttons_when_cron_started_the_turn():
+    adapter = _adapter(ask_owner_id=int(OWNER))
+    buttons = await _ask(adapter, _question(), source=_source("system:cron"))
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    adapter.handle_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_irreversible_question_has_no_button():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question(prefix="1. "), _question("Pay $400?", irreversible=True, prefix="2. "))
+    assert {b.row for b in buttons} == {0}
+    assert "Pay" not in adapter.channel.send.await_args.kwargs["content"]
+    assert "2. Pay $400?" in adapter.send.await_args.kwargs["content"]
+
+
+def test_yaml_keys_reach_the_adapter_config():
+    seeded = discord_adapter._apply_yaml_config({}, {"ask_buttons": False, "ask_owner_id": 42})
+    assert seeded["ask_buttons"] is False and seeded["ask_owner_id"] == 42
