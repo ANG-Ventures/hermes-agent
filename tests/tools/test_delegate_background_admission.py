@@ -378,3 +378,17 @@ def test_a_local_fallback_opens_the_dispatch_reply_and_the_batch_result(monkeypa
     assert evt["local_fallbacks"] == 1
     assert _format_async_delegation(evt).splitlines()[1].startswith("POOL FALLBACK: 1 of 2 children ran on ")
     assert store._preview_result({"results": [], "local_fallbacks": 1})["local_fallbacks"] == 1
+
+
+def test_one_task_can_take_the_studio_override(monkeypatch):
+    """Prism da47c9f50a5e claimed a one-entry ``tasks`` list is rejected; it is the canonical single-task shape."""
+    from tools import delegate_pool_placement as dpp
+
+    dt, _seen = _seams(monkeypatch)
+    set_session_vars(platform="tui", source="tui", chat_id="c", session_key="parent-sess", session_id="parent-sess",
+                     async_delivery=True)
+    monkeypatch.setattr(dpp, "mode", lambda: dpp.MODE_DEFAULT)
+    out = json.loads(dt.delegate_task(background=True, parent_agent=_parent(), tasks=[
+        {"goal": "Review the uncommitted diff", "placement": "studio", "studio_reason": "The checkout exists only here"}]))
+    assert out["status"] == "dispatched" and "studio_reason: The checkout exists only here" in out["placement"][0]
+    process_registry.completion_queue.get(timeout=30)

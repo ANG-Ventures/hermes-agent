@@ -540,6 +540,33 @@ def test_default_mode_never_runs_a_child_here_when_the_pool_is_out(fleet_home, q
     assert n == 0 and line == "NO POOL HOST: 1 of 2 children did not start: no_capacity 1."
 
 
+def test_a_host_that_fails_its_probe_is_left_out_of_the_next_ask(quick_wait, monkeypatch):
+    """Prism ba6c77c92e1b: the allocator ranks the broken host first every time."""
+    import hermes_cli.kanban_worker_hosts as kwh
+
+    broken = types.SimpleNamespace(**{**vars(_HOST), "name": "nas-fleet"})
+    monkeypatch.setattr(dpp, "_pool_hosts", lambda: [broken, _HOST])
+    asked, down = [], {"nas-fleet"}
+
+    def admit(cid, hosts, cancelled=None):
+        asked.append([h.name for h in hosts])
+        return hosts[0], f"rid-{len(asked)}"
+
+    def probe(host, _ws):
+        if host.name in down:
+            raise RuntimeError("read-only file system")
+
+    monkeypatch.setattr(dpp, "_admit", admit)
+    monkeypatch.setattr(kwh, "prepare_remote_workspace", probe)
+    lease, _note, outcome = dpp.acquire("sa-1", None)
+    assert lease is not None and outcome.host == "ace-ai" and quick_wait["release"] == ["rid-1"]
+    assert asked == [["nas-fleet", "ace-ai"], ["ace-ai"]]
+    asked.clear()
+    down.add("ace-ai")
+    assert dpp.acquire("sa-2", None)[2].host == dpp.NOT_STARTED
+    assert asked[:3] == [["nas-fleet", "ace-ai"], ["ace-ai"], ["nas-fleet", "ace-ai"]]  # all bad: ask for all again
+
+
 def test_a_cancelled_waiter_stops_and_pages_nobody(quick_wait, monkeypatch):
     asks = _refuse(monkeypatch)
     lease, _note, outcome = dpp.acquire("sa-1", None, cancelled=lambda: bool(asks))

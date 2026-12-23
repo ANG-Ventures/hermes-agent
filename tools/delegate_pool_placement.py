@@ -533,8 +533,9 @@ def _wait_for_pool(child_task_id: str, cancelled: Callable[[], bool], on_wait: C
     budget = _pool_wait_s()
     deadline, next_report = time.monotonic() + budget, 0.0
     last = Refusal("lane_busy", "the allocator gave no answer in time")
+    bad: set = set()  # hosts whose probe failed: the allocator would pick the same one again
     while True:
-        got = _try_place(child_task_id, lambda: cancelled() or time.monotonic() >= deadline)
+        got = _try_place(child_task_id, lambda: cancelled() or time.monotonic() >= deadline, bad)
         if not isinstance(got, Refusal):
             with _lane_lock:
                 _tally.placed += 1
@@ -632,11 +633,17 @@ def _usable_hosts():
     return hosts or Refusal("no_pool", "no active pool host")
 
 
-def _try_place(child_task_id: str, cancelled: Callable[[], bool]):
-    """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises."""
+def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[set] = None):
+    """One lease attempt of at most ``ASK_BUDGET_S``: ``(lease, note, outcome)`` or a :class:`Refusal`. Never raises.
+    ``bad`` names hosts to leave out; a host whose probe fails is added. Once it covers every host, all are asked again."""
     hosts = _usable_hosts()
     if isinstance(hosts, Refusal):
         return hosts
+    if bad:
+        good = [h for h in hosts if h.name not in bad]
+        if not good:
+            bad.clear()
+        hosts = good or hosts
     try:
         host, got = _admit(child_task_id, hosts, cancelled)
     except Exception as exc:
@@ -654,6 +661,8 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool]):
         values["TERMINAL_SSH_CONTROL_SCOPE"] = f"dlg-{slug}"
     except Exception as exc:
         kh.release_alloc(rid)
+        if bad is not None:
+            bad.add(host.name)
         return Refusal("probe_failed", f"probe of {host.name} failed ({type(exc).__name__}: {exc})")
     lease = PoolLease(host=host.name, reservation_id=rid, env_key=f"{ENV_KEY_PREFIX}{slug}",
                       workspace=workspace, values=values, pool_host=host)
