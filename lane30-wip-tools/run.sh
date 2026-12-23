@@ -1,0 +1,1 @@
+for f in "$@"; do L=../logs/$(echo $f|tr / _).log; timeout 580 bash ../t.sh $f > $L 2>&1; echo "=== $f rc $? $(grep -E '^[0-9]+ (passed|failed)|^=+ .*(passed|failed|error)|^no tests|^[0-9]+ (error|skipped)' $L | tail -1)"; grep -E '^(FAILED|ERROR) ' $L | cut -c1-230 | head -25; done

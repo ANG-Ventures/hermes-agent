@@ -45,3 +45,29 @@ gateway/run_config_loaders.py. cron/jobs.py via r_jobs.py. cron/lifecycle_guard.
 tools.shell_heredoc -> approval.detection.shell_heredoc. scheduler_authority also got the import above.
 venv: uv 0.13.5, `sync --locked --extra all --group dev --python 3.14`. t.sh runs one file on 16 cores.
 Tool paths assume a workspace laid out as <ws>/repo with the tools in <ws>.
+
+# Update, run 2 (msa2-2), parked by operator order 2026-12-23
+No product or test file changed in run 2; the 18 files + cron/scheduler_pregate.py are as in 820fd074a4a6.
+Conflict fingerprint reproduced again (cfc9b604f4d8). Setup that worked: overlay the files, `scaffold.sh 30`
+(upstream side for other lanes), then the stand-ins above, plus '_capped' added to RUN_JOB_FLAGS in
+gateway/session_cron.py and _apply_capped_verdict imported in cron/scheduler_authority.py.
+jobs_m.py for r_jobs.py = git merge-file -p --diff3 --diff-algorithm=histogram o.py b.py t.py, where
+o/b/t are stages 2/1/3 of cron/jobs.py.
+uv: ~/.hermes-worker/tools/uv-0.13.5-linux-x64/uv. t.sh hard-codes the workspace path and cores 12-27.
+`git worktree add` is refused by the live-branch guard here: use a second `hermes kanban clone` for the commit.
+
+Tests run (supersedes the list above):
+- tests/cron/test_scheduler_provider.py: 29 passed
+- tests/cron/test_scheduler.py: 262 passed with the '_capped' stand-in, which confirms the lane 34 followup as the
+  cause of the earlier failure. A first attempt ended with rc 241 after 41 tests; cause not found, the rerun passed.
+- tests/cron/test_cron_tick_stale_yield.py: 12 passed
+- tests/cron/test_codex_execution_paths.py: 2 passed, 1 failed (test_cron_run_job_codex_path_handles_internal_401_refresh):
+  ImportError `_splice_surrogates` from agent.message_sanitization. Not a lane 30 file; probably the scaffold's side
+  of that file (not checked). Find the owning lane in the lane table and record BLOCKED-BY.
+
+Left:
+1. Tests: test_cronjob_gateway_liveness, test_monitor_kind, test_cronjob_tools, test_cronjob_run_background,
+   test_preflight_routes_cache (row 58), the fork canary cron_cross_vendor (row 23), and the test files named in the
+   lane entry's fork_names list.
+2. The per-file checks, and the re-check of the test_cron_tick_stale_yield choice.
+3. Ledger .md and .json, then the final single commit on parity/s3/lane-30.
