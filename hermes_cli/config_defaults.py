@@ -2315,6 +2315,17 @@ DEFAULT_CONFIG = {
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
+    # Typed records (hermes_cli/record_switch.py): off | shadow | on per record. off = nothing is written and every
+    # reader uses the old path. Board records are read from the board owner's config.yaml only; the last four
+    # (lane_facts ... cron_occurrences) from the active profile's.
+    "records": {
+        "prs": "off", "reviews": "off", "holds": "off", "decisions": "off", "changes": "off", "close": "off",
+        "links": "off", "waits": "off", "attrs": "off", "placement": "off", "actors": "off", "landing": "off",
+        "run_workers": "off", "run_claims": "off", "workspaces": "off", "conversations": "off",
+        "card_homes": "off", "owed_wakes": "off", "delegation_units": "off", "executions": "off",
+        "board_refs": "off", "lane_facts": "off", "message_origin": "off", "cron_outcome": "off",
+        "cron_occurrences": "off",
+    },
     "kanban": {
         # Auto-subscribe the originating gateway/TUI session to completion + block events when
         # kanban_create is called from a session with a persistent delivery channel. Disable for

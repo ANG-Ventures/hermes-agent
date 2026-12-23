@@ -59,6 +59,13 @@ def test_the_triggers_follow_the_switch_on_a_live_board(home):
         third = kb.create_task(conn, title="and drops them again")
         _raw_status(db, third, "blocked")
         assert _waits(conn, third) == [] and kbc._initialization_is_current(conn)
+        rec.switch(home, waits="shadow")
+        with kb.connect_closing() as short_lived:
+            kb.create_task(short_lived, title="another process installs them")
+        rec.switch(home, waits="off")
+        fourth = kb.create_task(conn, title="and a connection that never saw them drops them")
+        _raw_status(db, fourth, "blocked")
+        assert _waits(conn, fourth) == []
 
 
 def test_open_close_and_read_waits(home):

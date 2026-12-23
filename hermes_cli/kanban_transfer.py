@@ -34,6 +34,7 @@ from typing import Any, Optional
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_event_status
+from hermes_cli import kanban_records_schema as krs
 from hermes_cli.archive_safe import (
     archive_root_dirs,
     copy_regular_files,
@@ -73,6 +74,7 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     conn.execute("DELETE FROM kanban_notify_subs")
+    krs.scrub_local(conn)
     # A receipt proves a write on the exporting board's database, not on a copy (Prism 2692773617a8).
     kb.drop_cron_receipts(conn)
     conn.execute(
@@ -310,6 +312,7 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
 
     with kb.write_txn(conn):
         _scrub_local_state(conn)
+        krs.mark_imported(conn, slug)
 
         dropped = rehomed = 0
         for row in conn.execute("SELECT id, task_id, stored_path FROM task_attachments").fetchall():

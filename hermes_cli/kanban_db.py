@@ -38,6 +38,7 @@ from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missi
 from hermes_cli.kanban_lazy import Module
 _kbd = Module("hermes_cli.kanban_db_dispatch")
 _kwh = Module("hermes_cli.kanban_worker_hosts")
+_krec = Module("hermes_cli.kanban_records")
 from toolsets import get_toolset_names
 from utils import env_var_enabled
 import unicodedata  # noqa: E402
@@ -47,6 +48,7 @@ from hermes_cli.kanban_review_schema import validate_v2_fields as _validate_revi
 from hermes_cli import kanban_review_schema as _review_schema  # noqa: E402
 from hermes_cli import kanban_delegations_board as _kdb  # noqa: E402
 from hermes_cli import kanban_event_status as _kes  # noqa: E402  (status_after on events, t_52958ca7)
+from hermes_cli import kanban_records_schema as _krs  # noqa: E402
 _log = logging.getLogger(__name__)
 
 
@@ -2950,7 +2952,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- JSON list of the closed card's artifact pointers (PR/ref, attachments, URLs, doc
     -- paths), stamped on close; retention never prunes the tasks row (t_328f78fc).
     -- NULL = never stamped, '[]' = nothing found. hermes_cli/kanban_artifact_pointer.py.
-    artifact_pointer     TEXT
+    artifact_pointer     TEXT,
+    -- Typed card records (kanban_records_schema.COLUMNS; t_f9dcfae5). NULL = not recorded.
+    close_kind           TEXT,  -- completed | superseded | duplicate | external | abandoned | not_needed
+    assignee_actor       TEXT,
+    creator_actor        TEXT,
+    home_kind            TEXT,  -- conversation | operator | none
+    home_conversation_id TEXT,
+    home_actor_id        TEXT,
+    creator_session_id   TEXT,
+    creator_class        TEXT,
+    card_kind            TEXT   -- card | delegation_unit
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2986,7 +2998,12 @@ CREATE TABLE IF NOT EXISTS task_comments (
     -- runs in that running cron attempt's script child. Never caller-supplied.
     cron_job            TEXT,
     cron_execution_id   TEXT,
-    cron_receipt_sha256 TEXT
+    cron_receipt_sha256 TEXT,
+    -- Who the author is and how that was proven (kanban_actors); NULL = not recorded.
+    actor_id            TEXT,
+    actor_kind          TEXT,
+    actor_proof         TEXT,
+    via_child           INTEGER
 );
 
 -- Retained across config rollback so old volatile paths stay fenced.
@@ -3048,7 +3065,8 @@ CREATE TABLE IF NOT EXISTS task_runs (
     host                TEXT,
     -- Why this run started no worker (t_4b313c15): operator | synthetic | refused.
     -- NULL = a worker ran (its `placement` event says where), the run is open, or a legacy row.
-    no_worker_class     TEXT
+    no_worker_class     TEXT,
+    role                TEXT   -- implement | review; NULL = not recorded
 );
 
 -- Files attached to a task (PDFs, images, source documents). The blob
@@ -3102,6 +3120,7 @@ CREATE TABLE IF NOT EXISTS kanban_notify_subs (
     created_at    INTEGER NOT NULL,
     last_event_id INTEGER NOT NULL DEFAULT 0,
     last_ping_event_id INTEGER NOT NULL DEFAULT 0,
+    conversation_id TEXT,  -- the conversation a waking row wakes; NULL = not recorded
     PRIMARY KEY (task_id, platform, chat_id, thread_id)
 );
 
@@ -3189,7 +3208,7 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
-"""
+""" + _krs.TABLES_SQL
 
 
 def _read_dispatch_lock_holder(db_path: Path) -> dict:
@@ -6787,6 +6806,7 @@ def _insert_task_row(conn, fields):
         raise ValueError('unknown task column')
     conn.execute('INSERT INTO tasks (' + ','.join(columns) + ') VALUES (' +
                  ','.join('?' for _ in columns) + ')', tuple(fields.values()))
+    _krec.on_body(conn, fields['id'], fields.get('body'))
 
 
 def create_task(
@@ -6843,10 +6863,14 @@ def create_task(
     no_worker: bool = False,
     signature: Optional[str] = None,
     signature_reuse: bool = True,
+    attrs: Iterable[tuple[str, str]] = (),
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
+
+    ``attrs``: declared card attributes, ``(name, value)`` pairs (``kanban_db_attrs.NAMES``), carried on the
+    ``created`` event for the attribute writer.
 
     ``_fixed_id`` (PRIVATE, internal minters only, see :class:`_FixedTaskId`): mint exactly that id through the
     same policy and transaction, or raise :class:`FixedTaskIdOccupiedError` (nothing written, no random retry).
@@ -7065,6 +7089,9 @@ def create_task(
             print(_notice, file=sys.stderr)
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
+
+    from hermes_cli.kanban_db_attrs import specs as _attr_specs
+    declared_attrs = _attr_specs(attrs)
 
     # Home-session stamp at birth -- the ONE choke point every create path
     # (CLI, kanban tool, swarm, dashboard, library callers) flows through, so
@@ -7556,6 +7583,7 @@ def create_task(
                         **({"pin_sub_reason": pin_sub_reason,
                             "pin_sub_fallback": bool(pin_sub_fallback)}
                            if pin_sub_reason else {}),
+                        **declared_attrs,
                     },
                 )
                 if pin_sub_reason:
@@ -9599,6 +9627,7 @@ def _add_comment_txn(
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
+        _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
         _append_event(
             conn,
             task_id,
@@ -9932,10 +9961,11 @@ def _insert_comment(
     check_comment(author, body)
     _check_flagship_override_body(author, body)
     run_id, session_ref = _inline_comment_provenance(task_id)
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _krec.on_comment(conn, task_id, int(cur.lastrowid or 0))
 
 
 _NO_JOURNAL_BOARD = object()
@@ -10017,15 +10047,18 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
+            _krec.on_event(conn, task_id, kind, payload, event_id=int(provisional[0]), run_id=run_id)
             _journal_append(conn, task_id, kind, payload, run_id=run_id)
             return
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(time.time()), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
+    # Typed records (t_f9dcfae5). Before the journal: a refusal here rolls the event back, the journal could not.
+    _krec.on_event(conn, task_id, kind, payload, event_id=int(cur.lastrowid or 0), run_id=run_id)
     # Append-only mutation journal (card t_357330bf). This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
@@ -14107,6 +14140,8 @@ def edit_task(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
         )
+        if body is not None:
+            _krec.on_body(conn, task_id, body)
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -15104,8 +15139,12 @@ def block_task(
     until: Optional[int] = None,
     require_unclaimed_ready: bool = False,
     loop_breaker: bool = True,
+    waits: Iterable[str] = (),
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
+
+    ``waits``: what the card waits for, ``kind:target`` specs (``kanban_db_waits.parse_spec``), carried on the
+    event for the wait writer. A spec that does not parse refuses the block.
 
     ``loop_breaker=False``: the caller already decided this block from its own
     ledger (the placement re-route, t_ecfd5591 F1), so a recurrence never
@@ -15178,6 +15217,8 @@ def block_task(
             until = validate_wake_at(until)
         except ValueError as exc:
             raise BlockRefused(str(exc)) from None
+    from hermes_cli.kanban_db_waits import specs as _wait_specs
+    declared_waits = _wait_specs(waits)
     recurrences = 0
     with write_txn(conn):
         cur_row = conn.execute(
@@ -15223,7 +15264,7 @@ def block_task(
             )
             _append_event(conn, task_id, "scheduled", {
                 "reason": reason, "kind": "deferred", "until": int(until),
-                "source_status": parked_from,
+                "source_status": parked_from, **declared_waits,
             }, run_id=run_id)
             return True
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
@@ -15254,7 +15295,7 @@ def block_task(
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "classified_in_place": True, **declared_waits,
             })
             return True
         source_status = (
@@ -15308,6 +15349,7 @@ def block_task(
                     "reason": reason,
                     "kind": kind,
                     "source_status": source_status,
+                    **declared_waits,
                 },
                 run_id=run_id,
             )
@@ -15456,6 +15498,7 @@ def block_task(
                     "kind": kind,
                     "recurrences": recurrences,
                     "source_status": source_status,
+                    **declared_waits,
                 },
                 run_id=run_id,
             )
@@ -16946,6 +16989,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _krec.on_comment(conn, task_id, int(comment_cur.lastrowid or 0))
             _append_event(
                 conn, task_id, "commented",
                 {"author": comment_author, "len": len(coverage_body)},
@@ -17993,6 +18037,8 @@ def specify_triage_task(
         )
         if cur.rowcount != 1:
             return False
+        if "body" in changed_fields:
+            _krec.on_body(conn, task_id, body)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
@@ -18137,7 +18183,7 @@ def triage_resolve_task(
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
             _run_id, _sess_ref = _inline_comment_provenance(task_id)
-            conn.execute(
+            resolve_cur = conn.execute(
                 "INSERT INTO task_comments "
                 "(task_id, author, body, run_id, session_ref, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -18146,6 +18192,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _krec.on_comment(conn, task_id, int(resolve_cur.lastrowid or 0))
         _append_event(
             conn, task_id, "triage_resolved",
             {"to": to, "reason": reason, "actor": actor},
@@ -18389,6 +18436,7 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
     conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
     for table in ("task_comments", "task_events", "task_runs", "kanban_notify_subs", "obligations"):
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+    _krs.delete_card_rows(conn, task_id)
 
 
 def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, linear_out=None) -> bool:
@@ -19480,8 +19528,11 @@ def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None,
     wake_at: Optional[int] = None,
+    waits: Iterable[str] = (),
 ) -> bool:
-    """Park until a validated wake time, atomically with ending the run."""
+    """Park until a validated wake time, atomically with ending the run. ``waits``: as :func:`block_task`."""
+    from hermes_cli.kanban_db_waits import specs as _wait_specs
+    declared_waits = _wait_specs(waits)
     if wake_at is not None:
         wake_at = validate_wake_at(wake_at)
     with write_txn(conn):
@@ -19510,7 +19561,8 @@ def schedule_task(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
         _append_event(conn, task_id, "scheduled",
-                      {"reason": reason, "source_status": parked_from, "until": wake_at}, run_id=run_id)
+                      {"reason": reason, "source_status": parked_from, "until": wake_at, **declared_waits},
+                      run_id=run_id)
         return True
 
 # Scheduled cards with no timed wake (``next_eligible_at IS NULL``) wait on a

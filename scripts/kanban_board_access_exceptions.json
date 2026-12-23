@@ -54,6 +54,66 @@
   "hermes_cli/kanban_db_workspace.py": {
    "reason": "the SQLite store, split out of kanban_db.py",
    "approved": "legacy-baseline"
+  },
+  "hermes_cli/kanban_actors.py": {
+   "reason": "the SQLite store: comment actor columns",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_board_ref.py": {
+   "reason": "the SQLite store: board identity",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_card_state.py": {
+   "reason": "the SQLite store: close kind and landing",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_db_attrs.py": {
+   "reason": "the SQLite store: task_attrs",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_db_waits.py": {
+   "reason": "the SQLite store: task_waits",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records.py": {
+   "reason": "the SQLite store: record read functions and the kernel hook fan-out",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_close.py": {
+   "reason": "the SQLite store: close_conditions",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_decisions.py": {
+   "reason": "the SQLite store: decisions",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_pr_state.py": {
+   "reason": "the SQLite store: pr_holds, pr_changes, pr_links",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_prs.py": {
+   "reason": "the SQLite store: card_prs",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_reviews.py": {
+   "reason": "the SQLite store: review_cycles, pr_verdicts",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_records_schema.py": {
+   "reason": "the SQLite store: schema of the typed card records",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_run_workers.py": {
+   "reason": "the SQLite store: run_workers",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_wakes.py": {
+   "reason": "the SQLite store: owed_wakes",
+   "approved": "t_f9dcfae5"
+  },
+  "hermes_cli/kanban_workspaces.py": {
+   "reason": "the SQLite store: workspaces",
+   "approved": "t_f9dcfae5"
   }
  },
  "sites": {
@@ -309,6 +369,7 @@
   "hermes_cli/kanban_journal_replay.py::_snapshot_watermark": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "read:task_comments": 1, "read:task_events": 1, "read:tasks": 1}},
   "hermes_cli/kanban_journal_replay.py::replay_into": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "dynamic": 2, "escape:_snapshot_watermark": 1, "exec": 14, "read:task_comments": 2, "read:task_events": 2, "read:tasks": 1, "write:sign_grants": 2, "write:task_comments": 2, "write:task_events": 3}},
   "hermes_cli/kanban_lifecycle_guards.py::_trigger_definitions": {"approved": "legacy-baseline", "findings": {"read:task_events": 3, "read:task_runs": 2, "read:task_status_audit": 3, "write:task_events": 3, "write:tasks": 5}},
+  "hermes_cli/kanban_lifecycle_guards.py::_wait_trigger_definitions": {"approved": "t_f9dcfae5", "findings": {"write:tasks": 1}},
   "hermes_cli/kanban_lifecycle_repair.py::main": {"approved": "legacy-baseline", "findings": {"connect:sqlite3": 1, "escape:repair": 1}},
   "hermes_cli/kanban_lifecycle_repair.py::plan": {"approved": "legacy-baseline", "findings": {"read:task_events": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_lifecycle_repair.py::repair": {"approved": "legacy-baseline", "findings": {"dynamic": 1, "write:task_events": 4, "write:tasks": 3}},

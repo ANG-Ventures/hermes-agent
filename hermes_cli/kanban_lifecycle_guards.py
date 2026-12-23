@@ -1,6 +1,7 @@
 """Persistent entry guards for lifecycle states with mandatory exit data."""
 from __future__ import annotations
 
+import contextlib
 import re
 import sqlite3
 
@@ -10,8 +11,40 @@ def has_event_gate(body: str | None) -> bool:
 
 
 def install(conn: sqlite3.Connection) -> None:
+    _apply(conn, _trigger_definitions())
+
+
+def sync_wait_triggers(conn: sqlite3.Connection, enabled: bool) -> None:
+    """Install or drop the ``task_waits`` triggers (``records.waits``; ontology D2).
+
+    They cover the writers that bypass the kernel verbs (dashboard, repair, import, an older process): a card that
+    enters ``blocked`` or ``scheduled`` with no open park wait gets an ``unknown`` one, and a card that leaves those
+    statuses has its park waits released. They cannot fail a status write: the insert can violate no constraint.
+    Off means absent, not idle. A receipt that was current stays current across the change."""
+    # Checked on this connection already, and no connection changed the schema since: skip the lookup.
+    state = (enabled, conn.execute("PRAGMA schema_version").fetchone()[0])
+    if getattr(conn, "_hermes_wait_triggers", None) == state:
+        return
+    wanted = _wait_trigger_definitions() if enabled else {}
+    have = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' "
+                             "AND substr(name, 1, 11) = 'tasks_wait_'"))
+    if have == wanted:
+        # Remembered only when nothing was changed: the caller can still roll a change back.
+        with contextlib.suppress(AttributeError):
+            conn._hermes_wait_triggers = state  # type: ignore[attr-defined]
+        return
+    from hermes_cli import kanban_db_connect as kbc
+
+    current = kbc._initialization_is_current(conn)
+    _apply(conn, wanted or dict.fromkeys(have))
+    if current:
+        kbc._record_initialization(conn)
+
+
+def _apply(conn: sqlite3.Connection, definitions: dict) -> None:
+    """Make each named trigger equal its SQL; ``None`` drops it."""
     installed = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'"))
-    changed = {name: sql for name, sql in _trigger_definitions().items()
+    changed = {name: sql for name, sql in definitions.items()
                if installed.get(name) != sql}
     if not changed:
         return
@@ -20,12 +53,39 @@ def install(conn: sqlite3.Connection) -> None:
     try:
         for name, sql in changed.items():
             conn.execute(f'DROP TRIGGER IF EXISTS "{name}"')
-            conn.execute(sql)
+            if sql is not None:
+                conn.execute(sql)
     except BaseException:
         conn.execute("ROLLBACK TO lifecycle_guards_install")
         conn.execute("RELEASE lifecycle_guards_install")
         raise
     conn.execute("RELEASE lifecycle_guards_install")
+
+
+def _wait_trigger_definitions() -> dict[str, str]:
+    now = "CAST(strftime('%s','now') AS INTEGER)"
+    parked = "('blocked','scheduled')"
+    definitions = {}
+    for name, when in (("insert", "AFTER INSERT ON tasks WHEN "),
+                       ("enter", "AFTER UPDATE OF status ON tasks WHEN NEW.status != OLD.status AND ")):
+        definitions[f"tasks_wait_{name}"] = f"""
+        CREATE TRIGGER tasks_wait_{name}
+        {when}NEW.status IN {parked}
+          AND NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=NEW.id AND scope='park' AND state='open')
+        BEGIN
+            INSERT INTO task_waits(task_id, scope, kind, release_by, source, opened_at)
+            VALUES(NEW.id, 'park', 'unknown', 'operator', 'trigger', {now});
+        END
+        """.strip()
+    definitions["tasks_wait_leave"] = f"""
+        CREATE TRIGGER tasks_wait_leave
+        AFTER UPDATE OF status ON tasks WHEN OLD.status IN {parked} AND NEW.status NOT IN {parked}
+        BEGIN
+            UPDATE task_waits SET state='released', closed_at={now}, evidence='status:' || NEW.status
+            WHERE task_id=NEW.id AND scope='park' AND state='open';
+        END
+        """.strip()
+    return definitions
 
 
 def _trigger_definitions() -> dict[str, str]:
