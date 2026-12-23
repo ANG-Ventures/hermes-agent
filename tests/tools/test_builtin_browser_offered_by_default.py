@@ -12,13 +12,13 @@ def _offered(monkeypatch, tmp_path, config: str) -> set[str]:
     home.mkdir()
     (home / "config.yaml").write_text(config, encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(browser_use_cli, "_find_cli", lambda: ["browser-harness"])  # the engine is there
+    monkeypatch.setattr(browser_use_cli, "browser_exec_available", lambda: True)  # the engine is there
     monkeypatch.setattr("tools.browser_tool_install._find_agent_browser", lambda **kw: "agent-browser")
     monkeypatch.setattr("tools.browser_tool_install._chromium_installed", lambda: True)
     from model_tools import get_tool_definitions
     invalidate_check_fn_cache()
     try:
-        return {t["function"]["name"] for t in get_tool_definitions(enabled_toolsets=["browser"], quiet_mode=True)}
+        return {t["function"]["name"] for t in get_tool_definitions(enabled_toolsets=["browser", "terminal"], quiet_mode=True)}
     finally:
         invalidate_check_fn_cache()
 

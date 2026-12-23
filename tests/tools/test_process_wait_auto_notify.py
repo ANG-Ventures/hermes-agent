@@ -11,6 +11,8 @@ import tools.process_registry as pr
 def sleeper(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
+    # Off when unset on the fork (parity slice 2, R6; see the last test), so the promotion is asked for here.
+    (home / "config.yaml").write_text("terminal:\n  process_wait_auto_notify: true\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     session = pr.process_registry.spawn_local("sleep 30", cwd=str(tmp_path), task_id="t-autonotify")
     session.notify_on_complete = False
@@ -79,3 +81,12 @@ def test_exit_racing_promotion_is_never_lost(sleeper, monkeypatch):
     result = _wait(session.id)
     queued = [e for e in list(pr.process_registry.completion_queue.queue) if e.get("session_id") == session.id]
     assert queued or result["status"] == "exited", result
+
+
+def test_unset_keeps_plain_polling(sleeper):
+    """The fork's default: a silent process is polled as before and never promoted."""
+    home, session = sleeper
+    (home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    for _ in range(3):
+        assert "notify_on_complete" not in _wait(session.id)
+    assert session.notify_on_complete is False
